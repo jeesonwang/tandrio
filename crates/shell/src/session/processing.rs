@@ -1219,7 +1219,6 @@ mod tests {
         let (sampler, _) = sampler::scripted_handle(Vec::new());
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::PromptProfile::default(),
             sampler,
             chat,
             Arc::new(tools::AtomicPermission::deny_by_default()),

@@ -5,7 +5,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-use agent::PromptProfile;
 use mcp::McpServerInfo;
 use protocol::ConversationItem;
 use shell::{
@@ -488,10 +487,8 @@ pub(crate) fn retarget_wiring_policy(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn host_session_factory(
     cwd: PathBuf,
-    definition: PromptProfile,
     memory: RouteMemory,
     permission: Arc<InteractivePermission>,
     max_turns: Option<u32>,
@@ -503,7 +500,6 @@ pub(crate) fn host_session_factory(
         let default_cwd = cwd.clone();
         let target_cwd = target.cwd.unwrap_or_else(|| default_cwd.clone());
         let resume_path = target.resume_path;
-        let definition = definition.clone();
         let memory = memory.clone();
         let permission = permission.clone();
         let wiring = wiring.clone();
@@ -526,7 +522,6 @@ pub(crate) fn host_session_factory(
                 .with_permission_mode(shell::PermissionMode::Default);
             let handle = AgentHost::new_session_with_max_turns(
                 target_cwd,
-                definition,
                 sampler,
                 permission.scoped_for_session(),
                 resume_path,

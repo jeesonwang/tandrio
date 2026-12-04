@@ -1069,7 +1069,7 @@ fn backend_shell_capability_aligns_environment_context_and_bash_tool() {
         PromptEnvironment {
             cwd: tmp.path(),
             date,
-            shell: &resolved_shell,
+            shell: resolved_shell,
             remote_workspace: false,
             is_git_repo: false,
         },
@@ -1630,7 +1630,6 @@ fn prompt_v1_render_matrix() {
         let profile = PromptProfile::default()
             .with_interaction_mode(InteractionMode::Acp)
             .with_agents_md(false);
-        let mvp_bridge = ToolBridge::mvp();
         let caps = agent::AgentCapabilities {
             self_path: "/root".to_string(),
             role_name: "default".to_string(),
@@ -1659,7 +1658,6 @@ fn prompt_v1_render_matrix() {
                 is_git_repo: true,
             },
         )
-        .with_tools(&mvp_bridge)
         .with_capabilities(caps)
         .compile();
         assert_eq!(bundle.initial_agents_text, None);
@@ -2039,86 +2037,57 @@ fn prompt_v1_render_matrix() {
 }
 
 #[test]
-fn prompt_compiler_capabilities_only_and_bridge_read_only() {
+fn prompt_compiler_capabilities_only_matches_mvp_bridge() {
     use std::collections::BTreeSet;
 
     let tmp = tempdir().unwrap();
     let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
     let shell = tools::BackendShell::Unknown;
     let profile = PromptProfile::default();
+    let environment = || PromptEnvironment {
+        cwd: tmp.path(),
+        date,
+        shell: &shell,
+        remote_workspace: true,
+        is_git_repo: false,
+    };
 
-    // Capabilities only (without .with_tools): must NOT intersect with ToolBridge::mvp().
+    let bridge = ToolBridge::mvp();
+    let mut registered_tools = bridge.callable_tool_names();
+    registered_tools.extend(["spawn_agent".to_string(), "send_agent_message".to_string()]);
     let caps = agent::AgentCapabilities {
         self_path: "/root".to_string(),
         role_name: "default".to_string(),
-        role_instructions: String::new(),
-        registered_tools: BTreeSet::from([
-            "read_file".to_string(),
-            "spawn_agent".to_string(),
-            "send_agent_message".to_string(),
-        ]),
-        deferred_tools: BTreeSet::new(),
-        can_background_bash: false,
+        registered_tools,
+        deferred_tools: BTreeSet::from(["read_file".to_string()]),
+        can_background_bash: true,
         max_resident_subagents: 2,
         wait_bounds: tools::WaitBounds::DEFAULT,
-        available_roles: Vec::new(),
-        available_models: Vec::new(),
         ..Default::default()
     };
-    let caps_only = PromptCompiler::new(
-        &profile,
-        PromptEnvironment {
-            cwd: tmp.path(),
-            date,
-            shell: &shell,
-            remote_workspace: true,
-            is_git_repo: false,
-        },
-    )
-    .with_capabilities(caps.clone())
-    .compile();
+    let caps_only = PromptCompiler::new(&profile, environment())
+        .with_capabilities(caps.clone())
+        .compile();
     assert!(
         caps_only
-            .system_prompt
-            .contains("- Can delegate subagents: yes"),
-        "capabilities-only compiler path must preserve spawn_agent:\n{}",
-        caps_only.system_prompt
-    );
-    assert!(
-        caps_only
-            .system_prompt
-            .contains("# Multi-Agent Coordination"),
-        "{}",
-        caps_only.system_prompt
-    );
-    assert_eq!(caps_only.initial_agents_text.as_deref(), Some(""));
-
-    // Explicit ToolBridge passed to PromptCompiler must remain unseeded / read-only.
-    let unseeded_bridge = ToolBridge::mvp();
-    assert!(unseeded_bridge.initial_agents_md_paths().is_none());
-    let with_bridge = PromptCompiler::new(
-        &profile,
-        PromptEnvironment {
-            cwd: tmp.path(),
-            date,
-            shell: &shell,
-            remote_workspace: false,
-            is_git_repo: false,
-        },
-    )
-    .with_tools(&unseeded_bridge)
-    .with_capabilities(caps)
-    .compile();
-    assert!(
-        with_bridge
             .system_prompt
             .contains("- Can delegate subagents: no"),
-        "compiler with MVP bridge must intersect out spawn_agent:\n{}",
-        with_bridge.system_prompt
+        "the default MVP bridge lacks spawn_agent"
     );
+    assert!(caps_only.system_prompt.contains("Explore with `read_file`"));
+    assert!(caps_only.system_prompt.contains("`block_until_ms`"));
+    assert!(caps_only.system_prompt.contains("`select:<name>`"));
+    assert_eq!(caps_only.initial_agents_text.as_deref(), Some(""));
+
+    assert!(bridge.initial_agents_md_paths().is_none());
+    let with_bridge = PromptCompiler::new(&profile, environment())
+        .with_tools(&bridge)
+        .with_capabilities(caps)
+        .compile();
+    assert_eq!(caps_only, with_bridge);
     assert!(
-        unseeded_bridge.initial_agents_md_paths().is_none(),
-        "PromptCompiler must not mutate or seed ToolBridge"
+        bridge.initial_agents_md_paths().is_none(),
+        "compilation must leave the bridge unseeded"
     );
 }
 

@@ -202,7 +202,6 @@ impl TreeHarness {
         .with_inbox_drainer(Arc::clone(&root_drainer_slot) as Arc<dyn AgentInboxDrainer>);
         let root_handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             root_sampler,
             root_chat,
             Arc::new(AtomicPermission::allow_all()),
@@ -4727,7 +4726,6 @@ impl HostTreeFixture {
         let wiring = wiring_fn(base_wiring, root_dir.clone());
         let root_handle = Arc::new(AgentHost::new_session_with_handles(
             root_dir,
-            PromptProfile::default(),
             root_sampler,
             root_chat.clone(),
             Arc::new(AtomicPermission::allow_all()),
@@ -6281,7 +6279,6 @@ async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subage
 
     let root_handle = AgentHost::new_session_with_max_turns(
         root_dir,
-        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path.clone()),
@@ -6632,7 +6629,6 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
     let chat1 = ChatStateHandle::spawn(path1, "sys".into()).await.unwrap();
     let h1 = Arc::new(AgentHost::new_session_with_handles(
         dir1.path().to_path_buf(),
-        PromptProfile::default(),
         s1,
         chat1,
         Arc::new(AtomicPermission::allow_all()),
@@ -6662,7 +6658,6 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
     let chat2 = ChatStateHandle::spawn(path2, "sys".into()).await.unwrap();
     let h2 = Arc::new(AgentHost::new_session_with_handles(
         dir2.path().to_path_buf(),
-        PromptProfile::default(),
         s2,
         chat2,
         Arc::new(AtomicPermission::allow_all()),
@@ -6709,7 +6704,6 @@ async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attr
     let chat3 = ChatStateHandle::spawn(path3, "sys".into()).await.unwrap();
     let h3 = Arc::new(AgentHost::new_session_with_handles(
         dir3.path().to_path_buf(),
-        PromptProfile::default(),
         s3,
         chat3,
         Arc::new(AtomicPermission::allow_all()),
@@ -8917,7 +8911,6 @@ async fn interrupt_agent_releases_residency_pin_before_settle_and_rewind_error_r
     let (custom_sampler, _) = scripted_handle(vec![completed_text_response("ok")]);
     let custom_handle = AgentHost::new_session_with_handles(
         custom_dir.path().to_path_buf(),
-        PromptProfile::default(),
         custom_sampler,
         custom_chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -10196,7 +10189,6 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
         .unwrap();
     let handle_s = AgentHost::new_session_with_handles(
         dir_s.path().to_path_buf(),
-        PromptProfile::default(),
         samp_s,
         chat_s,
         Arc::new(AtomicPermission::allow_all()),
@@ -10245,7 +10237,6 @@ async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
         .unwrap();
     let handle_r = AgentHost::new_session_with_handles(
         dir_r.path().to_path_buf(),
-        PromptProfile::default(),
         samp_r,
         chat_r,
         Arc::new(AtomicPermission::allow_all()),
@@ -11578,7 +11569,6 @@ async fn custom_role_explicitly_disallowing_tool_call_never_re_adds_bridge_under
 
     let h1 = AgentHost::new_session_with_max_turns(
         root_dir.clone(),
-        PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -11651,7 +11641,6 @@ async fn custom_role_explicitly_disallowing_tool_call_never_re_adds_bridge_under
         });
     let h2 = AgentHost::new_session_with_max_turns(
         root_dir,
-        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path),
@@ -11741,7 +11730,6 @@ async fn non_delegating_unlisted_role_hides_coordination_tools_on_spawn_and_resu
         });
     let h1 = AgentHost::new_session_with_max_turns(
         root_dir.clone(),
-        PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -11798,7 +11786,6 @@ async fn non_delegating_unlisted_role_hides_coordination_tools_on_spawn_and_resu
         });
     let h2 = AgentHost::new_session_with_max_turns(
         root_dir,
-        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path),
@@ -11905,7 +11892,6 @@ async fn non_delegating_allowlist_role_listing_spawn_agent_strips_it_on_spawn_an
         });
     let h1 = AgentHost::new_session_with_max_turns(
         root_dir.clone(),
-        PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -11969,7 +11955,6 @@ async fn non_delegating_allowlist_role_listing_spawn_agent_strips_it_on_spawn_an
         });
     let h2 = AgentHost::new_session_with_max_turns(
         root_dir,
-        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path),
@@ -12044,8 +12029,6 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         )]),
         completed_text_response("done-a"),
     ]);
-    let mut acp_profile = PromptProfile::default();
-    acp_profile.interaction_mode = agent::InteractionMode::Acp;
     let refs_a: Arc<Mutex<HashMap<String, SessionRef>>> = Arc::new(Mutex::new(HashMap::new()));
     let refs_a_obs = Arc::clone(&refs_a);
     let wiring_a = SessionWiring::new(sampler_a.provider_scope.clone())
@@ -12072,7 +12055,6 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         });
     let h_acp = AgentHost::new_session_with_max_turns(
         root_dir_a,
-        acp_profile,
         sampler_a,
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -12189,7 +12171,6 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         });
     let h_int = AgentHost::new_session_with_max_turns(
         root_dir_b.clone(),
-        PromptProfile::default(),
         sampler_b.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -12225,8 +12206,6 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         )]),
         completed_text_response("done-headless"),
     ]);
-    let mut headless_profile = PromptProfile::default();
-    headless_profile.interaction_mode = agent::InteractionMode::Headless;
     let refs_b: Arc<Mutex<HashMap<String, SessionRef>>> = Arc::new(Mutex::new(HashMap::new()));
     let refs_b_obs = Arc::clone(&refs_b);
     let wiring_b2 = SessionWiring::new(sampler_b.provider_scope.clone())
@@ -12252,7 +12231,6 @@ async fn subagent_reload_and_headless_resume_preserve_interaction_mode_and_strip
         });
     let h_headless = AgentHost::new_session_with_max_turns(
         root_dir_b,
-        headless_profile,
         sampler_b,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path_b),
@@ -12529,7 +12507,6 @@ async fn markdown_custom_role_discovers_spawns_propagates_grandchild_max_turns_a
 
     let h1 = AgentHost::new_session_with_max_turns(
         root_dir.clone(),
-        PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -12648,7 +12625,6 @@ async fn markdown_custom_role_discovers_spawns_propagates_grandchild_max_turns_a
 
     let h2 = AgentHost::new_session_with_max_turns(
         root_dir,
-        PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path),
@@ -13768,7 +13744,6 @@ async fn nested_agents_md_uses_live_bridge() {
 
         let root_handle = AgentHost::new_session_with_max_turns(
             ws.clone(),
-            PromptProfile::default(),
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -14068,7 +14043,6 @@ async fn nested_agents_md_uses_live_bridge() {
 
         let root_handle = AgentHost::new_session_in_workspace(
             workspace,
-            PromptProfile::default(),
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -14349,7 +14323,6 @@ async fn full_role_uses_effective_fork_turns() {
 
     let h1 = AgentHost::new_session_with_max_turns(
         ws.clone(),
-        agent::PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -14606,7 +14579,6 @@ async fn full_role_uses_effective_fork_turns() {
         });
     let h2 = AgentHost::new_session_with_max_turns(
         ws.clone(),
-        agent::PromptProfile::default(),
         sampler_cfg.clone(),
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path.clone()),
@@ -14689,7 +14661,6 @@ async fn full_role_uses_effective_fork_turns() {
         .with_child_config_resolver(resolver);
     let h3 = AgentHost::new_session_with_max_turns(
         ws,
-        agent::PromptProfile::default(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path),

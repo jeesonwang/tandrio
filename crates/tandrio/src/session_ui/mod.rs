@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 
-use agent::PromptProfile;
 use sampler::SamplerConfig;
 use shell::{AgentHost, SessionWiring};
 use tokio::sync::mpsc;
@@ -116,20 +115,17 @@ pub struct SessionUiOptions {
 
 pub async fn run_session_ui_with_options(
     cwd: PathBuf,
-    definition: PromptProfile,
     sampler: SamplerConfig,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     options: SessionUiOptions,
 ) -> i32 {
-    run_session_ui_with_input_options(cwd, definition, sampler, permission, asks_rx, options, None)
-        .await
+    run_session_ui_with_input_options(cwd, sampler, permission, asks_rx, options, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_ui_with_input(
     cwd: PathBuf,
-    definition: PromptProfile,
     sampler: SamplerConfig,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
@@ -140,7 +136,6 @@ pub async fn run_session_ui_with_input(
 ) -> i32 {
     run_session_ui_with_input_options(
         cwd,
-        definition,
         sampler,
         permission,
         asks_rx,
@@ -166,7 +161,6 @@ pub async fn run_session_ui_with_input(
 
 pub async fn run_session_ui_with_input_options(
     cwd: PathBuf,
-    definition: PromptProfile,
     sampler: SamplerConfig,
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
@@ -193,7 +187,6 @@ pub async fn run_session_ui_with_input_options(
     route_memory.endpoint_inputs = endpoint_inputs;
     let handle = match AgentHost::new_session_with_max_turns(
         cwd,
-        definition.clone(),
         sampler.clone(),
         permission.scoped_for_session(),
         resume_path,
@@ -221,7 +214,6 @@ pub async fn run_session_ui_with_input_options(
         Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = host_session_factory(
         handle.cwd(),
-        definition.clone(),
         route_memory.clone(),
         permission.clone(),
         max_turns,
@@ -2042,7 +2034,6 @@ id = "gpt-5"
         let (permission, _asks) = InteractivePermission::pair();
         let factory = host_session_factory(
             cwd.clone(),
-            agent::PromptProfile::default(),
             memory.clone(),
             permission,
             None,
@@ -2168,7 +2159,6 @@ thinking_level_map = { low = "low", high = "high" }
         ])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             scripted,
             chat,
             Arc::new(AtomicPermission::deny_by_default()),
@@ -2527,7 +2517,10 @@ id = "gpt-5-mini"
         assert_eq!(overlay[5], ("follow-up".into(), "queue".into()));
         assert_eq!(overlay[6].1, "12K / 256K (compact 85%)");
         assert_eq!(overlay[9].1, "not a url https://api.example.com/v1");
-        assert_eq!(overlay[10], ("small model".into(), "main (fallback)".into()));
+        assert_eq!(
+            overlay[10],
+            ("small model".into(), "main (fallback)".into())
+        );
         let blob = overlay
             .iter()
             .map(|(_, value)| value.as_str())
@@ -2576,7 +2569,10 @@ id = "gpt-5-mini"
         assert!(defaulted[6].1.contains('—'), "{}", defaulted[6].1);
         assert_eq!(defaulted[8].1, "~/work");
         assert_eq!(defaulted[9].1, "api.example.com");
-        assert_eq!(defaulted[10], ("small model".into(), "ollama/qwen3:8b".into()));
+        assert_eq!(
+            defaulted[10],
+            ("small model".into(), "ollama/qwen3:8b".into())
+        );
         let blob: String = defaulted
             .iter()
             .flat_map(|(label, value)| [label.as_str(), value.as_str()])
@@ -2854,7 +2850,6 @@ id = "gpt-5-mini"
         let (permission, mut asks_rx) = InteractivePermission::pair();
         let mut handle = AgentHost::new_session_with_max_turns(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             unused_sampler_config(),
             permission.clone(),
             Some(resume),
@@ -2872,7 +2867,6 @@ id = "gpt-5-mini"
         let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
         let factory = host_session_factory(
             handle.cwd(),
-            PromptProfile::default(),
             route_memory,
             permission.clone(),
             None,
@@ -2942,7 +2936,6 @@ id = "gpt-5-mini"
         let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
         let factory = host_session_factory(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             route_memory,
             permission,
             None,
@@ -3026,7 +3019,6 @@ id = "gpt-5-mini"
         input_tx.send(InputEvent::Line("/clear".into())).unwrap();
         let ui = tokio::spawn(run_session_ui_with_input(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             unused_sampler_config(),
             permission,
             asks_rx,
@@ -3186,7 +3178,6 @@ id = "gpt-5-mini"
             let (permission, asks_rx) = InteractivePermission::pair();
             let handle = AgentHost::new_session_with_max_turns(
                 cwd.clone(),
-                PromptProfile::default(),
                 sampler.clone(),
                 permission.scoped_for_session(),
                 None,
@@ -3213,7 +3204,6 @@ id = "gpt-5-mini"
             let events = handle.subscribe().unwrap();
             let inner_factory = host_session_factory(
                 cwd,
-                PromptProfile::default(),
                 route_memory,
                 permission.clone(),
                 None,
@@ -3221,8 +3211,7 @@ id = "gpt-5-mini"
                 Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent)),
                 Vec::new(),
             );
-            let created_handles: Arc<Mutex<Vec<(Option<PathBuf>, bool, bool, bool)>>> =
-                Arc::new(Mutex::new(Vec::new()));
+            let created_handles = Arc::new(Mutex::new(Vec::new()));
             let created_log = Arc::clone(&created_handles);
             let spy_factory: SessionFactory = Arc::new(move |target| {
                 let inner = Arc::clone(&inner_factory);
@@ -3267,7 +3256,6 @@ id = "gpt-5-mini"
                     input_rx,
                     None,
                     None,
-                    PromptProfile::default(),
                     sampler,
                     wiring,
                     spy_factory,

@@ -779,7 +779,6 @@ async fn spawn_empty_config_host(cwd: PathBuf) -> shell::SessionHandle {
     let wiring = empty_config_wiring(&cwd);
     AgentHost::new_session_with_max_turns(
         cwd,
-        PromptProfile::default(),
         unused_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         Some(resume),
@@ -801,7 +800,6 @@ async fn empty_config_policy_survives_wiring_clone_used_by_clear() {
     let (new_handle, _events) = handle_clear(&handle, false, move || {
         AgentHost::new_session_with_max_turns(
             next_cwd,
-            PromptProfile::default(),
             unused_sampler_config(),
             Arc::new(AtomicPermission::allow_all()),
             Some(next_resume),
@@ -941,7 +939,6 @@ async fn empty_app_config_allows_bash_and_enforces_write_boundary() {
     ]);
     let handle = AgentHost::new_session_with_handles_and_max_turns(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),

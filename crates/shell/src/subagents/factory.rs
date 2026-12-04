@@ -2148,7 +2148,6 @@ mod tests {
             .unwrap();
         let parent = crate::AgentHost::new_session_with_handles(
             cwd.clone(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),

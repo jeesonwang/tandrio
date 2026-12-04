@@ -26,7 +26,6 @@ use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use agent::PromptProfile;
 use protocol::ProviderScope;
 use sampler::{derive_provider_scope, EndpointUpdate, SamplerConfig};
 use shell::{AgentHost, RouteSnapshot, SessionWiring, SmallModelRoute};
@@ -382,7 +381,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         resume_path,
     };
 
-    let mut profile = PromptProfile::default();
     let provider_scope =
         match derive_provider_scope(cfg.api, None, cfg.model.clone(), &cfg.base_url) {
             Ok(scope) => scope,
@@ -444,7 +442,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         let endpoint_inputs = config::ProcessEndpointInputs::from_startup(&cli, &env);
         return run_session_ui_with_options(
             cwd,
-            profile,
             sampler,
             permission,
             asks,
@@ -487,7 +484,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         sig.cancel();
     });
 
-    profile.interaction_mode = agent::InteractionMode::Headless;
     let updated_scope = wiring.tool_scope().without_tool("ask_user");
     let headless_wiring = wiring
         .with_interaction_mode(agent::InteractionMode::Headless)
@@ -496,7 +492,6 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
 
     match AgentHost::new_session_with_max_turns(
         cwd,
-        profile,
         sampler,
         permission,
         plan.resume_path,

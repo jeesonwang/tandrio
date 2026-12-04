@@ -113,7 +113,6 @@ async fn root(
         Duration::from_secs(5),
         AgentHost::new_session(
             cwd.to_path_buf(),
-            PromptProfile::default(),
             sampler_config,
             Arc::new(AtomicPermission::deny_by_default()),
             Some(parent_path),
@@ -1124,7 +1123,6 @@ can_background_bash = false
         Duration::from_secs(5),
         AgentHost::new_session(
             tmp.path().to_path_buf(),
-            PromptProfile::default(),
             sampler_config,
             perm,
             Some(parent_path.clone()),
@@ -1985,7 +1983,6 @@ fork_turns = "all"
             Duration::from_secs(10),
             AgentHost::new_session(
                 ws.clone(),
-                PromptProfile::default(),
                 sampler_cfg,
                 Arc::new(AtomicPermission::deny_by_default()),
                 None,
@@ -2264,7 +2261,6 @@ fork_turns = "all"
             Duration::from_secs(10),
             AgentHost::new_session(
                 ws,
-                PromptProfile::default(),
                 sampler_cfg,
                 Arc::new(AtomicPermission::deny_by_default()),
                 Some(state.root_session_path.clone()),
@@ -2533,7 +2529,6 @@ fork_turns = "all"
             Duration::from_secs(10),
             AgentHost::new_session(
                 ws.clone(),
-                PromptProfile::default(),
                 sampler_cfg,
                 Arc::new(AtomicPermission::deny_by_default()),
                 Some(state.root_session_path.clone()),
@@ -2592,8 +2587,7 @@ fork_turns = "all"
         let child_probes_guard = child_probes.lock().unwrap();
         assert_eq!(child_probes_guard.len(), ordered_paths.len());
 
-        let mut surfaces: Vec<(String, (String, String, Vec<String>))> =
-            vec![("root".to_string(), root_surface)];
+        let mut surfaces = vec![("root".to_string(), root_surface)];
         for (idx, path) in ordered_paths.iter().enumerate() {
             let case_name = path.strip_prefix("/root/").unwrap().to_string();
             let reqs = child_probes_guard[idx].2.captured_requests();

@@ -2357,7 +2357,6 @@ async fn clipboard_and_tool_share_session_image_store() {
     let (sampler, _probe) = sampler::scripted_handle(Vec::new());
     let handle = shell::AgentHost::new_session_with_handles(
         dir.path().to_path_buf(),
-        agent::PromptProfile::default(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::deny_by_default()),

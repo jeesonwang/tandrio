@@ -153,7 +153,6 @@ async fn lifecycle_shutdown_and_snapshot() {
     let (sampler, _) = scripted_handle(vec![completed("ok")]);
     let handle = AgentHost::new_session_with_handles_and_max_turns(
         cwd.clone(),
-        agent_definition(),
         sampler,
         chat,
         permission_handle,
@@ -285,7 +284,6 @@ async fn unsampleable_route_refuses_snapshot() {
     let (sampler, probe) = scripted_handle(vec![completed("ok")]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -336,7 +334,6 @@ async fn cleanup_error_is_returned() {
     let (sampler, _) = scripted_handle(vec![]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -372,7 +369,6 @@ async fn submit_races_shutdown_returns_no_false_receipt() {
     let (sampler, _) = scripted_handle(vec![]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -913,7 +909,6 @@ async fn scripted_session(
     }
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::deny_by_default()),
@@ -1166,7 +1161,6 @@ async fn child_slots_and_extensions_are_isolated() {
     let (sampler, _) = scripted_handle(vec![]);
     let parent = AgentHost::new_session_with_handles(
         cwd.clone(),
-        agent_definition(),
         sampler,
         chat,
         permission_handle.clone(),
@@ -1322,7 +1316,6 @@ async fn child_tools_are_not_blocked_by_parent_tool_lock() {
     let (sampler, _) = scripted_handle(vec![]);
     let parent = AgentHost::new_session_with_handles(
         cwd.clone(),
-        agent_definition(),
         sampler,
         chat,
         permission_handle.clone(),
@@ -1640,7 +1633,7 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
         config_dir: None,
     };
     let policy = marker_policy(cwd.join("writes"));
-    let definition = agent_definition();
+    let definition = agent::PromptProfile::default();
     let provider = ConfigRef {
         source: ConfigSourceRef::File { path: source },
         selector: "provider.main".into(),
@@ -1716,7 +1709,7 @@ fn plain_child_config(
         false,
         None,
     );
-    let definition = agent_definition();
+    let definition = agent::PromptProfile::default();
     let policy = SessionPolicy::default();
     let skills = SkillsConfig::default();
     let discovery_roots = DiscoveryRoots {
@@ -1848,10 +1841,6 @@ fn marker_policy(root: PathBuf) -> tools::SessionPolicy {
         bash_enforcement: tools::BashEnforcement::Unrestricted,
         sandbox_available: false,
     }
-}
-
-fn agent_definition() -> agent::PromptProfile {
-    agent::PromptProfile::default()
 }
 
 fn endpoint(
@@ -2198,7 +2187,6 @@ impl ParentFixture {
             .unwrap();
         let handle = Arc::new(AgentHost::new_session_with_handles_and_max_turns(
             cwd,
-            agent_definition(),
             sampler,
             chat.clone(),
             permission_handle.clone(),

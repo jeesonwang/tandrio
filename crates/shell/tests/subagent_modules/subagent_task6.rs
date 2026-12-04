@@ -579,7 +579,6 @@ async fn subagent_resume_loads_records() {
     .unwrap();
     let corrupt = AgentHost::new_session_with_max_turns(
         cwd.clone(),
-        super::agent_definition(),
         dummy_sampler("startup-model"),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(corrupt_path),
@@ -877,7 +876,6 @@ async fn subagent_resume_loads_records() {
     .with_fail_subagent_bind();
     let bind_handle = AgentHost::new_session_with_handles_and_max_turns(
         bind_dir.path().to_path_buf(),
-        super::agent_definition(),
         bind_sampler,
         bind_chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1474,7 +1472,6 @@ async fn open_root(
 ) -> SessionHandle {
     AgentHost::new_session_with_max_turns(
         cwd.to_path_buf(),
-        super::agent_definition(),
         dummy_sampler("startup-model"),
         permission,
         resume,
@@ -1766,7 +1763,7 @@ fn tool_call_response(id: &str, name: &str, arguments: &str) -> ScriptedResponse
 
 fn seed_config(cwd: &Path, origin: &Path, revision: &str) -> PersistedChildConfig {
     let route = plain_route("seed", "seed-model", false);
-    let definition = super::agent_definition();
+    let definition = agent::PromptProfile::default();
     let policy = tools::SessionPolicy::default();
     let role = shell::default_child_role();
     PersistedChildConfig {
@@ -1896,7 +1893,7 @@ impl ChildConfigResolver for SpecResolver {
             mcp_servers.insert(name.clone(), server);
         }
         let route = route_from_saved(&saved.route);
-        let definition = super::agent_definition();
+        let definition = agent::PromptProfile::default();
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             prompt_profile: definition,

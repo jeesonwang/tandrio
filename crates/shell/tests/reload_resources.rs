@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::{AgentRole, PromptProfile, RoleCatalog};
+use agent::{AgentRole, RoleCatalog};
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
@@ -440,7 +440,6 @@ async fn reload_agents_md_noop_when_unchanged_and_updates_system_on_edit() {
     let (sampler, _probe) = scripted_handle(vec![completed_text("compact summary")]);
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -515,7 +514,6 @@ async fn reload_agents_md_replaces_startup_seed_when_inlined_file_degrades_to_pa
     ]);
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -589,7 +587,6 @@ async fn reload_command_returns_busy_during_active_turn() {
     let (sampler, _probe) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -704,7 +701,6 @@ async fn reload_command_reloads_agents_md_skills_and_roles_together_while_keepin
         |_cfg: &ChildSessionConfig| scripted_handle(vec![completed_text("child ok")]).0;
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -816,7 +812,6 @@ async fn reload_command_reloads_agents_md_skills_and_roles_together_while_keepin
     let (s2, _) = scripted_handle(vec![]);
     let h_disabled = AgentHost::new_session(
         ws_disabled.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -874,7 +869,6 @@ async fn reload_write_failure_rolls_back_roles_and_system_together() {
         |_cfg: &ChildSessionConfig| scripted_handle(vec![completed_text("child")]).0;
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1015,7 +1009,6 @@ async fn agent_edit_startup_agents_md_refreshes_on_next_turn_boundary() {
     ]);
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1108,7 +1101,6 @@ async fn agent_edit_startup_agents_md_retains_dirty_flag_and_retries_after_parti
         WorkspaceIdentity::new("container".into(), ws.clone(), vec![repo.clone()]).unwrap();
     let handle = AgentHost::new_session_in_workspace(
         workspace,
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1201,7 +1193,6 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
     ]);
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1330,7 +1321,6 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
     ]);
     let h2 = AgentHost::new_session(
         ws2.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1457,7 +1447,6 @@ async fn agent_write_skill_md_retains_dirty_flag_and_retries_after_partial_read_
     let workspace = WorkspaceIdentity::new("container".into(), ws.clone(), vec![]).unwrap();
     let handle = AgentHost::new_session_in_workspace(
         workspace,
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1645,7 +1634,6 @@ async fn rewind_after_agents_or_skill_edit_restores_system_and_skill_catalog() {
 
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1783,7 +1771,6 @@ async fn reload_resources_role_only_edit_reports_only_roles_changed_and_skips_mi
     let workspace = WorkspaceIdentity::new("container".into(), ws.clone(), vec![]).unwrap();
     let handle = AgentHost::new_session_in_workspace(
         workspace,
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1833,7 +1820,6 @@ async fn reload_resources_discovers_parent_roles_after_git_init() {
     let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
     let handle = AgentHost::new_session(
         sub_ws,
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1876,11 +1862,8 @@ async fn reload_resources_discovers_parent_roles_and_skills_when_agents_md_disab
     );
 
     let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
-    let mut def = PromptProfile::default();
-    def.include_agents_md = false;
     let handle = AgentHost::new_session(
         sub_ws,
-        def,
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1890,6 +1873,7 @@ async fn reload_resources_discovers_parent_roles_and_skills_when_agents_md_disab
                 None,
                 Some(root.join("c-skills")),
             )
+            .with_agents_md(false)
             .with_sampler_override(sampler),
     )
     .await
@@ -1929,7 +1913,6 @@ async fn reload_local_with_none_user_dir_never_falls_back_to_host_user_agents() 
     let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1992,7 +1975,6 @@ async fn reload_commit_updates_system_roles_and_same_bridge_seed_and_failure_pre
     ]);
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,

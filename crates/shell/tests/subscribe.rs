@@ -5,7 +5,6 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, AuthScheme, ConversationResponse, ProviderScope};
 use sampler::derive_provider_scope;
@@ -39,7 +38,6 @@ async fn spawn_session(scripts: Vec<ScriptedResponse>) -> (SessionHandle, Script
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -225,7 +223,6 @@ async fn new_session_reports_resume_open_error() {
     let missing = std::env::temp_dir().join("tandrio-no-such-session.jsonl");
     let err = AgentHost::new_session(
         std::env::temp_dir(),
-        PromptProfile::default(),
         SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),

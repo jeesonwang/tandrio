@@ -157,7 +157,10 @@ impl TandrioSessionFactory {
                 model: configured.model_id.clone(),
             };
         };
-        if context.providers.overrides.contains_key(&projected.route_name)
+        if context
+            .providers
+            .overrides
+            .contains_key(&projected.route_name)
             && context
                 .providers
                 .models
@@ -428,15 +431,12 @@ impl SessionFactory for TandrioSessionFactory {
         wiring = wiring.with_child_turn_admission(move |scope| catalog.check_turn(scope));
         let disabled = bindings.catalog.clone();
         wiring = wiring.with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
-        let mut profile = agent::PromptProfile::default();
-        profile.interaction_mode = agent::InteractionMode::Acp;
         wiring = wiring
             .with_interaction_mode(agent::InteractionMode::Acp)
             .with_permission_mode(self.permission_mode);
         let max_turns = start.max_turns.or(self.max_turns);
         let handle = AgentHost::new_session_in_workspace(
             bindings.workspace.clone(),
-            profile,
             scope,
             bindings.permission,
             start.resume_path,
@@ -1617,7 +1617,6 @@ model = "alt-small"
             ))
             .with_disabled_providers(move |visit| disabled_ref.inspect_disabled(visit))
             .with_permission_mode(PermissionMode::Auto);
-        let definition = agent::PromptProfile::default();
         let handle = AgentHost::new_session_in_workspace(
             protocol::WorkspaceIdentity::new(
                 "native".into(),
@@ -1625,7 +1624,6 @@ model = "alt-small"
                 vec![],
             )
             .unwrap(),
-            definition,
             scope,
             Arc::new(AtomicPermission::deny_by_default()),
             None,
@@ -1953,7 +1951,6 @@ model = "qwen3:8b"
             ))
             .with_disabled_providers(move |visit| cat_pre.inspect_disabled(visit))
             .with_permission_mode(PermissionMode::Auto);
-        let def_pre = agent::PromptProfile::default();
         let handle_pre = AgentHost::new_session_in_workspace(
             protocol::WorkspaceIdentity::new(
                 "native".into(),
@@ -1961,7 +1958,6 @@ model = "qwen3:8b"
                 vec![],
             )
             .unwrap(),
-            def_pre,
             scope_pre,
             Arc::new(AtomicPermission::deny_by_default()),
             None,
@@ -2141,7 +2137,6 @@ model = "qwen3:8b"
             ))
             .with_disabled_providers(move |visit| cat_post.inspect_disabled(visit))
             .with_permission_mode(PermissionMode::Auto);
-        let def_post = agent::PromptProfile::default();
         let handle_post = AgentHost::new_session_in_workspace(
             protocol::WorkspaceIdentity::new(
                 "native".into(),
@@ -2149,7 +2144,6 @@ model = "qwen3:8b"
                 vec![],
             )
             .unwrap(),
-            def_post,
             scope_post,
             Arc::new(AtomicPermission::deny_by_default()),
             None,

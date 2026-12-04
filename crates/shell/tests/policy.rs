@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::PromptProfile;
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall};
@@ -87,7 +86,6 @@ async fn spawn_policy_session(
     let (sampler, _) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles_and_max_turns(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat.clone(),
         permission,
@@ -486,7 +484,6 @@ async fn write_file_use_time_guard_catches_symlink_swap() {
     ]);
     let handle = AgentHost::new_session_with_handles_and_max_turns(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat.clone(),
         permission.clone(),

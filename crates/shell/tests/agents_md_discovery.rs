@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use protocol::{
     encode_chat_completions, ApiBackend, ConversationItem, ConversationRequest,
@@ -138,14 +137,8 @@ async fn spawn_in_with_permission(
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(scripts);
-    let handle = AgentHost::new_session_with_handles(
-        cwd,
-        PromptProfile::default(),
-        sampler,
-        chat.clone(),
-        permission,
-        test_wiring(),
-    );
+    let handle =
+        AgentHost::new_session_with_handles(cwd, sampler, chat.clone(), permission, test_wiring());
     (handle, chat)
 }
 
@@ -533,19 +526,17 @@ async fn disabled_agents_md_omits_section_skips_seeding_and_suppresses_runtime_r
         ),
         completed_text("done"),
     ]);
-    let mut def = PromptProfile::default();
-    def.include_agents_md = false;
     let wiring = test_wiring()
         .with_storage(chat::SessionStorageLayout {
             root: root.join("sessions"),
         })
         .with_skill_roots(None, None, None)
+        .with_agents_md(false)
         .with_subagents(false)
         .with_sampler_override(sampler);
 
     let handle = AgentHost::new_session(
         ws.clone(),
-        def,
         sampler::SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),
@@ -657,7 +648,6 @@ async fn overflow_startup_agents_md_paths_are_seeded_and_never_re_reminded() {
 
     let handle = AgentHost::new_session(
         sub.clone(),
-        PromptProfile::default(),
         sampler::SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),
@@ -773,7 +763,6 @@ async fn empty_local_scan_seeds_empty_startup_set_and_discovers_nested_once() {
 
     let handle = AgentHost::new_session(
         ws.clone(),
-        PromptProfile::default(),
         sampler::SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),

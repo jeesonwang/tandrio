@@ -9064,7 +9064,6 @@ mod tests {
             ])]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -9191,7 +9190,6 @@ mod tests {
             ])]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -9412,7 +9410,6 @@ mod tests {
         chat.push_item(question).await.unwrap();
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -9541,7 +9538,6 @@ mod tests {
             ])]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),
@@ -9730,7 +9726,6 @@ mod tests {
             ])]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            agent::PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(tools::AtomicPermission::allow_all()),

@@ -2621,7 +2621,9 @@ async fn stage1_401_with_stalled_body_never_escalates_to_stage2() {
     let main_server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse(r#"{"verdict":"allow"}"#)))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(chat_sse(r#"{"verdict":"allow"}"#)),
+        )
         .expect(0)
         .mount(&main_server)
         .await;
@@ -2678,7 +2680,9 @@ async fn stage1_401_with_stalled_body_never_escalates_to_stage2() {
             stage: ClassifierStage::Small,
             ..
         } => {}
-        other => panic!("expected Stage 1 unavailable Block without Stage 2 escalation, got {other:?}"),
+        other => {
+            panic!("expected Stage 1 unavailable Block without Stage 2 escalation, got {other:?}")
+        }
     }
     assert!(
         main_server.received_requests().await.unwrap().is_empty(),
@@ -2909,21 +2913,24 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
             options: &AuxCallOptions,
             _cancel: &CancellationToken,
         ) -> Result<ConversationResponse, AuxLlmError> {
-            self.calls.lock().unwrap().push((
-                route.route_name.clone(),
-                options.clone(),
-                request,
-            ));
+            self.calls
+                .lock()
+                .unwrap()
+                .push((route.route_name.clone(), options.clone(), request));
             if let Some(cb) = self.on_call.lock().unwrap().as_mut() {
                 cb();
             }
-            self.next_results.lock().unwrap().pop_front().unwrap_or_else(|| {
-                Ok(ConversationResponse {
-                    items: vec![ConversationItem::assistant("simple", vec![])],
-                    usage: None,
-                    stop_reason: Some(protocol::StopReason::Stop),
+            self.next_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Ok(ConversationResponse {
+                        items: vec![ConversationItem::assistant("simple", vec![])],
+                        usage: None,
+                        stop_reason: Some(protocol::StopReason::Stop),
+                    })
                 })
-            })
         }
     }
 
@@ -3042,7 +3049,11 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
     )
     .await;
     let calls_low = client_low.calls.lock().unwrap();
-    assert_eq!(calls_low.len(), 1, "disabled mid-flight Stage 1 must NOT escalate to Stage 2");
+    assert_eq!(
+        calls_low.len(),
+        1,
+        "disabled mid-flight Stage 1 must NOT escalate to Stage 2"
+    );
     assert!(calls_low[0].1.max_output_tokens >= 512);
     assert!(matches!(
         verdict,
@@ -3071,13 +3082,17 @@ async fn nested_attached_file_close_tag_catalog_sync_user_caps_and_long_turn_tit
             _cancel: &CancellationToken,
         ) -> Result<ConversationResponse, AuxLlmError> {
             self.calls.lock().unwrap().push(request);
-            self.next_results.lock().unwrap().pop_front().unwrap_or_else(|| {
-                Ok(ConversationResponse {
-                    items: vec![ConversationItem::assistant("Rust Pinning Guide", vec![])],
-                    usage: None,
-                    stop_reason: Some(protocol::StopReason::Stop),
+            self.next_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Ok(ConversationResponse {
+                        items: vec![ConversationItem::assistant("Rust Pinning Guide", vec![])],
+                        usage: None,
+                        stop_reason: Some(protocol::StopReason::Stop),
+                    })
                 })
-            })
         }
     }
 
@@ -3209,7 +3224,10 @@ async fn nested_attached_file_close_tag_catalog_sync_user_caps_and_long_turn_tit
         Some("Explain Rust pinning guarantees"),
     )];
     for step in 0..25 {
-        long_turn.push(ConversationItem::assistant(format!("step {step} ok"), vec![]));
+        long_turn.push(ConversationItem::assistant(
+            format!("step {step} ok"),
+            vec![],
+        ));
     }
     let generated = generate_session_title(&title_router, &long_turn, &CancellationToken::new())
         .await

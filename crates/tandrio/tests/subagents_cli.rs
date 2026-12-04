@@ -141,7 +141,6 @@ async fn open_parent(dir: &Path, wiring: shell::SessionWiring) -> SessionHandle 
     let sampler = shell::sampler_config_from_route(&route(), 85).expect("sampler");
     AgentHost::new_session_with_max_turns(
         dir.to_path_buf(),
-        agent::PromptProfile::default(),
         sampler,
         Arc::new(AtomicPermission::deny_by_default()),
         Some(path),
@@ -693,7 +692,6 @@ async fn headless_unconfirmed_grandchild_cleanup_prints_path_to_stderr_and_exits
     let sampler = shell::sampler_config_from_route(&route(), 85).expect("sampler");
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        agent::PromptProfile::default(),
         sampler,
         Arc::new(HeadlessPermission::new(true)),
         Some(root_path),

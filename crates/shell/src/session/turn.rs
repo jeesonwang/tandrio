@@ -2761,7 +2761,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use agent::PromptProfile;
     use chat::ChatStateHandle;
     use protocol::{
         ApiBackend, AssistantItem, BackendToolCallItem, ConversationItem, ConversationResponse,
@@ -2853,7 +2852,6 @@ mod tests {
             }]);
             let handle = AgentHost::new_session_with_handles(
                 dir.path().to_path_buf(),
-                PromptProfile::default(),
                 sampler,
                 chat.clone(),
                 Arc::new(AtomicPermission::deny_by_default()),
@@ -2942,7 +2940,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![completed_text("hi")]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat,
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3008,7 +3005,6 @@ mod tests {
         ])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3069,7 +3065,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![reasoning.clone()])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3117,7 +3112,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![backend.clone()])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3160,7 +3154,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3211,7 +3204,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![small, oversized])]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3282,7 +3274,6 @@ mod tests {
         ]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3350,7 +3341,6 @@ mod tests {
         ]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3433,7 +3423,6 @@ mod tests {
             );
             let handle = AgentHost::new_session_with_handles(
                 dir.path().to_path_buf(),
-                PromptProfile::default(),
                 sampler,
                 chat.clone(),
                 Arc::new(AtomicPermission::deny_by_default()),
@@ -3511,7 +3500,6 @@ mod tests {
         ]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3577,7 +3565,6 @@ mod tests {
         let (sampler, probe) = scripted_handle(vec![completed_text("ok"), completed_text("next")]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3683,7 +3670,6 @@ mod tests {
         let (sampler, probe) = scripted_handle(vec![completed_text("ok")]);
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),

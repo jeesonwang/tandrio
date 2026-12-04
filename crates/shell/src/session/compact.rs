@@ -2620,7 +2620,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use agent::PromptProfile;
     use chat::{ChatStateHandle, CONTINUATION_PREFIX};
     use protocol::{
         ApiBackend, AssistantItem, AuthScheme, ConversationItem, ConversationResponse,
@@ -3489,7 +3488,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3522,7 +3520,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3564,7 +3561,6 @@ mod tests {
         let (sampler, probe) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3600,7 +3596,6 @@ mod tests {
         let (sampler, probe) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             injected.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3718,7 +3713,6 @@ mod tests {
         let (sampler, probe) = scripted_handle((0..9).map(|_| completed_text("ok")).collect());
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3795,7 +3789,6 @@ mod tests {
         );
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3853,7 +3846,6 @@ mod tests {
         let (sampler, probe) = scripted_handle(scripts);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3919,7 +3911,6 @@ mod tests {
             scripted_handle_with_limits(vec![completed_text("after fail")], 64, 8);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3962,7 +3953,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -4077,7 +4067,6 @@ mod tests {
         .with_active_route(route);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -4189,7 +4178,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -4300,7 +4288,6 @@ mod tests {
         }]);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -4405,7 +4392,6 @@ mod tests {
         let (sampler, _probe) = scripted_handle(scripts);
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::deny_by_default()),
@@ -4541,7 +4527,6 @@ mod tests {
         ]);
         let handle = crate::AgentHost::new_session_with_handles(
             root.clone(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::allow_all()),
@@ -4624,7 +4609,6 @@ mod tests {
         ]);
         let h1 = crate::AgentHost::new_session_with_handles(
             root.clone(),
-            PromptProfile::default(),
             sampler1,
             chat1.clone(),
             Arc::new(AtomicPermission::allow_all()),
@@ -4675,7 +4659,6 @@ mod tests {
         ]);
         let h2 = crate::AgentHost::new_session_with_handles(
             root.clone(),
-            PromptProfile::default(),
             sampler2,
             chat2.clone(),
             Arc::new(AtomicPermission::allow_all()),
@@ -4761,7 +4744,6 @@ mod tests {
         ]);
         let handle = crate::AgentHost::new_session_with_handles(
             root.clone(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::allow_all()),
@@ -4860,7 +4842,6 @@ mod tests {
         let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
         let handle = crate::AgentHost::new_session_with_handles(
             root.clone(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::allow_all()),
@@ -4946,7 +4927,6 @@ mod tests {
         std::fs::write(discovered_dirs[69].join("code.rs"), "fn tail() {}\n").unwrap();
         let handle = crate::AgentHost::new_session_with_handles(
             root.clone(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::allow_all()),

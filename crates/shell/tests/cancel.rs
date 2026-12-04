@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplerHandle, SamplingEvent, ScriptedResponse};
@@ -160,7 +159,6 @@ async fn spawn_session_with_chat(
 ) -> Spawned {
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat.clone(),
         permission,

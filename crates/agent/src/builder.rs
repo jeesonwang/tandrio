@@ -4,7 +4,7 @@ use std::path::Path;
 use chrono::NaiveDate;
 use tools::{BackendShell, ToolBridge};
 
-use crate::config::{PromptAudience, PromptProfile};
+use crate::config::{PromptAudience, PromptProfile, DEFAULT_MVP_PROMPT_TOOLS};
 use crate::prompt::{
     collect_agents_md, render_environment_context_with_shell,
     render_remote_environment_context_with_shell,
@@ -93,6 +93,15 @@ impl<'a> PromptCompiler<'a> {
                 caps.can_background_bash = caps.can_background_bash
                     && tools.can_background_bash()
                     && caps.registered_tools.contains("bash");
+            } else {
+                // The default MVP bridge exposes its tools eagerly and supports background Bash.
+                caps.registered_tools.retain(|name| {
+                    let name = name.as_str();
+                    DEFAULT_MVP_PROMPT_TOOLS.contains(&name)
+                        || matches!(name, "ask_user" | "tool_search" | "tool_call")
+                });
+                caps.deferred_tools.clear();
+                caps.can_background_bash &= caps.registered_tools.contains("bash");
             }
             caps
         });

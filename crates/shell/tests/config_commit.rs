@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, RouteItem,
@@ -95,7 +94,6 @@ async fn spawn_kit(scripts: Vec<ScriptedResponse>) -> Kit {
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::deny_by_default()),
@@ -559,7 +557,6 @@ async fn paused_configuration_writer_does_not_block_cancel_control() {
     let (sampler, _) = scripted_handle(vec![]);
     let handle = AgentHost::new_session_with_handles(
         dir.path().into(),
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -620,7 +617,6 @@ async fn durable_permission_and_threshold_restore_on_new_actor() {
     let (sampler, _) = scripted_handle(vec![]);
     let resumed = AgentHost::new_session_with_handles(
         dir.path().into(),
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -738,7 +734,6 @@ async fn config_arriving_during_writer_pause_precedes_next_queued_worker() {
     ]);
     let handle = AgentHost::new_session_with_handles(
         dir.path().into(),
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -903,7 +898,6 @@ async fn config_notification_is_funded_before_the_permission_side_effect() {
     let (sampler, _) = scripted_handle(vec![]);
     let handle = AgentHost::new_session_with_handles(
         dir.path().to_owned(),
-        PromptProfile::default(),
         sampler,
         chat,
         permission.clone(),

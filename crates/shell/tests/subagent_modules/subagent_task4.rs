@@ -26,8 +26,7 @@ use tools::{
 };
 
 use super::{
-    agent_definition, completed, has_subagent_taint, scripted_session, summary_event, wait_until,
-    ParentFixture,
+    completed, has_subagent_taint, scripted_session, summary_event, wait_until, ParentFixture,
 };
 
 const QUEUE_PREFIX: &str = "The parent agent queued a follow-up task:";
@@ -1492,7 +1491,6 @@ async fn compact_session(
     ));
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        agent_definition(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::deny_by_default()),

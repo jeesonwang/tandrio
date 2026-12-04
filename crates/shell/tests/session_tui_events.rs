@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, ConversationResponse, ProviderScope, TokenUsage, UsageCompleteness};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
@@ -45,7 +44,6 @@ async fn spawn_session(scripts: Vec<ScriptedResponse>) -> SessionHandle {
     let (sampler, _) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -69,7 +67,6 @@ async fn spawn_resumed_session(path: std::path::PathBuf) -> SessionHandle {
     let (sampler, _) = scripted_handle(vec![]);
     AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),

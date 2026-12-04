@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::PromptProfile;
 use chat::client_insert_fault::InsertPoint;
 use chat::{ChatStateHandle, ClientContentStore};
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
@@ -58,7 +57,6 @@ async fn spawn_session(
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -195,7 +193,6 @@ async fn accepted_only_after_durable_user() {
         .unwrap();
     let resumed = AgentHost::new_session_with_handles(
         _dir.path().to_path_buf(),
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -811,7 +808,6 @@ async fn prompt_v1_request_surface() {
         let date_before = chrono::Local::now().date_naive();
         let handle = AgentHost::new_session(
             ws.clone(),
-            PromptProfile::default(),
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -867,14 +863,19 @@ async fn prompt_v1_request_surface() {
         let root_extract = extract_request_surface(&root_reqs[0]);
         assert_eq!(root_extract.user_tasks, vec!["root task interactive"]);
 
-        let captured_children = child_probes.lock().unwrap();
-        assert_eq!(captured_children.len(), 2);
-        assert_eq!(captured_children[0].0, "full_none");
-        assert_eq!(captured_children[0].1, ForkTurns::None);
-        assert_eq!(captured_children[1].0, "full_all");
-        assert_eq!(captured_children[1].1, ForkTurns::All);
+        let (none_reqs, all_reqs) = {
+            let captured_children = child_probes.lock().unwrap();
+            assert_eq!(captured_children.len(), 2);
+            assert_eq!(captured_children[0].0, "full_none");
+            assert_eq!(captured_children[0].1, ForkTurns::None);
+            assert_eq!(captured_children[1].0, "full_all");
+            assert_eq!(captured_children[1].1, ForkTurns::All);
+            (
+                captured_children[0].2.captured_requests(),
+                captured_children[1].2.captured_requests(),
+            )
+        };
 
-        let none_reqs = captured_children[0].2.captured_requests();
         let none_extract = extract_request_surface(&none_reqs[0]);
         assert!(
             none_extract.user_tasks.is_empty(),
@@ -886,7 +887,6 @@ async fn prompt_v1_request_surface() {
             ConversationItem::AgentMessage(msg) if msg.body == "run none child task"
         )));
 
-        let all_reqs = captured_children[1].2.captured_requests();
         let all_extract = extract_request_surface(&all_reqs[0]);
         assert_eq!(
             all_extract.user_tasks,
@@ -952,9 +952,6 @@ async fn prompt_v1_request_surface() {
     {
         let ws = base.join("ws_headless");
         std::fs::create_dir_all(&ws).unwrap();
-        let mut def = PromptProfile::default();
-        def.interaction_mode = InteractionMode::Headless;
-        def.include_agents_md = false;
 
         let route = test_route("a-model");
         let sampler_cfg = test_sampler_config("a-model");
@@ -972,6 +969,7 @@ async fn prompt_v1_request_surface() {
             )
             .with_subagents(false)
             .with_interaction_mode(InteractionMode::Headless)
+            .with_agents_md(false)
             .with_tools_config(
                 ToolsConfig::default()
                     .with_mode(ToolsLoadMode::Catalog)
@@ -982,7 +980,6 @@ async fn prompt_v1_request_surface() {
         let date_before = chrono::Local::now().date_naive();
         let handle = AgentHost::new_session(
             ws.clone(),
-            def,
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -1019,8 +1016,6 @@ async fn prompt_v1_request_surface() {
     {
         let ws = base.join("ws_acp");
         std::fs::create_dir_all(&ws).unwrap();
-        let mut def = PromptProfile::default();
-        def.interaction_mode = InteractionMode::Acp;
 
         let route = test_route("a-model");
         let sampler_cfg = test_sampler_config("a-model");
@@ -1043,7 +1038,6 @@ async fn prompt_v1_request_surface() {
         let date_before = chrono::Local::now().date_naive();
         let handle = AgentHost::new_session(
             ws.clone(),
-            def,
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,
@@ -1106,7 +1100,6 @@ async fn prompt_v1_request_surface() {
         let date_before = chrono::Local::now().date_naive();
         let handle = AgentHost::new_session_in_workspace(
             workspace,
-            PromptProfile::default(),
             sampler_cfg,
             Arc::new(AtomicPermission::allow_all()),
             None,

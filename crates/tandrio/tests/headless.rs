@@ -4,7 +4,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use clap::Parser;
 use protocol::{ConversationResponse, ProviderScope, ToolCall};
@@ -68,14 +67,8 @@ async fn spawn_headless(
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(scripts);
-    let handle = AgentHost::new_session_with_handles(
-        cwd.clone(),
-        PromptProfile::default(),
-        sampler,
-        chat,
-        permission,
-        test_wiring(),
-    );
+    let handle =
+        AgentHost::new_session_with_handles(cwd.clone(), sampler, chat, permission, test_wiring());
     (handle, cwd)
 }
 
@@ -187,7 +180,6 @@ async fn session_creation_error_is_exit_2_without_sending_prompt() {
     let missing = cwd.join("missing.jsonl");
     let started = AgentHost::new_session(
         cwd,
-        PromptProfile::default(),
         SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
             api_key: Some("k".into()),
@@ -264,7 +256,6 @@ async fn interrupt_sends_cancel_and_exits_1() {
     let (sampler, probe) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
     let handle = AgentHost::new_session_with_handles(
         cwd(),
-        PromptProfile::default(),
         sampler,
         ChatStateHandle::spawn(tempfile_path(), "sys".into())
             .await
@@ -525,7 +516,6 @@ async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout()
     ]);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(HeadlessPermission::new(true)),
@@ -630,8 +620,6 @@ async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_ex
 async fn headless_mode_omits_ask_user_and_instructs_non_interactive() {
     let cwd = cwd();
     let (sampler, probe) = scripted_handle(vec![completed_text("headless-ok")]);
-    let mut def = PromptProfile::default();
-    def.interaction_mode = agent::InteractionMode::Headless;
     // Intentionally leave ToolScope::All on wiring to verify defensive stripping in AgentHost.
     let provider_scope = derive_provider_scope(
         ApiBackend::ChatCompletions,
@@ -672,7 +660,6 @@ async fn headless_mode_omits_ask_user_and_instructs_non_interactive() {
         .with_background_task_auto_wake(false);
     let handle = AgentHost::new_session_with_max_turns(
         cwd,
-        def,
         sampler_cfg,
         Arc::new(HeadlessPermission::new(true)),
         None,

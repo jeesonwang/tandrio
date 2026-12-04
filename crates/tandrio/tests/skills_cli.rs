@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use clap::Parser;
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
@@ -63,7 +62,6 @@ async fn spawn_host(
         .unwrap();
     AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(HeadlessPermission::new(false)),
@@ -385,7 +383,6 @@ async fn reload_busy_while_turn_running() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(HeadlessPermission::new(false)),
@@ -476,7 +473,6 @@ async fn set_skill_enabled_busy_during_turn() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(HeadlessPermission::new(false)),

@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent::PromptProfile;
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
@@ -206,14 +205,7 @@ fn spawn_session(
     ))
     .with_mcp_servers(mcp_servers)
     .with_tools_config(tools_config);
-    AgentHost::new_session_with_handles(
-        cwd,
-        PromptProfile::default(),
-        sampler,
-        chat,
-        permission,
-        wiring,
-    )
+    AgentHost::new_session_with_handles(cwd, sampler, chat, permission, wiring)
 }
 
 fn request_tool_names(req: &ConversationRequest) -> BTreeSet<String> {
@@ -1035,7 +1027,6 @@ async fn eager_hiding_spawn_agent_preserves_role_and_model_catalogs_in_session()
     .with_tools_config(cfg);
     let handle = AgentHost::new_session(
         cwd.clone(),
-        PromptProfile::default(),
         sampler_config,
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -1126,7 +1117,6 @@ async fn explorer_role_uses_bridge_under_eager_and_keeps_read_only_scope() {
         .with_tools_config(cfg);
         let handle = AgentHost::new_session_with_handles(
             cwd.clone(),
-            PromptProfile::default(),
             sampler,
             chat.clone(),
             Arc::new(AtomicPermission::allow_all()),

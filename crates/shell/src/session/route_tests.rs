@@ -3,7 +3,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ImageRef, ProviderScope,
@@ -102,7 +101,6 @@ async fn spawn_kit(scripts: Vec<ScriptedResponse>) -> Kit {
     let watch = sampler.clone();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::deny_by_default()),
@@ -453,7 +451,6 @@ async fn session_route_compensating_append_failure_skips_submit() {
     let watch = sampler.clone();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -534,7 +531,6 @@ async fn session_route_blocked_same_route_realigns_sampling() {
     let watch = sampler.clone();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -902,7 +898,6 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
     let watch = sampler.clone();
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -956,7 +951,6 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
     drop(missing);
     let resumed = AgentHost::new_session_with_max_turns(
         cwd.clone(),
-        PromptProfile::default(),
         crate::sampler_config_from_route(&startup, 85).unwrap(),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(missing_path),
@@ -987,7 +981,6 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
     drop(catalogued);
     let resumed_catalog = AgentHost::new_session_with_max_turns(
         cwd.clone(),
-        PromptProfile::default(),
         crate::sampler_config_from_route(&startup, 85).unwrap(),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(catalogued_path),
@@ -1017,7 +1010,6 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
     drop(recorded_beta);
     let resumed_beta = AgentHost::new_session_with_max_turns(
         cwd,
-        PromptProfile::default(),
         crate::sampler_config_from_route(&startup, 85).unwrap(),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(beta_path),
@@ -1075,7 +1067,6 @@ async fn session_route_effort_publishes_live_thinking() {
     let (sampler, _) = scripted_handle(vec![]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1141,7 +1132,6 @@ async fn session_route_failed_rewind_bind_does_not_publish_live() {
     let (sampler, probe) = scripted_handle(vec![completed("ok")]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1196,7 +1186,6 @@ async fn session_route_effort_align_clears_sampling_blocked() {
     let (sampler, probe) = scripted_handle(vec![completed("after-effort")]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1688,7 +1677,6 @@ async fn session_route_blocked_queue_completes_both_without_sampling() {
     let (sampler, probe) = scripted_handle(vec![completed("should-not-run")]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1854,7 +1842,6 @@ async fn session_route_same_model_applies_changed_endpoint() {
     let watch = sampler.clone();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1941,7 +1928,6 @@ async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
         scripted_handle(vec![completed("one"), completed("two"), completed("three")]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
@@ -2079,11 +2065,10 @@ async fn route_reconciliation_preserves_window_when_chat_snapshot_is_rejected() 
     });
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default().with_agents_md(false),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::deny_by_default()),
-        wiring,
+        wiring.with_agents_md(false),
     );
     let exit = handle.actor_exit_probe();
     let commands = handle.command_sender();
@@ -2244,11 +2229,10 @@ async fn route_notification_conflict_requires_route_retry() {
     .with_delivery_policy(policy.clone());
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default().with_agents_md(false),
         sampler.clone(),
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
-        wiring,
+        wiring.with_agents_md(false),
     );
     let mut events = handle.subscribe().unwrap();
     let observed = timeout(Duration::from_secs(8), async {
@@ -2431,11 +2415,10 @@ async fn observe_route_usage_admission(cancel_on_usage: bool) {
     });
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default().with_agents_md(false),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
-        wiring,
+        wiring.with_agents_md(false),
     );
     let exit = handle.actor_exit_probe();
     let commands = handle.command_sender();
@@ -2658,11 +2641,10 @@ async fn route_switch_with_full_reliable_outbox_reports_fresh_usage() {
     });
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default().with_agents_md(false),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
-        wiring,
+        wiring.with_agents_md(false),
     );
     let exit = handle.actor_exit_probe();
     let commands = handle.command_sender();
@@ -2840,11 +2822,10 @@ async fn unaligned_first_window_remains_ordinary() {
     });
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default().with_agents_md(false),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),
-        wiring,
+        wiring.with_agents_md(false),
     );
     let mut events = handle.subscribe().unwrap();
     handle.config_snapshot().await.expect("startup completed");
@@ -2914,11 +2895,10 @@ async fn assert_route_switch_emits_current_usage(target_window: u64, with_live_s
     let watch = sampler.clone();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default().with_agents_md(false),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::deny_by_default()),
-        wiring,
+        wiring.with_agents_md(false),
     );
     let mut events = handle.subscribe().unwrap();
     // The actor publishes its startup events before handling mailbox requests.
@@ -3021,7 +3001,6 @@ async fn discovered_windows_patch_live_slot_without_resetting_on_reselect() {
     let watch = sampler.clone();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::deny_by_default()),

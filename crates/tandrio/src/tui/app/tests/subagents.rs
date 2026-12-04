@@ -2116,7 +2116,6 @@ async fn open_parent(
     let sampler = shell::sampler_config_from_route(&route(), 85).expect("sampler");
     AgentHost::new_session_with_max_turns(
         dir.to_path_buf(),
-        agent::PromptProfile::default(),
         sampler,
         Arc::new(tools::AtomicPermission::deny_by_default()),
         Some(path),
@@ -2184,7 +2183,6 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     .with_sampler_override(parent_sampler);
     let seeded = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        agent::PromptProfile::default(),
         sampler,
         Arc::new(tools::AtomicPermission::deny_by_default()),
         Some(path),
@@ -2547,7 +2545,6 @@ async fn subagent_transcript_replays_file() {
     .with_sampler_override(parent_sampler);
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
-        agent::PromptProfile::default(),
         sampler,
         Arc::new(tools::AtomicPermission::deny_by_default()),
         Some(path),

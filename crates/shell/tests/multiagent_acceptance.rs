@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::{AgentRole, PromptProfile, RoleCatalog};
+use agent::{AgentRole, RoleCatalog};
 use async_trait::async_trait;
 use chat::persist_fault::fail_remove_for;
 use chat::rewind::{load_points, rewind_points_path, CheckpointTaint};
@@ -268,10 +268,6 @@ fn marker_policy(root: PathBuf) -> SessionPolicy {
         bash_enforcement: BashEnforcement::Unrestricted,
         sandbox_available: false,
     }
-}
-
-fn agent_def() -> PromptProfile {
-    PromptProfile::default()
 }
 
 async fn prompt_outcome(handle: &SessionHandle, prompt_id: &str, text: &str) -> TurnOutcome {
@@ -593,10 +589,7 @@ impl ChildConfigResolver for ConfigurableResolver {
         if routes.is_empty() {
             routes.push(route.clone());
         }
-        let prompt_profile = saved
-            .definition
-            .to_prompt_profile()
-            .unwrap_or_else(|_| agent_def());
+        let prompt_profile = saved.definition.to_prompt_profile().unwrap_or_default();
         let policy = saved
             .policy
             .to_policy()
@@ -953,7 +946,6 @@ impl HostFixture {
         let wiring = wiring_fn(base_wiring, &cwd);
         let root_handle = Arc::new(AgentHost::new_session_with_handles(
             cwd.clone(),
-            agent_def(),
             root_sampler,
             root_chat.clone(),
             permission,
@@ -1065,7 +1057,6 @@ impl GatedTreeFixture {
 
         let root_handle = Arc::new(AgentHost::new_session_with_handles_and_max_turns(
             cwd.clone(),
-            agent_def(),
             root_sampler,
             root_chat,
             Arc::clone(&permission),
@@ -5619,7 +5610,6 @@ async fn s9_09_persistence_and_lazy_reload() {
     });
     let root1 = Arc::new(AgentHost::new_session_with_handles(
         cwd.clone(),
-        agent_def(),
         root_sampler,
         root_chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -5796,7 +5786,6 @@ async fn s9_09_persistence_and_lazy_reload() {
     });
     let root2 = AgentHost::new_session(
         cwd.clone(),
-        agent_def(),
         dummy_sampler_cfg("secret-model", 64_000),
         Arc::new(AtomicPermission::allow_all()),
         Some(root_path.clone()),
@@ -6955,7 +6944,6 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
 
     let root_handle = AgentHost::new_session_with_max_turns(
         cwd.clone(),
-        agent_def(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -7098,7 +7086,6 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
     .with_child_config_resolver(resolver as Arc<dyn ChildConfigResolver>);
     let resumed_host = AgentHost::new_session_with_max_turns(
         cwd,
-        agent_def(),
         shell::sampler_config_from_route(
             &plain_route("startup", "startup-model", 64_000, true),
             75,
@@ -7394,7 +7381,6 @@ async fn v2_delta_six_layer_role_precedence_and_bad_md_warn_skip() {
 
     let host = AgentHost::new_session_with_max_turns(
         cwd,
-        agent_def(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -7515,7 +7501,6 @@ async fn p1_deferred_tool_call_spawn_binds_fork_surface_and_survives_cold_reload
 
     let root_handle = AgentHost::new_session_with_max_turns(
         cwd,
-        agent_def(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -7680,7 +7665,6 @@ async fn p2_fork_all_effort_override_no_role_instructions_and_bounded_structured
 
     let root_handle = AgentHost::new_session_with_max_turns(
         cwd,
-        agent_def(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -7954,7 +7938,6 @@ async fn p1_in_flight_child_sampling_pins_pre_reload_role_defaults() {
 
     let root_handle = AgentHost::new_session_with_max_turns(
         cwd.clone(),
-        agent_def(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -8128,7 +8111,6 @@ async fn p2_large_batch_129_spawn_agent_keeps_first_request_surface() {
 
     let root_handle = AgentHost::new_session_with_max_turns(
         cwd,
-        agent_def(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         None,
@@ -8294,7 +8276,6 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_fla
 
     let root_handle = AgentHost::new_session_with_max_turns(
         cwd,
-        agent_def(),
         sampler_cfg,
         Arc::new(AtomicPermission::allow_all()),
         None,

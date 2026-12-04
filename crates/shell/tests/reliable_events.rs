@@ -5,7 +5,6 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use agent::PromptProfile;
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
@@ -204,7 +203,6 @@ async fn spawn_reliable(
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -809,7 +807,6 @@ async fn lagged_sampler_events_release_skipped_reservations() {
     let (sampler, probe) = scripted_handle_with_event_capacity(scripts, 1);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),
@@ -1031,7 +1028,6 @@ async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
     let (sampler, _) = scripted_handle(gated);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),
@@ -1544,7 +1540,6 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         parent_sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -1993,7 +1988,6 @@ async fn subagent_updated_budget_ends_child_with_error() {
         .unwrap();
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         parent_sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -2353,7 +2347,6 @@ async fn holding_release_queues_prompt_skill_and_subagent() {
     let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
@@ -2732,7 +2725,6 @@ async fn accepted_prompt_keeps_completion_funding_when_content_is_full() {
             .unwrap();
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat,
             Arc::new(AtomicPermission::deny_by_default()),
@@ -2854,7 +2846,6 @@ async fn check_queue_lease_full(persisted: bool, abandoned: bool) {
             .unwrap();
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat,
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3173,7 +3164,6 @@ async fn completion_summary_preserves_full_body_and_reply_across_delivery_modes(
             .unwrap();
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_owned(),
-            PromptProfile::default(),
             sampler,
             chat,
             Arc::new(AtomicPermission::deny_by_default()),
@@ -3255,7 +3245,6 @@ async fn skill_catalog_budget_rejection_preserves_configuration_and_releases_own
             .unwrap();
         let handle = AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             chat,
             Arc::new(AtomicPermission::deny_by_default()),

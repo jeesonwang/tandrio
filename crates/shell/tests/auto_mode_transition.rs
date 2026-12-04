@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::{PromptProfile, RoleCatalog};
+use agent::RoleCatalog;
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
@@ -1274,7 +1274,6 @@ async fn layer3_never_passes_automatic_only_fence_and_child_inherits_auto() {
         startup_thinking: None,
         thinking_map: BTreeMap::new(),
     };
-    let def = PromptProfile::default();
 
     let skills_cfg = SkillsConfig {
         enabled: true,
@@ -1322,7 +1321,6 @@ async fn layer3_never_passes_automatic_only_fence_and_child_inherits_auto() {
     let (root_sampler, _) = scripted_handle(vec![]);
     let root_handle = AgentHost::new_session_with_handles(
         repo.clone(),
-        def,
         root_sampler,
         chat,
         host_perm.clone(),
@@ -1411,7 +1409,6 @@ async fn persisted_auto_mode_restores_across_session_restart_and_in_turn_commit(
     let perm = Arc::new(AtomicPermission::deny_by_default());
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
-        PromptProfile::default(),
         sampler,
         chat,
         perm.clone(),
@@ -1472,7 +1469,6 @@ async fn persisted_auto_mode_restores_across_session_restart_and_in_turn_commit(
     let fresh_perm = Arc::new(AtomicPermission::deny_by_default());
     let resumed = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         reloaded_sampler,
         reloaded_chat,
         fresh_perm.clone(),

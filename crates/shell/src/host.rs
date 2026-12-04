@@ -12,6 +12,7 @@ use crate::session::{
 };
 use agent::{
     AgentCapabilities, PromptBundle, PromptCompiler, PromptEnvironment, PromptProfile, RoleCatalog,
+    SystemPromptBase,
 };
 use chat::ChatStateHandle;
 use mcp::{McpInteractionHandler, McpRuntime, McpRuntimeBinding, McpServerConfig};
@@ -98,6 +99,8 @@ pub struct SessionWiring {
     pub can_background_bash: bool,
     pub interaction_mode: agent::InteractionMode,
     pub permission_mode: PermissionMode,
+    pub prompt_base: SystemPromptBase,
+    pub include_agents_md: bool,
     file_op_lock: Option<FileOpLock>,
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
     subagent_origins: SubagentOrigins,
@@ -144,6 +147,27 @@ impl SessionWiring {
         self
     }
 
+    /// Select the base template for the root session prompt.
+    pub fn with_prompt_base(mut self, base: SystemPromptBase) -> Self {
+        self.prompt_base = base;
+        self
+    }
+
+    /// Control whether workspace rules are injected into the system prompt.
+    pub fn with_agents_md(mut self, include: bool) -> Self {
+        self.include_agents_md = include;
+        self
+    }
+
+    /// Return the prompt configuration for this session startup.
+    pub fn prompt_profile(&self) -> PromptProfile {
+        PromptProfile {
+            base: self.prompt_base.clone(),
+            interaction_mode: self.interaction_mode,
+            include_agents_md: self.include_agents_md,
+        }
+    }
+
     pub fn new(provider_scope: ProviderScope) -> Self {
         Self {
             resident_budget: None,
@@ -174,6 +198,8 @@ impl SessionWiring {
             can_background_bash: true,
             interaction_mode: agent::InteractionMode::Interactive,
             permission_mode: PermissionMode::Default,
+            prompt_base: SystemPromptBase::Builtin,
+            include_agents_md: true,
             file_op_lock: None,
             child_config_resolver: None,
             subagent_origins: SubagentOrigins::default(),
@@ -1642,7 +1668,6 @@ struct SessionWorkspaceScopes {
 impl AgentHost {
     pub async fn new_session(
         cwd: PathBuf,
-        profile: PromptProfile,
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
@@ -1659,7 +1684,6 @@ impl AgentHost {
                 workspace,
                 authorized_workspace,
             },
-            profile,
             sampler,
             permission,
             resume_path,
@@ -1671,7 +1695,6 @@ impl AgentHost {
 
     pub async fn new_session_with_max_turns(
         cwd: PathBuf,
-        profile: PromptProfile,
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
@@ -1689,7 +1712,6 @@ impl AgentHost {
                 workspace,
                 authorized_workspace,
             },
-            profile,
             sampler,
             permission,
             resume_path,
@@ -1701,7 +1723,6 @@ impl AgentHost {
 
     pub async fn new_session_in_workspace(
         workspace: WorkspaceIdentity,
-        profile: PromptProfile,
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
@@ -1714,7 +1735,6 @@ impl AgentHost {
                 workspace,
                 authorized_workspace,
             },
-            profile,
             sampler,
             permission,
             resume_path,
@@ -1726,7 +1746,6 @@ impl AgentHost {
 
     async fn new_session_in_workspace_with_authorized_scope(
         scopes: SessionWorkspaceScopes,
-        profile: PromptProfile,
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
@@ -1737,7 +1756,6 @@ impl AgentHost {
             workspace,
             authorized_workspace,
         } = scopes;
-        wiring.interaction_mode = profile.interaction_mode;
         let remote_workspace = !matches!(workspace.namespace(), "native" | "local");
         wiring.policy.policy = wiring
             .policy
@@ -1794,7 +1812,7 @@ impl AgentHost {
         .await;
         let built = build_prompt_and_bridge(
             cwd.clone(),
-            profile,
+            wiring.prompt_profile(),
             &wiring,
             slot.clone(),
             Some(AgentBuildExtras {
@@ -1987,27 +2005,22 @@ impl AgentHost {
 
     pub fn new_session_with_handles(
         cwd: PathBuf,
-        profile: PromptProfile,
         sampler: SamplerHandle,
         chat: ChatStateHandle,
         permission: Arc<dyn PermissionHandle>,
         wiring: SessionWiring,
     ) -> SessionHandle {
-        Self::new_session_with_handles_and_max_turns(
-            cwd, profile, sampler, chat, permission, wiring, None,
-        )
+        Self::new_session_with_handles_and_max_turns(cwd, sampler, chat, permission, wiring, None)
     }
 
     pub fn new_session_with_handles_and_max_turns(
         cwd: PathBuf,
-        profile: PromptProfile,
         sampler: SamplerHandle,
         chat: ChatStateHandle,
         permission: Arc<dyn PermissionHandle>,
         mut wiring: SessionWiring,
         max_turns: Option<u32>,
     ) -> SessionHandle {
-        wiring.interaction_mode = profile.interaction_mode;
         if let Some(scope) = wiring.authorized_workspace.as_ref() {
             let remote = !matches!(scope.namespace(), "native" | "local");
             let contained = if !cwd.is_absolute() {
@@ -2050,6 +2063,7 @@ impl AgentHost {
             || wiring.policy.policy.uses_remote_paths(),
             |workspace| !matches!(workspace.namespace(), "native" | "local"),
         );
+        let profile = wiring.prompt_profile();
         let (built, slot, root_drainer_slot) = if assemble {
             let slot = AgentControlSlot::new();
             let drainer = AgentInboxDrainerSlot::new();
@@ -2458,6 +2472,207 @@ mod tests {
         std::fs::write(path, format!("{line}\n")).unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wiring_profile_drives_root_and_child() {
+        use agent::{InteractionMode, SystemPromptBase};
+        use protocol::{ConversationResponse, ToolCall};
+        use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+        use std::time::Duration;
+
+        struct FreshChildResolver;
+
+        #[async_trait::async_trait]
+        impl ChildConfigResolver for FreshChildResolver {
+            async fn resolve(
+                &self,
+                _: &crate::subagents::PersistedChildConfig,
+            ) -> Result<ChildSessionConfig, crate::subagents::ReloadConfigError> {
+                Err(crate::subagents::ReloadConfigError::SourceMissing)
+            }
+        }
+
+        fn response(text: &str, calls: Vec<ToolCall>) -> ScriptedResponse {
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(text, calls),
+            }])
+        }
+
+        const CUSTOM_BASE: &str = "Custom root prompt from session wiring.";
+        const RULE: &str = "Workspace rule from session wiring fixture.";
+        const FILE_CONTENT: &str = "File read by the child session.";
+        const HEADLESS_NOTICE: &str = "Non-interactive headless run";
+        const ACP_NOTICE: &str = "ACP host mode";
+        const TIMEOUT: Duration = Duration::from_secs(10);
+
+        for (mode, base, include_agents_md) in [
+            (InteractionMode::Headless, SystemPromptBase::Builtin, false),
+            (InteractionMode::Acp, SystemPromptBase::Builtin, true),
+            (
+                InteractionMode::Interactive,
+                SystemPromptBase::Custom(CUSTOM_BASE.into()),
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("AGENTS.md"), RULE).unwrap();
+            std::fs::write(dir.path().join("probe.txt"), FILE_CONTENT).unwrap();
+            let sampler = unused_sampler(ProviderScope::new(
+                ApiBackend::ChatCompletions,
+                "wiring-profile",
+                "gpt-5",
+            ));
+            let mut route = crate::route_snapshot_from_sampler(&sampler);
+            route.route_name = "wiring-profile".into();
+            let (root_sampler, root_probe) = scripted_handle(vec![
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "spawn-child".into(),
+                        name: "spawn_agent".into(),
+                        arguments: serde_json::json!({
+                            "task_name": "child",
+                            "message": "Check the child tool surface.",
+                            "fork_turns": "none",
+                        })
+                        .to_string(),
+                    }],
+                ),
+                response("Root done.", vec![]),
+            ]);
+            let child_started = Arc::new(tokio::sync::Notify::new());
+            let child_release = Arc::new(tokio::sync::Notify::new());
+            let (child_sampler, child_probe) = scripted_handle(vec![
+                response(
+                    "",
+                    vec![ToolCall {
+                        id: "child-read".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"target_file": "probe.txt"}).to_string(),
+                    }],
+                ),
+                ScriptedResponse::AtRequestStart {
+                    started: Arc::clone(&child_started),
+                    release: Arc::clone(&child_release),
+                    response: Box::new(response("Child done.", vec![])),
+                },
+            ]);
+            let child = Arc::new(Mutex::new(None));
+            let observed_child = Arc::clone(&child);
+            let custom_base = matches!(base, SystemPromptBase::Custom(_));
+            let wiring = SessionWiring::new(sampler.provider_scope.clone())
+                .with_interaction_mode(mode)
+                .with_prompt_base(base)
+                .with_agents_md(include_agents_md)
+                .with_active_route(route.clone())
+                .with_route_catalog(vec![route], ThinkingLevel::Medium)
+                .with_storage(chat::SessionStorageLayout {
+                    root: dir.path().join("sessions"),
+                })
+                .with_sampler_override(root_sampler)
+                .with_child_config_resolver(Arc::new(FreshChildResolver))
+                .with_child_sampler_factory(move |_| child_sampler.clone())
+                .with_child_observer(move |handle| {
+                    *observed_child.lock().unwrap() =
+                        Some((handle.session_ref(), handle.tool_bridge().unwrap()));
+                });
+            let root = AgentHost::new_session(
+                dir.path().to_path_buf(),
+                sampler,
+                Arc::new(AtomicPermission::allow_all()),
+                None,
+                wiring,
+            )
+            .await
+            .unwrap();
+
+            let prompt = root.submit_prompt("Start a fresh child.".into()).unwrap();
+            assert!(matches!(
+                tokio::time::timeout(TIMEOUT, prompt.completion)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                crate::TurnOutcome::Completed { .. }
+            ));
+            let root_requests = root_probe.captured_requests();
+            let root_request = root_requests.first().unwrap();
+            let Some(ConversationItem::System(system)) = root_request.items.first() else {
+                panic!("expected a system prompt in the first root request for {mode:?}");
+            };
+            assert_eq!(
+                system.content.contains(HEADLESS_NOTICE),
+                mode == InteractionMode::Headless,
+                "{mode:?}"
+            );
+            assert_eq!(
+                system.content.contains(ACP_NOTICE),
+                mode == InteractionMode::Acp
+            );
+            assert_eq!(
+                system.content.starts_with(CUSTOM_BASE),
+                custom_base,
+                "{mode:?}"
+            );
+            assert_eq!(system.content.contains(RULE), include_agents_md, "{mode:?}");
+            let root_can_ask = mode != InteractionMode::Headless;
+            assert_eq!(
+                root_request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "ask_user"),
+                root_can_ask,
+                "{mode:?}"
+            );
+            assert_eq!(
+                root.tool_bridge()
+                    .unwrap()
+                    .callable_tool_names()
+                    .contains("ask_user"),
+                root_can_ask,
+                "{mode:?}"
+            );
+
+            tokio::time::timeout(TIMEOUT, child_started.notified())
+                .await
+                .expect("child should make a sampling request");
+            child_release.notify_one();
+            let (child, bridge) = child.lock().unwrap().take().unwrap();
+            let child_config = child.snapshot_for_fork().await.unwrap().child_config;
+            assert_eq!(child_config.prompt_profile.interaction_mode, mode);
+            assert_eq!(
+                child_config.prompt_profile.include_agents_md,
+                include_agents_md
+            );
+            let child_requests = child_probe.captured_requests();
+            let child_request = child_requests.first().unwrap();
+            let Some(ConversationItem::System(system)) = child_request.items.first() else {
+                panic!("expected a system prompt in the first child request for {mode:?}");
+            };
+            assert!(system.content.contains("working on a delegated task"));
+            assert!(!system.content.contains(CUSTOM_BASE));
+            assert_eq!(system.content.contains(RULE), include_agents_md, "{mode:?}");
+            assert!(!child_request
+                .tools
+                .iter()
+                .any(|tool| tool.name == "ask_user"));
+            assert!(child_request
+                .tools
+                .iter()
+                .any(|tool| tool.name == "read_file"));
+            let child_tools = bridge.callable_tool_names();
+            assert!(!child_tools.contains("ask_user"), "{mode:?}");
+            assert!(child_tools.contains("read_file"), "{mode:?}");
+            assert!(child_requests[1].items.iter().any(|item| matches!(
+                item,
+                ConversationItem::ToolResult(result)
+                    if result.tool_call_id == "child-read"
+                        && result.ok == Some(true)
+                        && result.content.contains(FILE_CONTENT)
+            )));
+            root.shutdown().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn new_session_with_max_turns_keeps_caller_policy() {
         let dir = tempfile::tempdir().unwrap();
@@ -2483,7 +2698,6 @@ mod tests {
         ));
         let handle = AgentHost::new_session_with_max_turns(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             Arc::new(AtomicPermission::allow_all()),
             Some(resume),
@@ -2559,7 +2773,6 @@ mod tests {
         ));
         let handle = AgentHost::new_session_with_max_turns(
             dir.path().to_path_buf(),
-            PromptProfile::default(),
             sampler,
             Arc::new(AtomicPermission::allow_all()),
             Some(resume),

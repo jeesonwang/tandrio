@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use chrono::Local;
 use mcp::{fixture_server_bin, McpServerConfig, McpServerStatus};
@@ -317,14 +316,8 @@ async fn spawn_live_ui(scripts: Vec<ScriptedResponse>, with_mcp: bool, with_skil
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(scripts);
-    let handle = AgentHost::new_session_with_handles(
-        cwd,
-        PromptProfile::default(),
-        sampler,
-        chat,
-        permission.clone(),
-        wiring.clone(),
-    );
+    let handle =
+        AgentHost::new_session_with_handles(cwd, sampler, chat, permission.clone(), wiring.clone());
     if with_mcp {
         wait_until(|| {
             handle
@@ -351,7 +344,6 @@ async fn spawn_live_ui(scripts: Vec<ScriptedResponse>, with_mcp: bool, with_skil
             input_rx,
             None,
             None,
-            PromptProfile::default(),
             test_sampler_config(),
             wiring,
             hanging_factory(),

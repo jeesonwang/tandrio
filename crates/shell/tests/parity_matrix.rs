@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::PromptProfile;
 use chat::rewind::{load_points, rewind_points_path};
 use chat::{list_session_paths, ChatStateHandle};
 use protocol::conversation::messages::encode_messages;
@@ -113,14 +112,8 @@ async fn spawn_session(
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(scripts);
-    let handle = AgentHost::new_session_with_handles(
-        cwd.clone(),
-        PromptProfile::default(),
-        sampler,
-        chat.clone(),
-        permission,
-        wiring,
-    );
+    let handle =
+        AgentHost::new_session_with_handles(cwd.clone(), sampler, chat.clone(), permission, wiring);
     std::mem::forget(dir);
     Spawned { handle, chat, cwd }
 }

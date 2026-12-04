@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent::PromptProfile;
 use chat::ChatStateHandle;
 use protocol::{
     ApiBackend, ConversationItem, ConversationResponse, ImageRef, ImageSpan, ProviderScope,
@@ -73,7 +72,6 @@ async fn spawn_session(
     let (sampler, _) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
-        PromptProfile::default(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::{PromptProfile, RoleCatalog};
+use agent::RoleCatalog;
 use async_trait::async_trait;
 use chat::{ChatStateHandle, ClientContentStore};
 use protocol::{
@@ -429,10 +429,8 @@ async fn run_session(
         .with_tools_config(tools::ToolsConfig::default())
         .with_permission_mode(PermissionMode::Auto);
     let wiring = customize(wiring);
-    let def = PromptProfile::default();
     let handle = AgentHost::new_session(
         cwd,
-        def,
         test_sampler_config(&active_route.model_id),
         permission,
         None,
@@ -1026,7 +1024,6 @@ async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_es
     let ws = WorkspaceIdentity::new("remote".into(), remote_root.clone(), vec![]).unwrap();
     let rem_handle = AgentHost::new_session_in_workspace(
         ws.clone(),
-        PromptProfile::default(),
         test_sampler_config("model-alpha"),
         perm_rem.clone(),
         None,
@@ -1627,10 +1624,8 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
     })
     .with_permission_mode(PermissionMode::Auto);
 
-    let def = PromptProfile::default();
     let handle = AgentHost::new_session_with_handles(
         repo.clone(),
-        def,
         sampler,
         chat.clone(),
         perm.clone(),
@@ -1774,10 +1769,8 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
         .with_active_route(alpha.clone())
         .with_small_model(SmallModelRoute::Available(small.clone()))
         .with_aux_llm_client(aux_r.clone());
-        let def_r = PromptProfile::default();
         let h_r = AgentHost::new_session_with_handles(
             repo.clone(),
-            def_r,
             sampler_r,
             chat_r.clone(),
             perm_r,
@@ -2162,12 +2155,10 @@ async fn layer1_queued_local_and_remote_edits_recheck_after_lock_and_post_lock_d
     });
     let rem_aux = MockAuxClient::new();
     let rem_perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
-    let rem_def = PromptProfile::default();
     let rem_ws =
         WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
     let rem_handle = AgentHost::new_session_in_workspace(
         rem_ws.clone(),
-        rem_def,
         test_sampler_config("model-alpha"),
         rem_perm.clone(),
         None,
@@ -2340,12 +2331,10 @@ async fn remote_edit_with_changed_identity_before_commit_fails_closed() {
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
     let perm = RecordingPermission::new([]).auto_on();
-    let def = PromptProfile::default();
     let ws =
         WorkspaceIdentity::new("remote".into(), PathBuf::from("/remote/repo"), vec![]).unwrap();
     let handle = AgentHost::new_session_in_workspace(
         ws.clone(),
-        def,
         test_sampler_config("model-alpha"),
         perm,
         None,
@@ -2468,10 +2457,8 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
         completed_text("spawned-cross"),
     ]);
     let perm = RecordingPermission::new([]).auto_on();
-    let def = PromptProfile::default();
     let handle = AgentHost::new_session_with_handles(
         repo,
-        def,
         sampler,
         chat,
         perm,
@@ -2605,10 +2592,8 @@ async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_mo
         )]),
         completed_text("steer-done"),
     ]);
-    let def = PromptProfile::default();
     let handle = AgentHost::new_session_with_handles(
         repo,
-        def,
         sampler,
         chat.clone(),
         perm,
@@ -2771,7 +2756,6 @@ async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_sibling
     let perm =
         RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Allow]).auto_on();
     perm.set_preview_gate(Arc::clone(&prompt_started), Arc::clone(&prompt_release));
-    let def = PromptProfile::default();
 
     let cmd2 = format!("touch {}", marker_file.display());
     let (sampler_handle, _sampler_ctrl) = scripted_handle(vec![
@@ -2796,7 +2780,6 @@ async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_sibling
     .with_aux_llm_client(aux.clone());
     let handle = AgentHost::new_session_with_handles(
         base.clone(),
-        def.clone(),
         sampler_handle,
         chat,
         perm.clone(),
@@ -2897,7 +2880,7 @@ async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_sibling
     ))
     .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
     .with_active_route(alpha);
-    let handle2 = AgentHost::new_session_with_handles(base, def, sampler2, chat2, perm2, wiring2);
+    let handle2 = AgentHost::new_session_with_handles(base, sampler2, chat2, perm2, wiring2);
     let snap = handle2.config_snapshot().await.unwrap();
     assert!(snap.effort_auto, "effort_auto must restore on resume");
     handle2.shutdown().await.unwrap();
@@ -2933,7 +2916,6 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
     let perm =
         RecordingPermission::new([PermissionDecision::Allow, PermissionDecision::Allow]).auto_on();
     perm.set_preview_gate(Arc::clone(&prompt_started), Arc::clone(&prompt_release));
-    let def = PromptProfile::default();
 
     let cmd1 = format!("printf one > {}", f1.display());
     let cmd2 = format!("printf two > {}", f2.display());
@@ -2959,7 +2941,6 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
     .with_aux_llm_client(aux);
     let handle = AgentHost::new_session_with_handles(
         base.clone(),
-        def,
         sampler_handle,
         chat,
         perm.clone(),
@@ -3027,7 +3008,6 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
         PermissionDecision::Allow,
     ])
     .auto_on();
-    let def2 = PromptProfile::default();
     let (sampler_p12, _ctrl_p12) = scripted_handle(vec![completed_calls(vec![
         tool_call("wa", "write_file", json!({"path": fa, "content": "ok-a"})),
         tool_call("wb", "write_file", json!({"path": fb, "content": "no-b"})),
@@ -3046,7 +3026,6 @@ async fn queued_same_lock_writes_allow_after_auto_disabled_without_deadlock_and_
     .with_active_route(alpha);
     let handle_p12 = AgentHost::new_session_with_handles(
         base2,
-        def2,
         sampler_p12,
         chat_p12,
         perm_p12.clone(),
@@ -3131,7 +3110,6 @@ async fn rewind_to_non_reasoning_route_persists_effort_auto_false() {
         });
     let non_reasoning_route = route_snapshot("beta", "model-beta", false, None, BTreeMap::new());
     let perm = RecordingPermission::new([]);
-    let def = PromptProfile::default();
     let (sampler_handle, _ctrl) = scripted_handle(vec![
         completed_text("turn-on-beta"),
         completed_text("turn-on-alpha"),
@@ -3154,14 +3132,8 @@ async fn rewind_to_non_reasoning_route_persists_effort_auto_false() {
     )
     .with_active_route(non_reasoning_route.clone())
     .with_persisted_routes(true);
-    let handle = AgentHost::new_session_with_handles(
-        base.clone(),
-        def.clone(),
-        sampler_handle,
-        chat,
-        perm,
-        wiring,
-    );
+    let handle =
+        AgentHost::new_session_with_handles(base.clone(), sampler_handle, chat, perm, wiring);
 
     // Turn 1 on non-reasoning `beta`.
     let (tx, rx) = oneshot::channel();
@@ -3258,7 +3230,7 @@ async fn rewind_to_non_reasoning_route_persists_effort_auto_false() {
     )
     .with_active_route(non_reasoning_route)
     .with_persisted_routes(true);
-    let handle2 = AgentHost::new_session_with_handles(base, def, sampler2, chat2, perm2, wiring2);
+    let handle2 = AgentHost::new_session_with_handles(base, sampler2, chat2, perm2, wiring2);
     let resumed = handle2.config_snapshot().await.unwrap();
     assert!(
         !resumed.effort_auto,
@@ -3301,7 +3273,6 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
         map
     });
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
-    let def1 = PromptProfile::default();
     let (sampler1, _ctrl1) = scripted_handle(vec![completed_calls(vec![
         tool_call(
             "c0",
@@ -3327,14 +3298,8 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
     .with_active_route(alpha.clone())
     .with_small_model(SmallModelRoute::Available(small.clone()))
     .with_aux_llm_client(aux1);
-    let h1 = AgentHost::new_session_with_handles(
-        base1.clone(),
-        def1,
-        sampler1,
-        chat1,
-        perm1.clone(),
-        wiring1,
-    );
+    let h1 =
+        AgentHost::new_session_with_handles(base1.clone(), sampler1, chat1, perm1.clone(), wiring1);
     let lock1 = h1.file_op_lock().expect("lock1");
     let gate1 = lock1.wait_for_exclusive().await;
     let mut ev1 = h1.subscribe().unwrap();
@@ -3401,7 +3366,6 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"allow","reason":""}"#,
     );
-    let def2 = PromptProfile::default();
     let (sampler2, _ctrl2) = scripted_handle(vec![
         completed_calls(vec![
             tool_call(
@@ -3428,7 +3392,6 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
     .with_aux_llm_client(aux2);
     let h2 = AgentHost::new_session_with_handles(
         base2.clone(),
-        def2,
         sampler2,
         chat2.clone(),
         perm2.clone(),
@@ -3494,7 +3457,6 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
     let base3 = std::fs::canonicalize(tmp3.path()).unwrap();
     let s3_path = base3.join("s3.jsonl");
     let perm3 = RecordingPermission::new([]);
-    let def3 = PromptProfile::default();
     let (sampler3, _ctrl3) = scripted_handle(vec![]);
     let chat3 = ChatStateHandle::spawn(s3_path.clone(), "sys".into())
         .await
@@ -3507,7 +3469,7 @@ async fn final_audit_p1_pause_fifo_and_effort_sidecar_consistency() {
     .with_route_catalog(vec![alpha.clone()], ThinkingLevel::Medium)
     .with_active_route(alpha)
     .with_persisted_routes(true);
-    let h3 = AgentHost::new_session_with_handles(base3, def3, sampler3, chat3, perm3, wiring3);
+    let h3 = AgentHost::new_session_with_handles(base3, sampler3, chat3, perm3, wiring3);
     h3.set_effort_auto(true).await.unwrap();
     assert!(h3.effort_auto());
     let snap_before = h3.config_snapshot().await.unwrap();
