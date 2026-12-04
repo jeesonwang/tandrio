@@ -170,7 +170,7 @@ impl Tool for WriteFileTool {
         let mut evidence = None;
         let mut local_cache = None;
         let mut failure_outcome = protocol::InvocationOutcome::Failed;
-        let mut write_result = match commit_ctx
+        let write_result = match commit_ctx
             .commit_text(&path, &args.content, precondition)
             .await
         {
@@ -218,9 +218,7 @@ impl Tool for WriteFileTool {
                 Err(std::io::Error::other(err.user_message()))
             }
         };
-        if let Some(fault) = crate::changes::take_write_fault(&path) {
-            write_result = fault(write_result);
-        }
+        let write_result = crate::changes::apply_write_fault(&path, write_result);
         let write_ok = write_result.is_ok();
         ctx.observe_change_after(token, write_ok).await;
         if let Err(err) = write_result {

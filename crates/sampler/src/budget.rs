@@ -22,6 +22,7 @@ impl RequestTokenEstimate {
         self.conservative_input_tokens
     }
 
+    #[cfg(any(test, feature = "test-util", feature = "test-support"))]
     pub fn from_raw_for_test(input_tokens: u64, conservative_input_tokens: u64) -> Self {
         Self {
             input_tokens,

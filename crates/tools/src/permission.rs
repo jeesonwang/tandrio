@@ -394,6 +394,7 @@ pub trait PermissionHandle: Send + Sync {
     /// A newly created child can ask only after its manager publishes ownership.
     fn hold_child_permissions(&self) {}
     fn release_child_permissions(&self) {}
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     fn child_permission_waiters_for_test(&self) -> usize {
         0

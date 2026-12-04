@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 async-trait = { workspace = true }
 globset = { workspace = true }
@@ -31,5 +34,6 @@ name = "pattern-worker"
 path = "src/bin/pattern_worker.rs"
 
 [dev-dependencies]
+tools = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 image = { workspace = true }

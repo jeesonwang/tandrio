@@ -388,12 +388,12 @@ impl Stage {
                 output.write_all_at(&token, 0)?;
                 output.set_len(token.len() as u64)?;
                 output.sync_all()?;
-                if super::fault::take_fail_remove(&candidate) {
+                if super::take_fail_remove(&candidate) {
                     return Err(io::Error::other("injected stage removal failure"));
                 }
                 fs::remove_file(&candidate)?;
                 self.held.sync_all()?;
-                if super::fault::take_fail_remove(&witness) {
+                if super::take_fail_remove(&witness) {
                     return Err(io::Error::other("injected stage witness removal failure"));
                 }
                 if !Self::same(&output.metadata()?, &fs::symlink_metadata(&witness)?) {
@@ -411,7 +411,7 @@ impl Stage {
                             .transpose()?
                             .is_some_and(|m| Self::same(&proof, &m) && m.len() == 0)) =>
             {
-                if super::fault::take_fail_remove(&witness) {
+                if super::take_fail_remove(&witness) {
                     return Err(io::Error::other(
                         "injected committed witness removal failure",
                     ));
@@ -442,7 +442,7 @@ impl Stage {
         if self.preserve_root {
             return Ok(());
         }
-        if super::fault::take_fail_remove(&self.root) {
+        if super::take_fail_remove(&self.root) {
             return Err(io::Error::other("injected stage directory removal failure"));
         }
         match fs::remove_dir(&self.root) {

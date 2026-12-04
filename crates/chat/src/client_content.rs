@@ -3,9 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use protocol::{ConversationItem, StoredContentRef};
 use serde::{Deserialize, Serialize};
@@ -170,7 +168,7 @@ impl ClientContentStore {
     }
 
     pub async fn publish_ready(&self, mut staged: StagedContent) -> ChatResult<PreparedContent> {
-        if fault::take(&self.session, fault::InsertPoint::Prepare) {
+        if take_prepare_fault(&self.session) {
             let _ = remove_file_link(&staged.file, &staged.temp);
             return Err(ChatError::PersistenceFailed(
                 "injected client content prepare failure".into(),
@@ -698,7 +696,41 @@ fn reclaim_published_file(file: &File, path: &Path) -> io::Result<()> {
     verify_file_link(file, path)
 }
 
+macro_rules! define_insert_point_check {
+    ($fn_name:ident, $point:ident) => {
+        #[cfg(any(test, feature = "test-support"))]
+        pub(crate) fn $fn_name(session: &Path) -> bool {
+            fault::take(session, fault::InsertPoint::$point)
+        }
+
+        #[cfg(not(any(test, feature = "test-support")))]
+        #[inline(always)]
+        pub(crate) fn $fn_name(_session: &Path) -> bool {
+            false
+        }
+    };
+}
+
+define_insert_point_check!(take_prepare_fault, Prepare);
+define_insert_point_check!(take_append_fault, Append);
+define_insert_point_check!(take_flush_fault, Flush);
+define_insert_point_check!(take_receipt_fault, Receipt);
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn pause_after_prefix(session: &Path) {
+    fault::pause_after_prefix(session).await;
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(crate) async fn pause_after_prefix(_session: &Path) {}
+
+#[cfg(any(test, feature = "test-support"))]
 pub mod fault {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
     use super::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

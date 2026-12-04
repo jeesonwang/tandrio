@@ -472,7 +472,7 @@ impl NativeAppendState {
         self.phase(phase);
         if present < self.row.len() {
             self.phase(NativeAppendPhase::Unknown);
-            if persist::fault::take_short_append(path) {
+            if persist::take_short_append(path) {
                 let end = (present + 4).min(self.row.len());
                 file.write_all(&self.row[present..end])?;
                 file.flush()?;

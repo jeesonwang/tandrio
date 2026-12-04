@@ -178,6 +178,7 @@ impl PermissionHandle for ChildPermissionHandle {
         self.child_committed.send_replace(true);
     }
 
+    #[cfg(feature = "test-support")]
     fn child_permission_waiters_for_test(&self) -> usize {
         self.child_committed.receiver_count()
     }

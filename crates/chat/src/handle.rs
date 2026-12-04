@@ -291,10 +291,7 @@ impl ChatStateHandle {
                                 &items,
                             )?;
                         }
-                        crate::lease::pause_if_armed_blocking(
-                            &path,
-                            crate::lease::WriterPause::HistoryBootstrap,
-                        );
+                        crate::lease::pause_history_bootstrap(&path);
                         let persistence = actor::ChatPersistence::File {
                             path: path.clone(),
                             writer: file,
@@ -587,10 +584,7 @@ impl ChatStateHandle {
                         )
                         .await?;
                         crate::catalog::backfill_manifest_on_open(&path, None, &items)?;
-                        crate::lease::pause_if_armed_blocking(
-                            &path,
-                            crate::lease::WriterPause::HistoryBootstrap,
-                        );
+                        crate::lease::pause_history_bootstrap(&path);
                         let persistence = actor::ChatPersistence::File {
                             path: path.clone(),
                             writer: file,

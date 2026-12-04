@@ -74,9 +74,11 @@ pub use bridge::{
     ActiveBashCallState, BashRegistry, FileReadInitialization, ForegroundBashGuard, ToolBridge,
     TransferError, TransferRequest,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use changes::inject_write_fault;
 pub use changes::{
-    inject_write_fault, text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver,
-    FileChangeSnapshot, FileChangeStatus, FileChangeToken, SessionChangesSnapshot,
+    text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver, FileChangeSnapshot,
+    FileChangeStatus, FileChangeToken, SessionChangesSnapshot,
 };
 pub use classifier_input::{
     bounded_text, build_mcp_classifier_input, mask_sensitive_json,

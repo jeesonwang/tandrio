@@ -1,6 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use async_trait::async_trait;
 
@@ -95,11 +94,13 @@ pub fn text_line_delta(before: &str, after: &str) -> (usize, usize) {
     (additions, deletions)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 type WriteFault = Box<dyn FnOnce(std::io::Result<()>) -> std::io::Result<()> + Send>;
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn inject_write_fault(
-    path: impl Into<PathBuf>,
+    path: impl Into<std::path::PathBuf>,
     fault: impl FnOnce(std::io::Result<()>) -> std::io::Result<()> + Send + 'static,
 ) {
     WRITE_FAULTS
@@ -108,6 +109,7 @@ pub fn inject_write_fault(
         .push((path.into(), Box::new(fault)));
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn take_write_fault(path: &Path) -> Option<WriteFault> {
     let mut pending = WRITE_FAULTS
         .lock()
@@ -118,7 +120,24 @@ pub(crate) fn take_write_fault(path: &Path) -> Option<WriteFault> {
     Some(pending.remove(index).1)
 }
 
-static WRITE_FAULTS: Mutex<Vec<(PathBuf, WriteFault)>> = Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-support"))]
+static WRITE_FAULTS: std::sync::Mutex<Vec<(std::path::PathBuf, WriteFault)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn apply_write_fault(path: &Path, res: std::io::Result<()>) -> std::io::Result<()> {
+    if let Some(fault) = take_write_fault(path) {
+        fault(res)
+    } else {
+        res
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+pub(crate) fn apply_write_fault(_path: &Path, res: std::io::Result<()>) -> std::io::Result<()> {
+    res
+}
 
 impl SessionChangesSnapshot {
     pub fn totals(&self) -> Option<(usize, usize)> {
