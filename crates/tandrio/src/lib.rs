@@ -34,7 +34,7 @@ use tools::PermissionHandle;
 
 pub use acp_factory::{format_acp_shutdown, wait_for_acp_cleanup, AcpCleanupClock};
 pub use acp_helper::run_acp_helper;
-#[cfg(unix)]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub use acp_helper::{
     helper_reap_recorded_job, helper_recorded_pid, helper_release_token, helper_signal_targets,

@@ -1857,6 +1857,7 @@ impl OrderedOutbox {
     }
 
     /// Exact remaining data-item admission capacity, including reservations.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn notification_slots_for_test(&self) -> usize {
         let items = self.state.items.lock().expect("outbox items");

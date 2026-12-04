@@ -19,6 +19,7 @@ thread_local! {
 }
 
 /// Deterministic admission fault seam, scoped to a real root journal.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn script_child_notify_faults(
     session: &std::path::Path,
@@ -31,12 +32,15 @@ pub fn script_child_notify_faults(
         .insert(session.to_path_buf(), (script.into(), rejected.clone()));
     rejected
 }
+#[cfg(any(test, feature = "test-support"))]
 type NotifyFault = (std::collections::VecDeque<bool>, Arc<Mutex<Vec<Value>>>);
+#[cfg(any(test, feature = "test-support"))]
 fn child_notify_faults() -> &'static Mutex<HashMap<std::path::PathBuf, NotifyFault>> {
     static FAULTS: std::sync::OnceLock<Mutex<HashMap<std::path::PathBuf, NotifyFault>>> =
         std::sync::OnceLock::new();
     FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
+#[cfg(any(test, feature = "test-support"))]
 fn reject_child_notify(session: &std::path::Path, update: &Value) -> bool {
     let mut faults = child_notify_faults().lock().expect("child notify faults");
     let rejected = faults.get_mut(session).is_some_and(|(queue, observed)| {
@@ -58,6 +62,11 @@ fn reject_child_notify(session: &std::path::Path, update: &Value) -> bool {
         faults.remove(session);
     }
     rejected
+}
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn reject_child_notify(_session: &std::path::Path, _update: &Value) -> bool {
+    false
 }
 
 #[derive(Clone, Default)]

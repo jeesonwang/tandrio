@@ -4,6 +4,7 @@ use crate::resources::TurnLease;
 use crate::sdk_transport::{WriteReceipt, WriteTicket};
 use crate::session::TurnGuard;
 use crate::transport::RpcToken;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
@@ -61,14 +62,17 @@ pub(super) struct ReceiptEntry {
     close: Arc<tokio::sync::Mutex<()>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct ReceiptTasks {
     active: AtomicUsize,
     changed: tokio::sync::Notify,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 struct ReceiptTask(Arc<ReceiptTasks>);
 
+#[cfg(any(test, feature = "test-support"))]
 impl ReceiptTasks {
     fn start(self: &Arc<Self>) -> ReceiptTask {
         self.active.fetch_add(1, Ordering::SeqCst);
@@ -76,6 +80,7 @@ impl ReceiptTasks {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for ReceiptTask {
     fn drop(&mut self) {
         if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -88,7 +93,26 @@ impl Drop for ReceiptTask {
 pub(super) struct PendingReceipts {
     entries: Mutex<HashMap<u64, Arc<ReceiptEntry>>>,
     stop: tokio_util::sync::CancellationToken,
+    #[cfg(any(test, feature = "test-support"))]
     tasks: Arc<ReceiptTasks>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl PendingReceipts {
+    fn start_task(&self) -> ReceiptTask {
+        self.tasks.start()
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+struct ReceiptTask;
+
+#[cfg(not(any(test, feature = "test-support")))]
+impl PendingReceipts {
+    #[inline(always)]
+    fn start_task(&self) -> ReceiptTask {
+        ReceiptTask
+    }
 }
 
 /// Request scope carries only identity and a weak operation-completion handle.
@@ -203,7 +227,7 @@ impl SessionLifecycleService {
         );
         // Count the real waiter before publishing the unlocked receipt map.
         // Its guard outlives the inner future, including all cleanup it owns.
-        let task = self.inner.receipts.tasks.start();
+        let task = self.inner.receipts.start_task();
         drop(entries);
         let service = self.link();
         let control = self.inner.links.outbox.control();
@@ -281,6 +305,7 @@ impl SessionLifecycleService {
 
     /// Wait for the actual receipt waiters and their cleanup futures to exit.
     /// Call after request admission has stopped; otherwise a new waiter can start.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub async fn wait_receipt_tasks_for_test(&self) {
         let tasks = &self.inner.receipts.tasks;
