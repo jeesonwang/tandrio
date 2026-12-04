@@ -165,6 +165,8 @@ fn scripted_handle_inner(
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
         }))),
@@ -173,6 +175,7 @@ fn scripted_handle_inner(
         submit_observer: Arc::new(Mutex::new(None)),
     };
     tokio::spawn(scripted_actor(
+        handle.current_endpoint(),
         cmd_rx,
         cmd_tx,
         sink,
@@ -187,6 +190,7 @@ fn scripted_handle_inner(
 
 #[allow(clippy::too_many_arguments)]
 async fn scripted_actor(
+    initial: EndpointUpdate,
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     event_tx: crate::delivery::SamplingSink,
@@ -204,6 +208,9 @@ async fn scripted_actor(
         reject_endpoint_updates,
         ..
     } = probe;
+    let mut config =
+        crate::actor::config_from_endpoint_update(&initial, 85, 0).expect("scripted endpoint");
+    let mut unconfigured = true;
     let mut scripts: VecDeque<ScriptedResponse> = scripts.into();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
     let mut pending_cancels: HashSet<String> = HashSet::new();
@@ -213,7 +220,15 @@ async fn scripted_actor(
             SamplerCommand::UpdateModel { .. } => {
                 unreachable!("model update is resolved before dispatch")
             }
-            SamplerCommand::Submit {
+            SamplerCommand::BindNative(reply) => {
+                reply.send(&config, Default::default(), unconfigured)
+            }
+            SamplerCommand::SubmitBound {
+                request_id,
+                request,
+                ..
+            }
+            | SamplerCommand::Submit {
                 request_id,
                 request,
                 token_estimate: _,
@@ -265,11 +280,23 @@ async fn scripted_actor(
                 pending_cancels.remove(&request_id);
             }
             SamplerCommand::DiscoveryFinished { .. } | SamplerCommand::GuardedReady { .. } => {}
+            SamplerCommand::PromptCacheSwitch {
+                global,
+                endpoint,
+                ack,
+            } => {
+                let mut endpoint = crate::handle::lock_endpoint(&endpoint);
+                if Arc::make_mut(&mut endpoint).apply_prompt_cache_switch(global) {
+                    config.generation += 1;
+                    config.prompt_cache.enabled = endpoint.prompt_cache.enabled;
+                }
+                let _ = ack.send(Ok(()));
+            }
             SamplerCommand::UpdateEndpoint {
                 update,
                 endpoint,
                 ack,
-                ..
+                scope,
             } => {
                 if reject_endpoint_updates.load(Ordering::SeqCst) {
                     let _ = ack.send(Err("sampler channel closed".to_string()));
@@ -286,6 +313,13 @@ async fn scripted_actor(
                     update.context_window,
                     update.max_completion_tokens,
                 );
+                config =
+                    crate::actor::config_from_endpoint_update(&update, 85, config.generation + 1)
+                        .expect("validated scripted endpoint");
+                if let Some(scope) = scope {
+                    config.provider_scope = scope;
+                }
+                unconfigured = false;
                 *crate::handle::lock_endpoint(&endpoint) = Arc::new(update);
                 let _ = ack.send(Ok(()));
             }

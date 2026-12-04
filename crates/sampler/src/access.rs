@@ -118,6 +118,17 @@ pub struct SamplingPermit {
     pub(crate) handle: Option<Arc<()>>,
 }
 impl SamplingPermit {
+    /// Project only the public identifiers of this immutable execution endpoint.
+    pub fn cache_trace_fields(
+        &self,
+        session_id: &str,
+        raw: Option<&str>,
+        wire: Option<&str>,
+    ) -> crate::CacheTraceFields {
+        self.snapshot
+            .config
+            .cache_trace_fields(session_id, raw, wire)
+    }
     pub fn scope(&self) -> &ProviderScope {
         &self.snapshot.config.provider_scope
     }
@@ -125,6 +136,19 @@ impl SamplingPermit {
     pub fn replay_scope(&self) -> &ProviderScope {
         &self.snapshot.replay_scope
     }
+    pub fn child_cache_pinned_seed(&self) -> Option<String> {
+        self.snapshot.config.child_cache_pinned_seed()
+    }
+    /// Check the exact public route preferences against this request's credentials.
+    pub fn can_persist_cache_overrides(&self, local: &protocol::PromptCacheOverrides) -> bool {
+        crate::EndpointRedactor::can_persist_cache_overrides(local, || {
+            crate::EndpointRedactor::from_config(&self.snapshot.config)
+        })
+    }
+    pub fn prompt_cache_policy(&self) -> &protocol::PromptCachePolicy {
+        &self.snapshot.config.prompt_cache
+    }
+
     pub fn auth_generation(&self) -> u64 {
         self.snapshot.auth_generation
     }
@@ -148,6 +172,28 @@ pub(crate) struct PermitSnapshot {
     pub(crate) replay_scope: ProviderScope,
     windows: Option<Arc<WindowResolution>>,
 }
+impl PermitSnapshot {
+    /// Called in actor submission order, before asynchronous resolution starts.
+    pub(crate) fn cache_limit(
+        &self,
+        endpoint_generation: u64,
+    ) -> crate::messages_cache::CacheLimit {
+        let state = self
+            .windows
+            .as_ref()
+            .expect("a handle-bound permit carries resolution state");
+        let mut slot = state.cache_limit.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((epoch, limit)) = slot.as_ref() {
+            if *epoch == endpoint_generation {
+                return limit.clone();
+            }
+        }
+        let limit = crate::messages_cache::CacheLimit::default();
+        *slot = Some((endpoint_generation, limit.clone()));
+        limit
+    }
+}
+
 pub(crate) struct GuardedAccess {
     pub(crate) source: Arc<dyn SamplingAccess>,
     pub(crate) identity: Arc<()>,
@@ -157,11 +203,13 @@ pub(crate) struct GuardedAccess {
     pub(crate) stop: CancellationToken,
 }
 struct ResolutionSlot {
+    replay_scope: ProviderScope,
     auth_generation: u64,
     scope: ProviderScope,
     state: Arc<WindowResolution>,
 }
 struct WindowResolution {
+    cache_limit: std::sync::Mutex<Option<(u64, crate::messages_cache::CacheLimit)>>,
     started: AtomicBool,
     ready: tokio::sync::watch::Sender<Option<ResolvedWindows>>,
 }
@@ -185,6 +233,7 @@ impl ResolvedWindows {
 impl WindowResolution {
     fn new() -> Self {
         Self {
+            cache_limit: Default::default(),
             started: AtomicBool::new(false),
             ready: tokio::sync::watch::channel(None).0,
         }
@@ -253,9 +302,12 @@ impl GuardedAccess {
         }
         let mut slot = self.resolution.lock().unwrap_or_else(|p| p.into_inner());
         if !slot.as_ref().is_some_and(|slot| {
-            slot.auth_generation == permit.auth_generation() && &slot.scope == scope
+            slot.auth_generation == permit.auth_generation()
+                && &slot.scope == scope
+                && slot.replay_scope == *permit.replay_scope()
         }) {
             *slot = Some(ResolutionSlot {
+                replay_scope: permit.replay_scope().clone(),
                 auth_generation: permit.auth_generation(),
                 scope: scope.clone(),
                 state: Arc::new(WindowResolution::new()),

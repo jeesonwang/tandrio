@@ -31,6 +31,8 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: true,
         generation: 0,
@@ -718,6 +720,35 @@ fn text_thinking_text_keeps_provider_block_order() {
 }
 
 #[test]
+fn pc_usage_stream_fields() {
+    for written in [None, Some(0u64), Some(3)] {
+        let mut acc = MessagesAccumulator::new(messages_scope());
+        let mut observed = serde_json::json!({"input_tokens": 10, "cache_read_input_tokens": 5});
+        if let Some(written) = written {
+            observed["cache_creation_input_tokens"] = written.into();
+        }
+        let event = serde_json::json!({"type": "message_start", "message": {"usage": observed}});
+        apply_messages(&mut acc, "message_start", &event.to_string());
+        apply_messages(
+            &mut acc,
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+        );
+        let usage = acc.into_response().unwrap().usage.unwrap();
+        let input = 15 + written.unwrap_or(0);
+        assert_eq!(usage.input_tokens, Some(input));
+        assert_eq!(usage.cached_input_tokens, Some(5));
+        assert_eq!(usage.completeness, UsageCompleteness::Complete);
+        assert_eq!(usage.authoritative_context_total(), Some(input + 2));
+        let serialized = serde_json::to_value(&usage).unwrap();
+        assert_eq!(
+            serialized.get("cache_creation_input_tokens"),
+            written.map(serde_json::Value::from).as_ref()
+        );
+    }
+}
+
+#[test]
 fn messages_cache_tokens_are_added_into_input() {
     let mut acc = MessagesAccumulator::new(messages_scope());
     apply_messages(
@@ -909,4 +940,351 @@ fn emits_tool_done_on_content_block_stop_before_message_stop() {
         other => panic!("expected ToolDone, got {other:?}"),
     }
     assert!(!acc.stopped);
+}
+
+fn fallback_ok() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_string(sse_events(&[("message_stop", "{}")]))
+}
+
+fn fallback_rejection() -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_string("UNKNOWN CACHE_CONTROL")
+}
+
+async fn fallback_server(responses: Vec<ResponseTemplate>) -> MockServer {
+    let server = MockServer::start().await;
+    let queue = std::sync::Mutex::new(std::collections::VecDeque::from(responses));
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(fallback_ok)
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn fallback_bodies(server: &MockServer) -> Vec<bool> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            body.pointer("/messages/0/content/0/cache_control")
+                .is_some()
+        })
+        .collect()
+}
+
+async fn fallback_turn(handle: &SamplerHandle, id: &str) -> Vec<SamplingEvent> {
+    let mut rx = handle.subscribe();
+    handle.submit(id.into(), req());
+    collect_until_terminal(&mut rx).await
+}
+
+#[tokio::test]
+async fn pc_fallback_basic_then_off() {
+    let server = fallback_server(vec![fallback_rejection(), fallback_ok()]).await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let first = fallback_turn(&handle, "first").await;
+    fallback_turn(&handle, "next").await;
+    assert_eq!(fallback_bodies(&server).await, [true, false, false]);
+    assert!(matches!(
+        first.last(),
+        Some(SamplingEvent::Completed { .. })
+    ));
+    assert_eq!(
+        first
+            .iter()
+            .filter(|e| matches!(e, SamplingEvent::StreamStarted { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pc_fallback_transient_keeps_format() {
+    let server = fallback_server(vec![
+        fallback_rejection(),
+        ResponseTemplate::new(503),
+        fallback_ok(),
+    ])
+    .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let first = fallback_turn(&handle, "first").await;
+    fallback_turn(&handle, "next").await;
+    assert_eq!(fallback_bodies(&server).await, [true, false, false, false]);
+    let sent = server.received_requests().await.unwrap();
+    let mut first_body: serde_json::Value = sent[0].body_json().unwrap();
+    first_body["messages"][0]["content"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_control");
+    assert_eq!(
+        sent[1].body_json::<serde_json::Value>().unwrap(),
+        first_body
+    );
+    assert_eq!(sent[2].body, sent[1].body);
+    assert_eq!(
+        first
+            .iter()
+            .filter(|e| matches!(e, SamplingEvent::Retrying { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pc_fallback_stream_terminal() {
+    let output = sse_events(&[(
+        "content_block_delta",
+        r#"{"index":0,"delta":{"type":"text_delta","text":"hello"}}"#,
+    )]);
+    for body in [
+        output.clone(),
+        output
+            + &sse_events(&[(
+                "error",
+                r#"{"error":{"type":"bad_request_error","message":"bad stream"}}"#,
+            )]),
+    ] {
+        let server = fallback_server(vec![
+            fallback_rejection(),
+            ResponseTemplate::new(200).set_body_string(body),
+        ])
+        .await;
+        let handle = SamplerHandle::spawn(cfg(&server));
+        assert!(matches!(
+            fallback_turn(&handle, "first").await.last(),
+            Some(SamplingEvent::Error { .. })
+        ));
+        fallback_turn(&handle, "next").await;
+        assert_eq!(fallback_bodies(&server).await, [true, false, true]);
+    }
+}
+
+#[tokio::test]
+async fn pc_fallback_reject_twice_and_unrelated() {
+    for (responses, expected) in [
+        (
+            vec![fallback_rejection(), fallback_rejection()],
+            vec![true, false, true],
+        ),
+        (
+            vec![ResponseTemplate::new(400).set_body_string("invalid model")],
+            vec![true, true],
+        ),
+    ] {
+        let server = fallback_server(responses).await;
+        let handle = SamplerHandle::spawn(cfg(&server));
+        assert!(matches!(
+            fallback_turn(&handle, "first").await.last(),
+            Some(SamplingEvent::Error { .. })
+        ));
+        fallback_turn(&handle, "next").await;
+        assert_eq!(fallback_bodies(&server).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn pc_fallback_without_markers() {
+    let server = fallback_server(vec![fallback_rejection()]).await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut request = req();
+    request.prompt_cache_options = Some(protocol::PromptCacheWireOptions {
+        enabled: false,
+        send_prompt_cache_key: false,
+        apply_messages_cache_control: false,
+        openai_breakpoints: None,
+    });
+    let mut rx = handle.subscribe();
+    handle.submit("no-markers".into(), request);
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(matches!(events.last(), Some(SamplingEvent::Error { .. })));
+    assert_eq!(fallback_bodies(&server).await, [false]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_fallback_old_binding_keeps_original_limit() {
+    for use_switch in [false, true] {
+        let server = fallback_server(vec![fallback_rejection(), fallback_ok()]).await;
+        let handle = SamplerHandle::spawn(cfg(&server));
+        let old = handle.bind_native_turn().await.unwrap();
+        if use_switch {
+            handle.apply_prompt_cache_switch(false).await.unwrap();
+            handle.apply_prompt_cache_switch(true).await.unwrap();
+        } else {
+            handle.update_endpoint(handle.current_endpoint()).unwrap();
+        }
+        let mut rx = handle.subscribe();
+        for id in ["old", "old-again"] {
+            let request = ConversationRequest::new(
+                old.replay_scope().clone(),
+                vec![ConversationItem::user("hi")],
+                vec![],
+            );
+            handle
+                .submit_bound_turn(old.clone(), id.into(), request.into(), None)
+                .unwrap();
+            assert!(matches!(
+                collect_until_terminal(&mut rx).await.last(),
+                Some(SamplingEvent::Completed { .. })
+            ));
+        }
+        fallback_turn(&handle, "current").await;
+        assert_eq!(fallback_bodies(&server).await, [true, false, false, true]);
+    }
+}
+
+// Hold the SSE connection after its headers so cancellation and epoch changes
+// occur after the server accepted the downgraded body and before message_stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_fallback_race_and_cancel() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for cancel in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut gate = Some(gate);
+            let mut sent = Vec::new();
+            for index in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut input = Vec::new();
+                let mut buffer = [0; 1024];
+                let body = loop {
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    input.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = input.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(body) =
+                            serde_json::from_slice::<serde_json::Value>(&input[end + 4..])
+                        {
+                            break body;
+                        }
+                    }
+                };
+                sent.push(
+                    body.pointer("/messages/0/content/0/cache_control")
+                        .is_some(),
+                );
+                if index == 0 {
+                    socket.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nunsupported cache_control").await.unwrap();
+                } else {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+                    if index == 1 {
+                        gate.take().unwrap().await.unwrap();
+                    }
+                    let _ = socket.write_all(b"event: message_stop\ndata: {}\n\n").await;
+                }
+            }
+            sent
+        });
+        let unused = MockServer::start().await;
+        let mut config = cfg(&unused);
+        config.base_url = base_url;
+        let handle = SamplerHandle::spawn(config);
+        let mut events = handle.subscribe();
+        handle.submit("old".into(), req());
+        assert!(matches!(
+            timeout(Duration::from_secs(3), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            SamplingEvent::StreamStarted { .. }
+        ));
+        if cancel {
+            handle.cancel("old");
+            assert!(matches!(
+                collect_until_terminal(&mut events).await.last(),
+                Some(SamplingEvent::Error {
+                    error: SamplingError::Cancelled,
+                    ..
+                })
+            ));
+            release.send(()).unwrap();
+        } else {
+            handle.update_endpoint(handle.current_endpoint()).unwrap();
+            release.send(()).unwrap();
+            assert!(matches!(
+                collect_until_terminal(&mut events).await.last(),
+                Some(SamplingEvent::Completed { .. })
+            ));
+        }
+        fallback_turn(&handle, "next").await;
+        assert_eq!(server.await.unwrap(), [true, false, true]);
+    }
+}
+
+#[tokio::test]
+async fn pc_fallback_redirected_get_cannot_reject_post_markers() {
+    let server = fallback_server(vec![
+        ResponseTemplate::new(303).insert_header("Location", "/messages"),
+        fallback_ok(),
+    ])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/messages"))
+        .respond_with(fallback_rejection())
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let first = fallback_turn(&handle, "redirect").await;
+    fallback_turn(&handle, "after").await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["POST", "GET", "POST"]
+    );
+    assert!(requests[1].body.is_empty());
+    assert!(matches!(first.last(), Some(SamplingEvent::Error { .. })));
+    assert!(requests[2]
+        .body_json::<serde_json::Value>()
+        .unwrap()
+        .pointer("/messages/0/content/0/cache_control")
+        .is_some());
+}
+
+#[tokio::test]
+async fn pc_fallback_redirected_success_cannot_confirm_endpoint_format() {
+    for status in [303, 307] {
+        let target = MockServer::start().await;
+        let expected_method = if status == 307 { "POST" } else { "GET" };
+        Mock::given(method(expected_method))
+            .respond_with(fallback_ok())
+            .expect(1)
+            .mount(&target)
+            .await;
+        let server = fallback_server(vec![
+            fallback_rejection(),
+            ResponseTemplate::new(status).insert_header("location", target.uri()),
+            fallback_ok(),
+        ])
+        .await;
+        let mut config = cfg(&server);
+        config.auth_scheme = AuthScheme::Bearer;
+        let handle = SamplerHandle::spawn(config);
+        let first = fallback_turn(&handle, "redirect").await;
+        fallback_turn(&handle, "after").await;
+        assert!(matches!(
+            first.last(),
+            Some(SamplingEvent::Completed { .. })
+        ));
+        assert_eq!(fallback_bodies(&server).await, [true, false, true]);
+        let direct = server.received_requests().await.unwrap();
+        assert!(direct
+            .iter()
+            .all(|r| r.headers.contains_key("authorization")));
+        assert!(!target.received_requests().await.unwrap()[0]
+            .headers
+            .contains_key("authorization"));
+        target.verify().await;
+    }
 }

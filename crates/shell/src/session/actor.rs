@@ -3874,8 +3874,10 @@ impl SessionActor {
                     origins,
                     respond_to,
                 } => {
-                    self.replace_route_catalog(routes, default_thinking_level, origins);
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(
+                        self.replace_route_catalog(routes, default_thinking_level, origins)
+                            .await,
+                    );
                 }
                 other => self.deferred.push_back(other),
             }
@@ -4140,6 +4142,13 @@ impl SessionActor {
                 return;
             }
         };
+        let cache_lineage = match self.turn_ctx.chat.cache_lineage().await {
+            Ok(saved) => saved,
+            Err(error) => {
+                let _ = respond_to.send(Err(error.to_string()));
+                return;
+            }
+        };
         // A result and its committed baseline publish under the same lock.
         let _publication = self.turn_ctx.bridge.file_read_initialization().lock().await;
         match self.turn_ctx.chat.working_replay_bundle(false).await {
@@ -4161,6 +4170,8 @@ impl SessionActor {
                     mcp: self.origins.mcp.clone(),
                 };
                 let _ = respond_to.send(Ok(ForkSnapshot {
+                    cache_lineage,
+                    native_cache_policy: !self.turn_ctx.sampler.is_guarded(),
                     items,
                     file_reads,
                     is_mid_turn,
@@ -4804,12 +4815,28 @@ impl SessionActor {
         );
     }
 
-    fn replace_route_catalog(
+    async fn replace_route_catalog(
         &mut self,
         routes: Vec<RouteSnapshot>,
         default_thinking_level: protocol::ThinkingLevel,
         origins: Option<RouteCatalogOrigins>,
-    ) {
+    ) -> Result<(), String> {
+        if let Some(global) = origins.as_ref().and_then(|o| o.prompt_cache_enabled) {
+            self.turn_ctx
+                .sampler
+                .apply_prompt_cache_switch(global)
+                .await?;
+            self.turn_ctx.aux_model.root_cache_switch.publish(global);
+            if let Some(startup) = &mut self.turn_ctx.startup_route {
+                startup.endpoint.apply_prompt_cache_switch(global);
+            }
+            if let Some(slot) = &self.turn_ctx.live_route {
+                slot.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .endpoint
+                    .apply_prompt_cache_switch(global);
+            }
+        }
         self.turn_ctx.routes = routes;
         self.turn_ctx.default_thinking_level = default_thinking_level;
         self.turn_ctx
@@ -4830,6 +4857,7 @@ impl SessionActor {
         // Opening a refreshed picker does not apply its endpoint. Keep the
         // published active source paired with the sampler until a successful bind.
         self.publish_live_config();
+        Ok(())
     }
 
     fn discard_unprocessed(&mut self) {
@@ -4924,7 +4952,7 @@ impl SessionActor {
             SessionCommand::ReloadResourcesCompleted { .. }
             | SessionCommand::SkillsDirtyRefreshCompleted { .. } => {}
             SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                let _ = respond_to.send(());
+                let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::ReadAutoCompactThreshold { respond_to } => {
                 let _ = respond_to.send(self.turn_ctx.sampler.auto_compact_threshold_percent());
@@ -5556,7 +5584,7 @@ impl SessionActor {
         result
     }
 
-    fn collect_safe_config_commands(&mut self) {
+    async fn collect_safe_config_commands(&mut self) {
         let mut commands = std::mem::take(&mut self.deferred);
         let count = self.mailbox.len();
         for _ in 0..count {
@@ -5583,8 +5611,10 @@ impl SessionActor {
                     origins,
                     respond_to,
                 } => {
-                    self.replace_route_catalog(routes, default_thinking_level, origins);
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(
+                        self.replace_route_catalog(routes, default_thinking_level, origins)
+                            .await,
+                    );
                 }
                 other => self.deferred.push_back(other),
             }
@@ -5737,7 +5767,7 @@ impl SessionActor {
         let previous_phase = self.phase;
         self.phase = CoreTurnPhase::CommittingConfig;
         loop {
-            self.collect_safe_config_commands();
+            self.collect_safe_config_commands().await;
             let Some(pending) = self.config_queue.pop_front() else {
                 break;
             };
@@ -5974,6 +6004,7 @@ impl SessionActor {
                 snapshot.endpoint.context_window,
                 snapshot.endpoint.max_completion_tokens,
                 usage,
+                super::CacheUsageSnapshot::from(&staged.ledger),
                 route_outbox.take().expect("reserved route output"),
             ) {
                 Ok(refresh) => refresh,
@@ -7137,8 +7168,7 @@ impl SessionActor {
                         origins,
                         respond_to,
                     }) => {
-                        self.replace_route_catalog(routes, default_thinking_level, origins);
-                        let _ = respond_to.send(());
+                        let _ = respond_to.send(self.replace_route_catalog(routes, default_thinking_level, origins).await);
                     }
                     Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
                         self.turn_ctx
@@ -7593,8 +7623,7 @@ impl SessionActor {
                         origins,
                         respond_to,
                     }) => {
-                        self.replace_route_catalog(routes, default_thinking_level, origins);
-                        let _ = respond_to.send(());
+                        let _ = respond_to.send(self.replace_route_catalog(routes, default_thinking_level, origins).await);
                     }
                     Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
                         self.turn_ctx
@@ -8232,8 +8261,10 @@ impl SessionActor {
                     origins,
                     respond_to,
                 }) => {
-                    self.replace_route_catalog(routes, default_thinking_level, origins);
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(
+                        self.replace_route_catalog(routes, default_thinking_level, origins)
+                            .await,
+                    );
                 }
                 Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
                     self.turn_ctx
@@ -9408,6 +9439,8 @@ mod tests {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: false,
             accepts_images: false,
             parallel_tool_calls: None,
@@ -10593,6 +10626,7 @@ mod tests {
                 routes: Vec::new(),
                 default_thinking_level: protocol::ThinkingLevel::Medium,
                 origins: Some(super::super::RouteCatalogOrigins {
+                    prompt_cache_enabled: None,
                     providers: catalog_providers,
                     startup: None,
                     live: Arc::new(Mutex::new(None)),
@@ -10601,7 +10635,7 @@ mod tests {
                 respond_to: rep_tx,
             })
             .unwrap();
-        rep_rx.await.unwrap();
+        rep_rx.await.unwrap().unwrap();
 
         let (snap_tx, snap_rx) = oneshot::channel();
         cmd_tx

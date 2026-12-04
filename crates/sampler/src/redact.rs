@@ -8,7 +8,7 @@ use crate::config::SamplerConfig;
 use crate::events::SamplingError;
 use crate::provider_error::truncate_provider_error_body;
 
-pub(crate) struct ErrorRedactor {
+pub struct ErrorRedactor {
     needles: Vec<String>,
 }
 
@@ -19,41 +19,58 @@ impl std::fmt::Debug for ErrorRedactor {
 }
 
 impl ErrorRedactor {
-    pub(crate) fn from_config(config: &SamplerConfig) -> Self {
+    pub fn from_config(config: &SamplerConfig) -> Self {
+        Self::from_endpoint_parts(
+            config.api_key.as_deref(),
+            &config.headers,
+            &config.query_params,
+            &config.base_url,
+            config.api_backend,
+            config.models_url.as_deref(),
+        )
+    }
+
+    pub fn from_endpoint_parts(
+        api_key: Option<&str>,
+        headers: &[(String, String)],
+        query_params: &[(String, String)],
+        base_url: &str,
+        api_backend: protocol::ApiBackend,
+        models_url: Option<&str>,
+    ) -> Self {
         let mut redactor = Self {
             needles: Vec::new(),
         };
-        if let Some(key) = &config.api_key {
+        if let Some(key) = api_key {
             redactor.add(key);
             redactor.add(key.trim());
         }
-        for (name, value) in &config.headers {
-            redactor.add(value);
-            // Auth echoes often omit the scheme. Do not require a minimum
-            // secret length: even a one-character credential is confidential.
-            if name.eq_ignore_ascii_case("authorization")
-                || name.eq_ignore_ascii_case("proxy-authorization")
-                || value.starts_with("Bearer ")
-                || value.starts_with("Basic ")
-            {
-                if let Some((_, credential)) = value.split_once(' ') {
+        for (name, raw) in headers {
+            redactor.add(raw);
+            let value = raw.trim_matches([' ', '\t']);
+            if value.len() != raw.len() {
+                redactor.add(value);
+            }
+            // Auth echoes often omit the scheme. Even a one-character credential is confidential.
+            if let Some((scheme, credential)) = value.split_once(' ') {
+                if name.eq_ignore_ascii_case("authorization")
+                    || name.eq_ignore_ascii_case("proxy-authorization")
+                    || scheme.eq_ignore_ascii_case("Bearer")
+                    || scheme.eq_ignore_ascii_case("Basic")
+                {
                     redactor.add(credential.trim());
                 }
             }
         }
-        for (_, value) in &config.query_params {
+        for (_, value) in query_params {
             redactor.add(value);
         }
-        redactor.add_url(&config.base_url);
-        if let Ok(url) = crate::client::endpoint_url(
-            &config.base_url,
-            config.api_backend.path(),
-            &config.query_params,
-        ) {
+        redactor.add_url(base_url);
+        if let Ok(url) = crate::client::endpoint_url(base_url, api_backend.path(), query_params) {
             redactor.add_url(&url);
         }
         // The same snapshot can be inspected while discovery is running.
-        if let Some(url) = &config.models_url {
+        if let Some(url) = models_url {
             redactor.add_url(url);
         }
         redactor.needles.sort_unstable_by(|left, right| {
@@ -122,6 +139,73 @@ impl ErrorRedactor {
         let _ = url.set_username("");
         let _ = url.set_password(None);
         self.add(url.as_str());
+    }
+
+    pub(crate) fn can_persist_cache_overrides(
+        local: &protocol::PromptCacheOverrides,
+        redactor: impl FnOnce() -> Self,
+    ) -> bool {
+        if local.prompt_cache_key.is_none() && local.prompt_cache_session_header.is_none() {
+            return true;
+        }
+        let redactor = redactor();
+        [
+            local.prompt_cache_key.as_deref(),
+            local.prompt_cache_session_header.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|value| !redactor.contains_endpoint_value(value) && redactor.text(value) == value)
+    }
+
+    /// A pinned key may name a shared child lineage only after removing any
+    /// endpoint credential material. Preserve ordinary user-provided seeds.
+    pub(crate) fn child_cache_seed(&self, raw: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let key = raw.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if !self.contains_endpoint_value(key) {
+            return Some(key.into());
+        }
+        let digest = Sha256::digest(key.as_bytes());
+        Some(format!(
+            "pc_{:032x}",
+            u128::from_be_bytes(digest[..16].try_into().expect("SHA-256 prefix"))
+        ))
+    }
+
+    /// Cache keys are arbitrary strings, not structured provider diagnostics.
+    /// Match the endpoint's literal and encoded values even inside malformed JSON.
+    pub(crate) fn contains_endpoint_value(&self, value: &str) -> bool {
+        let mut text = std::borrow::Cow::Borrowed(value);
+        for _ in 0..=16 {
+            if text.char_indices().any(|(offset, _)| {
+                self.needles
+                    .iter()
+                    .any(|needle| encoded_starts_with(&text[offset..], needle))
+            }) {
+                return true;
+            }
+            if !text.contains('\\') {
+                return false;
+            }
+            let Some(decoded) = decode_json_escape_layer(&text) else {
+                return false;
+            };
+            text = std::borrow::Cow::Owned(decoded);
+        }
+        true
+    }
+
+    /// Replace the complete identifier when it contains endpoint credentials.
+    pub fn safe_identifier<'a>(&self, value: &'a str) -> &'a str {
+        if self.text(value) == value {
+            value
+        } else {
+            "[redacted]"
+        }
     }
 
     pub(crate) fn text(&self, value: &str) -> String {
@@ -358,4 +442,43 @@ fn encoded_starts_with(value: &str, secret: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod child_cache_tests {
+    #[test]
+    fn pc_request_padded_auth_scheme_credentials_are_redacted() {
+        for value in [" \tBearer only-token\t ", "\tbAsIc only-token "] {
+            let r = super::ErrorRedactor::from_endpoint_parts(
+                None,
+                &[("x-auth".into(), value.into())],
+                &[],
+                "https://test.invalid",
+                protocol::ApiBackend::Messages,
+                None,
+            );
+            assert!(r.contains_endpoint_value("only-token"));
+            assert!(r.child_cache_seed("only-token").unwrap().starts_with("pc_"));
+        }
+    }
+    #[test]
+    fn pc_request_literal_redaction_marker_is_also_an_endpoint_credential() {
+        let r = super::ErrorRedactor::from_endpoint_parts(
+            Some("[redacted]"),
+            &[],
+            &[],
+            "https://test.invalid",
+            protocol::ApiBackend::Responses,
+            None,
+        );
+        assert!(r.child_cache_seed("[redacted]").unwrap().starts_with("pc_"));
+        assert!(r
+            .child_cache_seed(r"prefix\u005bredacted]")
+            .unwrap()
+            .starts_with("pc_"));
+        assert_eq!(
+            r.child_cache_seed("{project:stable}").as_deref(),
+            Some("{project:stable}")
+        );
+    }
 }

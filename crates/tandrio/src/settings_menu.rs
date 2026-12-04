@@ -319,6 +319,7 @@ mod tests {
     #[test]
     fn startup_model_unique_bare_id_selects_provider_route() {
         let catalog = ProviderCatalog {
+            prompt_cache_enabled: true,
             providers: vec![
                 startup_provider("default", "other"),
                 startup_provider("openai", "gpt-5"),
@@ -343,6 +344,7 @@ mod tests {
         assert!(!writes[index].clear_provider);
 
         let ambiguous = ProviderCatalog {
+            prompt_cache_enabled: true,
             providers: vec![
                 startup_provider("anthropic", "gpt-5"),
                 startup_provider("openai", "gpt-5"),
@@ -360,6 +362,7 @@ mod tests {
     #[test]
     fn startup_model_file_provider_missing_pair_stays_ahead_of_unique_bare_id() {
         let catalog = ProviderCatalog {
+            prompt_cache_enabled: true,
             providers: vec![
                 startup_provider("anthropic", "other"),
                 startup_provider("openai", "gpt-5"),
@@ -382,6 +385,7 @@ mod tests {
         use crate::config::ModelCapabilities;
         use protocol::{ApiBackend, AuthScheme};
         crate::config::ProviderDefinition {
+            prompt_cache_overrides: Default::default(),
             route_name: route.to_string(),
             api: ApiBackend::ChatCompletions,
             base_url: format!("https://{route}.example/v1"),
@@ -394,6 +398,8 @@ mod tests {
             models_inherit_request_config: false,
             include_stream_options: true,
             models: vec![ModelCapabilities {
+                prompt_cache: Default::default(),
+                prompt_cache_overrides: Default::default(),
                 id: model_id.to_string(),
                 name: model_id.to_string(),
                 context_window: None,

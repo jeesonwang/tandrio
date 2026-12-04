@@ -126,6 +126,8 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -181,6 +183,8 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         model: "model-b".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "model-b"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -215,6 +219,8 @@ fn empty_id_only_reasoning_is_skipped() {
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -746,4 +752,272 @@ fn responses_encodes_temperature_when_set() {
     let encoded_active = encode_responses(&active_reasoning).unwrap();
     assert!(encoded_active.get("temperature").is_none());
     assert_eq!(encoded_active["reasoning"]["effort"], "low");
+}
+
+fn pc_wire_options(
+    mode: PromptCacheMode,
+    breakpoint: PromptCacheBreakpoint,
+) -> PromptCacheWireOptions {
+    PromptCacheWireOptions {
+        enabled: true,
+        send_prompt_cache_key: true,
+        apply_messages_cache_control: false,
+        openai_breakpoints: Some(OpenAiPromptCacheOptions {
+            mode,
+            ttl: PromptCacheTtl::Minutes30,
+            breakpoint,
+        }),
+    }
+}
+
+#[test]
+fn pc_wire_responses_boundaries() {
+    use serde_json::json;
+
+    for images in [
+        vec![],
+        vec![ImageRef::remote("https://x/tool.png").unwrap()],
+    ] {
+        let mut req = sample_req("{}", "checking").with_prompt_cache_key("session-abc");
+        req.items[1] = user_item(
+            "read a.rs",
+            vec![ImageRef::remote("https://x/user.png").unwrap()],
+        );
+        let ConversationItem::Assistant(assistant) = &mut req.items[2] else {
+            panic!("expected assistant tool calls");
+        };
+        assistant.tool_calls.push(ToolCall {
+            id: "c2".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        });
+        req.items.push(tool_item("c2", "last result", images));
+        let baseline = encode_responses(&req).unwrap();
+        assert_eq!(baseline["prompt_cache_key"], "session-abc");
+        assert!(baseline.get("prompt_cache_options").is_none());
+
+        req.prompt_cache_options = Some(pc_wire_options(
+            PromptCacheMode::Explicit,
+            PromptCacheBreakpoint::Auto,
+        ));
+        req.prompt_cache_session_id = Some("http-only".into());
+        let body = encode_responses(&req).unwrap();
+        assert_eq!(body["instructions"], baseline["instructions"]);
+        assert_eq!(body["input"][4], baseline["input"][4]);
+        assert_eq!(body["input"][5]["call_id"], baseline["input"][5]["call_id"]);
+        let marker = json!({"mode": "explicit"});
+        let user_parts = body["input"][0]["content"].as_array().unwrap();
+        assert_eq!(
+            user_parts.last().unwrap()["prompt_cache_breakpoint"],
+            marker
+        );
+        let output_parts = body["input"][5]["output"].as_array().unwrap();
+        assert_eq!(
+            output_parts.last().unwrap()["prompt_cache_breakpoint"],
+            marker
+        );
+
+        let mut expected = baseline.clone();
+        expected["prompt_cache_options"] = json!({"mode": "explicit", "ttl": "30m"});
+        expected["input"][0]["content"][2]["prompt_cache_breakpoint"] = marker.clone();
+        if let Some(parts) = expected["input"][5]["output"].as_array_mut() {
+            parts[2]["prompt_cache_breakpoint"] = marker;
+        } else {
+            expected["input"][5]["output"] = json!([
+                {"type": "input_text", "text": "last result", "prompt_cache_breakpoint": marker}
+            ]);
+        }
+        assert_eq!(body, expected);
+        assert!(body.get("prompt_cache_session_id").is_none());
+    }
+}
+
+#[test]
+fn pc_wire_responses_options_and_dto() {
+    use serde_json::json;
+
+    let mut req = sample_req("{}", "").with_prompt_cache_key(" a b ");
+    let baseline = encode_responses(&req).unwrap();
+    assert_eq!(
+        baseline["prompt_cache_key"],
+        "pc_c8687a08aa5d6ed2044328fa6a697ab8"
+    );
+    let bare_mismatched_scope = ConversationRequest {
+        provider_scope: scope(ApiBackend::ChatCompletions, "test", "gpt-5"),
+        ..req.clone()
+    };
+    assert!(encode_responses(&bare_mismatched_scope)
+        .unwrap()
+        .get("prompt_cache_key")
+        .is_none());
+
+    req.prompt_cache_session_id = Some("header-only".into());
+
+    for (mode, breakpoint, mode_wire) in [
+        (
+            PromptCacheMode::Implicit,
+            PromptCacheBreakpoint::Auto,
+            "implicit",
+        ),
+        (
+            PromptCacheMode::Explicit,
+            PromptCacheBreakpoint::None,
+            "explicit",
+        ),
+    ] {
+        let mut options = pc_wire_options(mode, breakpoint);
+        options.openai_breakpoints.as_mut().unwrap().ttl = PromptCacheTtl::Hours12;
+        req.prompt_cache_options = Some(options);
+        let mut expected = baseline.clone();
+        expected["prompt_cache_options"] = json!({"mode": mode_wire, "ttl": "12h"});
+        assert_eq!(encode_responses(&req).unwrap(), expected);
+    }
+
+    let mut dto = serde_json::to_value(&req).unwrap();
+    assert_eq!(dto["prompt_cache_key"], " a b ");
+    assert!(dto.get("prompt_cache_options").is_none());
+    assert!(dto.get("prompt_cache_session_id").is_none());
+    dto["prompt_cache_options"] = json!({"enabled": true});
+    dto["prompt_cache_session_id"] = json!("should not load");
+    let restored: ConversationRequest = serde_json::from_value(dto).unwrap();
+    assert_eq!(restored.prompt_cache_key.as_deref(), Some(" a b "));
+    assert_eq!(restored.prompt_cache_session_id, None);
+    assert_eq!(restored.prompt_cache_options, None);
+    assert_eq!(encode_responses(&restored).unwrap(), baseline);
+
+    req.prompt_cache_options.as_mut().unwrap().enabled = false;
+    let body = encode_responses(&req).unwrap();
+    assert!(body.get("prompt_cache_options").is_none());
+    assert!(body.get("prompt_cache_key").is_none());
+    assert_eq!(body["input"], baseline["input"]);
+
+    req.prompt_cache_options.as_mut().unwrap().enabled = true;
+    req.prompt_cache_options
+        .as_mut()
+        .unwrap()
+        .send_prompt_cache_key = false;
+    let body = encode_responses(&req).unwrap();
+    assert!(body.get("prompt_cache_key").is_none());
+    assert_eq!(body["prompt_cache_options"]["mode"], "explicit");
+
+    req.prompt_cache_options
+        .as_mut()
+        .unwrap()
+        .send_prompt_cache_key = true;
+    req.prompt_cache_key = Some(" \t\n ".into());
+    assert!(encode_responses(&req)
+        .unwrap()
+        .get("prompt_cache_key")
+        .is_none());
+}
+
+fn cache_turn(label: &str, images: Vec<ImageRef>) -> [ConversationItem; 3] {
+    [
+        ConversationItem::user(format!("ask {label}")),
+        ConversationItem::assistant(
+            format!("work {label}"),
+            vec![ToolCall {
+                id: format!("call_{label}"),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ),
+        tool_item(&format!("call_{label}"), &format!("result {label}"), images),
+    ]
+}
+
+#[test]
+fn pc_wire_stable_prefix_across_fork() {
+    use protocol::conversation::chat_completions::encode_chat_completions;
+    use serde_json::{json, Value};
+
+    type Encode = fn(&ConversationRequest) -> std::result::Result<Value, ProviderStateError>;
+    // Keep the image-trust instruction already present in the shared Chat prefix.
+    let mut shared = vec![ConversationItem::system(
+        "long shared instructions\n".repeat(100),
+    )];
+    shared.extend(cache_turn(
+        "shared",
+        vec![ImageRef::remote("https://x/shared.png").unwrap()],
+    ));
+
+    for (backend, encode, history, role_field, tool_role, output_field, call_id_field) in [
+        (
+            ApiBackend::Responses,
+            encode_responses as Encode,
+            "input",
+            "type",
+            "function_call_output",
+            "output",
+            "call_id",
+        ),
+        (
+            ApiBackend::ChatCompletions,
+            encode_chat_completions as Encode,
+            "messages",
+            "role",
+            "tool",
+            "content",
+            "tool_call_id",
+        ),
+    ] {
+        let mut first = sample_req("{}", "");
+        first.provider_scope = scope(backend, "test", "gpt-5");
+        first.items = shared.clone();
+        first.prompt_cache_options = Some(pc_wire_options(
+            PromptCacheMode::Explicit,
+            PromptCacheBreakpoint::Auto,
+        ));
+        let first_body = encode(&first).unwrap();
+        let shared_wire = first_body[history].as_array().unwrap();
+        assert_eq!(
+            shared_wire[0]["content"][0]["prompt_cache_breakpoint"],
+            json!({"mode": "explicit"})
+        );
+
+        let mut continued = first.clone();
+        for label in ["one", "two", "three", "four", "five"] {
+            continued.items.extend(cache_turn(label, vec![]));
+        }
+        let mut fork = first;
+        for label in ["fork", "branch"] {
+            fork.items.extend(cache_turn(label, vec![]));
+        }
+        for (request, expected_ids) in [
+            (
+                continued,
+                vec![
+                    "call_one",
+                    "call_two",
+                    "call_three",
+                    "call_four",
+                    "call_five",
+                ],
+            ),
+            (fork, vec!["call_fork", "call_branch"]),
+        ] {
+            let body = encode(&request).unwrap();
+            let wire = body[history].as_array().unwrap();
+            assert_eq!(body["instructions"], first_body["instructions"]);
+            assert_eq!(body["tools"], first_body["tools"]);
+            assert_eq!(&wire[..shared_wire.len()], shared_wire);
+            let suffix: Vec<_> = wire[shared_wire.len()..]
+                .iter()
+                .filter(|item| item[role_field] == tool_role)
+                .collect();
+            assert_eq!(suffix.len(), expected_ids.len());
+            for (item, id) in suffix.into_iter().zip(expected_ids) {
+                assert_eq!(item[call_id_field], id);
+                assert_eq!(
+                    item[output_field][0]["prompt_cache_breakpoint"],
+                    json!({"mode": "explicit"})
+                );
+            }
+            let marked = body
+                .to_string()
+                .matches("\"prompt_cache_breakpoint\"")
+                .count();
+            assert!(marked > 4, "earlier eligible boundaries must stay marked");
+        }
+    }
 }

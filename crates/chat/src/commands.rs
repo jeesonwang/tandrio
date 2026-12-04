@@ -14,7 +14,10 @@ use tokio::sync::oneshot;
 
 use crate::client_content::{PreparedContent, PromptAccepted, PromptInsertError};
 use crate::usage::TokenLedger;
-use crate::{ChatResult, CommittedCompaction, CompactCommitBudget, CompactSnapshot, RequestAnchor};
+use crate::{
+    CacheLineage, ChatResult, CommittedCompaction, CompactCommitBudget, CompactSnapshot,
+    PendingTaskCacheKey, RequestAnchor,
+};
 
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -234,6 +237,23 @@ pub(crate) enum ChatCommand {
         usage: TokenUsage,
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    CacheLineage {
+        reply: oneshot::Sender<ChatResult<CacheLineage>>,
+    },
+    InitCacheLineage {
+        inherited: CacheLineage,
+        candidate: Option<PendingTaskCacheKey>,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
+    AttachPendingTaskCacheKey {
+        candidate: PendingTaskCacheKey,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
+    ResolveCacheLineage {
+        shared: bool,
+        promote: bool,
+        reply: oneshot::Sender<ChatResult<Option<String>>>,
+    },
     UsageSnapshot {
         reply: oneshot::Sender<ChatResult<TokenLedger>>,
     },
@@ -250,7 +270,6 @@ pub(crate) enum ChatCommand {
     },
     PrepareRewind {
         items: Vec<ConversationItem>,
-        ledger: TokenLedger,
         txn_id: String,
         reply: oneshot::Sender<ChatResult<RewindPrepareInfo>>,
     },

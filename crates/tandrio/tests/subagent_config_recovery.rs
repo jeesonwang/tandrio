@@ -2717,3 +2717,342 @@ async fn prompt_v1_tree_probe() {
         ),
     }
 }
+
+#[tokio::test]
+async fn pc_route_cold_reload() {
+    for (api, host, options) in [
+        ("chat_completions", "api.x.ai", ""),
+        (
+            "responses",
+            "api.openai.com",
+            ", supports_prompt_cache_breakpoints = true, prompt_cache_ttl = '12h'",
+        ),
+        ("messages", "messages.example", ""),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let provider = format!("providers = [{{id='a', api='{api}', base_url='https://{host}/v1', auth_scheme='none', prompt_cache=true, models=[{{id='a-model', shared_prompt_cache=true{options}}}]}}]");
+        std::fs::write(&path, format!("prompt_cache=true\n{provider}")).unwrap();
+        let old = load_wiring(&path, dir.path());
+        let saved = disk_snapshot(&old, dir.path());
+        assert!(saved.route.prompt_cache_overrides.is_some());
+        std::fs::write(&path, format!("prompt_cache=false\n{provider}")).unwrap();
+        let fresh = load_wiring(&path, dir.path());
+        let resolver = fresh.child_config_resolver().unwrap();
+        for legacy in [false, true] {
+            let mut json = serde_json::to_value(&saved).unwrap();
+            if legacy {
+                json["route"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("prompt_cache_overrides");
+            }
+            let saved = serde_json::from_value(json).unwrap();
+            let restored = resolver.resolve(&saved).await.unwrap();
+            let sampler = shell::sampler_config_from_route(&restored.route, 60).unwrap();
+            assert!(!sampler.prompt_cache.enabled);
+            assert!(sampler.prompt_cache.shared_prompt_cache);
+            assert_eq!(
+                sampler.prompt_cache,
+                fresh
+                    .routing()
+                    .active_route
+                    .as_ref()
+                    .unwrap()
+                    .endpoint
+                    .prompt_cache
+            );
+        }
+        let resolver = old.child_config_resolver().unwrap();
+        resolver.sync_catalog_with_prompt_cache(&[], false);
+        assert!(
+            !resolver
+                .resolve(&saved)
+                .await
+                .unwrap()
+                .route
+                .endpoint
+                .prompt_cache
+                .enabled
+        );
+    }
+}
+
+#[tokio::test]
+async fn pc_route_cold_reload_recovers_secret_collisions_only_from_verified_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let provider = PROVIDER.replace(
+        "auth_scheme = \"none\"",
+        "api_key = 'AUTH_CANARY', prompt_cache_key = 'AUTH_CANARY'",
+    );
+    std::fs::write(&path, &provider).unwrap();
+    let wiring = load_wiring(&path, dir.path());
+    let saved = disk_snapshot(&wiring, dir.path());
+    assert!(!serde_json::to_string(&saved)
+        .unwrap()
+        .contains("AUTH_CANARY"));
+    let restored = wiring
+        .child_config_resolver()
+        .unwrap()
+        .resolve(&saved)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.route.endpoint.prompt_cache.pinned_key.as_deref(),
+        Some("AUTH_CANARY")
+    );
+    std::fs::write(&path, provider.replace("AUTH_CANARY", "CHANGED")).unwrap();
+    assert_eq!(
+        wiring
+            .child_config_resolver()
+            .unwrap()
+            .resolve(&saved)
+            .await
+            .err()
+            .unwrap(),
+        ReloadConfigError::ConfigChanged
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_cold_first_http() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let chat = "supports_prompt_cache_key=true, prompt_cache_session_header='x-grok-conv-id',";
+    let responses = concat!(
+        "supports_prompt_cache_key=true, supports_prompt_cache_breakpoints=true, ",
+        "prompt_cache_mode='explicit', prompt_cache_ttl='12h',"
+    );
+    let routes = [
+        ("chat_completions", chat),
+        ("responses", responses),
+        ("messages", ""),
+    ];
+    for (api, capability) in routes {
+        for legacy in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_string("fixture stop"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let path = tmp.path().join("config.toml");
+            let provider = format!("providers=[{{id='a', api='{api}', base_url='{}', auth_scheme='none', model_discovery=false, prompt_cache=true, {capability} models=[{{id='a-model'}}]}}]",server.uri());
+            std::fs::write(&path, format!("prompt_cache=true\n{provider}")).unwrap();
+            let old = load_wiring(&path, tmp.path());
+            let mut saved = serde_json::to_value(disk_snapshot(&old, tmp.path())).unwrap();
+            if legacy {
+                saved["route"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("prompt_cache_overrides");
+            }
+            let (parent_path, _, target) =
+                seed_completed_record(tmp.path(), serde_json::from_value(saved).unwrap());
+            std::fs::write(&path, format!("prompt_cache=false\n{provider}")).unwrap();
+            let wiring = load_wiring(&path, tmp.path());
+            let cfg = shell::sampler_config_from_route(
+                wiring.routing().active_route.as_ref().unwrap(),
+                60,
+            )
+            .unwrap();
+            let (root_sampler, _) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
+            let handle = AgentHost::new_session(
+                tmp.path().into(),
+                cfg,
+                Arc::new(AtomicPermission::allow_all()),
+                Some(parent_path),
+                wiring.with_sampler_override(root_sampler),
+            )
+            .await
+            .unwrap();
+            let turn = handle.submit_prompt("resume child".into()).unwrap();
+            turn.accepted.await.unwrap().unwrap();
+            handle
+                .agent_control()
+                .unwrap()
+                .send_agent_message(
+                    target,
+                    "continue".into(),
+                    AgentMessageMode::Steer,
+                    None,
+                    "resume",
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let received = timeout(Duration::from_secs(4), async {
+                loop {
+                    let requests = server.received_requests().await.unwrap();
+                    if !requests.is_empty() {
+                        break requests;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("restored child must reach the original provider");
+            let body = received[0]
+                .body_json::<serde_json::Value>()
+                .unwrap()
+                .to_string();
+            for signal in [
+                "prompt_cache_key",
+                "prompt_cache_options",
+                "prompt_cache_breakpoint",
+                "cache_control",
+            ] {
+                assert!(!body.contains(signal), "{api} legacy={legacy}: {signal}");
+            }
+            assert!(received[0].headers.get("x-grok-conv-id").is_none());
+            handle.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_guarded_history_fork_rechecks_persisted_cache_strings() {
+    let rotated = "rotation-overlap";
+    for (earlier_pin, earlier_header) in [
+        (rotated, "x-session"),
+        ("old-pin", rotated),
+        ("old-pin", "x-session"),
+    ] {
+        guarded_history_fork_cache_case(rotated, earlier_pin, earlier_header).await;
+    }
+}
+
+async fn guarded_history_fork_cache_case(rotated: &str, earlier_pin: &str, earlier_header: &str) {
+    use acp::{CatalogAccess, ConnectionAuth, CONFIGURED_CREDENTIALS};
+    use serde_json::json;
+    use wiremock::{
+        matchers::{body_partial_json, header, method},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let config = |credential: &str, pin: &str, header: &str| {
+        format!(
+        "providers=[{{id='a', api='chat_completions', base_url='{}', api_key='{credential}', model_discovery=false, supports_prompt_cache_key=true, shared_prompt_cache=true, prompt_cache_key='{pin}', prompt_cache_session_header='{header}', models=[{{id='a-model'}}]}}]", server.uri()
+    )
+    };
+    let path = tmp.path().join("config.toml");
+    std::fs::write(&path, config("startup-token", earlier_pin, earlier_header)).unwrap();
+    let wiring = load_wiring(&path, tmp.path());
+    let initial = disk_snapshot(&wiring, tmp.path());
+    let public = initial.route.prompt_cache_overrides.unwrap();
+    assert_eq!(public.prompt_cache_key.as_deref(), Some(earlier_pin));
+    assert_eq!(
+        public.prompt_cache_session_header.as_deref(),
+        Some(earlier_header)
+    );
+    let mut public_config =
+        shell::sampler_config_from_route(wiring.routing().active_route.as_ref().unwrap(), 60)
+            .unwrap();
+
+    // The already-projected wiring retains the earlier pin. The guarded source
+    // reloads the current endpoint for the turn, including its changed pin and credential.
+    let source_path = tmp.path().join("live-auth.toml");
+    std::fs::write(
+        &source_path,
+        config("startup-token", earlier_pin, earlier_header),
+    )
+    .unwrap();
+    let source = tandrio::acp_auth::AppCredentialSource::with_env_reader(
+        Some(source_path.clone()),
+        Cli::try_parse_from(["tandrio"]).unwrap(),
+        EnvSnapshot::default,
+    );
+    let access = Arc::new(
+        ConnectionAuth::new(Arc::new(source), "a", Arc::new(CatalogAccess::default())).unwrap(),
+    );
+    access.login(CONFIGURED_CREDENTIALS).unwrap();
+    std::fs::write(
+        &source_path,
+        config(rotated, "current-pin", "x-current-session"),
+    )
+    .unwrap();
+
+    let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"spawn-history","type":"function","function":{
+        "name":"spawn_agent","arguments":json!({"task_name":"history","message":"follow","fork_turns":"all"}).to_string()
+    }}]},"finish_reason":"tool_calls"}]});
+    Mock::given(method("POST"))
+        .and(header(
+            "authorization",
+            format!("Bearer {rotated}").as_str(),
+        ))
+        .and(body_partial_json(json!({"prompt_cache_key":"current-pin"})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(format!("data: {call}\n\ndata: [DONE]\n\n")),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)
+        .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+        .with_priority(10).mount(&server).await;
+    public_config.provider_scope =
+        ProviderScope::new(protocol::ApiBackend::ChatCompletions, "a", "a-model");
+    let guarded = sampler::SamplerHandle::spawn_with_access(public_config.clone(), access.clone());
+    let host = AgentHost::new_session(
+        tmp.path().to_owned(),
+        public_config,
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring
+            .with_sampler_override(guarded)
+            .with_sampling_access(access)
+            .with_storage(chat::SessionStorageLayout {
+                root: tmp.path().join("sessions"),
+            }),
+    )
+    .await
+    .unwrap();
+    let store = SubagentStore::open(host.session_path()).unwrap();
+    let turn = host.submit_prompt("start history child".into()).unwrap();
+    let outcome = timeout(Duration::from_secs(10), turn.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(outcome, shell::TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let child = host
+        .agent_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|child| child.canonical_path == "/root/history")
+        .expect("history child");
+    let record = std::fs::read_to_string(
+        store
+            .directory()
+            .join(format!("{}.meta.json", child.session_id)),
+    )
+    .unwrap();
+    let record_json: AgentRecord = serde_json::from_str(&record).unwrap();
+    let sidecar =
+        std::fs::read_to_string(store.fork_surface_path(&child.session_id).unwrap()).unwrap();
+    let leaked = (record.contains(rotated), sidecar.contains(rotated));
+    assert_eq!(
+        leaked,
+        (false, false),
+        "credential in creation config / history surface"
+    );
+    let safe = earlier_pin != rotated && earlier_header != rotated;
+    let expected = safe.then_some(public);
+    assert_eq!(
+        record_json.creation_config.route.prompt_cache_overrides,
+        expected
+    );
+    let restored = serde_json::from_str::<serde_json::Value>(&sidecar).unwrap();
+    assert_eq!(
+        restored["effective_route"]["prompt_cache_overrides"],
+        json!(expected)
+    );
+    host.shutdown().await.unwrap();
+}

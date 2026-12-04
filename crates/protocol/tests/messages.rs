@@ -207,6 +207,8 @@ fn reasoning_signature_replays_as_thinking_block() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -243,6 +245,8 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -274,6 +278,8 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -312,6 +318,8 @@ fn unsigned_thinking_replays_as_text_before_the_answer() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -357,6 +365,8 @@ fn redacted_thinking_replays_before_tool_use() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -400,6 +410,8 @@ fn foreign_redacted_thinking_is_not_leaked() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -470,6 +482,8 @@ fn reasoning_merges_into_assistant_before_tool_results() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -521,6 +535,8 @@ fn user_images_encode_as_content_parts() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -1097,4 +1113,57 @@ fn messages_encodes_temperature_unless_adaptive_thinking() {
     )
     .unwrap();
     assert!(adaptive.get("temperature").is_none());
+}
+
+#[test]
+fn pc_wire_messages_gate() {
+    let mut items = base_items("{}");
+    items.push(ConversationItem::user("look again"));
+    let mut req = make_req(
+        "claude",
+        items,
+        vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }],
+    )
+    .with_prompt_cache_key("no-body-key");
+    req.prompt_cache_session_id = Some("header-only".into());
+
+    let baseline = encode_messages(&req).unwrap();
+    assert!(baseline.get("prompt_cache_key").is_none());
+    assert!(baseline.get("prompt_cache_options").is_none());
+    assert!(baseline.get("prompt_cache_session_id").is_none());
+    assert_eq!(baseline.to_string().matches("\"cache_control\"").count(), 4);
+
+    for (enabled, apply, keeps_markers) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        req.prompt_cache_options = Some(PromptCacheWireOptions {
+            enabled,
+            send_prompt_cache_key: true,
+            apply_messages_cache_control: apply,
+            openai_breakpoints: Some(OpenAiPromptCacheOptions {
+                mode: PromptCacheMode::Explicit,
+                ttl: PromptCacheTtl::Hours12,
+                breakpoint: PromptCacheBreakpoint::Auto,
+            }),
+        });
+        let body = encode_messages(&req).unwrap();
+        assert!(body.get("prompt_cache_key").is_none());
+        assert!(body.get("prompt_cache_options").is_none());
+        assert!(body.get("prompt_cache_session_id").is_none());
+        if keeps_markers {
+            assert_eq!(body, baseline);
+        } else {
+            assert_eq!(body["system"], "you are tandrio");
+            assert_eq!(body["tools"][0]["name"], "read_file");
+            assert_eq!(body["messages"].as_array().unwrap().len(), 4);
+            assert_eq!(body["messages"][3]["content"], "look again");
+            assert!(!body.to_string().contains("\"cache_control\""));
+        }
+    }
 }

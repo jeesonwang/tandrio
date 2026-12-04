@@ -17,7 +17,9 @@ use crate::budget::{
     estimate_request_token_budget, minimum_output_tokens, resolve_output_budget,
     REQUEST_TOKEN_SAFETY_MARGIN,
 };
-use crate::client::{apply_auth, apply_headers, endpoint_url};
+use crate::client::{
+    apply_auth, apply_headers, endpoint_url, execute_tracked, RedirectOutcome, SamplingHttpClient,
+};
 use crate::config::SamplerConfig;
 use crate::events::{is_context_overflow_hint, SamplingError};
 use crate::provider_error::normalize_provider_error;
@@ -42,16 +44,16 @@ pub enum OneShotSamplingError {
 
 /// Executor-bound handle for bounded, zero-retry one-shot side-channel sampling.
 pub struct OneShotSampler {
-    client: reqwest::Client,
+    client: SamplingHttpClient,
     guarded: Option<Arc<GuardedAccess>>,
     budget: Option<Arc<ContentBudget>>,
 }
 
 impl OneShotSampler {
     /// Construct an unguarded one-shot sampler for native sessions.
-    pub fn native(client: reqwest::Client) -> Self {
+    pub fn native(client: impl Into<SamplingHttpClient>) -> Self {
         Self {
-            client,
+            client: client.into(),
             guarded: None,
             budget: None,
         }
@@ -60,13 +62,13 @@ impl OneShotSampler {
     /// Construct an executor-bound one-shot sampler backed by `SamplingAccess` and
     /// an optional shared `ContentBudget`.
     pub fn guarded(
-        client: reqwest::Client,
+        client: impl Into<SamplingHttpClient>,
         access: Arc<dyn SamplingAccess>,
         budget: Option<Arc<ContentBudget>>,
     ) -> Self {
         let placeholder_scope = ProviderScope::new(ApiBackend::ChatCompletions, "one-shot", "");
         Self {
-            client,
+            client: client.into(),
             guarded: Some(Arc::new(GuardedAccess::new(access, placeholder_scope))),
             budget,
         }
@@ -76,7 +78,7 @@ impl OneShotSampler {
         self.guarded.is_some()
     }
 
-    pub fn client(&self) -> &reqwest::Client {
+    pub fn client(&self) -> &SamplingHttpClient {
         &self.client
     }
 
@@ -182,8 +184,11 @@ impl OneShotSampler {
 
 /// Execute a single bounded, zero-retry streaming request and collect the
 /// complete `ConversationResponse`.
+///
+/// For a request carrying a prompt cache key, use [`crate::shared_sampling_client`]
+/// or [`SamplingHttpClient::from_builder`] so redirects can be limited to the original origin.
 pub async fn complete_once(
-    client: &reqwest::Client,
+    client: impl Into<SamplingHttpClient>,
     config: &SamplerConfig,
     request: &ConversationRequest,
     max_output_tokens: u32,
@@ -192,8 +197,9 @@ pub async fn complete_once(
 ) -> Result<ConversationResponse, OneShotSamplingError> {
     let deadline = tokio::time::Instant::now() + timeout;
     let payload = normalized_request_payload(config, request)?;
+    let client = client.into();
     complete_once_inner_with_deadline(
-        client,
+        &client,
         config,
         &payload,
         max_output_tokens,
@@ -272,7 +278,7 @@ const ERROR_BODY_GRACE: Duration = Duration::from_millis(200);
 
 #[allow(clippy::too_many_arguments)]
 async fn complete_once_inner_with_deadline(
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
     config: &SamplerConfig,
     request: &RequestPayload,
     max_output_tokens: u32,
@@ -304,7 +310,7 @@ async fn complete_once_inner_with_deadline(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_single_attempt(
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
     config: &SamplerConfig,
     request: &RequestPayload,
     output_tokens: u32,
@@ -333,6 +339,7 @@ async fn run_single_attempt(
                 request.clone(),
                 output_tokens,
                 config.include_stream_options,
+                true,
                 budget.clone(),
             ) => res,
         };
@@ -343,11 +350,18 @@ async fn run_single_attempt(
             request,
             output_tokens,
             config.include_stream_options,
+            true,
             budget.clone(),
         )
         .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?
     };
 
+    let identified = body.get("prompt_cache_key").is_some();
+    if identified && !client.tracks_redirects() {
+        return Err(SamplingError::Config {
+            message: "cache-identified one-shot requests require shared_sampling_client or SamplingHttpClient::from_builder".into(),
+        }.into());
+    }
     let builder = client.post(&url).json(&body);
     drop(body);
     let builder =
@@ -358,11 +372,16 @@ async fn run_single_attempt(
         OneShotSamplingError::Sampling(redactor.error(SamplingError::Config { message }))
     })?;
 
-    let response = tokio::select! {
+    let http = builder.build().map_err(|error| {
+        redactor.error(SamplingError::Config {
+            message: error.to_string(),
+        })
+    })?;
+    let (response, redirect) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
         _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
-        res = builder.send() => match res {
+        res = execute_tracked(client, http, identified) => match res {
             Ok(response) => response,
             Err(err) => {
                 if err.is_timeout() {
@@ -379,6 +398,9 @@ async fn run_single_attempt(
     drop(_encode_charges);
 
     let status = response.status().as_u16();
+    if redirect == RedirectOutcome::Blocked {
+        return Err(crate::client::blocked_redirect_error(status).into());
+    }
     if status != 200 {
         let error = build_http_error(response, status, deadline, cancel).await?;
         return Err(OneShotSamplingError::Sampling(redactor.error(error)));

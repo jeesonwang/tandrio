@@ -41,6 +41,8 @@ pub trait AgentInboxDrainer: Send + Sync {
 
 #[derive(Clone, Debug)]
 pub struct ForkSnapshot {
+    pub cache_lineage: chat::CacheLineage,
+    pub(crate) native_cache_policy: bool,
     pub(crate) file_reads: super::file_read_history::ForkReadHistory,
     pub items: Vec<ConversationItem>,
     pub is_mid_turn: bool,
@@ -255,6 +257,7 @@ pub enum RouteOriginBinding {
 }
 
 pub struct RouteCatalogOrigins {
+    pub prompt_cache_enabled: Option<bool>,
     pub providers: BTreeMap<String, ProviderOrigin>,
     pub startup: Option<ProviderOrigin>,
     pub live: LiveRouteConfig,
@@ -427,7 +430,7 @@ pub enum SessionCommand {
         routes: Vec<RouteSnapshot>,
         default_thinking_level: ThinkingLevel,
         origins: Option<RouteCatalogOrigins>,
-        respond_to: oneshot::Sender<()>,
+        respond_to: oneshot::Sender<Result<(), String>>,
     },
     SetAutoCompactThreshold {
         percent: u8,

@@ -68,6 +68,8 @@ fn test_sampler_config() -> SamplerConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: true,
         generation: 0,
@@ -570,12 +572,15 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             accepts_images: true,
             max_completion_tokens: 8_192,
             used_tokens: None,
+            cache_usage: Default::default(),
+            prompt_cache_enabled: true,
             context_window: 256_000,
             auto_compact_threshold_percent: 85,
             base_url: "https://example.invalid/v1".into(),
             small_model: shell::SmallModelRoute::Unconfigured,
         },
         catalog: ProviderCatalog {
+            prompt_cache_enabled: true,
             providers: Vec::new(),
             warnings: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
@@ -782,7 +787,7 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -972,7 +977,7 @@ fn spawn_latched_handle_at(
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -4860,7 +4865,7 @@ fn spawn_latched_compact_handle(
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -5240,7 +5245,7 @@ fn spawn_latched_rewind_handle_at(
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -6104,7 +6109,7 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -6274,7 +6279,7 @@ fn spawn_latched_counted_handle(
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -6441,7 +6446,7 @@ fn spawn_gated_delete_handle(
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -6596,7 +6601,7 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -6755,7 +6760,7 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -7219,7 +7224,7 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -7471,7 +7476,7 @@ fn spawn_hanging_reconnect_handle() -> (
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -7927,7 +7932,7 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
                 SessionCommand::ReplaceRoutes { respond_to, .. } => {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::SubmitConfig { .. } => {
@@ -9567,6 +9572,8 @@ fn test_active_route() -> shell::RouteSnapshot {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
         },
@@ -10662,15 +10669,28 @@ async fn spawn_fork_session(
     responses: Vec<ScriptedResponse>,
     hosted: bool,
 ) -> ForkUiHarness {
-    let layout = chat::SessionStorageLayout {
-        root: storage_root.to_path_buf(),
-    };
-    let sampler = test_sampler_config();
     let (sampler_handle, _probe) = scripted_handle(responses);
+    spawn_fork_session_with_sampler(
+        cwd,
+        storage_root,
+        test_sampler_config(),
+        test_wiring().with_sampler_override(sampler_handle),
+        hosted,
+    )
+    .await
+}
+
+async fn spawn_fork_session_with_sampler(
+    cwd: PathBuf,
+    storage_root: &std::path::Path,
+    sampler: SamplerConfig,
+    wiring: SessionWiring,
+    hosted: bool,
+) -> ForkUiHarness {
     let (permission, asks_rx) = InteractivePermission::pair();
-    let mut wiring = test_wiring()
-        .with_storage(layout)
-        .with_sampler_override(sampler_handle);
+    let mut wiring = wiring.with_storage(chat::SessionStorageLayout {
+        root: storage_root.to_path_buf(),
+    });
     let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
     let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = super::session_ui::host_session_factory(
@@ -10736,6 +10756,87 @@ async fn finish_fork_harness(h: ForkUiHarness) {
         .expect("ui exit timeout")
         .expect("ui join");
     assert_eq!(code, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_user_fork_first_http() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)
+        .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+        .mount(&server).await;
+    let cwd = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let mut config = test_sampler_config();
+    config.base_url = server.uri();
+    config.provider_scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5");
+    config.prompt_cache.supports_prompt_cache_key = true;
+    config.prompt_cache.session_header = Some("x-grok-conv-id".into());
+    let h = spawn_fork_session_with_sampler(
+        cwd.path().canonicalize().unwrap(),
+        storage.path(),
+        config,
+        test_wiring(),
+        false,
+    )
+    .await;
+    h.input_tx
+        .send(InputEvent::Line("parent first turn".into()))
+        .unwrap();
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) >= 1,
+        "parent HTTP turn ended",
+    )
+    .await;
+    let bound = h.bound_changes.lock().unwrap().len();
+    h.input_tx
+        .send(InputEvent::Line("/fork --no-worktree branch".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.bound_changes.lock().unwrap().len() > bound
+                && h.systems
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.contains("Forked from"))
+        },
+        "published fork",
+    )
+    .await;
+    let child_id = h.bound_changes.lock().unwrap().last().unwrap().clone();
+    assert_ne!(child_id, h.source_id);
+    let ended = h.turn_ended.load(Ordering::SeqCst);
+    h.input_tx
+        .send(InputEvent::Line("fork first turn".into()))
+        .unwrap();
+    wait_fork_cond(
+        || h.turn_ended.load(Ordering::SeqCst) > ended,
+        "first HTTP turn after fork",
+    )
+    .await;
+    let requests = server.received_requests().await.unwrap();
+    let keys = |id: &str| {
+        requests
+            .iter()
+            .filter(|r| {
+                r.headers
+                    .get("x-grok-conv-id")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(id)
+            })
+            .map(|r| {
+                r.body_json::<serde_json::Value>().unwrap()["prompt_cache_key"]
+                    .as_str()
+                    .expect("body key")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = format!("{}:m:gpt-5", h.source_id);
+    assert_eq!(keys(&h.source_id), [expected.clone()]);
+    assert_eq!(keys(&child_id), [expected]);
+    finish_fork_harness(h).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11516,6 +11617,8 @@ async fn tui_permission_cycle_auto_label_status_footer_and_card_classifier_reaso
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: false,
             parallel_tool_calls: None,
@@ -11695,6 +11798,8 @@ reasoning = false
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: false,
             parallel_tool_calls: None,
@@ -11894,6 +11999,8 @@ reasoning = false
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: false,
             parallel_tool_calls: None,
@@ -12051,6 +12158,8 @@ reasoning = false
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: false,
             parallel_tool_calls: None,
@@ -12157,6 +12266,8 @@ async fn tui_effort_auto_resets_across_empty_new_clear_and_session_replacements(
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: false,
             parallel_tool_calls: None,
@@ -12466,6 +12577,8 @@ async fn tui_reset_commands_clear_auto_mode_and_update_view() {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: false,
             parallel_tool_calls: None,
@@ -12635,6 +12748,8 @@ async fn tui_syncs_persisted_effort_auto_on_startup_and_resume() {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: false,
             parallel_tool_calls: None,

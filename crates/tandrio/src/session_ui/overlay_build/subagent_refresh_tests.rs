@@ -37,6 +37,8 @@ fn status_for(route: &shell::RouteSnapshot) -> StatusSnapshot {
         accepts_images: route.endpoint.accepts_images,
         max_completion_tokens: route.endpoint.max_completion_tokens,
         used_tokens: None,
+        cache_usage: Default::default(),
+        prompt_cache_enabled: true,
         context_window: route.endpoint.context_window,
         auto_compact_threshold_percent: 60,
         base_url: route.endpoint.base_url.clone(),
@@ -858,4 +860,162 @@ providers = [
         gc_reloaded.route.endpoint.api_key.as_deref(),
         Some("updated-b-secret")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_final_root_reload_reaches_resident_native_requests() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    for (small, local) in [(false, true), (true, true), (true, false)] {
+        let server = MockServer::start().await;
+        let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n\
+                   event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+                   event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"simple\"}}\n\n\
+                   event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                   event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n\
+                   event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse))
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let parent = tmp.path().join("parent.jsonl");
+        std::fs::write(&parent, "").unwrap();
+        let write_config = |global| {
+            let small = if small {
+                "small_model={provider='a',model='small'}"
+            } else {
+                ""
+            };
+            let config = format!(
+                r#"
+prompt_cache = {global}
+{small}
+
+[[providers]]
+id = "a"
+api = "messages"
+base_url = "{}"
+auth_scheme = "none"
+model_discovery = false
+models = [
+    {{ id = "main", reasoning = true, thinking_level_map = {{ low = "low" }}, prompt_cache = {local} }},
+    {{ id = "small", prompt_cache = {local} }}
+]
+"#,
+                server.uri()
+            );
+            std::fs::write(&path, config).unwrap();
+        };
+        write_config(true);
+        let cli = Cli::try_parse_from(["tandrio", "--model", "a/main"]).unwrap();
+        let cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &path).unwrap();
+        let mut catalog = cfg.catalog.clone();
+        let created = Arc::new(AtomicUsize::new(0));
+        let wiring = session_wiring_from_app_config(
+            &cfg,
+            tmp.path(),
+            ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+        )
+        .unwrap()
+        .with_sampler_override(
+            scripted_handle((0..3).map(|_| ScriptedResponse::HangUntilCancel).collect()).0,
+        )
+        .with_child_observer({
+            let created = Arc::clone(&created);
+            move |_| {
+                created.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let route = wiring.routing().active_route.clone().unwrap();
+        let mut status = status_for(&route);
+        let sampler = sampler_config_from_route(&route, 60).unwrap();
+        let mut memory = RouteMemory::from_wiring(&wiring, &sampler);
+        let root = AgentHost::new_session(
+            tmp.path().into(),
+            sampler,
+            Arc::new(AtomicPermission::allow_all()),
+            Some(parent),
+            wiring,
+        )
+        .await
+        .unwrap();
+        root.set_effort_auto(true).await.unwrap();
+        let control = root.agent_control().unwrap();
+        let cancel = CancellationToken::new();
+        for (index, global) in [true, false, true].into_iter().enumerate() {
+            if index > 0 {
+                write_config(global);
+                model_command(&root, None, &path, &mut catalog, &mut memory, &mut status).await;
+            }
+            let root_prompt = format!("root-phase-{index}");
+            let child_prompt = format!("child-phase-{index}");
+            let start = server.received_requests().await.unwrap().len();
+            let turn = root.submit_prompt(root_prompt.clone()).unwrap();
+            turn.accepted.await.unwrap().unwrap();
+            if index == 0 {
+                control
+                    .spawn_agent(
+                        "resident",
+                        child_prompt.clone(),
+                        None,
+                        Some(tools::ForkTurns::None),
+                        None,
+                        None,
+                        None,
+                        "spawn",
+                        &cancel,
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                control
+                    .send_agent_message(
+                        "/root/resident",
+                        child_prompt.clone(),
+                        tools::AgentMessageMode::Queue,
+                        None,
+                        &format!("send-{index}"),
+                        &cancel,
+                    )
+                    .await
+                    .unwrap();
+            }
+            control.wait_agent(5000, &cancel).await.unwrap();
+            let frames = server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .skip(start)
+                .map(|r| r.body_json::<serde_json::Value>().unwrap())
+                .collect::<Vec<_>>();
+            for (prompt, classify) in [(&root_prompt, true), (&child_prompt, false)] {
+                let body = frames
+                    .iter()
+                    .find(|body| {
+                        let text = body.to_string();
+                        text.contains(prompt.as_str())
+                            && text.contains("Classify the reasoning difficulty") == classify
+                            && !text.contains("Generate the session title now")
+                    })
+                    .unwrap_or_else(|| panic!("missing {prompt} classify={classify}"));
+                assert_eq!(
+                    body["model"],
+                    if classify && small { "small" } else { "main" }
+                );
+                assert_eq!(
+                    body.pointer("/system/0/cache_control").is_some(),
+                    global && local,
+                    "phase {index}, {prompt}, small={small}, local={local}"
+                );
+            }
+            wait_cancel_ack(&root).await;
+            turn.completion.await.unwrap();
+        }
+        assert_eq!(created.load(Ordering::Relaxed), 1);
+        root.shutdown().await.unwrap();
+    }
 }

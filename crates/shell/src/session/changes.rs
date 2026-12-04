@@ -3132,6 +3132,8 @@ mod tests {
                 model_discovery: false,
                 models_url: None,
                 models_inherit_request_config: false,
+                prompt_cache: Default::default(),
+                prompt_cache_overrides: Default::default(),
                 include_stream_options: true,
                 accepts_images: false,
                 generation: 0,
@@ -3448,6 +3450,8 @@ mod tests {
         let factory = crate::ChildSessionFactory::new(parent.permission(), cwd.join("children"))
             .with_changes(parent.changes_ledger().expect("ledger"));
         let make_req = |path: &str, cfg| crate::SpawnRequest {
+            parent_cache_lineage: Default::default(),
+            parent_cache_seed: None,
             parent_config: cfg,
             parent_origins: crate::subagents::SubagentOrigins::default(),
             parent_items: Vec::new(),
@@ -3626,6 +3630,8 @@ mod tests {
                 model_discovery: false,
                 models_url: None,
                 models_inherit_request_config: false,
+                prompt_cache: Default::default(),
+                prompt_cache_overrides: Default::default(),
                 include_stream_options: true,
                 accepts_images: false,
                 generation: 0,

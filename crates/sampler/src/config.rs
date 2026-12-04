@@ -93,6 +93,8 @@ pub struct SamplerConfig {
     /// Allow a cross-origin `models_url` to receive inference auth, headers,
     /// and query params. Same-origin catalogs inherit them automatically.
     pub models_inherit_request_config: bool,
+    pub prompt_cache: protocol::PromptCachePolicy,
+    pub prompt_cache_overrides: protocol::PromptCacheOverrides,
     pub include_stream_options: bool,
     /// Image acceptance comes from configuration. Discovery must not write it.
     pub accepts_images: bool,
@@ -108,7 +110,47 @@ impl std::fmt::Debug for SamplerConfig {
     }
 }
 
+/// Public fields safe to retain for one completed sample's diagnostic.
+pub struct CacheTraceFields {
+    pub session_id: String,
+    pub model: String,
+    pub backend: protocol::ApiBackend,
+    pub prompt_cache_key: Option<String>,
+}
+
 impl SamplerConfig {
+    pub(crate) fn cache_trace_fields(
+        &self,
+        session_id: &str,
+        raw: Option<&str>,
+        wire: Option<&str>,
+    ) -> CacheTraceFields {
+        let redactor = crate::EndpointRedactor::from_config(self);
+        let identifier = |value: &str| {
+            if redactor.contains_endpoint_value(value) {
+                "<redacted>".to_owned()
+            } else {
+                value.to_owned()
+            }
+        };
+        CacheTraceFields {
+            session_id: identifier(session_id),
+            model: identifier(&self.model),
+            backend: self.api_backend,
+            prompt_cache_key: wire.map(|key| {
+                if raw.is_some_and(|seed| redactor.contains_endpoint_value(seed)) {
+                    "<redacted>".into()
+                } else {
+                    identifier(key)
+                }
+            }),
+        }
+    }
+
+    pub(crate) fn child_cache_pinned_seed(&self) -> Option<String> {
+        let key = self.prompt_cache.pinned_key.as_deref()?;
+        crate::redact::ErrorRedactor::from_config(self).child_cache_seed(key)
+    }
     pub fn with_parallel_tool_calls(mut self, parallel: Option<bool>) -> Self {
         self.parallel_tool_calls = parallel;
         self.parallel_tool_calls_overridden = parallel.is_some();
@@ -295,6 +337,8 @@ mod tests {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
             generation: 0,

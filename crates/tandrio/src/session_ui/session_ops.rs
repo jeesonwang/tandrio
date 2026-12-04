@@ -516,7 +516,7 @@ pub(crate) fn host_session_factory(
                 let routing = wiring.routing_mut();
                 routing.routes = config.routes.clone();
                 routing.default_thinking_level = config.default_thinking_level;
-                routing.startup_route = Some(memory.startup.clone());
+                routing.startup_route = Some(config.startup);
                 routing.live_route = Some(memory.live.clone());
                 routing.active_route = Some(config.chosen);
             }
@@ -557,7 +557,11 @@ pub(crate) fn host_session_factory(
                 .replace_routes_with_provider_origins(
                     config.routes,
                     config.default_thinking_level,
-                    memory.route_catalog_origins(config.catalog_provider_origins, bind_active),
+                    memory.route_catalog_origins(
+                        config.catalog_provider_origins,
+                        bind_active,
+                        config.prompt_cache_enabled,
+                    ),
                 )
                 .await?;
             Ok(prepared)

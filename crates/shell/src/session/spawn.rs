@@ -32,6 +32,10 @@ pub(crate) struct PreparedSession {
 }
 
 impl PreparedSession {
+    pub(crate) fn root_cache_switch(&self) -> crate::aux_model::RootPromptCacheSwitch {
+        self.turn_ctx.aux_model.root_cache_switch.clone()
+    }
+
     pub(crate) fn set_subagent_tree_config(
         &mut self,
         wait_bounds: tools::WaitBounds,

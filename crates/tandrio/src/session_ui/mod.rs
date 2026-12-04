@@ -1128,6 +1128,8 @@ mod tests {
         max_completion_tokens: Option<u32>,
     ) -> ModelCapabilities {
         ModelCapabilities {
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             id: id.to_string(),
             name: name.to_string(),
             context_window,
@@ -1142,7 +1144,9 @@ mod tests {
 
     fn provider_catalog(models: Vec<ModelCapabilities>) -> ProviderCatalog {
         ProviderCatalog {
+            prompt_cache_enabled: true,
             providers: vec![ProviderDefinition {
+                prompt_cache_overrides: Default::default(),
                 route_name: "default".into(),
                 api: ApiBackend::ChatCompletions,
                 base_url: "https://api.openai.com/v1".into(),
@@ -1218,6 +1222,8 @@ mod tests {
             accepts_images: true,
             max_completion_tokens: 8_192,
             used_tokens: None,
+            cache_usage: Default::default(),
+            prompt_cache_enabled: true,
             context_window: 256_000,
             auto_compact_threshold_percent: 85,
             base_url: "https://api.example.com/v1".into(),
@@ -1861,7 +1867,7 @@ context_window = 9000
                 } = cmd
                 {
                     *captured.lock().expect("routes") = routes;
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
             }
         });
@@ -1939,7 +1945,7 @@ id = "gpt-5"
                 } = cmd
                 {
                     *captured.lock().expect("routes") = routes;
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
             }
         });
@@ -1991,6 +1997,216 @@ id = "gpt-5"
         assert!(!startup.endpoint.max_completion_tokens_overridden);
     }
 
+    #[test]
+    fn pc_review_missing_file_keeps_process_endpoint() {
+        for (host, via_env) in [("api.x.ai", true), ("gateway.example", false)] {
+            let mut inputs = crate::config::ProcessEndpointInputs {
+                env_api_key: Some("process-key".into()),
+                ..Default::default()
+            };
+            let url = format!("https://{host}/v1");
+            if via_env {
+                inputs.env_base_url = Some(url.clone());
+            } else {
+                inputs.base_url = Some(url.clone());
+            }
+            let mut catalog = fallback_catalog("m");
+            let mut view = ModelProbe::hosted();
+            assert!(reload_model_catalog(
+                None,
+                "m",
+                &mut catalog,
+                &inputs,
+                &mut view
+            ));
+            let route = &crate::route_snapshots_from_catalog(&catalog)[0];
+            assert_eq!(route.endpoint.base_url, url);
+            assert_eq!(route.endpoint.api_key.as_deref(), Some("process-key"));
+            assert_eq!(
+                route.endpoint.prompt_cache.supports_prompt_cache_key,
+                via_env
+            );
+            assert_eq!(
+                route.endpoint.prompt_cache.session_header.as_deref(),
+                via_env.then_some("x-grok-conv-id")
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pc_review_reload_clamps_active_and_unrecorded_resume() {
+        for local in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let source = format!("models=[{{id='startup',prompt_cache={local}}}]\nauth_scheme='none'\nmodel='startup'\nbase_url='https://api.x.ai/v1'\n");
+            std::fs::write(&path, source).unwrap();
+            let cfg = crate::load_config_from_path(
+                &clap::Parser::try_parse_from(["tandrio"]).unwrap(),
+                &crate::EnvSnapshot::default(),
+                &path,
+            )
+            .unwrap();
+            let mut wiring = crate::session_wiring_from_app_config(
+                &cfg,
+                dir.path(),
+                ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+            )
+            .unwrap();
+            let sampler = shell::sampler_config_from_route(
+                wiring.routing().active_route.as_ref().unwrap(),
+                85,
+            )
+            .unwrap();
+            let mut memory = RouteMemory::install(&mut wiring, &sampler);
+            let (permission, _) = InteractivePermission::pair();
+            let factory = host_session_factory(
+                dir.path().into(),
+                memory.clone(),
+                permission,
+                None,
+                wiring,
+                Arc::new(AtomicU8::new(85)),
+                vec![],
+            );
+            let mut opened = factory(Default::default()).await.unwrap();
+            let handle = opened.guard.take().unwrap();
+            let revision = handle.config_snapshot().await.unwrap().revision;
+            let mut catalog = cfg.catalog.clone();
+            let mut status = sample_status("startup");
+            let mut view = ModelProbe::hosted();
+            std::fs::write(&path,"prompt_cache=false\nauth_scheme='none'\nmodel='replacement'\nbase_url='https://replacement.example/v1'").unwrap();
+            handle_model_command(
+                &handle,
+                None,
+                &PromptQueueView::default(),
+                &None,
+                &None,
+                &None,
+                &None,
+                Some(&path),
+                &mut catalog,
+                &mut memory,
+                &mut status,
+                &mut view,
+            )
+            .await;
+            let after = handle.config_snapshot().await.unwrap();
+            assert_eq!(after.revision, revision);
+            let assert_status = |status: &StatusSnapshot, expected| {
+                let mut output = ModelProbe::null();
+                let (permission, _) = InteractivePermission::pair();
+                overlay_build::handle_status_command(
+                    &handle,
+                    &permission,
+                    status,
+                    FollowUpBehavior::Queue,
+                    &mut output,
+                );
+                let line = if expected { "cache  —" } else { "cache  off" };
+                assert!(
+                    output.systems.iter().any(|value| value == line),
+                    "{:?}",
+                    output.systems
+                );
+            };
+            assert_status(&status, false);
+            let active = after.route;
+            assert_eq!(active.endpoint.base_url, "https://api.x.ai/v1");
+            assert!(!active.endpoint.prompt_cache.enabled);
+            assert!(
+                !memory
+                    .configuration_for_call(false)
+                    .chosen
+                    .endpoint
+                    .prompt_cache
+                    .enabled
+            );
+            // Deleting the file leaves only the running model in the picker.
+            // Selecting it again must preserve the bound endpoint and its gate.
+            std::fs::remove_file(&path).unwrap();
+            for model in [None, Some("startup".to_owned())] {
+                handle_model_command(
+                    &handle,
+                    model,
+                    &PromptQueueView::default(),
+                    &None,
+                    &None,
+                    &None,
+                    &None,
+                    Some(&path),
+                    &mut catalog,
+                    &mut memory,
+                    &mut status,
+                    &mut view,
+                )
+                .await;
+            }
+            let rebound = handle.config_snapshot().await.unwrap();
+            assert_eq!(rebound.route.endpoint, active.endpoint);
+            assert_eq!(rebound.routes.len(), 1);
+            assert_eq!(
+                rebound.routes[0].endpoint.prompt_cache,
+                active.endpoint.prompt_cache
+            );
+            let history = chat::ChatStateHandle::spawn(dir.path().join("old.jsonl"), "sys".into())
+                .await
+                .unwrap();
+            let old = history.path();
+            history.shutdown_history().await.unwrap();
+            drop(history);
+            let mut resumed = factory(session_ops::SessionOpenTarget {
+                resume_path: Some(old),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let resumed = resumed.guard.take().unwrap();
+            let fallback = resumed.config_snapshot().await.unwrap().route;
+            assert_eq!(fallback.endpoint.base_url, active.endpoint.base_url);
+            assert!(!fallback.endpoint.prompt_cache.enabled);
+            std::fs::write(&path, "prompt_cache=true\nauth_scheme='none'\nmodel='replacement'\nbase_url='https://replacement.example/v1'").unwrap();
+            handle_model_command(
+                &handle,
+                None,
+                &PromptQueueView::default(),
+                &None,
+                &None,
+                &None,
+                &None,
+                Some(&path),
+                &mut catalog,
+                &mut memory,
+                &mut status,
+                &mut view,
+            )
+            .await;
+            let after = handle.config_snapshot().await.unwrap();
+            assert_eq!(after.revision, revision);
+            assert_eq!(after.route.endpoint.prompt_cache.enabled, local);
+            assert_status(&status, local);
+            assert!(
+                after
+                    .routes
+                    .iter()
+                    .find(|r| r.model_id == "replacement")
+                    .unwrap()
+                    .endpoint
+                    .prompt_cache
+                    .enabled
+            );
+            assert_eq!(
+                memory
+                    .configuration_for_call(true)
+                    .startup
+                    .endpoint
+                    .prompt_cache
+                    .enabled,
+                local
+            );
+            handle.send(SessionCommand::Shutdown);
+            resumed.send(SessionCommand::Shutdown);
+        }
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reloaded_catalog_reaches_new_and_resumed_sessions() {
         use protocol::{ConversationItem, RouteItem, ThinkingLevel};
@@ -2258,7 +2474,7 @@ id = "gpt-5-mini"
             let mut cmd_rx = cmd_rx;
             while let Some(cmd) = cmd_rx.recv().await {
                 if let SessionCommand::ReplaceRoutes { respond_to, .. } = cmd {
-                    let _ = respond_to.send(());
+                    let _ = respond_to.send(Ok(()));
                 }
             }
         });
@@ -2494,7 +2710,7 @@ id = "gpt-5-mini"
     }
 
     #[test]
-    fn status_overlay_formats_used_tokens_and_always_approve() {
+    fn pc_observe_overlay_formats_used_tokens_and_always_approve() {
         let overlay = status_overlay_from(
             "gpt-5",
             "high",
@@ -2512,6 +2728,20 @@ id = "gpt-5-mini"
             "not a url https://user:secret@api.example.com/v1",
             FollowUpBehavior::Queue,
             "main (fallback)",
+            true,
+            shell::CacheUsageSnapshot {
+                last_input_tokens: Some(100),
+                last_cached_input_tokens: Some(25),
+                total_input_tokens: 400,
+                total_cached_input_tokens: 100,
+            },
+        );
+        assert_eq!(
+            overlay.last().unwrap(),
+            &(
+                "cache".into(),
+                "last 25/100 (25%) · total 100/400 (25%)".into()
+            )
         );
         assert_eq!(overlay[4].1, "always-approve");
         assert_eq!(overlay[5], ("follow-up".into(), "queue".into()));
@@ -2544,6 +2774,8 @@ id = "gpt-5-mini"
             "https://user:secret@api.example.com/v1",
             FollowUpBehavior::Steer,
             "ollama/qwen3:8b",
+            true,
+            Default::default(),
         );
         assert_eq!(
             defaulted
@@ -2562,6 +2794,7 @@ id = "gpt-5-mini"
                 "cwd",
                 "endpoint",
                 "small model",
+                "cache",
             ]
         );
         assert_eq!(defaulted[4].1, "default");
@@ -2600,6 +2833,8 @@ id = "gpt-5-mini"
             "https://user:secret@api.example.com/v1",
             FollowUpBehavior::Queue,
             "main (fallback)",
+            true,
+            Default::default(),
         );
         assert_eq!(
             rows.iter()
@@ -2617,6 +2852,7 @@ id = "gpt-5-mini"
                 "cwd",
                 "endpoint",
                 "small model",
+                "cache",
             ]
         );
         assert_eq!(rows[0].1, "openai/gpt-5.1");
@@ -2649,6 +2885,8 @@ id = "gpt-5-mini"
             "https://api.example.com/v1",
             FollowUpBehavior::Steer,
             "ollama/qwen3:8b (unavailable)",
+            true,
+            Default::default(),
         );
         assert_eq!(text_only[1].1, "auto (base: high)");
         assert_eq!(text_only[2].1, "text");
@@ -2788,6 +3026,8 @@ id = "gpt-5-mini"
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
             generation: 0,
@@ -3341,4 +3581,32 @@ id = "gpt-5-mini"
         )
         .await;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pc_observe_overlay() {
+    use overlay_build::format_cache_usage;
+    use shell::CacheUsageSnapshot;
+    let mut stats = CacheUsageSnapshot::default();
+    assert_eq!(format_cache_usage(false, stats), "off");
+    assert_eq!(format_cache_usage(true, stats), "—");
+    stats.total_input_tokens = 400;
+    stats.total_cached_input_tokens = 100;
+    assert_eq!(
+        format_cache_usage(true, stats),
+        "last — · total 100/400 (25%)"
+    );
+    stats.last_input_tokens = Some(100);
+    stats.last_cached_input_tokens = Some(25);
+    assert_eq!(
+        format_cache_usage(true, stats),
+        "last 25/100 (25%) · total 100/400 (25%)"
+    );
+    stats.last_cached_input_tokens = None;
+    assert!(format_cache_usage(true, stats).starts_with("last —/100 (—)"));
+    stats.last_cached_input_tokens = Some(0);
+    assert!(format_cache_usage(true, stats).starts_with("last 0/100 (0%)"));
+    stats.last_input_tokens = Some(0);
+    assert!(format_cache_usage(true, stats).starts_with("last 0/0 (—)"));
 }

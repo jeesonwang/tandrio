@@ -17,11 +17,40 @@ pub struct TokenLedger {
     /// Highest notice seq already covered by authoritative usage.
     #[serde(default)]
     pub authoritative_notice_seq: u64,
+    #[serde(default)]
+    pub last_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub last_cached_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    #[serde(default)]
+    pub total_cached_input_tokens: u64,
 }
 
 impl TokenLedger {
+    /// Record the usage of a committed sample and update its context baseline.
     /// completeness 由 provider adapter 给出；chat state 不从 0/缺字段猜测。
     pub fn record_usage(
+        &mut self,
+        usage: &TokenUsage,
+        current_estimate: u64,
+        current_item_count: u64,
+    ) {
+        self.update_context_baseline(usage, current_estimate, current_item_count);
+        if let Some(input_tokens) = usage
+            .input_tokens
+            .filter(|_| usage.completeness != UsageCompleteness::Missing)
+        {
+            self.last_input_tokens = Some(input_tokens);
+            self.last_cached_input_tokens = usage.cached_input_tokens;
+            self.total_input_tokens = self.total_input_tokens.saturating_add(input_tokens);
+            self.total_cached_input_tokens = self
+                .total_cached_input_tokens
+                .saturating_add(usage.cached_input_tokens.unwrap_or(0));
+        }
+    }
+
+    pub(crate) fn update_context_baseline(
         &mut self,
         usage: &TokenUsage,
         current_estimate: u64,
@@ -67,17 +96,30 @@ impl TokenLedger {
         self.usage_anchor_item_count = new_item_count;
     }
 
-    /// rewind：丢弃权威基线，按当前 items 纯估算。不得与 compact 共用。
+    /// Seed a local context estimate from the supplied history.
     pub fn reseeded_for_items(items: &[ConversationItem]) -> Self {
         Self {
-            authoritative_total: None,
             estimate_at_last_response: estimate_items_tokens(items),
-            estimated_since_model: 0,
-            last_usage_completeness: UsageCompleteness::Missing,
             usage_anchor_item_count: items.len() as u64,
-            extension_generation: 0,
-            authoritative_notice_seq: 0,
+            ..Self::default()
         }
+    }
+
+    /// Re-estimate the retained history and carry forward actual session consumption.
+    pub fn for_rewind(&self, items: &[ConversationItem]) -> Self {
+        Self {
+            total_input_tokens: self.total_input_tokens,
+            total_cached_input_tokens: self.total_cached_input_tokens,
+            ..Self::reseeded_for_items(items)
+        }
+    }
+
+    /// Start a fresh cache-usage account when copying history into a new session.
+    pub fn reset_cache_usage_for_fork(&mut self) {
+        self.last_input_tokens = None;
+        self.last_cached_input_tokens = None;
+        self.total_input_tokens = 0;
+        self.total_cached_input_tokens = 0;
     }
 
     pub fn restore_against_items(&mut self, items: &[ConversationItem]) {
@@ -147,7 +189,7 @@ impl TokenLedger {
         self.usage_anchor_item_count = item_count;
     }
 
-    fn clear_authoritative(&mut self) {
+    pub(crate) fn clear_authoritative(&mut self) {
         self.authoritative_total = None;
         self.estimated_since_model = 0;
         self.last_usage_completeness = UsageCompleteness::Missing;
@@ -315,6 +357,28 @@ pub(crate) fn is_provider_output_item(item: &ConversationItem) -> bool {
     )
 }
 
+/// The two committed, model-independent prompt cache lineages of a session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheLineage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_prompt_cache_key: Option<String>,
+}
+
+impl CacheLineage {
+    /// Inherit the source's ordinary lineage and copy its committed shared lineage.
+    pub fn for_history_fork(&self, source_id: Option<&str>) -> Self {
+        Self {
+            inherited_prompt_cache_key: self
+                .inherited_prompt_cache_key
+                .clone()
+                .or_else(|| source_id.map(str::to_owned)),
+            task_prompt_cache_key: self.task_prompt_cache_key.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub schema_version: u32,
@@ -330,6 +394,8 @@ pub struct SessionMeta {
     pub notice_seq_high_water: u64,
     #[serde(default)]
     pub notice_receipts: BTreeMap<String, u64>,
+    #[serde(flatten)]
+    pub cache_lineage: CacheLineage,
 }
 
 impl SessionMeta {
@@ -342,7 +408,13 @@ impl SessionMeta {
             history_epoch: 0,
             notice_seq_high_water: 0,
             notice_receipts: BTreeMap::new(),
+            cache_lineage: CacheLineage::default(),
         }
+    }
+
+    pub(crate) fn with_cache_lineage(mut self, cache_lineage: CacheLineage) -> Self {
+        self.cache_lineage = cache_lineage;
+        self
     }
 
     pub fn with_notice_state(
@@ -463,15 +535,18 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
         path.with_file_name(name)
     };
     let bytes = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
-    {
+    let staged = {
         use std::io::Write;
         let mut file = persist::open_private_create_sync(&tmp)?;
-        file.write_all(&bytes)?;
-        file.flush()?;
+        file.write_all(&bytes).and_then(|()| file.flush())
+    };
+    // The temporary inode already has the private mode. Once rename
+    // publishes it, report success so callers can commit their in-memory state.
+    let result = staged.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
-    persist::tighten_file_mode(path)?;
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -480,6 +555,36 @@ mod tests {
     use protocol::ImageRef;
 
     use super::*;
+
+    #[test]
+    fn pc_usage_ledger_input_presence_and_saturation() {
+        let mut ledger = TokenLedger::default();
+        let partial = |input_tokens, cached_input_tokens| TokenUsage {
+            input_tokens,
+            cached_input_tokens,
+            completeness: UsageCompleteness::Partial,
+            ..Default::default()
+        };
+        let stats = |ledger: &TokenLedger| serde_json::to_value(ledger).unwrap();
+
+        ledger.record_usage(&partial(Some(u64::MAX - 1), Some(u64::MAX - 2)), 1, 2);
+        ledger.record_usage(&partial(Some(3), Some(4)), 2, 3);
+        assert_eq!(ledger.authoritative_total, None);
+        assert_eq!(stats(&ledger)["total_input_tokens"], u64::MAX);
+        assert_eq!(stats(&ledger)["total_cached_input_tokens"], u64::MAX);
+
+        ledger.record_usage(&partial(Some(3), None), 2, 3);
+        assert!(stats(&ledger)["last_cached_input_tokens"].is_null());
+        ledger.record_usage(&partial(Some(3), Some(0)), 2, 3);
+        assert_eq!(stats(&ledger)["last_cached_input_tokens"], 0);
+
+        ledger.record_usage(&partial(None, Some(42)), 5, 6);
+        ledger.record_usage(&TokenUsage::default(), 6, 7);
+        assert_eq!(stats(&ledger)["last_input_tokens"], 3);
+        assert_eq!(stats(&ledger)["last_cached_input_tokens"], 0);
+        assert_eq!(ledger.estimate_at_last_response, 6);
+        assert_eq!(ledger.usage_anchor_item_count, 7);
+    }
 
     #[test]
     fn record_usage_resets_delta_and_sets_authoritative() {

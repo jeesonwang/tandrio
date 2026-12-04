@@ -34,6 +34,8 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: true,
         generation: 0,
@@ -574,6 +576,33 @@ fn completed_output_captures_reasoning_before_assistant_and_keeps_raw_lexically(
             assert!(r.raw.unwrap().as_json_str().contains("\"status\""));
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn pc_usage_stream_fields() {
+    for written in [None, Some(0u64), Some(3)] {
+        let mut acc = ResponsesAccumulator::new(responses_scope());
+        let mut details = serde_json::json!({"cached_tokens": 5});
+        if let Some(written) = written {
+            details["cache_write_tokens"] = written.into();
+        }
+        let event = serde_json::json!({
+            "type": "response.completed",
+            "response": {"usage": {"input_tokens": 18, "output_tokens": 2,
+                "input_tokens_details": details}, "output": []}
+        });
+        apply_responses(&mut acc, "response.completed", &event.to_string());
+        let usage = acc.into_response().unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(18));
+        assert_eq!(usage.cached_input_tokens, Some(5));
+        assert_eq!(usage.completeness, UsageCompleteness::Complete);
+        assert_eq!(usage.authoritative_context_total(), Some(20));
+        let serialized = serde_json::to_value(&usage).unwrap();
+        assert_eq!(
+            serialized.get("cache_creation_input_tokens"),
+            written.map(serde_json::Value::from).as_ref()
+        );
     }
 }
 
@@ -1584,4 +1613,57 @@ fn delta_only_refusal_stream_preserves_text_and_provider_refusal() {
     let response = acc.into_response().unwrap();
     assert_eq!(response.stop_reason, Some(StopReason::ProviderRefusal));
     assert_eq!(response.text(), "Cannot comply.");
+}
+
+#[tokio::test]
+async fn named_native_binding_replays_and_returns_reasoning_in_the_endpoint_scope() {
+    let server = MockServer::start().await;
+    let mut config = cfg(&server);
+    let scope = config.provider_scope.clone();
+    config.provider_scope.provider_id = "named-provider".into();
+    let completed =
+        format!(r#"{{"type":"response.completed","response":{{"output":[{LEXICAL_REASONING}]}}}}"#);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(sse_events(&[("response.completed", &completed)])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(config);
+    let binding = handle
+        .bind_native_turn()
+        .await
+        .unwrap()
+        .for_context(&scope)
+        .unwrap();
+    let parent_item = ConversationItem::Reasoning(protocol::ReasoningItem {
+        scope: scope.clone(),
+        encrypted: Some("parent-state".into()),
+        id: Some("rs_parent".into()),
+        text: None,
+        raw: None,
+        duration_ms: None,
+    });
+    let request = ConversationRequest::new(
+        scope.clone(),
+        vec![parent_item, ConversationItem::user("continue")],
+        vec![],
+    );
+    let mut events = handle.subscribe();
+    handle
+        .submit_bound_turn(binding, "fork".into(), request.into(), None)
+        .unwrap();
+    let events = collect_until_terminal(&mut events).await;
+    let Some(SamplingEvent::Completed { response, .. }) = events.last() else {
+        panic!("expected completed response: {events:?}");
+    };
+    assert!(matches!(&response.items[0], ConversationItem::Reasoning(item) if item.scope == scope));
+    let posts = server.received_requests().await.unwrap();
+    assert_eq!(
+        posts[0].body_json::<serde_json::Value>().unwrap()["input"][0]["encrypted_content"],
+        "parent-state"
+    );
 }

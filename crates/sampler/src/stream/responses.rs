@@ -22,6 +22,7 @@ fn parse_usage(response: &serde_json::Value) -> Option<TokenUsage> {
         pointer_u64(response, "/usage/output_tokens"),
         pointer_u64(response, "/usage/total_tokens"),
         pointer_u64(response, "/usage/input_tokens_details/cached_tokens"),
+        pointer_u64(response, "/usage/input_tokens_details/cache_write_tokens"),
         pointer_u64(response, "/usage/output_tokens_details/reasoning_tokens"),
     )
 }

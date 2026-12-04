@@ -2256,6 +2256,7 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.20",
 ]
 
@@ -3308,6 +3309,7 @@ dependencies = [
  "url",
  "uuid",
  "vte",
+ "wiremock",
 ]
 
 [[package]]

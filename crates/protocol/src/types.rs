@@ -42,8 +42,8 @@ impl ApiBackend {
         }
     }
 
-    /// Whether [`ConversationRequest::prompt_cache_key`] is sent on the wire.
-    /// Chat Completions relies on automatic prefix caching; Messages uses `cache_control`.
+    /// Whether a bare request forwards a supplied prompt cache key by default.
+    /// Explicit wire options can enable this field for Chat Completions too.
     pub fn forwards_prompt_cache_key(self) -> bool {
         matches!(self, Self::Responses)
     }
@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_cache_key_is_only_forwarded_on_responses() {
+    fn bare_requests_only_forward_keys_on_responses() {
         assert!(!ApiBackend::ChatCompletions.forwards_prompt_cache_key());
         assert!(ApiBackend::Responses.forwards_prompt_cache_key());
         assert!(!ApiBackend::Messages.forwards_prompt_cache_key());

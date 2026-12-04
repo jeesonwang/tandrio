@@ -139,6 +139,8 @@ async fn persist_sample_response(
     ctx: &TurnCtx,
     anchor: chat::RequestAnchor,
     mut response: ConversationResponse,
+    cache_trace: &sampler::CacheTraceFields,
+    request_id: &str,
     opened_text: bool,
     batch_mode: chat::ToolBatchMode,
 ) -> Result<Option<chat::ToolBatchRecord>, ChatError> {
@@ -180,12 +182,18 @@ async fn persist_sample_response(
         .commit_sample_with_batch_policy(
             anchor,
             response.items,
-            response.usage.unwrap_or_default(),
+            response.usage.clone().unwrap_or_default(),
             &extension,
             display_content,
             batch_request,
         )
         .await?;
+    super::prompt_cache::record_completion(
+        cache_trace,
+        request_id,
+        super::prompt_cache::CacheRequestKind::Main,
+        response.usage.as_ref(),
+    );
     ctx.events
         .native_history_position(committed.next_assistant_ordinal)
         .map_err(ChatError::PersistenceFailed)?;
@@ -954,8 +962,8 @@ fn effective_thinking_level_for_request(
 fn capture_fork_request_surface(
     ctx: &TurnCtx,
     req: &protocol::RequestBuilder,
+    binding: &super::prompt_cache::SampleBinding<'_>,
     effective_thinking_level: Option<ThinkingLevel>,
-    sampling: Option<&SamplingPermit>,
 ) -> Arc<crate::subagents::ForkRequestSurface> {
     let effective_system_prompt = req
         .items
@@ -984,9 +992,7 @@ fn capture_fork_request_surface(
                 })
                 .cloned()
         });
-    let scope = sampling
-        .map(|permit| permit.replay_scope().clone())
-        .unwrap_or_else(|| ctx.provider_scope.clone());
+    let scope = req.provider_scope.clone();
     let mut effective_route = match base_route {
         Some(route) => {
             crate::subagents::PersistedRouteSettings::from_route(&route, effective_thinking_level)
@@ -1011,9 +1017,14 @@ fn capture_fork_request_surface(
             thinking_level: effective_thinking_level,
             thinking_map: ctx.thinking_map.clone(),
             model_discovery: false,
+            prompt_cache_overrides: None,
             include_stream_options: false,
         },
     };
+    // A guarded permit can carry credentials rotated since this public route was projected.
+    effective_route.prompt_cache_overrides = effective_route
+        .prompt_cache_overrides
+        .filter(|local| binding.can_persist_cache_overrides(local));
     effective_route.model_id = scope.model;
     effective_route.api_backend = scope.backend;
     effective_route.thinking_level = effective_thinking_level;
@@ -1489,15 +1500,26 @@ async fn process_conversation_turn_inner(
             return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
         }
         stamp_parallel_tool_calls(&mut req, &ctx);
-        if let Some(permit) = sampling.as_ref() {
-            if req.set_route(permit.replay_scope()).is_err() {
-                return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+        use super::prompt_cache::{stamp_prompt_cache, CacheRequestKind, SampleBinding};
+        let binding = tokio::select! {
+            _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+            res = SampleBinding::select(&ctx, sampling.as_ref()) => match res {
+                Ok(binding) => binding,
+                Err(error) => return TurnOutcome::Error { message: error.to_string() },
             }
+        };
+        if req.set_route(binding.scope()).is_err() {
+            return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
         }
+        let cache_trace =
+            match stamp_prompt_cache(&ctx, &mut req, &binding, CacheRequestKind::Main).await {
+                Ok(trace) => trace,
+                Err(error) => return persistence_outcome(&ctx.events, error),
+            };
         let effective_thinking_level =
             effective_thinking_level_for_request(&ctx, effective_override);
         let step_surface =
-            capture_fork_request_surface(&ctx, &req, effective_thinking_level, sampling.as_ref());
+            capture_fork_request_surface(&ctx, &req, &binding, effective_thinking_level);
         let step_role_catalog = Arc::new(
             ctx.role_catalog
                 .read()
@@ -1505,6 +1527,7 @@ async fn process_conversation_turn_inner(
                 .clone(),
         );
         let step_context = super::CapturedRequestContext {
+            cache_policy: binding.fork_policy(),
             surface: step_surface,
             role_catalog: step_role_catalog,
         };
@@ -1516,11 +1539,11 @@ async fn process_conversation_turn_inner(
                 _ => None,
             })
             .collect();
-        if let Err(error) = ctx.sampler.submit_for_turn(
+        if let Err(error) = binding.submit(
+            &ctx.sampler,
             request_id.clone(),
             req.freeze(),
             Some(token_estimate),
-            sampling.as_ref(),
         ) {
             if error == sampler::SamplingAccessError::ContentBudgetExceeded {
                 fail_content_budget(&ctx, &compact_cancel);
@@ -1743,18 +1766,25 @@ async fn process_conversation_turn_inner(
         } else {
             chat::ToolBatchMode::Normal
         };
-        let committed_batch =
-            match persist_sample_response(&ctx, sample_anchor, response, opened_text, batch_mode)
-                .await
-            {
-                Ok(batch) => batch,
-                Err(error) => {
-                    if let Some(d) = stream_dispatcher.take() {
-                        d.abort_discard().await;
-                    }
-                    return persistence_outcome(&ctx.events, error);
+        let committed_batch = match persist_sample_response(
+            &ctx,
+            sample_anchor,
+            response,
+            &cache_trace,
+            &request_id,
+            opened_text,
+            batch_mode,
+        )
+        .await
+        {
+            Ok(batch) => batch,
+            Err(error) => {
+                if let Some(d) = stream_dispatcher.take() {
+                    d.abort_discard().await;
                 }
-            };
+                return persistence_outcome(&ctx.events, error);
+            }
+        };
         if tool_calls.is_empty() {
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
@@ -3499,6 +3529,170 @@ mod tests {
                 "next round must auto-compact using the full local estimate: {items:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pc_observe_missing_usage_after_hit() {
+        use std::{collections::BTreeMap, sync::Mutex};
+        use tracing::{
+            field::{Field, Visit},
+            span::{Attributes, Id, Record},
+            Subscriber,
+        };
+
+        #[derive(Clone, Default)]
+        struct Capture {
+            rows: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+            enabled: Arc<std::sync::atomic::AtomicBool>,
+        }
+        struct Fields(BTreeMap<String, String>);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().into(), value.to_string());
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == "tandrio::prompt_cache"
+                    && metadata.fields().field("request_id").is_some()
+                    && self.enabled.load(std::sync::atomic::Ordering::Acquire)
+            }
+
+            fn register_callsite(
+                &self,
+                _: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::sometimes()
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields(BTreeMap::new());
+                event.record(&mut fields);
+                self.rows.lock().unwrap().push(fields.0);
+            }
+        }
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let usage = |cached| {
+            Some(TokenUsage {
+                input_tokens: Some(100),
+                cached_input_tokens: Some(cached),
+                cache_creation_input_tokens: Some(0),
+                completeness: UsageCompleteness::Partial,
+                ..Default::default()
+            })
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let ScriptedResponse::Events(first) = completed_with_usage("hit", usage(25)) else {
+            unreachable!()
+        };
+        let (sampler, _) = scripted_handle(vec![
+            completed_with_usage("warmup", None),
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: first,
+            },
+            completed_with_usage("missing", None),
+            completed_with_usage(&compacted_summary("ok"), usage(70)),
+        ]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().into(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        for prompt in ["warmup", "hit", "missing"] {
+            let (reply, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt {
+                accepted_to: None,
+                client_submission: None,
+                prompt_id: prompt.into(),
+                text: prompt.into(),
+                route: FollowUpRoute::Queue,
+                respond_to: reply,
+                image_spans: Vec::new(),
+            });
+            if prompt == "hit" {
+                timeout(Duration::from_secs(3), started.notified())
+                    .await
+                    .unwrap();
+                // Warmup registered the completion callsite. Refresh its interest
+                // under this thread's subscriber in case another test registered it first.
+                tracing::callsite::rebuild_interest_cache();
+                capture
+                    .enabled
+                    .store(true, std::sync::atomic::Ordering::Release);
+                release.notify_one();
+            }
+            assert!(matches!(
+                timeout(Duration::from_secs(3), rx).await.unwrap().unwrap(),
+                TurnOutcome::Completed { .. }
+            ));
+        }
+        assert_eq!(
+            chat.usage_snapshot()
+                .await
+                .unwrap()
+                .last_cached_input_tokens,
+            Some(25)
+        );
+        seed_user_turns(&chat, 5, "a").await;
+        let (reply, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: reply,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(3), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+        assert_eq!(
+            chat.usage_snapshot()
+                .await
+                .unwrap()
+                .total_cached_input_tokens,
+            25
+        );
+        let rows = capture.rows.lock().unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(
+            (
+                &rows[0]["kind"][..],
+                &rows[1]["kind"][..],
+                &rows[2]["kind"][..]
+            ),
+            ("main", "main", "compaction")
+        );
+        let ids: std::collections::BTreeSet<_> =
+            rows.iter().map(|row| &row["request_id"]).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(rows[0]["cached_input_tokens"], "25");
+        assert_eq!(rows[0]["cache_creation_input_tokens"], "0");
+        for key in [
+            "input_tokens",
+            "cached_input_tokens",
+            "cache_hit_percent",
+            "cache_creation_input_tokens",
+        ] {
+            assert!(!rows[1].contains_key(key));
+        }
+        assert_eq!(rows[2]["cached_input_tokens"], "70");
     }
 
     #[tokio::test]

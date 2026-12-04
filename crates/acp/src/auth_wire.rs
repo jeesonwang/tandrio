@@ -373,35 +373,12 @@ pub(crate) async fn set_provider(
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
-    let model_ids = auth
-        .install_endpoint(provider_id, api, base_url, headers)
+    let routes = auth
+        .install_endpoint_routes(provider_id, api, base_url, headers)
         .await
         .map_err(auth_error)?;
-    let routes = overlay_routes(inner, provider_id, &model_ids)?;
     publish_catalog(inner, routes).await;
     Ok(())
-}
-
-fn overlay_routes(
-    inner: &GatewayInner,
-    provider_id: &str,
-    model_ids: &[String],
-) -> Result<Vec<shell::RouteSnapshot>, Error> {
-    if model_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let snapshot = inner.catalog.snapshot();
-    let overlay = snapshot
-        .overrides
-        .get(provider_id)
-        .ok_or_else(|| Error::internal_error().data("provider overlay was not published"))?;
-    model_ids
-        .iter()
-        .map(|model| {
-            crate::factory::route_snapshot_for(provider_id, overlay, model)
-                .map_err(crate::gateway::to_sdk)
-        })
-        .collect()
 }
 
 async fn publish_catalog(inner: &GatewayInner, routes: Vec<shell::RouteSnapshot>) {

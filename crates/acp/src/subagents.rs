@@ -2716,6 +2716,12 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
                                 &endpoint.query_params,
                                 &endpoint.model,
                                 &endpoint.models_url,
+                                (
+                                    &endpoint.prompt_cache.pinned_key,
+                                    &endpoint.prompt_cache.session_header,
+                                    &endpoint.prompt_cache_overrides.prompt_cache_key,
+                                    &endpoint.prompt_cache_overrides.prompt_cache_session_header,
+                                ),
                             ),
                             limit,
                         ))
@@ -3675,6 +3681,8 @@ mod tests {
                         model_discovery: false,
                         models_url: None,
                         models_inherit_request_config: false,
+                        prompt_cache: Default::default(),
+                        prompt_cache_overrides: Default::default(),
                         include_stream_options: false,
                         accepts_images: false,
                         parallel_tool_calls: None,
@@ -3924,6 +3932,8 @@ mod tests {
                         model_discovery: false,
                         models_url: None,
                         models_inherit_request_config: false,
+                        prompt_cache: Default::default(),
+                        prompt_cache_overrides: Default::default(),
                         include_stream_options: false,
                         accepts_images: false,
                         parallel_tool_calls: None,
@@ -4200,9 +4210,7 @@ mod tests {
                 text: "input".into(),
                 skill_name: None,
             },
-            SessionEvent::Usage {
-                used_tokens: u64::MAX,
-            },
+            shell::CacheUsageSnapshot::default().event(u64::MAX),
             SessionEvent::ModelWindows {
                 context_window: u64::MAX,
                 max_completion_tokens: u32::MAX,

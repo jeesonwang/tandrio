@@ -114,6 +114,7 @@ impl MessagesAccumulator {
             self.output_tokens,
             self.total_tokens,
             self.cache_read,
+            self.cache_creation,
             None,
             self.uncached_input.is_some(),
             self.output_tokens.is_some(),

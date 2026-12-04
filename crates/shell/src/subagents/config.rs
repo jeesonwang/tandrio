@@ -236,6 +236,8 @@ pub struct PersistedRouteSettings {
     pub thinking_level: Option<ThinkingLevel>,
     pub thinking_map: BTreeMap<ThinkingLevel, String>,
     pub model_discovery: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_overrides: Option<protocol::PromptCacheOverrides>,
     pub include_stream_options: bool,
 }
 
@@ -258,6 +260,7 @@ impl PersistedRouteSettings {
             thinking_level,
             thinking_map: route.thinking_map.clone(),
             model_discovery: endpoint.model_discovery,
+            prompt_cache_overrides: endpoint.persistable_prompt_cache_overrides(),
             include_stream_options: endpoint.include_stream_options,
         }
     }
@@ -373,6 +376,14 @@ pub trait ChildConfigResolver: Send + Sync {
 
     /// Synchronize updated catalog routes after runtime reloads such as `/model`.
     fn sync_catalog_routes(&self, _routes: &[crate::session::RouteSnapshot]) {}
+
+    fn sync_catalog_with_prompt_cache(
+        &self,
+        routes: &[crate::session::RouteSnapshot],
+        _global: bool,
+    ) {
+        self.sync_catalog_routes(routes);
+    }
 
     /// Synchronize updated catalog provider origins after runtime catalog refreshes.
     fn sync_catalog_provider_origins(&self, _providers: &BTreeMap<String, ProviderOrigin>) {}
@@ -737,6 +748,8 @@ mod tests {
                 model_discovery: false,
                 models_url: None,
                 models_inherit_request_config: false,
+                prompt_cache: Default::default(),
+                prompt_cache_overrides: Default::default(),
                 include_stream_options: false,
                 accepts_images: false,
             },

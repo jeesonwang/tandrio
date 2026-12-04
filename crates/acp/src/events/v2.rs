@@ -15,7 +15,7 @@ use shell::{CompactionSummaryOp, CompactionTerminal, SessionEvent, StopCause, Tu
 
 use crate::observability::{
     CompactionEffect, CompactionPhase, CompactionProjection, ErrorPatch, SessionObservability,
-    SummaryPatch, UsagePair,
+    SummaryPatch, UsageRecord,
 };
 use tools::{
     DiffHunk, DiffLineKind, EditKind, ListRow, TodoStatus, ToolDisplayData, ToolDisplayStatus,
@@ -207,7 +207,7 @@ pub(crate) struct V2Events {
     thought: Option<OpenText>,
     local_ids: u64,
     cause: Option<StopCause>,
-    usage: UsagePair,
+    observability: SessionObservability,
     compaction: CompactionProjection,
     terminals: HashMap<String, String>,
     logs: HashMap<String, crate::client_terminal::TerminalDisplay>,
@@ -313,47 +313,20 @@ impl V2Events {
         event: &SessionEvent,
         origin: shell::session::RouteUsageOrigin,
     ) -> AcpResult<Vec<v2::SessionUpdate>> {
-        let mut next = self.usage;
-        let pair = match (event, origin) {
-            (
-                SessionEvent::ModelWindows { context_window, .. },
-                shell::session::RouteUsageOrigin::Window,
-            ) => {
-                next.observe_route_window(*context_window);
-                None
-            }
-            (
-                SessionEvent::Usage { used_tokens },
-                shell::session::RouteUsageOrigin::Usage { context_window },
-            ) => Some(next.observe_route_used(*used_tokens, context_window)),
-            _ => return Err(ProtocolError::internal("route usage origin mismatch")),
-        };
-        Ok(usage_record(pair))
+        let mut next = self.observability;
+        Ok(usage_record(next.observe_route(event, origin)?))
     }
 
-    pub(crate) fn commit_route_usage(
+    pub(crate) fn commit_usage(
         &mut self,
         event: &SessionEvent,
-        origin: shell::session::RouteUsageOrigin,
+        origin: Option<shell::session::RouteUsageOrigin>,
     ) {
-        match (event, origin) {
-            (
-                SessionEvent::ModelWindows { context_window, .. },
-                shell::session::RouteUsageOrigin::Window,
-            ) => self.usage.observe_route_window(*context_window),
-            (
-                SessionEvent::Usage { used_tokens },
-                shell::session::RouteUsageOrigin::Usage { context_window },
-            ) => {
-                self.usage.observe_route_used(*used_tokens, context_window);
-            }
-            _ => unreachable!("validated route usage origin"),
-        }
+        self.observability.commit_usage(event, origin);
     }
 
-    #[cfg(test)]
-    pub(crate) fn usage_snapshot(&self) -> UsagePair {
-        self.usage
+    pub(crate) fn usage_snapshot(&self) -> SessionObservability {
+        self.observability
     }
 
     pub(crate) fn prepare_translation(&mut self, event: &SessionEvent) -> AcpResult<()> {
@@ -564,11 +537,8 @@ impl V2Events {
                     ),
                 )));
             }
-            SessionEvent::Usage { used_tokens } => {
-                updates.extend(self.usage_update(*used_tokens));
-            }
-            SessionEvent::ModelWindows { context_window, .. } => {
-                updates.extend(self.usage_update_window(*context_window));
+            SessionEvent::Usage { .. } | SessionEvent::ModelWindows { .. } => {
+                updates.extend(usage_record(self.observability.observe_event(event)));
             }
             SessionEvent::CommandsChanged { commands } => {
                 updates.push(v2::SessionUpdate::AvailableCommandsUpdate(
@@ -839,21 +809,13 @@ impl V2Events {
             v2::TerminalUpdate::new(terminal_id).command(execute.command.clone()),
         ));
     }
-
-    fn usage_update(&mut self, used: u64) -> Vec<v2::SessionUpdate> {
-        usage_record(self.usage.observe_used(used))
-    }
-
-    fn usage_update_window(&mut self, window: u64) -> Vec<v2::SessionUpdate> {
-        usage_record(self.usage.observe_window(window))
-    }
 }
 
-fn usage_record(pair: Option<(u64, u64)>) -> Vec<v2::SessionUpdate> {
-    let Some((used, size)) = pair else {
+fn usage_record(record: Option<UsageRecord>) -> Vec<v2::SessionUpdate> {
+    let Some(record) = record else {
         return Vec::new();
     };
-    let record = SessionObservability::new().update_usage(used, size, None);
+
     let mut update = v2::UsageUpdate::new(record.used, record.size);
     if let Some(cost) = record.cost {
         update = update.cost(v2::Cost::new(cost.amount, cost.currency));
@@ -1700,4 +1662,75 @@ mod tests {
         };
         assert_ne!(id1, id2);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pc_observe_acp() {
+    use shell::{session::RouteUsageOrigin, CacheUsageSnapshot};
+    let mut events = V2Events::default();
+    let first = CacheUsageSnapshot {
+        last_input_tokens: Some(100),
+        last_cached_input_tokens: Some(25),
+        total_input_tokens: 100,
+        total_cached_input_tokens: 25,
+    };
+    let next = CacheUsageSnapshot {
+        total_input_tokens: 400,
+        total_cached_input_tokens: 100,
+        ..first
+    };
+    let window = SessionEvent::ModelWindows {
+        context_window: 128000,
+        max_completion_tokens: 128,
+    };
+    let translate =
+        |translator: &mut V2Events, event: &SessionEvent| translator.translate(event).unwrap();
+    translate(&mut events, &window);
+    let first_event = first.event(12);
+    let ordinary = translate(&mut events, &first_event);
+    assert_eq!(
+        events.usage_snapshot().cache_usage(),
+        CacheUsageSnapshot::default()
+    );
+    events.commit_usage(&first_event, None);
+    assert_eq!(events.observability.cache_usage(), first);
+    let event = next.event(12);
+    assert!(events
+        .prepare_route_usage(&event, RouteUsageOrigin::Window)
+        .is_err());
+    let origin = RouteUsageOrigin::Usage {
+        context_window: 128000,
+    };
+    let staged = events.prepare_route_usage(&event, origin).unwrap();
+    assert_eq!(events.observability.cache_usage(), first);
+    let golden: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../tests/fixtures/schema/v2/session_updates.json"
+    ))
+    .unwrap();
+    let expected = golden
+        .iter()
+        .find(|row| row["sessionUpdate"] == "usage_update")
+        .unwrap();
+    assert_eq!(serde_json::to_value(&ordinary[0]).unwrap(), *expected);
+    assert_eq!(serde_json::to_value(&staged[0]).unwrap(), *expected);
+    let child = SessionEvent::SubagentTranscript {
+        written: None,
+        source: None,
+        generation: 1,
+        agent_id: "child".into(),
+        correlation: shell::AgentEventCorrelation {
+            root_session_id: "root".into(),
+            parent_session_id: Some("root".into()),
+            session_id: "child".into(),
+            agent_path: "/root/child".into(),
+            turn_id: None,
+            tool_call_id: None,
+        },
+        event: Box::new(next.event(40)),
+    };
+    assert!(translate(&mut events, &child).is_empty());
+    assert_eq!(events.observability.cache_usage(), first);
+    events.commit_usage(&event, Some(origin));
+    assert_eq!(events.observability.cache_usage(), next);
 }

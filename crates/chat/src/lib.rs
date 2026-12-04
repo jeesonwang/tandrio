@@ -30,6 +30,7 @@ mod session_preview;
 mod session_transactions;
 pub mod usage;
 
+pub use actor::PendingTaskCacheKey;
 pub use catalog::{
     session_activity_timestamp, session_manifest_path, write_session_manifest, CatalogPage,
     CatalogSnapshot, SessionCatalog, SessionDescriptor, CATALOG_PAGE_SIZE,
@@ -82,7 +83,7 @@ pub use session_preview::{
 };
 pub use usage::{
     attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
-    TokenLedger,
+    CacheLineage, TokenLedger,
 };
 
 use std::sync::Arc;

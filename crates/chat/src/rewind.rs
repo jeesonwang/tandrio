@@ -1285,11 +1285,7 @@ mod tests {
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
-            .prepare_rewind(
-                new_items.clone(),
-                crate::usage::TokenLedger::reseeded_for_items(&new_items),
-                "txn-files".into(),
-            )
+            .prepare_rewind(new_items.clone(), "txn-files".into())
             .await
             .unwrap();
         let mut txn = prepare_rewind_transaction(
@@ -1325,11 +1321,7 @@ mod tests {
         let items = chat.items().await.unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
-            .prepare_rewind(
-                new_items.clone(),
-                crate::usage::TokenLedger::reseeded_for_items(&new_items),
-                "txn-conv".into(),
-            )
+            .prepare_rewind(new_items.clone(), "txn-conv".into())
             .await
             .unwrap();
         let mut txn = prepare_rewind_transaction(
@@ -1376,11 +1368,7 @@ mod tests {
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
-            .prepare_rewind(
-                new_items.clone(),
-                crate::usage::TokenLedger::reseeded_for_items(&new_items),
-                "txn-ext".into(),
-            )
+            .prepare_rewind(new_items.clone(), "txn-ext".into())
             .await
             .unwrap();
         let mut txn = prepare_rewind_transaction(
@@ -1499,11 +1487,7 @@ mod tests {
         let new_items = items[..cut].to_vec();
         let remaining_points = vec![point_one];
         let guard = chat
-            .prepare_rewind(
-                new_items.clone(),
-                crate::usage::TokenLedger::reseeded_for_items(&new_items),
-                "txn-post-rename".into(),
-            )
+            .prepare_rewind(new_items.clone(), "txn-post-rename".into())
             .await
             .unwrap();
         let mut txn = prepare_rewind_transaction(
@@ -1721,11 +1705,7 @@ mod tests {
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
-            .prepare_rewind(
-                new_items.clone(),
-                crate::usage::TokenLedger::reseeded_for_items(&new_items),
-                "txn-live-files".into(),
-            )
+            .prepare_rewind(new_items.clone(), "txn-live-files".into())
             .await
             .unwrap();
         let mut txn = prepare_rewind_transaction(
@@ -1819,11 +1799,7 @@ mod tests {
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
-            .prepare_rewind(
-                new_items.clone(),
-                crate::usage::TokenLedger::reseeded_for_items(&new_items),
-                "txn-new-points".into(),
-            )
+            .prepare_rewind(new_items.clone(), "txn-new-points".into())
             .await
             .unwrap();
         let mut txn = prepare_rewind_transaction(
@@ -2076,11 +2052,7 @@ mod tests {
             .unwrap();
         let new_items = live[..cut].to_vec();
         let guard = chat
-            .prepare_rewind(
-                new_items.clone(),
-                crate::usage::TokenLedger::reseeded_for_items(&new_items),
-                "txn-history".into(),
-            )
+            .prepare_rewind(new_items.clone(), "txn-history".into())
             .await
             .unwrap();
         let mut txn = prepare_rewind_transaction(
@@ -2139,11 +2111,7 @@ mod tests {
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
-            .prepare_rewind(
-                new_items.clone(),
-                crate::usage::TokenLedger::reseeded_for_items(&new_items),
-                "txn-crash".into(),
-            )
+            .prepare_rewind(new_items.clone(), "txn-crash".into())
             .await
             .unwrap();
         let mut txn = prepare_rewind_transaction(
@@ -2287,11 +2255,7 @@ mod tests {
             .unwrap();
         let new_items = items[..cut].to_vec();
         let guard = chat
-            .prepare_rewind(
-                new_items.clone(),
-                crate::usage::TokenLedger::reseeded_for_items(&new_items),
-                "txn-mode".into(),
-            )
+            .prepare_rewind(new_items.clone(), "txn-mode".into())
             .await
             .unwrap();
         let mut txn = prepare_rewind_transaction(

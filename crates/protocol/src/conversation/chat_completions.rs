@@ -28,12 +28,15 @@ fn encode_chat_completions_inner(
     max_completion_tokens: Option<u32>,
     include_usage: bool,
 ) -> Result<Value, ProviderStateError> {
+    let mut body = json!({"model": req.model, "stream": true});
+    let mark_breakpoints =
+        super::apply_openai_prompt_cache(req, ApiBackend::ChatCompletions, &mut body)?;
     let normalized = super::normalize_notices(&req.items)?;
-    let mut body = json!({
-        "model": req.model,
-        "stream": true,
-        "messages": items_to_chat_messages(normalized.as_ref(), &req.provider_scope)?,
-    });
+    let mut messages = items_to_chat_messages(normalized.as_ref(), &req.provider_scope)?;
+    if mark_breakpoints {
+        apply_prompt_cache_breakpoints(&mut messages);
+    }
+    body["messages"] = Value::Array(messages);
     if !req.tools.is_empty() {
         body["tools"] = json!(req
             .tools
@@ -70,6 +73,32 @@ fn encode_chat_completions_inner(
     }
     super::charge_encoded_value(&body)?;
     Ok(body)
+}
+
+fn apply_prompt_cache_breakpoints(messages: &mut [Value]) {
+    const CACHEABLE_TYPES: &[&str] = &["text", "image_url", "file"];
+
+    let last_instruction = messages
+        .iter()
+        .take_while(|msg| matches!(msg["role"].as_str(), Some("system" | "developer")))
+        .count()
+        .checked_sub(1);
+
+    for index in 0..messages.len() {
+        let role = messages[index]["role"].as_str();
+        let last_tool = role == Some("tool")
+            && !messages
+                .get(index + 1)
+                .is_some_and(|next| next["role"] == "tool");
+        if Some(index) == last_instruction
+            || matches!(role, Some("user" | "developer"))
+            || last_tool
+        {
+            if let Some(content) = messages[index].get_mut("content") {
+                super::mark_prompt_cache_breakpoint(content, Some("text"), CACHEABLE_TYPES);
+            }
+        }
+    }
 }
 
 pub fn items_to_chat_messages(
@@ -319,4 +348,43 @@ fn chat_user_message(user: &UserItem) -> Result<Value, ProviderStateError> {
         json!(parts)
     };
     Ok(json!({"role": "user", "content": content}))
+}
+
+#[cfg(test)]
+mod prompt_cache_tests {
+    use super::*;
+
+    #[test]
+    fn pc_wire_chat_developer_boundaries() {
+        let mut messages = [
+            json!({"role": "system", "content": "first"}),
+            json!({"role": "developer", "content": "second"}),
+            json!({"role": "system", "content": "last instruction"}),
+            json!({"role": "user", "content": "question"}),
+            json!({"role": "developer", "content": [
+                {"type": "text", "text": "more instructions"},
+                {"type": "file", "file": {"file_id": "file_abc"}},
+                {"type": "unsupported"}
+            ]}),
+        ];
+        apply_prompt_cache_breakpoints(&mut messages);
+        assert_eq!(messages[0]["content"], "first");
+        assert_eq!(
+            messages[1]["content"],
+            json!([
+                {"type": "text", "text": "second", "prompt_cache_breakpoint": {"mode": "explicit"}}
+            ])
+        );
+        assert_eq!(
+            messages[2]["content"],
+            json!([
+                {"type": "text", "text": "last instruction", "prompt_cache_breakpoint": {"mode": "explicit"}}
+            ])
+        );
+        assert_eq!(
+            messages[4]["content"][1]["prompt_cache_breakpoint"],
+            json!({"mode": "explicit"})
+        );
+        assert_eq!(messages[4]["content"][2], json!({"type": "unsupported"}));
+    }
 }

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::time::Duration;
 
 use protocol::AuthScheme;
@@ -10,18 +11,144 @@ const SAMPLING_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Silence between response bytes. A successful read resets the timer.
 const SAMPLING_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+// The final URL alone cannot detect a 303 back to the same URL as a GET.
+tokio::task_local! {
+    static REDIRECT: RedirectTracking;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedirectOutcome {
+    Direct,
+    Followed,
+    Blocked,
+}
+
+pub(crate) fn blocked_redirect_error(status: u16) -> crate::SamplingError {
+    crate::SamplingError::Api {
+        status,
+        message: "cross-origin redirect blocked for an identified cache request".into(),
+        error_code: None,
+        should_retry: None,
+    }
+}
+
+struct RedirectTracking {
+    same_origin_only: bool,
+    outcome: Cell<RedirectOutcome>,
+}
+
+/// Report redirects for this execution only. The policy runs while reqwest's
+/// response future is polled, including when Tokio moves it between workers.
+pub(crate) async fn execute_tracked(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    same_origin_only: bool,
+) -> Result<(reqwest::Response, RedirectOutcome), reqwest::Error> {
+    REDIRECT
+        .scope(
+            RedirectTracking {
+                same_origin_only,
+                outcome: Cell::new(RedirectOutcome::Direct),
+            },
+            async {
+                let response = client.execute(request).await?;
+                Ok((response, REDIRECT.with(|state| state.outcome.get())))
+            },
+        )
+        .await
+}
+
+/// An HTTP client with known redirect behavior for cache-identified requests.
+#[derive(Clone)]
+pub struct SamplingHttpClient {
+    inner: reqwest::Client,
+    tracks_redirects: bool,
+}
+
+impl SamplingHttpClient {
+    /// Keep the caller's TLS, proxy and timeout settings and install the sampler's redirect policy.
+    pub fn from_builder(builder: reqwest::ClientBuilder) -> Result<Self, reqwest::Error> {
+        let inner = builder
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let blocked = REDIRECT
+                    .try_with(|state| {
+                        let blocked = state.same_origin_only
+                            && attempt
+                                .previous()
+                                .last()
+                                .is_some_and(|from| from.origin() != attempt.url().origin());
+                        state.outcome.set(if blocked {
+                            RedirectOutcome::Blocked
+                        } else {
+                            RedirectOutcome::Followed
+                        });
+                        blocked
+                    })
+                    .unwrap_or(false);
+                if blocked {
+                    return attempt.stop();
+                }
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }))
+            .build()?;
+        Ok(Self {
+            inner,
+            tracks_redirects: true,
+        })
+    }
+
+    pub(crate) fn tracks_redirects(&self) -> bool {
+        self.tracks_redirects
+    }
+}
+
+impl std::ops::Deref for SamplingHttpClient {
+    type Target = reqwest::Client;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+// A built reqwest client does not expose its redirect policy. Existing callers
+// can use it for unkeyed requests, including the normal auxiliary path.
+impl From<reqwest::Client> for SamplingHttpClient {
+    fn from(inner: reqwest::Client) -> Self {
+        Self {
+            inner,
+            tracks_redirects: false,
+        }
+    }
+}
+
+impl From<&reqwest::Client> for SamplingHttpClient {
+    fn from(inner: &reqwest::Client) -> Self {
+        inner.clone().into()
+    }
+}
+
+impl From<&SamplingHttpClient> for SamplingHttpClient {
+    fn from(client: &SamplingHttpClient) -> Self {
+        client.clone()
+    }
+}
+
 pub(crate) fn sampling_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(SAMPLING_CONNECT_TIMEOUT)
-        .read_timeout(SAMPLING_STREAM_IDLE_TIMEOUT)
-        .build()
-        .expect("reqwest client")
+    default_sampling_client().inner
 }
 
 /// Shared HTTP client configured with the sampler's connect and stream idle timeouts.
-pub fn shared_sampling_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(sampling_client).clone()
+pub fn shared_sampling_client() -> SamplingHttpClient {
+    static CLIENT: std::sync::OnceLock<SamplingHttpClient> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(default_sampling_client).clone()
+}
+
+fn default_sampling_client() -> SamplingHttpClient {
+    SamplingHttpClient::from_builder(
+        reqwest::Client::builder()
+            .connect_timeout(SAMPLING_CONNECT_TIMEOUT)
+            .read_timeout(SAMPLING_STREAM_IDLE_TIMEOUT),
+    )
+    .expect("reqwest client")
 }
 
 fn parse_http_url(value: &str) -> Result<Url, String> {

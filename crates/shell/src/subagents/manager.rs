@@ -3391,6 +3391,26 @@ impl AgentTreeManager {
                 .map(|slot| Arc::clone(slot) as Arc<dyn AgentControl>)
         });
 
+        let parent_cache_seed = (effective_fork_turns == ForkTurns::None)
+            .then(|| {
+                // A tool call inherits the exact parent's execution policy. Direct native
+                // forks already have a confirmed endpoint in their snapshot. A guarded
+                // direct fork has no permit and may use only the committed ordinary lineage.
+                let policy = captured_ctx
+                    .as_ref()
+                    .map(|ctx| ctx.cache_policy.clone())
+                    .unwrap_or_else(|| {
+                        if fork_snap.native_cache_policy {
+                            crate::session::prompt_cache::ForkCachePolicy::from_native_endpoint(
+                                &fork_snap.child_config.route.endpoint,
+                            )
+                        } else {
+                            Default::default()
+                        }
+                    });
+                policy.seed(&fork_snap.cache_lineage, caller_session_id)
+            })
+            .flatten();
         let captured_fork_surface = if effective_fork_turns == ForkTurns::All {
             captured_ctx.map(|ctx| (*ctx.surface).clone())
         } else {
@@ -3398,6 +3418,8 @@ impl AgentTreeManager {
         };
 
         let req = SpawnRequest {
+            parent_cache_seed,
+            parent_cache_lineage: fork_snap.cache_lineage,
             parent_config: fork_snap.child_config,
             parent_origins: fork_snap.origins,
             parent_items: fork_snap.items,
@@ -3493,6 +3515,7 @@ impl AgentTreeManager {
             spawned.config.role.name.clone(),
             effective_fork_turns,
         );
+        node.pending_task_cache_key = spawned.pending_task_cache_key;
         node.creation_config = Some(spawned.config.reload_spec.clone());
         node.session_path = Some(spawned.artifacts.session_path.display().to_string());
         node.task_line = task_line_from(&message);
@@ -4747,6 +4770,7 @@ impl AgentTreeManager {
             parent_session_id,
             reload_excluded,
             target_fork_turns,
+            pending_task_cache_key,
         ) = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let node = ensure_open_non_root_send_eligible(&state, target_sid)?;
@@ -4776,6 +4800,7 @@ impl AgentTreeManager {
                 parent_sid,
                 excluded,
                 node.fork_turns,
+                node.pending_task_cache_key.clone(),
             )
         };
 
@@ -4889,6 +4914,7 @@ impl AgentTreeManager {
             reload_origins.providers = live_providers;
         }
         let reload_req = ReloadRequest {
+            pending_task_cache_key,
             config,
             origins: reload_origins,
             session_path,

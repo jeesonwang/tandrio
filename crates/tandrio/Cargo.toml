@@ -81,4 +81,5 @@ image = { workspace = true }
 
 [dev-dependencies]
 tandrio = { path = ".", features = ["test-support"] }
+wiremock.workspace = true
 tempfile = { workspace = true }

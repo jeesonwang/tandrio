@@ -1232,6 +1232,7 @@ async fn child_slots_and_extensions_are_isolated() {
     created.shutdown_history().await.unwrap();
     let reloaded = factory
         .reload(ReloadRequest {
+            pending_task_cache_key: None,
             config: spawned.config,
             origins: Default::default(),
             session_path: path.clone(),
@@ -1783,6 +1784,8 @@ fn spawn_req(
     task_name: &str,
 ) -> SpawnRequest {
     SpawnRequest {
+        parent_cache_lineage: Default::default(),
+        parent_cache_seed: None,
         parent_config,
         parent_origins: Default::default(),
         parent_items: Vec::new(),
@@ -1867,6 +1870,8 @@ fn endpoint(
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: true,
     }
