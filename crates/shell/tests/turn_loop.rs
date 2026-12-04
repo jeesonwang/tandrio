@@ -4957,6 +4957,7 @@ fn route_snapshot(model: &str, context_window: u64, max_completion_tokens: u32) 
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::None,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             model: model.into(),
             context_window,

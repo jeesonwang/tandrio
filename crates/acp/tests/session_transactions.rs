@@ -781,6 +781,7 @@ async fn sdk_fork_history_only_child_stays_non_resumable_even_when_route_availab
             api_backend: protocol::ApiBackend::ChatCompletions,
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             model: "model-a".into(),
             context_window: 32_000,

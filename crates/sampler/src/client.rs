@@ -23,12 +23,38 @@ pub(crate) enum RedirectOutcome {
     Blocked,
 }
 
-pub(crate) fn blocked_redirect_error(status: u16) -> crate::SamplingError {
+pub(crate) fn blocked_redirect_error(
+    status: u16,
+    cache_identified: bool,
+    has_dynamic_values: bool,
+) -> crate::SamplingError {
+    let message = match (cache_identified, has_dynamic_values) {
+        (true, false) => "cross-origin redirect blocked for an identified cache request",
+        (false, true) => "cross-origin redirect blocked for a request with dynamic headers",
+        _ => "cross-origin redirect blocked for an identified cache request with dynamic headers",
+    };
     crate::SamplingError::Api {
         status,
-        message: "cross-origin redirect blocked for an identified cache request".into(),
+        message: message.into(),
         error_code: None,
         should_retry: None,
+    }
+}
+
+pub(crate) fn untracked_redirect_client_message(
+    cache_identified: bool,
+    has_dynamic_values: bool,
+) -> &'static str {
+    match (cache_identified, has_dynamic_values) {
+        (true, false) => {
+            "cache-identified one-shot requests require shared_sampling_client or SamplingHttpClient::from_builder"
+        }
+        (false, true) => {
+            "dynamic-header one-shot requests require shared_sampling_client or SamplingHttpClient::from_builder"
+        }
+        _ => {
+            "cache-identified or dynamic-header one-shot requests require shared_sampling_client or SamplingHttpClient::from_builder"
+        }
     }
 }
 
@@ -40,7 +66,7 @@ struct RedirectTracking {
 /// Report redirects for this execution only. The policy runs while reqwest's
 /// response future is polled, including when Tokio moves it between workers.
 pub(crate) async fn execute_tracked(
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
     request: reqwest::Request,
     same_origin_only: bool,
 ) -> Result<(reqwest::Response, RedirectOutcome), reqwest::Error> {
@@ -132,8 +158,8 @@ impl From<&SamplingHttpClient> for SamplingHttpClient {
     }
 }
 
-pub(crate) fn sampling_client() -> reqwest::Client {
-    default_sampling_client().inner
+pub(crate) fn sampling_client() -> SamplingHttpClient {
+    default_sampling_client()
 }
 
 /// Shared HTTP client configured with the sampler's connect and stream idle timeouts.
@@ -237,6 +263,12 @@ pub fn validate_header(name: &str, value: &str) -> Result<(), String> {
         .map_err(|e| format!("invalid header name {name:?}: {e}"))?;
     HeaderValue::from_str(value).map_err(|e| format!("invalid header value for {name:?}: {e}"))?;
     Ok(())
+}
+
+pub(crate) fn ensure_default_user_agent(headers: &mut HeaderMap) {
+    headers
+        .entry(reqwest::header::USER_AGENT)
+        .or_insert_with(|| HeaderValue::from_static(crate::DEFAULT_USER_AGENT));
 }
 
 pub fn apply_headers(
@@ -362,5 +394,26 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(values.len(), 1);
         assert_eq!(values[0], "Bearer env");
+    }
+
+    #[test]
+    fn headers_ensure_default_user_agent_inserts_when_absent() {
+        let mut empty = HeaderMap::new();
+        ensure_default_user_agent(&mut empty);
+        assert_eq!(
+            empty.get(reqwest::header::USER_AGENT).unwrap(),
+            crate::DEFAULT_USER_AGENT
+        );
+
+        let mut custom = HeaderMap::new();
+        custom.insert(
+            HeaderName::from_bytes(b"uSeR-AgEnT").unwrap(),
+            HeaderValue::from_static("custom-ua/1"),
+        );
+        ensure_default_user_agent(&mut custom);
+        assert_eq!(
+            custom.get(reqwest::header::USER_AGENT).unwrap(),
+            "custom-ua/1"
+        );
     }
 }

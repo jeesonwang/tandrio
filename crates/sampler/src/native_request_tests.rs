@@ -545,11 +545,16 @@ async fn pc_fallback_options_then_basic() {
         config.api_backend = ApiBackend::Messages;
         config.auth_scheme = protocol::AuthScheme::None;
         let mut format = Full;
+        let empty_headers = ResolvedRequestHeaders {
+            pairs: Vec::new(),
+            has_dynamic_values: false,
+        };
         let result = send_encoded(
             &config,
             &crate::client::sampling_client(),
             &server.uri(),
             None,
+            &empty_headers,
             &CancellationToken::new(),
             &mut format,
             original.clone(),
@@ -578,4 +583,442 @@ async fn pc_fallback_options_then_basic() {
             }
         }
     }
+}
+
+struct NativeEnvGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl NativeEnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for NativeEnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(val) => std::env::set_var(self.key, val),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+async fn collect_native_events(rx: &mut broadcast::Receiver<SamplingEvent>) -> Vec<SamplingEvent> {
+    let mut events = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("native sampling timeout")
+            .expect("sampling channel open");
+        let done = matches!(
+            ev,
+            SamplingEvent::Completed { .. } | SamplingEvent::Error { .. }
+        );
+        events.push(ev);
+        if done {
+            break;
+        }
+    }
+    events
+}
+
+#[tokio::test]
+async fn headers_native_request_user_agent_precedence() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    for (backend, req_path, sse_body) in [
+        (
+            ApiBackend::Responses,
+            "/responses",
+            concat!(
+                "event: response.output_text.delta\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+            ),
+        ),
+        (
+            ApiBackend::ChatCompletions,
+            "/chat/completions",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ),
+        (
+            ApiBackend::Messages,
+            "/messages",
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            ),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(req_path))
+            .and(header("user-agent", crate::DEFAULT_USER_AGENT))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut config = configuration();
+        config.base_url = server.uri();
+        config.api_backend = backend;
+        config.auth_scheme = protocol::AuthScheme::None;
+        config.model_discovery = false;
+        config.provider_scope =
+            derive_provider_scope(backend, None, &config.model, &config.base_url).unwrap();
+
+        let handle = crate::SamplerHandle::spawn(config.clone());
+        let mut rx = handle.subscribe();
+        handle.submit(
+            "default-ua".into(),
+            ConversationRequest::new(
+                config.provider_scope,
+                vec![ConversationItem::user("hi")],
+                vec![],
+            ),
+        );
+        let events = collect_native_events(&mut rx).await;
+        assert!(matches!(
+            events.last(),
+            Some(SamplingEvent::Completed { .. })
+        ));
+    }
+
+    // Mixed-case configured UA wins over default UA.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("user-agent", "custom-native/1.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut config = configuration();
+    config.base_url = server.uri();
+    config.auth_scheme = protocol::AuthScheme::None;
+    config.model_discovery = false;
+    config.headers = vec![("uSeR-AgEnT".into(), "custom-native/1.0".into())];
+    config.provider_scope = derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        &config.model,
+        &config.base_url,
+    )
+    .unwrap();
+    let handle = crate::SamplerHandle::spawn(config.clone());
+    let mut rx = handle.subscribe();
+    handle.submit(
+        "mixed-ua".into(),
+        ConversationRequest::new(
+            config.provider_scope.clone(),
+            vec![ConversationItem::user("hi")],
+            vec![],
+        ),
+    );
+    assert!(matches!(
+        collect_native_events(&mut rx).await.last(),
+        Some(SamplingEvent::Completed { .. })
+    ));
+
+    // Session header named `User-Agent` fills when no configured UA is present.
+    let session_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("user-agent", "session-ua-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&session_server)
+        .await;
+    let mut sess_cfg = configuration();
+    sess_cfg.base_url = session_server.uri();
+    sess_cfg.auth_scheme = protocol::AuthScheme::None;
+    sess_cfg.model_discovery = false;
+    sess_cfg.prompt_cache.enabled = true;
+    sess_cfg.prompt_cache.session_header = Some("User-Agent".into());
+    sess_cfg.provider_scope = derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        &sess_cfg.model,
+        &sess_cfg.base_url,
+    )
+    .unwrap();
+    let handle = crate::SamplerHandle::spawn(sess_cfg.clone());
+    let mut rx = handle.subscribe();
+    let mut sess_req = ConversationRequest::new(
+        sess_cfg.provider_scope.clone(),
+        vec![ConversationItem::user("hi")],
+        vec![],
+    );
+    sess_req.prompt_cache_session_id = Some("session-ua-1".into());
+    handle.submit("session-ua".into(), sess_req);
+    assert!(matches!(
+        collect_native_events(&mut rx).await.last(),
+        Some(SamplingEvent::Completed { .. })
+    ));
+
+    // Configured UA wins over prompt cache session header named `User-Agent`.
+    let precedence_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("user-agent", "config-wins/2.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&precedence_server)
+        .await;
+    let mut prec_cfg = configuration();
+    prec_cfg.base_url = precedence_server.uri();
+    prec_cfg.auth_scheme = protocol::AuthScheme::None;
+    prec_cfg.model_discovery = false;
+    prec_cfg.headers = vec![("User-Agent".into(), "config-wins/2.0".into())];
+    prec_cfg.prompt_cache.enabled = true;
+    prec_cfg.prompt_cache.session_header = Some("User-Agent".into());
+    prec_cfg.provider_scope = derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        &prec_cfg.model,
+        &prec_cfg.base_url,
+    )
+    .unwrap();
+    let handle = crate::SamplerHandle::spawn(prec_cfg.clone());
+    let mut rx = handle.subscribe();
+    let mut prec_req = ConversationRequest::new(
+        prec_cfg.provider_scope.clone(),
+        vec![ConversationItem::user("hi")],
+        vec![],
+    );
+    prec_req.prompt_cache_session_id = Some("session-ua-1".into());
+    handle.submit("precedence-ua".into(), prec_req);
+    assert!(matches!(
+        collect_native_events(&mut rx).await.last(),
+        Some(SamplingEvent::Completed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn headers_native_request_config_header_is_redacted_in_events() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _env = NativeEnvGuard::set("TANDRIO_HV_NATIVE_REDACT", "native-dyn-secret");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("x-secret", "native-dyn-secret"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(
+                    "data: {\"error\":{\"message\":\"upstream leaked native-dyn-secret\"}}\n\ndata: [DONE]\n\n",
+                ),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let mut config = configuration();
+    config.base_url = server.uri();
+    config.auth_scheme = protocol::AuthScheme::None;
+    config.model_discovery = false;
+    config.header_values = crate::headers::HeaderValues::Config;
+    config.headers = vec![("X-Secret".into(), "TANDRIO_HV_NATIVE_REDACT".into())];
+    config.provider_scope = derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        &config.model,
+        &config.base_url,
+    )
+    .unwrap();
+
+    let handle = crate::SamplerHandle::spawn(config.clone());
+    let mut rx = handle.subscribe();
+    handle.submit(
+        "redact-events".into(),
+        ConversationRequest::new(
+            config.provider_scope.clone(),
+            vec![ConversationItem::user("hi")],
+            vec![],
+        ),
+    );
+    let events = collect_native_events(&mut rx).await;
+    let retries: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            SamplingEvent::Retrying { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(!retries.is_empty(), "expected Retrying events: {events:?}");
+    for reason in retries {
+        assert!(!reason.contains("native-dyn-secret"), "{reason}");
+        assert!(reason.contains("upstream leaked [REDACTED]"), "{reason}");
+    }
+    match events.last() {
+        Some(SamplingEvent::Error {
+            error: error @ SamplingError::Stream { .. },
+            ..
+        }) => {
+            let rendered = format!("{error} {error:?}");
+            assert!(!rendered.contains("native-dyn-secret"), "{rendered}");
+            assert!(
+                rendered.contains("upstream leaked [REDACTED]"),
+                "{rendered}"
+            );
+        }
+        other => panic!("expected redacted Stream Error, got {other:?}"),
+    }
+    server.verify().await;
+
+    // Invalid dynamic value publishes only Config error, 0 requests, 0 retries.
+    let _bad_env = NativeEnvGuard::set("TANDRIO_HV_NATIVE_BAD", "bad\nvalue");
+    let invalid_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&invalid_server)
+        .await;
+    let mut invalid_cfg = configuration();
+    invalid_cfg.base_url = invalid_server.uri();
+    invalid_cfg.auth_scheme = protocol::AuthScheme::None;
+    invalid_cfg.model_discovery = false;
+    invalid_cfg.header_values = crate::headers::HeaderValues::Config;
+    invalid_cfg.headers = vec![("X-Bad".into(), "TANDRIO_HV_NATIVE_BAD".into())];
+    invalid_cfg.provider_scope = derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        &invalid_cfg.model,
+        &invalid_cfg.base_url,
+    )
+    .unwrap();
+
+    let invalid_handle = crate::SamplerHandle::spawn(invalid_cfg.clone());
+    let mut invalid_rx = invalid_handle.subscribe();
+    invalid_handle.submit(
+        "invalid-dyn".into(),
+        ConversationRequest::new(
+            invalid_cfg.provider_scope,
+            vec![ConversationItem::user("hi")],
+            vec![],
+        ),
+    );
+    let invalid_events = collect_native_events(&mut invalid_rx).await;
+    assert!(invalid_events
+        .iter()
+        .all(|ev| !matches!(ev, SamplingEvent::Retrying { .. })));
+    assert!(matches!(
+        invalid_events.last(),
+        Some(SamplingEvent::Error {
+            error: SamplingError::Config { .. },
+            ..
+        })
+    ));
+    assert!(invalid_server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn headers_native_request_dynamic_redirect_stays_on_origin() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _env = NativeEnvGuard::set("TANDRIO_HV_NATIVE_REDIRECT", "native-redirect-secret");
+    let origin = MockServer::start().await;
+    let other = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("x-secret", "native-redirect-secret"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/final", other.uri()).as_str()),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&origin)
+        .await;
+
+    let mut cfg = configuration();
+    cfg.base_url = origin.uri();
+    cfg.auth_scheme = protocol::AuthScheme::None;
+    cfg.model_discovery = false;
+    cfg.prompt_cache.enabled = false;
+    cfg.header_values = crate::headers::HeaderValues::Config;
+    cfg.headers = vec![("X-Secret".into(), "TANDRIO_HV_NATIVE_REDIRECT".into())];
+    cfg.provider_scope =
+        derive_provider_scope(ApiBackend::ChatCompletions, None, &cfg.model, &cfg.base_url)
+            .unwrap();
+
+    let handle = crate::SamplerHandle::spawn(cfg.clone());
+    let mut rx = handle.subscribe();
+    handle.submit(
+        "cross-redirect".into(),
+        ConversationRequest::new(
+            cfg.provider_scope.clone(),
+            vec![ConversationItem::user("hi")],
+            vec![],
+        ),
+    );
+    let cross_events = collect_native_events(&mut rx).await;
+    match cross_events.last() {
+        Some(SamplingEvent::Error {
+            error: error @ SamplingError::Api { status: 307, .. },
+            ..
+        }) => {
+            assert!(!format!("{error:?}").contains("native-redirect-secret"));
+        }
+        other => panic!("expected blocked 307 error, got {other:?}"),
+    }
+    assert!(other.received_requests().await.unwrap().is_empty());
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", "/final"))
+        .expect(1)
+        .mount(&origin)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/final"))
+        .and(header("x-secret", "native-redirect-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&origin)
+        .await;
+    handle.submit(
+        "same-redirect".into(),
+        ConversationRequest::new(
+            cfg.provider_scope,
+            vec![ConversationItem::user("hi")],
+            vec![],
+        ),
+    );
+    let same_events = collect_native_events(&mut rx).await;
+    assert!(matches!(
+        same_events.last(),
+        Some(SamplingEvent::Completed { .. })
+    ));
+    assert!(other.received_requests().await.unwrap().is_empty());
 }

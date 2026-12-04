@@ -51,6 +51,7 @@ fn route() -> RouteSnapshot {
             api_backend: protocol::ApiBackend::ChatCompletions,
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             model: "startup-model".into(),
             context_window: 32_000,

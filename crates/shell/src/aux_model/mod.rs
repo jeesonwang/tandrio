@@ -347,6 +347,7 @@ impl AuxModelRouter {
                 api_backend: ApiBackend::ChatCompletions,
                 auth_scheme: protocol::AuthScheme::None,
                 headers: Vec::new(),
+                header_values: Default::default(),
                 query_params: Vec::new(),
                 model: "unavailable".into(),
                 context_window: 0,

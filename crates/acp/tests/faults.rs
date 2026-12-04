@@ -1085,6 +1085,7 @@ fn committed() -> shell::CommittedConfig {
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::None,
         headers: vec![],
+        header_values: Default::default(),
         query_params: vec![],
         model: "same/model".into(),
         context_window: 32000,

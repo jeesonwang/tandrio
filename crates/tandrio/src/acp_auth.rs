@@ -171,6 +171,7 @@ impl CredentialSource for AppCredentialSource {
                 api_backend: cfg.api,
                 auth_scheme: cfg.auth,
                 headers: cfg.headers,
+                header_values: Default::default(),
                 query_params: cfg.query_params,
                 context_window: cfg.context_window,
                 context_window_overridden: cfg.context_window_overridden,

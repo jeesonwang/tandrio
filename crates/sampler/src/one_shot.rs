@@ -18,10 +18,12 @@ use crate::budget::{
     REQUEST_TOKEN_SAFETY_MARGIN,
 };
 use crate::client::{
-    apply_auth, apply_headers, endpoint_url, execute_tracked, RedirectOutcome, SamplingHttpClient,
+    apply_auth, apply_headers, blocked_redirect_error, endpoint_url, ensure_default_user_agent,
+    execute_tracked, untracked_redirect_client_message, RedirectOutcome, SamplingHttpClient,
 };
 use crate::config::SamplerConfig;
 use crate::events::{is_context_overflow_hint, SamplingError};
+use crate::headers::{resolve_request_headers, ResolvedRequestHeaders};
 use crate::provider_error::normalize_provider_error;
 use crate::redact::ErrorRedactor;
 use crate::retry::{classify_with_retry_hint, to_error};
@@ -293,7 +295,14 @@ async fn complete_once_inner_with_deadline(
         return Err(OneShotSamplingError::Timeout);
     }
     let output_tokens = resolve_one_shot_output_budget(request, config, max_output_tokens)?;
-    let redactor = ErrorRedactor::from_config(config);
+    let mut redactor = ErrorRedactor::from_config(config);
+    let headers = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
+        resolved = resolve_request_headers(&config.headers, config.header_values) => resolved,
+    };
+    redactor.add_header_values(&headers.pairs);
 
     run_single_attempt(
         client,
@@ -303,6 +312,7 @@ async fn complete_once_inner_with_deadline(
         deadline,
         cancel,
         budget,
+        &headers,
         &redactor,
     )
     .await
@@ -317,6 +327,7 @@ async fn run_single_attempt(
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     budget: Option<Arc<ContentBudget>>,
+    headers: &ResolvedRequestHeaders,
     redactor: &ErrorRedactor,
 ) -> Result<ConversationResponse, OneShotSamplingError> {
     let url = endpoint_url(
@@ -357,10 +368,13 @@ async fn run_single_attempt(
     };
 
     let identified = body.get("prompt_cache_key").is_some();
-    if identified && !client.tracks_redirects() {
+    let same_origin_only = identified || headers.has_dynamic_values;
+    if same_origin_only && !client.tracks_redirects() {
         return Err(SamplingError::Config {
-            message: "cache-identified one-shot requests require shared_sampling_client or SamplingHttpClient::from_builder".into(),
-        }.into());
+            message: untracked_redirect_client_message(identified, headers.has_dynamic_values)
+                .into(),
+        }
+        .into());
     }
     let builder = client.post(&url).json(&body);
     drop(body);
@@ -368,20 +382,21 @@ async fn run_single_attempt(
         apply_auth(builder, config.auth_scheme, config.api_key.as_deref()).map_err(|message| {
             OneShotSamplingError::Sampling(redactor.error(SamplingError::Config { message }))
         })?;
-    let builder = apply_headers(builder, &config.headers).map_err(|message| {
+    let builder = apply_headers(builder, &headers.pairs).map_err(|message| {
         OneShotSamplingError::Sampling(redactor.error(SamplingError::Config { message }))
     })?;
 
-    let http = builder.build().map_err(|error| {
+    let mut http = builder.build().map_err(|error| {
         redactor.error(SamplingError::Config {
             message: error.to_string(),
         })
     })?;
+    ensure_default_user_agent(http.headers_mut());
     let (response, redirect) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
         _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
-        res = execute_tracked(client, http, identified) => match res {
+        res = execute_tracked(client, http, same_origin_only) => match res {
             Ok(response) => response,
             Err(err) => {
                 if err.is_timeout() {
@@ -399,7 +414,7 @@ async fn run_single_attempt(
 
     let status = response.status().as_u16();
     if redirect == RedirectOutcome::Blocked {
-        return Err(crate::client::blocked_redirect_error(status).into());
+        return Err(blocked_redirect_error(status, identified, headers.has_dynamic_values).into());
     }
     if status != 200 {
         let error = build_http_error(response, status, deadline, cancel).await?;

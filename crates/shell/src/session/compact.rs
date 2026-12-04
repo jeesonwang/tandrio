@@ -4406,6 +4406,7 @@ mod tests {
                 api_backend: ApiBackend::ChatCompletions,
                 auth_scheme: AuthScheme::None,
                 headers: Vec::new(),
+                header_values: Default::default(),
                 query_params: Vec::new(),
                 model: "alpha-model".into(),
                 context_window: 100_000,

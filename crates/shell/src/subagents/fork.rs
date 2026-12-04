@@ -1375,6 +1375,7 @@ mod tests {
                 api_backend: backend,
                 auth_scheme: AuthScheme::None,
                 headers: Vec::new(),
+                header_values: Default::default(),
                 query_params: Vec::new(),
                 model: model_id.to_string(),
                 context_window,

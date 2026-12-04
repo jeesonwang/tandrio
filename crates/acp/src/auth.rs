@@ -157,6 +157,7 @@ pub trait CredentialSource: Send + Sync {
                 config.api_key = None;
                 config.auth_scheme = protocol::AuthScheme::None;
                 config.headers = overlay.headers.pairs().to_vec();
+                config.header_values = sampler::HeaderValues::Literal;
                 config.query_params.clear();
                 config.models_url = None;
                 config.models_inherit_request_config = false;
@@ -943,6 +944,7 @@ fn validate_discovery_binding(
         || credentials.models.values().any(|config| {
             config.base_url != overlay.base_url
                 || config.headers.as_slice() != overlay.headers.pairs()
+                || config.header_values != sampler::HeaderValues::Literal
                 || config.api_backend.as_str() != overlay.api_type
         })
     {
@@ -1021,6 +1023,7 @@ fn discovered_credentials(
             api_backend,
             auth_scheme: protocol::AuthScheme::None,
             headers: overlay.headers.pairs().to_vec(),
+            header_values: sampler::HeaderValues::Literal,
             query_params: Vec::new(),
             context_window: window,
             context_window_overridden: model.context_window.is_some(),
@@ -1108,6 +1111,7 @@ fn same_authorization_fields(a: &SamplerConfig, b: &SamplerConfig) -> bool {
         a.api_backend,
         a.auth_scheme,
         &a.headers,
+        a.header_values,
         &a.query_params,
         a.context_window,
         a.context_window_overridden,
@@ -1120,6 +1124,7 @@ fn same_authorization_fields(a: &SamplerConfig, b: &SamplerConfig) -> bool {
         b.api_backend,
         b.auth_scheme,
         &b.headers,
+        b.header_values,
         &b.query_params,
         b.context_window,
         b.context_window_overridden,
@@ -1157,7 +1162,12 @@ fn validate_config(provider: &str, config: &SamplerConfig) -> Result<(), AuthErr
         sampler::validate_http_url(url).map_err(|_| AuthError::InvalidConfiguration)?;
     }
     for (name, value) in &config.headers {
-        sampler::validate_header(name, value).map_err(|_| AuthError::InvalidConfiguration)?;
+        let checked_value = match config.header_values {
+            sampler::HeaderValues::Literal => value.as_str(),
+            sampler::HeaderValues::Config => "",
+        };
+        sampler::validate_header(name, checked_value)
+            .map_err(|_| AuthError::InvalidConfiguration)?;
     }
     if config.auth_scheme != protocol::AuthScheme::None
         && config
@@ -1168,4 +1178,124 @@ fn validate_config(provider: &str, config: &SamplerConfig) -> Result<(), AuthErr
         return Err(AuthError::AuthRequired);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_sampler_config(
+        provider: &str,
+        headers: Vec<(String, String)>,
+        header_values: sampler::HeaderValues,
+    ) -> SamplerConfig {
+        SamplerConfig {
+            base_url: "https://configured.example/v1".into(),
+            api_key: None,
+            model: "m".into(),
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers,
+            header_values,
+            query_params: Vec::new(),
+            context_window: 64_000,
+            context_window_overridden: true,
+            max_completion_tokens: 2_048,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
+            include_stream_options: false,
+            accepts_images: false,
+            generation: 0,
+            provider_scope: ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                provider,
+                "m",
+            ),
+        }
+    }
+
+    #[test]
+    fn headers_auth_comparison_binding_and_validation() {
+        let headers = vec![("X-Tok".to_string(), "ENV_NAME".to_string())];
+        let literal = test_sampler_config("named", headers.clone(), sampler::HeaderValues::Literal);
+        let config = test_sampler_config("named", headers.clone(), sampler::HeaderValues::Config);
+
+        assert!(!same_authorization_fields(&literal, &config));
+        assert!(!same_config(&literal, &config));
+        assert!(same_authorization_fields(&literal, &literal));
+        assert!(same_authorization_fields(&config, &config));
+
+        let overlay = ProviderEndpointOverride {
+            api_type: "chat_completions".into(),
+            base_url: "https://configured.example/v1".into(),
+            headers: crate::SecretHeaders::from_pairs(headers),
+        };
+        let literal_creds = CredentialState::new("named", vec![literal.clone()]).unwrap();
+        let config_creds = CredentialState::new("named", vec![config.clone()]).unwrap();
+        assert!(validate_discovery_binding("named", &overlay, &literal_creds).is_ok());
+        assert_eq!(
+            validate_discovery_binding("named", &overlay, &config_creds),
+            Err(AuthError::AuthRequired)
+        );
+
+        struct FlipToConfigSource;
+        impl CredentialSource for FlipToConfigSource {
+            fn reload(&self, _: &str) -> Result<CredentialState, AuthError> {
+                Err(AuthError::InvalidProvider)
+            }
+            fn configure_discovered_cache(
+                &self,
+                _: &str,
+                mut state: CredentialState,
+            ) -> Result<CredentialState, AuthError> {
+                for cfg in state.models.values_mut() {
+                    cfg.header_values = sampler::HeaderValues::Config;
+                }
+                Ok(state)
+            }
+        }
+        assert_eq!(
+            apply_discovered_cache(&FlipToConfigSource, "named", &overlay, &literal_creds)
+                .unwrap_err(),
+            AuthError::AuthRequired
+        );
+
+        // validate_config checks header names only in Config mode, and checks both name & value in Literal mode.
+        let config_lazy = test_sampler_config(
+            "named",
+            vec![
+                ("X-Dyn".into(), "!echo \"line1\nline2\"".into()),
+                ("X-Utf8".into(), "café".into()),
+            ],
+            sampler::HeaderValues::Config,
+        );
+        assert!(validate_config("named", &config_lazy).is_ok());
+
+        let config_bad_name = test_sampler_config(
+            "named",
+            vec![("bad name".into(), "ok".into())],
+            sampler::HeaderValues::Config,
+        );
+        assert_eq!(
+            validate_config("named", &config_bad_name),
+            Err(AuthError::InvalidConfiguration)
+        );
+
+        let literal_bad_val = test_sampler_config(
+            "named",
+            vec![("X-Bad".into(), "bad\nval".into())],
+            sampler::HeaderValues::Literal,
+        );
+        assert_eq!(
+            validate_config("named", &literal_bad_val),
+            Err(AuthError::InvalidConfiguration)
+        );
+    }
 }

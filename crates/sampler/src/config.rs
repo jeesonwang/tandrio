@@ -78,6 +78,8 @@ pub struct SamplerConfig {
     pub auth_scheme: AuthScheme,
     /// Extra request headers applied to both model discovery and inference.
     pub headers: Vec<(String, String)>,
+    /// How `headers` values are interpreted at request resolution time.
+    pub header_values: crate::headers::HeaderValues,
     /// Query params merged into every endpoint URL, overriding same-name
     /// keys already present in `base_url`.
     pub query_params: Vec<(String, String)>,
@@ -326,6 +328,7 @@ mod tests {
             api_backend: ApiBackend::Responses,
             auth_scheme: AuthScheme::Bearer,
             headers: vec![("x-api-key".into(), "hdr-secret".into())],
+            header_values: Default::default(),
             query_params: Vec::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             context_window_overridden: false,

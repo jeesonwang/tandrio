@@ -3004,6 +3004,7 @@ mod tests {
             api_backend: provider_scope.backend,
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             context_window: 256_000,
             context_window_overridden: true,

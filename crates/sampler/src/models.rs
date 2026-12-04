@@ -2,8 +2,12 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
-use crate::client::{apply_auth, apply_headers, endpoint_url, same_origin};
+use crate::client::{
+    apply_auth, apply_headers, endpoint_url, ensure_default_user_agent, execute_tracked,
+    same_origin, RedirectOutcome, SamplingHttpClient,
+};
 use crate::config::SamplerConfig;
+use crate::headers::{resolve_request_headers, HeaderValues};
 
 const MODELS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -16,12 +20,13 @@ pub(crate) struct ModelCapabilities {
 
 #[cfg(test)]
 pub(crate) async fn apply_discovered_model_capabilities(config: &mut SamplerConfig) {
-    apply_discovered_model_capabilities_with_client(config, &reqwest::Client::new()).await;
+    apply_discovered_model_capabilities_with_client(config, &crate::client::sampling_client())
+        .await;
 }
 
 pub(crate) async fn apply_discovered_model_capabilities_with_client(
     config: &mut SamplerConfig,
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
 ) {
     if !config.model_discovery {
         return;
@@ -55,7 +60,7 @@ pub(crate) async fn apply_discovered_model_capabilities_with_client(
 
 async fn fetch_model_capabilities(
     config: &SamplerConfig,
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
 ) -> Option<ModelCapabilities> {
     let (models_base_url, path, inherit_request_config) = match &config.models_url {
         Some(models_url) => {
@@ -88,7 +93,14 @@ async fn fetch_model_capabilities(
         }
     };
     let mut builder = client.get(&url).timeout(MODELS_DISCOVERY_TIMEOUT);
+    let mut same_origin_only = false;
     if inherit_request_config {
+        let resolved = resolve_request_headers(&config.headers, config.header_values).await;
+        same_origin_only = resolved.has_dynamic_values;
+        if same_origin_only && !client.tracks_redirects() {
+            tracing::debug!("model discovery dynamic headers require redirect-tracking client");
+            return None;
+        }
         builder = match apply_auth(builder, config.auth_scheme, config.api_key.as_deref()) {
             Ok(builder) => builder,
             Err(message) => {
@@ -96,7 +108,7 @@ async fn fetch_model_capabilities(
                 return None;
             }
         };
-        builder = match apply_headers(builder, &config.headers) {
+        builder = match apply_headers(builder, &resolved.pairs) {
             Ok(builder) => builder,
             Err(message) => {
                 tracing::debug!(message, "model discovery headers invalid");
@@ -104,7 +116,24 @@ async fn fetch_model_capabilities(
             }
         };
     }
-    let response = builder.send().await.ok()?;
+    let mut http = match builder.build() {
+        Ok(http) => http,
+        Err(error) => {
+            tracing::debug!(error = %error, "model discovery request invalid");
+            return None;
+        }
+    };
+    ensure_default_user_agent(http.headers_mut());
+    let Ok((response, redirect)) = execute_tracked(client, http, same_origin_only).await else {
+        return None;
+    };
+    if redirect == RedirectOutcome::Blocked {
+        tracing::debug!(
+            status = %response.status(),
+            "model discovery cross-origin redirect blocked"
+        );
+        return None;
+    }
     if !response.status().is_success() {
         tracing::debug!(status = %response.status(), "model discovery unavailable");
         return None;
@@ -240,15 +269,19 @@ pub async fn discover_standard_models(
     request: &DiscoveryRequest,
 ) -> Result<Vec<DiscoveredModel>, String> {
     let url = endpoint_url(&request.base_url, "/models", &[])?;
+    let resolved = resolve_request_headers(&request.headers, HeaderValues::Literal).await;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(MODELS_DISCOVERY_TIMEOUT)
         .build()
         .map_err(|_| "discovery client unavailable".to_string())?;
-    let mut builder = client.get(&url);
-    builder = apply_headers(builder, &request.headers)?;
-    let response = builder
-        .send()
+    let builder = apply_headers(client.get(&url), &resolved.pairs)?;
+    let mut http = builder
+        .build()
+        .map_err(|_| "discovery request failed".to_string())?;
+    ensure_default_user_agent(http.headers_mut());
+    let response = client
+        .execute(http)
         .await
         .map_err(|_| "discovery request failed".to_string())?;
     if !response.status().is_success() {
@@ -349,6 +382,7 @@ mod tests {
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             context_window: crate::config::DEFAULT_CONTEXT_WINDOW,
             context_window_overridden: false,
@@ -1134,7 +1168,7 @@ mod tests {
             .await;
 
         let cfg = config(&server);
-        let caps = fetch_model_capabilities(&cfg, &reqwest::Client::new())
+        let caps = fetch_model_capabilities(&cfg, &crate::client::sampling_client())
             .await
             .expect("capabilities");
         assert_eq!(caps.supports_parallel_tool_calls, Some(false));
@@ -1181,5 +1215,271 @@ mod tests {
 
         apply_discovered_model_capabilities(&mut cfg).await;
         assert_eq!(cfg.parallel_tool_calls, Some(true));
+    }
+
+    struct ModelsEnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ModelsEnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ModelsEnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn sh_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    fn counter_cmd(count_file: &std::path::Path, body: &str) -> String {
+        format!(
+            "!printf 'x\\n' >> {}; {}",
+            sh_quote(&count_file.to_string_lossy()),
+            body
+        )
+    }
+
+    #[cfg(unix)]
+    fn runs(count_file: &std::path::Path) -> usize {
+        match std::fs::read_to_string(count_file) {
+            Ok(content) => content.lines().count(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => panic!("failed to read count file {}: {err}", count_file.display()),
+        }
+    }
+
+    #[tokio::test]
+    async fn headers_configured_discovery_sends_default_ua_and_respects_inheritance_isolation() {
+        // 1. Default /models sends default User-Agent.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("user-agent", crate::DEFAULT_USER_AGENT))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "Qwen/Qwen3-32B", "max_model_len": 32768}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut cfg = config(&server);
+        apply_discovered_model_capabilities(&mut cfg).await;
+        assert_eq!(cfg.context_window, 32_768);
+
+        // 2. Cross-origin isolated discovery sends default UA and skips header evaluation.
+        let inference = MockServer::start().await;
+        let catalog = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("discovery_count");
+        #[cfg(unix)]
+        let cmd = counter_cmd(&count_file, "echo secret");
+        #[cfg(not(unix))]
+        let cmd = "!echo secret".to_string();
+
+        Mock::given(method("GET"))
+            .and(path("/catalog"))
+            .and(header("user-agent", crate::DEFAULT_USER_AGENT))
+            .and(HeaderAbsent("x-cmd"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "Qwen/Qwen3-32B", "max_model_len": 65536}]
+            })))
+            .expect(1)
+            .mount(&catalog)
+            .await;
+        let mut iso = config(&inference);
+        iso.models_url = Some(format!("{}/catalog", catalog.uri()));
+        iso.models_inherit_request_config = false;
+        iso.header_values = crate::headers::HeaderValues::Config;
+        iso.headers = vec![
+            ("User-Agent".into(), "ignored-ua/1".into()),
+            ("X-Cmd".into(), cmd),
+        ];
+        apply_discovered_model_capabilities(&mut iso).await;
+        assert_eq!(iso.context_window, 65_536);
+        #[cfg(unix)]
+        assert_eq!(runs(&count_file), 0);
+
+        // 3. Explicit cross-origin inheritance allows configured UA override.
+        let _env = ModelsEnvGuard::set("TANDRIO_HV_MODELS_UA", "custom-discovery/2.0");
+        let inh_catalog = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/catalog"))
+            .and(header("user-agent", "custom-discovery/2.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "Qwen/Qwen3-32B", "max_model_len": 98304}]
+            })))
+            .expect(1)
+            .mount(&inh_catalog)
+            .await;
+        let mut inh = config(&inference);
+        inh.models_url = Some(format!("{}/catalog", inh_catalog.uri()));
+        inh.models_inherit_request_config = true;
+        inh.header_values = crate::headers::HeaderValues::Config;
+        inh.headers = vec![("uSeR-AgEnT".into(), "TANDRIO_HV_MODELS_UA".into())];
+        apply_discovered_model_capabilities(&mut inh).await;
+        assert_eq!(inh.context_window, 98_304);
+    }
+
+    #[tokio::test]
+    async fn headers_configured_discovery_dynamic_redirect_stays_on_origin() {
+        let _env = ModelsEnvGuard::set("TANDRIO_HV_MODELS_REDIRECT", "models-dyn-secret");
+        let origin = MockServer::start().await;
+        let other = MockServer::start().await;
+
+        // 1. Cross-origin redirect with dynamic header stops at origin and keeps fallback windows.
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("x-dyn", "models-dyn-secret"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/catalog", other.uri()).as_str()),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&origin)
+            .await;
+        let mut cross = config(&origin);
+        cross.context_window = 11_111;
+        cross.max_completion_tokens = 2_222;
+        cross.header_values = crate::headers::HeaderValues::Config;
+        cross.headers = vec![("X-Dyn".into(), "TANDRIO_HV_MODELS_REDIRECT".into())];
+        apply_discovered_model_capabilities(&mut cross).await;
+        assert_eq!(cross.context_window, 11_111);
+        assert_eq!(cross.max_completion_tokens, 2_222);
+        assert!(other.received_requests().await.unwrap().is_empty());
+
+        // 2. Same-origin redirect follows with dynamic header and updates windows.
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", "/catalog"))
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/catalog"))
+            .and(header("x-dyn", "models-dyn-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "Qwen/Qwen3-32B",
+                    "max_model_len": 77_777,
+                    "max_output_tokens": 3_333
+                }]
+            })))
+            .expect(1)
+            .mount(&origin)
+            .await;
+        let mut same = config(&origin);
+        same.context_window = 11_111;
+        same.max_completion_tokens = 2_222;
+        same.header_values = crate::headers::HeaderValues::Config;
+        same.headers = vec![("X-Dyn".into(), "TANDRIO_HV_MODELS_REDIRECT".into())];
+        apply_discovered_model_capabilities(&mut same).await;
+        assert_eq!(same.context_window, 77_777);
+        assert_eq!(same.max_completion_tokens, 3_333);
+        assert!(other.received_requests().await.unwrap().is_empty());
+
+        // 3. Invalid dynamic header falls back to existing windows without sending HTTP.
+        let _bad_env = ModelsEnvGuard::set("TANDRIO_HV_MODELS_BAD", "bad\nval");
+        let invalid_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&invalid_srv)
+            .await;
+        let mut invalid = config(&invalid_srv);
+        invalid.context_window = 11_111;
+        invalid.max_completion_tokens = 2_222;
+        invalid.header_values = crate::headers::HeaderValues::Config;
+        invalid.headers = vec![("X-Bad".into(), "TANDRIO_HV_MODELS_BAD".into())];
+        apply_discovered_model_capabilities(&mut invalid).await;
+        assert_eq!(invalid.context_window, 11_111);
+        assert_eq!(invalid.max_completion_tokens, 2_222);
+    }
+
+    #[tokio::test]
+    async fn headers_standard_discovery_sends_ua_and_blocks_redirects() {
+        let _env = ModelsEnvGuard::set("TANDRIO_HV_STD_UNUSED", "should-not-expand");
+
+        // 1. Default UA when none configured.
+        let default_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .and(header("user-agent", crate::DEFAULT_USER_AGENT))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "m1"}]
+            })))
+            .expect(1)
+            .mount(&default_srv)
+            .await;
+        let models = discover_standard_models(&DiscoveryRequest {
+            base_url: default_srv.uri(),
+            headers: vec![],
+            admit: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(models.len(), 1);
+
+        // 2. Explicit UA wins and values stay Literal.
+        let explicit_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .and(header("user-agent", "std-custom/1.0"))
+            .and(header("x-lit", "TANDRIO_HV_STD_UNUSED"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "m2"}]
+            })))
+            .expect(1)
+            .mount(&explicit_srv)
+            .await;
+        let models = discover_standard_models(&DiscoveryRequest {
+            base_url: explicit_srv.uri(),
+            headers: vec![
+                ("User-Agent".into(), "std-custom/1.0".into()),
+                ("X-Lit".into(), "TANDRIO_HV_STD_UNUSED".into()),
+            ],
+            admit: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(models[0].id, "m2");
+
+        // 3. Redirects (even same-origin) are forbidden.
+        let redir_srv = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", "/other"))
+            .expect(1)
+            .mount(&redir_srv)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/other"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{"id": "m3"}]
+            })))
+            .expect(0)
+            .mount(&redir_srv)
+            .await;
+        let err = discover_standard_models(&DiscoveryRequest {
+            base_url: redir_srv.uri(),
+            headers: vec![],
+            admit: None,
+        })
+        .await
+        .unwrap_err();
+        assert!(!err.is_empty());
     }
 }

@@ -1309,6 +1309,7 @@ fn route() -> shell::RouteSnapshot {
             api_backend: protocol::ApiBackend::ChatCompletions,
             auth_scheme: protocol::AuthScheme::None,
             headers: vec![],
+            header_values: Default::default(),
             query_params: vec![],
             model: "elicitation-method-fixture".into(),
             context_window: 32_000,

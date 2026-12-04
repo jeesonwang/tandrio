@@ -54,6 +54,7 @@ fn config(server: &MockServer) -> SamplerConfig {
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
         headers: vec![],
+        header_values: Default::default(),
         query_params: vec![],
         context_window: 256000,
         context_window_overridden: true,

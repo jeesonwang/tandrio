@@ -737,6 +737,7 @@ mod tests {
                 api_backend: ApiBackend::ChatCompletions,
                 auth_scheme: AuthScheme::None,
                 headers: Vec::new(),
+                header_values: Default::default(),
                 query_params: Vec::new(),
                 model: "gpt-5".to_string(),
                 context_window: 64_000,
@@ -819,6 +820,150 @@ mod tests {
         assert_eq!(
             child_cfg.reload_spec.definition, legacy_persisted,
             "updating host constraints must preserve historical v1 definition fields"
+        );
+    }
+
+    struct ConfigEnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ConfigEnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ConfigEnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn sh_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    fn counter_cmd(count_file: &std::path::Path, body: &str) -> String {
+        format!(
+            "!printf 'x\\n' >> {}; {}",
+            sh_quote(&count_file.to_string_lossy()),
+            body
+        )
+    }
+
+    #[cfg(unix)]
+    fn runs(count_file: &std::path::Path) -> usize {
+        match std::fs::read_to_string(count_file) {
+            Ok(content) => content.lines().count(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => panic!("failed to read count file {}: {err}", count_file.display()),
+        }
+    }
+
+    #[test]
+    fn headers_persisted_route_settings_omits_config_cache_overrides_without_running_commands() {
+        let _env = ConfigEnvGuard::set("TANDRIO_HV_PERSIST_ROUTE", "dyn-env-secret");
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("count");
+        #[cfg(unix)]
+        let cmd = counter_cmd(&count_file, "echo cmd-secret");
+        #[cfg(not(unix))]
+        let cmd = "!echo cmd-secret".to_string();
+
+        let base_route = RouteSnapshot {
+            route_name: "openai".to_string(),
+            model_id: "gpt-5".to_string(),
+            endpoint: sampler::EndpointUpdate {
+                base_url: "https://api.example.com/v1".to_string(),
+                api_key: None,
+                api_backend: ApiBackend::ChatCompletions,
+                auth_scheme: AuthScheme::None,
+                headers: vec![
+                    ("X-Env".to_string(), "TANDRIO_HV_PERSIST_ROUTE".to_string()),
+                    ("X-Cmd".to_string(), cmd),
+                ],
+                header_values: sampler::HeaderValues::Config,
+                query_params: Vec::new(),
+                model: "gpt-5".to_string(),
+                context_window: 64_000,
+                max_completion_tokens: 1024,
+                context_window_overridden: false,
+                max_completion_tokens_overridden: false,
+                parallel_tool_calls: None,
+                parallel_tool_calls_overridden: false,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                prompt_cache: Default::default(),
+                prompt_cache_overrides: protocol::PromptCacheOverrides {
+                    prompt_cache: Some(true),
+                    prompt_cache_key: Some("dyn-env-secret".to_string()),
+                    prompt_cache_session_header: Some("x-cache-sess".to_string()),
+                    ..Default::default()
+                },
+                include_stream_options: false,
+                accepts_images: false,
+            },
+            parallel_tool_calls: None,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map: BTreeMap::new(),
+        };
+
+        let persisted = PersistedRouteSettings::from_route(&base_route, None);
+        assert!(persisted.prompt_cache_overrides.is_none());
+        let json = serde_json::to_string(&persisted).unwrap();
+        assert!(!json.contains("prompt_cache_overrides"), "{json}");
+        assert!(!json.contains("dyn-env-secret"), "{json}");
+        assert!(!json.contains("x-cache-sess"), "{json}");
+        #[cfg(unix)]
+        assert_eq!(runs(&count_file), 0);
+
+        // Config route without custom key/session header keeps non-secret cache overrides.
+        let mut bool_only = base_route.clone();
+        bool_only.endpoint.prompt_cache_overrides = protocol::PromptCacheOverrides {
+            prompt_cache: Some(false),
+            prompt_cache_key: None,
+            prompt_cache_session_header: None,
+            ..Default::default()
+        };
+        let bool_persisted = PersistedRouteSettings::from_route(&bool_only, None);
+        assert_eq!(
+            bool_persisted.prompt_cache_overrides,
+            Some(bool_only.endpoint.prompt_cache_overrides)
+        );
+        #[cfg(unix)]
+        assert_eq!(runs(&count_file), 0);
+
+        // Literal route preserves exact redactor comparison.
+        let mut literal_matching = base_route.clone();
+        literal_matching.endpoint.header_values = sampler::HeaderValues::Literal;
+        literal_matching.endpoint.headers = vec![("X-Lit".to_string(), "lit-secret".to_string())];
+        literal_matching.endpoint.prompt_cache_overrides = protocol::PromptCacheOverrides {
+            prompt_cache: Some(true),
+            prompt_cache_key: Some("lit-secret".to_string()),
+            ..Default::default()
+        };
+        assert!(PersistedRouteSettings::from_route(&literal_matching, None)
+            .prompt_cache_overrides
+            .is_none());
+
+        let mut literal_safe = literal_matching;
+        literal_safe
+            .endpoint
+            .prompt_cache_overrides
+            .prompt_cache_key = Some("unrelated-key".to_string());
+        assert_eq!(
+            PersistedRouteSettings::from_route(&literal_safe, None).prompt_cache_overrides,
+            Some(literal_safe.endpoint.prompt_cache_overrides.clone())
         );
     }
 }

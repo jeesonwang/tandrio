@@ -246,6 +246,7 @@ fn route() -> shell::RouteSnapshot {
             api_backend: protocol::ApiBackend::ChatCompletions,
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             model: "tandrio".into(),
             context_window: 8_192,

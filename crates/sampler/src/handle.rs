@@ -11,7 +11,7 @@ use crate::access::{
 };
 use crate::actor;
 use crate::budget::{estimate_request_token_budget, RequestTokenEstimate};
-use crate::client::sampling_client;
+use crate::client::{sampling_client, SamplingHttpClient};
 use crate::config::{
     SamplerConfig, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_COMPLETION_TOKENS,
@@ -43,6 +43,7 @@ pub struct EndpointUpdate {
     pub api_backend: ApiBackend,
     pub auth_scheme: AuthScheme,
     pub headers: Vec<(String, String)>,
+    pub header_values: crate::headers::HeaderValues,
     pub query_params: Vec<(String, String)>,
     pub model: String,
     pub context_window: u64,
@@ -95,8 +96,13 @@ impl EndpointUpdate {
     /// the verified configuration source on recovery instead of writing it to disk.
     pub fn persistable_prompt_cache_overrides(&self) -> Option<protocol::PromptCacheOverrides> {
         let local = &self.prompt_cache_overrides;
-        crate::EndpointRedactor::can_persist_cache_overrides(local, || self.redactor())
-            .then(|| local.clone())
+        crate::EndpointRedactor::can_persist_cache_overrides(
+            local,
+            self.header_values,
+            &self.headers,
+            || self.redactor(),
+        )
+        .then(|| local.clone())
     }
 
     pub fn with_parallel_tool_calls(mut self, parallel: Option<bool>) -> Self {
@@ -112,6 +118,7 @@ impl EndpointUpdate {
             api_backend: config.api_backend,
             auth_scheme: config.auth_scheme,
             headers: config.headers.clone(),
+            header_values: config.header_values,
             query_params: config.query_params.clone(),
             model: config.model.clone(),
             context_window: config.context_window,
@@ -162,9 +169,12 @@ impl NativeTurnBinding {
     }
     /// Check the exact public route preferences against this request's credentials.
     pub fn can_persist_cache_overrides(&self, local: &protocol::PromptCacheOverrides) -> bool {
-        crate::EndpointRedactor::can_persist_cache_overrides(local, || {
-            crate::EndpointRedactor::from_config(&self.config)
-        })
+        crate::EndpointRedactor::can_persist_cache_overrides(
+            local,
+            self.config.header_values,
+            &self.config.headers,
+            || crate::EndpointRedactor::from_config(&self.config),
+        )
     }
     pub fn prompt_cache_policy(&self) -> &protocol::PromptCachePolicy {
         &self.config.prompt_cache
@@ -437,7 +447,7 @@ impl Default for SamplerRuntimeConfig {
 
 pub(crate) fn spawn_model_discovery(
     mut config: SamplerConfig,
-    client: reqwest::Client,
+    client: SamplingHttpClient,
     discovery_tx: mpsc::UnboundedSender<SamplerCommand>,
     access: Option<Arc<GuardedAccess>>,
 ) {
@@ -1490,6 +1500,7 @@ mod tests {
             api_backend: ApiBackend::Responses,
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             context_window_overridden: false,

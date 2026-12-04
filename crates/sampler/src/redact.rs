@@ -45,23 +45,7 @@ impl ErrorRedactor {
             redactor.add(key);
             redactor.add(key.trim());
         }
-        for (name, raw) in headers {
-            redactor.add(raw);
-            let value = raw.trim_matches([' ', '\t']);
-            if value.len() != raw.len() {
-                redactor.add(value);
-            }
-            // Auth echoes often omit the scheme. Even a one-character credential is confidential.
-            if let Some((scheme, credential)) = value.split_once(' ') {
-                if name.eq_ignore_ascii_case("authorization")
-                    || name.eq_ignore_ascii_case("proxy-authorization")
-                    || scheme.eq_ignore_ascii_case("Bearer")
-                    || scheme.eq_ignore_ascii_case("Basic")
-                {
-                    redactor.add(credential.trim());
-                }
-            }
-        }
+        redactor.collect_header_values(headers);
         for (_, value) in query_params {
             redactor.add(value);
         }
@@ -73,11 +57,46 @@ impl ErrorRedactor {
         if let Some(url) = models_url {
             redactor.add_url(url);
         }
-        redactor.needles.sort_unstable_by(|left, right| {
+        redactor.sort_and_dedup();
+        redactor
+    }
+
+    /// Add resolved header values (including trimmed, bearer/basic credential,
+    /// and URL-encoded forms) to the redaction needle set, keeping longest-first
+    /// order and deduplicating.
+    pub fn add_header_values(&mut self, headers: &[(String, String)]) {
+        if headers.is_empty() {
+            return;
+        }
+        self.collect_header_values(headers);
+        self.sort_and_dedup();
+    }
+
+    fn collect_header_values(&mut self, headers: &[(String, String)]) {
+        for (name, raw) in headers {
+            self.add(raw);
+            let value = raw.trim_matches([' ', '\t']);
+            if value.len() != raw.len() {
+                self.add(value);
+            }
+            // Auth echoes often omit the scheme. Even a one-character credential is confidential.
+            if let Some((scheme, credential)) = value.split_once(' ') {
+                if name.eq_ignore_ascii_case("authorization")
+                    || name.eq_ignore_ascii_case("proxy-authorization")
+                    || scheme.eq_ignore_ascii_case("Bearer")
+                    || scheme.eq_ignore_ascii_case("Basic")
+                {
+                    self.add(credential.trim());
+                }
+            }
+        }
+    }
+
+    fn sort_and_dedup(&mut self) {
+        self.needles.sort_unstable_by(|left, right| {
             right.len().cmp(&left.len()).then_with(|| left.cmp(right))
         });
-        redactor.needles.dedup();
-        redactor
+        self.needles.dedup();
     }
 
     fn add(&mut self, value: &str) {
@@ -143,10 +162,17 @@ impl ErrorRedactor {
 
     pub(crate) fn can_persist_cache_overrides(
         local: &protocol::PromptCacheOverrides,
+        header_values: crate::headers::HeaderValues,
+        headers: &[(String, String)],
         redactor: impl FnOnce() -> Self,
     ) -> bool {
         if local.prompt_cache_key.is_none() && local.prompt_cache_session_header.is_none() {
             return true;
+        }
+        if header_values == crate::headers::HeaderValues::Config
+            && headers.iter().any(|(_, value)| !value.is_empty())
+        {
+            return false;
         }
         let redactor = redactor();
         [
@@ -480,5 +506,28 @@ mod child_cache_tests {
             r.child_cache_seed("{project:stable}").as_deref(),
             Some("{project:stable}")
         );
+    }
+
+    #[test]
+    fn headers_add_header_values_maintains_longest_first_and_auth_credentials() {
+        let mut r = super::ErrorRedactor::from_endpoint_parts(
+            None,
+            &[("x-old".into(), "tok".into())],
+            &[],
+            "https://test.invalid",
+            protocol::ApiBackend::ChatCompletions,
+            None,
+        );
+        r.add_header_values(&[
+            ("Authorization".into(), "Bearer tok-extended/plus".into()),
+            ("x-dup".into(), "tok".into()),
+        ]);
+        // Longest needle matches first (`tok-extended/plus` before `tok`),
+        // and extracted credential + percent-encoded form are both redacted.
+        assert_eq!(
+            r.text("Bearer tok-extended/plus tok-extended%2Fplus"),
+            "[REDACTED] [REDACTED]"
+        );
+        assert_eq!(r.text("raw tok-extended/plus"), "raw [REDACTED]");
     }
 }

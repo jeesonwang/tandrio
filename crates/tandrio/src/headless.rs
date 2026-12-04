@@ -607,6 +607,7 @@ mod tests {
             api_backend: protocol::ApiBackend::ChatCompletions,
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             context_window: 8_192,
             context_window_overridden: true,

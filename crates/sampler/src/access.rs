@@ -141,9 +141,12 @@ impl SamplingPermit {
     }
     /// Check the exact public route preferences against this request's credentials.
     pub fn can_persist_cache_overrides(&self, local: &protocol::PromptCacheOverrides) -> bool {
-        crate::EndpointRedactor::can_persist_cache_overrides(local, || {
-            crate::EndpointRedactor::from_config(&self.snapshot.config)
-        })
+        crate::EndpointRedactor::can_persist_cache_overrides(
+            local,
+            self.snapshot.config.header_values,
+            &self.snapshot.config.headers,
+            || crate::EndpointRedactor::from_config(&self.snapshot.config),
+        )
     }
     pub fn prompt_cache_policy(&self) -> &protocol::PromptCachePolicy {
         &self.snapshot.config.prompt_cache
@@ -336,7 +339,7 @@ impl GuardedAccess {
     pub(crate) async fn resolve_config(
         &self,
         snapshot: Arc<PermitSnapshot>,
-        client: &reqwest::Client,
+        client: &crate::client::SamplingHttpClient,
     ) -> SamplerConfig {
         let mut config = snapshot.config.clone();
         let Some(state) = snapshot.windows.as_ref() else {

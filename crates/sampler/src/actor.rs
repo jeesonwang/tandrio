@@ -16,13 +16,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::access::{GuardedAccess, PermitSnapshot};
 use crate::budget::{minimum_output_tokens, resolve_output_budget, RequestTokenEstimate};
-use crate::client::{apply_auth, apply_headers, endpoint_url, execute_tracked};
+use crate::client::{
+    apply_auth, apply_headers, blocked_redirect_error, endpoint_url, ensure_default_user_agent,
+    execute_tracked, untracked_redirect_client_message, RedirectOutcome, SamplingHttpClient,
+};
 use crate::config::{derive_provider_scope, SamplerConfig};
 use crate::events::{is_context_overflow_hint, SamplingError, SamplingEvent};
 use crate::handle::{
     lock_endpoint, lock_runtime, publish_model_windows, spawn_model_discovery, EndpointUpdate,
     SamplerCommand, SamplerRuntimeConfig,
 };
+use crate::headers::{resolve_request_headers, ResolvedRequestHeaders};
 use crate::provider_error::{normalize_provider_error, truncate_provider_error_body};
 use crate::redact::ErrorRedactor;
 use crate::retry::{
@@ -40,7 +44,7 @@ pub async fn run(
     event_tx: crate::delivery::SamplingSink,
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
-    client: reqwest::Client,
+    client: SamplingHttpClient,
     guarded: Option<(Arc<GuardedAccess>, SamplerConfig)>,
 ) {
     let (access, mut config) = match guarded {
@@ -386,7 +390,7 @@ fn spawn_guarded_resolution(
     access: Arc<GuardedAccess>,
     permit: Arc<PermitSnapshot>,
     endpoint_generation: u64,
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
     request_id: String,
     request: RequestPayload,
     token_estimate: RequestTokenEstimate,
@@ -447,6 +451,7 @@ pub(crate) fn config_from_endpoint_update(
         api_backend: update.api_backend,
         auth_scheme: update.auth_scheme,
         headers: update.headers.clone(),
+        header_values: update.header_values,
         query_params: update.query_params.clone(),
         context_window: update.context_window,
         context_window_overridden: update.context_window_overridden,
@@ -515,7 +520,7 @@ fn merge_discovered_windows(
 
 fn maybe_spawn_rediscovery(
     config: &SamplerConfig,
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
     access: Option<Arc<GuardedAccess>>,
 ) {
@@ -535,7 +540,7 @@ fn maybe_spawn_rediscovery(
 fn flush_pending(
     config: &SamplerConfig,
     cache_limit: &CacheLimit,
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
     pending_requests: &mut VecDeque<(String, RequestPayload, RequestTokenEstimate)>,
     tokens: &mut HashMap<String, CancellationToken>,
     pending_cancels: &mut HashSet<String>,
@@ -569,7 +574,7 @@ fn emit_cancelled(event_tx: &crate::delivery::SamplingSink, request_id: String) 
 fn spawn_request(
     config: &SamplerConfig,
     cache_limit: CacheLimit,
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
     request_id: String,
     request: RequestPayload,
     token_estimate: RequestTokenEstimate,
@@ -918,7 +923,7 @@ pub(crate) fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> O
 async fn run_request(
     config: SamplerConfig,
     cache_limit: CacheLimit,
-    client: reqwest::Client,
+    client: SamplingHttpClient,
     request_id: String,
     mut request: RequestPayload,
     cancel: CancellationToken,
@@ -964,7 +969,16 @@ async fn run_request(
         return;
     }
 
-    let redactor = ErrorRedactor::from_config(&config);
+    let mut redactor = ErrorRedactor::from_config(&config);
+    let headers = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            terminal.error(SamplingError::Cancelled);
+            return;
+        }
+        resolved = resolve_request_headers(&config.headers, config.header_values) => resolved,
+    };
+    redactor.add_header_values(&headers.pairs);
     let initial = cache_limit.format();
     let mut format = RequestCacheFormat {
         initial,
@@ -978,6 +992,7 @@ async fn run_request(
             &client,
             &request_id,
             &request,
+            &headers,
             &cancel,
             &event_tx,
             &mut format,
@@ -1037,11 +1052,13 @@ struct RequestCacheFormat {
     accepted_directly: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn do_attempt(
     config: &SamplerConfig,
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
     request_id: &str,
     request: &RequestPayload,
+    headers: &ResolvedRequestHeaders,
     cancel: &CancellationToken,
     event_tx: &crate::delivery::SamplingSink,
     format: &mut RequestCacheFormat,
@@ -1090,6 +1107,7 @@ async fn do_attempt(
         client,
         &url,
         request.prompt_cache_session_id.as_deref(),
+        headers,
         cancel,
         &mut format.current,
         body,
@@ -1169,11 +1187,13 @@ async fn do_attempt(
 
 // A matching 400 retries the same encoded payload, changing only cache
 // metadata. The caller retains its encode reservations through the stream.
+#[allow(clippy::too_many_arguments)]
 async fn send_encoded(
     config: &SamplerConfig,
-    client: &reqwest::Client,
+    client: &SamplingHttpClient,
     url: &str,
     session_id: Option<&str>,
+    headers: &ResolvedRequestHeaders,
     cancel: &CancellationToken,
     format: &mut MessagesCacheFormat,
     mut body: serde_json::Value,
@@ -1189,7 +1209,7 @@ async fn send_encoded(
             Ok(builder) => builder,
             Err(message) => return Err(AttemptOutcome::Fatal(SamplingError::Config { message })),
         };
-        let builder = match apply_headers(builder, &config.headers) {
+        let builder = match apply_headers(builder, &headers.pairs) {
             Ok(builder) => builder,
             Err(message) => return Err(AttemptOutcome::Fatal(SamplingError::Config { message })),
         };
@@ -1202,7 +1222,7 @@ async fn send_encoded(
                 }))
             }
         };
-        let mut same_origin_only = body.get("prompt_cache_key").is_some();
+        let mut cache_identified = body.get("prompt_cache_key").is_some();
         if config.prompt_cache.enabled {
             if let (Some(name), Some(id)) = (
                 config.prompt_cache.session_header.as_deref(),
@@ -1230,12 +1250,23 @@ async fn send_encoded(
                         | "proxy-authorization"
                 ) {
                     http.headers_mut().entry(name).or_insert_with(|| {
-                        same_origin_only = true;
+                        cache_identified = true;
                         reqwest::header::HeaderValue::from_str(&id)
                             .expect("normalized printable ASCII session id")
                     });
                 }
             }
+        }
+        ensure_default_user_agent(http.headers_mut());
+        let same_origin_only = cache_identified || headers.has_dynamic_values;
+        if same_origin_only && !client.tracks_redirects() {
+            return Err(AttemptOutcome::Fatal(SamplingError::Config {
+                message: untracked_redirect_client_message(
+                    cache_identified,
+                    headers.has_dynamic_values,
+                )
+                .into(),
+            }));
         }
         let (response, redirect) = tokio::select! {
             _ = cancel.cancelled() => return Err(AttemptOutcome::Cancelled),
@@ -1253,12 +1284,14 @@ async fn send_encoded(
         };
 
         let status = response.status().as_u16();
-        if redirect == crate::client::RedirectOutcome::Blocked {
-            return Err(AttemptOutcome::Fatal(
-                crate::client::blocked_redirect_error(status),
-            ));
+        if redirect == RedirectOutcome::Blocked {
+            return Err(AttemptOutcome::Fatal(blocked_redirect_error(
+                status,
+                cache_identified,
+                headers.has_dynamic_values,
+            )));
         }
-        let redirected = redirect == crate::client::RedirectOutcome::Followed;
+        let redirected = redirect == RedirectOutcome::Followed;
         if status == 200 {
             return Ok((response, redirected));
         }
@@ -1669,6 +1702,7 @@ mod tests {
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             context_window,
             context_window_overridden: false,
@@ -1766,7 +1800,7 @@ mod tests {
             SamplingSink::new(events),
             runtime.clone(),
             windows,
-            reqwest::Client::new(),
+            crate::client::sampling_client(),
             None,
         ));
         let completion = |config: SamplerConfig| SamplerCommand::DiscoveryFinished {
@@ -1873,7 +1907,7 @@ mod tests {
             SamplingSink::new(events),
             runtime.clone(),
             windows,
-            reqwest::Client::new(),
+            crate::client::sampling_client(),
             None,
         ));
         let completion = |config: SamplerConfig| SamplerCommand::DiscoveryFinished {
@@ -1989,7 +2023,7 @@ mod tests {
             SamplingSink::new(events),
             runtime.clone(),
             windows,
-            reqwest::Client::new(),
+            crate::client::sampling_client(),
             Some((access.clone(), old.clone())),
         ));
         let mut replacement = EndpointUpdate::from_config(&old);

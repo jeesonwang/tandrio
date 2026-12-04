@@ -966,6 +966,7 @@ fn route_from_parts(
             api_backend: route.api_backend,
             auth_scheme: route.auth_scheme,
             headers,
+            header_values: Default::default(),
             query_params,
             model: route.model_id.clone(),
             context_window: route.context_window,

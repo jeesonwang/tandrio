@@ -386,6 +386,7 @@ impl SessionFactory for ShellSessionFactory {
             scope.api_backend = endpoint.api_backend;
             scope.auth_scheme = endpoint.auth_scheme;
             scope.headers = endpoint.headers.clone();
+            scope.header_values = endpoint.header_values;
             scope.query_params = endpoint.query_params.clone();
             scope.context_window = endpoint.context_window;
             scope.context_window_overridden = endpoint.context_window_overridden;
@@ -596,6 +597,7 @@ fn sampler_scope(start: &SessionStart) -> SamplerConfig {
         api_backend,
         auth_scheme: AuthScheme::None,
         headers,
+        header_values: Default::default(),
         query_params: Vec::new(),
         context_window: DEFAULT_CONTEXT_WINDOW,
         context_window_overridden: false,
@@ -651,6 +653,7 @@ fn sampler_config_from_route_fallback(config: &ChildSessionConfig) -> SamplerCon
         api_backend: backend,
         auth_scheme: AuthScheme::None,
         headers: Vec::new(),
+        header_values: Default::default(),
         query_params: Vec::new(),
         context_window: DEFAULT_CONTEXT_WINDOW,
         context_window_overridden: false,
@@ -697,6 +700,7 @@ fn route_snapshot(name: &str, overlay: &ProviderEndpointOverride) -> AcpResult<R
             api_backend,
             auth_scheme: AuthScheme::None,
             headers: Vec::new(),
+            header_values: Default::default(),
             query_params: Vec::new(),
             model: "tandrio".into(),
             context_window: DEFAULT_CONTEXT_WINDOW,

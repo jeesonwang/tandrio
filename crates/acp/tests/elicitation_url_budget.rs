@@ -229,6 +229,7 @@ impl acp::CredentialSource for LocalCredentials {
             api_backend: protocol::ApiBackend::ChatCompletions,
             auth_scheme: protocol::AuthScheme::None,
             headers: vec![],
+            header_values: Default::default(),
             query_params: vec![],
             context_window: 64000,
             context_window_overridden: true,

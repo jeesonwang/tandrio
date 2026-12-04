@@ -627,6 +627,7 @@ fn dummy_sampler() -> SamplerConfig {
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::None,
         headers: Vec::new(),
+        header_values: Default::default(),
         query_params: Vec::new(),
         context_window: 32_000,
         context_window_overridden: true,

@@ -72,6 +72,7 @@ fn config_for(server: &MockServer, backend: ApiBackend, auth: AuthScheme) -> Sam
         api_backend: backend,
         auth_scheme: auth,
         headers: vec![],
+        header_values: Default::default(),
         query_params: vec![],
         context_window: 256_000,
         context_window_overridden: true,
@@ -770,6 +771,7 @@ async fn http_401_and_403_with_stalled_body_returns_auth_not_timeout() {
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
             headers: vec![],
+            header_values: Default::default(),
             query_params: vec![],
             context_window: 256_000,
             context_window_overridden: true,
@@ -954,6 +956,7 @@ async fn stalled_4xx_5xx_error_bodies_do_not_turn_into_timeout_and_401_ignores_r
             api_backend: ApiBackend::ChatCompletions,
             auth_scheme: AuthScheme::Bearer,
             headers: vec![],
+            header_values: Default::default(),
             query_params: vec![],
             context_window: 256_000,
             context_window_overridden: true,
@@ -1305,4 +1308,328 @@ async fn keyed_one_shot_redirects_only_to_the_same_origin() {
             .unwrap()["prompt_cache_key"],
         "fixture-key"
     );
+}
+
+struct TestEnvGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl TestEnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
+}
+
+impl Drop for TestEnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(val) => std::env::set_var(self.key, val),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+#[tokio::test]
+async fn headers_one_shot_sends_default_user_agent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("user-agent", sampler::DEFAULT_USER_AGENT))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let resp = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &req,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.text(), "ok");
+}
+
+#[tokio::test]
+async fn headers_one_shot_configured_user_agent_wins() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("user-agent", "custom/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    cfg.headers = vec![("user-agent".into(), "custom/1".into())];
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let resp = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &req,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.text(), "ok");
+}
+
+#[tokio::test]
+async fn headers_one_shot_config_mode_resolves_env_and_redacts_errors() {
+    let _env = TestEnvGuard::set("TANDRIO_HV_ONESHOT", "dyn-secret-value");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("x-secret", "dyn-secret-value"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_string(r#"{"error":{"message":"rejected credential dyn-secret-value"}}"#),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    cfg.header_values = sampler::HeaderValues::Config;
+    cfg.headers = vec![("X-Secret".into(), "TANDRIO_HV_ONESHOT".into())];
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let err = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &req,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    let rendered = format!("{err:?}");
+    assert!(!rendered.contains("dyn-secret-value"), "{rendered}");
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
+}
+
+#[tokio::test]
+async fn headers_one_shot_literal_mode_does_not_expand_env() {
+    let _env = TestEnvGuard::set("TANDRIO_HV_ONESHOT_LITERAL", "dyn-secret-value");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("x-secret", "TANDRIO_HV_ONESHOT_LITERAL"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    cfg.headers = vec![("X-Secret".into(), "TANDRIO_HV_ONESHOT_LITERAL".into())];
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let resp = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &req,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.text(), "ok");
+}
+
+#[tokio::test]
+async fn headers_one_shot_invalid_dynamic_value_is_config_error() {
+    let _env = TestEnvGuard::set("TANDRIO_HV_ONESHOT_INVALID", "a\nb");
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mut cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
+    cfg.header_values = sampler::HeaderValues::Config;
+    cfg.headers = vec![("X-Bad".into(), "TANDRIO_HV_ONESHOT_INVALID".into())];
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let err = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &req,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OneShotSamplingError::Sampling(SamplingError::Config { .. })
+        ),
+        "expected Config error, got {err:?}"
+    );
+
+    #[cfg(unix)]
+    {
+        cfg.headers = vec![("X-Bad".into(), "!printf 'a\\nb'".into())];
+        let err = complete_once(
+            shared_sampling_client(),
+            &cfg,
+            &req,
+            64,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OneShotSamplingError::Sampling(SamplingError::Config { .. })
+            ),
+            "expected Config error for command output, got {err:?}"
+        );
+    }
+
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn headers_one_shot_authorization_fallback_and_omission() {
+    let _missing = TestEnvGuard::remove("TANDRIO_HV_OS_AUTH_MISSING");
+    let _empty = TestEnvGuard::set("TANDRIO_HV_OS_AUTH_EMPTY", "");
+
+    let mut cases: Vec<(&str, &str)> = vec![
+        ("TANDRIO_HV_OS_AUTH_MISSING", "TANDRIO_HV_OS_AUTH_MISSING"),
+        ("TANDRIO_HV_OS_AUTH_EMPTY", "TANDRIO_HV_OS_AUTH_EMPTY"),
+        ("", "Bearer isolated-secret-key"),
+    ];
+    #[cfg(unix)]
+    cases.push(("!true", "Bearer isolated-secret-key"));
+
+    for (configured_value, expected_auth) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", expected_auth))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+        cfg.header_values = sampler::HeaderValues::Config;
+        cfg.headers = vec![("Authorization".into(), configured_value.into())];
+        let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+        let resp = complete_once(
+            shared_sampling_client(),
+            &cfg,
+            &req,
+            64,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.text(), "ok");
+    }
+}
+
+#[tokio::test]
+async fn headers_one_shot_dynamic_redirect_stays_on_origin() {
+    let _env = TestEnvGuard::set("TANDRIO_HV_ONESHOT_REDIRECT", "dyn-redirect-secret");
+    let origin = MockServer::start().await;
+    let other = MockServer::start().await;
+
+    let mut cfg = config_for(&origin, ApiBackend::ChatCompletions, AuthScheme::None);
+    cfg.header_values = sampler::HeaderValues::Config;
+    cfg.headers = vec![("X-Secret".into(), "TANDRIO_HV_ONESHOT_REDIRECT".into())];
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let cancel = CancellationToken::new();
+    let timeout = Duration::from_secs(5);
+
+    // 1. Bare reqwest::Client must be rejected before issuing any HTTP request.
+    let bare_err = complete_once(&reqwest::Client::new(), &cfg, &req, 64, timeout, &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            bare_err,
+            OneShotSamplingError::Sampling(SamplingError::Config { .. })
+        ),
+        "bare reqwest::Client must be rejected: {bare_err:?}"
+    );
+    assert!(origin.received_requests().await.unwrap().is_empty());
+    assert!(other.received_requests().await.unwrap().is_empty());
+
+    // 2. Cross-origin redirect stops at origin and sends 0 requests to other.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("x-secret", "dyn-redirect-secret"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/redirected", other.uri()).as_str()),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&origin)
+        .await;
+    let cross_err = complete_once(shared_sampling_client(), &cfg, &req, 64, timeout, &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            cross_err,
+            OneShotSamplingError::Sampling(SamplingError::Api { status: 307, .. })
+        ),
+        "cross-origin redirect must fail at origin: {cross_err:?}"
+    );
+    assert!(!format!("{cross_err:?}").contains("dyn-redirect-secret"));
+    assert!(other.received_requests().await.unwrap().is_empty());
+
+    // 3. Same-origin redirect carries dynamic header and completes.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", "/redirected"))
+        .expect(1)
+        .mount(&origin)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/redirected"))
+        .and(header("x-secret", "dyn-redirect-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&origin)
+        .await;
+    let resp = complete_once(shared_sampling_client(), &cfg, &req, 64, timeout, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(resp.text(), "ok");
+    assert!(other.received_requests().await.unwrap().is_empty());
 }

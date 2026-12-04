@@ -9430,6 +9430,7 @@ mod tests {
             api_backend: protocol::ApiBackend::ChatCompletions,
             auth_scheme: protocol::AuthScheme::Bearer,
             headers: vec![],
+            header_values: Default::default(),
             query_params: vec![],
             context_window: 32000,
             context_window_overridden: true,

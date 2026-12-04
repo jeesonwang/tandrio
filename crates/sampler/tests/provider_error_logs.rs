@@ -55,6 +55,7 @@ async fn provider_errors_are_safe_with_trace_logging() {
         api_backend: ApiBackend::ChatCompletions,
         auth_scheme: AuthScheme::Bearer,
         headers: vec![("x-private".into(), secrets[1].into())],
+        header_values: Default::default(),
         query_params: vec![("private".into(), secrets[2].into())],
         context_window: 8000,
         context_window_overridden: true,
