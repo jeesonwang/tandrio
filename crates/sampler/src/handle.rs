@@ -1,4 +1,6 @@
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+#[cfg(feature = "test-util")]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use protocol::{ApiBackend, AuthScheme, ConversationRequest, ProviderScope, RequestPayload};
@@ -199,6 +201,7 @@ pub struct SamplerHandle {
     pub(crate) cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     pub(crate) event_tx: broadcast::Sender<SamplingEvent>,
     pub(crate) sink: SamplingSink,
+    #[cfg(feature = "test-util")]
     pub(crate) subscriptions: Arc<AtomicU32>,
     pub(crate) runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     pub(crate) endpoint: Arc<Mutex<Arc<EndpointUpdate>>>,
@@ -218,6 +221,7 @@ impl Clone for SamplerHandle {
             cmd_tx: self.cmd_tx.clone(),
             event_tx: self.event_tx.clone(),
             sink: self.sink.clone(),
+            #[cfg(feature = "test-util")]
             subscriptions: Arc::clone(&self.subscriptions),
             runtime: Arc::clone(&self.runtime),
             endpoint: Arc::clone(&self.endpoint),
@@ -383,6 +387,7 @@ impl SamplerHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(1024);
         let sink = SamplingSink::new(event_tx.clone());
+        #[cfg(feature = "test-util")]
         let subscriptions = Arc::new(AtomicU32::new(0));
         let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
             context_window: config.context_window,
@@ -410,6 +415,7 @@ impl SamplerHandle {
             cmd_tx,
             event_tx,
             sink,
+            #[cfg(feature = "test-util")]
             subscriptions,
             runtime,
             endpoint,
@@ -693,6 +699,7 @@ impl SamplerHandle {
 
     /// Subscribes to sampler events and returns a broadcast receiver.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<SamplingEvent> {
+        #[cfg(feature = "test-util")]
         self.subscriptions.fetch_add(1, Ordering::SeqCst);
         self.event_tx.subscribe()
     }
@@ -1301,6 +1308,7 @@ mod tests {
             cmd_tx,
             event_tx,
             sink,
+            #[cfg(feature = "test-util")]
             subscriptions: Arc::new(AtomicU32::new(0)),
             runtime: runtime.clone(),
             endpoint: Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(
