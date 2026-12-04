@@ -430,7 +430,7 @@ async fn build_request_order_is_system_then_history() {
         .unwrap()
         .request;
     assert_eq!(req.model, "gpt-5");
-    assert_eq!(req.prompt_cache_key.as_deref(), Some("s"));
+    assert!(req.prompt_cache_key.is_none());
     assert_eq!(req.tools, tools);
     assert_eq!(req.items.len(), 4);
     assert_eq!(req.items[0], ConversationItem::system("sys"));

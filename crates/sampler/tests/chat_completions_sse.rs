@@ -48,6 +48,8 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: true,
         generation: 0,
@@ -1383,6 +1385,32 @@ fn reasoning_field_is_accepted_when_reasoning_content_is_absent() {
 }
 
 #[test]
+fn pc_usage_stream_fields() {
+    for written in [None, Some(0u64), Some(3)] {
+        let mut acc = ChatCompletionsAccumulator::new(chat_scope());
+        let mut details = serde_json::json!({"cached_tokens": 5});
+        if let Some(written) = written {
+            details["cache_write_tokens"] = written.into();
+        }
+        acc.apply_chunk(&serde_json::json!({
+            "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 18, "completion_tokens": 2,
+                "prompt_tokens_details": details}
+        }));
+        let usage = acc.into_response().unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(18));
+        assert_eq!(usage.cached_input_tokens, Some(5));
+        assert_eq!(usage.completeness, UsageCompleteness::Complete);
+        assert_eq!(usage.authoritative_context_total(), Some(20));
+        let serialized = serde_json::to_value(&usage).unwrap();
+        assert_eq!(
+            serialized.get("cache_creation_input_tokens"),
+            written.map(serde_json::Value::from).as_ref()
+        );
+    }
+}
+
+#[test]
 fn chat_completions_cache_tokens_are_not_added_into_input() {
     let mut acc = ChatCompletionsAccumulator::new(chat_scope());
     acc.apply_chunk(&serde_json::json!({
@@ -1575,5 +1603,276 @@ fn emits_tool_done_on_stop_or_end_finish_reason() {
         assert!(finish
             .iter()
             .any(|d| matches!(d, sampler::Delta::ToolDone { index: 0, call } if call.id == "c1")));
+    }
+}
+
+#[tokio::test]
+async fn pc_request_header_collision_and_gate() {
+    for (name, scheme, custom, enabled, expected) in [
+        (
+            "x-grok-conv-id",
+            AuthScheme::None,
+            false,
+            true,
+            Some("session-id"),
+        ),
+        (
+            "AUTHORIZATION",
+            AuthScheme::Bearer,
+            false,
+            true,
+            Some("Bearer test-key"),
+        ),
+        (
+            "X-Api-Key",
+            AuthScheme::XApiKey,
+            false,
+            true,
+            Some("test-key"),
+        ),
+        (
+            "Content-Type",
+            AuthScheme::None,
+            false,
+            true,
+            Some("application/json"),
+        ),
+        ("X-CuStOm", AuthScheme::None, true, true, Some("explicit")),
+        ("x-grok-conv-id", AuthScheme::None, false, false, None),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = cfg(&server);
+        config.auth_scheme = scheme;
+        config.prompt_cache.enabled = enabled;
+        config.prompt_cache.session_header = Some(name.into());
+        if custom {
+            config.headers.push(("x-custom".into(), "explicit".into()));
+        }
+        let handle = SamplerHandle::spawn(config);
+        let mut rx = handle.subscribe();
+        let mut request = req();
+        request.prompt_cache_session_id = Some(" session-id ".into());
+        handle.submit("header".into(), request);
+        collect_until_terminal(&mut rx).await;
+        let received = server.received_requests().await.unwrap();
+        let values: Vec<_> = received[0]
+            .headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(values, expected.into_iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pc_request_native_binding_owner_and_startup_switch() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(150))
+                .set_body_json(serde_json::json!({"data":[{"id":"gpt-5"}]})),
+        )
+        .mount(&server)
+        .await;
+    let mut config = cfg(&server);
+    config.provider_scope.provider_id = "named-parent".into();
+    config.model_discovery = true;
+    config.context_window_overridden = false;
+    config.prompt_cache.supports_prompt_cache_key = true;
+    let other = SamplerHandle::spawn(cfg(&server));
+    let handle = SamplerHandle::spawn(config);
+    handle.apply_prompt_cache_switch(false).await.unwrap();
+    let bound = handle.bind_native_turn().await.unwrap();
+    assert_eq!(bound.replay_scope().provider_id, "named-parent");
+    assert!(!bound.prompt_cache_policy().enabled);
+    let request = ConversationRequest::new(
+        bound.replay_scope().clone(),
+        vec![ConversationItem::user("hi")],
+        vec![],
+    );
+    assert_eq!(
+        other.submit_bound_turn(
+            bound.clone(),
+            "wrong-owner".into(),
+            request.clone().into(),
+            None
+        ),
+        Err(sampler::SamplingAccessError::ExecutorMismatch)
+    );
+    let mut foreign = bound.replay_scope().clone();
+    foreign.provider_id = "other".into();
+    assert!(matches!(
+        bound.clone().for_context(&foreign),
+        Err(sampler::SamplingAccessError::ScopeMismatch)
+    ));
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.method.as_str() != "POST"));
+}
+
+#[tokio::test]
+async fn pc_final_identified_redirect_stops_at_origin() {
+    // No HTTP service at the destination. A stopped redirect reports the
+    // original HTTP status immediately, independently of the network error.
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let destination = format!("http://{}/final", unused.local_addr().unwrap());
+    drop(unused);
+    for (status, key, session) in [(307, true, false), (303, false, true)] {
+        let origin = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status).insert_header("location", destination.as_str()),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        let mut config = cfg(&origin);
+        config.prompt_cache.session_header = Some("x-test-cache-session".into());
+        let mut request = req();
+        if key {
+            request.prompt_cache_options = Some(protocol::PromptCacheWireOptions {
+                enabled: true,
+                send_prompt_cache_key: true,
+                apply_messages_cache_control: false,
+                openai_breakpoints: None,
+            });
+            config.prompt_cache.pinned_key = config.api_key.clone();
+            request.prompt_cache_key = config.prompt_cache.pinned_key.clone();
+        }
+        if session {
+            request.prompt_cache_session_id = Some("fixture-session".into());
+        }
+        let handle = SamplerHandle::spawn(config);
+        let mut events = handle.subscribe();
+        handle.submit("redirect".into(), request);
+        let event = timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("redirect must terminate without a destination connection or retry")
+            .unwrap();
+        let SamplingEvent::Error { error, .. } = event else {
+            panic!("expected terminal redirect status {status}");
+        };
+        let message = error.to_string();
+        assert!(message.contains(&status.to_string()), "{message}");
+        assert!(!message.contains("test-key") && !message.contains("fixture-session"));
+        let requests = origin.received_requests().await.unwrap();
+        assert_eq!(
+            requests[0].body_json::<serde_json::Value>().unwrap()["prompt_cache_key"].as_str(),
+            key.then_some("test-key")
+        );
+        assert_eq!(
+            requests[0].headers.contains_key("x-test-cache-session"),
+            session
+        );
+    }
+}
+
+#[tokio::test]
+async fn pc_final_same_origin_and_unidentified_redirects_follow() {
+    for (same_origin, configured_header) in
+        [(true, None), (false, None), (false, Some("public-fixture"))]
+    {
+        let origin = MockServer::start().await;
+        let other = MockServer::start().await;
+        let destination = if same_origin { &origin } else { &other };
+        Mock::given(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/final", destination.uri()).as_str()),
+            )
+            .expect(1)
+            .mount(&origin)
+            .await;
+        Mock::given(path("/final"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_body(&[
+                r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+            ])))
+            .expect(1)
+            .mount(destination)
+            .await;
+        let mut config = cfg(&origin);
+        config.prompt_cache.enabled = same_origin || configured_header.is_some();
+        if let Some(value) = configured_header {
+            config
+                .headers
+                .push(("x-test-cache-session".into(), value.into()));
+        }
+        config.prompt_cache.session_header = Some("x-test-cache-session".into());
+        let mut request = req();
+        request.prompt_cache_session_id = Some("fixture-session".into());
+        if same_origin {
+            request.prompt_cache_key = Some("fixture-key".into());
+            request.prompt_cache_options = Some(protocol::PromptCacheWireOptions {
+                enabled: true,
+                send_prompt_cache_key: true,
+                apply_messages_cache_control: false,
+                openai_breakpoints: None,
+            });
+        }
+        let handle = SamplerHandle::spawn(config);
+        let mut events = handle.subscribe();
+        handle.submit("follow".into(), request);
+        assert!(matches!(
+            collect_until_terminal(&mut events).await.last(),
+            Some(SamplingEvent::Completed { .. })
+        ));
+        let requests = destination.received_requests().await.unwrap();
+        let final_request = requests
+            .iter()
+            .find(|request| request.url.path() == "/final")
+            .unwrap();
+        assert_eq!(
+            final_request
+                .headers
+                .get("x-test-cache-session")
+                .map(|value| value.to_str().unwrap()),
+            configured_header.or(same_origin.then_some("fixture-session"))
+        );
+        assert_eq!(
+            final_request.body_json::<serde_json::Value>().unwrap()["prompt_cache_key"].as_str(),
+            same_origin.then_some("fixture-key")
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_header_preserves_transport_defaults() {
+    for name in ["Host", "Content-Length", "Accept"] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = cfg(&server);
+        config.prompt_cache.enabled = true;
+        config.prompt_cache.session_header = Some(name.into());
+        let handle = SamplerHandle::spawn(config);
+        let mut events = handle.subscribe();
+        let mut request = req();
+        request.prompt_cache_session_id = Some("synthetic-session".into());
+        handle.submit("transport-collision".into(), request);
+        collect_until_terminal(&mut events).await;
+        let posts = server.received_requests().await.unwrap();
+        let post = &posts[0];
+        assert_eq!(
+            post.headers["host"].to_str().unwrap(),
+            server.address().to_string()
+        );
+        assert_eq!(
+            post.headers["content-length"].to_str().unwrap(),
+            post.body.len().to_string()
+        );
+        assert_eq!(post.headers["accept"], "*/*");
     }
 }

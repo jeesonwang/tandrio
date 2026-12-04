@@ -305,6 +305,63 @@ pub enum CompactionSummaryOp {
     Clear,
 }
 
+/// Cache statistics accumulated from committed primary samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheUsageSnapshot {
+    pub last_input_tokens: Option<u64>,
+    pub last_cached_input_tokens: Option<u64>,
+    pub total_input_tokens: u64,
+    pub total_cached_input_tokens: u64,
+}
+
+impl From<&chat::TokenLedger> for CacheUsageSnapshot {
+    fn from(ledger: &chat::TokenLedger) -> Self {
+        Self {
+            last_input_tokens: ledger.last_input_tokens,
+            last_cached_input_tokens: ledger.last_cached_input_tokens,
+            total_input_tokens: ledger.total_input_tokens,
+            total_cached_input_tokens: ledger.total_cached_input_tokens,
+        }
+    }
+}
+
+impl CacheUsageSnapshot {
+    /// Pair this ledger reading with the occupancy of the same context.
+    pub fn event(self, used_tokens: u64) -> SessionEvent {
+        SessionEvent::Usage {
+            used_tokens,
+            last_input_tokens: self.last_input_tokens,
+            last_cached_input_tokens: self.last_cached_input_tokens,
+            total_input_tokens: self.total_input_tokens,
+            total_cached_input_tokens: self.total_cached_input_tokens,
+        }
+    }
+}
+
+impl SessionEvent {
+    /// Return context occupancy and cache counters from a root usage event.
+    pub fn usage(&self) -> Option<(u64, CacheUsageSnapshot)> {
+        match *self {
+            Self::Usage {
+                used_tokens,
+                last_input_tokens,
+                last_cached_input_tokens,
+                total_input_tokens,
+                total_cached_input_tokens,
+            } => Some((
+                used_tokens,
+                CacheUsageSnapshot {
+                    last_input_tokens,
+                    last_cached_input_tokens,
+                    total_input_tokens,
+                    total_cached_input_tokens,
+                },
+            )),
+            _ => None,
+        }
+    }
+}
+
 // Changes snapshots stay on `ChangesLedger::subscribe_display`. They are not
 // session events, so a diff cannot wake the model or start a turn.
 #[derive(Clone, Debug)]
@@ -433,6 +490,10 @@ pub enum SessionEvent {
     },
     Usage {
         used_tokens: u64,
+        last_input_tokens: Option<u64>,
+        last_cached_input_tokens: Option<u64>,
+        total_input_tokens: u64,
+        total_cached_input_tokens: u64,
     },
     ModelWindows {
         context_window: u64,
@@ -1072,6 +1133,7 @@ enum QueuedEvent {
     },
     RouteUsage {
         used_tokens: u64,
+        cache: CacheUsageSnapshot,
         context_window: u64,
         inflight: Option<Inflight>,
     },
@@ -1094,14 +1156,17 @@ impl QueuedEvent {
                 max_completion_tokens,
                 inflight,
             },
-            (
-                SessionEvent::Usage { used_tokens },
-                Some(RouteUsageOrigin::Usage { context_window }),
-            ) => Self::RouteUsage {
-                used_tokens,
-                context_window,
-                inflight,
-            },
+            (event, Some(RouteUsageOrigin::Usage { context_window })) => {
+                let (used_tokens, cache) = event
+                    .usage()
+                    .expect("route usage origin must match its event");
+                Self::RouteUsage {
+                    used_tokens,
+                    cache,
+                    context_window,
+                    inflight,
+                }
+            }
             (event, None) => {
                 assert!(inflight.is_none());
                 Self::Plain(event)
@@ -1134,10 +1199,11 @@ impl QueuedEvent {
             ),
             Self::RouteUsage {
                 used_tokens,
+                cache,
                 context_window,
                 inflight,
             } => (
-                SessionEvent::Usage { used_tokens },
+                cache.event(used_tokens),
                 Some(RouteUsageOrigin::Usage { context_window }),
                 Some(inflight),
             ),
@@ -2357,6 +2423,7 @@ impl SessionEventSender {
         context_window: u64,
         max_completion_tokens: u32,
         used_tokens: u64,
+        cache: CacheUsageSnapshot,
         mut reservation: RouteOutboxReservation,
     ) -> Result<PreparedRouteRefresh, ()> {
         let mut prepare = |event, origin| {
@@ -2393,7 +2460,7 @@ impl SessionEventSender {
             RouteUsageOrigin::Window,
         )?;
         let usage = prepare(
-            SessionEvent::Usage { used_tokens },
+            cache.event(used_tokens),
             RouteUsageOrigin::Usage { context_window },
         )?;
         let closed = self
@@ -4464,8 +4531,13 @@ mod tests {
             let reject_exact_usage = reject_exact_usage.clone();
             move |event, _| super::super::EventProcessingEstimate {
                 workspace_items: 0,
-                workspace_bytes: if matches!(event, SessionEvent::Usage { used_tokens: 12 })
-                    && reject_exact_usage.load(Ordering::Acquire)
+                workspace_bytes: if matches!(
+                    event,
+                    SessionEvent::Usage {
+                        used_tokens: 12,
+                        ..
+                    }
+                ) && reject_exact_usage.load(Ordering::Acquire)
                 {
                     65536
                 } else {
@@ -4483,7 +4555,7 @@ mod tests {
         let baseline = budget.snapshot();
         let reservation = sender.reserve_route_outbox().unwrap().unwrap();
         assert!(sender
-            .prepare_route_refresh(100, 20, 12, reservation)
+            .prepare_route_refresh(100, 20, 12, Default::default(), reservation)
             .is_err());
         assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
         assert_eq!(admission.pending_claims_for_test(), 0);
@@ -4496,7 +4568,7 @@ mod tests {
         reject_exact_usage.store(false, Ordering::Release);
         let reservation = sender.reserve_route_outbox().unwrap().unwrap();
         let refresh = sender
-            .prepare_route_refresh(100, 20, 12, reservation)
+            .prepare_route_refresh(100, 20, 12, Default::default(), reservation)
             .unwrap();
         assert_eq!(sender.shared.outbox.lock().unwrap().items, 2);
         refresh.publish().unwrap();
@@ -4511,7 +4583,10 @@ mod tests {
         let window_token = receiver.last_write_token().expect("route window token");
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 12 })
+            Ok(SessionEvent::Usage {
+                used_tokens: 12,
+                ..
+            })
         ));
         assert_eq!(
             receiver.last_usage_origin(),
@@ -4553,7 +4628,7 @@ mod tests {
             let baseline = budget.snapshot();
             let reservation = sender.reserve_route_outbox().unwrap().unwrap();
             let refresh = sender
-                .prepare_route_refresh(100, 20, 12, reservation)
+                .prepare_route_refresh(100, 20, 12, Default::default(), reservation)
                 .unwrap();
             let receiver = if close {
                 drop(receiver);
@@ -4638,37 +4713,41 @@ mod tests {
     fn mixed_policy_dequeue_before_delivery_lock_keeps_packet_ownership() {
         use super::*;
         let (sender, mut receiver) = session_event_channel();
-        sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        sender
+            .send(crate::CacheUsageSnapshot::default().event(1))
+            .unwrap();
         let first = receiver.rx.try_recv().unwrap();
         let reliable = sender
             .clone()
             .with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
         reliable
-            .send(SessionEvent::Usage { used_tokens: 2 })
+            .send(crate::CacheUsageSnapshot::default().event(2))
             .unwrap();
         let (event, _, inline) = first.into_parts();
         receiver.detach_content(&event, inline);
         assert!(receiver.last_write_token().is_none());
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 2 })
+            Ok(SessionEvent::Usage { used_tokens: 2, .. })
         ));
         assert!(receiver.last_write_token().is_some());
         receiver.finish_write();
 
         reliable
-            .send(SessionEvent::Usage { used_tokens: 3 })
+            .send(crate::CacheUsageSnapshot::default().event(3))
             .unwrap();
         let first = receiver.rx.try_recv().unwrap();
         let native = sender.with_policy(EventDeliveryPolicy::Native);
-        native.send(SessionEvent::Usage { used_tokens: 4 }).unwrap();
+        native
+            .send(crate::CacheUsageSnapshot::default().event(4))
+            .unwrap();
         let (event, _, inline) = first.into_parts();
         receiver.detach_content(&event, inline);
         assert!(receiver.last_write_token().is_some());
         receiver.finish_write();
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 4 })
+            Ok(SessionEvent::Usage { used_tokens: 4, .. })
         ));
         assert!(receiver.last_write_token().is_none());
     }
@@ -4679,7 +4758,7 @@ mod tests {
         let (sender, mut receiver) = session_event_channel();
         sender.shared.inflight.lock().unwrap().trailing_native = usize::MAX;
         assert!(matches!(
-            sender.send(SessionEvent::Usage { used_tokens: 1 }),
+            sender.send(crate::CacheUsageSnapshot::default().event(1)),
             Err(SessionSendError::Budget(_))
         ));
         assert!(matches!(
@@ -4694,8 +4773,12 @@ mod tests {
         use super::*;
         let budget = ContentBudget::new(100, 32768);
         let (sender, mut receiver) = session_event_channel();
-        sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
-        sender.send(SessionEvent::Usage { used_tokens: 2 }).unwrap();
+        sender
+            .send(crate::CacheUsageSnapshot::default().event(1))
+            .unwrap();
+        sender
+            .send(crate::CacheUsageSnapshot::default().event(2))
+            .unwrap();
         let reliable = sender
             .clone()
             .with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
@@ -4705,18 +4788,22 @@ mod tests {
             })
             .unwrap();
         let native = sender.clone().with_policy(EventDeliveryPolicy::Native);
-        native.send(SessionEvent::Usage { used_tokens: 3 }).unwrap();
+        native
+            .send(crate::CacheUsageSnapshot::default().event(3))
+            .unwrap();
         let reliable = sender
             .clone()
             .with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
         reliable
-            .send(SessionEvent::Usage { used_tokens: 4 })
+            .send(crate::CacheUsageSnapshot::default().event(4))
             .unwrap();
         let native = sender.clone().with_policy(EventDeliveryPolicy::Native);
-        native.send(SessionEvent::Usage { used_tokens: 5 }).unwrap();
+        native
+            .send(crate::CacheUsageSnapshot::default().event(5))
+            .unwrap();
         for expected in [1, 2] {
             assert!(
-                matches!(receiver.try_recv(), Ok(SessionEvent::Usage { used_tokens }) if used_tokens == expected)
+                matches!(receiver.try_recv(), Ok(SessionEvent::Usage { used_tokens, .. }) if used_tokens == expected)
             );
             assert!(receiver.last_write_token().is_none());
             assert!(receiver.last_source().is_none());
@@ -4730,20 +4817,20 @@ mod tests {
         assert!(budget.snapshot().bytes > 0);
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 3 })
+            Ok(SessionEvent::Usage { used_tokens: 3, .. })
         ));
         assert!(receiver.last_write_token().is_none());
         assert!(receiver.last_source().is_none());
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 4 })
+            Ok(SessionEvent::Usage { used_tokens: 4, .. })
         ));
         let second = receiver.last_write_token().expect("second reliable token");
         assert_ne!(first, second);
         assert!(receiver.last_source().is_some());
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 5 })
+            Ok(SessionEvent::Usage { used_tokens: 5, .. })
         ));
         assert!(receiver.last_write_token().is_none());
         receiver.finish_write_token(first);
@@ -4757,7 +4844,9 @@ mod tests {
         use super::*;
         let budget = ContentBudget::new(100, 32768);
         let (sender, receiver) = session_event_channel();
-        sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        sender
+            .send(crate::CacheUsageSnapshot::default().event(1))
+            .unwrap();
         let reliable = sender.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
         reliable
             .send(SessionEvent::TextDelta {
@@ -4765,7 +4854,9 @@ mod tests {
             })
             .unwrap();
         let native = reliable.clone().with_policy(EventDeliveryPolicy::Native);
-        native.send(SessionEvent::Usage { used_tokens: 2 }).unwrap();
+        native
+            .send(crate::CacheUsageSnapshot::default().event(2))
+            .unwrap();
         assert!(budget.snapshot().bytes > 0);
         drop(receiver);
         drop((reliable, native));
@@ -4777,7 +4868,9 @@ mod tests {
         use super::*;
         let budget = ContentBudget::new(100, 32768);
         let (sender, mut receiver) = session_event_channel();
-        sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        sender
+            .send(crate::CacheUsageSnapshot::default().event(1))
+            .unwrap();
         let reliable = sender
             .clone()
             .with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
@@ -4804,10 +4897,12 @@ mod tests {
                 max_completion_tokens: 10,
             })
             .unwrap();
-        native.send(SessionEvent::Usage { used_tokens: 2 }).unwrap();
+        native
+            .send(crate::CacheUsageSnapshot::default().event(2))
+            .unwrap();
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 1 })
+            Ok(SessionEvent::Usage { used_tokens: 1, .. })
         ));
         assert!(receiver.last_write_token().is_none());
         assert!(matches!(
@@ -4836,7 +4931,7 @@ mod tests {
         assert!(receiver.last_write_token().is_none());
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 2 })
+            Ok(SessionEvent::Usage { used_tokens: 2, .. })
         ));
         assert!(receiver.last_write_token().is_none());
         receiver.finish_write_token(route);
@@ -4852,7 +4947,9 @@ mod tests {
         let sender = sender.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
         let mut held = sender.reserve_route_outbox().unwrap();
         let native = sender.clone().with_policy(EventDeliveryPolicy::Native);
-        native.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        native
+            .send(crate::CacheUsageSnapshot::default().event(1))
+            .unwrap();
         sender
             .send_route_reserved(
                 SessionEvent::ModelWindows {
@@ -4865,7 +4962,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 1 })
+            Ok(SessionEvent::Usage { used_tokens: 1, .. })
         ));
         assert_eq!(
             receiver.last_write_token(),
@@ -4912,7 +5009,7 @@ mod tests {
             .unwrap();
         sender
             .send_route_reserved(
-                SessionEvent::Usage { used_tokens: 9 },
+                crate::CacheUsageSnapshot::default().event(9),
                 Some(RouteUsageOrigin::Usage {
                     context_window: 100,
                 }),
@@ -4930,7 +5027,7 @@ mod tests {
         receiver.finish_write();
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 9 })
+            Ok(SessionEvent::Usage { used_tokens: 9, .. })
         ));
         assert!(receiver.last_write_token().is_some());
         receiver.finish_write();
@@ -4944,26 +5041,26 @@ mod tests {
         let (sender, mut receiver) = session_event_channel();
         let mut failure = None;
         let native = sender
-            .prepare_event(SessionEvent::Usage { used_tokens: 1 }, &mut failure)
+            .prepare_event(crate::CacheUsageSnapshot::default().event(1), &mut failure)
             .unwrap();
         let reliable = sender
             .clone()
             .with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
         native.send(&mut failure).unwrap();
         let prepared = reliable
-            .prepare_event(SessionEvent::Usage { used_tokens: 2 }, &mut failure)
+            .prepare_event(crate::CacheUsageSnapshot::default().event(2), &mut failure)
             .unwrap();
         let _native = reliable.with_policy(EventDeliveryPolicy::Native);
         prepared.send(&mut failure).unwrap();
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 1 })
+            Ok(SessionEvent::Usage { used_tokens: 1, .. })
         ));
         assert!(receiver.last_write_token().is_some());
         receiver.finish_write();
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 2 })
+            Ok(SessionEvent::Usage { used_tokens: 2, .. })
         ));
         assert!(receiver.last_write_token().is_some());
         receiver.finish_write();
@@ -4991,7 +5088,7 @@ mod tests {
             ));
         sender
             .send_route_reserved(
-                SessionEvent::Usage { used_tokens: 9 },
+                crate::CacheUsageSnapshot::default().event(9),
                 Some(RouteUsageOrigin::Usage {
                     context_window: 100,
                 }),
@@ -5002,7 +5099,7 @@ mod tests {
         assert_eq!(sender.shared.outbox.lock().unwrap().items, 1);
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 9 })
+            Ok(SessionEvent::Usage { used_tokens: 9, .. })
         ));
         let token = receiver.last_write_token().expect("prepared route token");
         assert!(receiver.processing_workspace(Some(token)).is_some());
@@ -5067,12 +5164,16 @@ mod tests {
         let (sender, mut receiver) = session_event_channel();
         let sender = sender.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
         for _ in 0..(OUTBOX_MAX_ITEMS - 1) {
-            sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+            sender
+                .send(crate::CacheUsageSnapshot::default().event(1))
+                .unwrap();
         }
         assert!(sender.reserve_route_outbox().is_err());
-        sender.send(SessionEvent::Usage { used_tokens: 2 }).unwrap();
+        sender
+            .send(crate::CacheUsageSnapshot::default().event(2))
+            .unwrap();
         assert!(matches!(
-            sender.send(SessionEvent::Usage { used_tokens: 3 }),
+            sender.send(crate::CacheUsageSnapshot::default().event(3)),
             Err(SessionSendError::Budget(_))
         ));
         for _ in 0..2 {
@@ -5081,14 +5182,18 @@ mod tests {
         }
         let held = sender.reserve_route_outbox().unwrap();
         assert!(matches!(
-            sender.send(SessionEvent::Usage { used_tokens: 4 }),
+            sender.send(crate::CacheUsageSnapshot::default().event(4)),
             Err(SessionSendError::Budget(_))
         ));
         drop(held);
-        sender.send(SessionEvent::Usage { used_tokens: 5 }).unwrap();
-        sender.send(SessionEvent::Usage { used_tokens: 6 }).unwrap();
+        sender
+            .send(crate::CacheUsageSnapshot::default().event(5))
+            .unwrap();
+        sender
+            .send(crate::CacheUsageSnapshot::default().event(6))
+            .unwrap();
         assert!(matches!(
-            sender.send(SessionEvent::Usage { used_tokens: 7 }),
+            sender.send(crate::CacheUsageSnapshot::default().event(7)),
             Err(SessionSendError::Budget(_))
         ));
     }
@@ -5111,7 +5216,7 @@ mod tests {
             .unwrap();
         sender
             .send_route_reserved(
-                SessionEvent::Usage { used_tokens: 9 },
+                crate::CacheUsageSnapshot::default().event(9),
                 Some(RouteUsageOrigin::Usage {
                     context_window: 100,
                 }),
@@ -5130,7 +5235,7 @@ mod tests {
         receiver.finish_write();
         assert!(matches!(
             receiver.try_recv(),
-            Ok(SessionEvent::Usage { used_tokens: 9 })
+            Ok(SessionEvent::Usage { used_tokens: 9, .. })
         ));
         assert_eq!(
             receiver.last_usage_origin(),
@@ -5166,7 +5271,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             sender.send_route_reserved(
-                SessionEvent::Usage { used_tokens: 9 },
+                crate::CacheUsageSnapshot::default().event(9),
                 Some(RouteUsageOrigin::Usage {
                     context_window: 100
                 }),
@@ -5200,7 +5305,9 @@ mod tests {
             } else {
                 sender
             };
-            sender.send(SessionEvent::Usage { used_tokens: 7 }).unwrap();
+            sender
+                .send(crate::CacheUsageSnapshot::default().event(7))
+                .unwrap();
             sender
                 .send_route_window(SessionEvent::ModelWindows {
                     context_window: 100,
@@ -5208,15 +5315,15 @@ mod tests {
                 })
                 .unwrap();
             sender
-                .send_route_usage(SessionEvent::Usage { used_tokens: 9 }, 100)
+                .send_route_usage(crate::CacheUsageSnapshot::default().event(9), 100)
                 .unwrap();
             sender
-                .send(SessionEvent::Usage { used_tokens: 11 })
+                .send(crate::CacheUsageSnapshot::default().event(11))
                 .unwrap();
 
             assert!(matches!(
                 receiver.recv().await,
-                Some(SessionEvent::Usage { used_tokens: 7 })
+                Some(SessionEvent::Usage { used_tokens: 7, .. })
             ));
             assert_eq!(receiver.last_usage_origin(), None);
             receiver.finish_write();
@@ -5231,7 +5338,7 @@ mod tests {
             receiver.finish_write();
             assert!(matches!(
                 receiver.recv().await,
-                Some(SessionEvent::Usage { used_tokens: 9 })
+                Some(SessionEvent::Usage { used_tokens: 9, .. })
             ));
             assert_eq!(
                 receiver.last_usage_origin(),
@@ -5242,15 +5349,19 @@ mod tests {
             receiver.finish_write();
             assert!(matches!(
                 receiver.try_recv(),
-                Ok(SessionEvent::Usage { used_tokens: 11 })
+                Ok(SessionEvent::Usage {
+                    used_tokens: 11,
+                    ..
+                })
             ));
             assert_eq!(receiver.last_usage_origin(), None);
             receiver.finish_write();
             drop(receiver);
             assert!(matches!(
-                sender.send_route_usage(SessionEvent::Usage { used_tokens: 13 }, 100),
+                sender.send_route_usage(crate::CacheUsageSnapshot::default().event(13), 100),
                 Err(SessionSendError::Closed(SessionEvent::Usage {
-                    used_tokens: 13
+                    used_tokens: 13,
+                    ..
                 }))
             ));
         }
@@ -5279,20 +5390,21 @@ mod tests {
             .try_reserve(0, state.max_bytes - state.bytes)
             .unwrap();
         assert!(matches!(
-            sender.send_route_usage(SessionEvent::Usage { used_tokens: 9 }, 100),
+            sender.send_route_usage(crate::CacheUsageSnapshot::default().event(9), 100),
             Err(SessionSendError::Budget(SessionEvent::Usage {
-                used_tokens: 9
+                used_tokens: 9,
+                ..
             }))
         ));
         assert!(receiver.try_recv().is_err());
         drop(pressure);
 
         sender
-            .send_route_usage(SessionEvent::Usage { used_tokens: 9 }, 100)
+            .send_route_usage(crate::CacheUsageSnapshot::default().event(9), 100)
             .unwrap();
         assert!(matches!(
             receiver.recv().await,
-            Some(SessionEvent::Usage { used_tokens: 9 })
+            Some(SessionEvent::Usage { used_tokens: 9, .. })
         ));
         assert_eq!(
             receiver.last_usage_origin(),
@@ -5882,5 +5994,40 @@ mod tests {
             rx.recv().await,
             Some(SessionEvent::ToolOutputDelta { text, .. }) if text == "again"
         ));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pc_observe_route_roundtrip() {
+    let cache = CacheUsageSnapshot {
+        last_input_tokens: Some(100),
+        last_cached_input_tokens: Some(25),
+        total_input_tokens: 400,
+        total_cached_input_tokens: 100,
+    };
+    let (tx, mut rx) = session_event_channel();
+    tx.send(cache.event(101)).unwrap();
+    let held = tx.reserve_route_outbox().unwrap().unwrap();
+    tx.prepare_route_refresh(2048, 512, 101, cache, held)
+        .unwrap()
+        .publish()
+        .unwrap();
+    for origin in [
+        None,
+        Some(RouteUsageOrigin::Usage {
+            context_window: 2048,
+        }),
+    ] {
+        if origin.is_some() {
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                SessionEvent::ModelWindows { .. }
+            ));
+        }
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.usage(), Some((101, cache)));
+        assert_eq!(rx.last_usage_origin(), origin);
+        rx.finish_write();
     }
 }

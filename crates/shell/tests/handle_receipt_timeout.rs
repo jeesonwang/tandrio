@@ -34,6 +34,7 @@ async fn unresponsive_actor_receipts_time_out() {
         vec![],
         protocol::ThinkingLevel::Medium,
         shell::session::RouteCatalogOrigins {
+            prompt_cache_enabled: None,
             providers: Default::default(),
             startup: None,
             live: Arc::new(std::sync::Mutex::new(None)),

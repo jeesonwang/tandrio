@@ -136,7 +136,7 @@ fn stream_options_can_be_disabled() {
 }
 
 #[test]
-fn prompt_cache_key_is_never_forwarded() {
+fn bare_request_omits_prompt_cache_key() {
     let unset = encode_chat_completions(&sample_req("{}")).unwrap();
     assert!(unset.get("prompt_cache_key").is_none());
 
@@ -144,7 +144,7 @@ fn prompt_cache_key_is_never_forwarded() {
         encode_chat_completions(&sample_req("{}").with_prompt_cache_key("session-abc")).unwrap();
     assert!(
         set.get("prompt_cache_key").is_none(),
-        "Chat Completions must not send prompt_cache_key: {set}"
+        "bare Chat Completions request unexpectedly forwarded its cache key: {set}"
     );
 }
 
@@ -248,6 +248,8 @@ fn opaque_items_are_skipped_entirely() {
         model: "m".into(),
         provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -283,6 +285,8 @@ fn same_backend_different_provider_scope_is_not_replayed() {
         model: "m".into(),
         provider_scope: scope(ApiBackend::ChatCompletions, "openai-compatible", "m"),
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -649,6 +653,8 @@ fn reasoning_content_is_replayed_on_the_following_assistant() {
         model: "m".into(),
         provider_scope: chat,
         prompt_cache_key: None,
+        prompt_cache_session_id: None,
+        prompt_cache_options: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
@@ -818,4 +824,91 @@ fn host_security_invariants_keep_chat_system_message_byte_identical_after_tool_i
         partial_json["messages"][0]["content"].as_str(),
         Some(expected.as_str())
     );
+}
+
+#[test]
+fn pc_wire_chat_boundaries() {
+    use serde_json::json;
+
+    let mut req = sample_req("{}").with_prompt_cache_key("  chat-key  ");
+    req.items
+        .insert(0, ConversationItem::system("leading instruction"));
+    req.items[2] = user_item("read a.rs", vec![data_png()]);
+    let ConversationItem::Assistant(assistant) = &mut req.items[3] else {
+        panic!("expected assistant tool calls");
+    };
+    assistant.tool_calls.push(ToolCall {
+        id: "c2".into(),
+        name: "read_file".into(),
+        arguments: "{}".into(),
+    });
+    req.items
+        .push(tool_item("c2", "last result", vec![data_png()]));
+    req.items
+        .push(ConversationItem::system("later system message"));
+    req.items
+        .push(ConversationItem::system_reminder("follow-up"));
+
+    let baseline = encode_chat_completions(&req).unwrap();
+    assert!(baseline.get("prompt_cache_key").is_none());
+    assert!(baseline.get("prompt_cache_options").is_none());
+    let mut options = PromptCacheWireOptions {
+        enabled: true,
+        send_prompt_cache_key: true,
+        apply_messages_cache_control: true,
+        openai_breakpoints: Some(OpenAiPromptCacheOptions {
+            mode: PromptCacheMode::Explicit,
+            ttl: PromptCacheTtl::Minutes30,
+            breakpoint: PromptCacheBreakpoint::Auto,
+        }),
+    };
+    req.prompt_cache_options = Some(options);
+    req.prompt_cache_session_id = Some("http-only".into());
+
+    let body = encode_chat_completions(&req).unwrap();
+    assert_eq!(body["messages"][0], baseline["messages"][0]);
+    assert_eq!(body["messages"][4], baseline["messages"][4]);
+    assert_eq!(body["messages"][5]["tool_call_id"], "c2");
+    let marker = json!({"mode": "explicit"});
+    let mut expected = baseline.clone();
+    expected["prompt_cache_key"] = json!("chat-key");
+    expected["prompt_cache_options"] = json!({"mode": "explicit", "ttl": "30m"});
+    for index in [1, 5, 8] {
+        let text = expected["messages"][index]["content"].as_str().unwrap();
+        expected["messages"][index]["content"] = json!([
+            {"type": "text", "text": text, "prompt_cache_breakpoint": marker}
+        ]);
+    }
+    expected["messages"][2]["content"][2]["prompt_cache_breakpoint"] = marker.clone();
+    expected["messages"][6]["content"][2]["prompt_cache_breakpoint"] = marker;
+    assert_eq!(body, expected);
+    assert!(body.get("prompt_cache_session_id").is_none());
+
+    options.enabled = false;
+    req.prompt_cache_options = Some(options);
+    assert_eq!(encode_chat_completions(&req).unwrap(), baseline);
+
+    options.enabled = true;
+    let openai = options.openai_breakpoints.as_mut().unwrap();
+    openai.mode = PromptCacheMode::Implicit;
+    req.prompt_cache_options = Some(options);
+    expected = baseline.clone();
+    expected["prompt_cache_key"] = json!("chat-key");
+    expected["prompt_cache_options"] = json!({"mode": "implicit", "ttl": "30m"});
+    assert_eq!(encode_chat_completions(&req).unwrap(), expected);
+
+    req.prompt_cache_options
+        .as_mut()
+        .unwrap()
+        .openai_breakpoints
+        .as_mut()
+        .unwrap()
+        .ttl = PromptCacheTtl::Hours12;
+    req.prompt_cache_options.as_mut().unwrap().enabled = false;
+    // Validation follows the actual encoder, including when caching is disabled.
+    req.provider_scope.backend = ApiBackend::Responses;
+    assert!(matches!(
+        encode_chat_completions(&req),
+        Err(ProviderStateError::InvalidPromptCacheOptions { .. })
+    ));
 }

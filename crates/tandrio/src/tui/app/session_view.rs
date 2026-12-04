@@ -268,7 +268,7 @@ impl SessionView for TuiView {
             self.transcript.permission_resolved(false);
         }
         self.turn_status.apply_event(event, now);
-        if let SessionEvent::Usage { used_tokens } = event {
+        if let SessionEvent::Usage { used_tokens, .. } = event {
             self.used_tokens = Some(*used_tokens);
         }
         self.transcript

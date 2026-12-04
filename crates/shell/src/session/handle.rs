@@ -2214,7 +2214,7 @@ impl SessionHandle {
             origins: None,
             respond_to: tx,
         });
-        self.receipt(rx, "replace_routes", false).await
+        self.receipt(rx, "replace_routes", false).await?
     }
 
     pub async fn replace_routes_with_provider_origins(
@@ -2231,7 +2231,7 @@ impl SessionHandle {
             respond_to: tx,
         });
         self.receipt(rx, "replace_routes_with_provider_origins", false)
-            .await
+            .await?
     }
 
     pub async fn set_route(&self, route_name: String, model_id: String) -> Result<(), String> {

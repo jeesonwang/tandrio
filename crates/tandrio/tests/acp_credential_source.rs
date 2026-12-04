@@ -867,3 +867,263 @@ fn acp_startup_defers_credentials_without_changing_auth_or_metadata_and_tui_stay
         tandrio::load_startup_config(&acp_cli, &EnvSnapshot::default(), Some(home.path())).is_err()
     );
 }
+
+#[test]
+fn pc_route_acp_overlay() {
+    let file = format!("prompt_cache=false\n{}api='responses'\nsupports_prompt_cache_breakpoints=true\nprompt_cache_ttl='12h'\nprompt_cache_key='PRIVATE_KEY_CANARY'\n", named("alpha", "SENSITIVE_CANARY", "https://api.openai.com/v1"));
+    let (_dir, source) = fix1_source(&file);
+    let catalog = Arc::new(CatalogAccess::default());
+    let overlay = acp::ProviderOverlay::new(catalog.clone());
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        overlay
+            .replace("alpha", backend.as_str(), "https://api.x.ai/v1", vec![])
+            .unwrap();
+        let result = source.reload_with_overlay("alpha", catalog.snapshot().overrides.get("alpha"));
+        if backend == ApiBackend::ChatCompletions {
+            assert!(matches!(result, Err(AuthError::InvalidConfiguration)));
+        } else {
+            let state = result.unwrap();
+            let cfg = state
+                .sampler_config(&ProviderScope::new(backend, "alpha", "m"))
+                .unwrap();
+            assert!(!cfg.prompt_cache.enabled);
+            if backend == ApiBackend::Messages {
+                assert!(!cfg.prompt_cache.supports_prompt_cache_key);
+                assert!(cfg.prompt_cache.openai_breakpoints.is_none());
+                assert_eq!(state.warnings().len(), 1);
+                let warning = &state.warnings()[0];
+                assert!(warning.contains("alpha/m") && warning.contains("prompt_cache_ttl"));
+                assert!(!warning.contains("CANARY") && !warning.contains("12h"));
+            } else {
+                assert!(state.warnings().is_empty());
+                assert_eq!(
+                    cfg.prompt_cache.session_header.as_deref(),
+                    Some("x-grok-conv-id")
+                );
+            }
+        }
+    }
+    let (_old_invalid, source) =
+        fix1_source(&file.replace("api='responses'", "api='chat_completions'"));
+    assert!(source.reload("alpha").is_err());
+    overlay
+        .replace("alpha", "responses", "https://api.openai.com/v1", vec![])
+        .unwrap();
+    let state = source
+        .reload_with_overlay("alpha", catalog.snapshot().overrides.get("alpha"))
+        .unwrap();
+    assert!(state
+        .sampler_config(&ProviderScope::new(ApiBackend::Responses, "alpha", "m"))
+        .unwrap()
+        .prompt_cache
+        .openai_breakpoints
+        .is_some());
+}
+
+#[tokio::test]
+async fn pc_route_acp_discovered_model_uses_live_root_and_final_backend() {
+    use sampler::SamplingAccess;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "prompt_cache=false").unwrap();
+    let auth = ConnectionAuth::new(
+        Arc::new(loader(&path, None)),
+        "remote",
+        Arc::new(CatalogAccess::default()),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let serve = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 2048];
+        let _ = stream.read(&mut buf).await.unwrap();
+        let body = r#"{"data":[{"id":"remote-model"}]}"#;
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    });
+    assert_eq!(
+        auth.install_endpoint("remote", "responses", &url, vec![])
+            .await
+            .unwrap(),
+        ["remote-model"]
+    );
+    serve.await.unwrap();
+    auth.login(CONFIGURED_CREDENTIALS).unwrap();
+    let scope = ProviderScope::new(ApiBackend::Responses, "remote", "remote-model");
+    let first = auth.begin_turn(&scope).unwrap();
+    assert!(!first.prompt_cache_policy().enabled);
+    assert!(first.prompt_cache_policy().supports_prompt_cache_key);
+    std::fs::write(&path, "prompt_cache=true").unwrap();
+    let next = auth.begin_turn(&scope).unwrap();
+    assert!(next.prompt_cache_policy().enabled);
+    assert!(!first.prompt_cache_policy().enabled);
+    assert!(next.auth_generation() > first.auth_generation());
+    for bad in [
+        "prompt_cache_mode='bogus'\nmodels=[{id='remote-model'}]",
+        "models=[{id='remote-model',prompt_cache_ttl='bogus'}]",
+    ] {
+        std::fs::write(&path, format!("[[providers]]\nid='remote'\nbase_url='https://new.invalid'\nauth_scheme='none'\n{bad}\n{}",named("good", "key", "https://good.invalid"))).unwrap();
+        assert!(auth.begin_turn(&scope).is_err());
+        assert!(auth.login(CONFIGURED_CREDENTIALS).is_err());
+    }
+}
+
+#[test]
+fn pc_route_acp_invalid_unselected_catalog_entry_is_a_configuration_error_when_requested() {
+    let file = format!(
+        "{}prompt_cache_ttl='12h'\nsupports_prompt_cache_breakpoints=true\n{}",
+        named("bad", "API_KEY", "https://api.openai.com/v1"),
+        named("good", "VALID_KEY", "https://good.example/v1")
+    );
+    let (_dir, source) = fix1_source(&file);
+    assert!(source.reload("good").is_ok());
+    assert!(matches!(
+        source.reload("bad"),
+        Err(AuthError::InvalidConfiguration)
+    ));
+    assert!(matches!(
+        source.reload("missing"),
+        Err(AuthError::AuthRequired)
+    ));
+    let (_dir, source) = fix1_source(&file.replace("API_KEY", "").replace("12h", "30m"));
+    assert!(matches!(source.reload("bad"), Err(AuthError::AuthRequired)));
+}
+
+#[test]
+fn pc_review_invalid_raw_source_blocks_discovery_fallback() {
+    for bad in [
+        "prompt_cache_mode='bogus'\nmodels=[{id='m'}]",
+        "models=[{id='m',prompt_cache_ttl='bogus'}]",
+    ] {
+        let text = format!(
+            "[[providers]]\nid='bad'\nauth_scheme='none'\nbase_url='https://a.invalid'\n{bad}\n{}",
+            named("good", "key", "https://good.invalid")
+        );
+        let (_dir, source) = fix1_source(&text);
+        assert!(source
+            .known_providers()
+            .unwrap()
+            .contains(&"bad".to_string()));
+        assert!(matches!(
+            source.reload("bad"),
+            Err(AuthError::InvalidConfiguration)
+        ));
+        assert!(source.reload("good").is_ok());
+        assert!(matches!(
+            source.reload("absent"),
+            Err(AuthError::AuthRequired)
+        ));
+    }
+}
+
+#[test]
+fn pc_review_cache_warning_redacts_credential_colliding_model() {
+    let secret = "ordinary-Mango-123";
+    let text=format!("[[providers]]\nid='msg'\napi='messages'\nauth_scheme='none'\nbase_url='https://gateway.invalid'\nextra_headers={{x-private='{secret}'}}\nprompt_cache_mode='explicit'\nmodels=[{{id='{secret}'}}]");
+    let c = tandrio::load_config(&cli(), &EnvSnapshot::default(), Some(&text)).unwrap();
+    let (_dir, source) = fix1_source(&text);
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<String>>);
+    impl tracing::field::Visit for Capture {
+        fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            write!(&mut *self.0.lock().unwrap(), "{value:?}").unwrap();
+        }
+    }
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.clone());
+        }
+    }
+    let capture = Capture::default();
+    let state =
+        tracing::subscriber::with_default(capture.clone(), || source.reload("msg").unwrap());
+    let logged = capture.0.lock().unwrap();
+    assert!(logged.contains("msg/") && logged.contains("prompt_cache_mode"));
+    assert!(!logged.contains(secret));
+    for warnings in [&c.catalog.warnings[..], state.warnings()] {
+        assert_eq!(warnings.len(), 1);
+        assert!(!warnings[0].contains(secret));
+        assert!(warnings[0].contains("msg/") && warnings[0].contains("prompt_cache_mode"));
+    }
+}
+
+#[tokio::test]
+async fn pc_review_cache_rejected_install_leaves_old_overlay_and_grant() {
+    use sampler::SamplingAccess;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let serve = tokio::spawn(async move {
+        for status in ["200 OK", "200 OK", "404 Not Found", "404 Not Found"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            let body = r#"{"data":[{"id":"m"}]}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let text = format!(
+        "{}api='responses'\nsupports_prompt_cache_breakpoints=true\nprompt_cache_ttl='12h'",
+        named("alpha", "key", "https://source.invalid")
+    );
+    let (_dir, source) = fix1_source(&text);
+    let catalog = Arc::new(CatalogAccess::default());
+    let auth = ConnectionAuth::new(Arc::new(source), "alpha", catalog.clone()).unwrap();
+    let old = format!("{base}/old");
+    auth.install_endpoint("alpha", "responses", &old, vec![])
+        .await
+        .unwrap();
+    auth.login(CONFIGURED_CREDENTIALS).unwrap();
+    let generation = auth.generation();
+    let scope = ProviderScope::new(ApiBackend::Responses, "alpha", "m");
+    for suffix in ["bad-with-discovery", "bad-without-discovery"] {
+        assert_eq!(
+            auth.install_endpoint(
+                "alpha",
+                "chat_completions",
+                &format!("{base}/{suffix}"),
+                vec![]
+            )
+            .await,
+            Err(AuthError::InvalidConfiguration)
+        );
+        assert_eq!(catalog.snapshot().overrides["alpha"].base_url, old);
+        assert_eq!(catalog.snapshot().models["alpha"], ["m"]);
+        assert_eq!(auth.generation(), generation);
+        auth.begin_turn(&scope).unwrap();
+    }
+    let valid = format!("{base}/valid-without-discovery");
+    assert!(auth
+        .install_endpoint("alpha", "responses", &valid, vec![])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(catalog.snapshot().overrides["alpha"].base_url, valid);
+    auth.begin_turn(&scope).unwrap();
+    serve.await.unwrap();
+}

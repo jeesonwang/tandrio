@@ -2,7 +2,6 @@ use chat::rewind::{
     load_points, prepare_rewind_transaction, recover_incomplete_rewind, RewindPhase,
     RewindTransaction,
 };
-use chat::usage::TokenLedger;
 use chat::{ChatRewindGuard, ChatStateHandle};
 use protocol::ConversationItem;
 
@@ -112,11 +111,10 @@ pub(crate) async fn run_rewind(
         .filter(|point| point.prompt_index < target)
         .cloned()
         .collect();
-    let new_ledger = TokenLedger::reseeded_for_items(&new_items);
     let txn_id = uuid::Uuid::now_v7().to_string();
     let chat_guard = match ctx
         .chat
-        .prepare_rewind(new_items.clone(), new_ledger, txn_id.clone())
+        .prepare_rewind(new_items.clone(), txn_id.clone())
         .await
     {
         Ok(guard) => guard,
@@ -376,6 +374,86 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use tools::{FileReadEvidence, FileReadInitialization, FileReadPathMode};
 
+    async fn pc_usage_rewind_sample(chat: &ChatStateHandle, input: u64, cached: u64) {
+        chat.commit_sample(
+            chat::RequestAnchor {
+                history_epoch: chat.history_epoch().await.unwrap(),
+                item_count: chat.items().await.unwrap().len() as u64,
+                notice_seq: 0,
+            },
+            vec![ConversationItem::assistant("reply", Vec::new())],
+            protocol::TokenUsage {
+                input_tokens: Some(input),
+                cached_input_tokens: Some(cached),
+                output_tokens: Some(2),
+                completeness: protocol::UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pc_usage_rewind_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(
+            dir.path().into(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            tools::SessionPolicy::default(),
+        )
+        .await;
+        let lineage = chat::CacheLineage {
+            inherited_prompt_cache_key: Some("original".into()),
+            task_prompt_cache_key: Some("family".into()),
+        };
+        chat.init_cache_lineage(lineage.clone(), None)
+            .await
+            .unwrap();
+        for (index, input, cached) in [(1, 100, 40), (2, 80, 20)] {
+            chat.push_indexed_user_message("prompt".into(), index)
+                .await
+                .unwrap();
+            pc_usage_rewind_sample(&chat, input, cached).await;
+        }
+        let before = serde_json::to_value(chat.usage_snapshot().await.unwrap()).unwrap();
+        let path = chat.path();
+        std::fs::write(chat::rewind::rewind_points_path(&path), b"").unwrap();
+        let report = run_rewind(&ctx, Some(2), &CancellationToken::new()).await;
+        assert_eq!(report.target, Some(2), "{report:?}");
+        assert_eq!(chat.cache_lineage().await.unwrap(), lineage);
+        let rewound = chat.usage_snapshot().await.unwrap();
+        assert_eq!(rewound.authoritative_total, None);
+        chat.shutdown_history().await.unwrap();
+
+        let reopened = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(reopened.cache_lineage().await.unwrap(), lineage);
+        assert_eq!(reopened.usage_snapshot().await.unwrap(), rewound);
+        let after = serde_json::to_value(rewound).unwrap();
+        assert_eq!(after["total_input_tokens"], 180);
+        assert_eq!(after["total_cached_input_tokens"], 60);
+        assert!(after["last_input_tokens"].is_null());
+        assert!(after["last_cached_input_tokens"].is_null());
+        assert_eq!(before["last_input_tokens"], 80);
+        assert_eq!(before["last_cached_input_tokens"], 20);
+
+        reopened
+            .push_item(ConversationItem::user("next"))
+            .await
+            .unwrap();
+        pc_usage_rewind_sample(&reopened, 30, 5).await;
+        reopened.shutdown_history().await.unwrap();
+        let reopened = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+        let after = serde_json::to_value(reopened.usage_snapshot().await.unwrap()).unwrap();
+        assert_eq!(after["total_input_tokens"], 210);
+        assert_eq!(after["total_cached_input_tokens"], 65);
+        assert_eq!(after["last_input_tokens"], 30);
+        assert_eq!(after["last_cached_input_tokens"], 5);
+    }
+
     #[tokio::test]
     async fn rollback_preserves_proof_only_after_the_original_history_is_confirmed() {
         for break_rollback in [false, true] {
@@ -405,11 +483,7 @@ mod tests {
             std::fs::write(chat::rewind::rewind_points_path(&chat.path()), b"").unwrap();
             let txn_id = uuid::Uuid::now_v7().to_string();
             let guard = chat
-                .prepare_rewind(
-                    cut.clone(),
-                    TokenLedger::reseeded_for_items(&cut),
-                    txn_id.clone(),
-                )
+                .prepare_rewind(cut.clone(), txn_id.clone())
                 .await
                 .unwrap();
             let txn = prepare_rewind_transaction(

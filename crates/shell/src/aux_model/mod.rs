@@ -35,6 +35,8 @@ pub enum AuxModelRole {
     ApprovalClassify,
 }
 
+// Keep the owned public route payload for configuration and existing callers.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum SmallModelRoute {
     Unconfigured,
@@ -122,6 +124,17 @@ impl SamplerAuxClient {
     }
 }
 
+fn stamp_aux_cache(request: &mut ConversationRequest, backend: ApiBackend, enabled: bool) {
+    request.prompt_cache_key = None;
+    request.prompt_cache_session_id = None;
+    request.prompt_cache_options = Some(protocol::PromptCacheWireOptions {
+        enabled,
+        send_prompt_cache_key: false,
+        apply_messages_cache_control: enabled && backend == ApiBackend::Messages,
+        openai_breakpoints: None,
+    });
+}
+
 #[async_trait]
 impl AuxLlmClient for SamplerAuxClient {
     async fn complete(
@@ -178,6 +191,11 @@ impl AuxLlmClient for SamplerAuxClient {
                 return Err(AuxLlmError::Timeout);
             }
 
+            stamp_aux_cache(
+                &mut request,
+                permit.replay_scope().backend,
+                permit.prompt_cache_policy().enabled,
+            );
             let mut builder = RequestBuilder::adopt(request, self.content_budget.as_ref())
                 .map_err(|err| AuxLlmError::RequestFailed(err.to_string()))?;
             builder
@@ -239,8 +257,24 @@ impl AuxLlmClient for UnavailableAuxClient {
     }
 }
 
+/// Shared by one root and its native descendants. Before the first refresh,
+/// each endpoint already carries the effective policy from its startup source.
+#[derive(Clone, Default)]
+pub(crate) struct RootPromptCacheSwitch(Arc<std::sync::Mutex<Option<bool>>>);
+
+impl RootPromptCacheSwitch {
+    pub(crate) fn current(&self) -> Option<bool> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn publish(&self, enabled: bool) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(enabled);
+    }
+}
+
 #[derive(Clone)]
 pub struct AuxModelRouter {
+    pub(crate) root_cache_switch: RootPromptCacheSwitch,
     small_model: Arc<std::sync::RwLock<SmallModelRoute>>,
     main_route: MainRouteReader,
     live_slot: Option<Arc<std::sync::Mutex<RouteSnapshot>>>,
@@ -261,6 +295,7 @@ impl AuxModelRouter {
         client: Arc<dyn AuxLlmClient>,
     ) -> Self {
         Self {
+            root_cache_switch: RootPromptCacheSwitch::default(),
             small_model: Arc::new(std::sync::RwLock::new(small_model)),
             main_route,
             live_slot: None,
@@ -321,6 +356,8 @@ impl AuxModelRouter {
                 model_discovery: false,
                 models_url: None,
                 models_inherit_request_config: false,
+                prompt_cache: Default::default(),
+                prompt_cache_overrides: Default::default(),
                 include_stream_options: false,
                 accepts_images: false,
                 parallel_tool_calls: None,
@@ -469,8 +506,23 @@ impl AuxModelRouter {
                 route.route_name
             )));
         }
+        // Bind the gate when this call starts. A classifier may have selected
+        // its route earlier. Guarded calls take their policy from their permit.
+        let mut gated;
+        let route = if let Some(global) = self.root_cache_switch.current() {
+            gated = route.clone();
+            gated.endpoint.apply_prompt_cache_switch(global);
+            &gated
+        } else {
+            route
+        };
         let scope = provider_scope_for_route(route);
         let mut request = ConversationRequest::new(scope, items, Vec::new());
+        stamp_aux_cache(
+            &mut request,
+            route.endpoint.api_backend,
+            route.endpoint.prompt_cache.enabled,
+        );
         let mut effective_options = options.clone();
         apply_options_to_request(route, &mut request, &effective_options);
         let reasoning_active = matches!(

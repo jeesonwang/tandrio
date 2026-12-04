@@ -77,5 +77,6 @@ arboard = { version = "=3.5.0", features = ["wayland-data-control"] }
 image = { workspace = true }
 
 [dev-dependencies]
+wiremock.workspace = true
 sampler = { path = "../sampler", features = ["test-util"] }
 tempfile = { workspace = true }

@@ -14,6 +14,7 @@ mod compact_policy;
 mod event_identity;
 mod events;
 mod processing;
+pub(crate) mod prompt_cache;
 pub use processing::{
     ChildCompletionAdmission, EventPresentation, EventProcessingAdmission, EventProcessingEstimate,
     EventRetainedOwner, PresentationAssociation, PresentationSource,
@@ -66,10 +67,11 @@ pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
 pub(crate) use events::{event_payload_bytes, WeakSessionEventSender};
 pub use events::{
-    session_event_channel, AgentEventCorrelation, CompactionSummaryOp, CompactionTerminal,
-    EventDeliveryPolicy, EventWriteToken, OutputBarrierReceipt, QueuedKind, QueuedPromptView,
-    RouteUsageOrigin, SessionEvent, SessionEventReceiver, SessionEventSender, SessionOperation,
-    SessionSendError, StopCause, SubagentWriteReceipt, SubagentWriteStatus, SubscribeError,
+    session_event_channel, AgentEventCorrelation, CacheUsageSnapshot, CompactionSummaryOp,
+    CompactionTerminal, EventDeliveryPolicy, EventWriteToken, OutputBarrierReceipt, QueuedKind,
+    QueuedPromptView, RouteUsageOrigin, SessionEvent, SessionEventReceiver, SessionEventSender,
+    SessionOperation, SessionSendError, StopCause, SubagentWriteReceipt, SubagentWriteStatus,
+    SubscribeError,
 };
 pub use handle::DeleteError;
 pub(crate) use handle::SessionRef;
@@ -507,6 +509,7 @@ const MAX_FORK_SURFACE_ENTRIES: usize = 128;
 /// sees the same wire surface and role catalog snapshot that triggered the call.
 #[derive(Clone, Debug)]
 pub struct CapturedRequestContext {
+    pub(crate) cache_policy: prompt_cache::ForkCachePolicy,
     pub surface: Arc<crate::subagents::ForkRequestSurface>,
     pub role_catalog: Arc<agent::RoleCatalog>,
 }
@@ -756,7 +759,7 @@ impl TurnCtx {
             context_window,
             max_completion_tokens: self.sampler.max_completion_tokens(),
         };
-        let usage = SessionEvent::Usage { used_tokens: used };
+        let usage = CacheUsageSnapshot::from(&ledger).event(used);
         if route_committed {
             let _ = self.events.send_route_reserved(
                 window,

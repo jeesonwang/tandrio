@@ -489,6 +489,8 @@ fn sampler_config() -> sampler::SamplerConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: true,
         parallel_tool_calls: None,
@@ -753,6 +755,8 @@ async fn child_of(parent: &shell::SessionHandle, cwd: &Path) -> shell::SessionHa
 fn child_spawn_req(config: ChildSessionConfig) -> SpawnRequest {
     let cwd = config.cwd.clone();
     SpawnRequest {
+        parent_cache_lineage: Default::default(),
+        parent_cache_seed: None,
         parent_config: config,
         parent_origins: Default::default(),
         parent_items: Vec::new(),
@@ -781,6 +785,7 @@ fn child_spawn_req(config: ChildSessionConfig) -> SpawnRequest {
 
 fn child_reload_req(config: ChildSessionConfig, session_path: PathBuf) -> ReloadRequest {
     ReloadRequest {
+        pending_task_cache_key: None,
         config,
         origins: Default::default(),
         session_path,
@@ -816,6 +821,8 @@ fn child_config(cwd: PathBuf) -> ChildSessionConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: false,
     };

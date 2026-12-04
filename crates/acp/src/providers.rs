@@ -27,22 +27,16 @@ impl ProviderOverlay {
         url: &str,
         headers: Vec<(String, String)>,
     ) -> Result<(), AuthError> {
-        valid_id(id)?;
-        api.parse::<protocol::ApiBackend>()
-            .map_err(|_| AuthError::InvalidConfiguration)?;
-        sampler::validate_http_url(url).map_err(|_| AuthError::InvalidConfiguration)?;
-        let headers = normalize_headers(headers)?;
-        let value = ProviderEndpointOverride {
-            api_type: api.into(),
-            base_url: url.into(),
-            headers: SecretHeaders::from_pairs(headers),
-        };
+        let value = prepare_overlay(id, api, url, headers)?;
+        self.replace_prepared(id, value);
+        Ok(())
+    }
+    pub(crate) fn replace_prepared(&self, id: &str, value: ProviderEndpointOverride) {
         self.catalog.update(|state| {
             state.overrides.insert(id.into(), value);
             state.models.remove(id);
             state.disabled.remove(id);
         });
-        Ok(())
     }
     pub fn disable(&self, id: &str) -> Result<(), AuthError> {
         valid_id(id)?;
@@ -100,23 +94,35 @@ fn normalize_headers(headers: Vec<(String, String)>) -> Result<Vec<(String, Stri
     Ok(seen.into_values().collect())
 }
 
-pub(crate) fn measure_overlay(
+pub(crate) fn prepare_overlay(
     id: &str,
     api: &str,
     url: &str,
     headers: Vec<(String, String)>,
-) -> Result<usize, AuthError> {
+) -> Result<ProviderEndpointOverride, AuthError> {
     valid_id(id)?;
     api.parse::<protocol::ApiBackend>()
         .map_err(|_| AuthError::InvalidConfiguration)?;
     sampler::validate_http_url(url).map_err(|_| AuthError::InvalidConfiguration)?;
     let headers = normalize_headers(headers)?;
-    Ok(id.len().saturating_add(url.len()).saturating_add(
-        headers
-            .iter()
-            .map(|(name, value)| name.len() + value.len())
-            .sum(),
-    ))
+    Ok(ProviderEndpointOverride {
+        api_type: api.into(),
+        base_url: url.into(),
+        headers: SecretHeaders::from_pairs(headers),
+    })
+}
+
+pub(crate) fn overlay_bytes(id: &str, overlay: &ProviderEndpointOverride) -> usize {
+    id.len()
+        .saturating_add(overlay.base_url.len())
+        .saturating_add(
+            overlay
+                .headers
+                .pairs()
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum(),
+        )
 }
 
 pub(crate) fn valid_id(id: &str) -> Result<(), AuthError> {

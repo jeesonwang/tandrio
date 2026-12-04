@@ -55,6 +55,8 @@ fn sampler_config() -> sampler::SamplerConfig {
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         include_stream_options: true,
         accepts_images: true,
         parallel_tool_calls: None,
@@ -86,6 +88,8 @@ fn route_snapshot() -> RouteSnapshot {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
         },
@@ -145,6 +149,7 @@ fn completed_with_usage(text: &str, input_tokens: u64, output_tokens: u64) -> Sc
         output_tokens: Some(output_tokens),
         total_tokens: Some(input_tokens + output_tokens),
         cached_input_tokens: None,
+        cache_creation_input_tokens: None,
         reasoning_tokens: None,
         completeness: UsageCompleteness::Complete,
     });
@@ -761,7 +766,7 @@ async fn reload_command_reloads_agents_md_skills_and_roles_together_while_keepin
                     saw_commands = true;
                 }
             }
-            SessionEvent::Usage { used_tokens } => {
+            SessionEvent::Usage { used_tokens, .. } => {
                 saw_usage = Some(used_tokens);
             }
             _ => {}

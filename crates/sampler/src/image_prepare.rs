@@ -485,6 +485,8 @@ mod tests {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
             generation: 0,
@@ -692,9 +694,14 @@ mod tests {
         ]);
         let prepared = prepare_images(&request).unwrap();
         assert_eq!(user_image_count(&request), 2);
-        let error =
-            crate::actor::encode_prepared_body(ApiBackend::ChatCompletions, &prepared, 1024, true)
-                .unwrap_err();
+        let error = crate::actor::encode_prepared_body(
+            ApiBackend::ChatCompletions,
+            &prepared,
+            1024,
+            true,
+            true,
+        )
+        .unwrap_err();
         assert_eq!(error.to_string(), "image request is too large");
     }
 
@@ -725,9 +732,14 @@ mod tests {
                 "could not place the plain body under the cap"
             );
         };
-        let error =
-            crate::actor::encode_prepared_body(ApiBackend::ChatCompletions, &prepared, 1024, true)
-                .unwrap_err();
+        let error = crate::actor::encode_prepared_body(
+            ApiBackend::ChatCompletions,
+            &prepared,
+            1024,
+            true,
+            true,
+        )
+        .unwrap_err();
         assert_eq!(error.to_string(), "image request is too large");
     }
 

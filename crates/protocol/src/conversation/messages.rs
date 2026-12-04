@@ -19,6 +19,15 @@ pub fn encode_messages_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
 ) -> Result<Value, ProviderStateError> {
+    encode_messages_with_cache_control(req, max_completion_tokens, true)
+}
+
+/// An endpoint that rejected cache controls can omit them before budget accounting.
+pub fn encode_messages_with_cache_control(
+    req: &ConversationRequest,
+    max_completion_tokens: Option<u32>,
+    allow_cache_control: bool,
+) -> Result<Value, ProviderStateError> {
     let normalized = super::normalize_notices(&req.items)?;
     let items = normalized.as_ref();
     let tool_ids = MessagesToolIdMap::from_items(items);
@@ -174,7 +183,13 @@ pub fn encode_messages_with_options(
             body["temperature"] = json!(temperature.as_f32());
         }
     }
-    apply_cache_control(&mut body);
+    if allow_cache_control
+        && req
+            .prompt_cache_options
+            .is_none_or(|options| options.enabled && options.apply_messages_cache_control)
+    {
+        apply_cache_control(&mut body);
+    }
     super::charge_encoded_value(&body)?;
     Ok(body)
 }

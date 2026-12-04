@@ -895,9 +895,7 @@ fn running_tool_animation_keeps_header_context_visible() {
         Path::new("/Users/wjs/work/ossp/tandrio"),
     );
     v.set_context_window(256_000);
-    v.apply_event(&SessionEvent::Usage {
-        used_tokens: 12_000,
-    });
+    v.apply_event(&shell::CacheUsageSnapshot::default().event(12_000));
     v.apply_event(&SessionEvent::ToolStarted {
         call_id: "c1".into(),
         name: "bash".into(),

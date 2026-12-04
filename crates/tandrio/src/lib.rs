@@ -194,6 +194,8 @@ pub(crate) fn route_snapshot_for_model(
             model_discovery: provider.model_discovery,
             models_url: provider.models_url.clone(),
             models_inherit_request_config: provider.models_inherit_request_config,
+            prompt_cache: model.prompt_cache.clone(),
+            prompt_cache_overrides: model.prompt_cache_overrides.clone(),
             include_stream_options: provider.include_stream_options,
             accepts_images: model.accepts_images,
         },
@@ -279,6 +281,8 @@ fn catalog_route_snapshot(
             model_discovery: provider.model_discovery,
             models_url: provider.models_url.clone(),
             models_inherit_request_config: provider.models_inherit_request_config,
+            prompt_cache: model.prompt_cache.clone(),
+            prompt_cache_overrides: model.prompt_cache_overrides.clone(),
             include_stream_options: provider.include_stream_options,
             accepts_images,
         },
@@ -310,6 +314,8 @@ fn startup_route_from_config(cfg: &AppConfig) -> RouteSnapshot {
             model_discovery: cfg.model_discovery,
             models_url: cfg.models_url.clone(),
             models_inherit_request_config: cfg.models_inherit_request_config,
+            prompt_cache: cfg.prompt_cache.clone(),
+            prompt_cache_overrides: cfg.prompt_cache_overrides.clone(),
             include_stream_options: cfg.include_stream_options,
             accepts_images: cfg.accepts_images,
         },
@@ -331,6 +337,20 @@ fn print_mcp_diagnostics(diagnostics: &[ConfigDiagnostic]) {
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
 pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
+    run_with_tracing(cli, env, home, false).await
+}
+
+/// Run the standalone binary with opt-in stderr diagnostics.
+pub async fn run_standalone(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
+    run_with_tracing(cli, env, home, true).await
+}
+
+async fn run_with_tracing(
+    cli: Cli,
+    env: EnvSnapshot,
+    home: Option<PathBuf>,
+    standalone: bool,
+) -> i32 {
     if let Some(message) = permission_conflict(&cli) {
         eprintln!("{message}");
         return 2;
@@ -355,6 +375,9 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
             return 2;
         }
     };
+    if standalone {
+        acp_factory::install_cache_tracing(&cfg);
+    }
     print_mcp_diagnostics(&cfg.mcp_diagnostics);
 
     let cwd = match std::env::current_dir() {
@@ -423,6 +446,8 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         model_discovery: cfg.model_discovery,
         models_url: cfg.models_url,
         models_inherit_request_config: cfg.models_inherit_request_config,
+        prompt_cache: cfg.prompt_cache.clone(),
+        prompt_cache_overrides: cfg.prompt_cache_overrides.clone(),
         include_stream_options: cfg.include_stream_options,
         accepts_images: cfg.accepts_images,
         generation: 0,

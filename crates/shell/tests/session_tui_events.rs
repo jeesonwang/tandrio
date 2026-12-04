@@ -97,7 +97,7 @@ async fn turn_end_emits_usage_before_turn_ended() {
     let mut usage_before_end = false;
     while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
         match event {
-            SessionEvent::Usage { used_tokens } => {
+            SessionEvent::Usage { used_tokens, .. } => {
                 assert!(used_tokens > 0);
                 saw_usage = true;
             }
@@ -230,13 +230,33 @@ async fn rewind_success_emits_usage() {
 }
 
 #[tokio::test]
-async fn resume_emits_usage_from_sidecar_without_a_new_turn() {
+async fn pc_observe_resume_emits_usage_from_sidecar_without_a_new_turn() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");
     let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
         .await
         .unwrap();
     chat.push_user_message("remember me".into()).await.unwrap();
+    for (input, cached) in [(300, 75), (100, 25)] {
+        let anchor = chat::RequestAnchor {
+            item_count: chat.items().await.unwrap().len() as u64,
+            history_epoch: chat.history_epoch().await.unwrap(),
+            notice_seq: 0,
+        };
+        chat.commit_sample(
+            anchor,
+            vec![protocol::ConversationItem::assistant("response", vec![])],
+            TokenUsage {
+                input_tokens: Some(input),
+                cached_input_tokens: Some(cached),
+                completeness: UsageCompleteness::Partial,
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .unwrap();
+    }
     chat.record_usage(Some(complete_usage(4_200)))
         .await
         .unwrap();
@@ -247,14 +267,22 @@ async fn resume_emits_usage_from_sidecar_without_a_new_turn() {
     let mut ev = handle.subscribe().unwrap();
     let mut saw = None;
     while let Ok(Some(event)) = timeout(Duration::from_secs(2), ev.recv()).await {
-        if let SessionEvent::Usage { used_tokens } = event {
-            saw = Some(used_tokens);
+        if let Some(usage) = event.usage() {
+            saw = Some(usage);
             break;
         }
     }
     assert_eq!(
         saw,
-        Some(4_200),
+        Some((
+            4_200,
+            shell::CacheUsageSnapshot {
+                last_input_tokens: Some(100),
+                last_cached_input_tokens: Some(25),
+                total_input_tokens: 400,
+                total_cached_input_tokens: 100
+            }
+        )),
         "resume must emit restored sidecar usage before any new turn"
     );
 }

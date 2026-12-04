@@ -24,6 +24,12 @@ use shell::{
     SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 
+mod prompt_cache;
+use prompt_cache::merge_cache_overrides;
+pub(crate) use prompt_cache::resolve_catalog_cache;
+pub(crate) use prompt_cache::{resolve_prompt_cache, route_cache_diagnostic};
+use protocol::{PromptCacheOverrides, PromptCachePolicy};
+
 use crate::cli::Cli;
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -32,6 +38,8 @@ const ENDPOINT_OVERRIDE_NOTICE: &str = "endpoint override applies to provider de
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    pub prompt_cache: PromptCachePolicy,
+    pub prompt_cache_overrides: PromptCacheOverrides,
     pub api: ApiBackend,
     pub auth: AuthScheme,
     pub base_url: String,
@@ -82,7 +90,9 @@ pub struct AppConfig {
 
 impl PartialEq for AppConfig {
     fn eq(&self, other: &Self) -> bool {
-        self.api == other.api
+        self.prompt_cache == other.prompt_cache
+            && self.prompt_cache_overrides == other.prompt_cache_overrides
+            && self.api == other.api
             && self.auth == other.auth
             && self.base_url == other.base_url
             && self.api_key == other.api_key
@@ -273,6 +283,8 @@ pub struct ModelCatalogLoad {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCapabilities {
+    pub prompt_cache: PromptCachePolicy,
+    pub prompt_cache_overrides: PromptCacheOverrides,
     pub id: String,
     pub name: String,
     pub context_window: Option<u64>,
@@ -286,6 +298,7 @@ pub struct ModelCapabilities {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderDefinition {
+    pub prompt_cache_overrides: PromptCacheOverrides,
     pub route_name: String,
     pub api: ApiBackend,
     pub base_url: String,
@@ -302,6 +315,7 @@ pub struct ProviderDefinition {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCatalog {
+    pub prompt_cache_enabled: bool,
     pub providers: Vec<ProviderDefinition>,
     pub warnings: Vec<String>,
     pub default_thinking_level: ThinkingLevel,
@@ -442,6 +456,8 @@ impl EnvSnapshot {
 
 #[derive(Default, Deserialize)]
 struct FileConfig {
+    #[serde(flatten)]
+    cache: PromptCacheOverrides,
     api: Option<String>,
     auth_scheme: Option<String>,
     base_url: Option<String>,
@@ -545,6 +561,8 @@ struct SubagentRoleFileConfig {
 
 #[derive(Clone, Default, Deserialize)]
 struct ModelFileEntry {
+    #[serde(flatten)]
+    cache: PromptCacheOverrides,
     #[serde(default)]
     id: String,
     name: Option<String>,
@@ -561,6 +579,8 @@ struct ModelFileEntry {
 
 #[derive(Default, Deserialize)]
 struct ProviderFile {
+    #[serde(flatten)]
+    cache: PromptCacheOverrides,
     #[serde(default)]
     id: String,
     api: Option<String>,
@@ -583,7 +603,9 @@ struct ProviderFile {
 }
 
 #[derive(Default, Deserialize)]
-struct CatalogFile {
+pub(crate) struct CatalogFile {
+    #[serde(flatten)]
+    cache: PromptCacheOverrides,
     api: Option<String>,
     auth_scheme: Option<String>,
     base_url: Option<String>,
@@ -1139,7 +1161,7 @@ fn model_catalog_from_file(
     Ok(ModelCatalogLoad { entries, warnings })
 }
 
-const CONNECTION_KEYS: &[&str] = &[
+pub(crate) const CONNECTION_KEYS: &[&str] = &[
     "api",
     "base_url",
     "api_key",
@@ -1174,12 +1196,14 @@ pub fn load_provider_catalog(
     file_text: Option<&str>,
     implicit_model_id: &str,
 ) -> Result<ProviderCatalog, ConfigError> {
-    load_provider_catalog_with_key(
+    let mut catalog = load_provider_catalog_with_key(
         file_text,
         implicit_model_id,
         env_nonempty("TANDRIO_API_KEY"),
         CredentialPolicy::RequireCredentials,
-    )
+    )?;
+    resolve_catalog_cache(&mut catalog);
+    Ok(catalog)
 }
 
 /// Catalog a `/model` reload installs. Startup endpoint overrides stay on
@@ -1189,7 +1213,13 @@ pub fn load_process_catalog(
     cli: &Cli,
     env: &EnvSnapshot,
 ) -> Result<ProviderCatalog, ConfigError> {
-    load_process_catalog_with_policy(file_text, cli, env, CredentialPolicy::RequireCredentials)
+    load_process_catalog_with_policy(
+        file_text,
+        cli,
+        env,
+        CredentialPolicy::RequireCredentials,
+        None,
+    )
 }
 
 pub(crate) fn load_process_catalog_with_policy(
@@ -1197,6 +1227,7 @@ pub(crate) fn load_process_catalog_with_policy(
     cli: &Cli,
     env: &EnvSnapshot,
     policy: CredentialPolicy,
+    selected_provider: Option<&str>,
 ) -> Result<ProviderCatalog, ConfigError> {
     let doc = match file_text {
         Some(text) => Some(
@@ -1243,6 +1274,15 @@ pub(crate) fn load_process_catalog_with_policy(
         &implicit_model_id,
         policy,
     )?;
+    let rejected = resolve_catalog_cache(&mut catalog);
+    if let Some(selected) = selected_provider {
+        if let Some((_, error)) = rejected
+            .into_iter()
+            .find(|((provider, _), _)| provider == selected)
+        {
+            return Err(error);
+        }
+    }
     if catalog.providers.is_empty() {
         return Err(empty_catalog_error(&catalog.warnings));
     }
@@ -1293,6 +1333,44 @@ fn catalog_file_lenient(text: &str) -> Result<(CatalogFile, Vec<String>), Config
     file.models = model_entries(models, "", &mut warnings);
     file.providers = provider_entries(providers, &mut warnings);
     Ok((file, warnings))
+}
+
+/// Local source values for verified child recovery and ACP-discovered models.
+pub(crate) fn cache_source(text: Option<&str>) -> Result<CatalogFile, ConfigError> {
+    match text {
+        Some(text) => catalog_file_lenient(text).map(|(source, _)| source),
+        None => Ok(CatalogFile::default()),
+    }
+}
+
+impl CatalogFile {
+    pub(crate) fn cache_enabled(&self) -> bool {
+        self.cache.prompt_cache.unwrap_or(true)
+    }
+
+    pub(crate) fn local(&self, provider_id: &str, model_id: &str) -> PromptCacheOverrides {
+        let (provider, models) = if provider_id == "default" {
+            (
+                PromptCacheOverrides {
+                    prompt_cache: None,
+                    ..self.cache.clone()
+                },
+                &self.models,
+            )
+        } else if let Some(provider) = self.providers.iter().find(|p| p.id == provider_id) {
+            (provider.cache.clone(), &provider.models)
+        } else {
+            return PromptCacheOverrides::default();
+        };
+        match models
+            .iter()
+            .rev()
+            .find(|model| model.id.trim() == model_id)
+        {
+            Some(model) => merge_cache_overrides(&provider, &model.cache),
+            None => provider,
+        }
+    }
 }
 
 fn strip_bad_number(
@@ -1409,10 +1487,15 @@ fn assemble_catalog(
     let mut warnings = Vec::new();
     let default_thinking_level =
         parse_default_thinking_level(file.default_thinking_level.as_ref(), &mut warnings);
+    let global_cache = file.cache.prompt_cache.unwrap_or(true);
     let mut providers = Vec::new();
     if synthesize_default {
         let parts = ProviderParts {
             route_name: "default".to_string(),
+            cache: PromptCacheOverrides {
+                prompt_cache: None,
+                ..file.cache
+            },
             implicit: true,
             api: file.api,
             base_url: file.base_url,
@@ -1446,6 +1529,7 @@ fn assemble_catalog(
         let route_name = provider.id;
         let parts = ProviderParts {
             route_name,
+            cache: provider.cache,
             implicit: false,
             api: provider.api,
             base_url: provider.base_url,
@@ -1468,6 +1552,7 @@ fn assemble_catalog(
         }
     }
     ProviderCatalog {
+        prompt_cache_enabled: global_cache,
         providers,
         warnings,
         default_thinking_level,
@@ -1498,6 +1583,7 @@ pub(crate) fn resolved_model_windows(
 }
 
 struct ProviderParts {
+    cache: PromptCacheOverrides,
     route_name: String,
     implicit: bool,
     api: Option<String>,
@@ -1642,6 +1728,7 @@ fn assemble_provider(
         return None;
     }
     Some(ProviderDefinition {
+        prompt_cache_overrides: parts.cache,
         route_name,
         api,
         base_url,
@@ -1704,6 +1791,8 @@ fn parse_provider_models(
 
 fn synthetic_model(implicit_model_id: &str) -> ModelCapabilities {
     ModelCapabilities {
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
         id: implicit_model_id.to_string(),
         name: implicit_model_id.to_string(),
         context_window: None,
@@ -1740,6 +1829,8 @@ fn model_from_entry(
         }
         thinking_map.clear();
         return Some(ModelCapabilities {
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: model.cache,
             id,
             name,
             context_window: model.context_window,
@@ -1758,6 +1849,8 @@ fn model_from_entry(
     let startup_thinking =
         startup_thinking(model.thinking_level.as_deref(), &thinking_map, warnings);
     Some(ModelCapabilities {
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: model.cache,
         id,
         name,
         context_window: model.context_window,
@@ -2633,6 +2726,7 @@ fn top_level_text(doc: &toml_edit::DocumentMut, key: &str) -> Option<String> {
 
 fn file_config_from_catalog(file: &CatalogFile) -> FileConfig {
     FileConfig {
+        cache: file.cache.clone(),
         api: file.api.clone(),
         auth_scheme: file.auth_scheme.clone(),
         base_url: file.base_url.clone(),
@@ -2764,6 +2858,10 @@ fn rebuild_legacy_default(
 ) -> Result<(), ConfigError> {
     let parts = ProviderParts {
         route_name: "default".to_string(),
+        cache: PromptCacheOverrides {
+            prompt_cache: None,
+            ..file.cache.clone()
+        },
         implicit: true,
         api: Some(legacy.api.as_str().to_string()),
         base_url: Some(legacy.base_url.clone()),
@@ -2866,6 +2964,10 @@ fn apply_provider_endpoint_overrides(
     };
     let parts = ProviderParts {
         route_name: "default".to_string(),
+        cache: PromptCacheOverrides {
+            prompt_cache: None,
+            ..file.cache.clone()
+        },
         implicit: true,
         api,
         base_url: base_override.or_else(|| file.base_url.clone()),
@@ -2970,19 +3072,65 @@ pub(crate) fn load_config_with_dir_with_policy(
         return Err(empty_catalog_error(&catalog.warnings));
     }
 
-    let selection = resolve_startup(
-        &catalog,
-        cli,
-        env,
-        &file,
-        &configured_ids,
-        &implicit_model_id,
-    )?;
+    // Preserve an explicitly selected invalid model's error. Otherwise the
+    // implicit provider would re-synthesize the same id after catalog pruning.
+    let selection = |catalog: &ProviderCatalog| {
+        resolve_startup(
+            catalog,
+            cli,
+            env,
+            &file,
+            &configured_ids,
+            &implicit_model_id,
+        )
+    };
+    let original = selection(&catalog).ok().map(|s| (s.route_name, s.model.id));
+    let mut rejected = resolve_catalog_cache(&mut catalog);
+    if let Some(error) = original.and_then(|key| rejected.remove(&key)) {
+        return Err(error);
+    }
+    if catalog.providers.is_empty() {
+        return Err(empty_catalog_error(&catalog.warnings));
+    }
+    let mut selection = selection(&catalog)?;
     let provider = catalog
         .providers
         .iter()
-        .find(|provider| provider.route_name == selection.route_name)
+        .find(|p| p.route_name == selection.route_name)
         .ok_or_else(|| ConfigError::UnknownModel(selection.route_name.clone()))?;
+    if !provider
+        .models
+        .iter()
+        .any(|model| model.id == selection.model.id)
+    {
+        // An unlisted startup model on the implicit provider inherits its local
+        // preferences. Every listed model was already resolved above.
+        selection.model.prompt_cache_overrides = provider.prompt_cache_overrides.clone();
+        let mut warnings = Vec::new();
+        selection.model.prompt_cache = resolve_prompt_cache(
+            catalog.prompt_cache_enabled,
+            &selection.model.prompt_cache_overrides,
+            provider.api,
+            &provider.base_url,
+            &selection.model.id,
+            &mut warnings,
+        )?;
+        catalog.warnings.extend(warnings.iter().map(|warning| {
+            route_cache_diagnostic(
+                &sampler::EndpointRedactor::from_endpoint_parts(
+                    provider.api_key.as_deref(),
+                    &provider.headers,
+                    &provider.query_params,
+                    &provider.base_url,
+                    provider.api,
+                    provider.models_url.as_deref(),
+                ),
+                &selection.route_name,
+                &selection.model.id,
+                warning,
+            )
+        }));
+    }
     let windows = startup_windows(
         cli,
         env,
@@ -3030,6 +3178,8 @@ pub(crate) fn load_config_with_dir_with_policy(
     let subagent_origins = ephemeral_origins(&catalog, &mcp_servers);
 
     Ok(AppConfig {
+        prompt_cache: selection.model.prompt_cache,
+        prompt_cache_overrides: selection.model.prompt_cache_overrides,
         api,
         auth,
         base_url,
@@ -5383,6 +5533,7 @@ thinking_level_map = { max = "max" }
 
     fn token_catalog(providers: Vec<ProviderDefinition>) -> ProviderCatalog {
         ProviderCatalog {
+            prompt_cache_enabled: true,
             providers,
             warnings: Vec::new(),
             default_thinking_level: ThinkingLevel::Medium,
@@ -5393,6 +5544,7 @@ thinking_level_map = { max = "max" }
 
     fn token_provider(route: &str, model_ids: &[&str]) -> ProviderDefinition {
         ProviderDefinition {
+            prompt_cache_overrides: Default::default(),
             route_name: route.to_string(),
             api: ApiBackend::ChatCompletions,
             base_url: format!("https://{route}.example/v1"),

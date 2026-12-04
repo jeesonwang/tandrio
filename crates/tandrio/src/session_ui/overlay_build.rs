@@ -127,6 +127,8 @@ pub(crate) fn status_overlay_from(
     base_url: &str,
     follow_up: FollowUpBehavior,
     small_model: &str,
+    cache_enabled: bool,
+    cache_usage: shell::CacheUsageSnapshot,
 ) -> Vec<(String, String)> {
     let used = used_tokens
         .map(fmt_tokens)
@@ -152,7 +154,37 @@ pub(crate) fn status_overlay_from(
         ("cwd".into(), shorten_cwd(cwd, home)),
         ("endpoint".into(), status_endpoint(base_url)),
         ("small model".into(), small_model.to_string()),
+        (
+            "cache".into(),
+            format_cache_usage(cache_enabled, cache_usage),
+        ),
     ]
+}
+
+pub(crate) fn format_cache_usage(enabled: bool, usage: shell::CacheUsageSnapshot) -> String {
+    if !enabled {
+        return "off".into();
+    }
+    if usage == shell::CacheUsageSnapshot::default() {
+        return "—".into();
+    }
+    fn ratio(cached: Option<u64>, input: u64) -> String {
+        let count = cached.map(fmt_tokens).unwrap_or_else(|| "—".into());
+        let percent = cached
+            .filter(|_| input > 0)
+            .map(|n| format!("{:.0}%", n as f64 * 100.0 / input as f64))
+            .unwrap_or_else(|| "—".into());
+        format!("{count}/{} ({percent})", fmt_tokens(input))
+    }
+    let last = usage
+        .last_input_tokens
+        .map(|input| ratio(usage.last_cached_input_tokens, input))
+        .unwrap_or_else(|| "—".into());
+    let total = ratio(
+        Some(usage.total_cached_input_tokens),
+        usage.total_input_tokens,
+    );
+    format!("last {last} · total {total}")
 }
 
 pub(crate) fn small_model_status_label(route: &SmallModelRoute) -> String {
@@ -305,6 +337,8 @@ pub(crate) fn handle_status_command(
         &snapshot.base_url,
         follow_up,
         &small_model,
+        snapshot.prompt_cache_enabled,
+        snapshot.cache_usage,
     );
     if view.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: lines.clone(),
@@ -317,8 +351,10 @@ pub(crate) fn handle_status_command(
 }
 
 pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
-    ProviderCatalog {
+    let mut catalog = ProviderCatalog {
+        prompt_cache_enabled: true,
         providers: vec![ProviderDefinition {
+            prompt_cache_overrides: Default::default(),
             route_name: "default".into(),
             api: ApiBackend::ChatCompletions,
             base_url: DEFAULT_BASE_URL.into(),
@@ -331,6 +367,8 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
             models_inherit_request_config: false,
             include_stream_options: true,
             models: vec![ModelCapabilities {
+                prompt_cache: Default::default(),
+                prompt_cache_overrides: Default::default(),
                 id: current_model.to_string(),
                 name: current_model.to_string(),
                 context_window: None,
@@ -346,7 +384,9 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
         default_thinking_level: ThinkingLevel::Medium,
         implicit_context_window: None,
         implicit_max_completion_tokens: None,
-    }
+    };
+    crate::config::resolve_catalog_cache(&mut catalog);
+    catalog
 }
 
 pub(crate) fn thinking_status_label(
@@ -461,6 +501,7 @@ fn refresh_status_windows(
     status.context_window = route.endpoint.context_window;
     status.max_completion_tokens = route.endpoint.max_completion_tokens;
     status.base_url = route.endpoint.base_url.clone();
+    status.prompt_cache_enabled = route.endpoint.prompt_cache.enabled;
     status.accepts_images = route.endpoint.accepts_images;
 }
 
@@ -495,7 +536,7 @@ pub(crate) fn reload_model_catalog(
     inputs: &ProcessEndpointInputs,
     view: &mut dyn SessionView,
 ) -> bool {
-    reload_model_catalog_with_origins(path, current_model, catalog, inputs, view).is_some()
+    reload_model_catalog_with_origins(path, current_model, catalog, inputs, None, view).is_some()
 }
 
 fn reload_model_catalog_with_origins(
@@ -503,12 +544,51 @@ fn reload_model_catalog_with_origins(
     current_model: &str,
     catalog: &mut ProviderCatalog,
     inputs: &ProcessEndpointInputs,
+    active: Option<&shell::RouteSnapshot>,
     view: &mut dyn SessionView,
 ) -> Option<BTreeMap<String, ProviderOrigin>> {
     let cli = inputs.cli();
     let env = inputs.env();
     let current_only = || {
-        let catalog = current_only_catalog(current_model);
+        // Missing/deleted config keeps the one-model picker, using the running
+        // route's effective endpoint and credentials when one exists.
+        let mut cli = cli.clone();
+        cli.model = Some(current_model.to_owned());
+        let mut fallback = current_only_catalog(current_model);
+        if let Some(route) = active {
+            let e = &route.endpoint;
+            fallback.prompt_cache_enabled = catalog.prompt_cache_enabled;
+            let p = &mut fallback.providers[0];
+            p.route_name = route.route_name.clone();
+            if p.route_name.is_empty() {
+                p.route_name = "default".into();
+            }
+            p.api = e.api_backend;
+            p.base_url.clone_from(&e.base_url);
+            p.api_key.clone_from(&e.api_key);
+            p.auth = e.auth_scheme;
+            p.headers.clone_from(&e.headers);
+            p.query_params.clone_from(&e.query_params);
+            p.model_discovery = e.model_discovery;
+            p.models_url.clone_from(&e.models_url);
+            p.models_inherit_request_config = e.models_inherit_request_config;
+            p.include_stream_options = e.include_stream_options;
+            let m = &mut p.models[0];
+            m.prompt_cache_overrides = e.prompt_cache_overrides.clone();
+            m.prompt_cache = e.prompt_cache.clone();
+            m.accepts_images = e.accepts_images;
+            m.reasoning = route.reasoning;
+            m.startup_thinking = route.startup_thinking;
+            m.thinking_map.clone_from(&route.thinking_map);
+            m.context_window = e.context_window_overridden.then_some(e.context_window);
+            m.max_completion_tokens = e
+                .max_completion_tokens_overridden
+                .then_some(e.max_completion_tokens);
+            m.parallel_tool_calls = route.parallel_tool_calls;
+        } else if let Ok(loaded) = load_process_catalog(None, &cli, &env) {
+            fallback = loaded;
+        }
+        let catalog = fallback;
         let origins = provider_origins_from_catalog(None, None, &catalog, &env, &cli);
         (catalog, origins)
     };
@@ -599,6 +679,7 @@ pub(crate) async fn handle_model_command(
                 &status.model_id,
                 catalog,
                 &inputs,
+                Some(&memory.configuration_for_call(false).chosen),
                 view,
             );
             if let Some(origins) = origins {
@@ -609,14 +690,29 @@ pub(crate) async fn handle_model_command(
                     .replace_routes_with_provider_origins(
                         routes.clone(),
                         default_level,
-                        memory.route_catalog_origins(origins.clone(), None),
+                        memory.route_catalog_origins(
+                            origins.clone(),
+                            None,
+                            Some(catalog.prompt_cache_enabled),
+                        ),
                     )
                     .await
                 {
                     model_notice(view, &format!("failed to update routes: {err}"));
                     return;
                 }
-                memory.set_catalog_with_provider_origins(routes, default_level, origins);
+                memory.set_catalog_with_provider_origins(
+                    routes,
+                    default_level,
+                    origins,
+                    catalog.prompt_cache_enabled,
+                );
+                status.prompt_cache_enabled = memory
+                    .configuration_for_call(false)
+                    .chosen
+                    .endpoint
+                    .prompt_cache
+                    .enabled;
                 if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
                     model_notice(view, "current model missing");
                 }
@@ -767,6 +863,8 @@ fn session_endpoint_changed(
         || live.model_discovery != target.model_discovery
         || live.models_url != target.models_url
         || live.models_inherit_request_config != target.models_inherit_request_config
+        || live.prompt_cache != target.prompt_cache
+        || live.prompt_cache_overrides != target.prompt_cache_overrides
         || live.include_stream_options != target.include_stream_options
         || live.accepts_images != target.accepts_images
         || live.context_window_overridden != target.context_window_overridden

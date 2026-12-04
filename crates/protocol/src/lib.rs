@@ -9,6 +9,7 @@ pub mod delivery;
 pub mod display;
 pub mod error;
 pub mod image;
+mod prompt_cache;
 pub mod thinking;
 pub mod types;
 pub mod workspace;
@@ -22,6 +23,11 @@ pub use delivery::{
 pub use display::*;
 pub use error::*;
 pub use image::*;
+pub use prompt_cache::{
+    normalize_prompt_cache_key, resolve_openai_options, OpenAiPromptCacheOptions,
+    PromptCacheBreakpoint, PromptCacheMode, PromptCacheOverrides, PromptCachePolicy,
+    PromptCacheTtl, PromptCacheWireOptions,
+};
 pub use thinking::*;
 pub use types::*;
 pub use workspace::{ExecutionOwner, WorkspaceError, WorkspaceIdentity};

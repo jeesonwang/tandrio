@@ -70,6 +70,8 @@ pub fn sampler_config_from_route(
         model_discovery: endpoint.model_discovery,
         models_url: endpoint.models_url.clone(),
         models_inherit_request_config: endpoint.models_inherit_request_config,
+        prompt_cache: endpoint.prompt_cache.clone(),
+        prompt_cache_overrides: endpoint.prompt_cache_overrides.clone(),
         include_stream_options: endpoint.include_stream_options,
         accepts_images: endpoint.accepts_images,
         generation: 0,
@@ -95,6 +97,8 @@ pub(crate) fn endpoint_from_sampler(config: &SamplerConfig) -> EndpointUpdate {
         model_discovery: config.model_discovery,
         models_url: config.models_url.clone(),
         models_inherit_request_config: config.models_inherit_request_config,
+        prompt_cache: config.prompt_cache.clone(),
+        prompt_cache_overrides: config.prompt_cache_overrides.clone(),
         include_stream_options: config.include_stream_options,
         accepts_images: config.accepts_images,
     }

@@ -929,6 +929,7 @@ fn collect_protected_skill_roots(roots: &DiscoveryRoots, config: &SkillsConfig) 
 }
 
 fn build_aux_model_router(
+    root_cache_switch: crate::aux_model::RootPromptCacheSwitch,
     small_model: crate::aux_model::SmallModelRoute,
     live_slot: Arc<Mutex<RouteSnapshot>>,
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
@@ -960,6 +961,7 @@ fn build_aux_model_router(
     if let Some(disabled) = disabled_providers {
         router = router.with_disabled_providers(disabled);
     }
+    router.root_cache_switch = root_cache_switch;
     Arc::new(router)
 }
 
@@ -1128,6 +1130,7 @@ fn finish_session(
         }
     };
     let aux_model = build_aux_model_router(
+        Default::default(),
         wiring.small_model,
         aux_live_slot,
         wiring.aux_sampling_access.or(wiring.sampling_access),
@@ -1332,12 +1335,22 @@ pub(crate) async fn build_child_bridge_overrides(
     }))
 }
 
+pub(crate) enum ChildChatStartup {
+    Create {
+        inherited: chat::CacheLineage,
+        candidate: Option<chat::PendingTaskCacheKey>,
+    },
+    Reload {
+        retained: Option<chat::PendingTaskCacheKey>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn load_child_chat(
     config: &mut ChildSessionConfig,
     session_path: PathBuf,
     file_op_lock: FileOpLock,
-    reload: bool,
+    startup: ChildChatStartup,
     agent_path: &str,
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn AgentControl>>,
@@ -1357,6 +1370,7 @@ pub(crate) async fn load_child_chat(
         child_control_slot,
         overrides,
     );
+    let reload = matches!(&startup, ChildChatStartup::Reload { .. });
     if reload {
         *bridge
             .file_read_initialization()
@@ -1390,10 +1404,21 @@ pub(crate) async fn load_child_chat(
         )
         .await?
     };
+    match startup {
+        ChildChatStartup::Create {
+            inherited,
+            candidate,
+        } => chat.init_cache_lineage(inherited, candidate).await?,
+        ChildChatStartup::Reload {
+            retained: Some(slot),
+        } => chat.attach_pending_task_cache_key(slot).await?,
+        ChildChatStartup::Reload { retained: None } => {}
+    }
     Ok(LoadedChildChat { chat, bridge })
 }
 
 pub(crate) struct ChildSessionWiring {
+    pub root_cache_switch: crate::aux_model::RootPromptCacheSwitch,
     pub origins: SubagentOrigins,
     pub changes: Option<Arc<crate::ChangesLedger>>,
     pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
@@ -1552,6 +1577,7 @@ fn finish_child_session_inner(
     };
 
     let aux_model = build_aux_model_router(
+        child_wiring.root_cache_switch,
         child_wiring.small_model,
         Arc::new(Mutex::new(config.route.clone())),
         child_wiring
@@ -1990,14 +2016,7 @@ impl AgentHost {
                 slot.ok_or_else(|| HostError::Resume("agent control slot missing".into()))?;
             let drainer = root_drainer_slot
                 .ok_or_else(|| HostError::Resume("root inbox drainer slot missing".into()))?;
-            bind_agent_tree_manager(
-                &prepared.handle,
-                &wiring,
-                subagent_boot,
-                resolver,
-                slot,
-                drainer,
-            )?;
+            bind_agent_tree_manager(&prepared, &wiring, subagent_boot, resolver, slot, drainer)?;
         }
         install_disabled_providers(&prepared.handle, &wiring);
         Ok(session::start_prepared(prepared))
@@ -2131,7 +2150,7 @@ impl AgentHost {
                 root_drainer_slot,
             ) {
                 if bind_agent_tree_manager(
-                    &prepared.handle,
+                    &prepared,
                     &wiring,
                     subagent_boot,
                     resolver,
@@ -2343,7 +2362,7 @@ fn build_child_factory_from_wiring(
 }
 
 fn bind_agent_tree_manager(
-    handle: &SessionHandle,
+    prepared: &session::PreparedSession,
     wiring: &SessionWiring,
     boot: SubagentBoot,
     resolver: Arc<dyn ChildConfigResolver>,
@@ -2354,7 +2373,9 @@ fn bind_agent_tree_manager(
         return Err(HostError::Resume("subagent bind failed".into()));
     }
     let sessions_dir = boot.sessions_dir();
-    let factory = build_child_factory_from_wiring(handle, wiring, sessions_dir);
+    let handle = &prepared.handle;
+    let mut factory = build_child_factory_from_wiring(handle, wiring, sessions_dir);
+    factory.root_cache_switch = prepared.root_cache_switch();
     let manager = AgentTreeManager::new(
         handle,
         factory,
@@ -2441,6 +2462,83 @@ mod tests {
     use protocol::{ApiBackend, AuthScheme, ConversationItem};
     use tools::AtomicPermission;
 
+    #[tokio::test]
+    async fn pc_final_native_child_aux_applies_root_switch_to_selected_route() {
+        use crate::aux_model::{
+            AuxCallOptions, AuxModelRole, AuxModelRouter, RootPromptCacheSwitch, SmallModelRoute,
+        };
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("event: message_stop\ndata: {}\n\n"),
+            )
+            .mount(&server)
+            .await;
+        let mut main = AuxModelRouter::unavailable_stub().main_route();
+        main.endpoint.api_backend = protocol::ApiBackend::Messages;
+        main.endpoint.base_url = server.uri();
+        main.endpoint.prompt_cache.enabled = false;
+        main.endpoint.model = "main".into();
+        main.model_id = "main".into();
+        let gate = RootPromptCacheSwitch::default();
+        let role = AuxModelRole::ApprovalClassify;
+        let options = AuxCallOptions {
+            role,
+            temperature: None,
+            thinking_level: None,
+            max_output_tokens: 64,
+            timeout: std::time::Duration::from_secs(3),
+        };
+        for (configured, local) in [(false, true), (true, true), (true, false)] {
+            main.endpoint.prompt_cache_overrides.prompt_cache = Some(local);
+            let small = if configured {
+                let mut route = main.clone();
+                route.model_id = "small".into();
+                route.endpoint.model = "small".into();
+                SmallModelRoute::Available(route)
+            } else {
+                SmallModelRoute::Unconfigured
+            };
+            let router = build_aux_model_router(
+                gate.clone(),
+                small,
+                Arc::new(Mutex::new(main.clone())),
+                None,
+                None,
+                None,
+                None,
+            );
+            // Approval classification can retain this choice before sending.
+            let (selected, _) = router.resolve_route(role).unwrap();
+            for enabled in [true, false, true] {
+                gate.publish(enabled);
+                router
+                    .complete_on_route(
+                        &selected,
+                        vec![protocol::ConversationItem::user("classify")],
+                        &options,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                let received = server.received_requests().await.unwrap();
+                let body = received
+                    .last()
+                    .unwrap()
+                    .body_json::<serde_json::Value>()
+                    .unwrap();
+                assert_eq!(body["model"], if configured { "small" } else { "main" });
+                assert_eq!(
+                    body.pointer("/messages/0/content/0/cache_control")
+                        .is_some(),
+                    enabled && local
+                );
+            }
+        }
+    }
+
     fn unused_sampler(provider_scope: ProviderScope) -> SamplerConfig {
         SamplerConfig {
             base_url: "https://example.invalid/v1".into(),
@@ -2460,6 +2558,8 @@ mod tests {
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
             include_stream_options: true,
             accepts_images: true,
             generation: 0,

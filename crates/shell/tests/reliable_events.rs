@@ -2211,7 +2211,7 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
     while tokio::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(100), events.recv()).await {
             Ok(Some(event)) => match event {
-                SessionEvent::Usage { used_tokens } => used = Some(used_tokens),
+                SessionEvent::Usage { used_tokens, .. } => used = Some(used_tokens),
                 SessionEvent::Stopped {
                     prompt_id,
                     cause: stop,

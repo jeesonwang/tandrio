@@ -9,7 +9,7 @@ use shell::{CompactionSummaryOp, CompactionTerminal, SessionEvent, TurnPreparati
 
 use crate::observability::{
     CompactionEffect, CompactionPhase, CompactionProjection, ErrorPatch, SessionObservability,
-    SummaryPatch, UsagePair,
+    SummaryPatch, UsageRecord,
 };
 use tools::{EditKind, ListRow, TodoStatus, ToolDisplayData, ToolDisplayStatus};
 
@@ -61,7 +61,7 @@ pub(crate) fn v1_retained_growth(event: &SessionEvent) -> Option<usize> {
 #[derive(Default)]
 pub(crate) struct V1Events {
     processing_retained: shell::EventRetainedOwner,
-    usage: UsagePair,
+    observability: SessionObservability,
     compaction: CompactionProjection,
     tool_outputs: std::collections::HashMap<String, V1ToolOutput>,
 }
@@ -117,51 +117,20 @@ impl V1Events {
         event: &SessionEvent,
         origin: shell::session::RouteUsageOrigin,
     ) -> AcpResult<Vec<v1::SessionUpdate>> {
-        let mut next = self.usage;
-        let pair = match (event, origin) {
-            (
-                SessionEvent::ModelWindows { context_window, .. },
-                shell::session::RouteUsageOrigin::Window,
-            ) => {
-                next.observe_route_window(*context_window);
-                None
-            }
-            (
-                SessionEvent::Usage { used_tokens },
-                shell::session::RouteUsageOrigin::Usage { context_window },
-            ) => Some(next.observe_route_used(*used_tokens, context_window)),
-            _ => {
-                return Err(crate::ProtocolError::internal(
-                    "route usage origin mismatch",
-                ))
-            }
-        };
-        Ok(self.usage_record(pair))
+        let mut next = self.observability;
+        Ok(Self::usage_record(next.observe_route(event, origin)?))
     }
 
-    pub(crate) fn commit_route_usage(
+    pub(crate) fn commit_usage(
         &mut self,
         event: &SessionEvent,
-        origin: shell::session::RouteUsageOrigin,
+        origin: Option<shell::session::RouteUsageOrigin>,
     ) {
-        match (event, origin) {
-            (
-                SessionEvent::ModelWindows { context_window, .. },
-                shell::session::RouteUsageOrigin::Window,
-            ) => self.usage.observe_route_window(*context_window),
-            (
-                SessionEvent::Usage { used_tokens },
-                shell::session::RouteUsageOrigin::Usage { context_window },
-            ) => {
-                self.usage.observe_route_used(*used_tokens, context_window);
-            }
-            _ => unreachable!("validated route usage origin"),
-        }
+        self.observability.commit_usage(event, origin);
     }
 
-    #[cfg(test)]
-    pub(crate) fn usage_snapshot(&self) -> UsagePair {
-        self.usage
+    pub(crate) fn usage_snapshot(&self) -> SessionObservability {
+        self.observability
     }
 
     pub(crate) fn prepare_translation(&mut self, event: &SessionEvent) -> AcpResult<()> {
@@ -406,9 +375,8 @@ impl V1Events {
                     )),
                 ]
             }
-            SessionEvent::Usage { used_tokens } => self.usage_update(*used_tokens),
-            SessionEvent::ModelWindows { context_window, .. } => {
-                self.usage_update_window(*context_window)
+            SessionEvent::Usage { .. } | SessionEvent::ModelWindows { .. } => {
+                Self::usage_record(self.observability.observe_event(event))
             }
             SessionEvent::Notice { text } => notice(v1::NoticeSeverity::Info, text, None),
             SessionEvent::Error { message } => {
@@ -559,21 +527,11 @@ impl V1Events {
         Ok((updates, refs))
     }
 
-    fn usage_update(&mut self, used: u64) -> Vec<v1::SessionUpdate> {
-        let pair = self.usage.observe_used(used);
-        self.usage_record(pair)
-    }
-
-    fn usage_update_window(&mut self, window: u64) -> Vec<v1::SessionUpdate> {
-        let pair = self.usage.observe_window(window);
-        self.usage_record(pair)
-    }
-
-    fn usage_record(&self, pair: Option<(u64, u64)>) -> Vec<v1::SessionUpdate> {
-        let Some((used, size)) = pair else {
+    fn usage_record(record: Option<UsageRecord>) -> Vec<v1::SessionUpdate> {
+        let Some(record) = record else {
             return Vec::new();
         };
-        let record = SessionObservability::new().update_usage(used, size, None);
+
         let mut update = v1::UsageUpdate::new(record.used, record.size);
         if let Some(cost) = record.cost {
             update = update.cost(v1::Cost::new(cost.amount, cost.currency));
@@ -917,7 +875,7 @@ mod child_usage_tests {
         assert!(events
             .translate(
                 Path::new("/workspace"),
-                &SessionEvent::Usage { used_tokens: 40 }
+                &shell::CacheUsageSnapshot::default().event(40)
             )
             .unwrap()
             .is_empty());
@@ -949,9 +907,7 @@ mod child_usage_tests {
                         turn_id: None,
                         tool_call_id: None,
                     },
-                    event: Box::new(SessionEvent::Usage {
-                        used_tokens: 9_000_000,
-                    }),
+                    event: Box::new(shell::CacheUsageSnapshot::default().event(9_000_000)),
                 },
             )
             .unwrap();
@@ -959,7 +915,7 @@ mod child_usage_tests {
         let again = events
             .translate(
                 Path::new("/workspace"),
-                &SessionEvent::Usage { used_tokens: 41 },
+                &shell::CacheUsageSnapshot::default().event(41),
             )
             .unwrap();
         let wire = serde_json::to_value(&again[0]).unwrap();
@@ -1208,4 +1164,78 @@ mod child_usage_tests {
         assert_eq!(items2[0]["content"]["text"], "alpha beta");
         assert!(!items2.iter().any(|item| item["type"] == "terminal"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pc_observe_acp() {
+    use shell::{session::RouteUsageOrigin, CacheUsageSnapshot};
+    let mut events = V1Events::default();
+    let first = CacheUsageSnapshot {
+        last_input_tokens: Some(100),
+        last_cached_input_tokens: Some(25),
+        total_input_tokens: 100,
+        total_cached_input_tokens: 25,
+    };
+    let next = CacheUsageSnapshot {
+        total_input_tokens: 400,
+        total_cached_input_tokens: 100,
+        ..first
+    };
+    let window = SessionEvent::ModelWindows {
+        context_window: 128000,
+        max_completion_tokens: 128,
+    };
+    let translate = |translator: &mut V1Events, event: &SessionEvent| {
+        translator
+            .translate(Path::new("/workspace"), event)
+            .unwrap()
+    };
+    translate(&mut events, &window);
+    let first_event = first.event(12);
+    let ordinary = translate(&mut events, &first_event);
+    assert_eq!(
+        events.usage_snapshot().cache_usage(),
+        CacheUsageSnapshot::default()
+    );
+    events.commit_usage(&first_event, None);
+    assert_eq!(events.observability.cache_usage(), first);
+    let event = next.event(12);
+    assert!(events
+        .prepare_route_usage(&event, RouteUsageOrigin::Window)
+        .is_err());
+    let origin = RouteUsageOrigin::Usage {
+        context_window: 128000,
+    };
+    let staged = events.prepare_route_usage(&event, origin).unwrap();
+    assert_eq!(events.observability.cache_usage(), first);
+    let golden: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../tests/fixtures/schema/v1/session_updates.json"
+    ))
+    .unwrap();
+    let expected = golden
+        .iter()
+        .find(|row| row["sessionUpdate"] == "usage_update")
+        .unwrap();
+    assert_eq!(serde_json::to_value(&ordinary[0]).unwrap(), *expected);
+    assert_eq!(serde_json::to_value(&staged[0]).unwrap(), *expected);
+    let child = SessionEvent::SubagentTranscript {
+        written: None,
+        source: None,
+        generation: 1,
+        agent_id: "child".into(),
+        correlation: shell::AgentEventCorrelation {
+            root_session_id: "root".into(),
+            parent_session_id: Some("root".into()),
+            session_id: "child".into(),
+            agent_path: "/root/child".into(),
+            turn_id: None,
+            tool_call_id: None,
+        },
+        event: Box::new(next.event(40)),
+    };
+    assert!(translate(&mut events, &child).is_empty());
+    assert_eq!(events.observability.cache_usage(), first);
+    events.commit_usage(&event, Some(origin));
+    assert_eq!(events.observability.cache_usage(), next);
 }
