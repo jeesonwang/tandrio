@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
@@ -42,6 +44,7 @@ pub struct ChangesLedger {
     inner: Mutex<Inner>,
     work: Arc<Notify>,
     saves: Arc<SaveGate>,
+    #[cfg(test)]
     hold_diffs: AtomicBool,
     /// Test gate: park after an empty pop while `Notified` is already held.
     #[cfg(test)]
@@ -467,6 +470,17 @@ impl ChangesLedger {
         }
     }
 
+    #[cfg(test)]
+    fn is_diffs_held(&self) -> bool {
+        self.hold_diffs.load(Ordering::SeqCst)
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn is_diffs_held(&self) -> bool {
+        false
+    }
+
     /// Park the diff worker after it has created `Notified` and observed an
     /// empty queue, before that future is awaited.
     #[cfg(test)]
@@ -545,6 +559,7 @@ impl ChangesLedger {
                 inflight: AtomicUsize::new(0),
                 done: Notify::new(),
             }),
+            #[cfg(test)]
             hold_diffs: AtomicBool::new(false),
             #[cfg(test)]
             empty_gap_hold: AtomicBool::new(false),
@@ -969,12 +984,12 @@ async fn diff_worker(weak: Weak<ChangesLedger>) {
             drop(notified);
             let mut ledger = ledger;
             loop {
-                if !ledger.hold_diffs.load(Ordering::SeqCst) || ledger.is_persist_closed() {
+                if !ledger.is_diffs_held() || ledger.is_persist_closed() {
                     break;
                 }
                 let work = Arc::clone(&ledger.work);
                 let notified = work.notified();
-                if !ledger.hold_diffs.load(Ordering::SeqCst) || ledger.is_persist_closed() {
+                if !ledger.is_diffs_held() || ledger.is_persist_closed() {
                     break;
                 }
                 drop(ledger);

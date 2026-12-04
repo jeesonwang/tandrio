@@ -40,11 +40,26 @@ use super::{
     TurnPreparation, TurnRequest,
 };
 
+#[cfg(any(test, feature = "test-support"))]
 static NEXT_TURN_PANIC: AtomicBool = AtomicBool::new(false);
 
 /// The next turn worker panics once. Integration tests use this; production never arms it.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub fn arm_next_turn_panic() {
     NEXT_TURN_PANIC.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn take_armed_turn_panic(request: &TurnRequest) -> bool {
+    matches!(request, TurnRequest::Prompt { text, .. } if text == "__task27_panic__")
+        && NEXT_TURN_PANIC.swap(false, Ordering::SeqCst)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline(always)]
+fn take_armed_turn_panic(_request: &TurnRequest) -> bool {
+    false
 }
 
 struct ClearTurn {
@@ -2612,10 +2627,8 @@ pub(crate) fn spawn_turn_supervisor(
         if matches!(&request, TurnRequest::Prompt { text, .. } if text == "__panic__") {
             panic!("test panic");
         }
-        if let TurnRequest::Prompt { text, .. } = &request {
-            if text == "__task27_panic__" && NEXT_TURN_PANIC.swap(false, Ordering::SeqCst) {
-                panic!("armed turn panic");
-            }
+        if take_armed_turn_panic(&request) {
+            panic!("armed turn panic");
         }
         match prepare_turn(&worker_prompt_id, &ctx, &cancel).await {
             PrepareOutcome::Ready => {}

@@ -85,7 +85,9 @@ pub use protocol::{response_flush_key, ProtocolFlavor};
 pub use resources::{
     CleanupReport, OwnedResource, ResourceCleanupError, ResourceId, ResourceLease, ResourceRegistry,
 };
-pub use sdk_transport::{GatedWrite, SdkTransportControl, TransportBudgetSnapshot, WriteTicket};
+#[cfg(any(test, feature = "test-support"))]
+pub use sdk_transport::TransportBudgetSnapshot;
+pub use sdk_transport::{GatedWrite, SdkTransportControl, WriteTicket};
 pub use session::{RuntimeSession, SessionCell};
 pub use session_lifecycle::SessionLifecycleService;
 pub use transport::{

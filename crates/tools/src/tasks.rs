@@ -352,7 +352,9 @@ pub struct BackgroundTask {
     pub origin_branch_active: Arc<AtomicBool>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl BackgroundTask {
+    #[doc(hidden)]
     pub fn new_test(
         command: String,
         pgid: i32,
@@ -720,6 +722,8 @@ impl TaskRegistry {
         id
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn insert_test_task(
         &self,
         command: &str,
