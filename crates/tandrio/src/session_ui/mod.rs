@@ -1132,6 +1132,7 @@ mod tests {
             prompt_cache_overrides: Default::default(),
             id: id.to_string(),
             name: name.to_string(),
+            headers: Vec::new(),
             context_window,
             max_completion_tokens,
             parallel_tool_calls: None,

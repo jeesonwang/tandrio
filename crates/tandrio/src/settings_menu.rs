@@ -402,6 +402,7 @@ mod tests {
                 prompt_cache_overrides: Default::default(),
                 id: model_id.to_string(),
                 name: model_id.to_string(),
+                headers: Vec::new(),
                 context_window: None,
                 max_completion_tokens: None,
                 parallel_tool_calls: None,

@@ -322,7 +322,7 @@ fn explicit_anthropic_version_is_preserved() {
     let file = r#"
 api = "messages"
 api_key = "k"
-extra_headers = { "anthropic-version" = "2025-01-01" }
+headers = { "anthropic-version" = "2025-01-01" }
 "#;
     let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
     assert_eq!(
@@ -335,7 +335,7 @@ extra_headers = { "anthropic-version" = "2025-01-01" }
 fn extra_headers_and_query_params_are_parsed() {
     let file = r#"
 api_key = "k"
-extra_headers = { "x-tenant" = "acme" }
+headers = { "x-tenant" = "acme" }
 query_params = { "api-version" = "2024-05-01" }
 "#;
     let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
@@ -350,56 +350,399 @@ query_params = { "api-version" = "2024-05-01" }
 }
 
 #[test]
-fn env_http_headers_resolves_from_environment() {
-    let _guard = EnvGuard::set("TANDRIO_TEST_TENANT_TOKEN", "secret-token");
-    let file = r#"
-api_key = "k"
-extra_headers = { "X-Tenant-Token" = "stale-token" }
-env_http_headers = { "x-tenant-token" = "TANDRIO_TEST_TENANT_TOKEN" }
-"#;
-    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
-    assert_eq!(
-        cfg.headers,
-        vec![("x-tenant-token".to_string(), "secret-token".to_string())]
-    );
-}
-
-#[test]
-fn env_http_headers_missing_env_var_is_config_error() {
-    let _guard = EnvGuard::clear("TANDRIO_TEST_MISSING_TOKEN");
-    let file = r#"
-api_key = "k"
-env_http_headers = { "x-token" = "TANDRIO_TEST_MISSING_TOKEN" }
-"#;
-    assert!(matches!(
-        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
-        Err(ConfigError::MissingEnvVar { .. })
-    ));
-}
-
-#[test]
-fn env_http_headers_empty_env_var_is_config_error() {
-    let _guard = EnvGuard::set("TANDRIO_TEST_EMPTY_TOKEN", "  ");
-    let file = r#"
-api_key = "k"
-env_http_headers = { "x-token" = "TANDRIO_TEST_EMPTY_TOKEN" }
-"#;
-    assert!(matches!(
-        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
-        Err(ConfigError::MissingEnvVar { .. })
-    ));
-}
-
-#[test]
 fn invalid_header_name_is_config_error() {
     let file = r#"
 api_key = "k"
-extra_headers = { "bad name" = "v" }
+headers = { "bad name" = "v" }
 "#;
     assert!(matches!(
         load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
         Err(ConfigError::BadHeader(_))
     ));
+}
+
+#[test]
+fn headers_top_level_are_parsed_unresolved() {
+    let mut _guard = EnvGuard::set("TANDRIO_TEST_TOP_UNRESOLVED_HEADER", "expanded-from-env");
+    _guard.unset("TANDRIO_TEST_TOP_UNSET_HEADER");
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let other_marker = dir.path().join("ran_other");
+    let cmd = format!("!touch '{}'", marker.display());
+    let other_cmd = format!("!touch '{}'", other_marker.display());
+    let cmd_toml = serde_json::to_string(&cmd).unwrap();
+    let other_cmd_toml = serde_json::to_string(&other_cmd).unwrap();
+    let file = format!(
+        r#"
+api_key = "k"
+headers = {{ "x-lit" = "literal-value", "x-env" = "TANDRIO_TEST_TOP_UNRESOLVED_HEADER", "x-unset" = "TANDRIO_TEST_TOP_UNSET_HEADER", "x-cmd" = {cmd_toml} }}
+
+[[providers]]
+id = "other"
+base_url = "https://other.example/v1"
+api_key = "k-other"
+headers = {{ "x-other-env" = "TANDRIO_TEST_TOP_UNRESOLVED_HEADER", "x-other-cmd" = {other_cmd_toml} }}
+
+[[providers.models]]
+id = "m-other"
+"#
+    );
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file)).unwrap();
+    assert_eq!(cfg.route_name, "default");
+    assert_eq!(
+        cfg.headers,
+        vec![
+            ("x-cmd".to_string(), cmd),
+            (
+                "x-env".to_string(),
+                "TANDRIO_TEST_TOP_UNRESOLVED_HEADER".to_string()
+            ),
+            ("x-lit".to_string(), "literal-value".to_string()),
+            (
+                "x-unset".to_string(),
+                "TANDRIO_TEST_TOP_UNSET_HEADER".to_string()
+            ),
+        ]
+    );
+    assert!(
+        !marker.exists(),
+        "command must not execute during config load"
+    );
+    assert!(
+        !other_marker.exists(),
+        "unselected provider command must not execute during config load"
+    );
+    let other = cfg
+        .catalog
+        .providers
+        .iter()
+        .find(|provider| provider.route_name == "other")
+        .expect("unselected provider should stay in catalog");
+    assert_eq!(
+        other.headers,
+        vec![
+            ("x-other-cmd".to_string(), other_cmd),
+            (
+                "x-other-env".to_string(),
+                "TANDRIO_TEST_TOP_UNRESOLVED_HEADER".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn headers_model_level_overrides_provider_level_case_insensitively() {
+    let file = r#"
+[[providers]]
+id = "p"
+base_url = "https://p.example/v1"
+api_key = "k"
+headers = { "X-Tenant" = "p", "X-Only" = "p" }
+
+[[providers.models]]
+id = "m"
+headers = { "x-tenant" = "m" }
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(cfg.headers.len(), 2);
+    assert!(cfg
+        .headers
+        .contains(&("x-tenant".to_string(), "m".to_string())));
+    assert!(cfg
+        .headers
+        .contains(&("X-Only".to_string(), "p".to_string())));
+    assert!(!cfg.headers.iter().any(|(name, _)| name == "X-Tenant"));
+}
+
+#[test]
+fn headers_model_level_applies_only_to_that_model() {
+    let file = r#"
+[[providers]]
+id = "p"
+base_url = "https://p.example/v1"
+api_key = "k"
+headers = { "x-p" = "base" }
+
+[[providers.models]]
+id = "m1"
+headers = { "x-m" = "1" }
+
+[[providers.models]]
+id = "m2"
+"#;
+    let cfg_m1 = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg_m1.headers,
+        vec![
+            ("x-p".to_string(), "base".to_string()),
+            ("x-m".to_string(), "1".to_string()),
+        ]
+    );
+    let provider = &cfg_m1.catalog.providers[0];
+    assert_eq!(
+        provider.models[0].headers,
+        vec![("x-m".to_string(), "1".to_string())]
+    );
+    assert!(provider.models[1].headers.is_empty());
+
+    let mut cli_m2 = empty_cli();
+    cli_m2.model = Some("p/m2".into());
+    let cfg_m2 = load_config(&cli_m2, &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg_m2.headers,
+        vec![("x-p".to_string(), "base".to_string())]
+    );
+}
+
+#[test]
+fn headers_duplicate_case_variants_follow_key_order() {
+    let file = r#"
+api_key = "k"
+model = "m"
+headers = { "x-tenant" = "lower-wins", "X-Tenant" = "upper-loses" }
+
+[[models]]
+id = "m"
+headers = { "x-model" = "m-lower-wins", "X-Model" = "m-upper-loses" }
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    let provider = &cfg.catalog.providers[0];
+    assert_eq!(
+        provider.headers,
+        vec![("x-tenant".to_string(), "lower-wins".to_string())]
+    );
+    assert_eq!(
+        provider.models[0].headers,
+        vec![("x-model".to_string(), "m-lower-wins".to_string())]
+    );
+    assert_eq!(
+        cfg.headers,
+        vec![
+            ("x-tenant".to_string(), "lower-wins".to_string()),
+            ("x-model".to_string(), "m-lower-wins".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn headers_invalid_name_at_provider_is_config_error() {
+    let top_level = r#"
+api_key = "k"
+headers = { "bad name" = "v" }
+"#;
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(top_level)),
+        Err(ConfigError::BadHeader(_))
+    ));
+
+    let named = r#"
+[[providers]]
+id = "p"
+base_url = "https://p.example/v1"
+api_key = "k"
+headers = { "bad name" = "v" }
+
+[[providers.models]]
+id = "m"
+"#;
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(named)),
+        Err(ConfigError::BadHeader(_))
+    ));
+}
+
+#[test]
+fn headers_invalid_name_at_model_drops_model_with_warning() {
+    let file = r#"
+[[providers]]
+id = "p"
+base_url = "https://p.example/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "bad-m"
+headers = { "bad name" = "v" }
+
+[[providers.models]]
+id = "good-m"
+headers = { "x-ok" = "1" }
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(cfg.model, "good-m");
+    assert_eq!(cfg.catalog.providers[0].models.len(), 1);
+    assert_eq!(cfg.catalog.providers[0].models[0].id, "good-m");
+    assert!(cfg
+        .catalog
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("invalid header for model")));
+}
+
+#[test]
+fn headers_legacy_keys_warn_and_are_ignored() {
+    let file = r#"
+[[providers]]
+id = "relay"
+base_url = "https://relay.example/v1"
+api_key = "k"
+extra_headers = { "x-old" = "old-val" }
+env_http_headers = { "x-env" = "TANDRIO_MISSING_LEGACY_ENV" }
+headers = { "x-new" = "new-val" }
+
+[[providers.models]]
+id = "m"
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg.headers,
+        vec![("x-new".to_string(), "new-val".to_string())]
+    );
+    let extra_warn = "provider relay: extra_headers is no longer supported; use headers";
+    let env_warn = "provider relay: env_http_headers is no longer supported; use headers with an environment variable name as the value";
+    assert_eq!(
+        cfg.catalog
+            .warnings
+            .iter()
+            .filter(|warning| warning.as_str() == extra_warn)
+            .count(),
+        1,
+        "{:?}",
+        cfg.catalog.warnings
+    );
+    assert_eq!(
+        cfg.catalog
+            .warnings
+            .iter()
+            .filter(|warning| warning.as_str() == env_warn)
+            .count(),
+        1,
+        "{:?}",
+        cfg.catalog.warnings
+    );
+    assert_eq!(cfg.catalog.warnings.len(), 2, "{:?}", cfg.catalog.warnings);
+}
+
+#[test]
+fn headers_legacy_top_level_warns_without_default_provider() {
+    let file = r#"
+extra_headers = { "x-top-old" = "1" }
+env_http_headers = { "x-top-env" = "TANDRIO_MISSING_TOP_ENV" }
+
+[[providers]]
+id = "openai"
+base_url = "https://openai.example/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "gpt-5"
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+    assert_eq!(
+        cfg.catalog
+            .providers
+            .iter()
+            .map(|provider| provider.route_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["openai"]
+    );
+    assert!(cfg.headers.is_empty());
+    let default_extra = "provider default: extra_headers is no longer supported; use headers";
+    let default_env = "provider default: env_http_headers is no longer supported; use headers with an environment variable name as the value";
+    assert_eq!(
+        cfg.catalog
+            .warnings
+            .iter()
+            .filter(|warning| warning.as_str() == default_extra)
+            .count(),
+        1,
+        "{:?}",
+        cfg.catalog.warnings
+    );
+    assert_eq!(
+        cfg.catalog
+            .warnings
+            .iter()
+            .filter(|warning| warning.as_str() == default_env)
+            .count(),
+        1,
+        "{:?}",
+        cfg.catalog.warnings
+    );
+
+    let with_broken_provider = format!(
+        r#"{file}
+[[providers]]
+id = "broken"
+base_url = 123
+extra_headers = {{ "x-broken-old" = "1" }}
+env_http_headers = {{ "x-broken-env" = "2" }}
+
+[[providers]]
+extra_headers = {{ "x-anon-old" = "1" }}
+"#
+    );
+    let broken_cfg = load_config(
+        &empty_cli(),
+        &EnvSnapshot::default(),
+        Some(&with_broken_provider),
+    )
+    .unwrap();
+    assert_eq!(
+        broken_cfg
+            .catalog
+            .providers
+            .iter()
+            .map(|provider| provider.route_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["openai"]
+    );
+    for expected in [
+        default_extra,
+        default_env,
+        "provider broken: extra_headers is no longer supported; use headers",
+        "provider broken: env_http_headers is no longer supported; use headers with an environment variable name as the value",
+        "provider <unknown>: extra_headers is no longer supported; use headers",
+    ] {
+        assert_eq!(
+            broken_cfg
+                .catalog
+                .warnings
+                .iter()
+                .filter(|warning| warning.as_str() == expected)
+                .count(),
+            1,
+            "missing or duplicated warning '{expected}': {:?}",
+            broken_cfg.catalog.warnings
+        );
+    }
+    assert!(broken_cfg
+        .catalog
+        .warnings
+        .iter()
+        .any(|warning| warning == "invalid provider: broken"));
+
+    let provider_catalog =
+        tandrio::load_provider_catalog(Some(&with_broken_provider), "gpt-5").unwrap();
+    assert_eq!(
+        provider_catalog
+            .warnings
+            .iter()
+            .filter(|warning| warning.as_str() == default_extra)
+            .count(),
+        1,
+        "{:?}",
+        provider_catalog.warnings
+    );
+    assert_eq!(
+        provider_catalog
+            .warnings
+            .iter()
+            .filter(|warning| warning.as_str() == default_env)
+            .count(),
+        1,
+        "{:?}",
+        provider_catalog.warnings
+    );
 }
 
 #[test]
@@ -1061,17 +1404,6 @@ impl EnvGuard {
             entries: Vec::new(),
         };
         guard.put(key, value);
-        guard
-    }
-
-    fn clear(key: &'static str) -> Self {
-        let mut guard = Self {
-            _lock: ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            entries: Vec::new(),
-        };
-        guard.unset(key);
         guard
     }
 

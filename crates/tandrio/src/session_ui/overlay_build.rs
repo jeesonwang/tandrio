@@ -371,6 +371,7 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
                 prompt_cache_overrides: Default::default(),
                 id: current_model.to_string(),
                 name: current_model.to_string(),
+                headers: Vec::new(),
                 context_window: None,
                 max_completion_tokens: None,
                 parallel_tool_calls: None,

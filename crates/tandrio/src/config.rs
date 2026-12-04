@@ -287,6 +287,7 @@ pub struct ModelCapabilities {
     pub prompt_cache_overrides: PromptCacheOverrides,
     pub id: String,
     pub name: String,
+    pub headers: Vec<(String, String)>,
     pub context_window: Option<u64>,
     pub max_completion_tokens: Option<u32>,
     pub parallel_tool_calls: Option<bool>,
@@ -467,9 +468,7 @@ struct FileConfig {
     #[serde(default)]
     models: Vec<ModelFileEntry>,
     #[serde(default)]
-    extra_headers: BTreeMap<String, String>,
-    #[serde(default)]
-    env_http_headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
     #[serde(default)]
     query_params: BTreeMap<String, String>,
     model_discovery: Option<bool>,
@@ -566,6 +565,8 @@ struct ModelFileEntry {
     #[serde(default)]
     id: String,
     name: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
     context_window: Option<u64>,
     max_completion_tokens: Option<u32>,
     #[serde(default)]
@@ -589,9 +590,7 @@ struct ProviderFile {
     api_key_env: Option<String>,
     auth_scheme: Option<String>,
     #[serde(default)]
-    extra_headers: BTreeMap<String, String>,
-    #[serde(default)]
-    env_http_headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
     #[serde(default)]
     query_params: BTreeMap<String, String>,
     model_discovery: Option<bool>,
@@ -613,9 +612,7 @@ pub(crate) struct CatalogFile {
     #[serde(default)]
     models: Vec<ModelFileEntry>,
     #[serde(default)]
-    extra_headers: BTreeMap<String, String>,
-    #[serde(default)]
-    env_http_headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
     #[serde(default)]
     query_params: BTreeMap<String, String>,
     model_discovery: Option<bool>,
@@ -1166,9 +1163,8 @@ pub(crate) const CONNECTION_KEYS: &[&str] = &[
     "base_url",
     "api_key",
     "auth_scheme",
-    "extra_headers",
+    "headers",
     "query_params",
-    "env_http_headers",
     "model_discovery",
     "models_url",
     "models_inherit_request_config",
@@ -1323,6 +1319,7 @@ fn catalog_file_lenient(text: &str) -> Result<(CatalogFile, Vec<String>), Config
         toml::Value::Table(table) => table,
         _ => return Err(ConfigError::InvalidToml),
     };
+    collect_legacy_header_warnings(&mut table, "default", &mut warnings);
     let providers = table.remove("providers");
     let models = table.remove("models");
     strip_bad_number(&mut table, "context_window", &mut warnings);
@@ -1333,6 +1330,23 @@ fn catalog_file_lenient(text: &str) -> Result<(CatalogFile, Vec<String>), Config
     file.models = model_entries(models, "", &mut warnings);
     file.providers = provider_entries(providers, &mut warnings);
     Ok((file, warnings))
+}
+
+fn collect_legacy_header_warnings(
+    table: &mut toml::map::Map<String, toml::Value>,
+    route_name: &str,
+    warnings: &mut Vec<String>,
+) {
+    if table.remove("extra_headers").is_some() {
+        warnings.push(format!(
+            "provider {route_name}: extra_headers is no longer supported; use headers"
+        ));
+    }
+    if table.remove("env_http_headers").is_some() {
+        warnings.push(format!(
+            "provider {route_name}: env_http_headers is no longer supported; use headers with an environment variable name as the value"
+        ));
+    }
 }
 
 /// Local source values for verified child recovery and ACP-discovered models.
@@ -1419,6 +1433,12 @@ fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> V
             .and_then(toml::Value::as_str)
             .unwrap_or("")
             .to_string();
+        let route_name = if id.trim().is_empty() {
+            "<unknown>"
+        } else {
+            id.as_str()
+        };
+        collect_legacy_header_warnings(&mut table, route_name, warnings);
         let mut provider = match ProviderFile::deserialize(toml::Value::Table(table)) {
             Ok(provider) => provider,
             Err(_) => {
@@ -1502,8 +1522,7 @@ fn assemble_catalog(
             api_key: file.api_key,
             api_key_env: None,
             auth_scheme: file.auth_scheme,
-            extra_headers: file.extra_headers,
-            env_http_headers: file.env_http_headers,
+            headers: file.headers,
             query_params: file.query_params,
             model_discovery: file.model_discovery,
             models_url: file.models_url,
@@ -1536,8 +1555,7 @@ fn assemble_catalog(
             api_key: provider.api_key,
             api_key_env: provider.api_key_env,
             auth_scheme: provider.auth_scheme,
-            extra_headers: provider.extra_headers,
-            env_http_headers: provider.env_http_headers,
+            headers: provider.headers,
             query_params: provider.query_params,
             model_discovery: provider.model_discovery,
             models_url: provider.models_url,
@@ -1591,8 +1609,7 @@ struct ProviderParts {
     api_key: Option<String>,
     api_key_env: Option<String>,
     auth_scheme: Option<String>,
-    extra_headers: BTreeMap<String, String>,
-    env_http_headers: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
     query_params: BTreeMap<String, String>,
     model_discovery: Option<bool>,
     models_url: Option<String>,
@@ -1690,18 +1707,8 @@ fn assemble_provider(
         warnings.push(format!("missing api key for provider {route_name}"));
         return None;
     }
-    let headers = match resolve_header_maps_with_policy(
-        &parts.extra_headers,
-        &parts.env_http_headers,
-        policy,
-    ) {
+    let headers = match headers_from_map(&parts.headers) {
         Ok(headers) => headers,
-        Err(ConfigError::MissingEnvVar { header, var }) => {
-            warnings.push(format!(
-                "missing env_http_headers variable {var} for header {header} on provider {route_name}"
-            ));
-            return None;
-        }
         Err(ConfigError::BadHeader(detail)) => {
             warnings.push(format!(
                 "invalid header for provider {route_name}: {detail}"
@@ -1774,7 +1781,8 @@ fn parse_provider_models(
     let mut entries: Vec<ModelCapabilities> = Vec::new();
     let mut warned = BTreeSet::new();
     for model in models {
-        let Some(built) = model_from_entry(model, images_when_input_omitted, warnings) else {
+        let Some(built) = model_from_entry(provider_id, model, images_when_input_omitted, warnings)
+        else {
             continue;
         };
         if let Some(existing) = entries.iter_mut().find(|item| item.id == built.id) {
@@ -1795,6 +1803,7 @@ fn synthetic_model(implicit_model_id: &str) -> ModelCapabilities {
         prompt_cache_overrides: Default::default(),
         id: implicit_model_id.to_string(),
         name: implicit_model_id.to_string(),
+        headers: Vec::new(),
         context_window: None,
         max_completion_tokens: None,
         parallel_tool_calls: None,
@@ -1806,6 +1815,7 @@ fn synthetic_model(implicit_model_id: &str) -> ModelCapabilities {
 }
 
 fn model_from_entry(
+    provider_id: &str,
     model: ModelFileEntry,
     images_when_input_omitted: bool,
     warnings: &mut Vec<String>,
@@ -1813,6 +1823,19 @@ fn model_from_entry(
     let Some(id) = nonempty(Some(&model.id)) else {
         warnings.push("empty model id".to_string());
         return None;
+    };
+    let headers = match headers_from_map(&model.headers) {
+        Ok(headers) => headers,
+        Err(ConfigError::BadHeader(detail)) => {
+            warnings.push(format!(
+                "invalid header for model {provider_id}/{id}: {detail}"
+            ));
+            return None;
+        }
+        Err(err) => {
+            warnings.push(err.to_string());
+            return None;
+        }
     };
     let name = model
         .name
@@ -1833,6 +1856,7 @@ fn model_from_entry(
             prompt_cache_overrides: model.cache,
             id,
             name,
+            headers,
             context_window: model.context_window,
             max_completion_tokens: model.max_completion_tokens,
             parallel_tool_calls: model.parallel_tool_calls,
@@ -1853,6 +1877,7 @@ fn model_from_entry(
         prompt_cache_overrides: model.cache,
         id,
         name,
+        headers,
         context_window: model.context_window,
         max_completion_tokens: model.max_completion_tokens,
         parallel_tool_calls: model.parallel_tool_calls,
@@ -2658,16 +2683,6 @@ fn warning_suffix(warnings: &[String], prefix: &str) -> Option<String> {
         .find_map(|warning| warning.strip_prefix(prefix).map(str::to_string))
 }
 
-fn missing_env_from_warning(warning: &str) -> Option<(String, String)> {
-    let rest = warning.strip_prefix("missing env_http_headers variable ")?;
-    let (var, rest) = rest.split_once(" for header ")?;
-    let (header, _) = rest.split_once(" on provider ")?;
-    if var.is_empty() || header.is_empty() {
-        return None;
-    }
-    Some((header.to_string(), var.to_string()))
-}
-
 fn empty_catalog_error(warnings: &[String]) -> ConfigError {
     if let Some(api) = warning_suffix(warnings, "unknown api: ") {
         return ConfigError::BadApi(api);
@@ -2690,15 +2705,6 @@ fn empty_catalog_error(warnings: &[String]) -> ConfigError {
             .map(|(_, detail)| detail.to_string())
             .unwrap_or_else(|| warning.clone());
         return ConfigError::BadHeader(detail);
-    }
-    if let Some(warning) = warnings
-        .iter()
-        .find(|warning| warning.starts_with("missing env_http_headers variable "))
-    {
-        if let Some((header, var)) = missing_env_from_warning(warning) {
-            return ConfigError::MissingEnvVar { header, var };
-        }
-        return ConfigError::StartupFailed(warning.clone());
     }
     if warnings
         .iter()
@@ -2732,8 +2738,7 @@ fn file_config_from_catalog(file: &CatalogFile) -> FileConfig {
         base_url: file.base_url.clone(),
         api_key: file.api_key.clone(),
         models: file.models.clone(),
-        extra_headers: file.extra_headers.clone(),
-        env_http_headers: file.env_http_headers.clone(),
+        headers: file.headers.clone(),
         query_params: file.query_params.clone(),
         model_discovery: file.model_discovery,
         models_url: file.models_url.clone(),
@@ -2808,8 +2813,7 @@ fn resolve_legacy_endpoint(
     if policy.requires_credentials() && auth != AuthScheme::None && api_key.is_none() {
         return Err(ConfigError::MissingApiKey);
     }
-    let _headers =
-        resolve_header_maps_with_policy(&file.extra_headers, &file.env_http_headers, policy)?;
+    let _headers = headers_from_map(&file.headers)?;
     if let Some(models_url) = file
         .models_url
         .as_deref()
@@ -2868,8 +2872,7 @@ fn rebuild_legacy_default(
         api_key: file.api_key.clone(),
         api_key_env: None,
         auth_scheme: file.auth_scheme.clone(),
-        extra_headers: file.extra_headers.clone(),
-        env_http_headers: file.env_http_headers.clone(),
+        headers: file.headers.clone(),
         query_params: file.query_params.clone(),
         model_discovery: file.model_discovery,
         models_url: file.models_url.clone(),
@@ -2974,8 +2977,7 @@ fn apply_provider_endpoint_overrides(
         api_key: file.api_key.clone(),
         api_key_env: None,
         auth_scheme: file.auth_scheme.clone(),
-        extra_headers: file.extra_headers.clone(),
-        env_http_headers: file.env_http_headers.clone(),
+        headers: file.headers.clone(),
         query_params: file.query_params.clone(),
         model_discovery: file.model_discovery,
         models_url: file.models_url.clone(),
@@ -3148,7 +3150,7 @@ pub(crate) fn load_config_with_dir_with_policy(
     let auth = provider.auth;
     let base_url = provider.base_url.clone();
     let api_key = provider.api_key.clone();
-    let headers = provider.headers.clone();
+    let headers = merge_headers(&provider.headers, &selection.model.headers);
     let query_params = provider.query_params.clone();
     let model_discovery = provider.model_discovery;
     let models_url = provider.models_url.clone();
@@ -3698,6 +3700,35 @@ pub(crate) fn resolve_writable_roots(
         .collect()
 }
 
+/// Validate header names by `BTreeMap` key order, keeping the last case-insensitive
+/// entry and its raw string value without expanding environment variables or commands.
+pub(crate) fn headers_from_map(
+    map: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, ConfigError> {
+    let mut headers = Vec::with_capacity(map.len());
+    for (name, value) in map {
+        validate_header(name, "").map_err(ConfigError::BadHeader)?;
+        upsert_header(&mut headers, name.clone(), value.clone());
+    }
+    Ok(headers)
+}
+
+/// Merge provider-level and model-level raw headers; `overlay` overrides
+/// ASCII case-insensitively and adopts `overlay`'s key casing.
+pub(crate) fn merge_headers(
+    base: &[(String, String)],
+    overlay: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut headers = Vec::with_capacity(base.len() + overlay.len());
+    for (name, value) in base {
+        upsert_header(&mut headers, name.clone(), value.clone());
+    }
+    for (name, value) in overlay {
+        upsert_header(&mut headers, name.clone(), value.clone());
+    }
+    headers
+}
+
 /// Merge `extra_headers` with `env_http_headers` (header name -> env var
 /// name), validating every name and value. Nothing is silently dropped.
 pub(crate) fn resolve_header_maps(
@@ -4195,9 +4226,11 @@ id = "qwen-default"
         assert_eq!(load.entries[2].parallel_tool_calls, None);
 
         let mut warnings = Vec::new();
-        let caps = model_from_entry(file.models[0].clone(), true, &mut warnings).unwrap();
+        let caps =
+            model_from_entry("default", file.models[0].clone(), true, &mut warnings).unwrap();
         assert_eq!(caps.parallel_tool_calls, Some(false));
-        let caps_default = model_from_entry(file.models[2].clone(), true, &mut warnings).unwrap();
+        let caps_default =
+            model_from_entry("default", file.models[2].clone(), true, &mut warnings).unwrap();
         assert_eq!(caps_default.parallel_tool_calls, None);
     }
 
@@ -5242,7 +5275,6 @@ id = "gpt-5"
 
     #[test]
     fn provider_catalog_skipped_provider_keeps_the_rest() {
-        std::env::remove_var("TANDRIO_TEST_PROVIDER_MISSING_HEADER");
         let catalog = expect_catalog(
             r#"
 [[providers]]
@@ -5292,7 +5324,7 @@ id = "m"
 id = "bad-header"
 base_url = "https://api.openai.com/v1"
 api_key = "k"
-env_http_headers = { "x-token" = "TANDRIO_TEST_PROVIDER_MISSING_HEADER" }
+headers = { "bad name" = "v" }
 
 [[providers.models]]
 id = "m"
@@ -5352,10 +5384,10 @@ id = "gpt-5"
             .warnings
             .iter()
             .any(|warning| warning.contains("missing api key") && warning.contains("no-key")));
-        assert!(catalog.warnings.iter().any(|warning| {
-            warning.contains("TANDRIO_TEST_PROVIDER_MISSING_HEADER")
-                && warning.contains("bad-header")
-        }));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("invalid header for provider bad-header")));
         assert!(catalog
             .warnings
             .iter()
@@ -5682,7 +5714,7 @@ api = "messages"
 base_url = "https://named.example/v1"
 api_key = "named-key"
 auth_scheme = "bearer"
-extra_headers = { "x-tenant" = "acme" }
+headers = { "x-tenant" = "acme" }
 query_params = { "api-version" = "2024-05-01" }
 model_discovery = false
 models_url = "https://catalog.example/v1/models"
@@ -6663,7 +6695,7 @@ id = "gpt-5"
 id = "openai"
 base_url = "https://named.example/v1"
 api_key = "k"
-env_http_headers = { "x-token" = "TANDRIO_TEST_UNSET_ROUTE_HEADER" }
+headers = { "bad name" = "v" }
 
 [[providers.models]]
 id = "m"
@@ -6671,12 +6703,41 @@ id = "m"
             ),
         )
         .unwrap_err();
-        assert_eq!(
-            err,
-            ConfigError::MissingEnvVar {
-                header: "x-token".to_string(),
-                var: "TANDRIO_TEST_UNSET_ROUTE_HEADER".to_string(),
-            }
-        );
+        assert!(matches!(err, ConfigError::BadHeader(_)), "{err:?}");
+    }
+
+    #[test]
+    fn load_process_catalog_emits_legacy_header_warnings_once() {
+        let text = r#"
+extra_headers = { "x-top" = "1" }
+env_http_headers = { "x-top-env" = "MISSING_TOP" }
+
+[[providers]]
+id = "relay"
+base_url = "https://relay.example/v1"
+api_key = "k"
+extra_headers = { "x-relay" = "1" }
+
+[[providers.models]]
+id = "m"
+"#;
+        let catalog =
+            load_process_catalog(Some(text), &settings_cli(), &EnvSnapshot::default()).unwrap();
+        for expected in [
+            "provider default: extra_headers is no longer supported; use headers",
+            "provider default: env_http_headers is no longer supported; use headers with an environment variable name as the value",
+            "provider relay: extra_headers is no longer supported; use headers",
+        ] {
+            assert_eq!(
+                catalog
+                    .warnings
+                    .iter()
+                    .filter(|warning| warning.as_str() == expected)
+                    .count(),
+                1,
+                "expected single warning '{expected}': {:?}",
+                catalog.warnings
+            );
+        }
     }
 }
