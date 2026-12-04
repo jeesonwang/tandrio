@@ -666,11 +666,7 @@ fn provider_authorized(
     !snapshot.disabled.contains(provider) && state.logged.contains(provider)
 }
 
-fn override_allows_model(
-    snapshot: &ProviderOverlaySnapshot,
-    provider: &str,
-    model: &str,
-) -> bool {
+fn override_allows_model(snapshot: &ProviderOverlaySnapshot, provider: &str, model: &str) -> bool {
     if !snapshot.overrides.contains_key(provider) {
         return true;
     }
@@ -770,7 +766,10 @@ impl SamplingAccess for AuxSamplingAccess {
         if !scope_authorized(&state, &snapshot, &scope.provider_id, &scope.model) {
             return Err(SamplingAccessError::AuthRequired);
         }
-        let credentials = match self.0.load_credentials(&state, &scope.provider_id, &snapshot) {
+        let credentials = match self
+            .0
+            .load_credentials(&state, &scope.provider_id, &snapshot)
+        {
             Ok(value) => value,
             Err(_) => {
                 if state.logged.contains(&scope.provider_id)
@@ -787,7 +786,9 @@ impl SamplingAccess for AuxSamplingAccess {
             .sampler_config(scope)
             .map_err(|_| SamplingAccessError::ScopeMismatch)?;
         remember(&mut state, &scope.provider_id, credentials);
-        self.0.authority.issue_for_endpoint(state.generation, config)
+        self.0
+            .authority
+            .issue_for_endpoint(state.generation, config)
     }
 
     fn is_current(&self, permit: &SamplingPermit) -> bool {
@@ -802,7 +803,10 @@ impl SamplingAccess for AuxSamplingAccess {
         {
             return false;
         }
-        let credentials = match self.0.load_credentials(&state, &scope.provider_id, &snapshot) {
+        let credentials = match self
+            .0
+            .load_credentials(&state, &scope.provider_id, &snapshot)
+        {
             Ok(value) => value,
             Err(_) => {
                 if state.logged.contains(&scope.provider_id)

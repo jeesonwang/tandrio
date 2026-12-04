@@ -347,7 +347,12 @@ impl SessionView for TuiView {
             .classifier_reason
             .as_deref()
             .map(crate::tui::transcript::sanitize_user_visible)
-            .map(|reason| reason.replace(['\u{2028}', '\u{2029}'], " ").trim().to_string())
+            .map(|reason| {
+                reason
+                    .replace(['\u{2028}', '\u{2029}'], " ")
+                    .trim()
+                    .to_string()
+            })
             .filter(|reason| !reason.is_empty());
         state.command = match &preview.display {
             Some(tools::ToolDisplayData::Execute(display)) => Some(display.command.clone()),

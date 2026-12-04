@@ -168,8 +168,7 @@ pub fn build_title_conversation_excerpt_for_session(
                 .map(|(is_user, text)| (*is_user, text.as_str()))
                 .collect()
         } else {
-            let (_, latest_user_text) =
-                dialog.iter().rev().find(|(is_user, _)| *is_user)?;
+            let (_, latest_user_text) = dialog.iter().rev().find(|(is_user, _)| *is_user)?;
             let tail_len = RECENT_MESSAGE_WINDOW.saturating_sub(1);
             let tail = &dialog[dialog.len().saturating_sub(tail_len)..];
             let mut merged = Vec::with_capacity(1 + tail.len());

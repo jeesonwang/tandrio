@@ -204,8 +204,7 @@ pub fn encode_responses_with_options(
             body["prompt_cache_key"] = json!(key);
         }
     }
-    let reasoning_active =
-        matches!(&req.reasoning, ReasoningRequest::Effort(effort) if !effort.eq_ignore_ascii_case("none"));
+    let reasoning_active = matches!(&req.reasoning, ReasoningRequest::Effort(effort) if !effort.eq_ignore_ascii_case("none"));
     if let ReasoningRequest::Effort(effort) = &req.reasoning {
         body["reasoning"]["effort"] = json!(effort);
     }

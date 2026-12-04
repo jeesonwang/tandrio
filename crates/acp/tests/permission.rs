@@ -753,7 +753,8 @@ async fn wait_late_permission_idle(
 
 async fn hard_deny_beats_bypass() -> HardDenied {
     let scripts = Scripts::new(vec![vec![read_env(), done("env-done")]]);
-    let (mut gateway, _) = start_with(ProtocolFlavor::V1, scripts, PermissionMode::Bypass, false).await;
+    let (mut gateway, _) =
+        start_with(ProtocolFlavor::V1, scripts, PermissionMode::Bypass, false).await;
     let session = gateway.open_session().await;
     std::fs::write(gateway.cwd().join(".env"), format!("TOKEN={SECRET}")).unwrap();
     let before = permission_frames(&gateway).len();

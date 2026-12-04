@@ -831,13 +831,9 @@ async fn acp_local_client_fs_symlink_escalates_and_plain_text_sets_user_authored
         backend: Arc::clone(&captured),
         workspace: Arc::clone(&captured_ws),
     });
-    let mut rig = AcpTestRig::start_with_factory(
-        ProtocolFlavor::V1,
-        ServerLimits::default(),
-        factory,
-        home,
-    )
-    .await;
+    let mut rig =
+        AcpTestRig::start_with_factory(ProtocolFlavor::V1, ServerLimits::default(), factory, home)
+            .await;
     rig.set_client_capabilities(json!({"fs": {"readTextFile": true, "writeTextFile": true}}));
     assert!(rig.initialize().await.get("result").is_some());
     let outside = tempfile::tempdir().unwrap();
@@ -969,10 +965,7 @@ async fn acp_local_client_fs_symlink_escalates_and_plain_text_sets_user_authored
     );
 
     // 3. P2-6: ACP /effort auto persists across session/load
-    let session_id = created["result"]["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_string();
     let set_effort = rig
         .call(
             "session/set_config_option",
@@ -997,7 +990,8 @@ async fn acp_local_client_fs_symlink_escalates_and_plain_text_sets_user_authored
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn acp_aux_scope_survives_pre_auth_session_logout_and_custom_sampler_factory_forwards_access() {
+async fn acp_aux_scope_survives_pre_auth_session_logout_and_custom_sampler_factory_forwards_access()
+{
     use acp::{CatalogAccess, ConnectionAuth, CredentialSource, CredentialState};
     use sampler::{SamplingAccess, SamplingAccessError};
     use std::collections::BTreeMap;
@@ -1036,7 +1030,11 @@ async fn acp_aux_scope_survives_pre_auth_session_logout_and_custom_sampler_facto
             parallel_tool_calls: None,
             parallel_tool_calls_overridden: false,
             generation: 0,
-            provider_scope: protocol::ProviderScope::new(ApiBackend::ChatCompletions, provider, model),
+            provider_scope: protocol::ProviderScope::new(
+                ApiBackend::ChatCompletions,
+                provider,
+                model,
+            ),
         }
     }
 
@@ -1068,7 +1066,8 @@ async fn acp_aux_scope_survives_pre_auth_session_logout_and_custom_sampler_facto
     let alt_small = protocol::ProviderScope::new(ApiBackend::ChatCompletions, "alt", "alt-small");
     let alt_expensive =
         protocol::ProviderScope::new(ApiBackend::ChatCompletions, "alt", "alt-expensive");
-    let main_scope = protocol::ProviderScope::new(ApiBackend::ChatCompletions, "main", "main-model");
+    let main_scope =
+        protocol::ProviderScope::new(ApiBackend::ChatCompletions, "main", "main-model");
     assert!(matches!(
         auth.begin_turn(&alt_small),
         Err(SamplingAccessError::AuthRequired)
@@ -1288,7 +1287,10 @@ async fn extension_queue_rejects_unauthenticated_or_logged_out_connection() {
         json!({"_meta":{"tandrio":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
     );
     let mut map = BTreeMap::new();
-    map.insert("main".into(), CredentialState::new("main", vec![cfg]).unwrap());
+    map.insert(
+        "main".into(),
+        CredentialState::new("main", vec![cfg]).unwrap(),
+    );
     let auth = rig
         .gateway()
         .install_auth(Arc::new(LocalMapSource(Mutex::new(map))), "main")
@@ -1408,7 +1410,11 @@ async fn provider_overlay_clears_stale_models_on_replace_logout_and_enforces_aux
             parallel_tool_calls: None,
             parallel_tool_calls_overridden: false,
             generation: 0,
-            provider_scope: protocol::ProviderScope::new(ApiBackend::ChatCompletions, provider, model),
+            provider_scope: protocol::ProviderScope::new(
+                ApiBackend::ChatCompletions,
+                provider,
+                model,
+            ),
         };
         cfg.provider_scope.provider_id = provider.into();
         cfg
@@ -1448,7 +1454,10 @@ async fn provider_overlay_clears_stale_models_on_replace_logout_and_enforces_aux
             *self.last_providers.lock().unwrap() = Some(start.context.providers.clone());
             self.inner.create(start, bindings).await
         }
-        async fn catalog(&self, context: &acp::FactoryContext) -> acp::AcpResult<Vec<RouteSnapshot>> {
+        async fn catalog(
+            &self,
+            context: &acp::FactoryContext,
+        ) -> acp::AcpResult<Vec<RouteSnapshot>> {
             *self.last_providers.lock().unwrap() = Some(context.providers.clone());
             self.inner.catalog(context).await
         }
@@ -1460,7 +1469,11 @@ async fn provider_overlay_clears_stale_models_on_replace_logout_and_enforces_aux
     };
     let inner_factory = Arc::new(
         ShellSessionFactory::new(storage)
-            .with_route(route_for("main", "main-model", "https://example.invalid/v1"))
+            .with_route(route_for(
+                "main",
+                "main-model",
+                "https://example.invalid/v1",
+            ))
             .with_sampler_factory(|| {
                 let (handle, _rx) = sampler::scripted_handle(Vec::new());
                 handle
@@ -1510,7 +1523,8 @@ async fn provider_overlay_clears_stale_models_on_replace_logout_and_enforces_aux
     assert_eq!(discovered, vec!["alt-small".to_string()]);
     auth.register_aux_scope("alt", "alt-small").unwrap();
     let aux_access = auth.aux_sampling_access();
-    let mut alt_scope = protocol::ProviderScope::new(ApiBackend::ChatCompletions, "alt", "alt-small");
+    let mut alt_scope =
+        protocol::ProviderScope::new(ApiBackend::ChatCompletions, "alt", "alt-small");
     alt_scope.provider_id = "alt".into();
     assert!(aux_access.begin_turn(&alt_scope).is_ok());
 

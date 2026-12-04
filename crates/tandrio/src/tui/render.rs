@@ -218,7 +218,11 @@ pub fn cycle_permission_mode(
     }
 }
 
-pub fn permission_cycle_notice(bypass: bool, accept_edits: bool, auto_approve: bool) -> &'static str {
+pub fn permission_cycle_notice(
+    bypass: bool,
+    accept_edits: bool,
+    auto_approve: bool,
+) -> &'static str {
     match permission_label(bypass, accept_edits, auto_approve) {
         "always-approve" => permission_toggle_notice(true, true),
         "auto" => permission_auto_notice(true),

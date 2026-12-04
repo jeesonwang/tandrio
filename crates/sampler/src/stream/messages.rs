@@ -450,9 +450,8 @@ impl MessagesAccumulator {
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        let map_bytes = |map: &HashMap<u32, String>| -> usize {
-            map.values().map(String::len).sum::<usize>()
-        };
+        let map_bytes =
+            |map: &HashMap<u32, String>| -> usize { map.values().map(String::len).sum::<usize>() };
         let tools_bytes: usize = self
             .tools
             .len()
@@ -471,7 +470,11 @@ impl MessagesAccumulator {
             .blocks
             .len()
             .saturating_mul(std::mem::size_of::<(u32, BlockKind)>())
-            .saturating_add(self.block_order.len().saturating_mul(std::mem::size_of::<u32>()));
+            .saturating_add(
+                self.block_order
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            );
         self.content
             .len()
             .saturating_add(self.provider_state_bytes)

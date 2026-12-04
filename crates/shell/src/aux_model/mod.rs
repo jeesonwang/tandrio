@@ -373,9 +373,7 @@ impl AuxModelRouter {
             SmallModelRoute::Unconfigured | SmallModelRoute::UnavailableInConnection { .. } => {
                 return;
             }
-            SmallModelRoute::Available(route) => {
-                (route.route_name.clone(), route.model_id.clone())
-            }
+            SmallModelRoute::Available(route) => (route.route_name.clone(), route.model_id.clone()),
         };
         if let Some(updated) = routes
             .iter()
@@ -475,8 +473,10 @@ impl AuxModelRouter {
         let mut request = ConversationRequest::new(scope, items, Vec::new());
         let mut effective_options = options.clone();
         apply_options_to_request(route, &mut request, &effective_options);
-        let reasoning_active = matches!(&request.reasoning, ReasoningRequest::MessagesAdaptive { .. })
-            || matches!(&request.reasoning, ReasoningRequest::Effort(e) if !e.eq_ignore_ascii_case("none"));
+        let reasoning_active = matches!(
+            &request.reasoning,
+            ReasoningRequest::MessagesAdaptive { .. }
+        ) || matches!(&request.reasoning, ReasoningRequest::Effort(e) if !e.eq_ignore_ascii_case("none"));
         if reasoning_active && effective_options.max_output_tokens < MIN_REASONING_AUX_OUTPUT_TOKENS
         {
             let raised = if route.endpoint.max_completion_tokens > 0 {

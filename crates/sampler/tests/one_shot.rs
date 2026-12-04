@@ -749,7 +749,11 @@ async fn http_401_and_403_with_stalled_body_returns_auth_not_timeout() {
             let _ = (&mut hold_rx).await;
         });
 
-        let expected_status = if status_line.contains("401") { 401 } else { 403 };
+        let expected_status = if status_line.contains("401") {
+            401
+        } else {
+            403
+        };
         let scope = derive_provider_scope(
             ApiBackend::ChatCompletions,
             None,
@@ -781,16 +785,9 @@ async fn http_401_and_403_with_stalled_body_returns_auth_not_timeout() {
             provider_scope: scope,
         };
         let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
-        let err = complete_once(
-            &client,
-            &cfg,
-            &req,
-            64,
-            Duration::from_millis(80),
-            &cancel,
-        )
-        .await
-        .unwrap_err();
+        let err = complete_once(&client, &cfg, &req, 64, Duration::from_millis(80), &cancel)
+            .await
+            .unwrap_err();
         let _ = hold_tx.send(());
         let _ = server.await;
         match err {
@@ -843,16 +840,11 @@ async fn slow_is_current_respects_call_deadline_and_does_not_issue_http() {
         delay: Duration::from_millis(400),
     });
     let budget = ContentBudget::new(64, 64 * 1024);
-    let sampler = OneShotSampler::guarded(
-        shared_sampling_client(),
-        source,
-        Some(Arc::clone(&budget)),
-    );
+    let sampler =
+        OneShotSampler::guarded(shared_sampling_client(), source, Some(Arc::clone(&budget)));
     let permit = sampler.begin_turn(&cfg.provider_scope).unwrap();
     let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
-    let payload = RequestBuilder::adopt(req, Some(&budget))
-        .unwrap()
-        .freeze();
+    let payload = RequestBuilder::adopt(req, Some(&budget)).unwrap().freeze();
 
     let started = Instant::now();
     let cancel = CancellationToken::new();
@@ -897,16 +889,11 @@ async fn cumulative_sse_events_exceeding_content_budget_abort_stream() {
     // 1024-byte budget allows the tiny initial request and individual SSE events (~130 bytes each),
     // but 25 cumulative 80-byte text chunks (= 2000 bytes retained) MUST exceed the budget.
     let budget = ContentBudget::new(32, 1024);
-    let sampler = OneShotSampler::guarded(
-        shared_sampling_client(),
-        source,
-        Some(Arc::clone(&budget)),
-    );
+    let sampler =
+        OneShotSampler::guarded(shared_sampling_client(), source, Some(Arc::clone(&budget)));
     let permit = sampler.begin_turn(&cfg.provider_scope).unwrap();
     let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
-    let payload = RequestBuilder::adopt(req, Some(&budget))
-        .unwrap()
-        .freeze();
+    let payload = RequestBuilder::adopt(req, Some(&budget)).unwrap().freeze();
     let cancel = CancellationToken::new();
     let err = sampler
         .complete_once_with_permit(&permit, payload, 128, Duration::from_secs(5), &cancel)
@@ -1013,7 +1000,10 @@ async fn stalled_4xx_5xx_error_bodies_do_not_turn_into_timeout_and_401_ignores_r
         .await
         .unwrap_err();
     assert!(
-        matches!(err, OneShotSamplingError::Sampling(SamplingError::Auth { status: 401, .. })),
+        matches!(
+            err,
+            OneShotSamplingError::Sampling(SamplingError::Auth { status: 401, .. })
+        ),
         "401 with x-should-retry must stay SamplingError::Auth, got {err:?}"
     );
 }
@@ -1036,11 +1026,8 @@ async fn unterminated_chunk_and_responses_output_item_ids_enforce_content_budget
     let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
     let source = Source::new(cfg.clone());
     let budget = ContentBudget::new(32, 1024);
-    let sampler = OneShotSampler::guarded(
-        shared_sampling_client(),
-        source,
-        Some(Arc::clone(&budget)),
-    );
+    let sampler =
+        OneShotSampler::guarded(shared_sampling_client(), source, Some(Arc::clone(&budget)));
     let permit = sampler.begin_turn(&cfg.provider_scope).unwrap();
     let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
     let payload = RequestBuilder::adopt(req, Some(&budget)).unwrap().freeze();
@@ -1123,10 +1110,17 @@ async fn sparse_chat_tool_index_and_repeated_messages_tool_use_stay_budgeted() {
         .expect(1)
         .mount(&sparse_server)
         .await;
-    let cfg = config_for(&sparse_server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    let cfg = config_for(
+        &sparse_server,
+        ApiBackend::ChatCompletions,
+        AuthScheme::Bearer,
+    );
     let budget = ContentBudget::new(64, 64 * 1024);
-    let sampler =
-        OneShotSampler::guarded(shared_sampling_client(), Source::new(cfg.clone()), Some(Arc::clone(&budget)));
+    let sampler = OneShotSampler::guarded(
+        shared_sampling_client(),
+        Source::new(cfg.clone()),
+        Some(Arc::clone(&budget)),
+    );
     let permit = sampler.begin_turn(&cfg.provider_scope).unwrap();
     let payload = RequestBuilder::adopt(
         request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO),
@@ -1135,7 +1129,13 @@ async fn sparse_chat_tool_index_and_repeated_messages_tool_use_stay_budgeted() {
     .unwrap()
     .freeze();
     let resp = sampler
-        .complete_once_with_permit(&permit, payload, 64, Duration::from_secs(5), &CancellationToken::new())
+        .complete_once_with_permit(
+            &permit,
+            payload,
+            64,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
         .await
         .expect("sparse tool index must not OOM");
     assert_eq!(resp.tool_calls().len(), 1);

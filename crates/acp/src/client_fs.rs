@@ -1192,11 +1192,7 @@ impl FileBackend for SplitReadBackend {
         self.edit.matches_approved_create(resolved, approved)
     }
 
-    fn matches_approved_identity(
-        &self,
-        resolved: &PathIdentity,
-        approved: &PathIdentity,
-    ) -> bool {
+    fn matches_approved_identity(&self, resolved: &PathIdentity, approved: &PathIdentity) -> bool {
         self.edit.matches_approved_identity(resolved, approved)
     }
 

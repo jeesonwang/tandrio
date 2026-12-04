@@ -2925,7 +2925,9 @@ mod tests {
     async fn rename_reset_blocks_later_turns_and_steer_inside_excluded_turn_stays_excluded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auto_title_reset_and_steer.jsonl");
-        let chat = ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
 
         let p1 = chat.reserve_prompt_index().await.unwrap();
         chat.push_indexed_user_message("kept turn".into(), p1)
@@ -2945,16 +2947,14 @@ mod tests {
         // `/rename --reset` before any auto-title must consistently suppress future auto-titles.
         assert!(chat.auto_title_context(40).await.unwrap().is_none());
         assert!(!chat
-            .push_auto_title_if_unset(
-                "Blocked After Reset".into(),
-                1,
-                before_reset.history_epoch,
-            )
+            .push_auto_title_if_unset("Blocked After Reset".into(), 1, before_reset.history_epoch,)
             .await
             .unwrap());
         // Now verify excluded turn with an interjection (`steer`) stays skipped.
         let excl_path = dir.path().join("auto_title_excluded_steer.jsonl");
-        let excl_chat = ChatStateHandle::spawn(excl_path, "sys".into()).await.unwrap();
+        let excl_chat = ChatStateHandle::spawn(excl_path, "sys".into())
+            .await
+            .unwrap();
         let k1 = excl_chat.reserve_prompt_index().await.unwrap();
         excl_chat
             .push_indexed_user_message("safe turn".into(), k1)
@@ -2985,7 +2985,10 @@ mod tests {
             ))
             .await
             .unwrap();
-        excl_chat.associate_prompt_id("turn-excl", k2).await.unwrap();
+        excl_chat
+            .associate_prompt_id("turn-excl", k2)
+            .await
+            .unwrap();
         excl_chat
             .exclude_turn_from_model_context("turn-excl")
             .await
@@ -3009,7 +3012,9 @@ mod tests {
 
         // P2-3: Long single turn with >=40 assistant messages still preserves the User prompt.
         let long_path = dir.path().join("long_turn_title.jsonl");
-        let long_chat = ChatStateHandle::spawn(long_path, "sys".into()).await.unwrap();
+        let long_chat = ChatStateHandle::spawn(long_path, "sys".into())
+            .await
+            .unwrap();
         let lp = long_chat.reserve_prompt_index().await.unwrap();
         long_chat
             .push_indexed_user_message("refactor auth module".into(), lp)
@@ -3055,7 +3060,9 @@ mod tests {
         // Occupy enough remaining budget so cloning big_msg for AutoTitleContext exceeds max_bytes.
         let snap = budget.snapshot();
         let remaining = snap.max_bytes.saturating_sub(snap.bytes);
-        let hold = budget.try_reserve(0, remaining.saturating_sub(500)).unwrap();
+        let hold = budget
+            .try_reserve(0, remaining.saturating_sub(500))
+            .unwrap();
         let err = bounded_chat
             .auto_title_context(40)
             .await

@@ -56,7 +56,11 @@ impl ChatCompletionsAccumulator {
         let Ok(emitted_u32) = u32::try_from(self.emitted_tool_done) else {
             return;
         };
-        let keys: Vec<u32> = self.tools.range(emitted_u32..).map(|(&idx, _)| idx).collect();
+        let keys: Vec<u32> = self
+            .tools
+            .range(emitted_u32..)
+            .map(|(&idx, _)| idx)
+            .collect();
         for idx in keys {
             let tool = &self.tools[&idx];
             if !tool.id.is_empty() && !tool.name.is_empty() {

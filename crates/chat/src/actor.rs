@@ -2209,9 +2209,7 @@ fn collect_auto_title_context(
                     continue;
                 }
                 if !user.interjection {
-                    skipping = user
-                        .prompt_index
-                        .is_some_and(|idx| excluded.contains(&idx));
+                    skipping = user.prompt_index.is_some_and(|idx| excluded.contains(&idx));
                 }
                 if skipping {
                     continue;

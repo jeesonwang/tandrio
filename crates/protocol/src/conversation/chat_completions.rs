@@ -59,8 +59,7 @@ fn encode_chat_completions_inner(
     if include_usage {
         body["stream_options"] = json!({ "include_usage": true });
     }
-    let reasoning_active =
-        matches!(&req.reasoning, ReasoningRequest::Effort(effort) if !effort.eq_ignore_ascii_case("none"));
+    let reasoning_active = matches!(&req.reasoning, ReasoningRequest::Effort(effort) if !effort.eq_ignore_ascii_case("none"));
     if let ReasoningRequest::Effort(effort) = &req.reasoning {
         body["reasoning_effort"] = json!(effort);
     }
