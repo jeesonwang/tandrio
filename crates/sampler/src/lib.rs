@@ -6,6 +6,7 @@ mod config;
 mod delivery;
 mod events;
 mod handle;
+mod headers;
 mod image_prepare;
 mod messages_cache;
 mod models;
@@ -36,6 +37,10 @@ pub use config::{
 pub use events::{SamplingError, SamplingEvent};
 pub use handle::{
     EndpointUpdate, EndpointUpdateFailure, NativeTurnBinding, SamplerHandle, TurnSampling,
+};
+pub use headers::{
+    invalidate_header_commands, resolve_request_headers, HeaderValues, ResolvedRequestHeaders,
+    DEFAULT_USER_AGENT,
 };
 pub use models::{discover_standard_models, DiscoveredModel, DiscoveryRequest};
 pub use one_shot::{complete_once, OneShotSampler, OneShotSamplingError};
