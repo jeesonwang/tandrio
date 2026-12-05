@@ -48,7 +48,7 @@ pub use agents_md::{
     STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
 };
 pub use anchored::{
-    copy_nofollow, filesystem_available_bytes, open_regular_nofollow, open_snapshot_nofollow,
+    copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow,
     read_regular_bounded_nofollow, relative_to_root, rename_nofollow, unlink_nofollow,
     write_nofollow, write_nofollow_with_mode, BoundedRegularRead, SnapshotOpen,
 };
@@ -78,8 +78,7 @@ pub use bridge::{
 pub use changes::inject_write_fault;
 pub use changes::{
     text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver, FileChangeSnapshot,
-    FileChangeStatus, FileChangeToken, SessionChangesSnapshot, ShellChangeObservation,
-    TurnDiffSnapshot,
+    FileChangeStatus, FileChangeToken, SessionChangesSnapshot, TurnDiffSnapshot,
 };
 pub use classifier_input::{
     bounded_text, build_mcp_classifier_input, mask_sensitive_json,
@@ -168,7 +167,6 @@ pub use shell_ast::{
     classify_shell_command_safety, classify_shell_command_safety_with_probe,
     is_shell_command_read_only_ast, GitConfigProbe, ShellCommandSafety,
 };
-pub use shell_ast::{ShellWrite, ShellWritePlan};
 pub use shell_state::{
     has_unsafe_shell_env_override, is_unsafe_startup_env_key, private_state_file,
     resolve_posix_shell, OwnedStateDump, ShellState, ShellStateSnapshot,

@@ -144,6 +144,38 @@ async fn cancel_kills_process_group() {
 }
 
 #[tokio::test]
+async fn already_cancelled_background_command_does_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+            dir.path().to_path_buf(),
+        ))),
+        Arc::new(TaskRegistry::new()),
+    );
+    let context = ctx(dir.path());
+    context.cancel.cancel();
+
+    let result = tool
+        .run(
+            &context,
+            BashArgs {
+                command: "printf launched > marker.txt".into(),
+                timeout: Some(2000),
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    let tasks = tool.tasks.snapshots();
+    tool.tasks.kill_all().await;
+
+    assert_eq!(result.outcome, protocol::InvocationOutcome::Cancelled);
+    assert!(tasks.is_empty(), "cancelled command registered a task");
+    assert!(!dir.path().join("marker.txt").exists());
+}
+
+#[tokio::test]
 async fn truncates_large_output_head_and_tail() {
     let out = run("python3 -c 'print(\"x\"*80000)'", None).await;
     assert!(out.ok, "{}", out.prompt_text);

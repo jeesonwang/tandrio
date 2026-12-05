@@ -9,14 +9,13 @@ use tools::{
 
 use super::{apply_diff, record, Inner, RawSnap};
 
-pub(super) type ObservedChange = (String, RawSnap, RawSnap);
-
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct TurnDiffReport {
     pub(super) generation: u64,
     pub(super) revision: u64,
     pub(super) turn_id: String,
     pub(super) files: Vec<FileChangeSnapshot>,
+    // Older reports may have been marked incomplete by shell observation.
     complete: bool,
 }
 
@@ -130,21 +129,14 @@ pub(super) struct TurnDiff {
     generation: u64,
     turn_id: String,
     inner: Mutex<Inner>,
-    complete: std::sync::atomic::AtomicBool,
 }
 
 impl TurnDiff {
-    pub(super) fn apply(&self, changes: Vec<ObservedChange>, complete: bool) -> TurnDiffReport {
+    pub(super) fn apply(&self, path: &str, before: &RawSnap, after: &RawSnap) -> TurnDiffReport {
         let mut inner = lock(&self.inner);
-        if !complete {
-            self.complete
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        for (path, before, after) in changes {
-            if let Some(job) = record(&mut inner, &path, &before, &after) {
-                let (added, removed) = text_line_delta(&job.before, &job.after);
-                apply_diff(&mut inner, &job.path, job.version, added, removed);
-            }
+        if let Some(job) = record(&mut inner, path, before, after) {
+            let (added, removed) = text_line_delta(&job.before, &job.after);
+            apply_diff(&mut inner, &job.path, job.version, added, removed);
         }
         inner.revision = inner.revision.saturating_add(1);
         TurnDiffReport {
@@ -152,7 +144,7 @@ impl TurnDiff {
             revision: inner.revision,
             turn_id: self.turn_id.clone(),
             files: inner.view("").files,
-            complete: self.complete.load(std::sync::atomic::Ordering::Relaxed),
+            complete: true,
         }
     }
 }
@@ -203,7 +195,6 @@ impl TurnDiffTracker {
             generation,
             turn_id: turn_id.to_owned(),
             inner: Mutex::new(Inner::default()),
-            complete: std::sync::atomic::AtomicBool::new(true),
         });
         let report = TurnDiffReport {
             generation,

@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -79,7 +78,7 @@ impl FileChangeToken {
     }
 }
 
-/// Optional observation around a file write or shell command.
+/// Optional hook around a confirmed `write_file` or `edit_file`.
 ///
 /// `before_write` and `after_write` run while the caller already holds the
 /// per-path file operation lock. Implementations must not take that lock again.
@@ -89,25 +88,6 @@ pub trait FileChangeObserver: Send + Sync {
     async fn before_write(&self, ctx: &ToolContext, path: &Path) -> Option<FileChangeToken>;
 
     async fn after_write(&self, ctx: &ToolContext, token: FileChangeToken, write_ok: bool);
-
-    /// Capture a shell command's baseline before it starts. Read-only commands
-    /// bypass this hook, and failed launches drop the observation.
-    async fn before_shell(
-        self: Arc<Self>,
-        _ctx: &ToolContext,
-        _cwd: &Path,
-        _writes: Option<crate::ShellWritePlan>,
-    ) -> Option<Box<dyn ShellChangeObservation>> {
-        None
-    }
-}
-
-/// An observation owned by the command until its foreground or background wait ends.
-#[async_trait]
-pub trait ShellChangeObservation: Send {
-    /// The ordinary exit status with complete, empty stderr and confirmed cleanup.
-    /// An interruption, diagnostic, or missing exit evidence yields `None`.
-    async fn finish(self: Box<Self>, exit_code: Option<i32>);
 }
 
 /// Logical-line additions and deletions. A trailing newline change is a

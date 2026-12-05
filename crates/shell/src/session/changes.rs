@@ -13,14 +13,12 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch, Notify};
 use tools::{
     text_line_delta, ChangesAvailability, FileChangeObserver, FileChangeStatus, FileChangeToken,
-    SessionChangesSnapshot, ShellChangeObservation, ToolContext, TurnDiffSnapshot,
+    SessionChangesSnapshot, ToolContext, TurnDiffSnapshot,
 };
 
-mod shell_diff;
 mod turn_diff;
-use shell_diff::ShellDiffFence;
 pub(super) use turn_diff::TurnDiffGuard;
-use turn_diff::{ObservedChange, TurnDiff, TurnDiffHistory, TurnDiffReport, TurnDiffTracker};
+use turn_diff::{TurnDiff, TurnDiffHistory, TurnDiffReport, TurnDiffTracker};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ChangesError {
@@ -50,7 +48,6 @@ pub struct ChangesLedger {
     cwd_canon: PathBuf,
     inner: Mutex<Inner>,
     turn_diff: TurnDiffTracker,
-    shell_scans: ShellDiffFence,
     work: Arc<Notify>,
     saves: Arc<SaveGate>,
     #[cfg(test)]
@@ -116,7 +113,6 @@ struct Pending {
     absolute: PathBuf,
     before: RawSnap,
     turn: Option<Arc<TurnDiff>>,
-    cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -331,16 +327,14 @@ impl ChangesLedger {
         }
     }
 
-    async fn record_turn_changes(
+    async fn record_turn_change(
         &self,
         turn: Arc<TurnDiff>,
-        changes: Vec<ObservedChange>,
-        complete: bool,
+        path: String,
+        before: RawSnap,
+        after: RawSnap,
     ) {
-        if changes.is_empty() && complete {
-            return;
-        }
-        match tokio::task::spawn_blocking(move || turn.apply(changes, complete)).await {
+        match tokio::task::spawn_blocking(move || turn.apply(&path, &before, &after)).await {
             Ok(report) => self.save_turn_diff(report).await,
             Err(error) => tracing::warn!(%error, "turn diff calculation failed"),
         }
@@ -670,7 +664,6 @@ impl ChangesLedger {
             cwd_canon: canonical_cwd(&cwd),
             inner: Mutex::new(inner),
             turn_diff,
-            shell_scans: ShellDiffFence::default(),
             work: Arc::new(Notify::new()),
             saves: Arc::new(SaveGate {
                 inflight: AtomicUsize::new(0),
@@ -980,15 +973,6 @@ fn versions_for_clear(id: &PersistId, files: &BTreeMap<String, FileRec>) -> Vec<
 
 #[async_trait]
 impl FileChangeObserver for ChangesLedger {
-    async fn before_shell(
-        self: Arc<Self>,
-        ctx: &ToolContext,
-        cwd: &Path,
-        writes: Option<tools::ShellWritePlan>,
-    ) -> Option<Box<dyn ShellChangeObservation>> {
-        shell_diff::capture(self, ctx, cwd, writes).await
-    }
-
     async fn before_write(&self, ctx: &ToolContext, path: &Path) -> Option<FileChangeToken> {
         let turn = self.turn_diff.capture(ctx);
         if turn.is_none() && self.is_unavailable() {
@@ -1018,7 +1002,6 @@ impl FileChangeObserver for ChangesLedger {
                 }
             }
         }
-        self.shell_scans.note_file_write();
         let before = read_snap(ctx, path).await;
         let prepared = {
             let mut inner = self.lock();
@@ -1038,7 +1021,6 @@ impl FileChangeObserver for ChangesLedger {
                     absolute: path.to_path_buf(),
                     before: before.clone(),
                     turn,
-                    cancel: Some(ctx.cancel.clone()),
                 },
             );
             (
@@ -1062,7 +1044,6 @@ impl FileChangeObserver for ChangesLedger {
         let Some(pending) = pending else {
             return;
         };
-        self.shell_scans.note_file_write();
         let after = read_snap(ctx, &pending.absolute).await;
         let changed = should_record(&pending.before, &after, write_ok);
         let save = PersistOp::Confirm {
@@ -1095,7 +1076,7 @@ impl FileChangeObserver for ChangesLedger {
         }
         if changed {
             if let Some(turn) = pending.turn {
-                self.record_turn_changes(turn, vec![(pending.path, pending.before, after)], true)
+                self.record_turn_change(turn, pending.path, pending.before, after)
                     .await;
             }
         }
@@ -1324,7 +1305,6 @@ fn apply_persist(inner: &mut Inner, op: PersistOp) -> bool {
                     absolute: PathBuf::new(),
                     before,
                     turn: None,
-                    cancel: None,
                 },
             );
             inner.revision = inner.revision.saturating_add(1);
@@ -1635,7 +1615,6 @@ fn decode_bytes(
                 absolute: PathBuf::new(),
                 before,
                 turn: None,
-                cancel: None,
             },
         );
     }
@@ -3205,13 +3184,7 @@ mod tests {
     }
 
     fn bash_script(command: &str, call_id: &str, block_until_ms: u64) -> ScriptedResponse {
-        bash_script_with_args(
-            serde_json::json!({ "command": command, "block_until_ms": block_until_ms }),
-            call_id,
-        )
-    }
-
-    fn bash_script_with_args(arguments: serde_json::Value, call_id: &str) -> ScriptedResponse {
+        let arguments = serde_json::json!({ "command": command, "block_until_ms": block_until_ms });
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
             response: ConversationResponse::assistant(
@@ -3366,198 +3339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn turn_diff_does_not_attribute_unrelated_editor_changes_to_bash() {
-        let workspace = tempfile::tempdir().unwrap();
-        let control = tempfile::tempdir().unwrap();
-        let started = control.path().join("started");
-        let release = control.path().join("release");
-        let command = format!(
-            "printf 'started' > \"{}\"; while [ ! -f \"{}\" ]; do :; done; printf 'code\\n' > bash.rs",
-            started.display(),
-            release.display()
-        );
-        let handle = Arc::new(
-            open_new(
-                workspace.path(),
-                vec![bash_script(&command, "bash", 5000), text_script("done")],
-            )
-            .await,
-        );
-        let active = tokio::spawn({
-            let handle = Arc::clone(&handle);
-            async move { prompt(&handle, "p1", "run bash").await }
-        });
-        timeout(Duration::from_secs(4), async {
-            while !started.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        std::fs::write(workspace.path().join("editor.rs"), "editor\n").unwrap();
-        std::fs::write(release, "").unwrap();
-        assert!(matches!(
-            active.await.unwrap(),
-            TurnOutcome::Completed { .. }
-        ));
-        let snapshot = handle.subscribe_turn_diff().borrow().clone();
-        assert_eq!(
-            std::fs::read_to_string(workspace.path().join("bash.rs")).unwrap(),
-            "code\n"
-        );
-        assert_eq!(
-            snapshot.availability,
-            ChangesAvailability::Ready,
-            "{snapshot:?}"
-        );
-        assert_eq!(snapshot.files.len(), 1, "{snapshot:?}");
-        assert_eq!(snapshot.files[0].path, "bash.rs");
-        assert_eq!(snapshot.totals(), Some((1, 0)));
-        handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn turn_diff_marks_editor_replacement_of_a_shell_target_incomplete() {
-        let workspace = tempfile::tempdir().unwrap();
-        let control = tempfile::tempdir().unwrap();
-        let release = control.path().join("release");
-        let target = workspace.path().join("target.rs");
-        let command = format!(
-            "printf 'bash\\n' > target.rs; while [ ! -f \"{}\" ]; do :; done",
-            release.display(),
-        );
-        let handle = Arc::new(
-            open_new(
-                workspace.path(),
-                vec![bash_script(&command, "bash", 5000), text_script("done")],
-            )
-            .await,
-        );
-        let active = tokio::spawn({
-            let handle = Arc::clone(&handle);
-            async move { prompt(&handle, "p1", "run bash").await }
-        });
-        timeout(Duration::from_secs(4), async {
-            while std::fs::read(&target).ok().as_deref() != Some(b"bash\n") {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        std::fs::write(target, "from editor\n").unwrap();
-        std::fs::write(release, "").unwrap();
-        assert!(matches!(
-            active.await.unwrap(),
-            TurnOutcome::Completed { .. }
-        ));
-        let snapshot = handle.subscribe_turn_diff().borrow().clone();
-        assert_eq!(
-            snapshot.availability,
-            ChangesAvailability::Unavailable,
-            "{snapshot:?}"
-        );
-        assert!(snapshot.files.is_empty(), "{snapshot:?}");
-        handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn turn_diff_requires_the_shell_to_execute_the_planned_redirect() {
-        for (target, timed_out) in [
-            ("target.rs", true),
-            ("target.rs/", false),
-            ("missing/file.rs", false),
-        ] {
-            let workspace = tempfile::tempdir().unwrap();
-            let control = tempfile::tempdir().unwrap();
-            let started = control.path().join("started");
-            let release = control.path().join("release");
-            let wait = format!(
-                "printf started > \"{}\"; while [ ! -f \"{}\" ]; do :; done",
-                started.display(),
-                release.display()
-            );
-            let command = if timed_out {
-                format!("{wait}; printf 'code\\n' > {target}")
-            } else {
-                format!("printf 'code\\n' > {target}; {wait}; printf 'own\\n' > real.rs")
-            };
-            let script = if timed_out {
-                bash_script_with_args(
-                    serde_json::json!({ "command": command, "timeout": 1000 }),
-                    "bash",
-                )
-            } else {
-                bash_script(&command, "bash", 5000)
-            };
-            let handle =
-                Arc::new(open_new(workspace.path(), vec![script, text_script("done")]).await);
-            let active = tokio::spawn({
-                let handle = Arc::clone(&handle);
-                async move { prompt(&handle, "p1", "run bash").await }
-            });
-            timeout(Duration::from_secs(4), async {
-                while !started.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-            let editor = workspace.path().join(target.trim_end_matches('/'));
-            std::fs::create_dir_all(editor.parent().unwrap()).unwrap();
-            std::fs::write(editor, "code\n").unwrap();
-            if !timed_out {
-                std::fs::write(release, "").unwrap();
-            }
-            assert!(matches!(
-                active.await.unwrap(),
-                TurnOutcome::Completed { .. }
-            ));
-            let snapshot = handle.subscribe_turn_diff().borrow().clone();
-            assert_eq!(
-                snapshot.availability,
-                ChangesAvailability::Unavailable,
-                "{target}: {snapshot:?}"
-            );
-            assert!(snapshot.files.is_empty(), "{target}: {snapshot:?}");
-            handle.shutdown().await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn turn_diff_does_not_count_case_aliases_as_distinct_shell_targets() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path();
-        std::fs::write(cwd.join("lower.rs"), "old\n").unwrap();
-        let aliases = cwd.join("LOWER.rs").exists();
-        let handle = open_new(
-            cwd,
-            vec![
-                bash_script(
-                    "printf 'new\\n' > lower.rs; printf 'new\\n' > LOWER.rs",
-                    "bash",
-                    5000,
-                ),
-                text_script("done"),
-            ],
-        )
-        .await;
-        assert!(matches!(
-            prompt(&handle, "p1", "run bash").await,
-            TurnOutcome::Completed { .. }
-        ));
-        let snapshot = handle.subscribe_turn_diff().borrow().clone();
-        if aliases {
-            assert!(snapshot.files.len() <= 1, "{snapshot:?}");
-            assert_eq!(snapshot.availability, ChangesAvailability::Unavailable);
-        } else if cfg!(any(target_os = "macos", target_os = "linux")) {
-            assert_eq!(snapshot.files.len(), 2, "{snapshot:?}");
-            assert_eq!(snapshot.totals(), Some((2, 1)));
-        }
-        handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn turn_diff_preserves_execution_with_opaque_shell_writes() {
+    async fn turn_diff_stays_empty_and_ready_after_bash_writes() {
         let workspace = tempfile::tempdir().unwrap();
         let cwd = workspace.path();
         let handle = open_new(
@@ -3577,62 +3359,21 @@ mod tests {
             "text"
         );
         let snapshot = handle.subscribe_turn_diff().borrow().clone();
+        assert_eq!(snapshot.turn_id.as_deref(), Some("p1"));
         assert_eq!(
             snapshot.availability,
-            ChangesAvailability::Unavailable,
+            ChangesAvailability::Ready,
             "{snapshot:?}"
         );
         assert!(snapshot.files.is_empty(), "{snapshot:?}");
+        assert_eq!(snapshot.totals(), Some((0, 0)));
         handle.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn turn_diff_includes_bash_writes_to_tracked_ignored_files() {
-        let workspace = tempfile::tempdir().unwrap();
-        let cwd = workspace.path();
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .current_dir(cwd)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            output.stdout
-        };
-        git(&["init", "-q"]);
-        std::fs::create_dir(cwd.join("generated")).unwrap();
-        std::fs::write(cwd.join(".gitignore"), "generated/\n").unwrap();
-        std::fs::write(cwd.join("generated/tracked.rs"), "old\n").unwrap();
-        git(&["add", "-f", "generated/tracked.rs"]);
-        assert_eq!(git(&["ls-files"]), b"generated/tracked.rs\n");
-        let handle = open_new(
-            cwd,
-            vec![
-                bash_script("printf 'new\\n' >> generated/tracked.rs", "bash", 5000),
-                text_script("done"),
-            ],
-        )
-        .await;
-        assert!(matches!(
-            prompt(&handle, "p1", "edit the file").await,
-            TurnOutcome::Completed { .. }
-        ));
-        let snapshot = handle.subscribe_turn_diff().borrow().clone();
-        assert_eq!(snapshot.files.len(), 1, "{snapshot:?}");
-        assert_eq!(snapshot.files[0].path, "generated/tracked.rs");
-        assert_eq!(snapshot.totals(), Some((1, 0)));
-        handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn turn_diff_counts_bash_after_file_tool_writes() {
+    async fn turn_diff_counts_only_file_tool_writes_in_a_mixed_turn() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
-        std::fs::write(cwd.join(".gitignore"), "tracked.rs\n").unwrap();
         let handle = open_new(
             cwd,
             vec![
@@ -3667,55 +3408,10 @@ mod tests {
         .unwrap()
         .unwrap()
         .clone();
-        assert_eq!(snapshot.files.len(), 2, "{snapshot:?}");
-        assert_eq!(snapshot.totals(), Some((3, 0)), "{snapshot:?}");
-        handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn turn_diff_records_background_bash_after_it_exits() {
-        let dir = tempfile::tempdir().unwrap();
-        let control = tempfile::tempdir().unwrap();
-        let signal = control.path().join("continue");
-        let cwd = dir.path();
-        let command = format!(
-            "while [ ! -f \"{}\" ]; do :; done; printf 'from bash\\n' > late.rs; exit 1",
-            signal.display()
-        );
-        let handle = open_new(
-            cwd,
-            vec![
-                bash_background_script(&command, "bash"),
-                text_script("running"),
-                text_script("next"),
-            ],
-        )
-        .await;
-        for id in ["p1", "p2"] {
-            assert!(matches!(
-                prompt(&handle, id, "continue").await,
-                TurnOutcome::Completed { .. }
-            ));
-        }
-        assert!(!cwd.join("late.rs").exists());
-        std::fs::write(signal, "go").unwrap();
-        let ledger = handle.changes_ledger().unwrap();
-        let saved = timeout(Duration::from_secs(5), async {
-            loop {
-                let report = ledger.lock().turn_history.report(1).cloned();
-                if let Some(report) = report.filter(|report| !report.files.is_empty()) {
-                    break report;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(saved.turn_id, "p1");
-        assert_eq!(saved.files.len(), 1);
-        assert_eq!(saved.files[0].path, "late.rs");
-        assert_eq!(saved.files[0].additions, Some(1));
-        assert!(handle.subscribe_turn_diff().borrow().files.is_empty());
+        assert_eq!(snapshot.availability, ChangesAvailability::Ready);
+        assert_eq!(snapshot.files.len(), 1, "{snapshot:?}");
+        assert_eq!(snapshot.files[0].path, "tracked.rs");
+        assert_eq!(snapshot.totals(), Some((1, 0)), "{snapshot:?}");
         handle.shutdown().await.unwrap();
     }
 

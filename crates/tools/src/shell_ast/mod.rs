@@ -1,9 +1,5 @@
 mod git_config;
 mod safety_rules;
-mod write_evidence;
-
-pub(crate) use write_evidence::literal_shell_writes;
-pub use write_evidence::{ShellWrite, ShellWritePlan};
 
 use std::cell::RefCell;
 use std::path::Path;
