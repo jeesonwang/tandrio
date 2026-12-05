@@ -1,11 +1,14 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::tool::ToolContext;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileChangeStatus {
     Added,
     Modified,
@@ -20,7 +23,7 @@ pub enum ChangesAvailability {
     Unavailable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FileChangeSnapshot {
     pub path: String,
     pub status: FileChangeStatus,
@@ -34,6 +37,16 @@ pub struct SessionChangesSnapshot {
     pub revision: u64,
     pub availability: ChangesAvailability,
     pub durable: bool,
+    pub files: Vec<FileChangeSnapshot>,
+}
+
+/// Latest live diff for one parent turn. The session ledger has its own storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDiffSnapshot {
+    pub parent_session_id: String,
+    pub turn_id: Option<String>,
+    pub revision: u64,
+    pub availability: ChangesAvailability,
     pub files: Vec<FileChangeSnapshot>,
 }
 
@@ -66,7 +79,7 @@ impl FileChangeToken {
     }
 }
 
-/// Optional hook around a confirmed `write_file` or `edit_file`.
+/// Optional observation around a file write or shell command.
 ///
 /// `before_write` and `after_write` run while the caller already holds the
 /// per-path file operation lock. Implementations must not take that lock again.
@@ -76,6 +89,25 @@ pub trait FileChangeObserver: Send + Sync {
     async fn before_write(&self, ctx: &ToolContext, path: &Path) -> Option<FileChangeToken>;
 
     async fn after_write(&self, ctx: &ToolContext, token: FileChangeToken, write_ok: bool);
+
+    /// Capture a shell command's baseline before it starts. Read-only commands
+    /// bypass this hook, and failed launches drop the observation.
+    async fn before_shell(
+        self: Arc<Self>,
+        _ctx: &ToolContext,
+        _cwd: &Path,
+        _writes: Option<crate::ShellWritePlan>,
+    ) -> Option<Box<dyn ShellChangeObservation>> {
+        None
+    }
+}
+
+/// An observation owned by the command until its foreground or background wait ends.
+#[async_trait]
+pub trait ShellChangeObservation: Send {
+    /// The ordinary exit status with complete, empty stderr and confirmed cleanup.
+    /// An interruption, diagnostic, or missing exit evidence yields `None`.
+    async fn finish(self: Box<Self>, exit_code: Option<i32>);
 }
 
 /// Logical-line additions and deletions. A trailing newline change is a
@@ -141,20 +173,31 @@ pub(crate) fn apply_write_fault(_path: &Path, res: std::io::Result<()>) -> std::
 
 impl SessionChangesSnapshot {
     pub fn totals(&self) -> Option<(usize, usize)> {
-        if self.availability != ChangesAvailability::Ready {
+        sum_diff(self.availability, &self.files)
+    }
+}
+
+impl TurnDiffSnapshot {
+    pub fn totals(&self) -> Option<(usize, usize)> {
+        sum_diff(self.availability, &self.files)
+    }
+}
+
+fn sum_diff(
+    availability: ChangesAvailability,
+    files: &[FileChangeSnapshot],
+) -> Option<(usize, usize)> {
+    if availability != ChangesAvailability::Ready {
+        return None;
+    }
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for file in files {
+        if file.status == FileChangeStatus::Unknown {
             return None;
         }
-        let mut added = 0usize;
-        let mut removed = 0usize;
-        for file in &self.files {
-            if file.status == FileChangeStatus::Unknown {
-                return None;
-            }
-            let file_added = file.additions?;
-            let file_removed = file.deletions?;
-            added = added.checked_add(file_added)?;
-            removed = removed.checked_add(file_removed)?;
-        }
-        Some((added, removed))
+        added = added.checked_add(file.additions?)?;
+        removed = removed.checked_add(file.deletions?)?;
     }
+    Some((added, removed))
 }

@@ -278,7 +278,7 @@ pub struct TuiView {
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
     subagents: Vec<tools::AgentSnapshot>,
-    changes: tools::SessionChangesSnapshot,
+    changes: tools::TurnDiffSnapshot,
     bound_changes_session: String,
     changes_generation: u64,
     running: Vec<tools::RunningTaskSnapshot>,
@@ -445,7 +445,7 @@ impl TuiView {
             editing_queue: None,
             permission: None,
             subagents: Vec::new(),
-            changes: empty_session_changes(),
+            changes: empty_turn_diff(),
             bound_changes_session: String::new(),
             changes_generation: 0,
             running: Vec::new(),
@@ -708,12 +708,12 @@ impl TuiView {
     }
 }
 
-fn empty_session_changes() -> tools::SessionChangesSnapshot {
-    tools::SessionChangesSnapshot {
+fn empty_turn_diff() -> tools::TurnDiffSnapshot {
+    tools::TurnDiffSnapshot {
         parent_session_id: String::new(),
+        turn_id: None,
         revision: 0,
         availability: tools::ChangesAvailability::Ready,
-        durable: true,
         files: Vec::new(),
     }
 }

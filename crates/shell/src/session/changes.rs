@@ -10,11 +10,17 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tools::{
     text_line_delta, ChangesAvailability, FileChangeObserver, FileChangeStatus, FileChangeToken,
-    SessionChangesSnapshot, ToolContext,
+    SessionChangesSnapshot, ShellChangeObservation, ToolContext, TurnDiffSnapshot,
 };
+
+mod shell_diff;
+mod turn_diff;
+use shell_diff::ShellDiffFence;
+pub(super) use turn_diff::TurnDiffGuard;
+use turn_diff::{ObservedChange, TurnDiff, TurnDiffHistory, TurnDiffReport, TurnDiffTracker};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ChangesError {
@@ -32,7 +38,8 @@ pub enum ChangesError {
     Invalid,
 }
 
-const SCHEMA: u32 = 1;
+const SESSION_SCHEMA: u32 = 1;
+const TURN_REPORT_SCHEMA: u32 = 2;
 const VERSION_BUDGET: usize = 1024 * 1024;
 const LEDGER_BUDGET: usize = 16 * 1024 * 1024;
 
@@ -42,6 +49,8 @@ pub struct ChangesLedger {
     cwd_lex: PathBuf,
     cwd_canon: PathBuf,
     inner: Mutex<Inner>,
+    turn_diff: TurnDiffTracker,
+    shell_scans: ShellDiffFence,
     work: Arc<Notify>,
     saves: Arc<SaveGate>,
     #[cfg(test)]
@@ -64,6 +73,7 @@ struct SaveGate {
 
 #[derive(Default)]
 struct Inner {
+    scope: ChangesScope,
     revision: u64,
     text_bytes: usize,
     files: BTreeMap<String, FileRec>,
@@ -77,11 +87,11 @@ struct Inner {
     persist_closed: bool,
     display: Vec<mpsc::UnboundedSender<SessionChangesSnapshot>>,
     store: Option<StoreState>,
+    turn_history: TurnDiffHistory,
 }
 
 struct StoreState {
     session_path: PathBuf,
-    unavailable: bool,
     save_failed: bool,
     durable_ok: bool,
     /// Failed persists. A success clears only the ids that operation covers.
@@ -105,6 +115,8 @@ struct Pending {
     path: String,
     absolute: PathBuf,
     before: RawSnap,
+    turn: Option<Arc<TurnDiff>>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -158,6 +170,8 @@ enum PersistId {
     Confirm(OpKey),
     Diff { path: String, version: u64 },
     Rewind(Vec<(String, u8)>),
+    TurnDiff { generation: u64, revision: u64 },
+    ClearTurns(u64),
 }
 
 enum PersistOp {
@@ -185,6 +199,26 @@ enum PersistOp {
         removed: usize,
     },
     Rewind(Vec<RewindOp>),
+    TurnDiff(TurnDiffReport),
+    ClearTurns(u64),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ChangesScope {
+    #[default]
+    Session,
+    TurnReports,
+    Unavailable,
+}
+
+impl ChangesScope {
+    fn permits(self, op: &PersistOp) -> bool {
+        match self {
+            Self::Session => true,
+            Self::TurnReports => matches!(op, PersistOp::TurnDiff(_) | PersistOp::ClearTurns(_)),
+            Self::Unavailable => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -204,6 +238,8 @@ struct EncodedLedger {
     files: Vec<EncodedFile>,
     pending: Vec<EncodedPending>,
     completed: Vec<EncodedOp>,
+    #[serde(default, skip_serializing_if = "TurnDiffHistory::is_empty")]
+    turn_history: TurnDiffHistory,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,6 +296,62 @@ impl ChangesLedger {
 
     pub fn snapshot(&self) -> SessionChangesSnapshot {
         self.lock().view(&self.parent_session_id)
+    }
+
+    pub(super) fn begin_turn_diff(
+        self: &Arc<Self>,
+        executor_session_id: &str,
+        turn_id: &str,
+    ) -> Option<TurnDiffGuard> {
+        if executor_session_id != self.parent_session_id {
+            return None;
+        }
+        let (guard, report) = self.turn_diff.start(turn_id);
+        if self.lock().turn_history.insert(report.clone()) {
+            let op = PersistOp::TurnDiff(report);
+            if let Some(target) = self.begin_save(&op) {
+                let ledger = Arc::clone(self);
+                tokio::spawn(async move { ledger.save_reserved(target, op).await });
+            }
+        }
+        Some(guard)
+    }
+
+    pub(super) fn subscribe_turn_diff(&self) -> watch::Receiver<TurnDiffSnapshot> {
+        self.turn_diff.subscribe()
+    }
+
+    pub(super) async fn clear_turn_diff(&self, executor_session_id: &str) {
+        if executor_session_id != self.parent_session_id {
+            return;
+        }
+        if let Some(generation) = self.turn_diff.clear() {
+            self.lock().turn_history.clear(generation);
+            self.save_now(PersistOp::ClearTurns(generation)).await;
+        }
+    }
+
+    async fn record_turn_changes(
+        &self,
+        turn: Arc<TurnDiff>,
+        changes: Vec<ObservedChange>,
+        complete: bool,
+    ) {
+        if changes.is_empty() && complete {
+            return;
+        }
+        match tokio::task::spawn_blocking(move || turn.apply(changes, complete)).await {
+            Ok(report) => self.save_turn_diff(report).await,
+            Err(error) => tracing::warn!(%error, "turn diff calculation failed"),
+        }
+    }
+
+    async fn save_turn_diff(&self, report: TurnDiffReport) {
+        let retained = self.lock().turn_history.insert(report.clone());
+        self.turn_diff.publish(&report);
+        if retained {
+            self.save_now(PersistOp::TurnDiff(report)).await;
+        }
     }
 
     /// Baseline and latest text captured from the file backend, when both are text.
@@ -325,6 +417,7 @@ impl ChangesLedger {
                 &session_path,
                 &parent_session_id,
                 &cwd_canon,
+                ChangesScope::Session,
                 PersistOp::EnsureEmpty,
             )
             .map(|_| ())
@@ -344,7 +437,6 @@ impl ChangesLedger {
             let inner = Inner {
                 store: Some(StoreState {
                     session_path,
-                    unavailable: false,
                     save_failed: false,
                     durable_ok: false,
                     failed: HashSet::new(),
@@ -355,34 +447,56 @@ impl ChangesLedger {
             ledger.persist_now(PersistOp::EnsureEmpty);
             return ledger;
         }
-        let bytes = chat::read_changes_bytes(&session_path);
-        let bytes = match bytes {
-            Ok(bytes) => bytes,
-            Err(_) => return Self::unavailable(parent_session_id, cwd, session_path),
-        };
-        let Some(bytes) = bytes else {
-            return Self::unavailable(parent_session_id, cwd, session_path);
+        let bytes = match chat::read_changes_bytes(&session_path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                // The aggregate baseline cannot be recovered, but new turns can
+                // create a reports-only sidecar when their first report is saved.
+                return Self::open_without_session_changes(
+                    parent_session_id,
+                    cwd,
+                    session_path,
+                    ChangesScope::TurnReports,
+                );
+            }
+            Err(_) => {
+                return Self::open_without_session_changes(
+                    parent_session_id,
+                    cwd,
+                    session_path,
+                    ChangesScope::Unavailable,
+                );
+            }
         };
         match Self::restore(&parent_session_id, &cwd, &bytes) {
             Ok(ledger) => {
                 ledger.lock().store = Some(StoreState {
                     session_path,
-                    unavailable: false,
                     save_failed: false,
                     durable_ok: true,
                     failed: HashSet::new(),
                 });
                 ledger
             }
-            Err(_) => Self::unavailable(parent_session_id, cwd, session_path),
+            Err(_) => Self::open_without_session_changes(
+                parent_session_id,
+                cwd,
+                session_path,
+                ChangesScope::Unavailable,
+            ),
         }
     }
 
-    fn unavailable(parent_session_id: String, cwd: PathBuf, session_path: PathBuf) -> Arc<Self> {
+    fn open_without_session_changes(
+        parent_session_id: String,
+        cwd: PathBuf,
+        session_path: PathBuf,
+        scope: ChangesScope,
+    ) -> Arc<Self> {
         let inner = Inner {
+            scope,
             store: Some(StoreState {
                 session_path,
-                unavailable: true,
                 save_failed: false,
                 durable_ok: false,
                 failed: HashSet::new(),
@@ -549,11 +663,14 @@ impl ChangesLedger {
     }
 
     fn boot(parent_session_id: String, cwd: PathBuf, inner: Inner) -> Arc<Self> {
+        let turn_diff = TurnDiffTracker::new(&parent_session_id, &inner.turn_history);
         let ledger = Arc::new(Self {
             parent_session_id,
             cwd_lex: lexical(&cwd),
             cwd_canon: canonical_cwd(&cwd),
             inner: Mutex::new(inner),
+            turn_diff,
+            shell_scans: ShellDiffFence::default(),
             work: Arc::new(Notify::new()),
             saves: Arc::new(SaveGate {
                 inflight: AtomicUsize::new(0),
@@ -649,18 +766,15 @@ impl ChangesLedger {
         self.work.notify_waiters();
     }
 
-    fn begin_save(&self) -> Option<PathBuf> {
+    fn begin_save(&self, op: &PersistOp) -> Option<(PathBuf, ChangesScope)> {
         let inner = self.lock();
-        if inner.persist_closed {
+        if inner.persist_closed || !inner.scope.permits(op) {
             return None;
         }
         let store = inner.store.as_ref()?;
-        if store.unavailable {
-            return None;
-        }
         let path = store.session_path.clone();
         self.saves.inflight.fetch_add(1, Ordering::SeqCst);
-        Some(path)
+        Some((path, inner.scope))
     }
 
     fn complete_job(&self, path: &str, version: u64, added: usize, removed: usize) {
@@ -673,10 +787,7 @@ impl ChangesLedger {
     }
 
     fn is_unavailable(&self) -> bool {
-        self.lock()
-            .store
-            .as_ref()
-            .is_some_and(|store| store.unavailable)
+        self.lock().scope != ChangesScope::Session
     }
 
     fn note_inflight(&self, delta: isize) {
@@ -697,56 +808,49 @@ impl ChangesLedger {
 
     fn persist_now(&self, op: PersistOp) {
         let id = persist_id(&op);
-        let Some(path) = self.begin_save() else {
+        let Some((path, scope)) = self.begin_save(&op) else {
             return;
         };
-        let parent_id = self.parent_session_id.clone();
-        let cwd = self.cwd_canon.clone();
-        let result = commit_op(&path, &parent_id, &cwd, op);
+        let result = commit_op(&path, &self.parent_session_id, &self.cwd_canon, scope, op);
         self.finish_save(id, Ok(result));
     }
 
     async fn save_now(&self, op: PersistOp) {
-        let id = persist_id(&op);
-        let Some(path) = self.begin_save() else {
+        let Some(target) = self.begin_save(&op) else {
             return;
         };
+        self.save_reserved(target, op).await;
+    }
+
+    async fn save_reserved(&self, (path, scope): (PathBuf, ChangesScope), op: PersistOp) {
+        let id = persist_id(&op);
         let parent_id = self.parent_session_id.clone();
         let cwd = self.cwd_canon.clone();
         let result =
-            tokio::task::spawn_blocking(move || commit_op(&path, &parent_id, &cwd, op)).await;
+            tokio::task::spawn_blocking(move || commit_op(&path, &parent_id, &cwd, scope, op))
+                .await;
         self.finish_save(id, result);
     }
 
     fn schedule_diff_save(self: &Arc<Self>, op: PersistOp) {
-        let id = persist_id(&op);
-        let parent_id = self.parent_session_id.clone();
-        let cwd = self.cwd_canon.clone();
-        let path = {
+        let target = {
             let mut inner = self.lock();
             inner.unscheduled_diffs = inner.unscheduled_diffs.saturating_sub(1);
-            if inner.persist_closed {
+            if inner.persist_closed || !inner.scope.permits(&op) {
                 None
             } else {
-                match inner.store.as_ref() {
-                    Some(store) if !store.unavailable => {
-                        self.saves.inflight.fetch_add(1, Ordering::SeqCst);
-                        Some(store.session_path.clone())
-                    }
-                    _ => None,
-                }
+                inner.store.as_ref().map(|store| {
+                    self.saves.inflight.fetch_add(1, Ordering::SeqCst);
+                    (store.session_path.clone(), inner.scope)
+                })
             }
         };
         self.work.notify_waiters();
-        let Some(path) = path else {
+        let Some(target) = target else {
             return;
         };
         let ledger = Arc::clone(self);
-        tokio::spawn(async move {
-            let result =
-                tokio::task::spawn_blocking(move || commit_op(&path, &parent_id, &cwd, op)).await;
-            ledger.finish_save(id, result);
-        });
+        tokio::spawn(async move { ledger.save_reserved(target, op).await });
     }
 
     fn finish_save(
@@ -760,9 +864,9 @@ impl ChangesLedger {
         };
         {
             let mut inner = self.lock();
-            let open = inner.store.as_ref().is_some_and(|store| !store.unavailable);
+            let open = inner.store.is_some() && inner.scope != ChangesScope::Unavailable;
             if open {
-                let superseded = diff_failure_already_superseded(&id, &inner.files);
+                let superseded = save_failure_already_superseded(&id, &inner);
                 if applied == Some(true) {
                     let versions = versions_for_clear(&id, &inner.files);
                     if let Some(store) = inner.store.as_mut() {
@@ -785,11 +889,16 @@ impl ChangesLedger {
 /// the replace finished. The newer commit's clear has run, and no later save
 /// of this path is guaranteed to drop the id. An equal version is still the
 /// outstanding stats save.
-fn diff_failure_already_superseded(id: &PersistId, files: &BTreeMap<String, FileRec>) -> bool {
+fn save_failure_already_superseded(id: &PersistId, inner: &Inner) -> bool {
     match id {
-        PersistId::Diff { path, version } => {
-            files.get(path).is_some_and(|file| file.version > *version)
-        }
+        PersistId::Diff { path, version } => inner
+            .files
+            .get(path)
+            .is_some_and(|file| file.version > *version),
+        PersistId::TurnDiff {
+            generation,
+            revision,
+        } => inner.turn_history.supersedes(*generation, *revision),
         _ => false,
     }
 }
@@ -816,6 +925,15 @@ fn clear_saved_failure(store: &mut StoreState, id: &PersistId, versions: &[(Stri
                 } => failed_path != path || *failed_version > *version,
                 _ => true,
             });
+        }
+        PersistId::TurnDiff {
+            generation,
+            revision,
+        } => {
+            store.failed.retain(|failed| !matches!(failed, PersistId::TurnDiff { generation: old, revision: version } if old == generation && version <= revision));
+        }
+        PersistId::ClearTurns(generation) => {
+            store.failed.retain(|failed| !matches!(failed, PersistId::TurnDiff { generation: old, .. } | PersistId::ClearTurns(old) if old <= generation));
         }
         other => {
             store.failed.remove(other);
@@ -862,8 +980,18 @@ fn versions_for_clear(id: &PersistId, files: &BTreeMap<String, FileRec>) -> Vec<
 
 #[async_trait]
 impl FileChangeObserver for ChangesLedger {
+    async fn before_shell(
+        self: Arc<Self>,
+        ctx: &ToolContext,
+        cwd: &Path,
+        writes: Option<tools::ShellWritePlan>,
+    ) -> Option<Box<dyn ShellChangeObservation>> {
+        shell_diff::capture(self, ctx, cwd, writes).await
+    }
+
     async fn before_write(&self, ctx: &ToolContext, path: &Path) -> Option<FileChangeToken> {
-        if self.is_unavailable() {
+        let turn = self.turn_diff.capture(ctx);
+        if turn.is_none() && self.is_unavailable() {
             return None;
         }
         let rel = match tools::FileReadPathMode::for_operation(
@@ -890,6 +1018,7 @@ impl FileChangeObserver for ChangesLedger {
                 }
             }
         }
+        self.shell_scans.note_file_write();
         let before = read_snap(ctx, path).await;
         let prepared = {
             let mut inner = self.lock();
@@ -908,6 +1037,8 @@ impl FileChangeObserver for ChangesLedger {
                     path: rel.clone(),
                     absolute: path.to_path_buf(),
                     before: before.clone(),
+                    turn,
+                    cancel: Some(ctx.cancel.clone()),
                 },
             );
             (
@@ -931,7 +1062,9 @@ impl FileChangeObserver for ChangesLedger {
         let Some(pending) = pending else {
             return;
         };
+        self.shell_scans.note_file_write();
         let after = read_snap(ctx, &pending.absolute).await;
+        let changed = should_record(&pending.before, &after, write_ok);
         let save = PersistOp::Confirm {
             path: pending.path.clone(),
             executor: pending.origin.as_ref().map(|key| key.executor.clone()),
@@ -947,10 +1080,10 @@ impl FileChangeObserver for ChangesLedger {
                 inner.inflight_ops.remove(&origin);
                 inner.completed.insert(origin);
             }
-            if !should_record(&pending.before, &after, write_ok) {
+            if !changed || inner.scope != ChangesScope::Session {
                 None
             } else {
-                let job = record(&mut inner, pending, after);
+                let job = record(&mut inner, &pending.path, &pending.before, &after);
                 inner.revision = inner.revision.saturating_add(1);
                 publish(&mut inner, &self.parent_session_id);
                 job
@@ -960,6 +1093,18 @@ impl FileChangeObserver for ChangesLedger {
         if let Some(job) = job {
             self.enqueue(job);
         }
+        if changed {
+            if let Some(turn) = pending.turn {
+                self.record_turn_changes(turn, vec![(pending.path, pending.before, after)], true)
+                    .await;
+            }
+        }
+    }
+}
+
+impl Drop for ChangesLedger {
+    fn drop(&mut self) {
+        self.work.notify_waiters();
     }
 }
 
@@ -1037,21 +1182,20 @@ fn should_record(before: &RawSnap, after: &RawSnap, write_ok: bool) -> bool {
     !snaps_equal(before, after)
 }
 
-fn record(inner: &mut Inner, pending: Pending, after: RawSnap) -> Option<DiffJob> {
-    let path = pending.path.clone();
-    let (mut file, zero) = if let Some(mut file) = inner.files.remove(&path) {
-        let zero = raw_matches(&after, &file.baseline);
-        if !raw_matches(&pending.before, &file.latest) {
+fn record(inner: &mut Inner, path: &str, before: &RawSnap, after: &RawSnap) -> Option<DiffJob> {
+    let (mut file, zero) = if let Some(mut file) = inner.files.remove(path) {
+        let zero = raw_matches(after, &file.baseline);
+        if !raw_matches(before, &file.latest) {
             file.broken = true;
         }
         release_body(&mut inner.text_bytes, &file.latest);
-        file.latest = store_raw(&mut inner.text_bytes, &after);
+        file.latest = store_raw(&mut inner.text_bytes, after);
         file.version = file.version.saturating_add(1);
         (file, zero)
     } else {
-        let baseline = store_raw(&mut inner.text_bytes, &pending.before);
-        let latest = store_raw(&mut inner.text_bytes, &after);
-        let zero = raw_matches(&after, &baseline);
+        let baseline = store_raw(&mut inner.text_bytes, before);
+        let latest = store_raw(&mut inner.text_bytes, after);
+        let zero = raw_matches(after, &baseline);
         let broken = matches!(baseline, Body::Unreadable);
         (
             FileRec {
@@ -1071,9 +1215,9 @@ fn record(inner: &mut Inner, pending: Pending, after: RawSnap) -> Option<DiffJob
     let texts = apply_visibility(&mut file, zero);
     let version = file.version;
     inner.jobs.retain(|job| job.path != path);
-    inner.files.insert(path.clone(), file);
+    inner.files.insert(path.to_owned(), file);
     texts.map(|(before, after_text)| DiffJob {
-        path,
+        path: path.to_owned(),
         version,
         before,
         after: after_text,
@@ -1128,29 +1272,29 @@ fn commit_op(
     session_path: &Path,
     parent_id: &str,
     cwd: &Path,
+    scope: ChangesScope,
     op: PersistOp,
 ) -> std::io::Result<bool> {
     chat::with_changes_lock(session_path, || {
-        if matches!(op, PersistOp::EnsureEmpty) {
-            if chat::read_changes_bytes(session_path)?.is_some() {
-                return Ok(true);
-            }
-            let encoded = Inner::default().encode(parent_id, cwd);
-            let bytes = serde_json::to_vec(&encoded).map_err(std::io::Error::other)?;
-            chat::write_changes_bytes_atomic(session_path, &bytes)?;
+        let existing = chat::read_changes_bytes(session_path)?;
+        if matches!(op, PersistOp::EnsureEmpty) && existing.is_some() {
             return Ok(true);
         }
-        let existing = chat::read_changes_bytes(session_path)?;
         let mut inner = match existing {
-            None => Inner::default(),
+            None => Inner {
+                scope,
+                ..Inner::default()
+            },
             Some(bytes) => decode_bytes(&bytes, parent_id, cwd).map_err(|err| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
             })?,
         };
+        if !inner.scope.permits(&op) {
+            return Ok(false);
+        }
         let applied = apply_persist(&mut inner, op);
         if !applied {
-            // apply_diff rejected this diff. The decoded ledger did not change,
-            // so replacing the sidecar can only fail and record the stale id.
+            // A stale operation has no update to save.
             return Ok(false);
         }
         let encoded = inner.encode(parent_id, cwd);
@@ -1179,6 +1323,8 @@ fn apply_persist(inner: &mut Inner, op: PersistOp) -> bool {
                     path,
                     absolute: PathBuf::new(),
                     before,
+                    turn: None,
+                    cancel: None,
                 },
             );
             inner.revision = inner.revision.saturating_add(1);
@@ -1205,17 +1351,12 @@ fn apply_persist(inner: &mut Inner, op: PersistOp) -> bool {
                 inner.completed.insert(origin);
             }
             if should_record(&before, &after, write_ok) || interrupted {
-                let pending = Pending {
-                    origin,
-                    path,
-                    absolute: PathBuf::new(),
-                    before: if interrupted {
-                        RawSnap::Unreadable
-                    } else {
-                        before
-                    },
+                let before = if interrupted {
+                    RawSnap::Unreadable
+                } else {
+                    before
                 };
-                let _job = record(inner, pending, after);
+                let _job = record(inner, &path, &before, &after);
                 inner.jobs.clear();
             }
             inner.revision = inner.revision.saturating_add(1);
@@ -1235,6 +1376,8 @@ fn apply_persist(inner: &mut Inner, op: PersistOp) -> bool {
         PersistOp::Rewind(ops) => {
             let _jobs = apply_rewind_ops(inner, &ops);
         }
+        PersistOp::TurnDiff(report) => return inner.turn_history.insert(report),
+        PersistOp::ClearTurns(generation) => return inner.turn_history.clear(generation),
     }
     true
 }
@@ -1346,6 +1489,11 @@ fn persist_id(op: &PersistOp) -> PersistId {
                 })
                 .collect(),
         ),
+        PersistOp::TurnDiff(report) => PersistId::TurnDiff {
+            generation: report.generation,
+            revision: report.revision,
+        },
+        PersistOp::ClearTurns(generation) => PersistId::ClearTurns(*generation),
     }
 }
 
@@ -1387,17 +1535,31 @@ fn decode_bytes(
 ) -> Result<Inner, ChangesError> {
     let encoded: EncodedLedger =
         serde_json::from_slice(bytes).map_err(|_| ChangesError::Invalid)?;
-    if encoded.schema != SCHEMA {
-        return Err(ChangesError::Schema);
-    }
+    let scope = match encoded.schema {
+        SESSION_SCHEMA => ChangesScope::Session,
+        TURN_REPORT_SCHEMA => ChangesScope::TurnReports,
+        _ => return Err(ChangesError::Schema),
+    };
     if encoded.parent_session_id != parent_session_id {
         return Err(ChangesError::Identity);
     }
     if encoded.cwd != path_key(cwd_canon) {
         return Err(ChangesError::Workspace);
     }
+    if !encoded.turn_history.validates_paths() {
+        return Err(ChangesError::Path);
+    }
+    if scope == ChangesScope::TurnReports
+        && (!encoded.files.is_empty()
+            || !encoded.pending.is_empty()
+            || !encoded.completed.is_empty())
+    {
+        return Err(ChangesError::Invalid);
+    }
     let mut inner = Inner {
+        scope,
         revision: encoded.revision,
+        turn_history: encoded.turn_history,
         ..Inner::default()
     };
     for file in encoded.files {
@@ -1472,6 +1634,8 @@ fn decode_bytes(
                 path: pending.path,
                 absolute: PathBuf::new(),
                 before,
+                turn: None,
+                cancel: None,
             },
         );
     }
@@ -1560,13 +1724,13 @@ impl Inner {
                 deletions,
             });
         }
-        let (availability, durable) = match &self.store {
-            Some(store) if store.unavailable => (ChangesAvailability::Unavailable, false),
-            Some(store) => (
+        let (availability, durable) = match (self.scope, &self.store) {
+            (ChangesScope::Session, Some(store)) => (
                 ChangesAvailability::Ready,
                 store.durable_ok && !store.save_failed,
             ),
-            None => (ChangesAvailability::Ready, false),
+            (ChangesScope::Session, None) => (ChangesAvailability::Ready, false),
+            _ => (ChangesAvailability::Unavailable, false),
         };
         SessionChangesSnapshot {
             parent_session_id: parent_session_id.to_string(),
@@ -1621,13 +1785,18 @@ impl Inner {
             })
             .collect();
         EncodedLedger {
-            schema: SCHEMA,
+            schema: if self.scope == ChangesScope::Session {
+                SESSION_SCHEMA
+            } else {
+                TURN_REPORT_SCHEMA
+            },
             parent_session_id: parent_session_id.to_string(),
             cwd: path_key(cwd_canon),
             revision: self.revision,
             files,
             pending,
             completed,
+            turn_history: self.turn_history.clone(),
         }
     }
 }
@@ -3032,7 +3201,17 @@ mod tests {
     }
 
     fn bash_background_script(command: &str, call_id: &str) -> ScriptedResponse {
-        let arguments = serde_json::json!({ "command": command, "block_until_ms": 0 }).to_string();
+        bash_script(command, call_id, 0)
+    }
+
+    fn bash_script(command: &str, call_id: &str, block_until_ms: u64) -> ScriptedResponse {
+        bash_script_with_args(
+            serde_json::json!({ "command": command, "block_until_ms": block_until_ms }),
+            call_id,
+        )
+    }
+
+    fn bash_script_with_args(arguments: serde_json::Value, call_id: &str) -> ScriptedResponse {
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
             response: ConversationResponse::assistant(
@@ -3040,7 +3219,7 @@ mod tests {
                 vec![ToolCall {
                     id: call_id.into(),
                     name: "bash".into(),
-                    arguments,
+                    arguments: arguments.to_string(),
                 }],
             ),
         }])
@@ -3184,6 +3363,581 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn turn_diff_does_not_attribute_unrelated_editor_changes_to_bash() {
+        let workspace = tempfile::tempdir().unwrap();
+        let control = tempfile::tempdir().unwrap();
+        let started = control.path().join("started");
+        let release = control.path().join("release");
+        let command = format!(
+            "printf 'started' > \"{}\"; while [ ! -f \"{}\" ]; do :; done; printf 'code\\n' > bash.rs",
+            started.display(),
+            release.display()
+        );
+        let handle = Arc::new(
+            open_new(
+                workspace.path(),
+                vec![bash_script(&command, "bash", 5000), text_script("done")],
+            )
+            .await,
+        );
+        let active = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { prompt(&handle, "p1", "run bash").await }
+        });
+        timeout(Duration::from_secs(4), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(workspace.path().join("editor.rs"), "editor\n").unwrap();
+        std::fs::write(release, "").unwrap();
+        assert!(matches!(
+            active.await.unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+        let snapshot = handle.subscribe_turn_diff().borrow().clone();
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("bash.rs")).unwrap(),
+            "code\n"
+        );
+        assert_eq!(
+            snapshot.availability,
+            ChangesAvailability::Ready,
+            "{snapshot:?}"
+        );
+        assert_eq!(snapshot.files.len(), 1, "{snapshot:?}");
+        assert_eq!(snapshot.files[0].path, "bash.rs");
+        assert_eq!(snapshot.totals(), Some((1, 0)));
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_marks_editor_replacement_of_a_shell_target_incomplete() {
+        let workspace = tempfile::tempdir().unwrap();
+        let control = tempfile::tempdir().unwrap();
+        let release = control.path().join("release");
+        let target = workspace.path().join("target.rs");
+        let command = format!(
+            "printf 'bash\\n' > target.rs; while [ ! -f \"{}\" ]; do :; done",
+            release.display(),
+        );
+        let handle = Arc::new(
+            open_new(
+                workspace.path(),
+                vec![bash_script(&command, "bash", 5000), text_script("done")],
+            )
+            .await,
+        );
+        let active = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { prompt(&handle, "p1", "run bash").await }
+        });
+        timeout(Duration::from_secs(4), async {
+            while std::fs::read(&target).ok().as_deref() != Some(b"bash\n") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(target, "from editor\n").unwrap();
+        std::fs::write(release, "").unwrap();
+        assert!(matches!(
+            active.await.unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+        let snapshot = handle.subscribe_turn_diff().borrow().clone();
+        assert_eq!(
+            snapshot.availability,
+            ChangesAvailability::Unavailable,
+            "{snapshot:?}"
+        );
+        assert!(snapshot.files.is_empty(), "{snapshot:?}");
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_requires_the_shell_to_execute_the_planned_redirect() {
+        for (target, timed_out) in [
+            ("target.rs", true),
+            ("target.rs/", false),
+            ("missing/file.rs", false),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let control = tempfile::tempdir().unwrap();
+            let started = control.path().join("started");
+            let release = control.path().join("release");
+            let wait = format!(
+                "printf started > \"{}\"; while [ ! -f \"{}\" ]; do :; done",
+                started.display(),
+                release.display()
+            );
+            let command = if timed_out {
+                format!("{wait}; printf 'code\\n' > {target}")
+            } else {
+                format!("printf 'code\\n' > {target}; {wait}; printf 'own\\n' > real.rs")
+            };
+            let script = if timed_out {
+                bash_script_with_args(
+                    serde_json::json!({ "command": command, "timeout": 1000 }),
+                    "bash",
+                )
+            } else {
+                bash_script(&command, "bash", 5000)
+            };
+            let handle =
+                Arc::new(open_new(workspace.path(), vec![script, text_script("done")]).await);
+            let active = tokio::spawn({
+                let handle = Arc::clone(&handle);
+                async move { prompt(&handle, "p1", "run bash").await }
+            });
+            timeout(Duration::from_secs(4), async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let editor = workspace.path().join(target.trim_end_matches('/'));
+            std::fs::create_dir_all(editor.parent().unwrap()).unwrap();
+            std::fs::write(editor, "code\n").unwrap();
+            if !timed_out {
+                std::fs::write(release, "").unwrap();
+            }
+            assert!(matches!(
+                active.await.unwrap(),
+                TurnOutcome::Completed { .. }
+            ));
+            let snapshot = handle.subscribe_turn_diff().borrow().clone();
+            assert_eq!(
+                snapshot.availability,
+                ChangesAvailability::Unavailable,
+                "{target}: {snapshot:?}"
+            );
+            assert!(snapshot.files.is_empty(), "{target}: {snapshot:?}");
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_diff_does_not_count_case_aliases_as_distinct_shell_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("lower.rs"), "old\n").unwrap();
+        let aliases = cwd.join("LOWER.rs").exists();
+        let handle = open_new(
+            cwd,
+            vec![
+                bash_script(
+                    "printf 'new\\n' > lower.rs; printf 'new\\n' > LOWER.rs",
+                    "bash",
+                    5000,
+                ),
+                text_script("done"),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            prompt(&handle, "p1", "run bash").await,
+            TurnOutcome::Completed { .. }
+        ));
+        let snapshot = handle.subscribe_turn_diff().borrow().clone();
+        if aliases {
+            assert!(snapshot.files.len() <= 1, "{snapshot:?}");
+            assert_eq!(snapshot.availability, ChangesAvailability::Unavailable);
+        } else if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert_eq!(snapshot.files.len(), 2, "{snapshot:?}");
+            assert_eq!(snapshot.totals(), Some((2, 1)));
+        }
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_preserves_execution_with_opaque_shell_writes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let handle = open_new(
+            cwd,
+            vec![
+                bash_script("sh -c 'printf text > opaque.rs'", "bash", 5000),
+                text_script("done"),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            prompt(&handle, "p1", "run bash").await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("opaque.rs")).unwrap(),
+            "text"
+        );
+        let snapshot = handle.subscribe_turn_diff().borrow().clone();
+        assert_eq!(
+            snapshot.availability,
+            ChangesAvailability::Unavailable,
+            "{snapshot:?}"
+        );
+        assert!(snapshot.files.is_empty(), "{snapshot:?}");
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_includes_bash_writes_to_tracked_ignored_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir(cwd.join("generated")).unwrap();
+        std::fs::write(cwd.join(".gitignore"), "generated/\n").unwrap();
+        std::fs::write(cwd.join("generated/tracked.rs"), "old\n").unwrap();
+        git(&["add", "-f", "generated/tracked.rs"]);
+        assert_eq!(git(&["ls-files"]), b"generated/tracked.rs\n");
+        let handle = open_new(
+            cwd,
+            vec![
+                bash_script("printf 'new\\n' >> generated/tracked.rs", "bash", 5000),
+                text_script("done"),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            prompt(&handle, "p1", "edit the file").await,
+            TurnOutcome::Completed { .. }
+        ));
+        let snapshot = handle.subscribe_turn_diff().borrow().clone();
+        assert_eq!(snapshot.files.len(), 1, "{snapshot:?}");
+        assert_eq!(snapshot.files[0].path, "generated/tracked.rs");
+        assert_eq!(snapshot.totals(), Some((1, 0)));
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_counts_bash_after_file_tool_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join(".gitignore"), "tracked.rs\n").unwrap();
+        let handle = open_new(
+            cwd,
+            vec![
+                write_script("tracked.rs", "fn first() {}\n", "write"),
+                bash_script(
+                    "printf '%s\\n' 'fn second() {}' >> tracked.rs; printf '%s\\n' 'fn new() {}' > shell-only.rs",
+                    "bash",
+                    5000,
+                ),
+                text_script("done"),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            prompt(&handle, "p1", "write files").await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("tracked.rs")).unwrap(),
+            "fn first() {}\nfn second() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("shell-only.rs")).unwrap(),
+            "fn new() {}\n"
+        );
+        let mut updates = handle.subscribe_turn_diff();
+        let snapshot = timeout(
+            Duration::from_secs(5),
+            updates.wait_for(|snapshot| !snapshot.files.is_empty() && snapshot.totals().is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert_eq!(snapshot.files.len(), 2, "{snapshot:?}");
+        assert_eq!(snapshot.totals(), Some((3, 0)), "{snapshot:?}");
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_records_background_bash_after_it_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = tempfile::tempdir().unwrap();
+        let signal = control.path().join("continue");
+        let cwd = dir.path();
+        let command = format!(
+            "while [ ! -f \"{}\" ]; do :; done; printf 'from bash\\n' > late.rs; exit 1",
+            signal.display()
+        );
+        let handle = open_new(
+            cwd,
+            vec![
+                bash_background_script(&command, "bash"),
+                text_script("running"),
+                text_script("next"),
+            ],
+        )
+        .await;
+        for id in ["p1", "p2"] {
+            assert!(matches!(
+                prompt(&handle, id, "continue").await,
+                TurnOutcome::Completed { .. }
+            ));
+        }
+        assert!(!cwd.join("late.rs").exists());
+        std::fs::write(signal, "go").unwrap();
+        let ledger = handle.changes_ledger().unwrap();
+        let saved = timeout(Duration::from_secs(5), async {
+            loop {
+                let report = ledger.lock().turn_history.report(1).cloned();
+                if let Some(report) = report.filter(|report| !report.files.is_empty()) {
+                    break report;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(saved.turn_id, "p1");
+        assert_eq!(saved.files.len(), 1);
+        assert_eq!(saved.files[0].path, "late.rs");
+        assert_eq!(saved.files[0].additions, Some(1));
+        assert!(handle.subscribe_turn_diff().borrow().files.is_empty());
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_restores_latest_round_without_session_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let handle = open_new(
+            cwd,
+            vec![
+                write_script("first.rs", "one\ntwo\n", "first"),
+                text_script("first"),
+                write_script("second.rs", "one\n", "second"),
+                text_script("second"),
+            ],
+        )
+        .await;
+        for id in ["p1", "p2"] {
+            assert!(matches!(
+                prompt(&handle, id, "write").await,
+                TurnOutcome::Completed { .. }
+            ));
+        }
+        let mut updates = handle.subscribe_turn_diff();
+        timeout(
+            Duration::from_secs(5),
+            updates.wait_for(|snapshot| {
+                snapshot.turn_id.as_deref() == Some("p2") && snapshot.totals() == Some((1, 0))
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let path = handle.session_path();
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        drop(handle);
+        wait_history_writer_released(&path).await;
+
+        let resumed = open_resume(cwd, Vec::new()).await;
+        let snapshot = resumed.subscribe_turn_diff().borrow().clone();
+        assert_eq!(snapshot.turn_id.as_deref(), Some("p2"));
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files[0].path, "second.rs");
+        assert_eq!(snapshot.totals(), Some((1, 0)));
+        assert_eq!(ready_changes(&resumed).await.totals(), Some((3, 0)));
+        resumed.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_persists_new_reports_in_legacy_sessions_without_a_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let path = cwd.join("parent.jsonl");
+        std::fs::write(&path, "{\"schema_version\":2}\n").unwrap();
+
+        let mut previous = None;
+        for (id, filename, content, additions) in [
+            ("p1", "first.rs", "one\ntwo\n", 2),
+            ("p2", "second.rs", "three\n", 1),
+        ] {
+            let handle = open_resume(
+                cwd,
+                vec![write_script(filename, content, id), text_script("done")],
+            )
+            .await;
+            assert_eq!(
+                handle.changes().availability,
+                ChangesAvailability::Unavailable
+            );
+            let before = handle.subscribe_turn_diff().borrow().clone();
+            assert_eq!(before.turn_id.as_deref(), previous);
+            if previous.is_none() {
+                assert!(chat::read_changes_bytes(&path).unwrap().is_none());
+            } else {
+                assert_eq!(before.files[0].path, "first.rs");
+                assert_eq!(before.totals(), Some((2, 0)));
+            }
+
+            assert!(matches!(
+                prompt(&handle, id, "write").await,
+                TurnOutcome::Completed { .. }
+            ));
+            let live = handle.subscribe_turn_diff().borrow().clone();
+            assert_eq!(live.turn_id.as_deref(), Some(id));
+            assert_eq!(live.files.len(), 1);
+            assert_eq!(live.files[0].path, filename);
+            assert_eq!(live.totals(), Some((additions, 0)));
+            assert_eq!(
+                handle.changes().availability,
+                ChangesAvailability::Unavailable
+            );
+
+            handle.shutdown().await.unwrap();
+            handle.shutdown_history().await.unwrap();
+            drop(handle);
+            wait_history_writer_released(&path).await;
+            previous = Some(id);
+        }
+
+        let reopened = open_resume(cwd, Vec::new()).await;
+        let snapshot = reopened.subscribe_turn_diff().borrow().clone();
+        assert_eq!(snapshot.turn_id.as_deref(), Some("p2"));
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files[0].path, "second.rs");
+        assert_eq!(snapshot.totals(), Some((1, 0)));
+        assert_eq!(
+            reopened.changes().availability,
+            ChangesAvailability::Unavailable
+        );
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_uses_each_prompts_net_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(cwd.join("note.txt"), "original\n").unwrap();
+        let handle = open_new(
+            &cwd,
+            vec![
+                write_script("note.txt", "one\ntwo\n", "c1"),
+                write_script("note.txt", "one\ntwo\nthree\n", "c2"),
+                text_script("first"),
+                write_script("note.txt", "one\n", "c3"),
+                text_script("second"),
+                text_script("no changes"),
+            ],
+        )
+        .await;
+        let mut updates = handle.subscribe_turn_diff();
+        assert!(updates.borrow().files.is_empty());
+
+        for (id, expected) in [("p1", (3, 1)), ("p2", (0, 2)), ("p3", (0, 0))] {
+            // The write tool requires a fresh read of an existing path. An @
+            // mention injects that read before the first write of each turn.
+            let outcome = prompt(&handle, id, "edit @note.txt").await;
+            assert!(
+                matches!(outcome, TurnOutcome::Completed { .. }),
+                "{outcome:?}"
+            );
+            let snapshot = timeout(Duration::from_secs(5), async {
+                loop {
+                    let snapshot = updates.borrow_and_update().clone();
+                    if snapshot.turn_id.as_deref() == Some(id)
+                        && snapshot.files.len() == usize::from(id != "p3")
+                        && snapshot.totals().is_some()
+                    {
+                        break snapshot;
+                    }
+                    updates.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing settled diff for {id}: {:?}", updates.borrow()));
+            assert_eq!(snapshot.totals(), Some(expected), "{snapshot:?}");
+        }
+        assert_eq!(ready_changes(&handle).await.totals(), Some((1, 1)));
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_diff_keeps_late_writes_in_the_original_parent_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("parent.jsonl");
+        let ledger =
+            ChangesLedger::open_new("parent".into(), dir.path().to_path_buf(), session.clone())
+                .await;
+        let old_guard = ledger.begin_turn_diff("parent", "old").unwrap();
+        let old_path = dir.path().join("old.txt");
+        let old_ctx = context(dir.path(), &ledger, &call("child", "child-turn", "a"));
+        let old_token = ledger.before_write(&old_ctx, &old_path).await.unwrap();
+        assert!(ledger.begin_turn_diff("child", "child-turn").is_none());
+
+        let new_guard = ledger.begin_turn_diff("parent", "new").unwrap();
+        drop(old_guard);
+        std::fs::write(&old_path, "old\n").unwrap();
+        ledger.after_write(&old_ctx, old_token, true).await;
+        let mut updates = ledger.subscribe_turn_diff();
+        assert_eq!(updates.borrow().turn_id.as_deref(), Some("new"));
+        assert!(updates.borrow().files.is_empty());
+        let bytes = chat::read_changes_bytes(&session).unwrap().unwrap();
+        let history = super::decode_bytes(&bytes, "parent", &ledger.cwd_canon)
+            .unwrap()
+            .turn_history;
+        let original = history.report(1).unwrap();
+        assert_eq!(original.turn_id, "old");
+        assert_eq!(original.files.len(), 1);
+        assert_eq!(original.files[0].path, "old.txt");
+        assert_eq!(original.files[0].additions, Some(1));
+        assert!(
+            commit(
+                &ledger,
+                dir.path(),
+                "new.txt",
+                "new\n",
+                call("child", "child-turn", "b")
+            )
+            .await
+        );
+        timeout(Duration::from_secs(5), async {
+            while updates.borrow_and_update().totals() != Some((1, 0)) {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(updates.borrow().files[0].path, "new.txt");
+
+        drop(new_guard);
+        assert!(
+            commit(
+                &ledger,
+                dir.path(),
+                "later.txt",
+                "later\n",
+                call("child", "child-turn", "c")
+            )
+            .await
+        );
+        assert_eq!(updates.borrow().files.len(), 1);
+        assert_eq!(settled(&ledger).await.files.len(), 3);
     }
 
     #[tokio::test]

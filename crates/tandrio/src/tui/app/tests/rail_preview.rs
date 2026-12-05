@@ -97,7 +97,7 @@ fn rail_visual_preview_all_sections_and_states() {
         deletions: Some(deletions),
     })
     .collect();
-    v.changes = changes_snapshot(ChangesAvailability::Ready, true, files);
+    v.changes = changes_snapshot(ChangesAvailability::Ready, files);
     v.set_running_tasks(&[
         tools::RunningTaskSnapshot {
             id: "1".into(),
@@ -131,16 +131,13 @@ fn rail_visual_preview_all_sections_and_states() {
             let labels = [
                 "Subagents 2",
                 "Todos",
-                "Changes 4 files",
+                "🗋 4 • +1702 -18",
                 "Background Tasks",
             ];
             let positions: Vec<_> = labels.iter().map(|s| find_row(&v, s).unwrap()).collect();
             assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
             for label in [
-                "+1,702 -18",
-                "A a_new.rs +127 -0",
-                "D old.rs +0 -12",
-                "+1 more",
+                "│ 🗋 4 • +1702 -18 │",
                 "Review requirements",
                 "Drop old design",
             ] {
@@ -150,8 +147,8 @@ fn rail_visual_preview_all_sections_and_states() {
                     v.test_backend()
                 );
             }
-            let totals = find_row(&v, "+1,702 -18").unwrap();
-            assert_rail_fg(&v, totals, "+1,702", rgb(DIFF_INSERT));
+            let totals = find_row(&v, "+1702 -18").unwrap();
+            assert_rail_fg(&v, totals, "+1702", rgb(DIFF_INSERT));
             assert_rail_fg(&v, totals, "-18", rgb(DIFF_DELETE));
         }
     }
@@ -171,31 +168,22 @@ fn rail_visual_preview_all_sections_and_states() {
     v.draw().unwrap();
     print_frame(&v, "08-unknown-file");
     assert!(buffer_has(&v, "+? -?"));
-    assert!(buffer_has(&v, "? a_new.rs"));
+    assert!(!buffer_has(&v, "a_new.rs"));
     assert_rail_presentation_gutters(&v);
 
-    for (name, availability, durable, label) in [
+    for (name, availability, label) in [
         (
             "09-loading",
             ChangesAvailability::Loading,
-            false,
             "Changes loading",
         ),
         (
-            "10-unavailable",
+            "10-incomplete",
             ChangesAvailability::Unavailable,
-            false,
-            "Changes unavailable",
-        ),
-        (
-            "11-not-saved",
-            ChangesAvailability::Ready,
-            false,
-            "Changes not saved",
+            "Changes incomplete",
         ),
     ] {
         v.changes.availability = availability;
-        v.changes.durable = durable;
         v.draw().unwrap();
         print_frame(&v, name);
         assert!(buffer_has(&v, label));

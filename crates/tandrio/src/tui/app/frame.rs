@@ -1,6 +1,6 @@
 use super::super::card::ScreenLayout;
 use super::super::rail::activity::RailGroupKind;
-use super::super::rail::{plan_rail, RailBlock, RailFrame, RailInput, RailTodoMode};
+use super::super::rail::{plan_rail, RailBlock, RailChanges, RailFrame, RailInput, RailTodoMode};
 use super::super::TodoPalette;
 use super::activity_rail::{paint_activity_group, placed, RailActivityPaint};
 use super::cards::CardPresentation;
@@ -964,7 +964,7 @@ enum RunningPaintKey {
 
 enum RailPiece<'a> {
     Activity(&'a super::super::rail::RailActivityGroupPlan),
-    Changes(&'a [String]),
+    Changes(RailChanges),
     Todo,
 }
 
@@ -975,7 +975,7 @@ fn rail_pieces(frame: &RailFrame) -> Vec<RailPiece<'_>> {
     for block in &frame.blocks {
         match block {
             RailBlock::Subagents(plan) => pieces.push(RailPiece::Activity(plan)),
-            RailBlock::Changes(lines) => changes = Some(lines.as_slice()),
+            RailBlock::Changes(badge) => changes = Some(*badge),
             RailBlock::Running(plan) => running = Some(plan),
         }
     }
@@ -1031,11 +1031,7 @@ fn rail_content_lines(
                 paint.lists.extend(group.lists);
                 paint.running_cells.extend(group.running_cells);
             }
-            RailPiece::Changes(lines) => {
-                for line in *lines {
-                    rows.push(style_changes_line(line));
-                }
-            }
+            RailPiece::Changes(changes) => paint_changes(&mut rows, *changes, width),
             RailPiece::Todo => {
                 let lines = match frame.todo {
                     RailTodoMode::Summary => render_todo_summary(todos, width, palette),
@@ -1062,149 +1058,56 @@ fn rail_content_lines(
     paint
 }
 
-fn style_changes_line(text: &str) -> Line<'static> {
-    if text.starts_with("Changes") {
-        return plain_line(text, FG);
-    }
-    if text == "+? -?" || is_more_line(text) {
-        return plain_line(text, MUTED);
-    }
-    if let Some(line) = style_totals_line(text) {
-        return line;
-    }
-    style_file_row(text)
-}
-
-fn is_more_line(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix('+') else {
-        return false;
-    };
-    let Some((count, label)) = rest.split_once(' ') else {
-        return false;
-    };
-    label == "more" && !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn style_totals_line(text: &str) -> Option<Line<'static>> {
-    let rest = text.strip_prefix('+')?;
-    let (added, removed) = rest.split_once(" -")?;
-    if !is_grouped_number(added) || !is_grouped_number(removed) {
-        return None;
-    }
-    Some(Line::from(vec![
-        Span::styled(format!("+{added}"), Style::default().fg(rgb(DIFF_INSERT))),
-        Span::styled(" ".to_string(), Style::default().fg(rgb(FG))),
-        Span::styled(format!("-{removed}"), Style::default().fg(rgb(DIFF_DELETE))),
-    ]))
-}
-
-fn style_file_row(text: &str) -> Line<'static> {
-    let Some(status) = text.chars().next() else {
-        return plain_line(text, FG);
-    };
-    let rest = &text[status.len_utf8()..];
-    let status_color = if status == '?' { MUTED } else { FG };
-    let mut spans = vec![Span::styled(
-        status.to_string(),
-        Style::default().fg(rgb(status_color)),
-    )];
-    // Unknown rows contain only a status and path. A filename can itself end
-    // in count-like text, but that text has no diff meaning.
-    if status == '?' {
-        spans.push(Span::styled(rest.to_string(), Style::default().fg(rgb(FG))));
-        return Line::from(spans);
-    }
-    if let Some((path, added, removed)) = split_trailing_counts(rest) {
-        if !path.is_empty() {
-            spans.push(Span::styled(path.to_string(), Style::default().fg(rgb(FG))));
+fn paint_changes(rows: &mut Vec<Line<'static>>, changes: RailChanges, width: usize) {
+    let (files, totals, bordered) = match changes {
+        RailChanges::Badge {
+            files,
+            totals,
+            bordered,
+        } => (files, totals, bordered),
+        RailChanges::Status(text) => {
+            rows.push(Line::from(Span::styled(text, Style::default().fg(rgb(FG)))));
+            return;
         }
-        spans.push(Span::styled(" ".to_string(), Style::default().fg(rgb(FG))));
-        spans.push(Span::styled(
+    };
+
+    let label = format!("🗋 {files} • ");
+    let (added, removed, insert_color, delete_color) = match totals {
+        Some((added, removed)) => (
             format!("+{added}"),
-            Style::default().fg(rgb(DIFF_INSERT)),
-        ));
-        spans.push(Span::styled(" ".to_string(), Style::default().fg(rgb(FG))));
-        spans.push(Span::styled(
             format!("-{removed}"),
-            Style::default().fg(rgb(DIFF_DELETE)),
-        ));
-        return Line::from(spans);
+            DIFF_INSERT,
+            DIFF_DELETE,
+        ),
+        None => ("+?".into(), "-?".into(), MUTED, MUTED),
+    };
+    let border_width = if bordered { 4 } else { 0 };
+    let count_width = width.saturating_sub(border_width + label.width() + 1);
+    let added_width = added
+        .len()
+        .min(count_width - removed.len().min(count_width / 2));
+    let removed_width = count_width - added_width;
+    let mut line = Line::from(vec![
+        Span::styled(label, Style::default().fg(rgb(FG))),
+        Span::styled(
+            truncate_ellipsis(&added, added_width),
+            Style::default().fg(rgb(insert_color)),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            truncate_ellipsis(&removed, removed_width),
+            Style::default().fg(rgb(delete_color)),
+        ),
+    ]);
+    if bordered {
+        let border_style = Style::default().fg(rgb(BORDER_MUTED));
+        let edge = "─".repeat(line.width() + 2);
+        rows.push(Line::from(Span::styled(format!("╭{edge}╮"), border_style)));
+        line.spans.insert(0, Span::styled("│ ", border_style));
+        line.spans.push(Span::styled(" │", border_style));
+        rows.push(line);
+        rows.push(Line::from(Span::styled(format!("╰{edge}╯"), border_style)));
+    } else {
+        rows.push(line);
     }
-    if !rest.is_empty() {
-        spans.push(Span::styled(rest.to_string(), Style::default().fg(rgb(FG))));
-    }
-    Line::from(spans)
-}
-
-/// File-row counts are only the trailing ` +N -M`. Digits inside the path stay put.
-fn split_trailing_counts(text: &str) -> Option<(&str, &str, &str)> {
-    let removed_at = trailing_grouped(text)?;
-    let bytes = text.as_bytes();
-    let minus_at = removed_at.checked_sub(1)?;
-    if bytes.get(minus_at) != Some(&b'-') {
-        return None;
-    }
-    let gap_at = minus_at.checked_sub(1)?;
-    if bytes.get(gap_at) != Some(&b' ') {
-        return None;
-    }
-    let added_at = trailing_grouped(&text[..gap_at])?;
-    let plus_at = added_at.checked_sub(1)?;
-    if bytes.get(plus_at) != Some(&b'+') {
-        return None;
-    }
-    let space_at = plus_at.checked_sub(1)?;
-    if bytes.get(space_at) != Some(&b' ') {
-        return None;
-    }
-    Some((
-        &text[..space_at],
-        &text[added_at..gap_at],
-        &text[removed_at..],
-    ))
-}
-
-fn trailing_grouped(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut index = bytes.len();
-    let mut seen = 0usize;
-    while index > 0 {
-        let ch = bytes[index - 1];
-        if seen % 4 == 3 {
-            if ch != b',' {
-                break;
-            }
-        } else if !ch.is_ascii_digit() {
-            break;
-        }
-        index -= 1;
-        seen += 1;
-    }
-    if seen == 0 || !is_grouped_number(&text[index..]) {
-        return None;
-    }
-    Some(index)
-}
-
-fn is_grouped_number(text: &str) -> bool {
-    if text.is_empty() || text.starts_with(',') || text.ends_with(',') {
-        return false;
-    }
-    for (index, ch) in text.chars().rev().enumerate() {
-        if index % 4 == 3 {
-            if ch != ',' {
-                return false;
-            }
-        } else if !ch.is_ascii_digit() {
-            return false;
-        }
-    }
-    true
-}
-
-fn plain_line(text: &str, color: (u8, u8, u8)) -> Line<'static> {
-    Line::from(Span::styled(
-        text.to_string(),
-        Style::default().fg(rgb(color)),
-    ))
 }

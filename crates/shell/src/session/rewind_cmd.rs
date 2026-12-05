@@ -197,6 +197,9 @@ async fn commit_rewind(
             *init = tools::FileReadInitialization::UnconfirmedRewind;
         }
         RewindHistory::Committed => {
+            if let Some(ledger) = &ctx.changes {
+                ledger.clear_turn_diff(&ctx.executor_session_id).await;
+            }
             ctx.extensions.mark_skills_dirty();
             if ctx.agents_md_enabled {
                 ctx.agents_md_dirty_epoch

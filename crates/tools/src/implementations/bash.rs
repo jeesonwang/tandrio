@@ -20,6 +20,7 @@ use crate::backends::{
     NativeCommandBackend, ReadonlyEnvPolicy,
 };
 use crate::bridge::BashRegistry;
+use crate::changes::ShellChangeObservation;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::process_group::{
     pgid_has_live_members, poll_leader_unreaped, reap_leader, spawn_pgid_leader_with_pipes,
@@ -178,6 +179,7 @@ pub fn truncate_head_tail(s: &str, max: usize) -> String {
 
 struct Capped {
     text: String,
+    reached_eof: bool,
 }
 
 struct CappedAcc {
@@ -346,9 +348,9 @@ async fn read_pipe<R: AsyncRead + Unpin>(
     let mut buf = vec![0u8; 8192];
     let mut pending = Vec::new();
 
-    loop {
+    let reached_eof = loop {
         match reader.read(&mut buf).await {
-            Ok(0) => break,
+            Ok(0) => break true,
             Ok(n) => {
                 let chunk = &buf[..n];
                 acc.push(chunk);
@@ -370,9 +372,9 @@ async fn read_pipe<R: AsyncRead + Unpin>(
                     }
                 }
             }
-            Err(_) => break,
+            Err(_) => break false,
         }
-    }
+    };
 
     let emit_len = pending.len();
     flush_stream(&mut pending, emit_len, output.as_ref());
@@ -381,7 +383,7 @@ async fn read_pipe<R: AsyncRead + Unpin>(
     if let Some(ref live) = live {
         live.set(text.clone());
     }
-    Capped { text }
+    Capped { text, reached_eof }
 }
 
 fn combined_output(stdout: &str, stderr: &str) -> String {
@@ -539,11 +541,11 @@ async fn drain_background_pipes(
     mut stderr: JoinHandle<Capped>,
     timeout: Duration,
     stop: Option<&tokio::sync::Notify>,
-) -> (bool, Option<String>, Option<String>, bool) {
+) -> (bool, Option<String>, Option<Capped>, bool) {
     let (result, stopped) = {
         let drain = async {
             let (out, err) = tokio::join!(&mut stdout, &mut stderr);
-            (out.ok().map(|c| c.text), err.ok().map(|c| c.text))
+            (out.ok().map(|c| c.text), err.ok())
         };
         tokio::select! {
             biased;
@@ -572,11 +574,11 @@ async fn drain_foreground_pipes(
     mut stderr: JoinHandle<Capped>,
     timeout: Duration,
     cancel: &tokio_util::sync::CancellationToken,
-) -> (bool, Option<String>, Option<String>, bool) {
+) -> (bool, Option<String>, Option<Capped>, bool) {
     let (result, cancelled) = {
         let drain = async {
             let (out, err) = tokio::join!(&mut stdout, &mut stderr);
-            (out.ok().map(|c| c.text), err.ok().map(|c| c.text))
+            (out.ok().map(|c| c.text), err.ok())
         };
         tokio::select! {
             biased;
@@ -711,6 +713,33 @@ impl Drop for ForegroundGuard {
     }
 }
 
+fn native_shell_exit_evidence(
+    exit: &LeaderExit,
+    stderr: Option<&Capped>,
+    complete: bool,
+) -> Option<i32> {
+    match exit {
+        LeaderExit::Exited(code)
+            if complete
+                && stderr.is_some_and(|stderr| stderr.reached_eof && stderr.text.is_empty()) =>
+        {
+            Some(*code)
+        }
+        _ => None,
+    }
+}
+
+async fn finish_shell_changes(
+    changes: Option<Box<dyn ShellChangeObservation>>,
+    exit_code: Option<i32>,
+) {
+    if let Some(changes) = changes {
+        // Complete bookkeeping independently of the tool caller's lifetime.
+        let _ = tokio::spawn(changes.finish(exit_code)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The detached waiter owns output and change observation.
 fn spawn_external_waiter(
     id: String,
     handle: Arc<dyn CommandHandle>,
@@ -719,6 +748,7 @@ fn spawn_external_waiter(
     tasks: Arc<TaskRegistry>,
     pump_handle: Option<JoinHandle<()>>,
     out_tx: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
+    changes: Option<Box<dyn ShellChangeObservation>>,
 ) -> JoinHandle<()> {
     let stop_notify = tasks.stop_notify(&id);
     tokio::spawn(async move {
@@ -779,13 +809,14 @@ fn spawn_external_waiter(
                     }
                 }
                 drop(out_tx);
+                finish_shell_changes(changes, None).await;
                 tasks.mark_external_unconfirmed(&id);
                 return;
             }
         };
-        let mut text = match handle.output(None).await {
-            Ok(out) => command_model_text(&out),
-            Err(_) => String::new(),
+        let (mut text, diagnostic_free) = match handle.output(None).await {
+            Ok(out) => (command_model_text(&out), out.stderr_total == 0),
+            Err(_) => (String::new(), false),
         };
         if completion.output_failed {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -816,6 +847,7 @@ fn spawn_external_waiter(
                 }
             }
             drop(out_tx);
+            finish_shell_changes(changes, None).await;
             tasks.mark_external_cleanup_unconfirmed(
                 &id,
                 TaskStatus::CleanupUnconfirmed {
@@ -867,6 +899,13 @@ fn spawn_external_waiter(
         if let Some(pump) = pump_handle {
             let _ = pump.await;
         }
+        let exit_evidence = match &reason {
+            TerminationReason::Exited(code) if diagnostic_free && !completion.output_failed => {
+                Some(*code)
+            }
+            _ => None,
+        };
+        finish_shell_changes(changes, exit_evidence).await;
         tasks.commit_terminal_with_status(
             &id,
             reason,
@@ -934,6 +973,7 @@ impl BashTool {
         handle: Arc<dyn CommandHandle>,
         output: Arc<Mutex<String>>,
         timeout_ms: Option<u64>,
+        changes: Option<Box<dyn ShellChangeObservation>>,
     ) -> ToolRunResult {
         let terminal_id = handle.terminal_label();
         let effective_timeout_ms = timeout_ms.or_else(|| {
@@ -965,6 +1005,7 @@ impl BashTool {
             self.tasks.clone(),
             pump_handle,
             out_tx,
+            changes,
         );
         self.tasks.attach_waiter(&id, waiter);
         let existing = output.lock().expect("task output").clone();
@@ -972,6 +1013,7 @@ impl BashTool {
             .with_display(execute_display(&args.command, Some(id), terminal_id))
     }
 
+    #[allow(clippy::too_many_arguments)] // Foreground finalization also completes the observation.
     async fn finish_foreground(
         &self,
         handle: Arc<dyn CommandHandle>,
@@ -980,6 +1022,7 @@ impl BashTool {
         command: &str,
         timeout_ms: Option<u64>,
         read_only_bash: bool,
+        changes: Option<Box<dyn ShellChangeObservation>>,
     ) -> ToolRunResult {
         let exit = completion.exit;
         if !read_only_bash && !exit.timed_out && !exit.cancelled {
@@ -1007,6 +1050,19 @@ impl BashTool {
         } else {
             None
         };
+        let exit_evidence = if cleanup_id.is_none()
+            && !exit.cancelled
+            && !exit.timed_out
+            && exit.signal.is_none()
+            && !snapshot_failed
+            && !completion.output_failed
+            && output.stderr_total == 0
+        {
+            exit.code
+        } else {
+            None
+        };
+        finish_shell_changes(changes, exit_evidence).await;
         let (mut ok, mut outcome) = if exit.timed_out {
             (
                 false,
@@ -1066,6 +1122,7 @@ impl BashTool {
         has_wait: bool,
         timeout_ms: Option<u64>,
         snapshot: ShellState,
+        changes: Option<Box<dyn ShellChangeObservation>>,
     ) -> ToolRunResult {
         let block_ms = args.block_until_ms.filter(|&ms| ms > 0);
         let live = if immediate_bg || block_ms.is_some() {
@@ -1147,6 +1204,7 @@ impl BashTool {
                 if let Some(res) = reservation {
                     res.release_start_failed();
                 }
+                finish_shell_changes(changes, None).await;
                 return backend_spawn_failed(summary, *err);
             }
             if let Some(block_ms) = block_ms {
@@ -1187,6 +1245,7 @@ impl BashTool {
                             spawned,
                             output,
                             timeout_ms,
+                            changes,
                         );
                     }
                 };
@@ -1202,10 +1261,12 @@ impl BashTool {
                             &args.command,
                             timeout_ms,
                             ctx.read_only_bash,
+                            changes,
                         )
                         .await
                     }
                     Err(err) => {
+                        finish_shell_changes(changes, None).await;
                         self.retain_unconfirmed(spawned, live.clone(), &args.command, summary, err)
                     }
                 };
@@ -1213,6 +1274,7 @@ impl BashTool {
             let exit = match spawned.wait_completion().await {
                 Ok(exit) => exit,
                 Err(err) => {
+                    finish_shell_changes(changes, None).await;
                     return self.retain_unconfirmed(
                         spawned,
                         live.clone(),
@@ -1230,6 +1292,7 @@ impl BashTool {
                     &args.command,
                     timeout_ms,
                     ctx.read_only_bash,
+                    changes,
                 )
                 .await;
         }
@@ -1250,6 +1313,7 @@ impl BashTool {
             if let Some(res) = reservation {
                 res.release_start_failed();
             }
+            finish_shell_changes(changes, None).await;
             return backend_spawn_failed(summary, *err);
         }
         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
@@ -1261,6 +1325,7 @@ impl BashTool {
             handle,
             output,
             timeout_ms,
+            changes,
         )
     }
 }
@@ -1291,6 +1356,7 @@ async fn run_background_waiter(
     pump_handle: Option<tokio::task::JoinHandle<()>>,
     out_tx: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
     state_file: Option<tempfile::NamedTempFile>,
+    changes: Option<Box<dyn ShellChangeObservation>>,
 ) {
     let stop_notify = tasks.stop_notify(&id);
     let pgid = guard.pgid();
@@ -1431,10 +1497,13 @@ async fn run_background_waiter(
     };
 
     // Reap leader
-    let _ = reap_leader(&mut guard);
+    let reaped = reap_leader(&mut guard).is_ok();
 
+    let diagnostic_free = stderr_opt
+        .as_ref()
+        .is_some_and(|stderr| stderr.reached_eof && stderr.text.is_empty());
     if let (Some(stdout), Some(stderr)) = (stdout_opt, stderr_opt) {
-        *output.lock().expect("task output") = combined_output(&stdout, &stderr);
+        *output.lock().expect("task output") = combined_output(&stdout, &stderr.text);
     }
 
     // Drop out_tx so stream channel closes, then await output pump task
@@ -1462,6 +1531,18 @@ async fn run_background_waiter(
         reason
     };
 
+    let exit_evidence = match &final_candidate {
+        TerminationReason::Exited(code)
+            if reaped
+                && !output_drain_incomplete
+                && !cleanup_outcome.cleanup_unconfirmed
+                && diagnostic_free =>
+        {
+            Some(*code)
+        }
+        _ => None,
+    };
+    finish_shell_changes(changes, exit_evidence).await;
     // Single converge/commit terminal point
     tasks.commit_terminal(
         &id,
@@ -1615,6 +1696,29 @@ impl Tool for BashTool {
         if !self.can_background_bash && args.block_until_ms.is_some() {
             return ToolRunResult::new(false, "background bash is disabled for this role", summary);
         }
+        let snapshot = snapshot_state(&self.state, ctx);
+        let changes = if ctx.read_only_bash || ctx.cancel.is_cancelled() {
+            None
+        } else if let Some(observer) = &ctx.changes {
+            let trusted_startup = snapshot.parse_exports().is_some_and(|exports| {
+                !crate::shell_state::has_unsafe_shell_env_override(&exports, true)
+            }) && !std::env::vars_os()
+                .any(|(key, _)| key.as_encoded_bytes().starts_with(b"BASH_FUNC_"));
+            let writes = (self.backend.is_native() && trusted_startup)
+                .then(|| crate::shell_ast::literal_shell_writes(&args.command));
+            Arc::clone(observer)
+                .before_shell(ctx, &snapshot.cwd, writes)
+                .await
+        } else {
+            None
+        };
+        if ctx.cancel.is_cancelled() {
+            return ToolRunResult::from_outcome(
+                protocol::InvocationOutcome::Cancelled,
+                "cancelled",
+                summary,
+            );
+        }
         let immediate_bg = args.block_until_ms == Some(0);
         let has_wait = args.block_until_ms.is_some_and(|ms| ms > 0);
         let timeout_ms = match args.timeout {
@@ -1622,7 +1726,6 @@ impl Tool for BashTool {
             _ if !immediate_bg && !has_wait => Some(120_000),
             _ => None,
         };
-        let snapshot = snapshot_state(&self.state, ctx);
         if !self.backend.is_native()
             || ctx.output_observer.is_some()
             || ctx.terminal_observer.is_some()
@@ -1637,6 +1740,7 @@ impl Tool for BashTool {
                     has_wait,
                     timeout_ms,
                     snapshot,
+                    changes,
                 )
                 .await;
         }
@@ -1731,6 +1835,7 @@ impl Tool for BashTool {
                     pump_handle,
                     out_tx,
                     None,
+                    changes,
                 )
                 .await;
             });
@@ -1894,6 +1999,7 @@ impl Tool for BashTool {
                                         pump_handle,
                                         out_tx,
                                         state_file,
+                                        changes,
                                     )
                                     .await;
                                 });
@@ -1948,10 +2054,20 @@ impl Tool for BashTool {
                     } else {
                         cleanup_with_deadline(&mut guard, deadline_at, &ctx.cancel).await
                     };
-                    let _ = reap_leader(&mut guard);
+                    let reaped = reap_leader(&mut guard).is_ok();
+                    let exit_evidence = native_shell_exit_evidence(
+                        &leader_exit,
+                        stderr_opt.as_ref(),
+                        reaped
+                            && !cleanup.cleanup_unconfirmed
+                            && !cleanup_timed_out
+                            && !cleanup_cancelled
+                            && !drain_incomplete,
+                    );
+                    finish_shell_changes(changes, exit_evidence).await;
 
                     let mut combined = match (stdout_opt, stderr_opt) {
-                        (Some(out), Some(err)) => combined_output(&out, &err),
+                        (Some(out), Some(err)) => combined_output(&out, &err.text),
                         _ => output.lock().expect("task output").clone(),
                     };
                     if drain_incomplete {
@@ -2046,6 +2162,7 @@ impl Tool for BashTool {
 
                     let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
                     let _ = reap_leader(&mut guard);
+                    finish_shell_changes(changes, None).await;
 
                     drop(state_file);
 
@@ -2080,6 +2197,7 @@ impl Tool for BashTool {
 
                     let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
                     let _ = reap_leader(&mut guard);
+                    finish_shell_changes(changes, None).await;
 
                     drop(state_file);
 
@@ -2144,6 +2262,7 @@ impl Tool for BashTool {
                             pump_handle,
                             out_tx,
                             state_file,
+                            changes,
                         )
                         .await;
                     });
@@ -2226,6 +2345,7 @@ impl Tool for BashTool {
                                             pump_handle,
                                             out_tx,
                                             state_file,
+                                            changes,
                                         )
                                         .await;
                                     });
@@ -2279,10 +2399,20 @@ impl Tool for BashTool {
                 } else {
                     cleanup_with_deadline(&mut guard, deadline_at, &ctx.cancel).await
                 };
-                let _ = reap_leader(&mut guard);
+                let reaped = reap_leader(&mut guard).is_ok();
+                let exit_evidence = native_shell_exit_evidence(
+                    &leader_exit,
+                    stderr_opt.as_ref(),
+                    reaped
+                        && !cleanup.cleanup_unconfirmed
+                        && !cleanup_timed_out
+                        && !cleanup_cancelled
+                        && !drain_incomplete,
+                );
+                finish_shell_changes(changes, exit_evidence).await;
 
                 let mut combined = match (stdout_opt, stderr_opt) {
-                    (Some(out), Some(err)) => combined_output(&out, &err),
+                    (Some(out), Some(err)) => combined_output(&out, &err.text),
                     _ => output.lock().expect("task output").clone(),
                 };
                 if drain_incomplete {
@@ -2376,6 +2506,7 @@ impl Tool for BashTool {
 
                 let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
                 let _ = reap_leader(&mut guard);
+                finish_shell_changes(changes, None).await;
 
                 drop(state_file);
 
@@ -2409,6 +2540,7 @@ impl Tool for BashTool {
 
                 let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
                 let _ = reap_leader(&mut guard);
+                finish_shell_changes(changes, None).await;
 
                 drop(state_file);
 

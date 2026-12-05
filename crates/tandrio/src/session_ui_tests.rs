@@ -139,7 +139,7 @@ struct RecordingView<V: SessionView = NullView> {
     fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
     headers: Arc<Mutex<Vec<PathBuf>>>,
     bound_changes: Arc<Mutex<Vec<String>>>,
-    changes_snapshots: Arc<Mutex<Vec<tools::SessionChangesSnapshot>>>,
+    changes_snapshots: Arc<Mutex<Vec<tools::TurnDiffSnapshot>>>,
     model_footers: ModelFooterLog,
     rail_task_snapshots: Arc<Mutex<Vec<crate::ui::RailTaskSnapshot>>>,
 }
@@ -276,7 +276,7 @@ impl<V: SessionView> SessionView for RecordingView<V> {
             .push(session_id.to_string());
         self.inner.bind_changes(session_id);
     }
-    fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+    fn set_changes(&mut self, snapshot: &tools::TurnDiffSnapshot) {
         self.changes_snapshots
             .lock()
             .expect("changes_snapshots")
@@ -10640,7 +10640,7 @@ struct ForkUiHarness {
     fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
     headers: Arc<Mutex<Vec<PathBuf>>>,
     bound_changes: Arc<Mutex<Vec<String>>>,
-    changes_snapshots: Arc<Mutex<Vec<tools::SessionChangesSnapshot>>>,
+    changes_snapshots: Arc<Mutex<Vec<tools::TurnDiffSnapshot>>>,
     turn_begun: Arc<AtomicUsize>,
     turn_ended: Arc<AtomicUsize>,
     ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
@@ -10904,7 +10904,7 @@ async fn fork_command_forks_live_session_in_place_preserves_source_and_initializ
     });
     assert!(
         ready_for_fork,
-        "expected Ready ChangesLedger for forked session {forked_id}: {snapshots:?}"
+        "expected a ready turn diff for forked session {forked_id}: {snapshots:?}"
     );
 
     let systems = h.systems.lock().unwrap().clone();

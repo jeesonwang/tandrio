@@ -1,16 +1,18 @@
 use super::*;
 
 fn changes_paint_key(
-    snapshot: &tools::SessionChangesSnapshot,
+    snapshot: &tools::TurnDiffSnapshot,
 ) -> (
     tools::ChangesAvailability,
     bool,
-    Vec<tools::FileChangeSnapshot>,
+    usize,
+    Option<(usize, usize)>,
 ) {
     (
         snapshot.availability,
-        snapshot.durable,
-        snapshot.files.clone(),
+        snapshot.turn_id.is_some(),
+        snapshot.files.len(),
+        snapshot.totals(),
     )
 }
 
@@ -18,11 +20,11 @@ impl TuiView {
     pub(crate) fn bind_changes(&mut self, session_id: &str) {
         self.changes_generation = self.changes_generation.saturating_add(1);
         self.bound_changes_session = session_id.to_string();
-        self.changes = tools::SessionChangesSnapshot {
+        self.changes = tools::TurnDiffSnapshot {
             parent_session_id: session_id.to_string(),
+            turn_id: None,
             revision: 0,
             availability: tools::ChangesAvailability::Loading,
-            durable: false,
             files: Vec::new(),
         };
         self.dirty = true;
@@ -33,7 +35,7 @@ impl TuiView {
         self.changes_generation
     }
 
-    pub(crate) fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+    pub(crate) fn set_changes(&mut self, snapshot: &tools::TurnDiffSnapshot) {
         if !crate::tui::changes_snapshot_applies(
             &self.bound_changes_session,
             self.changes_generation,
@@ -600,7 +602,7 @@ impl SessionView for TuiView {
         TuiView::bind_changes(self, session_id);
     }
 
-    fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+    fn set_changes(&mut self, snapshot: &tools::TurnDiffSnapshot) {
         TuiView::set_changes(self, snapshot);
     }
 

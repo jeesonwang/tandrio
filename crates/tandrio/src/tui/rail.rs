@@ -1,13 +1,10 @@
 pub(crate) mod activity;
 
 use tools::{
-    sanitize_display_text, AgentSnapshot, ChangesAvailability, FileChangeSnapshot,
-    FileChangeStatus, RunningTaskSnapshot, SessionChangesSnapshot, TodoItem,
+    sanitize_display_text, AgentSnapshot, ChangesAvailability, RunningTaskSnapshot, TodoItem,
+    TurnDiffSnapshot,
 };
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
-use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::todo_list::todo_list_rows;
 use crate::ui::{RailTaskLoadState, RailTaskSnapshot};
 use activity::{
@@ -18,13 +15,12 @@ use ratatui::layout::Rect;
 
 pub(crate) const RAIL_CONTENT_COLS: usize = 27;
 
-/// A display event applies only to the bound parent session and generation.
-/// The generation is not part of the durable ledger identity.
+/// Apply a turn diff only to the bound parent session and view generation.
 pub(crate) fn changes_snapshot_applies(
     bound_session: &str,
     bound_generation: u64,
     event_generation: u64,
-    snapshot: &SessionChangesSnapshot,
+    snapshot: &TurnDiffSnapshot,
 ) -> bool {
     !bound_session.is_empty()
         && bound_generation == event_generation
@@ -159,8 +155,43 @@ impl RailActivityGroupPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RailBlock {
     Subagents(RailActivityGroupPlan),
-    Changes(Vec<String>),
+    Changes(RailChanges),
     Running(RailActivityGroupPlan),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RailChanges {
+    Status(&'static str),
+    Badge {
+        files: usize,
+        totals: Option<(usize, usize)>,
+        bordered: bool,
+    },
+}
+
+impl RailChanges {
+    fn for_snapshot(snapshot: &TurnDiffSnapshot) -> Option<Self> {
+        match snapshot.availability {
+            ChangesAvailability::Loading => Some(Self::Status("Changes loading")),
+            ChangesAvailability::Unavailable if snapshot.turn_id.is_some() => {
+                Some(Self::Status("Changes incomplete"))
+            }
+            ChangesAvailability::Unavailable => Some(Self::Status("Changes unavailable")),
+            ChangesAvailability::Ready if snapshot.files.is_empty() => None,
+            ChangesAvailability::Ready => Some(Self::Badge {
+                files: snapshot.files.len(),
+                totals: snapshot.totals(),
+                bordered: true,
+            }),
+        }
+    }
+
+    fn height(&self) -> usize {
+        match self {
+            Self::Badge { bordered: true, .. } => 3,
+            _ => 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,7 +209,7 @@ pub(crate) struct RailInput<'a> {
     pub todo_hidden: bool,
     pub subagents: &'a [AgentSnapshot],
     pub todos: &'a [TodoItem],
-    pub changes: &'a SessionChangesSnapshot,
+    pub changes: &'a TurnDiffSnapshot,
     pub running: &'a [RunningTaskSnapshot],
     pub subagent_group: &'a RailGroupState,
     pub task_group: &'a RailGroupState,
@@ -201,7 +232,7 @@ impl RailFrame {
         for block in &self.blocks {
             rows += match block {
                 RailBlock::Subagents(plan) | RailBlock::Running(plan) => plan.height(),
-                RailBlock::Changes(lines) => lines.len(),
+                RailBlock::Changes(changes) => changes.height(),
             };
         }
         let pieces = self.blocks.len() + usize::from(self.todo_rows > 0);
@@ -211,14 +242,6 @@ impl RailFrame {
             0
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChangesKind {
-    Absent,
-    Status,
-    Full,
-    Summary,
 }
 
 pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
@@ -282,9 +305,9 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
     let mut task_height = running
         .as_ref()
         .map_or(0, RailActivityGroupPlan::desired_rows);
-    let changes_body = changes_body(input.changes);
-    let mut changes_kind = initial_changes_kind(input.changes);
+    let mut changes = RailChanges::for_snapshot(input.changes);
     let status_only = input.changes.availability == ChangesAvailability::Unavailable
+        && input.changes.turn_id.is_none()
         && input.changes.files.is_empty();
     let card_rows = todo_list_rows(input.todos);
     let mut todo_card = card_rows > 0 && !input.todo_hidden;
@@ -294,7 +317,6 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
         if status_only && card_rows == 0 && subagents.is_none() && running.is_none() {
             return closed_frame(false);
         }
-        let changes = changes_lines_for(input.changes, &changes_body, changes_kind);
         let todo_rows = if card_rows == 0 {
             0
         } else if todo_card {
@@ -308,7 +330,7 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
             + usize::from(todo_rows > 0);
         let occupied = agent_height
             .saturating_add(task_height)
-            .saturating_add(changes.as_ref().map_or(0, Vec::len))
+            .saturating_add(changes.as_ref().map_or(0, RailChanges::height))
             .saturating_add(todo_rows as usize)
             .saturating_add(if blanks { pieces.saturating_sub(1) } else { 0 });
         if pieces == 0 {
@@ -330,9 +352,11 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
             } else {
                 Rect::default()
             };
-            if let Some(lines) = changes {
-                y = y.saturating_add(lines.len() as u16).saturating_add(gap);
-                blocks.push(RailBlock::Changes(lines));
+            if let Some(changes) = changes {
+                y = y
+                    .saturating_add(changes.height() as u16)
+                    .saturating_add(gap);
+                blocks.push(RailBlock::Changes(changes));
             }
             if let Some(mut plan) = running.take() {
                 plan.place(y, task_height);
@@ -387,10 +411,14 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
             }
         } else if blanks {
             blanks = false;
-        } else if changes_kind == ChangesKind::Full {
-            changes_kind = ChangesKind::Summary;
-        } else if changes_kind != ChangesKind::Absent {
-            changes_kind = ChangesKind::Absent;
+        } else if let Some(RailChanges::Badge {
+            bordered: bordered @ true,
+            ..
+        }) = &mut changes
+        {
+            *bordered = false;
+        } else if changes.is_some() {
+            changes = None;
         } else if todo_card {
             todo_card = false;
         } else if matches!(activity_minimum, ActivityMinimum::List)
@@ -420,136 +448,6 @@ fn closed_frame(wants_todo: bool) -> RailFrame {
     }
 }
 
-fn initial_changes_kind(changes: &SessionChangesSnapshot) -> ChangesKind {
-    match changes.availability {
-        ChangesAvailability::Loading | ChangesAvailability::Unavailable => ChangesKind::Status,
-        ChangesAvailability::Ready if !changes.durable => ChangesKind::Status,
-        ChangesAvailability::Ready if changes.files.is_empty() => ChangesKind::Absent,
-        ChangesAvailability::Ready => ChangesKind::Full,
-    }
-}
-
-fn changes_body(changes: &SessionChangesSnapshot) -> Vec<String> {
-    if changes.availability != ChangesAvailability::Ready || !changes.durable {
-        return Vec::new();
-    }
-    let mut files = changes.files.clone();
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    if files.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = vec![
-        clip(&changes_title(files.len())),
-        clip(&totals_line(changes)),
-    ];
-    let hidden = files.len().saturating_sub(3);
-    for file in files.iter().take(3) {
-        lines.push(file_line(file));
-    }
-    if hidden > 0 {
-        lines.push(clip(&format!("+{hidden} more")));
-    }
-    lines
-}
-
-fn changes_lines_for(
-    changes: &SessionChangesSnapshot,
-    full: &[String],
-    kind: ChangesKind,
-) -> Option<Vec<String>> {
-    match kind {
-        ChangesKind::Absent => None,
-        ChangesKind::Status => Some(vec![clip(changes_status_line(changes))]),
-        ChangesKind::Summary => Some(vec![clip(&changes_title(changes.files.len()))]),
-        ChangesKind::Full if full.is_empty() => None,
-        ChangesKind::Full => Some(full.to_vec()),
-    }
-}
-
-fn changes_status_line(changes: &SessionChangesSnapshot) -> &'static str {
-    match changes.availability {
-        ChangesAvailability::Loading => "Changes loading",
-        ChangesAvailability::Unavailable => "Changes unavailable",
-        ChangesAvailability::Ready => "Changes not saved",
-    }
-}
-
-fn changes_title(count: usize) -> String {
-    if count == 1 {
-        "Changes 1 file".to_string()
-    } else {
-        format!("Changes {count} files")
-    }
-}
-
-fn totals_line(changes: &SessionChangesSnapshot) -> String {
-    match changes.totals() {
-        Some((added, removed)) => {
-            format!("+{} -{}", group_digits(added), group_digits(removed))
-        }
-        None => "+? -?".to_string(),
-    }
-}
-
-fn file_line(file: &FileChangeSnapshot) -> String {
-    let path = clean_inline(&file.path);
-    match known_counts(file) {
-        Some((added, removed)) => {
-            let suffix = format!(" +{} -{}", group_digits(added), group_digits(removed));
-            join_fixed(status_char(file.status), &path, &suffix)
-        }
-        None => join_fixed(status_char(file.status), &path, ""),
-    }
-}
-
-fn known_counts(file: &FileChangeSnapshot) -> Option<(usize, usize)> {
-    if file.status == FileChangeStatus::Unknown {
-        return None;
-    }
-    match (file.additions, file.deletions) {
-        (Some(added), Some(removed)) => Some((added, removed)),
-        _ => None,
-    }
-}
-
-fn status_char(status: FileChangeStatus) -> char {
-    match status {
-        FileChangeStatus::Added => 'A',
-        FileChangeStatus::Modified => 'M',
-        FileChangeStatus::Deleted => 'D',
-        FileChangeStatus::Unknown => '?',
-    }
-}
-
-fn join_fixed(status: char, path: &str, suffix: &str) -> String {
-    if suffix.is_empty() {
-        let head = format!("{status} ");
-        let budget = RAIL_CONTENT_COLS.saturating_sub(display_cols(&head));
-        let shown = truncate_middle(path, budget);
-        return clip(&format!("{head}{shown}"));
-    }
-    let head = format!("{status} ");
-    let fixed = display_cols(&head).saturating_add(display_cols(suffix));
-    if path.is_empty() || fixed >= RAIL_CONTENT_COLS {
-        return clip(&format!("{status}{suffix}"));
-    }
-    let budget = RAIL_CONTENT_COLS - fixed;
-    let shown = truncate_middle(path, budget);
-    clip(&format!("{head}{shown}{suffix}"))
-}
-
-fn group_digits(value: usize) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::new();
-    for (index, ch) in digits.chars().rev().enumerate() {
-        if index > 0 && index % 3 == 0 {
-            grouped.push(',');
-        }
-        grouped.push(ch);
-    }
-    grouped.chars().rev().collect()
-}
-
 fn clean_inline(text: &str) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     let sanitized = sanitize_display_text(line);
@@ -564,72 +462,18 @@ fn clean_inline(text: &str) -> String {
     inline.trim().to_string()
 }
 
-fn clip(text: &str) -> String {
-    truncate_ellipsis(&clean_inline(text), RAIL_CONTENT_COLS)
-}
-
-fn display_cols(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
-}
-
-fn truncate_middle(text: &str, max_cols: usize) -> String {
-    if display_cols(text) <= max_cols {
-        return text.to_string();
-    }
-    if max_cols == 0 {
-        return String::new();
-    }
-    const ELLIPSIS: &str = "\u{2026}";
-    let ellipsis_cols = display_cols(ELLIPSIS);
-    if max_cols <= ellipsis_cols {
-        return ELLIPSIS.to_string();
-    }
-    let keep = max_cols - ellipsis_cols;
-    let left_cols = keep / 2;
-    let right_cols = keep - left_cols;
-    format!(
-        "{}{ELLIPSIS}{}",
-        take_prefix_cols(text, left_cols),
-        take_suffix_cols(text, right_cols)
-    )
-}
-
-fn take_prefix_cols(text: &str, cols: usize) -> &str {
-    let mut width = 0usize;
-    for (index, grapheme) in text.grapheme_indices(true) {
-        let grapheme_width = UnicodeWidthStr::width(grapheme);
-        if width + grapheme_width > cols {
-            return &text[..index];
-        }
-        width += grapheme_width;
-    }
-    text
-}
-
-fn take_suffix_cols(text: &str, cols: usize) -> &str {
-    let mut width = 0usize;
-    let mut start = text.len();
-    for (index, grapheme) in text.grapheme_indices(true).rev() {
-        let grapheme_width = UnicodeWidthStr::width(grapheme);
-        if width + grapheme_width > cols {
-            break;
-        }
-        width += grapheme_width;
-        start = index;
-    }
-    &text[start..]
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, SecondsFormat, Utc};
     use tools::{
         AgentSnapshot, AgentStatus, ChangesAvailability, FileChangeSnapshot, FileChangeStatus,
-        RunningTaskSnapshot, SessionChangesSnapshot, TodoItem, TodoStatus,
+        RunningTaskSnapshot, TodoItem, TodoStatus, TurnDiffSnapshot,
     };
     use unicode_width::UnicodeWidthStr;
 
-    use super::{plan_rail, RailBlock, RailFrame, RailInput, RailTodoMode, RAIL_CONTENT_COLS};
+    use super::{
+        plan_rail, RailBlock, RailChanges, RailFrame, RailInput, RailTodoMode, RAIL_CONTENT_COLS,
+    };
     use crate::extensions_ui::truncate_ellipsis;
 
     fn now() -> DateTime<Utc> {
@@ -696,14 +540,13 @@ mod tests {
 
     fn changes(
         availability: ChangesAvailability,
-        durable: bool,
         files: Vec<FileChangeSnapshot>,
-    ) -> SessionChangesSnapshot {
-        SessionChangesSnapshot {
+    ) -> TurnDiffSnapshot {
+        TurnDiffSnapshot {
             parent_session_id: "parent-1".to_string(),
             revision: 7,
             availability,
-            durable,
+            turn_id: (availability == ChangesAvailability::Ready).then(|| "turn-1".into()),
             files,
         }
     }
@@ -715,8 +558,8 @@ mod tests {
         }
     }
 
-    fn empty_changes() -> SessionChangesSnapshot {
-        changes(ChangesAvailability::Ready, true, Vec::new())
+    fn empty_changes() -> TurnDiffSnapshot {
+        changes(ChangesAvailability::Ready, Vec::new())
     }
 
     fn show(
@@ -724,7 +567,7 @@ mod tests {
         subagents: &[AgentSnapshot],
         todos: &[TodoItem],
         todo_hidden: bool,
-        changes: &SessionChangesSnapshot,
+        changes: &TurnDiffSnapshot,
         running: &[RunningTaskSnapshot],
     ) -> RailFrame {
         let frame = plan_rail(&RailInput {
@@ -748,7 +591,7 @@ mod tests {
             .iter()
             .flat_map(|block| match block {
                 RailBlock::Subagents(plan) | RailBlock::Running(plan) => activity_texts(plan),
-                RailBlock::Changes(lines) => lines.clone(),
+                RailBlock::Changes(_) => Vec::new(),
             })
             .collect()
     }
@@ -784,15 +627,11 @@ mod tests {
         lines
     }
 
-    fn changes_lines(frame: &RailFrame) -> Vec<String> {
-        frame
-            .blocks
-            .iter()
-            .find_map(|block| match block {
-                RailBlock::Changes(lines) => Some(lines.clone()),
-                _ => None,
-            })
-            .unwrap_or_default()
+    fn changes_block(frame: &RailFrame) -> Option<RailChanges> {
+        frame.blocks.iter().find_map(|block| match block {
+            RailBlock::Changes(changes) => Some(*changes),
+            _ => None,
+        })
     }
 
     fn running_lines(frame: &RailFrame) -> Vec<String> {
@@ -960,148 +799,20 @@ mod tests {
     }
 
     #[test]
-    fn rail_changes_keeps_three_files_and_the_rest_as_more() {
-        let three = changes(ChangesAvailability::Ready, true, numbered_files(3));
-        assert_eq!(three.totals(), Some((3, 0)));
-        let frame = show(20, &[], &[], false, &three, &[]);
-        assert_eq!(
-            changes_lines(&frame),
-            vec![
-                "Changes 3 files".to_string(),
-                "+3 -0".to_string(),
-                "A f00.rs +1 -0".to_string(),
-                "A f01.rs +1 -0".to_string(),
-                "A f02.rs +1 -0".to_string(),
-            ]
-        );
-        assert!(!texts(&frame).iter().any(|line| line.contains("more")));
-
-        let four = changes(ChangesAvailability::Ready, true, numbered_files(4));
-        assert_eq!(four.totals(), Some((4, 0)));
-        let frame = show(20, &[], &[], false, &four, &[]);
-        assert_eq!(
-            changes_lines(&frame),
-            vec![
-                "Changes 4 files".to_string(),
-                "+4 -0".to_string(),
-                "A f00.rs +1 -0".to_string(),
-                "A f01.rs +1 -0".to_string(),
-                "A f02.rs +1 -0".to_string(),
-                "+1 more".to_string(),
-            ]
-        );
-
-        let seven = changes(ChangesAvailability::Ready, true, numbered_files(7));
-        assert_eq!(seven.totals(), Some((7, 0)));
-        let frame = show(20, &[], &[], false, &seven, &[]);
-        assert_eq!(
-            changes_lines(&frame).last().map(String::as_str),
-            Some("+4 more")
-        );
-        assert_eq!(changes_lines(&frame).len(), 6);
-        assert_eq!(frame.occupied_rows(), 6);
-        assert_eq!(
-            changes_lines(&frame)[..5],
-            [
-                "Changes 7 files".to_string(),
-                "+7 -0".to_string(),
-                "A f00.rs +1 -0".to_string(),
-                "A f01.rs +1 -0".to_string(),
-                "A f02.rs +1 -0".to_string(),
-            ]
-        );
-    }
-
-    fn changes_text(files: Vec<FileChangeSnapshot>) -> Vec<String> {
-        let snapshot = changes(ChangesAvailability::Ready, true, files);
-        let frame = show(20, &[], &[], false, &snapshot, &[]);
-        changes_lines(&frame)
-    }
-
-    #[test]
-    fn rail_changes_shortens_a_long_path_from_the_middle() {
-        let long = "alpha/beta/gamma/delta/epsilon/zeta/a.rs";
-        let lines = changes_text(vec![
-            file(
-                "tests/session.rs",
-                FileChangeStatus::Added,
-                Some(11),
-                Some(2),
-            ),
-            file(long, FileChangeStatus::Modified, Some(12), Some(3)),
-            file("src/session.rs", FileChangeStatus::Added, Some(10), Some(1)),
-        ]);
-        assert_eq!(
-            lines,
-            vec![
-                "Changes 3 files".to_string(),
-                "+33 -6".to_string(),
-                "M alpha/be…zeta/a.rs +12 -3".to_string(),
-                "A src/session.rs +10 -1".to_string(),
-                "A tests/session.rs +11 -2".to_string(),
-            ]
-        );
-
-        let wide = format!("目录{}", "文".repeat(20));
-        let lines = changes_text(vec![file(
-            &wide,
-            FileChangeStatus::Modified,
-            Some(2),
-            Some(1),
-        )]);
-        let path_line = lines.last().expect("wide path line").clone();
-        assert!(path_line.starts_with("M "), "{path_line}");
-        assert!(path_line.ends_with(" +2 -1"), "{path_line}");
-        assert!(path_line.contains('文'), "{path_line}");
-        assert!(path_line.contains('\u{2026}'), "{path_line}");
-        assert!(UnicodeWidthStr::width(path_line.as_str()) <= RAIL_CONTENT_COLS);
-
-        let lines = changes_text(vec![file(
-            "\u{1F600}.rs",
-            FileChangeStatus::Added,
-            Some(1),
-            Some(0),
-        )]);
-        assert!(
-            lines.iter().any(|line| line == "A \u{1F600}.rs +1 -0"),
-            "emoji path was clipped or dropped: {lines:?}"
-        );
-
-        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
-        let crowded = format!("{}{family}", "n".repeat(40));
-        let lines = changes_text(vec![file(
-            &crowded,
-            FileChangeStatus::Added,
-            Some(1),
-            Some(0),
-        )]);
-        for line in &lines {
-            if line.contains('\u{200D}') || line.contains('\u{1F468}') {
-                assert!(line.contains(family), "emoji grapheme was split: {line:?}");
-            }
+    fn rail_changes_keeps_totals_when_the_border_does_not_fit() {
+        let snapshot = changes(ChangesAvailability::Ready, numbered_files(4));
+        for (height, bordered, rows) in [(20, true, 3), (2, false, 1), (1, false, 1)] {
+            let frame = show(height, &[], &[], false, &snapshot, &[]);
+            assert_eq!(
+                changes_block(&frame),
+                Some(RailChanges::Badge {
+                    files: 4,
+                    totals: Some((4, 0)),
+                    bordered,
+                })
+            );
+            assert_eq!(frame.occupied_rows(), rows);
         }
-
-        let lines = changes_text(vec![file(
-            "src/\tfoo.rs",
-            FileChangeStatus::Added,
-            Some(4),
-            Some(0),
-        )]);
-        assert!(
-            lines.iter().any(|line| line == "A src/ foo.rs +4 -0"),
-            "tab was not turned into a single column: {lines:?}"
-        );
-
-        let lines = changes_text(vec![file(
-            "dir/\u{1b}[31mfile.rs",
-            FileChangeStatus::Added,
-            Some(5),
-            Some(0),
-        )]);
-        assert!(
-            lines.iter().any(|line| line == "A dir/file.rs +5 -0"),
-            "ansi path was not cleaned: {lines:?}"
-        );
     }
 
     #[test]
@@ -1110,19 +821,21 @@ mod tests {
         let running = vec![task("b-1", "cargo test")];
         let changes = changes(
             ChangesAvailability::Ready,
-            true,
             vec![file("only.rs", FileChangeStatus::Added, Some(3), Some(1))],
         );
         let roomy = show(12, &[], &todos, false, &changes, &running);
         assert_eq!(roomy.todo, RailTodoMode::Card);
         assert!(roomy.separate_blocks);
         assert!(has_running(&roomy));
-        assert_eq!(changes_lines(&roomy).len(), 3);
+        assert!(matches!(
+            changes_block(&roomy),
+            Some(RailChanges::Badge { bordered: true, .. })
+        ));
         let tight = show(6, &[], &todos, false, &changes, &running);
         assert!(!tight.closed);
         assert_eq!(tight.todo, RailTodoMode::Card);
         assert!(has_running(&tight));
-        assert!(changes_lines(&tight).is_empty());
+        assert_eq!(changes_block(&tight), None);
         assert_eq!(tight.occupied_rows(), 6);
         let summary = show(4, &[], &todos, false, &changes, &running);
         assert_eq!(summary.todo, RailTodoMode::Summary);
@@ -1167,146 +880,47 @@ mod tests {
     }
 
     #[test]
-    fn rail_changes_totals_include_hidden_files() {
-        let mut files = vec![
-            file("z09.rs", FileChangeStatus::Added, Some(0), Some(0)),
-            file("m.rs", FileChangeStatus::Modified, Some(1_404), Some(5)),
-            file("c.rs", FileChangeStatus::Added, Some(95), Some(0)),
-            file("a.rs", FileChangeStatus::Added, Some(127), Some(0)),
-            file("b.rs", FileChangeStatus::Added, Some(171), Some(0)),
-        ];
-        for index in 0..9 {
-            files.push(file(
-                &format!("z0{index}.rs"),
-                FileChangeStatus::Added,
-                Some(0),
-                Some(0),
-            ));
-        }
-        assert_eq!(files.len(), 14);
-        let snapshot = changes(ChangesAvailability::Ready, true, files);
-        assert_eq!(snapshot.totals(), Some((1_797, 5)));
+    fn rail_changes_counts_all_files_and_keeps_unknown_totals_unknown() {
+        let mut files = numbered_files(14);
+        files[10].additions = Some(1784);
+        files[10].deletions = Some(5);
+        let snapshot = changes(ChangesAvailability::Ready, files.clone());
         let frame = show(20, &[], &[], false, &snapshot, &[]);
         assert_eq!(
-            changes_lines(&frame),
-            vec![
-                "Changes 14 files".to_string(),
-                "+1,797 -5".to_string(),
-                "A a.rs +127 -0".to_string(),
-                "A b.rs +171 -0".to_string(),
-                "A c.rs +95 -0".to_string(),
-                "+11 more".to_string(),
-            ]
+            changes_block(&frame),
+            Some(RailChanges::Badge {
+                files: 14,
+                totals: Some((1797, 5)),
+                bordered: true,
+            })
         );
-        assert_eq!(frame.occupied_rows(), 6);
-        assert!(!texts(&frame).iter().any(|line| line.contains("1,404")));
-    }
 
-    #[test]
-    fn rail_changes_unknown_totals_are_not_zero() {
-        let mut files = vec![
-            file("a.rs", FileChangeStatus::Added, None, Some(0)),
-            file("b.rs", FileChangeStatus::Added, Some(171), Some(0)),
-            file("c.rs", FileChangeStatus::Added, Some(95), Some(0)),
-            file("m.rs", FileChangeStatus::Modified, Some(1_404), Some(5)),
-        ];
-        for index in 0..10 {
-            files.push(file(
-                &format!("z{index:02}.rs"),
-                FileChangeStatus::Added,
-                Some(0),
-                Some(0),
-            ));
-        }
-        let snapshot = changes(ChangesAvailability::Ready, true, files);
-        assert_eq!(snapshot.totals(), None);
+        files[12].status = FileChangeStatus::Unknown;
+        let snapshot = changes(ChangesAvailability::Ready, files);
         let frame = show(20, &[], &[], false, &snapshot, &[]);
-        let lines = changes_lines(&frame);
-        assert_eq!(lines.first().map(String::as_str), Some("Changes 14 files"));
-        assert_eq!(lines.get(1).map(String::as_str), Some("+? -?"));
-        assert_eq!(lines.get(2).map(String::as_str), Some("A a.rs"));
-        assert!(!lines.iter().any(|line| line.contains("+0 -0")));
-        assert!(!lines.iter().any(|line| line.contains("+0 -?")));
-
-        let unknown = changes(
-            ChangesAvailability::Ready,
-            true,
-            vec![file(
-                "src/session.rs",
-                FileChangeStatus::Unknown,
-                Some(4),
-                Some(4),
-            )],
-        );
-        assert_eq!(unknown.totals(), None);
-        let frame = show(20, &[], &[], false, &unknown, &[]);
         assert_eq!(
-            changes_lines(&frame),
-            vec![
-                "Changes 1 file".to_string(),
-                "+? -?".to_string(),
-                "? src/session.rs".to_string(),
-            ]
+            changes_block(&frame),
+            Some(RailChanges::Badge {
+                files: 14,
+                totals: None,
+                bordered: true,
+            })
         );
-
-        let overflow = changes(
-            ChangesAvailability::Ready,
-            true,
-            vec![
-                file("a.rs", FileChangeStatus::Added, Some(usize::MAX), Some(1)),
-                file("b.rs", FileChangeStatus::Added, Some(1), Some(usize::MAX)),
-            ],
-        );
-        assert_eq!(overflow.totals(), None);
     }
 
     #[test]
     fn rail_changes_loading_is_not_an_empty_list() {
         let remembered = vec![file("a.rs", FileChangeStatus::Added, Some(3), Some(1))];
-        let loading = changes(ChangesAvailability::Loading, true, remembered.clone());
-        assert_eq!(loading.totals(), None);
-        let frame = show(20, &[], &[], false, &loading, &[]);
-        assert_eq!(changes_lines(&frame), vec!["Changes loading".to_string()]);
-        assert!(!texts(&frame).iter().any(|line| line.contains("0 file")));
-        assert!(!texts(&frame).iter().any(|line| line.contains("+0 -0")));
-        assert!(!texts(&frame).iter().any(|line| line.contains("a.rs")));
+        for (availability, label) in [
+            (ChangesAvailability::Loading, "Changes loading"),
+            (ChangesAvailability::Unavailable, "Changes unavailable"),
+        ] {
+            let snapshot = changes(availability, remembered.clone());
+            let frame = show(20, &[], &[], false, &snapshot, &[]);
+            assert_eq!(changes_block(&frame), Some(RailChanges::Status(label)));
+        }
 
-        let unavailable = changes(ChangesAvailability::Unavailable, false, remembered.clone());
-        assert_eq!(unavailable.totals(), None);
-        let frame = show(20, &[], &[], false, &unavailable, &[]);
-        assert_eq!(
-            changes_lines(&frame),
-            vec!["Changes unavailable".to_string()]
-        );
-
-        let unsaved = changes(ChangesAvailability::Ready, false, remembered);
-        assert_eq!(unsaved.totals(), Some((3, 1)));
-        let frame = show(20, &[], &[], false, &unsaved, &[]);
-        assert_eq!(changes_lines(&frame), vec!["Changes not saved".to_string()]);
-        let flat = texts(&frame).join("\n");
-        assert!(!flat.contains("a.rs"));
-        assert!(!flat.contains("+3 -1"));
-        assert!(!flat.contains("0 file"));
-
-        let one = changes(
-            ChangesAvailability::Ready,
-            true,
-            vec![file("only.rs", FileChangeStatus::Added, Some(3), Some(1))],
-        );
-        let frame = show(20, &[], &[], false, &one, &[]);
-        assert_eq!(
-            changes_lines(&frame),
-            vec![
-                "Changes 1 file".to_string(),
-                "+3 -1".to_string(),
-                "A only.rs +3 -1".to_string(),
-            ]
-        );
-        assert!(!texts(&frame).iter().any(|line| line.contains("files")));
-
-        let empty = empty_changes();
-        assert_eq!(empty.totals(), Some((0, 0)));
-        let frame = show(20, &[], &[], false, &empty, &[]);
+        let frame = show(20, &[], &[], false, &empty_changes(), &[]);
         assert!(frame.closed);
         assert!(frame.blocks.is_empty());
         assert_eq!(frame.todo, RailTodoMode::Absent);
@@ -1362,15 +976,14 @@ mod tests {
         let todos = vec![todo("ship the rail")];
         let changes = changes(
             ChangesAvailability::Ready,
-            true,
             vec![file("only.rs", FileChangeStatus::Added, Some(3), Some(1))],
         );
         let running = vec![task("b-1", "cargo test")];
-        let full_changes = vec![
-            "Changes 1 file".to_string(),
-            "+3 -1".to_string(),
-            "A only.rs +3 -1".to_string(),
-        ];
+        let full_changes = Some(RailChanges::Badge {
+            files: 1,
+            totals: Some((3, 1)),
+            bordered: true,
+        });
 
         for height in [7, 8, 10, 13, 15] {
             let frame = show(height, &subagents, &todos, false, &changes, &running);
@@ -1382,12 +995,12 @@ mod tests {
         let roomy = show(15, &subagents, &todos, false, &changes, &running);
         assert_eq!(roomy.todo, RailTodoMode::Card);
         assert!(roomy.separate_blocks);
-        assert_eq!(changes_lines(&roomy), full_changes);
+        assert_eq!(changes_block(&roomy), full_changes);
         let shut = show(3, &subagents, &todos, false, &changes, &running);
         assert!(shut.closed);
         assert_eq!(shut.todo, RailTodoMode::LeftStack);
         let restored = show(15, &subagents, &todos, false, &changes, &running);
-        assert_eq!(changes_lines(&restored), full_changes);
+        assert_eq!(changes_block(&restored), full_changes);
         assert_eq!(running_lines(&restored).len(), 3);
         assert_eq!(subagent_lines(&restored).len(), 3);
         let preferred = show(15, &subagents, &todos, true, &changes, &running);

@@ -2653,6 +2653,9 @@ pub(crate) fn spawn_turn_supervisor(
         if start.await.is_err() || cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
+        let _turn_diff = ctx.changes.as_ref().and_then(|ledger| {
+            ledger.begin_turn_diff(&ctx.executor_session_id, &_turn_id_guard.turn_id)
+        });
         #[cfg(test)]
         if matches!(&request, TurnRequest::Prompt { text, .. } if text == "__panic__") {
             panic!("test panic");

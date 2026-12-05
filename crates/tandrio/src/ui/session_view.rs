@@ -103,7 +103,7 @@ pub trait SessionView: Send {
     fn bind_changes(&mut self, session_id: &str) {
         let _ = session_id;
     }
-    fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+    fn set_changes(&mut self, snapshot: &tools::TurnDiffSnapshot) {
         let _ = snapshot;
     }
     fn needs_running_task_poll(&self) -> bool {

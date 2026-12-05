@@ -60,35 +60,10 @@ fn publish_running_tasks(
 fn publish_bound_changes(
     view: &mut dyn SessionView,
     handle: &SessionHandle,
-    changes_rx: &mut tokio::sync::mpsc::UnboundedReceiver<tools::SessionChangesSnapshot>,
+    changes_rx: &mut tokio::sync::watch::Receiver<tools::TurnDiffSnapshot>,
 ) {
     view.bind_changes(&handle.session_id());
-    view.set_changes(&handle.changes());
-    while let Ok(snapshot) = changes_rx.try_recv() {
-        view.set_changes(&snapshot);
-    }
-}
-
-/// Apply the ledger's current snapshot before the next frame. A rewind report
-/// can mark the view dirty while the published snapshot is still queued, and
-/// the frame clock would otherwise paint the previous Changes block.
-fn sync_changes_now(
-    view: &mut dyn SessionView,
-    handle: &SessionHandle,
-    changes_rx: &mut mpsc::UnboundedReceiver<tools::SessionChangesSnapshot>,
-) -> bool {
-    loop {
-        match changes_rx.try_recv() {
-            Ok(snapshot) => view.set_changes(&snapshot),
-            Err(mpsc::error::TryRecvError::Empty) => break,
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                view.set_changes(&handle.changes());
-                return false;
-            }
-        }
-    }
-    view.set_changes(&handle.changes());
-    true
+    view.set_changes(&changes_rx.borrow_and_update());
 }
 
 fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionView, clear: bool) {
@@ -371,7 +346,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     }
     view.bind_subagent_reader(rt.handle.agent_control());
     rail_tasks.bind_view(&rt.handle, view);
-    let mut changes_rx = rt.handle.subscribe_changes();
+    let mut changes_rx = rt.handle.subscribe_turn_diff();
     let mut changes_open = true;
     publish_bound_changes(view, &rt.handle, &mut changes_rx);
 
@@ -773,7 +748,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             }, if rt.rewind_rx.is_some() => {
                 rt.rewind_rx = None;
                 publish_running_tasks(view, &rt.handle, &mut rail_tasks);
-                changes_open = sync_changes_now(view, &rt.handle, &mut changes_rx);
+                view.set_changes(&changes_rx.borrow_and_update());
                 match rewind {
                     Some(Ok(report)) => {
                         if report.message == "rewound" {
@@ -895,7 +870,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         );
                         refresh_route_chrome(&mut rt, view);
                         view.bind_subagent_reader(rt.handle.agent_control());
-                        changes_rx = rt.handle.subscribe_changes();
+                        changes_rx = rt.handle.subscribe_turn_diff();
                         changes_open = true;
                         publish_bound_changes(view, &rt.handle, &mut changes_rx);
                         match post_replace {
@@ -1014,10 +989,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                 }
             }, if rail_retry_deadline.is_some() => {},
-            snapshot = changes_rx.recv(), if changes_open => {
-                match snapshot {
-                    Some(snapshot) => view.set_changes(&snapshot),
-                    None => changes_open = false,
+            update = changes_rx.changed(), if changes_open => {
+                match update {
+                    Ok(()) => view.set_changes(&changes_rx.borrow_and_update()),
+                    Err(_) => changes_open = false,
                 }
             },
             _ = ticks.tick(), if view.needs_frame() || view.needs_running_task_poll() => {

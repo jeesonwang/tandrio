@@ -1123,6 +1123,22 @@ impl SessionHandle {
         self.changes.clone()
     }
 
+    pub fn subscribe_turn_diff(&self) -> tokio::sync::watch::Receiver<tools::TurnDiffSnapshot> {
+        self.changes
+            .as_ref()
+            .map(|ledger| ledger.subscribe_turn_diff())
+            .unwrap_or_else(|| {
+                tokio::sync::watch::channel(tools::TurnDiffSnapshot {
+                    parent_session_id: self.session_id.clone(),
+                    turn_id: None,
+                    revision: 0,
+                    availability: tools::ChangesAvailability::Unavailable,
+                    files: Vec::new(),
+                })
+                .1
+            })
+    }
+
     pub fn tool_bridge(&self) -> Option<Arc<tools::ToolBridge>> {
         self.bridge.clone()
     }

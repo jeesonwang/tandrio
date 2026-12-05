@@ -11,7 +11,7 @@ use protocol::InvocationOutcome;
 use ratatui::style::Modifier;
 use tools::{
     AgentSnapshot, AgentStatus, BackgroundTask, ChangesAvailability, FileChangeSnapshot,
-    FileChangeStatus, SessionChangesSnapshot, TaskRegistry, TaskStatus, TodoItem, TodoStatus,
+    FileChangeStatus, TaskRegistry, TaskStatus, TodoItem, TodoStatus, TurnDiffSnapshot,
 };
 
 #[path = "rail_preview.rs"]
@@ -344,16 +344,62 @@ fn rail_paints_subagent_status_in_running_color() {
 
 fn changes_snapshot(
     availability: ChangesAvailability,
-    durable: bool,
     files: Vec<FileChangeSnapshot>,
-) -> SessionChangesSnapshot {
-    SessionChangesSnapshot {
+) -> TurnDiffSnapshot {
+    TurnDiffSnapshot {
         parent_session_id: "parent".to_string(),
         revision: 1,
         availability,
-        durable,
+        turn_id: (availability == ChangesAvailability::Ready).then(|| "turn-1".into()),
         files,
     }
+}
+
+#[test]
+fn rail_shows_an_incomplete_turn_even_without_known_files() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.bind_changes("parent");
+    let mut snapshot = changes_snapshot(ChangesAvailability::Unavailable, Vec::new());
+    v.set_changes(&snapshot);
+    v.draw().unwrap();
+    assert!(!rail_is_open(&v));
+
+    snapshot.turn_id = Some("incomplete-turn".into());
+    snapshot.revision += 1;
+    v.set_changes(&snapshot);
+    assert!(v.dirty);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Changes incomplete"));
+}
+
+#[test]
+fn rail_paints_file_count_and_colored_totals_inside_a_single_badge() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.changes = changes_snapshot(
+        ChangesAvailability::Ready,
+        (0..29)
+            .map(|index| FileChangeSnapshot {
+                path: format!("sample-{index:02}.rs"),
+                status: FileChangeStatus::Modified,
+                additions: Some(if index == 0 { 10_599 } else { 1 }),
+                deletions: Some(if index == 0 { 200 } else { 0 }),
+            })
+            .collect(),
+    );
+    v.draw().unwrap();
+
+    let badge = "│ 🗋 29 • +10627 -200 │";
+    let y = find_row(&v, badge).expect("file count and totals in one bordered row");
+    let x = column_of(&v, y, badge);
+    let right = x + UnicodeWidthStr::width(badge) as u16 - 1;
+    let buffer = v.test_backend().buffer();
+    assert_eq!(buffer[(x, y - 1)].symbol(), "╭");
+    assert_eq!(buffer[(right, y - 1)].symbol(), "╮");
+    assert_eq!(buffer[(x, y + 1)].symbol(), "╰");
+    assert_eq!(buffer[(right, y + 1)].symbol(), "╯");
+    assert_rail_fg(&v, y, "+10627", rgb(DIFF_INSERT));
+    assert_rail_fg(&v, y, "-200", rgb(DIFF_DELETE));
+    assert!(!buffer_has(&v, "sample-00.rs"));
 }
 
 #[test]
@@ -361,7 +407,6 @@ fn rail_paints_changes_and_running() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.changes = changes_snapshot(
         ChangesAvailability::Ready,
-        true,
         vec![
             FileChangeSnapshot {
                 path: "src/session.rs".to_string(),
@@ -383,20 +428,10 @@ fn rail_paints_changes_and_running() {
     }]);
     v.draw().unwrap();
     assert_eq!(v.geometry.transcript_area.width, 45, "{}", v.test_backend());
-    let title_y = find_row(&v, "Changes 2 files").expect("changes title");
-    assert_eq!(fg_of_text(&v, title_y, "Changes"), rgb(FG));
-    assert!(
-        !v.test_backend().buffer()[(column_of(&v, title_y, "Changes"), title_y)]
-            .modifier
-            .contains(Modifier::BOLD)
-    );
-    let totals_y = find_row(&v, "+?").expect("unknown totals");
-    assert_eq!(fg_of_text(&v, totals_y, "?"), rgb(MUTED));
-    let file_y = find_row(&v, "src/session.rs").expect("file row");
-    assert_eq!(fg_of_text(&v, file_y, "+18"), rgb(DIFF_INSERT));
-    assert_eq!(fg_of_text(&v, file_y, "-5"), rgb(DIFF_DELETE));
-    let unknown_y = find_row(&v, "notes").expect("unknown file");
-    assert_eq!(fg_of_text(&v, unknown_y, "?"), rgb(MUTED));
+    let totals_y = find_row(&v, "🗋 2 • +? -?").expect("badge with unknown totals");
+    assert_rail_fg(&v, totals_y, "+?", rgb(MUTED));
+    assert_rail_fg(&v, totals_y, "-?", rgb(MUTED));
+    assert!(!buffer_has(&v, "src/session.rs"));
     let running_y = find_row(&v, "Background Tasks").expect("task title");
     assert_eq!(fg_of_text(&v, running_y, "Background Tasks"), rgb(FG));
     assert!(
@@ -407,7 +442,7 @@ fn rail_paints_changes_and_running() {
     assert!(buffer_has(&v, "cargo test"), "{}", v.test_backend());
 
     let mut loading = TuiView::headless_for_test(80, 24);
-    loading.changes = changes_snapshot(ChangesAvailability::Loading, true, Vec::new());
+    loading.changes = changes_snapshot(ChangesAvailability::Loading, Vec::new());
     loading.draw().unwrap();
     assert_eq!(loading.geometry.transcript_area.width, 45);
     assert!(
@@ -415,111 +450,6 @@ fn rail_paints_changes_and_running() {
         "{}",
         loading.test_backend()
     );
-
-    let mut unsaved = TuiView::headless_for_test(80, 24);
-    unsaved.changes = changes_snapshot(
-        ChangesAvailability::Ready,
-        false,
-        vec![FileChangeSnapshot {
-            path: "src/session.rs".to_string(),
-            status: FileChangeStatus::Added,
-            additions: Some(4),
-            deletions: Some(0),
-        }],
-    );
-    unsaved.draw().unwrap();
-    assert!(
-        buffer_has(&unsaved, "Changes not saved"),
-        "{}",
-        unsaved.test_backend()
-    );
-    assert!(!buffer_has(&unsaved, "src/session.rs"));
-}
-
-#[test]
-fn rail_paints_known_diff_counts_without_path_tokens() {
-    let mut elapsed = running_agent("ship");
-    elapsed.segment_started_at = Some(chrono::Utc::now().to_rfc3339());
-    let mut queued = running_agent("");
-    queued.session_id = "agent-2".to_string();
-    queued.canonical_path = "/root/agent-2".to_string();
-    queued.task_name = "agent-2".to_string();
-    queued.task_line = None;
-
-    let mut v = TuiView::headless_for_test(80, 24);
-    v.subagents = vec![elapsed, queued];
-    v.changes = changes_snapshot(
-        ChangesAvailability::Ready,
-        true,
-        vec![
-            FileChangeSnapshot {
-                path: "foo-2".to_string(),
-                status: FileChangeStatus::Modified,
-                additions: Some(3),
-                deletions: Some(1),
-            },
-            FileChangeSnapshot {
-                path: "2026-10-13".to_string(),
-                status: FileChangeStatus::Added,
-                additions: Some(4),
-                deletions: Some(0),
-            },
-            FileChangeSnapshot {
-                path: "src/a.rs".to_string(),
-                status: FileChangeStatus::Modified,
-                additions: Some(1404),
-                deletions: Some(5),
-            },
-            FileChangeSnapshot {
-                path: "src/b.rs".to_string(),
-                status: FileChangeStatus::Added,
-                additions: Some(2),
-                deletions: Some(1),
-            },
-        ],
-    );
-    v.draw().unwrap();
-
-    let status_y = find_row(&v, "ship").expect("running row");
-    assert_rail_fg(&v, status_y, "⠋", rgb(RUNNING));
-    assert!(!buffer_has(&v, "running ·"));
-
-    let totals_y = find_row(&v, "+1,413 -7").expect("totals");
-    assert_rail_fg(&v, totals_y, "+1,413", rgb(DIFF_INSERT));
-    assert_rail_fg(&v, totals_y, "-7", rgb(DIFF_DELETE));
-    let dated_y = find_row(&v, "2026-10-13").expect("dated path");
-    assert_rail_fg(&v, dated_y, "A", rgb(FG));
-    assert_rail_fg(&v, dated_y, "2026-10-13", rgb(FG));
-    assert_rail_fg(&v, dated_y, "+4", rgb(DIFF_INSERT));
-    assert_rail_fg(&v, dated_y, "-0", rgb(DIFF_DELETE));
-    let dashed_y = find_row(&v, "foo-2").expect("dashed path");
-    assert_rail_fg(&v, dashed_y, "M", rgb(FG));
-    assert_rail_fg(&v, dashed_y, "foo-2", rgb(FG));
-    assert_rail_fg(&v, dashed_y, "+3", rgb(DIFF_INSERT));
-    assert_rail_fg(&v, dashed_y, "-1", rgb(DIFF_DELETE));
-    let wide_y = find_row(&v, "src/a.rs").expect("comma counts");
-    assert_rail_fg(&v, wide_y, "+1,404", rgb(DIFF_INSERT));
-    assert_rail_fg(&v, wide_y, "-5", rgb(DIFF_DELETE));
-    let more_y = find_row(&v, "+1 more").expect("more");
-    assert_rail_fg(&v, more_y, "+1 more", rgb(MUTED));
-
-    let mut unknown = TuiView::headless_for_test(80, 24);
-    unknown.changes = changes_snapshot(
-        ChangesAvailability::Ready,
-        true,
-        vec![FileChangeSnapshot {
-            path: "notes".to_string(),
-            status: FileChangeStatus::Unknown,
-            additions: None,
-            deletions: None,
-        }],
-    );
-    unknown.draw().unwrap();
-    let unknown_totals = find_row(&unknown, "+? -?").expect("unknown totals");
-    assert_rail_fg(&unknown, unknown_totals, "+? -?", rgb(MUTED));
-    let notes_y = find_row(&unknown, "notes").expect("unknown file");
-    assert_rail_fg(&unknown, notes_y, "?", rgb(MUTED));
-    assert_rail_fg(&unknown, notes_y, "notes", rgb(FG));
 }
 
 fn assert_rail_fg(v: &TuiView, y: u16, needle: &str, color: ratatui::style::Color) {
@@ -561,22 +491,20 @@ fn rail_fgs(v: &TuiView, y: u16, needle: &str) -> Vec<ratatui::style::Color> {
 fn bound_changes(
     id: &str,
     availability: ChangesAvailability,
-    durable: bool,
     revision: u64,
     files: Vec<FileChangeSnapshot>,
-) -> SessionChangesSnapshot {
-    let mut snap = changes_snapshot(availability, durable, files);
+) -> TurnDiffSnapshot {
+    let mut snap = changes_snapshot(availability, files);
     snap.parent_session_id = id.to_string();
     snap.revision = revision;
     snap
 }
 
 #[test]
-fn rail_changes_resume_first_snapshot_has_saved_totals() {
+fn rail_changes_binding_accepts_first_turn_snapshot() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.changes = changes_snapshot(
         ChangesAvailability::Ready,
-        true,
         vec![FileChangeSnapshot {
             path: "stale.rs".to_string(),
             status: FileChangeStatus::Added,
@@ -591,7 +519,6 @@ fn rail_changes_resume_first_snapshot_has_saved_totals() {
     let restored = bound_changes(
         "parent-a",
         ChangesAvailability::Ready,
-        true,
         4,
         vec![
             FileChangeSnapshot {
@@ -612,22 +539,16 @@ fn rail_changes_resume_first_snapshot_has_saved_totals() {
     assert_eq!(v.changes.availability, ChangesAvailability::Ready);
     assert_eq!(v.changes.files.len(), 2);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Changes 2 files"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "🗋 2 •"), "{}", v.test_backend());
     assert!(buffer_has(&v, "+16 -4"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "src/a.rs"), "{}", v.test_backend());
-    assert!(!buffer_has(&v, "Changes 0"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "stale.rs"), "{}", v.test_backend());
 }
 
 #[test]
 fn rail_changes_switch_and_return_keeps_the_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let sidecar = dir.path().join("old.jsonl.changes.json");
-    std::fs::write(&sidecar, b"{\"files\":1}").unwrap();
     let old = bound_changes(
         "old",
         ChangesAvailability::Ready,
-        true,
         3,
         vec![FileChangeSnapshot {
             path: "kept.rs".to_string(),
@@ -641,7 +562,7 @@ fn rail_changes_switch_and_return_keeps_the_session() {
     let generation = v.changes_generation();
     v.set_changes(&old);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Changes 1 file"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "🗋 1 •"), "{}", v.test_backend());
     assert!(buffer_has(&v, "+8 -2"), "{}", v.test_backend());
 
     v.bind_changes("new");
@@ -649,31 +570,27 @@ fn rail_changes_switch_and_return_keeps_the_session() {
     v.set_changes(&bound_changes(
         "new",
         ChangesAvailability::Ready,
-        true,
         1,
         Vec::new(),
     ));
     v.draw().unwrap();
     assert!(!buffer_has(&v, "Changes"), "{}", v.test_backend());
-    assert!(!buffer_has(&v, "kept.rs"), "{}", v.test_backend());
-    assert_eq!(std::fs::read(&sidecar).unwrap(), b"{\"files\":1}");
+    assert!(!buffer_has(&v, "🗋"), "{}", v.test_backend());
 
     v.bind_changes("old");
     v.set_changes(&old);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Changes 1 file"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "🗋 1 •"), "{}", v.test_backend());
     assert!(buffer_has(&v, "+8 -2"), "{}", v.test_backend());
-    assert_eq!(std::fs::read(&sidecar).unwrap(), b"{\"files\":1}");
 }
 
 #[test]
-fn rail_changes_loading_and_save_failure_are_explicit() {
+fn rail_changes_ignores_foreign_and_duplicate_turn_snapshots() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.bind_changes("missing");
     v.set_changes(&bound_changes(
         "missing",
         ChangesAvailability::Unavailable,
-        false,
         0,
         Vec::new(),
     ));
@@ -685,7 +602,6 @@ fn rail_changes_loading_and_save_failure_are_explicit() {
     v.set_changes(&bound_changes(
         "missing",
         ChangesAvailability::Ready,
-        false,
         2,
         vec![FileChangeSnapshot {
             path: "dirty.rs".to_string(),
@@ -695,7 +611,7 @@ fn rail_changes_loading_and_save_failure_are_explicit() {
         }],
     ));
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Changes not saved"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "🗋 1 • +3 -0"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "dirty.rs"), "{}", v.test_backend());
     let seen = v.changes.clone();
     v.dirty = false;
@@ -704,7 +620,6 @@ fn rail_changes_loading_and_save_failure_are_explicit() {
     v.set_changes(&bound_changes(
         "other",
         ChangesAvailability::Ready,
-        true,
         9,
         vec![FileChangeSnapshot {
             path: "other.rs".to_string(),
@@ -715,7 +630,7 @@ fn rail_changes_loading_and_save_failure_are_explicit() {
     ));
     assert_eq!(v.changes.parent_session_id, "missing");
     assert_eq!(v.changes.availability, ChangesAvailability::Ready);
-    assert!(!v.changes.durable);
+    assert_eq!(v.changes, seen);
 }
 
 fn set_todos(v: &mut TuiView, generation: u64, items: Vec<TodoItem>) {
@@ -1756,7 +1671,7 @@ fn rail_plan(
     todo_hidden: bool,
     subagents: &[tools::AgentSnapshot],
     todos: &[TodoItem],
-    changes: &SessionChangesSnapshot,
+    changes: &TurnDiffSnapshot,
     running: &[tools::RunningTaskSnapshot],
 ) -> crate::tui::rail::RailFrame {
     use crate::tui::rail::{plan_rail, RailInput};
@@ -1774,17 +1689,13 @@ fn rail_plan(
     })
 }
 
-fn rail_plan_changes(frame: &crate::tui::rail::RailFrame) -> Vec<String> {
+fn rail_plan_changes(frame: &crate::tui::rail::RailFrame) -> Option<crate::tui::rail::RailChanges> {
     use crate::tui::rail::RailBlock;
 
-    frame
-        .blocks
-        .iter()
-        .find_map(|block| match block {
-            RailBlock::Changes(lines) => Some(lines.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
+    frame.blocks.iter().find_map(|block| match block {
+        RailBlock::Changes(changes) => Some(*changes),
+        _ => None,
+    })
 }
 
 #[test]
@@ -1801,7 +1712,7 @@ fn rail_retains_terminal_titles_and_closes_without_history() {
     }];
     let mut view = TuiView::headless_for_test(80, 24);
     view.subagents = vec![done.clone()];
-    view.changes = changes_snapshot(ChangesAvailability::Ready, true, Vec::new());
+    view.changes = changes_snapshot(ChangesAvailability::Ready, Vec::new());
     view.set_running_tasks(&[]);
     view.draw().unwrap();
     assert_eq!(view.geometry.rail_area.width, 30, "{}", view.test_backend());
@@ -1817,16 +1728,11 @@ fn rail_retains_terminal_titles_and_closes_without_history() {
     view.subagents.clear();
 
     let statuses = [
-        (ChangesAvailability::Loading, true, "Changes loading"),
-        (
-            ChangesAvailability::Unavailable,
-            false,
-            "Changes unavailable",
-        ),
-        (ChangesAvailability::Ready, false, "Changes not saved"),
+        (ChangesAvailability::Loading, "Changes loading"),
+        (ChangesAvailability::Unavailable, "Changes unavailable"),
     ];
-    for (availability, durable, label) in statuses {
-        view.changes = changes_snapshot(availability, durable, remembered.clone());
+    for (availability, label) in statuses {
+        view.changes = changes_snapshot(availability, remembered.clone());
         view.draw().unwrap();
         assert!(
             rail_is_open(&view),
@@ -1864,19 +1770,25 @@ fn rail_retains_terminal_titles_and_closes_without_history() {
         assert_eq!(open.todo, RailTodoMode::Card);
         assert_eq!(open.todo_rows, 3);
         assert!(!open.separate_blocks);
-        assert_eq!(rail_plan_changes(&open), vec![label.to_string()]);
+        assert_eq!(
+            rail_plan_changes(&open),
+            Some(crate::tui::rail::RailChanges::Status(label))
+        );
         assert_eq!(open.occupied_rows(), 4);
 
         let squeezed = rail_plan(3, false, &[], &todos, &view.changes, &[]);
         assert!(!squeezed.closed);
         assert_eq!(squeezed.todo, RailTodoMode::Card);
-        assert!(rail_plan_changes(&squeezed).is_empty());
+        assert!(rail_plan_changes(&squeezed).is_none());
         assert_eq!(squeezed.occupied_rows(), 3);
 
         let one = rail_plan(1, false, &[], &[], &view.changes, &[]);
         assert!(!one.closed);
         assert_eq!(one.todo, RailTodoMode::Absent);
-        assert_eq!(rail_plan_changes(&one), vec![label.to_string()]);
+        assert_eq!(
+            rail_plan_changes(&one),
+            Some(crate::tui::rail::RailChanges::Status(label))
+        );
         assert_eq!(one.occupied_rows(), 1);
 
         let none = rail_plan(0, false, &[], &[], &view.changes, &[]);
@@ -1885,13 +1797,13 @@ fn rail_retains_terminal_titles_and_closes_without_history() {
         assert_eq!(none.occupied_rows(), 0);
     }
 
-    view.changes = changes_snapshot(ChangesAvailability::Ready, true, Vec::new());
+    view.changes = changes_snapshot(ChangesAvailability::Ready, Vec::new());
     view.draw().unwrap();
     assert!(!rail_is_open(&view), "{}", view.test_backend());
     assert_eq!(view.geometry.rail_area.width, 0);
     assert_eq!(view.geometry.rail_area.height, 0);
 
-    let empty = changes_snapshot(ChangesAvailability::Ready, true, Vec::new());
+    let empty = changes_snapshot(ChangesAvailability::Ready, Vec::new());
     let closed = rail_plan(24, false, &[done], &[], &empty, &[]);
     assert!(!closed.closed);
     assert_eq!(closed.todo, RailTodoMode::Absent);
@@ -1906,7 +1818,6 @@ fn rail_child_view_keeps_the_parent_column() {
     view.subagents = vec![running_agent("parent task")];
     view.changes = changes_snapshot(
         ChangesAvailability::Ready,
-        true,
         vec![FileChangeSnapshot {
             path: "parent-kept.rs".to_string(),
             status: FileChangeStatus::Modified,
@@ -1923,11 +1834,7 @@ fn rail_child_view_keeps_the_parent_column() {
     assert!(rail_is_open(&view), "{}", view.test_backend());
     assert!(buffer_has(&view, "parent task"), "{}", view.test_backend());
     assert!(buffer_has(&view, "parent todo"), "{}", view.test_backend());
-    assert!(
-        buffer_has(&view, "parent-kept.rs"),
-        "{}",
-        view.test_backend()
-    );
+    assert!(buffer_has(&view, "🗋 1 • +4 -1"), "{}", view.test_backend());
     assert!(buffer_has(&view, "cargo test"), "{}", view.test_backend());
     let parent_subagents = view.subagents.clone();
     let parent_todos = view.todos.clone();
@@ -2012,12 +1919,7 @@ fn rail_child_view_keeps_the_parent_column() {
         view.test_backend()
     );
     assert!(
-        rail.iter().any(|row| row.contains("parent-kept.rs")),
-        "parent changes left the rail: {rail:?}\n{}",
-        view.test_backend()
-    );
-    assert!(
-        rail.iter().any(|row| row.contains("Changes 1 file")),
+        rail.iter().any(|row| row.contains("🗋 1 •")),
         "parent changes summary left the rail: {rail:?}\n{}",
         view.test_backend()
     );
@@ -2104,7 +2006,7 @@ fn rail_child_view_keeps_the_parent_column() {
         view.test_backend()
     );
     assert!(
-        rail.iter().any(|row| row.contains("parent-kept.rs")),
+        rail.iter().any(|row| row.contains("🗋 1 • +4 -1")),
         "scrolling the child dropped parent changes: {rail:?}\n{}",
         view.test_backend()
     );
@@ -2128,7 +2030,6 @@ fn rail_presentation_empty_unavailable_does_not_hold_the_column_open() {
         v.set_changes(&bound_changes(
             "missing",
             ChangesAvailability::Unavailable,
-            false,
             0,
             Vec::new(),
         ));
@@ -2169,15 +2070,18 @@ fn rail_presentation_empty_unavailable_does_not_hold_the_column_open() {
 
 #[test]
 fn rail_presentation_empty_unavailable_yields_before_live_content() {
-    let changes = changes_snapshot(ChangesAvailability::Unavailable, false, Vec::new());
+    let changes = changes_snapshot(ChangesAvailability::Unavailable, Vec::new());
     let running = [tools::RunningTaskSnapshot {
         id: "bg".into(),
         command: "sleep 9".into(),
     }];
     let roomy = rail_plan(4, false, &[], &[], &changes, &running);
-    assert_eq!(rail_plan_changes(&roomy), vec!["Changes unavailable"]);
+    assert_eq!(
+        rail_plan_changes(&roomy),
+        Some(crate::tui::rail::RailChanges::Status("Changes unavailable"))
+    );
     let tight = rail_plan(3, false, &[], &[], &changes, &running);
-    assert!(rail_plan_changes(&tight).is_empty(), "{tight:?}");
+    assert!(rail_plan_changes(&tight).is_none(), "{tight:?}");
     assert_eq!(tight.activity_groups().count(), 1);
     assert_eq!(
         tight.activity_groups().next().unwrap().rows[0].label,
@@ -2213,7 +2117,6 @@ fn rail_presentation_all_blocks_keep_gutters_after_resize() {
             v.subagents = vec![running_agent(&"中文👩‍💻very-long-agent-".repeat(8))];
             v.changes = changes_snapshot(
                 ChangesAvailability::Ready,
-                true,
                 vec![FileChangeSnapshot {
                     path: "src/中文👩‍💻/very-long-directory/file.rs".into(),
                     status: FileChangeStatus::Modified,
@@ -2233,17 +2136,11 @@ fn rail_presentation_all_blocks_keep_gutters_after_resize() {
                 assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 2);
                 assert_eq!(v.geometry.todo_list_area.width, 27);
                 if height == 40 {
-                    for text in ["Subagents 1", "Changes 1 file", "Background Tasks"] {
+                    for text in ["Subagents 1", "│ 🗋 1 • +1234 -56 │", "Background Tasks"]
+                    {
                         let y = find_row(&v, text).unwrap();
                         assert_eq!(column_of(&v, y, text), v.geometry.rail_area.x + 2);
                     }
-                    let rail = v.geometry.rail_area;
-                    let file_row = (rail.y..rail.bottom())
-                        .find(|&y| v.test_backend().buffer()[(rail.x + 2, y)].symbol() == "M")
-                        .unwrap();
-                    let text = buffer_row_in(&v, Rect::new(rail.x + 2, file_row, 27, 1), file_row);
-                    assert!(text.contains('…'), "{text}");
-                    assert!(text.trim_end().ends_with("+1,234 -56"), "{text}");
                 }
             }
             v.test_backend_mut().resize(77, 24);
@@ -2260,18 +2157,13 @@ fn rail_presentation_all_blocks_keep_gutters_after_resize() {
 
 #[test]
 fn rail_presentation_status_lines_share_the_content_inset() {
-    for (availability, durable, text) in [
-        (ChangesAvailability::Loading, false, "Changes loading"),
-        (
-            ChangesAvailability::Unavailable,
-            false,
-            "Changes unavailable",
-        ),
-        (ChangesAvailability::Ready, false, "Changes not saved"),
+    for (availability, text) in [
+        (ChangesAvailability::Loading, "Changes loading"),
+        (ChangesAvailability::Unavailable, "Changes unavailable"),
     ] {
         let mut v = TuiView::headless_for_test(80, 24);
         show_todos(&mut v, vec![todo("work")]);
-        v.changes = changes_snapshot(availability, durable, Vec::new());
+        v.changes = changes_snapshot(availability, Vec::new());
         v.draw().unwrap();
         let y = find_row(&v, text).unwrap();
         assert_eq!(column_of(&v, y, text), v.geometry.rail_area.x + 2);

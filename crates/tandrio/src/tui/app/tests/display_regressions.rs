@@ -348,27 +348,29 @@ fn display_centered_popup_release_does_not_select_transcript_after_close() {
 }
 
 #[test]
-fn display_unknown_path_suffix_keeps_file_text_color() {
-    let mut v = TuiView::headless_for_test(80, 24);
-    v.changes = tools::SessionChangesSnapshot {
+fn display_large_turn_diff_keeps_both_totals_inside_rail() {
+    let mut v = TuiView::headless_for_test(78, 24);
+    v.changes = tools::TurnDiffSnapshot {
         parent_session_id: "parent".into(),
+        turn_id: Some("turn-1".into()),
         revision: 1,
         availability: tools::ChangesAvailability::Ready,
-        durable: true,
         files: vec![tools::FileChangeSnapshot {
-            path: "src/file +12 -34".into(),
-            status: tools::FileChangeStatus::Unknown,
-            additions: None,
-            deletions: None,
+            path: "src/file.rs".into(),
+            status: tools::FileChangeStatus::Modified,
+            additions: Some(1_234_567_890),
+            deletions: Some(2_000_000_000),
         }],
     };
     v.draw().unwrap();
-    let y = find_row(&v, "src/file +12 -34").unwrap();
-    assert_eq!(
-        fg_of_text(&v, y, "+12"),
-        rgb(FG),
-        "part of an unknown path was painted as an addition count"
-    );
+    let y = find_row(&v, "🗋 1 •").unwrap();
+    let rail = v.geometry.rail_area;
+    let row = buffer_row_in(&v, rail, y);
+    assert!(row.contains("+123") && row.contains("-200"), "{row:?}");
+    assert_eq!(row.matches('…').count(), 2, "{row:?}");
+    assert!(row.trim_end().ends_with('│'), "{row:?}");
+    assert_eq!(fg_of_text(&v, y, "+123"), rgb(DIFF_INSERT));
+    assert_eq!(fg_of_text(&v, y, "-200"), rgb(DIFF_DELETE));
 }
 
 #[test]
