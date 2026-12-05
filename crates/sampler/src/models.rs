@@ -3,8 +3,8 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 
 use crate::client::{
-    apply_auth, apply_headers, endpoint_url, ensure_default_user_agent, execute_tracked,
-    same_origin, RedirectOutcome, SamplingHttpClient,
+    apply_auth, apply_headers, endpoint_url, execute_tracked, same_origin, RedirectOutcome,
+    SamplingHttpClient,
 };
 use crate::config::SamplerConfig;
 use crate::headers::{resolve_request_headers, HeaderValues};
@@ -116,14 +116,13 @@ async fn fetch_model_capabilities(
             }
         };
     }
-    let mut http = match builder.build() {
+    let http = match builder.build() {
         Ok(http) => http,
         Err(error) => {
             tracing::debug!(error = %error, "model discovery request invalid");
             return None;
         }
     };
-    ensure_default_user_agent(http.headers_mut());
     let Ok((response, redirect)) = execute_tracked(client, http, same_origin_only).await else {
         return None;
     };
@@ -271,15 +270,15 @@ pub async fn discover_standard_models(
     let url = endpoint_url(&request.base_url, "/models", &[])?;
     let resolved = resolve_request_headers(&request.headers, HeaderValues::Literal).await;
     let client = reqwest::Client::builder()
+        .user_agent(crate::DEFAULT_USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(MODELS_DISCOVERY_TIMEOUT)
         .build()
         .map_err(|_| "discovery client unavailable".to_string())?;
     let builder = apply_headers(client.get(&url), &resolved.pairs)?;
-    let mut http = builder
+    let http = builder
         .build()
         .map_err(|_| "discovery request failed".to_string())?;
-    ensure_default_user_agent(http.headers_mut());
     let response = client
         .execute(http)
         .await

@@ -200,16 +200,22 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             }
         }
         let provider_id = selector_id(&saved.provider.selector, "provider")?;
-        let view = provider_view(&provider_loaded.doc, &provider_id)
+        let source = provider_loaded
+            .provider_catalog
+            .as_ref()
             .ok_or(ReloadConfigError::ConfigChanged)?;
+        let view = provider_view(
+            &provider_loaded.doc,
+            &provider_id,
+            source.provider_source_index(&provider_id),
+        )
+        .ok_or(ReloadConfigError::ConfigChanged)?;
         let api_key = expanded_api_key(view, &saved.credential_refs)?;
         if saved.route.auth_scheme != AuthScheme::None && api_key.is_none() {
             return Err(ReloadConfigError::CredentialMissing);
         }
         let base_url = view_str(view, "base_url").unwrap_or_else(|| saved.route.base_url.clone());
-        let source = crate::config::cache_source(Some(&provider_loaded.text))
-            .map_err(|_| ReloadConfigError::ConfigChanged)?;
-        let headers = resolved_headers(&source, view, &provider_id, &saved.route.model_id)?;
+        let headers = resolved_headers(source, view, &provider_id, &saved.route.model_id)?;
         let query_params = view_map(view, "query_params").into_iter().collect();
         let models_url = view_str(view, "models_url");
         let models_inherit_request_config =
@@ -303,8 +309,8 @@ fn mcp_credentials_missing(server: &shell::McpServerConfig) -> bool {
 }
 
 struct LoadedFile {
-    text: String,
     doc: ImDocument<String>,
+    provider_catalog: Option<CatalogFile>,
 }
 
 /// Top-level keys that build the implicit `default` provider.
@@ -374,9 +380,12 @@ pub(crate) fn provider_origins_from_catalog(
     cli: &Cli,
 ) -> BTreeMap<String, ProviderOrigin> {
     let doc = text.and_then(|text| text.parse::<ImDocument<String>>().ok());
+    let source_catalog = text.and_then(|text| crate::config::cache_source(Some(text)).ok());
     let mut providers = BTreeMap::new();
     for provider in &catalog.providers {
-        let (Some(text), Some(path), Some(doc)) = (text, path, doc.as_ref()) else {
+        let (Some(text), Some(path), Some(doc), Some(source_catalog)) =
+            (text, path, doc.as_ref(), source_catalog.as_ref())
+        else {
             providers.insert(
                 provider.route_name.clone(),
                 ephemeral_provider(&provider.route_name, provider.auth),
@@ -390,7 +399,14 @@ pub(crate) fn provider_origins_from_catalog(
             );
             continue;
         }
-        let Some(definition) = provider_definition(text, doc, &provider.route_name) else {
+        let view = provider_view(
+            doc,
+            &provider.route_name,
+            source_catalog.provider_source_index(&provider.route_name),
+        );
+        let Some((view, definition)) =
+            view.and_then(|view| view.definition(text).map(|definition| (view, definition)))
+        else {
             providers.insert(
                 provider.route_name.clone(),
                 ephemeral_provider(&provider.route_name, provider.auth),
@@ -412,16 +428,13 @@ pub(crate) fn provider_origins_from_catalog(
                 revision.clone(),
             )
         } else {
-            match provider_view(doc, &provider.route_name) {
-                Some(view) => named_credentials(
-                    view,
-                    provider.auth,
-                    source.clone(),
-                    selector.clone(),
-                    revision.clone(),
-                ),
-                None => missing_credentials(provider.auth),
-            }
+            named_credentials(
+                view,
+                provider.auth,
+                source.clone(),
+                selector.clone(),
+                revision.clone(),
+            )
         };
         providers.insert(
             provider.route_name.clone(),
@@ -576,41 +589,29 @@ fn verify_ref(config_ref: &ConfigRef) -> Result<LoadedFile, ReloadConfigError> {
     let doc = text
         .parse::<ImDocument<String>>()
         .map_err(|_| ReloadConfigError::ConfigChanged)?;
-    let loaded = LoadedFile { text, doc };
-    let definition = definition_text(&loaded, &config_ref.selector)?;
+    let (kind, id) = config_ref
+        .selector
+        .split_once(':')
+        .ok_or(ReloadConfigError::ConfigChanged)?;
+    let (definition, provider_catalog) = match kind {
+        "provider" => {
+            let catalog = crate::config::cache_source(Some(&text))
+                .map_err(|_| ReloadConfigError::ConfigChanged)?;
+            let definition = provider_view(&doc, id, catalog.provider_source_index(id))
+                .and_then(|view| view.definition(&text));
+            (definition, Some(catalog))
+        }
+        "mcp" => (mcp_definition(&text, &doc, id), None),
+        _ => return Err(ReloadConfigError::ConfigChanged),
+    };
+    let definition = definition.ok_or(ReloadConfigError::ConfigChanged)?;
     if definition_fingerprint(&definition) != config_ref.revision {
         return Err(ReloadConfigError::ConfigChanged);
     }
-    Ok(loaded)
-}
-
-fn definition_text(loaded: &LoadedFile, selector: &str) -> Result<String, ReloadConfigError> {
-    let (kind, id) = selector
-        .split_once(':')
-        .ok_or(ReloadConfigError::ConfigChanged)?;
-    let text = match kind {
-        "provider" => provider_definition(&loaded.text, &loaded.doc, id),
-        "mcp" => mcp_definition(&loaded.text, &loaded.doc, id),
-        _ => None,
-    };
-    text.ok_or(ReloadConfigError::ConfigChanged)
-}
-
-fn provider_definition(text: &str, doc: &ImDocument<String>, id: &str) -> Option<String> {
-    if id == "default" {
-        let definition = top_level_definition(text, doc);
-        if definition.is_empty() {
-            None
-        } else {
-            Some(definition)
-        }
-    } else if let Some(table) = standard_provider(doc, id) {
-        table_definition(text, table)
-    } else if let Some(value) = inline_provider(doc, id) {
-        inline_definition(text, value)
-    } else {
-        None
-    }
+    Ok(LoadedFile {
+        doc,
+        provider_catalog,
+    })
 }
 
 fn mcp_definition(text: &str, doc: &ImDocument<String>, name: &str) -> Option<String> {
@@ -635,31 +636,6 @@ fn mcp_definition(text: &str, doc: &ImDocument<String>, name: &str) -> Option<St
         extend_inline(nested, &mut bounds);
     }
     span_text(text, bounds).or_else(|| nonempty_rendered(&value.to_string()))
-}
-
-fn standard_provider<'a>(doc: &'a ImDocument<String>, id: &str) -> Option<&'a Table> {
-    let array = doc.get("providers")?.as_array_of_tables()?;
-    for table in array.iter() {
-        let found = table.get("id").and_then(|item| item.as_str()).unwrap_or("");
-        if found == id {
-            return Some(table);
-        }
-    }
-    None
-}
-
-fn inline_provider<'a>(doc: &'a ImDocument<String>, id: &str) -> Option<&'a Value> {
-    let array = doc.get("providers")?.as_array()?;
-    for value in array.iter() {
-        let Some(table) = value.as_inline_table() else {
-            continue;
-        };
-        let found = table.get("id").and_then(|item| item.as_str()).unwrap_or("");
-        if found == id {
-            return Some(value);
-        }
-    }
-    None
 }
 
 fn mcp_server_value(doc: &ImDocument<String>, name: &str) -> Result<toml::Value, ()> {
@@ -755,22 +731,36 @@ enum ProviderView<'a> {
     Top(&'a ImDocument<String>),
 }
 
-fn provider_view<'a>(doc: &'a ImDocument<String>, id: &str) -> Option<ProviderView<'a>> {
-    if id == "default" {
-        if top_level_definition(doc.raw(), doc).is_empty() {
-            return None;
+impl ProviderView<'_> {
+    fn definition(self, text: &str) -> Option<String> {
+        match self {
+            Self::Table(table) => table_definition(text, table),
+            Self::Inline(table) => inline_definition(text, table),
+            Self::Top(doc) => nonempty_rendered(&top_level_definition(text, doc)),
         }
+    }
+}
+
+fn provider_view<'a>(
+    doc: &'a ImDocument<String>,
+    id: &str,
+    source_index: Option<usize>,
+) -> Option<ProviderView<'a>> {
+    if id == "default" {
         return Some(ProviderView::Top(doc));
     }
-    if let Some(table) = standard_provider(doc, id) {
-        return Some(ProviderView::Table(table));
+    // The lenient catalog retains original array positions when skipping malformed entries.
+    // Use its selected entry for the fingerprint, provider headers, and credentials.
+    let index = source_index?;
+    let providers = doc.get("providers")?;
+    if let Some(tables) = providers.as_array_of_tables() {
+        return tables.iter().nth(index).map(ProviderView::Table);
     }
-    if let Some(value) = inline_provider(doc, id) {
-        if let Some(table) = value.as_inline_table() {
-            return Some(ProviderView::Inline(table));
-        }
-    }
-    None
+    providers
+        .as_array()?
+        .get(index)?
+        .as_inline_table()
+        .map(ProviderView::Inline)
 }
 
 fn view_str(view: ProviderView<'_>, key: &str) -> Option<String> {
@@ -836,12 +826,10 @@ fn table_definition(text: &str, table: &Table) -> Option<String> {
     span_text(text, bounds).or_else(|| nonempty_rendered(&table.to_string()))
 }
 
-fn inline_definition(text: &str, value: &Value) -> Option<String> {
-    let mut bounds = value.span().map(|span| (span.start, span.end));
-    if let Some(table) = value.as_inline_table() {
-        extend_inline(table, &mut bounds);
-    }
-    span_text(text, bounds).or_else(|| nonempty_rendered(&value.to_string()))
+fn inline_definition(text: &str, table: &InlineTable) -> Option<String> {
+    let mut bounds = None;
+    extend_inline(table, &mut bounds);
+    span_text(text, bounds).or_else(|| nonempty_rendered(&table.to_string()))
 }
 
 fn span_text(text: &str, bounds: Option<(usize, usize)>) -> Option<String> {
@@ -1117,7 +1105,7 @@ id = "m1"
 "#;
         let source = crate::config::cache_source(Some(valid_text)).unwrap();
         let doc = valid_text.parse::<ImDocument<String>>().unwrap();
-        let view = provider_view(&doc, "p").unwrap();
+        let view = provider_view(&doc, "p", Some(0)).unwrap();
         assert_eq!(
             resolved_headers(&source, view, "p", "m1").unwrap(),
             vec![("X-Ok".to_string(), "1".to_string())]
@@ -1141,7 +1129,7 @@ id = "m1"
 "#;
         let closed_source = crate::config::cache_source(Some(closed_text)).unwrap();
         let closed_doc = closed_text.parse::<ImDocument<String>>().unwrap();
-        let closed_view = provider_view(&closed_doc, "p").unwrap();
+        let closed_view = provider_view(&closed_doc, "p", Some(0)).unwrap();
         assert_eq!(
             resolved_headers(&closed_source, closed_view, "p", "missing-model"),
             Err(ReloadConfigError::ConfigChanged)
@@ -1160,7 +1148,7 @@ headers = { "bad model hdr" = "1" }
 "#;
         let invalid_models_source = crate::config::cache_source(Some(invalid_models_text)).unwrap();
         let invalid_models_doc = invalid_models_text.parse::<ImDocument<String>>().unwrap();
-        let invalid_models_view = provider_view(&invalid_models_doc, "p").unwrap();
+        let invalid_models_view = provider_view(&invalid_models_doc, "p", Some(0)).unwrap();
         assert_eq!(
             resolved_headers(&invalid_models_source, invalid_models_view, "p", "m1"),
             Err(ReloadConfigError::ConfigChanged)
@@ -1184,7 +1172,7 @@ id = "m1"
 "#;
         let source_bad_name = crate::config::cache_source(Some(bad_name)).unwrap();
         let doc_bad_name = bad_name.parse::<ImDocument<String>>().unwrap();
-        let view_bad_name = provider_view(&doc_bad_name, "p").unwrap();
+        let view_bad_name = provider_view(&doc_bad_name, "p", Some(0)).unwrap();
         assert_eq!(
             resolved_headers(&source_bad_name, view_bad_name, "p", "m1"),
             Err(ReloadConfigError::ConfigChanged)
@@ -1203,7 +1191,7 @@ id = "m1"
 "#;
         let source_bad_val = crate::config::cache_source(Some(bad_val)).unwrap();
         let doc_bad_val = bad_val.parse::<ImDocument<String>>().unwrap();
-        let view_bad_val = provider_view(&doc_bad_val, "p").unwrap();
+        let view_bad_val = provider_view(&doc_bad_val, "p", Some(0)).unwrap();
         assert_eq!(
             resolved_headers(&source_bad_val, view_bad_val, "p", "m1"),
             Err(ReloadConfigError::ConfigChanged)
@@ -1218,7 +1206,7 @@ headers = "not-a-table"
 "#;
         assert!(crate::config::cache_source(Some(bad_top)).is_err());
         let doc_bad_top = bad_top.parse::<ImDocument<String>>().unwrap();
-        let view_bad_top = provider_view(&doc_bad_top, "default").unwrap();
+        let view_bad_top = provider_view(&doc_bad_top, "default", None).unwrap();
         assert_eq!(
             resolved_headers(&CatalogFile::default(), view_bad_top, "default", "gpt-5"),
             Err(ReloadConfigError::ConfigChanged)

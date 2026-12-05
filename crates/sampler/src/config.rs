@@ -128,6 +128,7 @@ impl SamplerConfig {
         wire: Option<&str>,
     ) -> CacheTraceFields {
         let redactor = crate::EndpointRedactor::from_config(self);
+        let dynamic_credentials = self.header_values.may_resolve_credentials(&self.headers);
         let identifier = |value: &str| {
             if redactor.contains_endpoint_value(value) {
                 "<redacted>".to_owned()
@@ -140,7 +141,9 @@ impl SamplerConfig {
             model: identifier(&self.model),
             backend: self.api_backend,
             prompt_cache_key: wire.map(|key| {
-                if raw.is_some_and(|seed| redactor.contains_endpoint_value(seed)) {
+                if dynamic_credentials
+                    || raw.is_some_and(|seed| redactor.contains_endpoint_value(seed))
+                {
                     "<redacted>".into()
                 } else {
                     identifier(key)
@@ -151,7 +154,10 @@ impl SamplerConfig {
 
     pub(crate) fn child_cache_pinned_seed(&self) -> Option<String> {
         let key = self.prompt_cache.pinned_key.as_deref()?;
-        crate::redact::ErrorRedactor::from_config(self).child_cache_seed(key)
+        crate::redact::ErrorRedactor::from_config(self).child_cache_seed(
+            key,
+            self.header_values.may_resolve_credentials(&self.headers),
+        )
     }
     pub fn with_parallel_tool_calls(mut self, parallel: Option<bool>) -> Self {
         self.parallel_tool_calls = parallel;
@@ -173,6 +179,35 @@ impl SamplerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn headers_regression_config_credentials_cannot_leave_cache_traces_or_seeds() {
+        let (sampler, _) = crate::scripted_handle(vec![]);
+        let mut endpoint = sampler.current_endpoint();
+        let pinned = "cache-containing-private-credential";
+        endpoint.header_values = crate::HeaderValues::Config;
+        endpoint.headers = vec![("X-Credential".into(), "!printf private-credential".into())];
+        endpoint.prompt_cache.pinned_key = Some(pinned.into());
+        endpoint.prompt_cache_overrides.prompt_cache_key = Some(pinned.into());
+        let resolved = crate::resolve_request_headers(&endpoint.headers, endpoint.header_values);
+        #[cfg(unix)]
+        assert_eq!(resolved.await.pairs[0].1, "private-credential");
+        #[cfg(not(unix))]
+        drop(resolved);
+
+        let direct_seed = endpoint.child_cache_pinned_seed();
+        sampler.update_endpoint(endpoint).unwrap();
+        let binding = sampler.bind_native_turn().await.unwrap();
+        let trace = binding.cache_trace_fields("session", Some(pinned), Some(pinned));
+        assert_eq!(trace.prompt_cache_key.as_deref(), Some("<redacted>"));
+        assert_eq!(direct_seed, binding.child_cache_pinned_seed());
+        assert!(direct_seed.as_deref().unwrap().starts_with("pc_"));
+        assert!(!direct_seed.unwrap().contains("private-credential"));
+
+        let mut literal = sampler.current_endpoint();
+        literal.header_values = crate::HeaderValues::Literal;
+        assert_eq!(literal.child_cache_pinned_seed().as_deref(), Some(pinned));
+    }
 
     #[test]
     fn derive_provider_scope_strips_userinfo_query_fragment() {

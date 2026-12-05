@@ -78,7 +78,10 @@ impl EndpointUpdate {
 
     pub fn child_cache_pinned_seed(&self) -> Option<String> {
         let pinned = self.prompt_cache.pinned_key.as_deref()?;
-        self.redactor().child_cache_seed(pinned)
+        self.redactor().child_cache_seed(
+            pinned,
+            self.header_values.may_resolve_credentials(&self.headers),
+        )
     }
 
     fn redactor(&self) -> crate::EndpointRedactor {

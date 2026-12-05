@@ -3057,6 +3057,63 @@ async fn guarded_history_fork_cache_case(rotated: &str, earlier_pin: &str, earli
     host.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn headers_regression_recovery_verifies_the_selected_provider_definition() {
+    for text in [
+        r#"
+[[providers]]
+id = "a"
+api = 0
+headers = { "X-Provider" = "discarded" }
+
+[[providers]]
+id = "a"
+api = "responses"
+base_url = "https://selected.example/v1"
+auth_scheme = "none"
+model_discovery = false
+headers = { "X-Provider" = "selected" }
+
+[[providers.models]]
+id = "a-model"
+headers = { "X-Model" = "original" }
+"#,
+        r#"
+providers = [
+    { id = "a", api = 0, headers = { "X-Provider" = "discarded" } },
+    { id = "a", api = "responses", base_url = "https://selected.example/v1", auth_scheme = "none", model_discovery = false, headers = { "X-Provider" = "selected" }, models = [{ id = "a-model", headers = { "X-Model" = "original" } }] }
+]
+"#,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        let wiring = load_wiring(&path, tmp.path());
+        let saved = disk_snapshot(&wiring, tmp.path());
+        let resolver = wiring.child_config_resolver().unwrap();
+        let startup = wiring.routing().active_route.as_ref().unwrap();
+        let restored = resolver.resolve(&saved).await.unwrap();
+        assert_eq!(restored.route.endpoint.headers, startup.endpoint.headers);
+        assert_eq!(
+            restored.route.endpoint.headers,
+            [
+                ("X-Provider".into(), "selected".into()),
+                ("X-Model".into(), "original".into())
+            ]
+        );
+
+        std::fs::write(&path, text.replace("discarded", "still-ignored")).unwrap();
+        let restored = resolver.resolve(&saved).await.unwrap();
+        assert_eq!(restored.route.endpoint.headers, startup.endpoint.headers);
+
+        std::fs::write(&path, text.replace("original", "changed")).unwrap();
+        assert!(matches!(
+            resolver.resolve(&saved).await,
+            Err(ReloadConfigError::ConfigChanged)
+        ));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headers_subagent_recovery_matches_catalog() {
     fn cmd_runs(path: &Path) -> usize {

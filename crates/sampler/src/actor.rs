@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 use crate::access::{GuardedAccess, PermitSnapshot};
 use crate::budget::{minimum_output_tokens, resolve_output_budget, RequestTokenEstimate};
 use crate::client::{
-    apply_auth, apply_headers, blocked_redirect_error, endpoint_url, ensure_default_user_agent,
-    execute_tracked, untracked_redirect_client_message, RedirectOutcome, SamplingHttpClient,
+    apply_auth, apply_headers, blocked_redirect_error, endpoint_url, execute_tracked,
+    untracked_redirect_client_message, RedirectOutcome, SamplingHttpClient,
 };
 use crate::config::{derive_provider_scope, SamplerConfig};
 use crate::events::{is_context_overflow_hint, SamplingError, SamplingEvent};
@@ -1257,7 +1257,6 @@ async fn send_encoded(
                 }
             }
         }
-        ensure_default_user_agent(http.headers_mut());
         let same_origin_only = cache_identified || headers.has_dynamic_values;
         if same_origin_only && !client.tracks_redirects() {
             return Err(AttemptOutcome::Fatal(SamplingError::Config {

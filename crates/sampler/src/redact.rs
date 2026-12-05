@@ -169,9 +169,7 @@ impl ErrorRedactor {
         if local.prompt_cache_key.is_none() && local.prompt_cache_session_header.is_none() {
             return true;
         }
-        if header_values == crate::headers::HeaderValues::Config
-            && headers.iter().any(|(_, value)| !value.is_empty())
-        {
+        if header_values.may_resolve_credentials(headers) {
             return false;
         }
         let redactor = redactor();
@@ -185,14 +183,15 @@ impl ErrorRedactor {
     }
 
     /// A pinned key may name a shared child lineage only after removing any
-    /// endpoint credential material. Preserve ordinary user-provided seeds.
-    pub(crate) fn child_cache_seed(&self, raw: &str) -> Option<String> {
+    /// endpoint credential material. Hash conservatively when headers can resolve
+    /// to credentials after the child seed is selected.
+    pub(crate) fn child_cache_seed(&self, raw: &str, dynamic_credentials: bool) -> Option<String> {
         use sha2::{Digest, Sha256};
         let key = raw.trim();
         if key.is_empty() {
             return None;
         }
-        if !self.contains_endpoint_value(key) {
+        if !dynamic_credentials && !self.contains_endpoint_value(key) {
             return Some(key.into());
         }
         let digest = Sha256::digest(key.as_bytes());
@@ -484,7 +483,10 @@ mod child_cache_tests {
                 None,
             );
             assert!(r.contains_endpoint_value("only-token"));
-            assert!(r.child_cache_seed("only-token").unwrap().starts_with("pc_"));
+            assert!(r
+                .child_cache_seed("only-token", false)
+                .unwrap()
+                .starts_with("pc_"));
         }
     }
     #[test]
@@ -497,13 +499,16 @@ mod child_cache_tests {
             protocol::ApiBackend::Responses,
             None,
         );
-        assert!(r.child_cache_seed("[redacted]").unwrap().starts_with("pc_"));
         assert!(r
-            .child_cache_seed(r"prefix\u005bredacted]")
+            .child_cache_seed("[redacted]", false)
+            .unwrap()
+            .starts_with("pc_"));
+        assert!(r
+            .child_cache_seed(r"prefix\u005bredacted]", false)
             .unwrap()
             .starts_with("pc_"));
         assert_eq!(
-            r.child_cache_seed("{project:stable}").as_deref(),
+            r.child_cache_seed("{project:stable}", false).as_deref(),
             Some("{project:stable}")
         );
     }

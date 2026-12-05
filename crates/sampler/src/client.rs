@@ -92,7 +92,9 @@ pub struct SamplingHttpClient {
 }
 
 impl SamplingHttpClient {
-    /// Keep the caller's TLS, proxy and timeout settings and install the sampler's redirect policy.
+    /// Keep the caller's transport settings and default headers and install the
+    /// sampler's redirect policy. For Tandrio's default client, use
+    /// [`shared_sampling_client`].
     pub fn from_builder(builder: reqwest::ClientBuilder) -> Result<Self, reqwest::Error> {
         let inner = builder
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -171,6 +173,7 @@ pub fn shared_sampling_client() -> SamplingHttpClient {
 fn default_sampling_client() -> SamplingHttpClient {
     SamplingHttpClient::from_builder(
         reqwest::Client::builder()
+            .user_agent(crate::DEFAULT_USER_AGENT)
             .connect_timeout(SAMPLING_CONNECT_TIMEOUT)
             .read_timeout(SAMPLING_STREAM_IDLE_TIMEOUT),
     )
@@ -263,12 +266,6 @@ pub fn validate_header(name: &str, value: &str) -> Result<(), String> {
         .map_err(|e| format!("invalid header name {name:?}: {e}"))?;
     HeaderValue::from_str(value).map_err(|e| format!("invalid header value for {name:?}: {e}"))?;
     Ok(())
-}
-
-pub(crate) fn ensure_default_user_agent(headers: &mut HeaderMap) {
-    headers
-        .entry(reqwest::header::USER_AGENT)
-        .or_insert_with(|| HeaderValue::from_static(crate::DEFAULT_USER_AGENT));
 }
 
 pub fn apply_headers(
@@ -394,26 +391,5 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(values.len(), 1);
         assert_eq!(values[0], "Bearer env");
-    }
-
-    #[test]
-    fn headers_ensure_default_user_agent_inserts_when_absent() {
-        let mut empty = HeaderMap::new();
-        ensure_default_user_agent(&mut empty);
-        assert_eq!(
-            empty.get(reqwest::header::USER_AGENT).unwrap(),
-            crate::DEFAULT_USER_AGENT
-        );
-
-        let mut custom = HeaderMap::new();
-        custom.insert(
-            HeaderName::from_bytes(b"uSeR-AgEnT").unwrap(),
-            HeaderValue::from_static("custom-ua/1"),
-        );
-        ensure_default_user_agent(&mut custom);
-        assert_eq!(
-            custom.get(reqwest::header::USER_AGENT).unwrap(),
-            "custom-ua/1"
-        );
     }
 }

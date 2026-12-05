@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-/// Default `User-Agent` header sent by sampler and model discovery requests when
-/// no request-specific `User-Agent` is already present.
+/// Default `User-Agent` for Tandrio's sampling and model discovery clients.
 pub const DEFAULT_USER_AGENT: &str = concat!("tandrio/", env!("CARGO_PKG_VERSION"));
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+#[cfg(unix)]
+const MAX_COMMAND_OUTPUT_BYTES: u64 = 64 * 1024;
 
 /// Controls how header values are interpreted at request resolution time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,6 +23,14 @@ pub enum HeaderValues {
     /// Expand `!command` and non-empty environment variable names for trusted
     /// local configuration.
     Config,
+}
+
+impl HeaderValues {
+    /// Cache metadata is built without evaluating headers. Any non-empty Config
+    /// value could expand to a credential that the raw endpoint redactor cannot see.
+    pub(crate) fn may_resolve_credentials(self, headers: &[(String, String)]) -> bool {
+        self == Self::Config && headers.iter().any(|(_, value)| !value.is_empty())
+    }
 }
 
 /// Effective request headers resolved for a single logical request or attempt.
@@ -86,6 +95,19 @@ struct InFlightDropGuard {
 
 impl InFlightDropGuard {
     fn finish(mut self, outcome: Option<String>) {
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation == self.generation {
+                state.in_flight.remove(&self.cmd_text);
+                let entry = match &outcome {
+                    Some(value) => CacheEntry::Value(value.clone()),
+                    None => {
+                        CacheEntry::FailedUntil(tokio::time::Instant::now() + self.inner.backoff)
+                    }
+                };
+                state.entries.insert(self.cmd_text.clone(), entry);
+            }
+        }
         self.disarmed = true;
         self.tx.send_replace(Some(outcome));
     }
@@ -172,30 +194,18 @@ impl HeaderCommandCache {
                         waiters: Arc::clone(&waiters),
                     },
                 );
-                let inner = Arc::clone(&self.inner);
-                let cmd_owned = cmd_text.to_string();
+                let guard = InFlightDropGuard {
+                    inner: Arc::clone(&self.inner),
+                    generation,
+                    cmd_text: cmd_text.to_string(),
+                    tx,
+                    disarmed: false,
+                };
+                // The future owns the guard even before its first poll. Release
+                // the cache lock before spawning so shutdown can drop it immediately.
+                drop(state);
                 tokio::spawn(async move {
-                    let guard = InFlightDropGuard {
-                        inner: Arc::clone(&inner),
-                        generation,
-                        cmd_text: cmd_owned.clone(),
-                        tx,
-                        disarmed: false,
-                    };
-                    let outcome = execute_shell_command(&cmd_owned, inner.timeout).await;
-                    {
-                        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if state.generation == generation {
-                            state.in_flight.remove(&cmd_owned);
-                            let entry = match &outcome {
-                                Some(val) => CacheEntry::Value(val.clone()),
-                                None => CacheEntry::FailedUntil(
-                                    tokio::time::Instant::now() + inner.backoff,
-                                ),
-                            };
-                            state.entries.insert(cmd_owned, entry);
-                        }
-                    }
+                    let outcome = execute_shell_command(&guard.cmd_text, guard.inner.timeout).await;
                     guard.finish(outcome);
                 });
                 (rx, WaiterCountGuard { waiters })
@@ -420,16 +430,21 @@ async fn execute_shell_command(cmd_text: &str, timeout: Duration) -> Option<Stri
 
     let timed = tokio::time::timeout(timeout, async {
         let mut bytes = Vec::new();
-        if let Some(mut out) = stdout.take() {
-            out.read_to_end(&mut bytes).await?;
+        if let Some(out) = stdout.take() {
+            out.take(MAX_COMMAND_OUTPUT_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await?;
+            if bytes.len() as u64 > MAX_COMMAND_OUTPUT_BYTES {
+                return Ok(None);
+            }
         }
         let status = guard.wait_child().await?;
-        Ok::<(std::process::ExitStatus, Vec<u8>), std::io::Error>((status, bytes))
+        Ok::<_, std::io::Error>(Some((status, bytes)))
     })
     .await;
 
     match timed {
-        Ok(Ok((status, bytes))) => {
+        Ok(Ok(Some((status, bytes)))) => {
             guard.mark_reaped();
             if !status.success() {
                 tracing::warn!(category = "non_zero_exit", "header command failed");
@@ -448,6 +463,11 @@ async fn execute_shell_command(cmd_text: &str, timeout: Duration) -> Option<Stri
                 return None;
             }
             Some(trimmed.to_string())
+        }
+        Ok(Ok(None)) => {
+            guard.kill_and_reap().await;
+            tracing::warn!(category = "output_limit", "header command failed");
+            None
         }
         Ok(Err(_)) => {
             guard.kill_and_reap().await;
@@ -562,6 +582,51 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headers_regression_restarts_command_after_unpolled_task_is_dropped() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let cache = HeaderCommandCache::new(COMMAND_TIMEOUT, FAILURE_BACKOFF);
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let command = "printf restarted";
+        {
+            let first = runtime();
+            first.block_on(async {
+                let mut pending = std::pin::pin!(cache.resolve_command(command));
+                poll_fn(|cx| {
+                    assert!(pending.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            });
+        }
+
+        let second = runtime();
+        assert_eq!(
+            second.block_on(cache.resolve_command(command)).as_deref(),
+            Some("restarted")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headers_regression_rejects_oversized_command_output() {
+        let cache = HeaderCommandCache::new(COMMAND_TIMEOUT, FAILURE_BACKOFF);
+        let value = "printf '%65537s' x";
+        assert!(cache.resolve_command(value).await.is_none());
+        assert!(matches!(
+            cache.inner.state.lock().unwrap().entries.get(value),
+            Some(CacheEntry::FailedUntil(_))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

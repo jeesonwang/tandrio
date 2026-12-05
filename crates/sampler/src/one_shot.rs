@@ -18,8 +18,8 @@ use crate::budget::{
     REQUEST_TOKEN_SAFETY_MARGIN,
 };
 use crate::client::{
-    apply_auth, apply_headers, blocked_redirect_error, endpoint_url, ensure_default_user_agent,
-    execute_tracked, untracked_redirect_client_message, RedirectOutcome, SamplingHttpClient,
+    apply_auth, apply_headers, blocked_redirect_error, endpoint_url, execute_tracked,
+    untracked_redirect_client_message, RedirectOutcome, SamplingHttpClient,
 };
 use crate::config::SamplerConfig;
 use crate::events::{is_context_overflow_hint, SamplingError};
@@ -187,8 +187,10 @@ impl OneShotSampler {
 /// Execute a single bounded, zero-retry streaming request and collect the
 /// complete `ConversationResponse`.
 ///
-/// For a request carrying a prompt cache key, use [`crate::shared_sampling_client`]
-/// or [`SamplingHttpClient::from_builder`] so redirects can be limited to the original origin.
+/// The shared client supplies Tandrio's default User-Agent. Caller-supplied
+/// clients keep their own defaults. For requests carrying a prompt cache key or
+/// dynamic headers, use [`crate::shared_sampling_client`] or
+/// [`SamplingHttpClient::from_builder`] to limit redirects to the original origin.
 pub async fn complete_once(
     client: impl Into<SamplingHttpClient>,
     config: &SamplerConfig,
@@ -386,12 +388,11 @@ async fn run_single_attempt(
         OneShotSamplingError::Sampling(redactor.error(SamplingError::Config { message }))
     })?;
 
-    let mut http = builder.build().map_err(|error| {
+    let http = builder.build().map_err(|error| {
         redactor.error(SamplingError::Config {
             message: error.to_string(),
         })
     })?;
-    ensure_default_user_agent(http.headers_mut());
     let (response, redirect) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),

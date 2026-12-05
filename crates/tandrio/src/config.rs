@@ -576,6 +576,8 @@ pub(crate) struct ModelFileEntry {
 
 #[derive(Default, Deserialize)]
 pub(crate) struct ProviderFile {
+    #[serde(skip)]
+    source_index: usize,
     #[serde(flatten)]
     cache: PromptCacheOverrides,
     #[serde(default)]
@@ -1368,6 +1370,16 @@ impl CatalogFile {
         }
     }
 
+    fn named_provider(&self, provider_id: &str) -> Option<&ProviderFile> {
+        self.providers
+            .iter()
+            .find(|provider| provider.id == provider_id)
+    }
+
+    pub(crate) fn provider_source_index(&self, provider_id: &str) -> Option<usize> {
+        Some(self.named_provider(provider_id)?.source_index)
+    }
+
     pub(crate) fn parsed_models_for(
         &self,
         provider_id: &str,
@@ -1382,10 +1394,9 @@ impl CatalogFile {
                 &self.models,
                 true,
             )
-        } else if let Some(provider) = self.providers.iter().find(|p| p.id == provider_id) {
-            (provider.cache.clone(), &provider.models, false)
         } else {
-            return None;
+            let provider = self.named_provider(provider_id)?;
+            (provider.cache.clone(), &provider.models, false)
         };
         let mut warnings = Vec::new();
         let models = parse_provider_models(
@@ -1435,7 +1446,7 @@ fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> V
         return Vec::new();
     };
     let mut providers = Vec::new();
-    for entry in entries {
+    for (source_index, entry) in entries.into_iter().enumerate() {
         let toml::Value::Table(mut table) = entry else {
             warnings.push("invalid provider".to_string());
             continue;
@@ -1463,6 +1474,7 @@ fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> V
                 continue;
             }
         };
+        provider.source_index = source_index;
         provider.models = model_entries(models, &provider.id, warnings);
         providers.push(provider);
     }

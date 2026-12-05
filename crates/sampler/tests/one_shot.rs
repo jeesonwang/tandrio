@@ -1396,6 +1396,42 @@ async fn headers_one_shot_configured_user_agent_wins() {
 }
 
 #[tokio::test]
+async fn headers_regression_preserves_supplied_client_user_agent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let builder = || reqwest::Client::builder().user_agent("supplied-client/1");
+    let plain = builder().build().unwrap();
+    let tracked = sampler::SamplingHttpClient::from_builder(builder()).unwrap();
+    let mut config = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
+    let request = request_for(config.provider_scope.clone(), "hi", Temperature::ZERO);
+    let cancel = CancellationToken::new();
+    let timeout = Duration::from_secs(5);
+    complete_once(&plain, &config, &request, 64, timeout, &cancel)
+        .await
+        .unwrap();
+    complete_once(&tracked, &config, &request, 64, timeout, &cancel)
+        .await
+        .unwrap();
+    config.headers = vec![("UsEr-AgEnT".into(), "explicit-request/1".into())];
+    complete_once(&tracked, &config, &request, 64, timeout, &cancel)
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests[0].headers["user-agent"], "supplied-client/1");
+    assert_eq!(requests[1].headers["user-agent"], "supplied-client/1");
+    assert_eq!(requests[2].headers["user-agent"], "explicit-request/1");
+}
+
+#[tokio::test]
 async fn headers_one_shot_config_mode_resolves_env_and_redacts_errors() {
     let _env = TestEnvGuard::set("TANDRIO_HV_ONESHOT", "dyn-secret-value");
     let server = MockServer::start().await;
