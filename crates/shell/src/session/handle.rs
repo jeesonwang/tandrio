@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fmt;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1727,6 +1728,23 @@ impl SessionHandle {
             .send(SessionCommand::ListTasks { respond_to: tx })
             .map_err(|_| "session actor closed".to_string())?;
         self.receipt(rx, "list_tasks", false).await?
+    }
+
+    /// Build an owned, read-only task-list query for a supervised background job.
+    /// Uses the same actor route and receipt deadline as `list_tasks`, without
+    /// transferring the session's event receiver or residency ownership.
+    pub fn list_tasks_query(
+        &self,
+    ) -> impl Future<Output = Result<Vec<tools::TaskRecordSnapshot>, String>> + Send + 'static {
+        let cmd_tx = self.cmd_tx.clone();
+        let receipt_timeout = self.receipt_timeout();
+        async move {
+            let (tx, rx) = oneshot::channel();
+            cmd_tx
+                .send(SessionCommand::ListTasks { respond_to: tx })
+                .map_err(|_| "session actor closed".to_string())?;
+            await_receipt(rx, receipt_timeout, "list_tasks").await?
+        }
     }
 
     pub async fn read_task_log_page(

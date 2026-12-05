@@ -445,6 +445,13 @@ impl SessionRuntime {
         }
     }
 
+    /// Unlike the tree overlay, the rail never consumes mirrored child lifecycle events.
+    pub(crate) fn owns_rail_task_event(&self, event: &SessionEvent) -> bool {
+        matches!(event,
+            SessionEvent::TaskStarted { session_id, .. } | SessionEvent::TaskCompleted { session_id, .. }
+            if session_id == &self.handle.session_id())
+    }
+
     pub(crate) async fn apply_task_lifecycle_event(
         &mut self,
         event: &SessionEvent,

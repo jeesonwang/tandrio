@@ -37,6 +37,11 @@ impl TuiView {
     }
 
     pub(super) fn sync_mention_list(&mut self) {
+        let completion_open = self.slash_card_open() || self.mention_card_open();
+        if completion_open && !self.rail_completion_open {
+            self.invalidate_rail_frame();
+        }
+        self.rail_completion_open = completion_open;
         if !self.mention_card_open() {
             self.mention_list = None;
             self.mention_truncation_toasted = false;

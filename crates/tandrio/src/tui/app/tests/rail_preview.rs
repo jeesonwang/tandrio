@@ -128,7 +128,12 @@ fn rail_visual_preview_all_sections_and_states() {
             assert_rail_presentation_gutters(&v);
         }
         if height == 42 {
-            let labels = ["Subagents 2", "Todos", "Changes 4 files", "Running 2"];
+            let labels = [
+                "Subagents 2",
+                "Todos",
+                "Changes 4 files",
+                "Background Tasks",
+            ];
             let positions: Vec<_> = labels.iter().map(|s| find_row(&v, s).unwrap()).collect();
             assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
             for label in [

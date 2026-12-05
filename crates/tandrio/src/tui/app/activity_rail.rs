@@ -1,0 +1,239 @@
+use super::*;
+use crate::tui::rail::activity::{RailFilter, RailGroupKind, RailItemState};
+use crate::tui::rail::{RailActivityGroupPlan, RailControl};
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RailControlArm {
+    pub(super) control: RailControl,
+    pub(super) rect: Rect,
+    pub(super) geometry_generation: u64,
+    pub(super) session_epoch: u64,
+}
+
+impl TuiView {
+    pub(super) fn cancel_rail_control_arm(&mut self) {
+        self.rail_control_arm = None;
+    }
+
+    pub(super) fn arm_rail_control(&mut self, position: Position) {
+        if !self.rail_frame_valid || self.card_slot_occupied() || self.overlays.queue_focused() {
+            return;
+        }
+        self.rail_control_arm = self
+            .geometry
+            .rail_controls
+            .iter()
+            .find(|(_, rect)| rect.contains(position))
+            .map(|(control, rect)| RailControlArm {
+                control: *control,
+                rect: *rect,
+                geometry_generation: self.geometry.rail_generation,
+                session_epoch: self.session_epoch,
+            });
+    }
+
+    pub(super) fn handle_rail_control_release(&mut self, position: Position) -> bool {
+        let Some(arm) = self.rail_control_arm.take() else {
+            return false;
+        };
+        if !self.rail_frame_valid
+            || !self.ignore_rail_press(position)
+            || self.card_slot_occupied()
+            || self.overlays.queue_focused()
+            || arm.geometry_generation != self.geometry.rail_generation
+            || arm.session_epoch != self.session_epoch
+            || !arm.rect.contains(position)
+            || !self.geometry.rail_controls.iter().any(|(control, rect)| {
+                *control == arm.control && *rect == arm.rect && rect.contains(position)
+            })
+        {
+            return false;
+        }
+        self.activate_rail_control(arm.control);
+        true
+    }
+
+    pub(super) fn activate_rail_control(&mut self, control: RailControl) {
+        let kind = match control {
+            RailControl::ToggleGroup(k) | RailControl::ToggleFilter(k) => k,
+        };
+        let plan = self.plan_rail_at(self.geometry.rail_area.height);
+        let Some(group) = plan.activity_groups().find(|group| group.kind == kind) else {
+            return;
+        };
+        let active = group.total.is_none() || group.rows.iter().any(|row| row.is_active());
+        self.invalidate_rail_frame();
+        let state = match kind {
+            RailGroupKind::Subagents => &mut self.rail_subagent_group,
+            RailGroupKind::BackgroundTasks => &mut self.rail_task_group,
+        };
+        match control {
+            RailControl::ToggleGroup(_) => state.toggle_expanded(active),
+            RailControl::ToggleFilter(_) => {
+                state.toggle_filter(active);
+                if kind == RailGroupKind::BackgroundTasks && state.filter == RailFilter::All {
+                    self.rail_task_refresh_requested = true;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn scroll_activity_group_at(&mut self, position: Position, delta: i32) -> bool {
+        if !self.rail_frame_valid
+            || !self.ignore_rail_press(position)
+            || self.card_slot_occupied()
+            || self.overlays.queue_focused()
+        {
+            return false;
+        }
+        let Some((kind, rect)) = self
+            .geometry
+            .rail_lists
+            .iter()
+            .find(|(_, rect)| rect.contains(position))
+            .copied()
+        else {
+            return false;
+        };
+        let plan = self.plan_rail_at(self.geometry.rail_area.height);
+        let Some(group) = plan.activity_groups().find(|group| group.kind == kind) else {
+            return false;
+        };
+        let state = match kind {
+            RailGroupKind::Subagents => &mut self.rail_subagent_group,
+            RailGroupKind::BackgroundTasks => &mut self.rail_task_group,
+        };
+        let before = state.scroll;
+        state.scroll_by(delta, group.rows.len(), rect.height as usize);
+        if state.scroll != before {
+            self.dirty = true;
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RailActivityPaint {
+    pub(super) lines: Vec<Line<'static>>,
+    pub(super) controls: Vec<(RailControl, Rect)>,
+    pub(super) lists: Vec<(RailGroupKind, Rect)>,
+    pub(super) running_cells: Vec<Position>,
+}
+
+/// Translate content-relative planned geometry into the final rail content area.
+pub(super) fn placed(rect: Rect, area: Rect) -> Rect {
+    if rect.width == 0 || rect.height == 0 {
+        return Rect::default();
+    }
+    Rect::new(
+        area.x.saturating_add(rect.x),
+        area.y.saturating_add(rect.y),
+        rect.width,
+        rect.height,
+    )
+    .intersection(area)
+}
+
+pub(super) fn paint_activity_group(
+    plan: &RailActivityGroupPlan,
+    area: Rect,
+    tick: u64,
+    theme: ThemePreference,
+) -> RailActivityPaint {
+    let mut paint = RailActivityPaint::default();
+    let title = placed(plan.title, area);
+    if title.width == 0 || title.height == 0 {
+        return paint;
+    }
+    let width = title.width as usize;
+    let label = match plan.kind {
+        RailGroupKind::Subagents => "Subagents",
+        RailGroupKind::BackgroundTasks => "Background Tasks",
+    };
+    let count = plan.total.map(|n| format!(" {n}")).unwrap_or_default();
+    let name = truncate_ellipsis(
+        label,
+        width.saturating_sub(UnicodeWidthStr::width(count.as_str()) + 2),
+    );
+    let used = UnicodeWidthStr::width(name.as_str()) + UnicodeWidthStr::width(count.as_str());
+    let fg = theme_paint(theme).body_fg.unwrap_or(FG);
+    paint.lines.push(Line::from(vec![
+        Span::styled(name, Style::default().fg(rgb(fg))),
+        Span::styled(count, Style::default().fg(rgb(MUTED))),
+        Span::raw(" ".repeat(width.saturating_sub(used + 1))),
+        Span::styled(
+            if plan.expanded { "▾" } else { "▸" },
+            Style::default().fg(rgb(MUTED)),
+        ),
+    ]));
+    paint
+        .controls
+        .push((RailControl::ToggleGroup(plan.kind), title));
+    let status_area = placed(plan.status_area, area);
+    if let Some(status) = plan.status.filter(|_| status_area.height > 0) {
+        paint.lines.push(Line::from(Span::styled(
+            status,
+            Style::default().fg(rgb(MUTED)),
+        )));
+    }
+    let list = placed(plan.list, area);
+    if list.width > 0 && list.height > 0 {
+        paint.lists.push((plan.kind, list));
+        for (offset, index) in plan.visible.clone().take(list.height as usize).enumerate() {
+            let Some(row) = plan.rows.get(index) else {
+                paint.lines.push(Line::from(Span::styled(
+                    match plan.kind {
+                        RailGroupKind::Subagents => "No active subagents",
+                        RailGroupKind::BackgroundTasks => "No active tasks",
+                    },
+                    Style::default().fg(rgb(MUTED)),
+                )));
+                continue;
+            };
+            let (icon, color) = match row.state {
+                RailItemState::Pending => ("◌", MUTED),
+                RailItemState::Running | RailItemState::Draining => {
+                    const FRAMES: [&str; 12] =
+                        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠋", "⠙"];
+                    paint
+                        .running_cells
+                        .push(Position::new(list.x, list.y + offset as u16));
+                    (FRAMES[tick as usize % FRAMES.len()], RUNNING)
+                }
+                RailItemState::Completed => ("✓", ACCENT_SUCCESS),
+                RailItemState::Errored => ("!", ACCENT_ERROR),
+                RailItemState::Interrupted => ("∥", MUTED),
+                RailItemState::Shutdown => ("×", MUTED),
+                RailItemState::Unknown => ("?", MUTED),
+            };
+            let label = truncate_ellipsis(&row.label, width.saturating_sub(2));
+            paint.lines.push(Line::from(vec![
+                Span::styled(icon, Style::default().fg(rgb(color))),
+                Span::styled(format!(" {label}"), Style::default().fg(rgb(fg))),
+            ]));
+        }
+    }
+    let link = placed(plan.link, area);
+    if link.width > 0 && link.height > 0 {
+        let label = if plan.filter == RailFilter::All {
+            "See less"
+        } else {
+            "See all"
+        };
+        paint.lines.push(Line::from(Span::styled(
+            label,
+            Style::default().fg(rgb(MUTED)),
+        )));
+        paint.controls.push((
+            RailControl::ToggleFilter(plan.kind),
+            Rect::new(
+                link.x,
+                link.y,
+                label.len().min(link.width as usize) as u16,
+                1,
+            ),
+        ));
+    }
+    paint
+}

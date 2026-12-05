@@ -141,33 +141,8 @@ impl TuiView {
         self.subagent_open_request = Some(agent_id);
     }
 
-    fn live_subagent_rail_clock(&self) -> bool {
-        self.geometry.rail_area.width > 0
-            && self.geometry.rail_area.height > 0
-            && self.subagents.iter().any(|snap| {
-                matches!(
-                    snap.status,
-                    tools::AgentStatus::PendingInit | tools::AgentStatus::Running
-                )
-            })
-    }
-
-    fn subagent_elapsed_signature(&self) -> Option<String> {
-        if !self.live_subagent_rail_clock() {
-            return None;
-        }
-        super::super::rail::subagent_clock_signature(&self.subagents, chrono::Utc::now())
-    }
-
-    fn subagent_elapsed_due(&self) -> bool {
-        match self.subagent_elapsed_signature() {
-            Some(next) => self.painted_subagent_elapsed.as_deref() != Some(next.as_str()),
-            None => false,
-        }
-    }
-
-    pub(super) fn note_painted_subagent_elapsed(&mut self) {
-        self.painted_subagent_elapsed = self.subagent_elapsed_signature();
+    fn rail_animation_active(&self) -> bool {
+        self.rail_frame_valid && !self.modal_card_open() && !self.rail_running_cells.is_empty()
     }
 }
 
@@ -286,6 +261,7 @@ impl SessionView for TuiView {
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
         self.cancel_esc_arm();
         if ask.is_some() {
+            self.invalidate_rail_frame();
             self.overlays.help = None;
             self.overlays.settings = None;
             self.overlays.copy = None;
@@ -318,6 +294,7 @@ impl SessionView for TuiView {
 
     fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
         self.cancel_esc_arm();
+        self.invalidate_rail_frame();
         self.overlays.help = None;
         self.overlays.settings = None;
         self.overlays.copy = None;
@@ -551,6 +528,70 @@ impl SessionView for TuiView {
         self.replace_running_tasks(tasks);
     }
 
+    fn bind_rail_tasks(&mut self, session_id: &str, binding_generation: u64) {
+        self.invalidate_rail_frame();
+        self.rail_task_snapshot = Some(crate::ui::RailTaskSnapshot {
+            session_id: session_id.into(),
+            binding_generation,
+            refresh_version: 0,
+            state: crate::ui::RailTaskLoadState::Loading,
+            records: None,
+        });
+        self.rail_task_group = Default::default();
+        self.rail_task_demand = false;
+        self.rail_task_refresh_requested = false;
+        self.rail_task_all_requested = false;
+        self.dirty = true;
+    }
+
+    fn set_rail_task_snapshot(&mut self, snapshot: &crate::ui::RailTaskSnapshot) {
+        let Some(bound) = &self.rail_task_snapshot else {
+            return;
+        };
+        if snapshot.session_id != bound.session_id
+            || snapshot.binding_generation != bound.binding_generation
+            || snapshot.refresh_version < bound.refresh_version
+        {
+            return;
+        }
+        // Output and tail previews are not paint inputs. Do not redraw for log growth.
+        let changed = snapshot.state != bound.state
+            || match (&snapshot.records, &bound.records) {
+                (Some(a), Some(b)) => {
+                    a.len() != b.len()
+                        || !a.iter().zip(b).all(|(a, b)| {
+                            a.id == b.id
+                                && a.command == b.command
+                                && a.description == b.description
+                                && a.phase == b.phase
+                                && a.termination == b.termination
+                        })
+                }
+                (None, None) => false,
+                _ => true,
+            };
+        if changed {
+            self.rail_task_snapshot = Some(snapshot.clone());
+            self.dirty = true;
+        } else if let Some(bound) = &mut self.rail_task_snapshot {
+            bound.refresh_version = snapshot.refresh_version;
+        }
+    }
+
+    fn take_rail_task_refresh_request(&mut self) -> bool {
+        let all = self.rail_task_group.filter == crate::tui::rail::activity::RailFilter::All;
+        let opened_all = all && !self.rail_task_all_requested;
+        self.rail_task_all_requested = all;
+        std::mem::take(&mut self.rail_task_refresh_requested) || opened_all
+    }
+
+    fn rail_task_metadata_demand(&self) -> bool {
+        // Task 3's successful-frame commit owns visibility and revokes this flag
+        // when geometry or overlays change. Unrelated metadata dirtiness is not a
+        // visibility transition: treating it as one would renew failed history.
+        self.rail_task_demand && self.rail_frame_valid && !self.modal_card_open()
+    }
+
     fn set_rewind_background_warning(&mut self, warning: Option<String>) {
         self.overlays.rewind_background_warning = warning;
     }
@@ -572,6 +613,7 @@ impl SessionView for TuiView {
     }
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
+        self.invalidate_rail_frame();
         self.transcript
             .replace_items_with_subagents(items, &self.subagents);
         self.activity_state.clear();
@@ -599,12 +641,21 @@ impl SessionView for TuiView {
     }
 
     fn reset_for_session(&mut self) {
+        self.cancel_rail_control_arm();
         self.active_spawned_foreground_bashes.clear();
         self.subagent_view_stack.clear();
         self.subagent_mirrors.clear();
         self.subagent_seen_resident.clear();
         self.subagent_reloaded_needs_disk.clear();
         self.subagent_open_request = None;
+        self.rail_task_snapshot = None;
+        self.rail_task_group = Default::default();
+        self.rail_subagent_group = Default::default();
+        self.rail_running_cells.clear();
+        self.rail_frame_valid = false;
+        self.rail_task_demand = false;
+        self.rail_task_refresh_requested = false;
+        self.rail_task_all_requested = false;
         self.dirty = true;
     }
 
@@ -630,7 +681,7 @@ impl SessionView for TuiView {
             || self.paste_in_flight > 0
             || self.branch_cache.refresh_requested()
             || self.branch_cache.probe_in_flight()
-            || self.live_subagent_rail_clock()
+            || self.rail_animation_active()
     }
 
     fn tick(&mut self, now: Instant) {
@@ -645,15 +696,14 @@ impl SessionView for TuiView {
             self.toast = None;
             self.dirty = true;
         }
-        let tool_animate = self.tool_animation_active()
+        let tool_animate = (self.tool_animation_active() || self.rail_animation_active())
             && now.saturating_duration_since(self.last_animation_frame) >= TOOL_ANIMATION_INTERVAL;
         if tool_animate {
             self.animation_tick = (self.animation_tick + 1) % TOOL_ANIMATION_STEPS;
             self.last_animation_frame = now;
         }
         let status_animate = self.turn_status.advance(now);
-        let elapsed_due = self.subagent_elapsed_due();
-        if self.dirty || tool_animate || status_animate || elapsed_due {
+        if self.dirty || tool_animate || status_animate {
             let _ = self.draw_frame(now);
         }
     }
@@ -774,5 +824,44 @@ impl SessionView for TuiView {
 
     fn add_exit_warnings(&mut self, warnings: Vec<String>) {
         self.exit_warnings.extend(warnings);
+    }
+}
+
+#[cfg(test)]
+mod rail_task_tests {
+    use super::*;
+    use crate::ui::{RailTaskLoadState, RailTaskSnapshot};
+
+    #[test]
+    fn rail_task_history_view_rejects_wrong_binding_and_old_versions_and_resets() {
+        let mut view = TuiView::headless_for_test(100, 30);
+        view.bind_rail_tasks("A", 3);
+        let mut snapshot = RailTaskSnapshot {
+            session_id: "A".into(),
+            binding_generation: 1,
+            refresh_version: 9,
+            state: RailTaskLoadState::Ready,
+            records: Some(vec![]),
+        };
+        view.set_rail_task_snapshot(&snapshot);
+        assert!(view.rail_task_snapshot.as_ref().unwrap().records.is_none());
+        snapshot.binding_generation = 3;
+        view.set_rail_task_snapshot(&snapshot);
+        snapshot.refresh_version = 8;
+        snapshot.state = RailTaskLoadState::Failed;
+        view.set_rail_task_snapshot(&snapshot);
+        assert_eq!(
+            view.rail_task_snapshot.as_ref().unwrap().state,
+            RailTaskLoadState::Ready
+        );
+        view.rail_task_group.filter = crate::tui::rail::activity::RailFilter::All;
+        assert!(view.take_rail_task_refresh_request());
+        assert!(!view.take_rail_task_refresh_request());
+        view.rail_task_demand = true;
+        view.reset_for_session();
+        assert!(view.rail_task_snapshot.is_none());
+        assert_eq!(view.rail_task_group, Default::default());
+        assert!(!view.rail_task_metadata_demand());
+        assert!(!view.take_rail_task_refresh_request());
     }
 }

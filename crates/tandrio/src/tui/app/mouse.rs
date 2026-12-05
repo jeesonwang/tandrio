@@ -3,6 +3,12 @@ use super::*;
 impl TuiView {
     pub(super) fn note_pointer(&mut self, column: u16, row: u16) {
         let point = Position::new(column, row);
+        if self
+            .rail_control_arm
+            .is_some_and(|arm| !arm.rect.contains(point))
+        {
+            self.cancel_rail_control_arm();
+        }
         for button in [
             Some(self.geometry.cue_button),
             self.overlays.modal_chrome.close_button_rect,
@@ -22,19 +28,19 @@ impl TuiView {
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<InputEvent> {
         match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                if !self.scroll_queue_at(mouse.column, mouse.row, -1)
-                    && !self.scroll_todos_at(mouse.column, mouse.row, -1)
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let dir = if mouse.kind == MouseEventKind::ScrollUp {
+                    -1
+                } else {
+                    1
+                };
+                let position = Position::new(mouse.column, mouse.row);
+                if !self.scroll_queue_at(mouse.column, mouse.row, dir)
+                    && !self.scroll_todos_at(mouse.column, mouse.row, dir)
+                    && !self.handle_overlay_wheel(dir)
+                    && !self.scroll_activity_group_at(position, dir.saturating_mul(3))
                 {
-                    self.handle_wheel(-1);
-                }
-                None
-            }
-            MouseEventKind::ScrollDown => {
-                if !self.scroll_queue_at(mouse.column, mouse.row, 1)
-                    && !self.scroll_todos_at(mouse.column, mouse.row, 1)
-                {
-                    self.handle_wheel(1);
+                    self.scroll_wheel_body(dir);
                 }
                 None
             }
@@ -44,14 +50,19 @@ impl TuiView {
                 None
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.rail_press {
+                    return None;
+                }
                 let pos = Position::new(mouse.column, mouse.row);
                 if self.ignore_rail_press(pos) {
                     self.rail_press = true;
+                    self.arm_rail_control(pos);
                     self.pointer_dragged = false;
                     self.header_toggle_arm = None;
                     return None;
                 }
                 self.rail_press = false;
+                self.cancel_rail_control_arm();
                 self.pointer_dragged = false;
                 self.header_toggle_arm = None;
                 self.modal_pointer_capture = false;
@@ -123,6 +134,7 @@ impl TuiView {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if self.rail_press {
+                    self.note_pointer(mouse.column, mouse.row);
                     return None;
                 }
                 if self.modal_pointer_capture
@@ -144,6 +156,7 @@ impl TuiView {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.rail_press {
+                    self.handle_rail_control_release(Position::new(mouse.column, mouse.row));
                     self.rail_press = false;
                     self.pointer_dragged = false;
                     self.header_toggle_arm = None;
@@ -197,7 +210,7 @@ impl TuiView {
 
     /// A left press on the rail is not a transcript gesture, unless a modal
     /// or an open card already owns that cell.
-    fn ignore_rail_press(&self, pos: Position) -> bool {
+    pub(super) fn ignore_rail_press(&self, pos: Position) -> bool {
         let rail = self.geometry.rail_area;
         if rail.width == 0 || rail.height == 0 || !rail.contains(pos) {
             return false;
@@ -286,7 +299,16 @@ impl TuiView {
         self.overlays.scroll_details(delta, ctx)
     }
 
+    #[cfg(test)]
     pub(super) fn handle_wheel(&mut self, dir: i32) {
+        if !self.handle_overlay_wheel(dir) {
+            self.scroll_wheel_body(dir);
+        }
+    }
+
+    /// Original overlay wheel dispatch, shared by direct and pointer wheel input.
+    /// Returning false lets the event reach an activity list or the transcript.
+    fn handle_overlay_wheel(&mut self, dir: i32) -> bool {
         if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
             let delta = dir.saturating_mul(3);
             if !self.subagent_view_stack.is_empty() {
@@ -294,35 +316,35 @@ impl TuiView {
             } else {
                 self.scroll_by(delta);
             }
-            return;
+            return true;
         }
         if self.permission.is_some() {
             permission_overlay::scroll(self, dir.saturating_mul(3));
-            return;
+            return true;
         }
         if let Some(state) = self.overlays.delete.as_mut() {
             delete_overlay::move_selection(state, dir);
-            return;
+            return true;
         }
         if let Some(state) = self.overlays.rewind.as_mut() {
             rewind_overlay::move_selection(state, dir);
-            return;
+            return true;
         }
         if self.modal_is_open()
             && (self.overlay_view_width() < 20 || self.overlay_view_height() < 6)
         {
-            return;
+            return true;
         }
         if self.slash_card_open() {
             self.input.move_slash(dir);
-            return;
+            return true;
         }
         if self.mention_card_open() {
             self.move_mention_selection(dir);
-            return;
+            return true;
         }
         if self.scroll_modal_details(dir.saturating_mul(3)) {
-            return;
+            return true;
         }
         self.overlays.modal_list.detail_scroll = 0;
         if self.overlays.resume.is_some()
@@ -357,8 +379,12 @@ impl TuiView {
             if self.overlays.queue_focused() {
                 self.overlays.reveal_queue();
             }
-            return;
+            return true;
         }
+        false
+    }
+
+    fn scroll_wheel_body(&mut self, dir: i32) {
         if !self.subagent_view_stack.is_empty() {
             self.scroll_subagent_view(dir.saturating_mul(3));
             return;
@@ -376,6 +402,7 @@ impl TuiView {
                 .find(|(_, rect)| rect.contains(pos))
             {
                 if !self.queued.is_empty() && idx < self.queued.len() {
+                    self.invalidate_rail_frame();
                     if let Some(overlay) = self.overlays.queue.as_mut() {
                         overlay.selected = idx;
                         overlay.focused = true;

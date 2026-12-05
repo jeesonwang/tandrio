@@ -16,9 +16,22 @@ pub(super) struct FrameCommit {
     pub(super) total: usize,
     pub(super) follow_off: usize,
     pub(super) tasks_sync: Option<(usize, usize)>,
+    pub(super) rail_paint: super::activity_rail::RailActivityPaint,
+    pub(super) rail_task_demand: bool,
+    pub(super) rail_scrolls: Vec<(super::super::rail::activity::RailGroupKind, usize)>,
+    pub(super) todo_hit: Rect,
 }
 
 impl TuiView {
+    /// Revoke activation and demand immediately, retaining committed geometry
+    /// and the rail gesture capture until its release.
+    pub(super) fn invalidate_rail_frame(&mut self) {
+        self.cancel_rail_control_arm();
+        self.rail_frame_valid = false;
+        self.rail_task_demand = false;
+        self.rail_running_cells.clear();
+    }
+
     pub(super) fn commit_frame(
         &mut self,
         draw_result: io::Result<()>,
@@ -37,6 +50,10 @@ impl TuiView {
             total,
             follow_off,
             tasks_sync,
+            rail_paint,
+            rail_task_demand,
+            rail_scrolls,
+            todo_hit,
         } = commit;
         self.overlays.modal_chrome = chrome;
         self.overlays.modal_list = modal_list;
@@ -51,7 +68,33 @@ impl TuiView {
             self.overlays.modal_chrome.close_button_rect = None;
             self.geometry.modal_row_hits.clear();
         }
-        draw_result?;
+        if let Err(error) = draw_result {
+            self.invalidate_rail_frame();
+            return Err(error);
+        }
+        if self.geometry.rail_area != screen.rail
+            || self.geometry.rail_controls != rail_paint.controls
+            || self.geometry.rail_lists != rail_paint.lists
+        {
+            self.geometry.rail_generation = self.geometry.rail_generation.wrapping_add(1);
+            self.cancel_rail_control_arm();
+        }
+        self.geometry.rail_controls = rail_paint.controls;
+        self.geometry.rail_lists = rail_paint.lists;
+        self.geometry.todo_list_area = todo_hit;
+        self.rail_running_cells = rail_paint.running_cells;
+        self.rail_task_demand = rail_task_demand;
+        self.rail_frame_valid = true;
+        for (kind, scroll) in rail_scrolls {
+            match kind {
+                super::super::rail::activity::RailGroupKind::Subagents => {
+                    self.rail_subagent_group.scroll = scroll
+                }
+                super::super::rail::activity::RailGroupKind::BackgroundTasks => {
+                    self.rail_task_group.scroll = scroll
+                }
+            }
+        }
         #[cfg(test)]
         {
             self.draw_count = self.draw_count.saturating_add(1);

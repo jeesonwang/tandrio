@@ -2636,7 +2636,9 @@ async fn subagent_transcript_replays_file() {
     let closed = buffer_text(&v);
     assert!(!closed.contains("No transcript"), "{closed}");
     assert_ne!(selected_subagent(&v), Some("/root/bb22"));
-    assert!(closed.contains("“Inspect auth middleware”"), "{closed}");
+    assert!(closed.contains("◆ Subagent  completed"), "{closed}");
+    assert!(closed.contains("“Inspect auth middlew"), "{closed}");
+    assert!(closed.contains("Subagents 2"), "{closed}");
     handle.shutdown().await.expect("shutdown");
 }
 

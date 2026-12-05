@@ -1088,6 +1088,7 @@ pub(crate) fn apply_replaced_session_to_view(
     view.set_permission_ask(None);
     view.set_subagents(&[]);
     view.set_running_tasks(&[]);
+    view.bind_rail_tasks("", 0);
     let _ = view.overlay(OverlayCommand::CloseAll);
     view.clear_todos();
     view.replace_items(items);

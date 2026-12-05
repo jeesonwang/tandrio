@@ -1,14 +1,20 @@
-use chrono::{DateTime, Utc};
+pub(crate) mod activity;
+
 use tools::{
-    sanitize_display_text, AgentSnapshot, AgentStatus, ChangesAvailability, FileChangeSnapshot,
+    sanitize_display_text, AgentSnapshot, ChangesAvailability, FileChangeSnapshot,
     FileChangeStatus, RunningTaskSnapshot, SessionChangesSnapshot, TodoItem,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::extensions_ui::truncate_ellipsis;
-use crate::tui::render::tool_label;
 use crate::tui::todo_list::todo_list_rows;
+use crate::ui::{RailTaskLoadState, RailTaskSnapshot};
+use activity::{
+    background_task_rows, subagent_rows, RailActivityRow, RailFilter, RailGroupKind,
+    RailGroupState, RailItemState,
+};
+use ratatui::layout::Rect;
 
 pub(crate) const RAIL_CONTENT_COLS: usize = 27;
 
@@ -33,11 +39,128 @@ pub(crate) enum RailTodoMode {
     LeftStack,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RailControl {
+    ToggleGroup(RailGroupKind),
+    ToggleFilter(RailGroupKind),
+}
+
+/// One logical group and its final, content-relative layout. Rows are never clipped
+/// to the viewport: only `visible` selects which rows will be painted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RailActivityGroupPlan {
+    pub(crate) kind: RailGroupKind,
+    pub(crate) total: Option<usize>,
+    pub(crate) filter: RailFilter,
+    pub(crate) expanded: bool,
+    pub(crate) rows: Vec<RailActivityRow>,
+    pub(crate) visible: std::ops::Range<usize>,
+    pub(crate) status: Option<&'static str>,
+    pub(crate) title: Rect,
+    /// Refresh status is pinned outside the independently scrollable row viewport.
+    pub(crate) status_area: Rect,
+    pub(crate) list: Rect,
+    pub(crate) link: Rect,
+}
+
+#[derive(Clone, Copy)]
+enum ActivityMinimum {
+    List,
+    Controls,
+}
+
+impl RailActivityGroupPlan {
+    fn new(
+        kind: RailGroupKind,
+        rows: Vec<RailActivityRow>,
+        total: Option<usize>,
+        state: &RailGroupState,
+        status: Option<&'static str>,
+    ) -> Option<Self> {
+        if total == Some(0) && status.is_none() {
+            return None;
+        }
+        let active = rows.iter().any(RailActivityRow::is_active);
+        let expanded = state.expanded(active || total.is_none());
+        let rows = rows
+            .into_iter()
+            .filter(|r| state.filter == RailFilter::All || r.is_active())
+            .collect();
+        Some(Self {
+            kind,
+            total,
+            filter: state.filter,
+            expanded,
+            rows,
+            visible: state.scroll..state.scroll,
+            status,
+            title: Rect::default(),
+            status_area: Rect::default(),
+            list: Rect::default(),
+            link: Rect::default(),
+        })
+    }
+
+    fn body_rows(&self) -> usize {
+        if self.status.is_some() {
+            self.rows.len()
+        } else {
+            self.rows.len().max(1)
+        }
+    }
+
+    fn minimum_rows(&self, minimum: ActivityMinimum) -> usize {
+        match (self.expanded, minimum) {
+            (true, ActivityMinimum::List) => {
+                2 + usize::from(self.status.is_some()) + usize::from(self.body_rows() > 0)
+            }
+            (true, ActivityMinimum::Controls) => 2 + usize::from(self.status.is_some()),
+            _ => 1,
+        }
+    }
+
+    fn desired_rows(&self) -> usize {
+        if self.expanded {
+            self.body_rows()
+                .saturating_add(2 + usize::from(self.status.is_some()))
+        } else {
+            1
+        }
+    }
+
+    fn place(&mut self, y: u16, height: usize) {
+        self.title = Rect::new(0, y, RAIL_CONTENT_COLS as u16, 1);
+        if self.expanded {
+            let status_rows = u16::from(self.status.is_some());
+            self.status_area = Rect::new(0, y + 1, RAIL_CONTENT_COLS as u16, status_rows);
+            let viewport = height.saturating_sub(2 + status_rows as usize) as u16;
+            self.list = Rect::new(0, y + 1 + status_rows, RAIL_CONTENT_COLS as u16, viewport);
+            self.link = Rect::new(
+                0,
+                y + 1 + status_rows + viewport,
+                RAIL_CONTENT_COLS as u16,
+                1,
+            );
+            let start = self
+                .visible
+                .start
+                .min(self.body_rows().saturating_sub(viewport as usize));
+            self.visible = start..(start + viewport as usize).min(self.body_rows());
+        } else {
+            self.visible = 0..0;
+        }
+    }
+
+    pub(crate) fn height(&self) -> usize {
+        1 + self.status_area.height as usize + self.list.height as usize + self.link.height as usize
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RailBlock {
-    Subagents(Vec<String>),
+    Subagents(RailActivityGroupPlan),
     Changes(Vec<String>),
-    Running(Vec<String>),
+    Running(RailActivityGroupPlan),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,44 +170,46 @@ pub(crate) struct RailFrame {
     pub blocks: Vec<RailBlock>,
     pub separate_blocks: bool,
     pub todo_rows: u16,
+    pub todo_area: Rect,
 }
 
 pub(crate) struct RailInput<'a> {
-    pub now: DateTime<Utc>,
     pub height: u16,
     pub todo_hidden: bool,
     pub subagents: &'a [AgentSnapshot],
     pub todos: &'a [TodoItem],
     pub changes: &'a SessionChangesSnapshot,
     pub running: &'a [RunningTaskSnapshot],
+    pub subagent_group: &'a RailGroupState,
+    pub task_group: &'a RailGroupState,
+    pub task_snapshot: Option<&'a RailTaskSnapshot>,
 }
 
 impl RailFrame {
+    pub(crate) fn activity_groups(&self) -> impl Iterator<Item = &RailActivityGroupPlan> {
+        self.blocks.iter().filter_map(|block| match block {
+            RailBlock::Subagents(plan) | RailBlock::Running(plan) => Some(plan),
+            RailBlock::Changes(_) => None,
+        })
+    }
+
     pub(crate) fn occupied_rows(&self) -> usize {
         if self.closed {
             return 0;
         }
-        let mut pieces = 0usize;
-        let mut rows = 0usize;
+        let mut rows = self.todo_rows as usize;
         for block in &self.blocks {
-            let len = match block {
-                RailBlock::Subagents(lines)
-                | RailBlock::Changes(lines)
-                | RailBlock::Running(lines) => lines.len(),
+            rows += match block {
+                RailBlock::Subagents(plan) | RailBlock::Running(plan) => plan.height(),
+                RailBlock::Changes(lines) => lines.len(),
             };
-            if len > 0 {
-                pieces += 1;
-                rows += len;
-            }
         }
-        if self.todo_rows > 0 {
-            pieces += 1;
-            rows += usize::from(self.todo_rows);
+        let pieces = self.blocks.len() + usize::from(self.todo_rows > 0);
+        rows + if self.separate_blocks {
+            pieces.saturating_sub(1)
+        } else {
+            0
         }
-        if self.separate_blocks && pieces > 1 {
-            rows += pieces - 1;
-        }
-        rows
     }
 }
 
@@ -96,86 +221,187 @@ enum ChangesKind {
     Summary,
 }
 
-struct RailContent<'a> {
-    subagents: &'a Option<Vec<String>>,
-    running: &'a Option<Vec<String>>,
-    changes: &'a SessionChangesSnapshot,
-    changes_body: &'a [String],
-    card_rows: u16,
-}
-
-struct RailLayout {
-    changes_kind: ChangesKind,
-    todo_card: bool,
-    drop_running: bool,
-    blanks: bool,
-}
-
 pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
-    let subagents = subagent_lines(input.subagents, input.now);
-    let running = running_lines(input.running);
+    let agents = subagent_rows(input.subagents);
+    let total_agents = agents.len();
+    let mut subagents = RailActivityGroupPlan::new(
+        RailGroupKind::Subagents,
+        agents,
+        Some(total_agents),
+        input.subagent_group,
+        None,
+    );
+    let records = input.task_snapshot.and_then(|s| s.records.as_deref());
+    let mut tasks = records.map(background_task_rows).unwrap_or_default();
+    let status = input.task_snapshot.and_then(|s| match s.state {
+        RailTaskLoadState::Loading => Some("Loading"),
+        RailTaskLoadState::Failed => Some("Tasks unavailable"),
+        RailTaskLoadState::Ready => None,
+    });
+    // A retained cache is not a current census while a query is loading or failed.
+    // Keep its known identities, supplement newly observed lightweight activity,
+    // and withhold its old total rather than presenting it as authoritative.
+    if records.is_none() || status.is_some() {
+        for task in input.running {
+            if let Err(index) = tasks.binary_search_by(|row| row.key.cmp(&task.id)) {
+                let label = clean_inline(&task.command);
+                tasks.insert(
+                    index,
+                    RailActivityRow {
+                        key: task.id.clone(),
+                        label: if label.is_empty() {
+                            "Background task".into()
+                        } else {
+                            label
+                        },
+                        state: RailItemState::Running,
+                    },
+                );
+            }
+        }
+    }
+    let total = if status.is_none() {
+        records.map(|_| tasks.len())
+    } else {
+        None
+    };
+    let mut running = if input.task_snapshot.is_some() || !tasks.is_empty() {
+        RailActivityGroupPlan::new(
+            RailGroupKind::BackgroundTasks,
+            tasks,
+            total,
+            input.task_group,
+            status,
+        )
+    } else {
+        None
+    };
+    let mut agent_height = subagents
+        .as_ref()
+        .map_or(0, RailActivityGroupPlan::desired_rows);
+    let mut task_height = running
+        .as_ref()
+        .map_or(0, RailActivityGroupPlan::desired_rows);
     let changes_body = changes_body(input.changes);
-    let changes_kind = initial_changes_kind(input.changes);
-    let changes_status_only = input.changes.availability == ChangesAvailability::Unavailable
+    let mut changes_kind = initial_changes_kind(input.changes);
+    let status_only = input.changes.availability == ChangesAvailability::Unavailable
         && input.changes.files.is_empty();
     let card_rows = todo_list_rows(input.todos);
-    let wants_todo = card_rows > 0;
-    let content = RailContent {
-        subagents: &subagents,
-        running: &running,
-        changes: input.changes,
-        changes_body: &changes_body,
-        card_rows,
-    };
-    let mut layout = RailLayout {
-        changes_kind,
-        todo_card: wants_todo && !input.todo_hidden,
-        drop_running: false,
-        blanks: true,
-    };
-    let budget = usize::from(input.height);
-
+    let mut todo_card = card_rows > 0 && !input.todo_hidden;
+    let mut blanks = true;
+    let mut activity_minimum = ActivityMinimum::List;
     loop {
-        // Missing history may annotate a live rail, but must not open one.
-        if changes_status_only
-            && !wants_todo
-            && subagents.is_none()
-            && (layout.drop_running || running.is_none())
-        {
+        if status_only && card_rows == 0 && subagents.is_none() && running.is_none() {
             return closed_frame(false);
         }
-        let frame = assemble(&content, &layout);
-        if frame.blocks.is_empty() && frame.todo_rows == 0 {
-            return closed_frame(wants_todo);
+        let changes = changes_lines_for(input.changes, &changes_body, changes_kind);
+        let todo_rows = if card_rows == 0 {
+            0
+        } else if todo_card {
+            card_rows
+        } else {
+            1
+        };
+        let pieces = usize::from(subagents.is_some())
+            + usize::from(running.is_some())
+            + usize::from(changes.is_some())
+            + usize::from(todo_rows > 0);
+        let occupied = agent_height
+            .saturating_add(task_height)
+            .saturating_add(changes.as_ref().map_or(0, Vec::len))
+            .saturating_add(todo_rows as usize)
+            .saturating_add(if blanks { pieces.saturating_sub(1) } else { 0 });
+        if pieces == 0 {
+            return closed_frame(card_rows > 0);
         }
-        if frame.occupied_rows() <= budget {
-            return frame;
+        if occupied <= input.height as usize {
+            let mut blocks = Vec::with_capacity(3);
+            let mut y = 0u16;
+            let gap = u16::from(blanks);
+            if let Some(mut plan) = subagents.take() {
+                plan.place(y, agent_height);
+                y = y.saturating_add(agent_height as u16).saturating_add(gap);
+                blocks.push(RailBlock::Subagents(plan));
+            }
+            let todo_area = if todo_rows > 0 {
+                let rect = Rect::new(0, y, RAIL_CONTENT_COLS as u16, todo_rows);
+                y = y.saturating_add(todo_rows).saturating_add(gap);
+                rect
+            } else {
+                Rect::default()
+            };
+            if let Some(lines) = changes {
+                y = y.saturating_add(lines.len() as u16).saturating_add(gap);
+                blocks.push(RailBlock::Changes(lines));
+            }
+            if let Some(mut plan) = running.take() {
+                plan.place(y, task_height);
+                blocks.push(RailBlock::Running(plan));
+            }
+            return RailFrame {
+                closed: false,
+                todo: if card_rows == 0 {
+                    RailTodoMode::Absent
+                } else if todo_card {
+                    RailTodoMode::Card
+                } else {
+                    RailTodoMode::Summary
+                },
+                blocks,
+                separate_blocks: blanks && pieces > 1,
+                todo_rows,
+                todo_area,
+            };
         }
-        if layout.blanks {
-            layout.blanks = false;
-            continue;
+        let agent_min = subagents
+            .as_ref()
+            .map_or(0, |plan| plan.minimum_rows(activity_minimum));
+        let task_min = running
+            .as_ref()
+            .map_or(0, |plan| plan.minimum_rows(activity_minimum));
+        let excess = occupied.saturating_sub(input.height as usize);
+        let agent_slack = agent_height.saturating_sub(agent_min);
+        let task_slack = task_height.saturating_sub(task_min);
+        if agent_slack > 0 || task_slack > 0 {
+            // When only one list row fits, prefer actual items, then the All view
+            // the user opened, then the group reporting a refresh status.
+            let priority = |group: &RailActivityGroupPlan| {
+                (
+                    !group.rows.is_empty(),
+                    group.filter == RailFilter::All,
+                    group.status.is_some(),
+                )
+            };
+            let shrink_agents = match activity_minimum {
+                ActivityMinimum::List => agent_slack >= task_slack,
+                ActivityMinimum::Controls => {
+                    agent_slack > 0
+                        && (task_slack == 0
+                            || subagents.as_ref().map(priority) <= running.as_ref().map(priority))
+                }
+            };
+            if shrink_agents {
+                agent_height -= excess.min(agent_slack);
+            } else {
+                task_height -= excess.min(task_slack);
+            }
+        } else if blanks {
+            blanks = false;
+        } else if changes_kind == ChangesKind::Full {
+            changes_kind = ChangesKind::Summary;
+        } else if changes_kind != ChangesKind::Absent {
+            changes_kind = ChangesKind::Absent;
+        } else if todo_card {
+            todo_card = false;
+        } else if matches!(activity_minimum, ActivityMinimum::List)
+            && running
+                .as_ref()
+                .is_some_and(|plan| subagents.is_some() || plan.status.is_some())
+        {
+            activity_minimum = ActivityMinimum::Controls;
+        } else {
+            return closed_frame(card_rows > 0);
         }
-        if changes_status_only && layout.changes_kind != ChangesKind::Absent {
-            layout.changes_kind = ChangesKind::Absent;
-            continue;
-        }
-        if running.is_some() && !layout.drop_running {
-            layout.drop_running = true;
-            continue;
-        }
-        if layout.changes_kind == ChangesKind::Full {
-            layout.changes_kind = ChangesKind::Summary;
-            continue;
-        }
-        if layout.changes_kind != ChangesKind::Absent {
-            layout.changes_kind = ChangesKind::Absent;
-            continue;
-        }
-        if layout.todo_card {
-            layout.todo_card = false;
-            continue;
-        }
-        return closed_frame(wants_todo);
     }
 }
 
@@ -190,166 +416,8 @@ fn closed_frame(wants_todo: bool) -> RailFrame {
         blocks: Vec::new(),
         separate_blocks: false,
         todo_rows: 0,
+        todo_area: Rect::default(),
     }
-}
-
-fn assemble(content: &RailContent<'_>, layout: &RailLayout) -> RailFrame {
-    let mut blocks = Vec::new();
-    if let Some(lines) = content.subagents {
-        blocks.push(RailBlock::Subagents(lines.clone()));
-    }
-    let (todo, todo_rows) = if content.card_rows == 0 {
-        (RailTodoMode::Absent, 0)
-    } else if layout.todo_card {
-        (RailTodoMode::Card, content.card_rows)
-    } else {
-        (RailTodoMode::Summary, 1)
-    };
-    if let Some(lines) =
-        changes_lines_for(content.changes, content.changes_body, layout.changes_kind)
-    {
-        blocks.push(RailBlock::Changes(lines));
-    }
-    if !layout.drop_running {
-        if let Some(lines) = content.running {
-            blocks.push(RailBlock::Running(lines.clone()));
-        }
-    }
-    let pieces = blocks.len() + usize::from(todo_rows > 0);
-    RailFrame {
-        closed: false,
-        todo,
-        blocks,
-        separate_blocks: layout.blanks && pieces > 1,
-        todo_rows,
-    }
-}
-
-fn subagent_lines(snaps: &[AgentSnapshot], now: DateTime<Utc>) -> Option<Vec<String>> {
-    let mut alive: Vec<&AgentSnapshot> = snaps
-        .iter()
-        .filter(|snap| {
-            snap.canonical_path != "/root"
-                && matches!(snap.status, AgentStatus::PendingInit | AgentStatus::Running)
-        })
-        .collect();
-    if alive.is_empty() {
-        return None;
-    }
-    alive.sort_by(|a, b| {
-        a.canonical_path
-            .split('/')
-            .cmp(b.canonical_path.split('/'))
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-    let mut lines = vec![clip(&format!("Subagents {}", alive.len()))];
-    for snap in alive {
-        if let Some(task) = snap.task_line.as_deref() {
-            let task = clean_inline(task);
-            if !task.is_empty() {
-                lines.push(clip(&task));
-            }
-        }
-        let status = match elapsed_text(snap.segment_started_at.as_deref(), now) {
-            Some(elapsed) => format!("running \u{00b7} {elapsed}"),
-            None => "running".to_string(),
-        };
-        lines.push(clip(&status));
-        if let Some(action) = action_line(snap) {
-            if !action.is_empty() {
-                lines.push(clip(&action));
-            }
-        }
-    }
-    Some(lines)
-}
-
-fn action_line(snap: &AgentSnapshot) -> Option<String> {
-    if let Some(name) = snap.activity_name.as_deref() {
-        if !name.is_empty() {
-            if let Some(summary) = snap.activity_summary.as_deref() {
-                let summary = clean_inline(summary);
-                let label = clean_inline(tool_label(name));
-                if !label.is_empty() && !summary.is_empty() {
-                    return Some(format!("{label} {summary}"));
-                }
-                if !label.is_empty() {
-                    return Some(label);
-                }
-                if !summary.is_empty() {
-                    return Some(summary);
-                }
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn subagent_clock_signature(
-    snaps: &[AgentSnapshot],
-    now: DateTime<Utc>,
-) -> Option<String> {
-    let mut key = String::new();
-    let mut live = false;
-    for snap in snaps {
-        if snap.canonical_path == "/root"
-            || !matches!(snap.status, AgentStatus::PendingInit | AgentStatus::Running)
-        {
-            continue;
-        }
-        live = true;
-        key.push('\n');
-        match elapsed_text(snap.segment_started_at.as_deref(), now) {
-            Some(elapsed) => key.push_str(&elapsed),
-            None => key.push('-'),
-        }
-    }
-    if live {
-        Some(key)
-    } else {
-        None
-    }
-}
-
-fn elapsed_text(started: Option<&str>, now: DateTime<Utc>) -> Option<String> {
-    let started = started?;
-    let parsed = DateTime::parse_from_rfc3339(started).ok()?;
-    let started = parsed.with_timezone(&Utc);
-    if started > now {
-        return Some("0s".to_string());
-    }
-    let secs = (now - started).num_seconds();
-    if secs < 0 {
-        return Some("0s".to_string());
-    }
-    Some(format_elapsed(secs as u64))
-}
-
-fn format_elapsed(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3_600 {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h{:02}m", secs / 3_600, (secs % 3_600) / 60)
-    }
-}
-
-fn running_lines(tasks: &[RunningTaskSnapshot]) -> Option<Vec<String>> {
-    if tasks.is_empty() {
-        return None;
-    }
-    let mut lines = vec![clip(&format!("Running {}", tasks.len()))];
-    for task in tasks {
-        let command = clean_inline(&task.command);
-        let line = if command.is_empty() {
-            "Run".to_string()
-        } else {
-            format!("Run {command}")
-        };
-        lines.push(clip(&line));
-    }
-    Some(lines)
 }
 
 fn initial_changes_kind(changes: &SessionChangesSnapshot) -> ChangesKind {
@@ -660,13 +728,15 @@ mod tests {
         running: &[RunningTaskSnapshot],
     ) -> RailFrame {
         let frame = plan_rail(&RailInput {
-            now: now(),
             height,
             todo_hidden,
             subagents,
             todos,
             changes,
             running,
+            subagent_group: &Default::default(),
+            task_group: &Default::default(),
+            task_snapshot: None,
         });
         assert_within_cols(&texts(&frame));
         frame
@@ -677,11 +747,41 @@ mod tests {
             .blocks
             .iter()
             .flat_map(|block| match block {
-                RailBlock::Subagents(lines)
-                | RailBlock::Changes(lines)
-                | RailBlock::Running(lines) => lines.clone(),
+                RailBlock::Subagents(plan) | RailBlock::Running(plan) => activity_texts(plan),
+                RailBlock::Changes(lines) => lines.clone(),
             })
             .collect()
+    }
+
+    fn activity_texts(plan: &super::RailActivityGroupPlan) -> Vec<String> {
+        let title = match plan.kind {
+            super::RailGroupKind::Subagents => "Subagents",
+            super::RailGroupKind::BackgroundTasks => "Background Tasks",
+        };
+        let mut lines = vec![format!(
+            "{}{}",
+            title,
+            plan.total.map(|n| format!(" {n}")).unwrap_or_default()
+        )];
+        for row in plan
+            .rows
+            .iter()
+            .skip(plan.visible.start)
+            .take(plan.visible.len())
+        {
+            lines.push(truncate_ellipsis(&row.label, RAIL_CONTENT_COLS - 2));
+        }
+        if plan.expanded {
+            lines.push(
+                if plan.filter == super::RailFilter::All {
+                    "See less"
+                } else {
+                    "See all"
+                }
+                .into(),
+            );
+        }
+        lines
     }
 
     fn changes_lines(frame: &RailFrame) -> Vec<String> {
@@ -700,7 +800,7 @@ mod tests {
             .blocks
             .iter()
             .find_map(|block| match block {
-                RailBlock::Running(lines) => Some(lines.clone()),
+                RailBlock::Running(plan) => Some(activity_texts(plan)),
                 _ => None,
             })
             .unwrap_or_default()
@@ -711,7 +811,7 @@ mod tests {
             .blocks
             .iter()
             .find_map(|block| match block {
-                RailBlock::Subagents(lines) => Some(lines.clone()),
+                RailBlock::Subagents(plan) => Some(activity_texts(plan)),
                 _ => None,
             })
             .unwrap_or_default()
@@ -796,7 +896,7 @@ mod tests {
         ];
         let changes = empty_changes();
         let frame = show(40, &subagents, &[], false, &changes, &[]);
-        let clipped = truncate_ellipsis(task, RAIL_CONTENT_COLS);
+        let clipped = truncate_ellipsis(task, RAIL_CONTENT_COLS - 2);
         assert_ne!(clipped, task);
         assert!(clipped.contains('\u{2026}'));
         assert!(!frame.closed);
@@ -804,14 +904,12 @@ mod tests {
         assert_eq!(
             subagent_lines(&frame),
             vec![
-                "Subagents 4".to_string(),
+                "Subagents 5".to_string(),
                 clipped,
-                "running \u{00b7} 6m47s".to_string(),
-                "Read session.rs".to_string(),
                 "beta task".to_string(),
-                "running".to_string(),
-                "running".to_string(),
-                "running".to_string(),
+                "queued-1".to_string(),
+                "quiet-1".to_string(),
+                "See all".to_string(),
             ]
         );
         let flat = texts(&frame).join("\n");
@@ -825,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn rail_elapsed_formats_whole_seconds() {
+    fn rail_compact_elapsed_metadata_does_not_add_rows() {
         let cases = [
             (Some(at_offset(0)), "running \u{00b7} 0s"),
             (Some(at_offset(-59)), "running \u{00b7} 59s"),
@@ -855,7 +953,8 @@ mod tests {
         let changes = empty_changes();
         let frame = show(30, &subagents, &[], false, &changes, &[]);
         let mut expected = vec![format!("Subagents {}", cases.len())];
-        expected.extend(cases.iter().map(|(_, label)| (*label).to_string()));
+        expected.extend((0..cases.len()).map(|i| format!("agent-{i}")));
+        expected.push("See all".into());
         assert_eq!(subagent_lines(&frame), expected);
         assert!(!texts(&frame).iter().any(|line| line.ends_with("\u{00b7} ")));
     }
@@ -1006,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn rail_fit_drops_running_before_the_todo_card() {
+    fn rail_fit_preserves_groups_before_todo_concessions() {
         let todos = vec![todo("ship the rail")];
         let running = vec![task("b-1", "cargo test")];
         let changes = changes(
@@ -1014,119 +1113,57 @@ mod tests {
             true,
             vec![file("only.rs", FileChangeStatus::Added, Some(3), Some(1))],
         );
-        let roomy = show(10, &[], &todos, false, &changes, &running);
-        assert!(!roomy.closed);
+        let roomy = show(12, &[], &todos, false, &changes, &running);
         assert_eq!(roomy.todo, RailTodoMode::Card);
         assert!(roomy.separate_blocks);
         assert!(has_running(&roomy));
         assert_eq!(changes_lines(&roomy).len(), 3);
-        assert_eq!(roomy.occupied_rows(), 10);
-
-        let tightened = show(8, &[], &todos, false, &changes, &running);
-        assert!(!tightened.closed);
-        assert_eq!(tightened.todo, RailTodoMode::Card);
-        assert!(!tightened.separate_blocks);
-        assert!(has_running(&tightened));
-        assert_eq!(changes_lines(&tightened).len(), 3);
-        assert_eq!(tightened.occupied_rows(), 8);
-
-        let dropped = show(6, &[], &todos, false, &changes, &running);
-        assert!(!dropped.closed);
-        assert_eq!(dropped.todo, RailTodoMode::Card);
-        assert!(!has_running(&dropped));
-        assert_eq!(
-            changes_lines(&dropped),
-            vec![
-                "Changes 1 file".to_string(),
-                "+3 -1".to_string(),
-                "A only.rs +3 -1".to_string(),
-            ]
-        );
-        assert_eq!(dropped.occupied_rows(), 6);
-
-        let summarized = show(4, &[], &todos, false, &changes, &running);
-        assert!(!summarized.closed);
-        assert_eq!(summarized.todo, RailTodoMode::Card);
-        assert!(!has_running(&summarized));
-        assert_eq!(
-            changes_lines(&summarized),
-            vec!["Changes 1 file".to_string()]
-        );
-        assert_eq!(summarized.occupied_rows(), 4);
-
-        let card_only = show(3, &[], &todos, false, &changes, &running);
-        assert!(!card_only.closed);
-        assert_eq!(card_only.todo, RailTodoMode::Card);
-        assert!(card_only.blocks.is_empty());
-        assert_eq!(card_only.occupied_rows(), 3);
-
-        let blank = empty_changes();
-        let hidden = show(20, &[], &todos, true, &blank, &[]);
-        assert!(!hidden.closed);
+        let tight = show(6, &[], &todos, false, &changes, &running);
+        assert!(!tight.closed);
+        assert_eq!(tight.todo, RailTodoMode::Card);
+        assert!(has_running(&tight));
+        assert!(changes_lines(&tight).is_empty());
+        assert_eq!(tight.occupied_rows(), 6);
+        let summary = show(4, &[], &todos, false, &changes, &running);
+        assert_eq!(summary.todo, RailTodoMode::Summary);
+        assert!(has_running(&summary));
+        let hidden = show(20, &[], &todos, true, &empty_changes(), &[]);
         assert_eq!(hidden.todo, RailTodoMode::Summary);
         assert_eq!(hidden.todo_rows, 1);
         assert!(hidden.blocks.is_empty());
-
-        let shut = show(0, &[], &todos, true, &blank, &[]);
+        let shut = show(0, &[], &todos, true, &empty_changes(), &[]);
         assert!(shut.closed);
         assert_eq!(shut.todo, RailTodoMode::LeftStack);
-        assert!(shut.blocks.is_empty());
-        assert_eq!(shut.occupied_rows(), 0);
     }
 
     #[test]
-    fn rail_fit_closes_when_only_running_does_not_fit() {
+    fn rail_fit_bounds_activity_lists_instead_of_dropping_groups() {
         let changes = empty_changes();
-        let long = "cargo test --lib --offline -- rail_with_extra_padding";
         let running = vec![
             task("b-9", ""),
             task("b-1", "cargo test"),
-            task("b-2", long),
+            task(
+                "b-2",
+                "cargo test --lib --offline -- rail_with_extra_padding",
+            ),
         ];
-        let open = show(4, &[], &[], false, &changes, &running);
+        let open = show(5, &[], &[], false, &changes, &running);
         assert!(!open.closed);
-        assert_eq!(open.todo, RailTodoMode::Absent);
-        let clipped = truncate_ellipsis(&format!("Run {long}"), RAIL_CONTENT_COLS);
-        assert_eq!(
-            running_lines(&open),
-            vec![
-                "Running 3".to_string(),
-                "Run".to_string(),
-                "Run cargo test".to_string(),
-                clipped.clone(),
-            ]
-        );
-        let flat = texts(&open).join("\n");
-        assert!(!flat.contains("b-9"));
-        assert!(!flat.contains("b-1"));
-        assert!(!flat.contains("b-2"));
-        assert!(!flat.contains("b-3"));
-        assert!(!flat.contains("output-"));
-        assert!(!flat.contains("--check"));
-        assert!(clipped.contains('\u{2026}'));
-
-        let closed = show(3, &[], &[], false, &changes, &running);
-        assert!(closed.closed);
-        assert!(closed.blocks.is_empty());
-        assert_eq!(closed.todo, RailTodoMode::Absent);
-        assert_eq!(closed.occupied_rows(), 0);
-
-        let started = at_offset(-5);
+        assert_eq!(running_lines(&open).len(), 5);
+        let bounded = show(3, &[], &[], false, &changes, &running);
+        assert!(!bounded.closed);
+        assert_eq!(bounded.occupied_rows(), 3);
+        assert_eq!(bounded.activity_groups().next().unwrap().rows.len(), 3);
+        assert!(show(2, &[], &[], false, &changes, &running).closed);
         let tall = agent(
             "agent-tall",
             AgentStatus::Running,
             Some("Implement Task 5 residency and rewind"),
-            Some(&started),
+            Some(&at_offset(-5)),
             Some(("read_file", "session.rs")),
             None,
         );
-        let shut = show(3, &[tall], &[], false, &changes, &[]);
-        assert!(
-            shut.closed,
-            "a partial subagent row must not keep the rail open"
-        );
-        assert!(shut.blocks.is_empty());
-        assert_eq!(shut.occupied_rows(), 0);
+        assert!(!show(3, &[tall], &[], false, &changes, &[]).closed);
     }
 
     #[test]
@@ -1293,13 +1330,16 @@ mod tests {
             vec![
                 "Subagents 1".to_string(),
                 "alphabeta".to_string(),
-                "running".to_string(),
-                "custom tool sum".to_string(),
+                "See all".to_string(),
             ]
         );
         assert_eq!(
             running_lines(&frame),
-            vec!["Running 1".to_string(), "Run echo foobar".to_string()]
+            vec![
+                "Background Tasks".to_string(),
+                "echo foobar".to_string(),
+                "See all".to_string()
+            ]
         );
         let flat = texts(&frame).join("\n");
         assert!(!flat.contains('\t'));
@@ -1332,101 +1372,25 @@ mod tests {
             "A only.rs +3 -1".to_string(),
         ];
 
-        let roomy = show(14, &subagents, &todos, false, &changes, &running);
-        assert!(!roomy.closed);
+        for height in [7, 8, 10, 13, 15] {
+            let frame = show(height, &subagents, &todos, false, &changes, &running);
+            assert!(!frame.closed);
+            assert!(has_running(&frame));
+            assert!(!subagent_lines(&frame).is_empty());
+            assert!(frame.occupied_rows() <= height as usize);
+        }
+        let roomy = show(15, &subagents, &todos, false, &changes, &running);
         assert_eq!(roomy.todo, RailTodoMode::Card);
         assert!(roomy.separate_blocks);
-        assert_eq!(roomy.occupied_rows(), 14);
-        assert_eq!(
-            subagent_lines(&roomy),
-            vec![
-                "Subagents 1".to_string(),
-                "parent task".to_string(),
-                "running".to_string(),
-            ]
-        );
         assert_eq!(changes_lines(&roomy), full_changes);
-        assert_eq!(
-            running_lines(&roomy),
-            vec!["Running 1".to_string(), "Run cargo test".to_string()]
-        );
-
-        let blanks_only = show(13, &subagents, &todos, false, &changes, &running);
-        assert!(!blanks_only.closed);
-        assert_eq!(blanks_only.todo, RailTodoMode::Card);
-        assert!(!blanks_only.separate_blocks);
-        assert!(has_running(&blanks_only));
-        assert_eq!(changes_lines(&blanks_only), full_changes);
-        assert!(!subagent_lines(&blanks_only).is_empty());
-        assert_eq!(blanks_only.occupied_rows(), 11);
-
-        let dropped_running = show(10, &subagents, &todos, false, &changes, &running);
-        assert!(!dropped_running.closed);
-        assert_eq!(dropped_running.todo, RailTodoMode::Card);
-        assert!(!dropped_running.separate_blocks);
-        assert!(!has_running(&dropped_running));
-        assert_eq!(changes_lines(&dropped_running), full_changes);
-        assert_eq!(dropped_running.occupied_rows(), 9);
-
-        let summarized = show(8, &subagents, &todos, false, &changes, &running);
-        assert!(!summarized.closed);
-        assert_eq!(summarized.todo, RailTodoMode::Card);
-        assert!(!has_running(&summarized));
-        assert_eq!(
-            changes_lines(&summarized),
-            vec!["Changes 1 file".to_string()]
-        );
-        assert_eq!(summarized.occupied_rows(), 7);
-
-        let changes_gone = show(6, &subagents, &todos, false, &changes, &running);
-        assert!(!changes_gone.closed);
-        assert_eq!(changes_gone.todo, RailTodoMode::Card);
-        assert!(changes_lines(&changes_gone).is_empty());
-        assert!(!has_running(&changes_gone));
-        assert_eq!(changes_gone.occupied_rows(), 6);
-
-        let todo_summary = show(4, &subagents, &todos, false, &changes, &running);
-        assert!(!todo_summary.closed);
-        assert_eq!(todo_summary.todo, RailTodoMode::Summary);
-        assert_eq!(todo_summary.todo_rows, 1);
-        assert!(todo_summary.blocks.len() == 1);
-        assert!(!subagent_lines(&todo_summary).is_empty());
-        assert!(changes_lines(&todo_summary).is_empty());
-        assert!(!has_running(&todo_summary));
-        assert_eq!(todo_summary.occupied_rows(), 4);
-
         let shut = show(3, &subagents, &todos, false, &changes, &running);
         assert!(shut.closed);
         assert_eq!(shut.todo, RailTodoMode::LeftStack);
-        assert!(shut.blocks.is_empty());
-        assert_eq!(shut.occupied_rows(), 0);
-
-        let restored = show(14, &subagents, &todos, false, &changes, &running);
-        assert!(!restored.closed);
-        assert_eq!(restored.todo, RailTodoMode::Card);
-        assert!(restored.separate_blocks);
-        assert_eq!(restored.occupied_rows(), 14);
+        let restored = show(15, &subagents, &todos, false, &changes, &running);
         assert_eq!(changes_lines(&restored), full_changes);
-        assert!(has_running(&restored));
-        assert_eq!(running_lines(&restored).len(), 2);
+        assert_eq!(running_lines(&restored).len(), 3);
         assert_eq!(subagent_lines(&restored).len(), 3);
-
-        let preferred = show(14, &subagents, &todos, true, &changes, &running);
-        assert!(!preferred.closed);
+        let preferred = show(15, &subagents, &todos, true, &changes, &running);
         assert_eq!(preferred.todo, RailTodoMode::Summary);
-        assert_eq!(preferred.todo_rows, 1);
-        assert!(preferred.separate_blocks);
-        assert_eq!(changes_lines(&preferred), full_changes);
-        assert!(has_running(&preferred));
-        assert_eq!(preferred.occupied_rows(), 12);
-
-        let preferred_shut = show(3, &subagents, &todos, true, &changes, &running);
-        assert!(preferred_shut.closed);
-        assert_eq!(preferred_shut.todo, RailTodoMode::LeftStack);
-        let preferred_back = show(14, &subagents, &todos, true, &changes, &running);
-        assert_eq!(preferred_back.todo, RailTodoMode::Summary);
-        assert!(preferred_back.separate_blocks);
-        assert_eq!(changes_lines(&preferred_back), full_changes);
-        assert!(has_running(&preferred_back));
     }
 }
