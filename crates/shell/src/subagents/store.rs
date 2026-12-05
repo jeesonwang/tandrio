@@ -189,8 +189,17 @@ impl SubagentStore {
         for entry in entries {
             let entry = entry.map_err(|err| SubagentError::Persistence(err.to_string()))?;
             let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path)
-                .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && path.extension().is_some_and(|ext| ext == "tmp") =>
+                {
+                    // A writer can publish a staging file after read_dir has listed it.
+                    continue;
+                }
+                Err(err) => return Err(SubagentError::Persistence(err.to_string())),
+            };
             if meta.file_type().is_symlink() {
                 return Err(SubagentError::Persistence(format!(
                     "symlink found in subagents store: {}",
