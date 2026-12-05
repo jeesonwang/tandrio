@@ -17,9 +17,10 @@ use crate::extensions_ui::truncate_ellipsis;
 use super::activity::InteractionTarget;
 use super::activity_header::ActivityHeader;
 use super::markdown::parse_markdown_lines;
+use super::overlays::subagents::status_word;
 use super::text_selection::{SelectableLine, SelectionJoiner};
 use super::tool_display::{render_tool_body, RenderToolContext, ToolLogicalLine};
-use super::transcript::sanitize_user_visible;
+use super::transcript::{sanitize_user_visible, status_is_terminal};
 use super::wrap::{wrap_spans_with_options, WrapOptions};
 #[cfg(test)]
 use super::TranscriptModel;
@@ -1384,21 +1385,8 @@ fn subagent_status_text(
     status: tools::AgentStatus,
     elapsed: Option<std::time::Duration>,
 ) -> String {
-    let verb = match status {
-        tools::AgentStatus::PendingInit | tools::AgentStatus::Running => "running",
-        tools::AgentStatus::Completed => "completed",
-        tools::AgentStatus::Errored => "failed",
-        tools::AgentStatus::Shutdown => "shutdown",
-        tools::AgentStatus::Interrupted => "interrupted",
-    };
-    let terminal = matches!(
-        status,
-        tools::AgentStatus::Completed
-            | tools::AgentStatus::Errored
-            | tools::AgentStatus::Shutdown
-            | tools::AgentStatus::Interrupted
-    );
-    if terminal {
+    let verb = status_word(status);
+    if status_is_terminal(status) {
         if let Some(elapsed) = elapsed {
             return format!("{verb} in {}", format_thought(elapsed));
         }
@@ -1425,13 +1413,7 @@ fn subagent_delivery_text(
     status: tools::AgentStatus,
     follow_up: Option<tools::AgentMessageMode>,
 ) -> Option<&'static str> {
-    if matches!(
-        status,
-        tools::AgentStatus::Completed
-            | tools::AgentStatus::Errored
-            | tools::AgentStatus::Shutdown
-            | tools::AgentStatus::Interrupted
-    ) {
+    if status_is_terminal(status) {
         return None;
     }
     match follow_up {

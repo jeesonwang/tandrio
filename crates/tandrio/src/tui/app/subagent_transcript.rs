@@ -1188,7 +1188,7 @@ impl TuiView {
             .unwrap_or(tools::AgentStatus::Running);
         header_line(
             task,
-            status_word(status),
+            subagents_overlay::status_word(status),
             &view.agent_path,
             width,
             palette(self.theme).dim,
@@ -1947,16 +1947,6 @@ impl TuiView {
         self.subagent_view_stack
             .last()
             .is_some_and(|view| view.follow)
-    }
-}
-
-fn status_word(status: tools::AgentStatus) -> &'static str {
-    match status {
-        tools::AgentStatus::PendingInit | tools::AgentStatus::Running => "running",
-        tools::AgentStatus::Completed => "completed",
-        tools::AgentStatus::Errored => "failed",
-        tools::AgentStatus::Shutdown => "shutdown",
-        tools::AgentStatus::Interrupted => "interrupted",
     }
 }
 

@@ -932,7 +932,7 @@ fn subagent_row_replaces_the_tool_card() {
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     let row = row_text(&v, "Subagent");
-    assert!(row.contains("running"), "{row}");
+    assert!(row.contains("pending_init"), "{row}");
     assert!(!row.contains("Inspect auth middleware"), "{row}");
     assert!(
         !painted.contains("spawn_agent"),
@@ -956,7 +956,7 @@ fn subagent_row_replaces_the_tool_card() {
     let painted = buffer_text(&v);
     let row = row_text(&v, "Inspect auth middleware");
     assert!(row.contains("Subagent"), "{row}");
-    assert!(row.contains("running"), "{row}");
+    assert!(row.contains("pending_init"), "{row}");
     assert!(row.contains("“Inspect auth middleware”"), "{row}");
     assert!(!row.contains("then the session store"), "{row}");
     assert!(
@@ -1593,6 +1593,170 @@ fn subagent_row_list_adds_no_row() {
 const OPEN_AGENT: &str = "/root/aa11fd156033";
 const OPEN_AGENT_SID: &str = "22222222-2222-4222-8222-222222222222";
 
+#[test]
+fn live_subagent_steer_suffix_survives_activity_updates() {
+    let mut v = TuiView::headless_for_test(120, 24);
+    push_parent_row(&mut v);
+    let mut child = running_snapshot(AgentStatus::Running);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    let args = serde_json::json!({
+        "target": "aa11fd156033", "mode": "steer", "message": "Check logs too"
+    });
+    let summary = tools::history_summary(Path::new("."), "send_agent_message", &args)
+        .unwrap_or_else(|| "send_agent_message".into());
+    v.apply_event(&prepared("send-1", "send_agent_message", &summary));
+    v.apply_event(&finished(
+        "send-1",
+        "send_agent_message",
+        true,
+        r#"{"accepted":true,"message_id":"message-2"}"#,
+    ));
+    v.draw().expect("draw");
+    let row = row_text(&v, "Inspect auth middleware");
+    assert!(row.contains("· steer"), "{row}");
+    assert!(!buffer_has(&v, "Check logs too"));
+
+    child.activity_name = Some("read_file".into());
+    child.activity_summary = Some("logs.txt".into());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    v.draw().expect("draw");
+    let row = row_text(&v, "Inspect auth middleware");
+    assert!(row.contains("· Read logs.txt  · steer"), "{row}");
+
+    child.status = AgentStatus::Completed;
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    v.draw().expect("draw");
+    let row = row_text(&v, "Inspect auth middleware");
+    assert!(!row.contains("· steer"), "{row}");
+
+    child.status = AgentStatus::Running;
+    child.last_turn_id = Some("turn-2".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: child });
+    v.draw().expect("draw");
+    let row = row_text(&v, "Inspect auth middleware");
+    assert!(!row.contains("· steer"), "{row}");
+}
+
+#[test]
+fn live_subagent_queue_suffix_follows_the_next_turn() {
+    let mut v = TuiView::headless_for_test(120, 24);
+    push_parent_row(&mut v);
+    let mut child = running_snapshot(AgentStatus::Running);
+    child.segment_started_at = Some("2026-10-12T00:00:00.000Z".into());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    let args = serde_json::json!({
+        "target": OPEN_AGENT, "mode": "queue", "message": "Add regression tests"
+    });
+    let summary = tools::history_summary(Path::new("."), "send_agent_message", &args)
+        .unwrap_or_else(|| "send_agent_message".into());
+    v.apply_event(&prepared("send-1", "send_agent_message", &summary));
+    v.apply_event(&finished(
+        "send-1",
+        "send_agent_message",
+        true,
+        r#"{"accepted":true,"message_id":"message-2"}"#,
+    ));
+    v.draw().expect("draw");
+    let row = row_text(&v, "Inspect auth middleware");
+    assert!(row.contains("· queue"), "{row}");
+    assert!(!buffer_has(&v, "Add regression tests"));
+
+    child.status = AgentStatus::Completed;
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    v.draw().expect("draw");
+    let row = row_text(&v, "Inspect auth middleware");
+    assert!(!row.contains("· queue"), "{row}");
+
+    child.status = AgentStatus::Running;
+    child.task_line = Some("Add regression tests".into());
+    child.segment_started_at = Some("2026-10-12T00:01:00.000Z".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: child });
+    v.draw().expect("draw");
+    let row = row_text(&v, "Add regression tests");
+    assert!(row.contains("· queue"), "{row}");
+}
+
+#[test]
+fn live_subagent_idle_wake_keeps_suffix_across_the_start_snapshot() {
+    for mode in ["steer", "queue"] {
+        for snapshot_first in [false, true] {
+            let mut v = TuiView::headless_for_test(120, 24);
+            push_parent_row(&mut v);
+            let mut child = running_snapshot(AgentStatus::Completed);
+            child.segment_started_at = Some("2026-10-12T00:00:00.000Z".into());
+            v.apply_event(&SessionEvent::SubagentUpdated {
+                snapshot: child.clone(),
+            });
+            let args = serde_json::json!({
+                "target": OPEN_AGENT, "mode": mode, "message": "Check the follow-up"
+            });
+            v.apply_event(&prepared("send-1", "send_agent_message", &args.to_string()));
+            let receipt = finished(
+                "send-1",
+                "send_agent_message",
+                true,
+                r#"{"accepted":true,"message_id":"message-2"}"#,
+            );
+            if !snapshot_first {
+                v.apply_event(&receipt);
+                v.draw().expect("draw");
+                let row = row_text(&v, "Inspect auth middleware");
+                assert!(row.contains("completed in"), "{row}");
+                assert!(!row.contains(&format!("· {mode}")), "{row}");
+            }
+
+            child.status = AgentStatus::Running;
+            child.task_line = Some("Check the follow-up".into());
+            v.apply_event(&SessionEvent::SubagentUpdated {
+                snapshot: child.clone(),
+            });
+            if snapshot_first {
+                v.apply_event(&receipt);
+            }
+            child.segment_started_at = Some("2026-10-12T00:01:00.000Z".into());
+            v.apply_event(&SessionEvent::SubagentUpdated { snapshot: child });
+            v.draw().expect("draw");
+            let row = row_text(&v, "Check the follow-up");
+            assert!(row.contains(&format!("· {mode}")), "{row}");
+        }
+    }
+}
+
+#[test]
+fn subagent_row_and_transcript_header_show_v2_statuses() {
+    for (status, label) in [
+        (AgentStatus::PendingInit, "pending_init"),
+        (AgentStatus::Running, "running"),
+        (AgentStatus::Completed, "completed"),
+        (AgentStatus::Errored, "errored"),
+        (AgentStatus::Interrupted, "interrupted"),
+        (AgentStatus::Shutdown, "shutdown"),
+    ] {
+        let mut v = TuiView::headless_for_test(100, 24);
+        push_parent_row(&mut v);
+        v.apply_event(&SessionEvent::SubagentUpdated {
+            snapshot: running_snapshot(status),
+        });
+        v.draw().expect("draw");
+        let row = row_text(&v, "Inspect auth middleware");
+        assert!(row.contains(&format!("Subagent  {label}  ")), "{row}");
+
+        open_selected_row(&mut v, OPEN_AGENT);
+        let header = row_text(&v, "Inspect auth middleware");
+        assert!(header.contains(&format!("· {label} ")), "{header}");
+    }
+}
+
 fn running_snapshot(status: AgentStatus) -> AgentSnapshot {
     let mut child = snapshot(OPEN_AGENT, status);
     child.session_id = OPEN_AGENT_SID.into();
@@ -1690,7 +1854,7 @@ fn subagent_transcript_opens_and_returns() {
     v.draw().expect("draw");
     let parent = buffer_text(&v);
     assert!(parent.contains("Subagent"), "{parent}");
-    assert!(parent.contains("running"), "{parent}");
+    assert!(parent.contains("pending_init"), "{parent}");
     assert!(parent.contains("“Inspect auth middleware”"), "{parent}");
     assert!(!parent.contains("CHILD-BODY"), "{parent}");
     assert!(!parent.contains("CHILD-TASK"), "{parent}");
@@ -1702,10 +1866,10 @@ fn subagent_transcript_opens_and_returns() {
     assert_eq!(v.subagent_open_request(), None);
     let painted = buffer_text(&v);
     let header = row_text(&v, "Inspect auth middleware");
-    assert!(header.contains("· running"), "{header}");
+    assert!(header.contains("· pending_init"), "{header}");
     assert!(header.contains("fd156033"), "{header}");
     assert!(
-        header.find("running").unwrap() < header.find("fd156033").unwrap(),
+        header.find("pending_init").unwrap() < header.find("fd156033").unwrap(),
         "{header}"
     );
     assert!(!header.contains('“'), "{header}");
@@ -1779,7 +1943,7 @@ fn subagent_transcript_opens_and_returns() {
     assert!(v.overlays.agents.is_none());
     v.draw().expect("draw");
     let painted = buffer_text(&v);
-    assert!(painted.contains("· running"), "{painted}");
+    assert!(painted.contains("· pending_init"), "{painted}");
     assert!(painted.contains("SCROLL-TAIL"), "{painted}");
     assert!(!painted.contains("No subagents"), "{painted}");
 
@@ -2627,7 +2791,10 @@ async fn subagent_transcript_replays_file() {
     let missing_paint = buffer_text(&v);
     assert!(missing_paint.contains("No transcript"), "{missing_paint}");
     assert!(missing_paint.contains("Missing file"), "{missing_paint}");
-    assert!(missing_paint.contains("failed"), "{missing_paint}");
+    assert!(
+        missing_paint.contains("Missing file · errored"),
+        "{missing_paint}"
+    );
     assert!(!missing_paint.contains("FILE-REPLAY"), "{missing_paint}");
     assert!(!missing_paint.contains("not found"), "{missing_paint}");
     assert!(!missing_paint.contains(".jsonl"), "{missing_paint}");

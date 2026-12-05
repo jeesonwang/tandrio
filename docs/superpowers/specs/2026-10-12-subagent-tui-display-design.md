@@ -1,8 +1,10 @@
 # 子代理 TUI 显示
 
 - 日期：2026-10-12
-- 状态：已实施
+- 状态：V1 已实施。工具合同、状态词和 `/agents` 列表以 [MultiAgent V2 设计](2026-11-18-multiagent-v2-design.md) 第 3、5、8 节为准。
 - 范围：交互式 TUI 里父 scrollback 的子代理行、`/agents` 列表，以及按回车打开的子代理记录画面。
+
+本文保留 V1 设计记录。父 scrollback 单代理一行、独立等待行、子记录隔离和只读交互仍适用。现行 TUI 采用 V2 六种状态词和树形代理列表。任务引号跟随快照，运行中 `steer` 受理后可更新引号，`queue` 等到下一轮接手才更新。
 
 本说明只改人看到的画面。`spawn_subagent`、`send_subagent_message`、`wait_subagent`、`interrupt_subagent`、`list_subagents` 的参数、返回值和父转录里的 `SubagentNotice` 保持 `docs/superpowers/plans/2026-10-08-subagent.md` 的合同。headless 的 stderr 生命周期和 stdout 父最终文本不变。
 

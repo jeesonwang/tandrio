@@ -100,6 +100,7 @@ pub enum TranscriptEntry {
         segment_started_at: Option<String>,
         elapsed: Option<Duration>,
         follow_up: Option<tools::AgentMessageMode>,
+        next_follow_up: Option<tools::AgentMessageMode>,
     },
     SubagentWait {
         id: EntryId,
@@ -114,6 +115,8 @@ pub enum TranscriptEntry {
         agent_id: Option<String>,
         task_line: Option<String>,
         delivery: Option<tools::AgentMessageMode>,
+        target_started_at: Option<String>,
+        target_was_active: bool,
     },
 }
 
@@ -708,6 +711,10 @@ impl TranscriptModel {
             });
             return;
         }
+        let target = parsed
+            .agent_id
+            .as_deref()
+            .and_then(|id| self.subagent_snapshots.get(id));
         self.push_entry(TranscriptEntry::SubagentSlot {
             id,
             call_id: call_id.to_string(),
@@ -715,6 +722,8 @@ impl TranscriptModel {
             agent_id: parsed.agent_id,
             task_line: parsed.task_line,
             delivery: parsed.delivery,
+            target_started_at: target.and_then(|snapshot| snapshot.segment_started_at.clone()),
+            target_was_active: target.is_some_and(|snapshot| !status_is_terminal(snapshot.status)),
         });
     }
 
@@ -761,11 +770,55 @@ impl TranscriptModel {
             }
             SubagentToolKind::Send => {
                 if let Some(index) = index {
-                    self.entries.remove(index);
+                    self.finish_subagent_send(index);
                     self.bump_revision();
                 }
             }
             SubagentToolKind::Spawn => self.finish_spawn(index, call_id, preview, now),
+        }
+    }
+
+    fn finish_subagent_send(&mut self, index: usize) {
+        use tools::AgentMessageMode::{Queue, Steer};
+
+        let TranscriptEntry::SubagentSlot {
+            agent_id: Some(agent_id),
+            delivery: Some(mode @ (Steer | Queue)),
+            target_started_at,
+            target_was_active,
+            ..
+        } = self.entries.remove(index)
+        else {
+            return;
+        };
+        let Some(TranscriptEntry::SubagentRow {
+            status,
+            segment_started_at,
+            follow_up,
+            next_follow_up,
+            ..
+        }) = row_entry_mut(&mut self.entries, &agent_id)
+        else {
+            return;
+        };
+
+        let active = !status_is_terminal(*status);
+        if active {
+            *follow_up = Some(mode);
+        }
+        // The snapshot decides when a new turn starts and which task it shows.
+        // Keep a queued delivery through the current turn, or an idle wake
+        // until the first snapshot of its new turn arrives.
+        let awaiting_turn = if target_was_active {
+            mode == Queue
+        } else {
+            !active || segment_started_at.is_some()
+        };
+        if awaiting_turn
+            && *status != tools::AgentStatus::Shutdown
+            && target_started_at == *segment_started_at
+        {
+            *next_follow_up = Some(mode);
         }
     }
 
@@ -2305,7 +2358,7 @@ fn parse_subagent_status(value: Option<&serde_json::Value>) -> Option<tools::Age
     }
 }
 
-fn status_is_terminal(status: tools::AgentStatus) -> bool {
+pub(super) fn status_is_terminal(status: tools::AgentStatus) -> bool {
     matches!(
         status,
         tools::AgentStatus::Completed
@@ -2424,6 +2477,7 @@ fn subagent_row_entry(
         segment_started_at,
         elapsed,
         follow_up,
+        next_follow_up: None,
     }
 }
 
@@ -2468,6 +2522,7 @@ fn apply_snapshot_to_entry(
         segment_started_at,
         elapsed,
         follow_up,
+        next_follow_up,
         submission_id,
         ..
     } = entry
@@ -2475,6 +2530,24 @@ fn apply_snapshot_to_entry(
         return;
     };
     let started_changed = segment_started_at.as_deref() != snapshot.segment_started_at.as_deref();
+    let new_segment =
+        started_changed && segment_started_at.is_some() && snapshot.segment_started_at.is_some();
+    if !status_is_terminal(snapshot.status) {
+        if new_segment || status_is_terminal(*status) {
+            // A wake can publish Running before the child publishes its new
+            // segment start time. Keep the delivery until that update arrives.
+            *follow_up = if segment_started_at.is_some() && !started_changed {
+                *next_follow_up
+            } else {
+                next_follow_up.take()
+            };
+        }
+    } else {
+        *follow_up = None;
+        if new_segment || snapshot.status == tools::AgentStatus::Shutdown {
+            *next_follow_up = None;
+        }
+    }
     *status = snapshot.status;
     *task_line = snapshot
         .task_line
@@ -2483,7 +2556,6 @@ fn apply_snapshot_to_entry(
         .filter(|line| !line.is_empty());
     *activity_name = snapshot.activity_name.clone();
     *activity_summary = snapshot.activity_summary.clone();
-    *follow_up = None;
     if snapshot.last_turn_id.is_some() {
         *submission_id = snapshot.last_turn_id.clone();
     }

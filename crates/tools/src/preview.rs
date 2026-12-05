@@ -174,6 +174,11 @@ pub fn history_summary_with_home_and_mode(
         "bash" => Some(bash_summary(args)),
         "get_task_output" | "kill_task" => Some(task_id_summary(args)),
         "todo_write" => Some("todos".to_string()),
+        "send_agent_message" => {
+            let target = args.get("target")?.as_str()?;
+            let mode = args.get("mode")?.as_str()?;
+            Some(serde_json::json!({ "target": target, "mode": mode }).to_string())
+        }
         _ => None,
     }
 }
