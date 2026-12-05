@@ -647,8 +647,14 @@ async fn v2_background_output_keeps_its_original_source_after_another_turn() {
 
 async fn background_output_releases_content(start_next_turn: bool) {
     // The real command cannot emit until the test observes the desired idle
-    // boundary; this also avoids treating a slow machine as a protocol error.
-    let command = "while [ ! -f acp-background-release ]; do sleep 0.02; done; printf '%4096s' '' | tr ' ' 'Q'";
+    // boundary. Keep it running after emitting so the assertions isolate
+    // background output from the separate completion-triggered wake. Session
+    // close owns cleanup of the running task.
+    let command = concat!(
+        "while [ ! -f acp-background-release ]; do sleep 0.02; done; ",
+        "printf '%4096s' '' | tr ' ' 'Q'; ",
+        "while [ ! -f acp-background-finish ]; do sleep 0.02; done"
+    );
     let (mut gateway, scripts) = start(Scripts::new(vec![vec![
         finish(
             vec![],

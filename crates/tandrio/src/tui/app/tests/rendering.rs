@@ -717,7 +717,7 @@ fn compacting_status_keeps_context_and_stop_hint() {
 #[test]
 fn clearing_status_reuses_writing_color_and_omits_stop() {
     let mut v = TuiView::headless_for_test(80, 12);
-    v.set_ui_operation(Some(UiOperation::ClearingSession));
+    v.set_ui_operation(Some(UiOperation::Clearing));
     v.tick(Instant::now());
     let (status_y, status) = row_above_input(&v);
     assert!(status.contains("Clearing session…"), "{status:?}");

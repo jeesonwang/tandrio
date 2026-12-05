@@ -10931,7 +10931,7 @@ pub(super) mod tests {
                 remembered: Some(PermissionDecision::Allow),
                 auto,
             });
-            let (ctx, _chat, _rx) = turn_ctx_with_events(cwd.clone(), perm, empty_policy()).await;
+            let (ctx, chat, _rx) = turn_ctx_with_events(cwd.clone(), perm, empty_policy()).await;
 
             assert_eq!(
                 super::check_live_auto_or_explicit_permission(
@@ -10971,6 +10971,8 @@ pub(super) mod tests {
                 ),
                 super::LiveAutoCheck::ExplicitDenied(_)
             ));
+            // The next case reopens the same history file.
+            chat.shutdown_history().await.unwrap();
         }
 
         let deny_perm = Arc::new(RememberedMockPermission {
@@ -11031,7 +11033,7 @@ pub(super) mod tests {
 
         // 1. Untrusted (ClientTerminalBackend): always Exclusive even when host env is clean.
         {
-            let (ctx, _, _) = turn_ctx_with_backends(
+            let (ctx, chat, _) = turn_ctx_with_backends(
                 cwd.clone(),
                 Arc::clone(&perm),
                 None,
@@ -11050,13 +11052,14 @@ pub(super) mod tests {
             .await
             .unwrap();
             assert_eq!(got.0, super::MutationLockKey::Exclusive);
+            chat.shutdown_history().await.unwrap();
         }
 
         // 2. CleanIsolated (RemoteHelperBackend): ignores host BASH_ENV, but rejects same-value GIT_CONFIG_GLOBAL in remote exports.
         {
             let _host_bash_env = EnvVarGuard::set("BASH_ENV", "/tmp/host-bash-env");
             let _host_git_cfg = EnvVarGuard::set("GIT_CONFIG_GLOBAL", "/etc/shared-gitconfig");
-            let (ctx, _, _) = turn_ctx_with_backends(
+            let (ctx, chat, _) = turn_ctx_with_backends(
                 cwd.clone(),
                 Arc::clone(&perm),
                 None,
@@ -11094,6 +11097,7 @@ pub(super) mod tests {
             .await
             .unwrap();
             assert_eq!(got_git_cfg.0, super::MutationLockKey::Exclusive);
+            chat.shutdown_history().await.unwrap();
         }
 
         // 3. InheritsHostProcess: host BASH_ENV forces Exclusive.

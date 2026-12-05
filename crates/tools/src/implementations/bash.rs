@@ -882,8 +882,8 @@ fn announce_terminal(
     ctx: &ToolContext,
     handle: &Arc<dyn CommandHandle>,
 ) -> Result<(), Box<crate::BackendError>> {
-    if let (Some(observer), Some(id)) = (&ctx.terminal_observer, handle.terminal_label()) {
-        handle.attach_presentation(observer.created(&id)?);
+    if let Some(observer) = &ctx.terminal_observer {
+        handle.announce_terminal(observer.as_ref())?;
     }
     Ok(())
 }

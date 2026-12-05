@@ -2547,6 +2547,7 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
             text,
             skill_name,
         } => B::fields(&(prompt_id, text, skill_name), limit),
+        SessionEvent::BackgroundWakeStarted { turn_id, .. } => B::fields(turn_id, limit),
         SessionEvent::ToolCallPrepared {
             call_id,
             name,
@@ -2752,7 +2753,6 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
         | SessionEvent::Stopped { .. }
         | SessionEvent::TaskStarted { .. }
         | SessionEvent::TaskCompleted { .. }
-        | SessionEvent::BackgroundWakeStarted { .. }
         | SessionEvent::ForegroundBashSpawned { .. }
         | SessionEvent::ForegroundBashCleared { .. } => 0,
     };
@@ -2798,6 +2798,7 @@ fn event_shape_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> 
         SessionEvent::PromptStarted { .. } => {
             shape(MESSAGE_SHAPE).saturating_add(shape(IDLE_SHAPE))
         }
+        SessionEvent::BackgroundWakeStarted { .. } => shape(IDLE_SHAPE),
         SessionEvent::ToolCallPrepared { .. }
         | SessionEvent::ToolStarted { .. }
         | SessionEvent::ToolTerminalAvailable { .. }

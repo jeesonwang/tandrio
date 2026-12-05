@@ -574,7 +574,10 @@ pub fn render_deferred_tools_reminder(snapshot: &ToolSnapshot) -> String {
     if !builtin_tools.is_empty() {
         let mut header_written = false;
         for (idx, tool) in builtin_tools.iter().enumerate() {
-            let line = format!("\n{}", format_deferred_tool_line(&tool.name, &tool.summary));
+            let line = format!(
+                "\n{}",
+                format_deferred_tool_line(&tool.name, Some(&tool.summary))
+            );
             let header = if header_written {
                 ""
             } else {
@@ -609,7 +612,9 @@ pub fn render_deferred_tools_reminder(snapshot: &ToolSnapshot) -> String {
             if written_server != Some(server) {
                 pending.push_str(&format!("\n#### {}", escape_xml_text(server)));
             }
-            let line = format!("\n{}", format_deferred_tool_line(&tool.name, &tool.summary));
+            // MCP descriptions are available in tool_search results and stay searchable
+            // without putting a second copy in the stable catalog prefix.
+            let line = format!("\n{}", format_deferred_tool_line(&tool.name, None));
             if out.len() + pending.len() + line.len() <= budget {
                 out.push_str(&pending);
                 out.push_str(&line);
@@ -635,9 +640,12 @@ pub fn render_deferred_tools_reminder(snapshot: &ToolSnapshot) -> String {
     out
 }
 
-fn format_deferred_tool_line(name: &str, summary: &str) -> String {
+fn format_deferred_tool_line(name: &str, summary: Option<&str>) -> String {
     let quoted_name =
         escape_json_tag_chars(&serde_json::to_string(name).unwrap_or_else(|_| format!("{name:?}")));
+    let Some(summary) = summary else {
+        return format!("- {quoted_name}");
+    };
     let quoted_summary = escape_json_tag_chars(
         &serde_json::to_string(summary).unwrap_or_else(|_| format!("{summary:?}")),
     );

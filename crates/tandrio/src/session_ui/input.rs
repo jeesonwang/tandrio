@@ -272,7 +272,7 @@ impl SessionRuntime {
                     .then(|| self.handle.session_path());
                 request_session_replace(
                     SessionReplaceRequest {
-                        operation: UiOperation::LoadingSession,
+                        operation: UiOperation::Loading,
                         cwd: Some(self.handle.cwd()),
                         resume_path: Some(path),
                         abandon_path,

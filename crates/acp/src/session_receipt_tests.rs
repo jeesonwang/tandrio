@@ -567,6 +567,59 @@ impl V1OutputBarrierPending {
     }
 }
 
+#[tokio::test]
+async fn v1_background_wake_confirms_output_while_client_reserves_foreground() {
+    let call = protocol::ToolCall {
+        id: "wake-todo".into(),
+        name: "todo_write".into(),
+        arguments: r#"{"merge":false,"todos":[{"id":"1","content":"Record the completed task","status":"completed"}]}"#
+            .into(),
+    };
+    let mut first = protocol::ConversationResponse::assistant("", vec![call]);
+    first.stop_reason = Some(protocol::StopReason::ToolCalls);
+    let next_started = Arc::new(Notify::new());
+    let next_release = Arc::new(Notify::new());
+    let (sampler, _) = sampler::scripted_handle(vec![
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: first,
+        }]),
+        sampler::ScriptedResponse::Gated {
+            started: next_started.clone(),
+            release: next_release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("done", vec![]),
+            }],
+        },
+    ]);
+    let (_home, gateway, cell, driver, _client) = fixture_for_sampler(1, sampler).await;
+    let _driver_cleanup = AbortTaskOnDrop(Some(driver.abort_handle()));
+    // This is the window before client normalization installs its event holder.
+    let foreground = cell.try_begin().unwrap();
+    let tasks = cell.handle().tasks().unwrap();
+    let task_id = tasks.insert_test_task(
+        "echo wake",
+        Arc::new(Mutex::new("wake".into())),
+        tools::TaskStatus::Running,
+    );
+    tasks
+        .commit_terminal(
+            &task_id,
+            tools::TerminationReason::Exited(0),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), next_started.notified())
+        .await
+        .expect("wake tool output should permit another sample during client reservation");
+    next_release.notify_one();
+    drop(foreground);
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn v1_shell_sampling_waits_for_returned_prefix_write() {
     tokio::time::timeout(
@@ -7904,7 +7957,7 @@ async fn local_finish_follow_up(
     }
 }
 
-// Controlled SDK-owner destruction only; this is not a natural SDK abort path.
+// Explicitly drop the SDK task and verify the lifecycle-owned receipt survives.
 #[cfg(feature = "test-local-accepted")]
 #[tokio::test]
 async fn v1_local_accepted_sdk_task_drop_observes_real_owner() {
@@ -7949,8 +8002,6 @@ async fn v1_local_accepted_sdk_task_drop_observes_real_owner() {
     let (arrived_tx, arrived_rx) = oneshot::channel();
     let (resume_tx, resume_rx) = oneshot::channel();
     let (actor_exit_tx, actor_exit_rx) = oneshot::channel();
-    let (reply_probe, reply_written, release_reply_probe) = v1_detach_pause("local owner reply");
-    cell.inner.v1_detach_probes.lock().unwrap().reply = Some(reply_probe);
     let continued = Arc::new(AtomicBool::new(false));
     *cell.inner.v1_local_drop_spawn.lock().unwrap() = Some(LocalDropSpawn {
         wire_id: "s:local-owner-target".into(),
@@ -8024,20 +8075,15 @@ async fn v1_local_accepted_sdk_task_drop_observes_real_owner() {
         }
         deadline("sentinel-drop", sentinel_rx).await?.map_err(|_| "sentinel-closed".to_owned())?;
         require!(!continued.load(Ordering::SeqCst), "gate-continued-after-drop");
-        let receipt_remained_active =
-            gateway.lifecycle().local_receipt_snapshot(rpc) == Some((true, None, true));
+        require!(resume_tx.send(()).is_err(), "sdk-operation-still-owns-gate");
+        require!(gateway.lifecycle().local_receipt_snapshot(rpc) == Some((false, None, true)),
+            "dropped-operation-lost-unsubmitted-receipt");
         require!(!driver.is_finished() && cell.inner.links.outbox.control().termination().is_none(), "transport-ended-after-drop");
         let after = deadline("actor-after", cell.inner.handle.inspect_local_accepted()).await?
             .map_err(|_| "actor-after-failed".to_owned())?;
         require!(after.local_hold.as_deref() == Some(prompt_id.as_str()), "actor-hold-after");
         require!(after.active_turn == prompt_id && after.generation == before.generation, "actor-generation-after");
         require!(!after.running, "model-turn-running-after");
-
-        resume_tx.send(()).map_err(|_| "independent-owner-gate-closed".to_owned())?;
-        let ticket = deadline("original-response-written", reply_written).await?
-            .map_err(|_| "original-response-probe-closed".to_owned())?;
-        require!(gateway.control().ticket_flush(ticket).is_some(), "original-response-unflushed");
-        require!(receipt_remained_active, "receipt-not-retained-across-sdk-drop");
 
         async fn read_response(
             client: &mut (impl AsyncBufReadExt + Unpin),
@@ -8056,25 +8102,26 @@ async fn v1_local_accepted_sdk_task_drop_observes_real_owner() {
                 let frame: Value = serde_json::from_slice(&bytes).map_err(|_| "follow-json-failed".to_owned())?;
                 if frame["id"] == id { return Ok(frame); }
                 if frame["id"] == "local-owner-target" {
-                    return Err("duplicate-original-response".to_owned());
+                    return Err("dropped-original-response-was-written".to_owned());
                 }
             }
             Err("response-frame-count-exceeded".to_owned())
         }
-        let original = deadline("original-response", read_response(&mut client, "local-owner-target")).await??;
-        require!(original["result"]["stopReason"] == "end_turn", "original-response-not-end-turn");
-
         let follow = serde_json::json!({"jsonrpc":"2.0","id":"local-owner-followup","method":"session/prompt",
             "params":{"sessionId":cell.native_id(),"prompt":[{"type":"text","text":"/help"}]}});
         deadline("follow-write", client.get_mut().write_all(format!("{follow}\n").as_bytes())).await?
             .map_err(|_| "follow-write-failed".to_owned())?;
         let response = deadline("follow-response", read_response(&mut client, "local-owner-followup")).await??;
-        require!(response["result"]["stopReason"] == "end_turn", "immediate-followup-not-end-turn");
-        release_reply_probe.send(()).map_err(|_| "original-response-probe-release-closed".to_owned())?;
+        require!(response["error"]["message"] == "session already has an active prompt", "immediate-followup-not-rejected-as-busy");
+        require!(gateway.response_ticket("local-owner-target").is_none(), "dropped-original-response-was-admitted");
+        require!(gateway.lifecycle().local_receipt_snapshot(rpc) == Some((false, None, true)),
+            "followup-changed-retained-receipt");
         require!(!driver.is_finished() && cell.inner.links.outbox.control().termination().is_none(), "transport-ended-after-followup");
         let final_actor = deadline("actor-final", cell.inner.handle.inspect_local_accepted()).await?
             .map_err(|_| "actor-final-failed".to_owned())?;
-        require!(final_actor.local_hold.is_none() && !final_actor.running, "actor-not-released-after-followup");
+        require!(final_actor.local_hold.as_deref() == Some(prompt_id.as_str())
+            && final_actor.active_turn == prompt_id && final_actor.generation == before.generation
+            && !final_actor.running, "followup-changed-retained-actor-owner");
         require!(native_submissions.load(Ordering::SeqCst) == 0, "unexpected-native-submit-after");
         Ok(())
     }.await;
@@ -8676,10 +8723,6 @@ async fn session_resource_soft_timeout_is_unconfirmed_and_retries() {
     assert!(retained == 1, "unconfirmed resource was not retained");
 }
 
-// PRIVATE DRAFT: append in session_receipt_tests.rs together with the
-// identity-probe overlay. Uncompiled and unrun; independent review required.
-// This uses a controlled observer queue and fake terminal peer, not an IDE.
-
 #[cfg(feature = "test-local-accepted")]
 struct RaceGate {
     entered: tokio::sync::Notify,
@@ -8708,6 +8751,17 @@ impl RaceGate {
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         *open = true;
         self.wake.notify_all();
+    }
+
+    fn confirm(&self, terminal_id: &str) {
+        let (id, ack) = self
+            .admitted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("expected the observer's terminal receipt");
+        assert_eq!(id, terminal_id);
+        ack.confirm(tools::TerminalPresentationStatus::Written);
     }
 }
 
@@ -8784,15 +8838,19 @@ async fn bounded_gateway_bash_announce_release_overtake() {
     let actor = cell.handle().actor_exit_probe();
     let (actor_tx, actor_rx) = tokio::sync::oneshot::channel();
     let registry = gateway.lifecycle().registry();
+    // The fixture cleans up the terminal independently of the SessionCell,
+    // which is normally registered under the same connection and session key.
+    let terminal_registry =
+        crate::ResourceRegistry::new(cell.connection_id(), CancellationToken::new());
     let owner = crate::ResourceOwner::new(cell.connection_id(), session.clone());
     let gate = std::sync::Arc::new(RaceGate::new());
     let gate_guard = ReleaseRaceGate(gate.clone());
-    // The probe is armed only after this fixture has created its session.
+    let probe = crate::client_terminal::TestAnnounceProbe::new(session.clone());
+    let waiting_for_operations = Arc::clone(&probe.waiting_for_operations);
+    let waiting_for_presentation = Arc::clone(&probe.waiting_for_presentation);
     *crate::client_terminal::TEST_ANNOUNCE_PROBE
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(crate::client_terminal::TestAnnounceProbe::new(
-        session.clone(),
-    ));
+        .unwrap_or_else(|e| e.into_inner()) = Some(probe);
 
     // These handles remain in the supervisor, including if observation panics.
     let mut cleanup_task: Option<tokio::task::JoinHandle<crate::CleanupReport>> = None;
@@ -8805,7 +8863,7 @@ async fn bounded_gateway_bash_announce_release_overtake() {
             .remote()
             .with_timeout(Duration::from_secs(8))
             .with_peer(gateway.peer(), session.clone()),
-        registry.clone(),
+        terminal_registry.clone(),
     ));
 
     let observed = tokio::time::timeout(
@@ -8836,18 +8894,24 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                     turn_id: None,
                 })
                 .with_terminal_observer(gate.clone());
+            let cleanup_done = Arc::new(Notify::new());
+            let bash_done = Arc::new(Notify::new());
             cleanup_task = Some(tokio::spawn({
-                let registry = registry.clone();
+                let registry = Arc::clone(&terminal_registry);
                 let owner = owner.clone();
                 let gate = gate.clone();
+                let cleanup_done = Arc::clone(&cleanup_done);
                 async move {
                     gate.entered.notified().await;
-                    registry.cleanup(owner).await
+                    let report = registry.cleanup(owner).await;
+                    cleanup_done.notify_one();
+                    report
                 }
             }));
             cleanup_guard.0 = cleanup_task.as_ref().map(|h| h.abort_handle());
+            let bash_finished = Arc::clone(&bash_done);
             bash_task = Some(tokio::spawn(async move {
-                tool.run(
+                let result = tool.run(
                     &ctx,
                     tools::implementations::bash::BashArgs {
                         command: "true".into(),
@@ -8856,7 +8920,9 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                         block_until_ms: None,
                     },
                 )
-                .await
+                .await;
+                bash_finished.notify_one();
+                result
             }));
 
             bash_guard.0 = bash_task.as_ref().map(|h| h.abort_handle());
@@ -8866,28 +8932,51 @@ async fn bounded_gateway_bash_announce_release_overtake() {
             let mut creates = 0usize;
             let mut kills = 0usize;
             let mut releases = 0usize;
-            let mut waits = 0usize;
-            let mut outputs = 0usize;
-            let mut owner_seen = false;
-            let mut snapshot = 0usize;
+            let mut observer_return_allowed = false;
+            let mut receipt_confirmed = false;
+            let mut premature_release = None;
             let mut ids = std::collections::HashSet::new();
+            let mut bytes = Vec::new();
+            let completed = async {
+                cleanup_done.notified().await;
+                bash_done.notified().await;
+            };
+            tokio::pin!(completed);
             loop {
+                let mut reader = (&mut client).take((65_537 - bytes.len()) as u64);
+                let n = tokio::select! {
+                    biased;
+                    n = reader.read_until(b'\n', &mut bytes) => n.expect("fixture read failed"),
+                    _ = waiting_for_operations.notified(), if !observer_return_allowed => {
+                        assert_eq!((creates, kills, releases), (1, 1, 0));
+                        assert_eq!(terminal_registry.live_identities(), [owner.key()]);
+                        assert_eq!(backend.live_terminal_ids(), [TERM]);
+                        observer_return_allowed = true;
+                        gate.release();
+                        continue;
+                    }
+                    _ = waiting_for_presentation.notified(), if observer_return_allowed && !receipt_confirmed => {
+                        assert_eq!(releases, 0);
+                        assert_eq!(backend.live_terminal_ids(), [TERM]);
+                        gate.confirm(TERM);
+                        receipt_confirmed = true;
+                        continue;
+                    }
+                    _ = &mut completed, if releases != 0 => break,
+                };
                 count += 1;
                 assert!(count <= 128, "frame count");
-                let mut bytes = Vec::new();
-                let n = (&mut client)
-                    .take(65_537)
-                    .read_until(b'\n', &mut bytes)
-                    .await
-                    .unwrap_or_else(|_| panic!("fixture read failed"));
                 assert!(
-                    n > 0 && bytes.len() <= 65_536 && bytes.last() == Some(&b'\n'),
+                    (n > 0 || !bytes.is_empty())
+                        && bytes.len() <= 65_536
+                        && bytes.last() == Some(&b'\n'),
                     "frame size or EOF"
                 );
                 total = total.checked_add(bytes.len()).expect("bytes");
                 assert!(total <= 1024 * 1024, "frame total");
                 let frame: serde_json::Value = serde_json::from_slice(&bytes)
                     .unwrap_or_else(|_| panic!("fixture frame JSON failed"));
+                bytes.clear();
                 let Some(method) = frame["method"].as_str() else {
                     continue;
                 };
@@ -8926,43 +9015,26 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                             "fixture terminal mismatch"
                         );
                         assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
-                        assert!(!*gate.open.lock().unwrap_or_else(|e| e.into_inner()));
-                        assert!(
-                            gate.admitted
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .as_ref()
-                                .map(|v| v.0.as_str())
-                                == Some(TERM),
-                            "fixture observer terminal mismatch"
-                        );
                         assert_eq!(backend.creates(), 1);
-                        owner_seen = registry
-                            .live_identities()
-                            .iter()
-                            .any(|key| *key == owner.key());
-                        snapshot = crate::client_terminal::TEST_ANNOUNCE_PROBE
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            .map_or(0, |probe| probe.snapshot);
+                        assert_eq!(backend.client_cleanups(), 1);
+                        assert_eq!(terminal_registry.live_identities(), [owner.key()]);
+                        assert_eq!(backend.live_terminal_ids(), [TERM]);
+                        if !receipt_confirmed {
+                            premature_release = Some(if observer_return_allowed {
+                                "before its presentation receipt was confirmed"
+                            } else {
+                                "before the terminal observer returned"
+                            });
+                            // Finish the actual wire cleanup even when the race occurs.
+                            gate.release();
+                            gate.confirm(TERM);
+                            observer_return_allowed = true;
+                            receipt_confirmed = true;
+                        }
                         serde_json::json!({})
                     }
-                    "terminal/wait_for_exit" => {
-                        waits += 1;
-                        assert!(
-                            frame["params"]["terminalId"] == TERM,
-                            "fixture terminal mismatch"
-                        );
-                        serde_json::json!({"exitCode": 0})
-                    }
-                    "terminal/output" => {
-                        outputs += 1;
-                        assert!(
-                            frame["params"]["terminalId"] == TERM,
-                            "fixture terminal mismatch"
-                        );
-                        serde_json::json!({"output":"fixture", "truncated":false})
+                    "terminal/wait_for_exit" | "terminal/output" => {
+                        panic!("terminal cleanup admitted a new {method} request")
                     }
                     _ => panic!("unexpected reverse method"),
                 };
@@ -8977,38 +9049,10 @@ async fn bounded_gateway_bash_announce_release_overtake() {
                     .flush()
                     .await
                     .unwrap_or_else(|_| panic!("fixture flush failed"));
-                if method == "terminal/release" {
-                    tokio::time::timeout(Duration::from_secs(4), async {
-                        while !cleanup_task.as_ref().is_some_and(|task| task.is_finished()) {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|_| panic!("fixture cleanup receipt failed"));
-                    gate.release();
-                    if let Some((_, ack)) = gate
-                        .admitted
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                    {
-                        ack.confirm(tools::TerminalPresentationStatus::Written);
-                    }
-                }
-                if method == "terminal/output" {
-                    tokio::time::timeout(Duration::from_secs(4), async {
-                        while !bash_task.as_ref().is_some_and(|task| task.is_finished()) {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .unwrap_or_else(|_| panic!("fixture bash finish failed"));
-                    break;
-                }
             }
-            (
-                creates, kills, releases, waits, outputs, owner_seen, snapshot,
-            )
+            assert_eq!((creates, kills, releases), (1, 1, 1));
+            assert!(observer_return_allowed && receipt_confirmed);
+            premature_release
         })
         .catch_unwind(),
     )
@@ -9086,12 +9130,10 @@ async fn bounded_gateway_bash_announce_release_overtake() {
         let mut slot = crate::client_terminal::TEST_ANNOUNCE_PROBE
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let valid = slot
-            .as_ref()
-            .is_some_and(|p| p.labels > 0 && p.releases == 1 && !p.conflict && p.snapshot == 1);
-        *slot = None;
-        valid
+        slot.take()
+            .is_some_and(|p| p.labels > 0 && p.releases == 1 && !p.conflict && p.snapshot == 2)
     };
+    let terminal_empty = terminal_registry.live_count() == 0;
     let mut driver_aborted = false;
     let joined = match tokio::time::timeout(Duration::from_secs(3), &mut driver).await {
         Ok(result) => Some(result),
@@ -9160,6 +9202,7 @@ async fn bounded_gateway_bash_announce_release_overtake() {
     drop(driver);
     drop(control);
     drop(backend);
+    drop(terminal_registry);
     drop(registry);
     drop(cell);
     drop(gateway);
@@ -9172,8 +9215,12 @@ async fn bounded_gateway_bash_announce_release_overtake() {
     .await
     .is_ok();
     let close_ok = matches!(&close, Some(Ok(report)) if report.failed.is_empty() && report.unconfirmed.is_empty());
-    let cleanup_ok = matches!(&cleanup_result, Some(Ok(report)) if report.confirmed == 1 && report.failed.is_empty() && report.unconfirmed.is_empty());
-    let bash_ok = matches!(&bash_result, Some(Ok(result)) if result.ok);
+    let cleanup_ok = terminal_empty
+        && matches!(&cleanup_result, Some(Ok(report)) if report.confirmed == 1 && report.failed.is_empty() && report.unconfirmed.is_empty());
+    let bash_interrupted = matches!(&bash_result, Some(Ok(result))
+        if result.outcome == protocol::InvocationOutcome::Failed
+            && result.prompt_text.starts_with("failed to wait for command: backend I/O error")
+            && result.prompt_text.contains("command completion unconfirmed"));
     let clean = connection_closed
         && sampler_idle
         && eof
@@ -9192,13 +9239,13 @@ async fn bounded_gateway_bash_announce_release_overtake() {
         && watcher_normal
         && gateway_released
         && cleanup_ok
-        && bash_ok;
+        && bash_interrupted;
     // Format fixed field names and booleans only, as part of the existing panic.
     assert!(
         clean,
         concat!(
             "race fixture inconclusive: cleanup UNKNOWN\n",
-            "TASK5_CLEANUP_UNCONFIRMED connection_closed={},sampler_idle={},eof={},termination={},normal_driver={},pre_barrier={},post_barrier={},receipts_empty={},session_gone={},registry_empty={},close_ok={},actor_shutdown={},history_shutdown={},actor_end={},actor_closed={},watcher_normal={},gateway_released={},cleanup_ok={},bash_ok={}\n",
+            "TASK5_CLEANUP_UNCONFIRMED connection_closed={},sampler_idle={},eof={},termination={},normal_driver={},pre_barrier={},post_barrier={},receipts_empty={},session_gone={},registry_empty={},close_ok={},actor_shutdown={},history_shutdown={},actor_end={},actor_closed={},watcher_normal={},gateway_released={},terminal_empty={},cleanup_ok={},bash_interrupted={}\n",
             "TASK5_CLEANUP_DETAIL task_missing={},join_timeout={},join_error={},join_cancelled={},join_panicked={},report_confirmed_zero={},report_confirmed_many={},report_failed_nonempty={},report_unconfirmed_nonempty={}"
         ),
         !connection_closed,
@@ -9218,8 +9265,9 @@ async fn bounded_gateway_bash_announce_release_overtake() {
         !actor_closed,
         !watcher_normal,
         !gateway_released,
+        !terminal_empty,
         !cleanup_ok,
-        !bash_ok,
+        !bash_interrupted,
         !cleanup_task_present,
         cleanup_task_present && cleanup_result.is_none(),
         matches!(&cleanup_result, Some(Err(_))),
@@ -9230,24 +9278,19 @@ async fn bounded_gateway_bash_announce_release_overtake() {
         matches!(&cleanup_result, Some(Ok(report)) if !report.failed.is_empty()),
         matches!(&cleanup_result, Some(Ok(report)) if !report.unconfirmed.is_empty()),
     );
-    let (creates, kills, releases, waits, outputs, owner_seen, snapshot) = match observed {
+    let premature_release = match observed {
         Ok(Ok(result)) => result,
         _ => panic!("race fixture inconclusive: observation UNKNOWN"),
     };
+    if let Some(stage) = premature_release {
+        panic!("terminal/release sent {stage}");
+    }
     assert!(
-        creates == 1
-            && kills == 1
-            && releases == 1
-            && waits == 1
-            && outputs == 1
-            && owner_seen
-            && snapshot == 1
-            && probe_valid
+        probe_valid
             && gate.calls.load(Ordering::SeqCst) == 1
             && !gate.timed_out.load(Ordering::SeqCst),
-        "race fixture preconditions UNKNOWN"
+        "release must wait for the receipt attached to the observed terminal"
     );
-    assert_eq!(releases, 0, "TASK5_BOUNDED_ANNOUNCE_RELEASE_TARGET_RED");
 }
 
 async fn run_v2_sample_and_resume(

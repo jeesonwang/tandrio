@@ -335,9 +335,19 @@ impl V1Events {
                     status,
                     reason.as_deref(),
                 );
-                if let Some(text) = accumulated {
+                let output = accumulated.as_deref().or_else(|| {
+                    // A foreground Bash snapshot can reach completion without a
+                    // writable terminal reference or any streamed text.
+                    (*outcome == InvocationOutcome::Succeeded
+                        && name == "bash"
+                        && matches!(display, Some(ToolDisplayData::Execute(execute))
+                            if execute.task_id.is_none() && execute.terminal_id.is_none())
+                        && !preview.is_empty())
+                    .then_some(preview.as_str())
+                });
+                if let Some(text) = output {
                     let content = update.fields.content.get_or_insert_with(Vec::new);
-                    content.push(text_tool(&text));
+                    content.push(text_tool(text));
                 }
                 vec![v1::SessionUpdate::ToolCallUpdate(update)]
             }
@@ -983,7 +993,7 @@ mod child_usage_tests {
                         ok: true,
                         outcome: InvocationOutcome::Succeeded,
                         summary: "exit: 0".into(),
-                        preview: String::new(),
+                        preview: "hello world\nexit: 0".into(),
                         preview_truncated: false,
                         display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
                             command: "echo hello world".into(),

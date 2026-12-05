@@ -241,6 +241,16 @@ pub trait CommandHandle: Send + Sync {
     fn request_kill(&self);
     async fn kill(&self) -> BackendResult<()>;
     async fn release(&self) -> BackendResult<()>;
+    /// Publish the client terminal reference and bind its write receipt.
+    fn announce_terminal(
+        &self,
+        observer: &dyn crate::TerminalObserver,
+    ) -> Result<(), Box<crate::BackendError>> {
+        if let Some(id) = self.terminal_label() {
+            self.attach_presentation(observer.created(&id)?);
+        }
+        Ok(())
+    }
     /// Bind the actual terminal reference receipt before the handle can release.
     fn attach_presentation(&self, _receipt: crate::TerminalPresentation) {}
     /// Client terminal id, when this handle is a v1 client terminal.

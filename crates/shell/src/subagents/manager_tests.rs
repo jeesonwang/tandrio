@@ -2802,6 +2802,34 @@ async fn wake_idle_accept_send_eliminates_actor_turn_toctou_across_drop_and_canc
     h.root_handle.shutdown_history().await.unwrap();
 }
 
+// Execution can be idle before the terminal router records its result.
+async fn wait_for_published_result(
+    manager: &AgentTreeManager,
+    session_id: &str,
+    expected: &str,
+) -> tools::AgentSnapshot {
+    let settled = manager.turn_settled_notify_for_test();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let notified = settled.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let snapshot = manager
+            .snapshot(session_id)
+            .expect("resident child snapshot");
+        if snapshot.status == AgentStatus::Completed
+            && snapshot.message.as_deref() == Some(expected)
+        {
+            return snapshot;
+        }
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("expected result {expected:?}, last snapshot: {snapshot:?}")
+            });
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
     let h = TreeHarness::new_with_actor_batches(
@@ -2836,14 +2864,8 @@ async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
         )
         .await
         .unwrap();
-    wait_for_status(
-        &h.manager,
-        &h.root_id,
-        "/root/build",
-        AgentStatus::Completed,
-    )
-    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    let initial = wait_for_published_result(&h.manager, &build_sid, "init-done").await;
 
     // Part A: Explicit cancel of first `WakeIdle` at `BeforeInitialSubmit` while a concurrent
     // `SendPlan::Running` followup arrived and committed during its reservation window.
@@ -2893,15 +2915,8 @@ async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
     let first_res = first_wake_a.await.unwrap();
     assert!(matches!(first_res, Err(SubagentError::Cancelled)));
 
-    wait_for_status(
-        &h.manager,
-        &h.root_id,
-        "/root/build",
-        AgentStatus::Completed,
-    )
-    .await;
-    let snap_a = h.manager.snapshot(&build_sid).unwrap();
-    assert_eq!(snap_a.message.as_deref(), Some("followup-a-done"));
+    let snap_a = wait_for_published_result(&h.manager, &build_sid, "followup-a-done").await;
+    assert_ne!(snap_a.last_turn_id, initial.last_turn_id);
     assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
     assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
 
@@ -2975,15 +2990,8 @@ async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
     drain_gate.release.notify_waiters();
     blocker_note.await.unwrap().unwrap();
 
-    wait_for_status(
-        &h.manager,
-        &h.root_id,
-        "/root/build",
-        AgentStatus::Completed,
-    )
-    .await;
-    let snap_b = h.manager.snapshot(&build_sid).unwrap();
-    assert_eq!(snap_b.message.as_deref(), Some("followup-b-done"));
+    let snap_b = wait_for_published_result(&h.manager, &build_sid, "followup-b-done").await;
+    assert_ne!(snap_b.last_turn_id, snap_a.last_turn_id);
     assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
     assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
 
@@ -3046,14 +3054,8 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
         )
         .await
         .unwrap();
-    wait_for_status(
-        &h.manager,
-        &h.root_id,
-        "/root/build",
-        AgentStatus::Completed,
-    )
-    .await;
     let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    let initial = wait_for_published_result(&h.manager, &build_sid, "init-ok").await;
 
     let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
     h.manager.set_test_gate(Some(gate.clone()));
@@ -3106,15 +3108,8 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
     first_wake.abort();
     let _ = first_wake.await;
 
-    wait_for_status(
-        &h.manager,
-        &h.root_id,
-        "/root/build",
-        AgentStatus::Completed,
-    )
-    .await;
-    let snap = h.manager.snapshot(&build_sid).unwrap();
-    assert_eq!(snap.message.as_deref(), Some("handoff-survived-drop"));
+    let snap = wait_for_published_result(&h.manager, &build_sid, "handoff-survived-drop").await;
+    assert_ne!(snap.last_turn_id, initial.last_turn_id);
     assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
     assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
 
@@ -3168,17 +3163,8 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
         Err(other) => panic!("unexpected retry error: {other:?}"),
     };
     assert!(retry.accepted);
-    wait_for_status(
-        &h.manager,
-        &h.root_id,
-        "/root/build",
-        AgentStatus::Completed,
-    )
-    .await;
-    assert_eq!(
-        h.manager.snapshot(&build_sid).unwrap().message.as_deref(),
-        Some("retry-after-abort-ok")
-    );
+    let retry = wait_for_published_result(&h.manager, &build_sid, "retry-after-abort-ok").await;
+    assert_ne!(retry.last_turn_id, snap.last_turn_id);
 
     h.manager.on_host_shutdown_flush().await.unwrap();
     h.root_handle.shutdown().await.unwrap();
@@ -7103,17 +7089,19 @@ async fn early_aborted_rewind_does_not_orphan_paused_spawn_for_later_shutdown_su
         }
     });
     gate2.entered.notified().await;
-    let rw2 = tokio::time::timeout(
-        Duration::from_secs(2),
+    // Measure prompt spawn cancellation separately from the durable rewind.
+    let check_spawn_cancelled = async {
+        let outcome = tokio::time::timeout(Duration::from_secs(2), paused_spawn2)
+            .await
+            .expect("rewind must promptly cancel the paused spawn")
+            .unwrap();
+        assert_eq!(outcome, Err(SubagentError::ShuttingDown));
+    };
+    let (rw2, ()) = tokio::join!(
         rewind_outcome(&f.root_handle, Some(1)),
-    )
-    .await
-    .expect("second rewind must not hit 5s Barrier deadlock");
-    assert_eq!(rw2.message, "rewound", "{rw2:?}");
-    assert_eq!(
-        paused_spawn2.await.unwrap(),
-        Err(SubagentError::ShuttingDown)
+        check_spawn_cancelled,
     );
+    assert_eq!(rw2.message, "rewound", "{rw2:?}");
     f.manager.set_test_gate(None);
     assert!(!f.manager.has_open_agents());
 

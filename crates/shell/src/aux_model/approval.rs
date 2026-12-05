@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
-use protocol::{ConversationItem, Temperature, ThinkingLevel};
+use protocol::{ConversationItem, InvocationOutcome, Temperature, ThinkingLevel};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tools::classifier_input::{
@@ -360,6 +361,29 @@ enum RetainedTranscriptEntry {
     HistoricalAction { tool_name: String, text: String },
 }
 
+fn remove_ambiguous_result_ids<'a>(
+    items: &'a [ConversationItem],
+    completed_ids: &mut HashSet<&'a str>,
+) {
+    let mut seen = HashSet::with_capacity(completed_ids.len());
+    for item in items.iter().rev() {
+        match item {
+            ConversationItem::User(_)
+            | ConversationItem::TurnAborted(_)
+            | ConversationItem::ToolResult(_) => break,
+            ConversationItem::Assistant(assistant) => {
+                for call in &assistant.tool_calls {
+                    let id = call.id.as_str();
+                    if completed_ids.contains(id) && !seen.insert(id) {
+                        completed_ids.remove(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn build_classifier_transcript(
     items: &[ConversationItem],
     tools: &ToolSnapshot,
@@ -379,8 +403,19 @@ pub fn build_classifier_transcript_for_session(
     let client_store = session_path.and_then(|path| chat::ClientContentStore::open(path).ok());
     let mut retained: Vec<RetainedTranscriptEntry> = Vec::with_capacity(MAX_TRANSCRIPT_MESSAGES);
     let mut remaining_user_chars = MAX_TOTAL_USER_CHARS;
+    let mut completed_ids = HashSet::new();
+    let mut saw_assistant = false;
 
-    'outer: for item in items.iter().rev() {
+    'outer: for (row, item) in items.iter().enumerate().rev() {
+        // A sample can span assistant rows. IDs can recur in the preceding sample.
+        if matches!(
+            item,
+            ConversationItem::User(_) | ConversationItem::TurnAborted(_)
+        ) || (saw_assistant && matches!(item, ConversationItem::ToolResult(_)))
+        {
+            completed_ids.clear();
+            saw_assistant = false;
+        }
         match item {
             ConversationItem::User(user) => {
                 if item.is_environment_context() {
@@ -418,8 +453,15 @@ pub fn build_classifier_transcript_for_session(
                 }
             }
             ConversationItem::Assistant(assistant) => {
+                if !saw_assistant && !completed_ids.is_empty() {
+                    remove_ambiguous_result_ids(&items[..=row], &mut completed_ids);
+                }
+                saw_assistant = true;
                 // Assistant prose is stripped completely to prevent self-injection.
                 for tc in assistant.tool_calls.iter().rev() {
+                    if !completed_ids.remove(tc.id.as_str()) {
+                        continue;
+                    }
                     let clean_name = redact_sensitive_text(&tc.name);
                     let projection = project_historical_tool_call(&tc.name, &tc.arguments, tools);
                     let body = if projection.text.trim().is_empty() {
@@ -438,7 +480,23 @@ pub fn build_classifier_transcript_for_session(
                     }
                 }
             }
-            // Strip System, ToolResult, SystemReminder, Reasoning, BackendToolCall,
+            ConversationItem::ToolResult(result) => {
+                // Modern failures can be preflight refusals. History repair
+                // uses an unmarked `interrupted` result for unobserved calls.
+                let completed = match result.outcome {
+                    Some(outcome) => {
+                        outcome == InvocationOutcome::Succeeded && result.ok != Some(false)
+                    }
+                    None => result.ok.unwrap_or(result.content != "interrupted"),
+                };
+                let id = result.tool_call_id.as_str();
+                if !id.is_empty() && completed {
+                    completed_ids.insert(id);
+                } else {
+                    completed_ids.remove(id);
+                }
+            }
+            // Strip System, SystemReminder, Reasoning, BackendToolCall,
             // SessionMeta, Route, BackgroundTaskNotice, AgentMessage, and TurnAborted.
             _ => {}
         }

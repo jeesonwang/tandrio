@@ -239,7 +239,7 @@ mod tests {
         v.echo_user("x");
         v.system("compacted", SystemKind::Info);
         v.reset_usage();
-        v.set_ui_operation(Some(UiOperation::ClearingSession));
+        v.set_ui_operation(Some(UiOperation::Clearing));
         v.set_ui_operation(None);
         v.set_session_replace_pending(true);
         v.toast(

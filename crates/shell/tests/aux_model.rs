@@ -462,7 +462,11 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
         skill_user,
         acp_user,
         assistant_with_calls,
+        ConversationItem::tool_result("c1", ""),
         tool_result,
+        ConversationItem::tool_result("c3", ""),
+        ConversationItem::tool_result("c4", ""),
+        ConversationItem::tool_result("c5", ""),
         ask_user_answer,
     ];
 
@@ -1941,6 +1945,80 @@ async fn difficulty_classifier_fixed_labels_4s_timeout_and_unavailable_fail_clos
     }
 }
 
+#[test]
+fn classifier_transcript_projects_only_completed_tool_call_occurrences() {
+    let tools = snapshot_with_mcp_query();
+    let query = |id: &str, action: &str| ToolCall {
+        id: id.into(),
+        name: "srv__query".into(),
+        arguments: serde_json::json!({"action": action}).to_string(),
+    };
+    let result = |id, outcome| {
+        ConversationItem::ToolResult(protocol::ToolResultItem {
+            tool_call_id: id,
+            content: "untrusted result body".into(),
+            images: vec![],
+            ok: Some(outcome == protocol::InvocationOutcome::Succeeded),
+            outcome: Some(outcome),
+            display: None,
+            control: None,
+        })
+    };
+    let items = vec![
+        ConversationItem::user("Inspect both tables"),
+        ConversationItem::assistant("", vec![query("call-1", "previous-read")]),
+        ConversationItem::assistant(
+            "",
+            vec![
+                query("skipped", "not-executed"),
+                query("repaired", "interrupted-call"),
+            ],
+        ),
+        result("call-1".into(), protocol::InvocationOutcome::Succeeded),
+        result("skipped".into(), protocol::InvocationOutcome::Skipped),
+        ConversationItem::tool_result("repaired", "interrupted"),
+        ConversationItem::assistant(
+            "",
+            vec![
+                query("call-1", "pending-read"),
+                query("call-2", "sibling-read"),
+            ],
+        ),
+    ];
+    let pending = PendingApprovalContext {
+        tool_name: "srv__query",
+        classifier_input: r#"{"action":"pending-read"}"#,
+        truncated: false,
+        resolved_target: None,
+        fast_path_escalation: None,
+    };
+
+    let transcript = build_classifier_transcript(&items, &tools, &pending);
+
+    let (pending_item, history) = transcript.split_last().unwrap();
+    assert_eq!(
+        history.len(),
+        2,
+        "unexpected classifier history: {history:?}"
+    );
+    assert_eq!(history[0], ConversationItem::user("Inspect both tables"));
+    let ConversationItem::User(prior_action) = &history[1] else {
+        panic!("expected a prior action");
+    };
+    assert!(prior_action
+        .content
+        .starts_with("Prior action: srv__query("));
+    assert!(prior_action.content.contains("previous-read"));
+    assert!(!prior_action.content.contains("untrusted result body"));
+    let ConversationItem::User(pending_action) = pending_item else {
+        panic!("expected a pending call");
+    };
+    assert!(pending_action
+        .content
+        .contains("Pending tool call to classify"));
+    assert!(pending_action.content.contains("pending-read"));
+}
+
 #[tokio::test]
 async fn classifier_transcript_filters_before_windowing_and_enforces_action_budgets() {
     let tools = snapshot_with_mcp_query();
@@ -1983,14 +2061,16 @@ async fn classifier_transcript_filters_before_windowing_and_enforces_action_budg
             items.push(ConversationItem::system_reminder(format!("reminder {i}")));
         }
         for i in 0..5 {
+            let id = format!("step-{i}");
             items.push(ConversationItem::assistant(
                 "",
                 vec![ToolCall {
-                    id: format!("step-{i}"),
+                    id: id.clone(),
                     name: "bash".into(),
                     arguments: serde_json::json!({"command": format!("echo step-{i}")}).to_string(),
                 }],
             ));
+            items.push(ConversationItem::tool_result(id, ""));
         }
 
         let transcript = build_classifier_transcript(&items, &tools, &pending);
@@ -2044,14 +2124,17 @@ async fn classifier_transcript_filters_before_windowing_and_enforces_action_budg
             "k1": "b".repeat(1_800),
             "k2": "c".repeat(1_800),
         });
-        let single_items = vec![ConversationItem::assistant(
-            "",
-            vec![ToolCall {
-                id: "oversized".into(),
-                name: "srv__query".into(),
-                arguments: oversized_args.to_string(),
-            }],
-        )];
+        let single_items = vec![
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "oversized".into(),
+                    name: "srv__query".into(),
+                    arguments: oversized_args.to_string(),
+                }],
+            ),
+            ConversationItem::tool_result("oversized", ""),
+        ];
         let single_transcript = build_classifier_transcript(&single_items, &tools, &pending);
         let rendered_action = match &single_transcript[0] {
             ConversationItem::User(u) => &u.content,
@@ -2070,6 +2153,7 @@ async fn classifier_transcript_filters_before_windowing_and_enforces_action_budg
 
         let mut budget_items = Vec::new();
         for i in 0..12 {
+            let id = format!("h-{i}");
             let args = serde_json::json!({
                 "tag": format!("hist-tag-{i:02}"),
                 "p0": "x".repeat(1_800),
@@ -2078,11 +2162,12 @@ async fn classifier_transcript_filters_before_windowing_and_enforces_action_budg
             budget_items.push(ConversationItem::assistant(
                 "",
                 vec![ToolCall {
-                    id: format!("h-{i}"),
+                    id: id.clone(),
                     name: "srv__query".into(),
                     arguments: args.to_string(),
                 }],
             ));
+            budget_items.push(ConversationItem::tool_result(id, ""));
         }
         let budget_transcript = build_classifier_transcript(&budget_items, &tools, &pending);
         assert_eq!(budget_transcript.len(), 12 + 1);
@@ -3325,8 +3410,8 @@ async fn pc_request_aux_gate() {
             (true, false, true),
             (false, true, true),
         ] {
-            let small_server = MockServer::start().await;
-            let main_server = MockServer::start().await;
+            let small_server = MockServer::builder().start().await;
+            let main_server = MockServer::builder().start().await;
             let make_route = |server: &MockServer, name: &str, enabled| {
                 let mut route = route_for_server(
                     server,

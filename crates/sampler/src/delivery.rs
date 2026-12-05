@@ -89,54 +89,35 @@ impl SamplingSink {
         };
         let bytes = sampling_bytes(&event);
         match budget.try_reserve(1, bytes) {
-            Ok(reservation) => match self.event_tx.send(event) {
-                Ok(receivers) => {
-                    self.push(reservation);
-                    Ok(receivers)
-                }
-                Err(error) => {
-                    drop(reservation);
-                    Err(SamplingSendError::from(error))
-                }
-            },
+            Ok(reservation) => self.send_reserved(event, Some(reservation)),
             Err(_) if sampling_is_body(&event) => {
                 let request_id = sampling_request_id(&event).to_string();
                 let replacement = SamplingEvent::Error {
                     request_id,
                     error: SamplingError::BudgetExceeded { bytes },
                 };
-                self.send_marker(budget, replacement)
+                self.send_reserved(replacement, budget.try_reserve(0, 0).ok())
             }
-            Err(_) => {
-                let marker = budget.try_reserve(0, 0).ok();
-                let sent = self.event_tx.send(event)?;
-                if let Some(marker) = marker {
-                    self.push(marker);
-                }
-                Ok(sent)
-            }
+            Err(_) => self.send_reserved(event, budget.try_reserve(0, 0).ok()),
         }
     }
 
-    fn send_marker(
+    fn send_reserved(
         &self,
-        budget: Arc<ContentBudget>,
         event: SamplingEvent,
+        reservation: Option<ContentReservation>,
     ) -> Result<usize, SamplingSendError> {
-        let marker = budget.try_reserve(0, 0).ok();
+        // A receiver woken by send must wait for the matching reservation.
+        // The same lock keeps concurrent broadcasts and reservations in FIFO order.
+        let mut inflight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let sent = self.event_tx.send(event)?;
-        if let Some(marker) = marker {
-            self.push(marker);
+        if let Some(reservation) = reservation {
+            inflight.items.push_back(reservation);
         }
         Ok(sent)
-    }
-
-    fn push(&self, reservation: ContentReservation) {
-        self.inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .items
-            .push_back(reservation);
     }
 }
 
@@ -196,6 +177,54 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::sync::{OnceLock, TryLockError};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[test]
+    fn event_wake_cannot_observe_an_empty_reservation_queue() {
+        struct InspectDelivery {
+            sink: SamplingSink,
+            reservation_protected: OnceLock<bool>,
+        }
+
+        impl Wake for InspectDelivery {
+            fn wake(self: Arc<Self>) {
+                let protected = match self.sink.inflight.try_lock() {
+                    Ok(inflight) => !inflight.items.is_empty(),
+                    Err(TryLockError::WouldBlock) => true,
+                    Err(TryLockError::Poisoned(err)) => panic!("{err}"),
+                };
+                self.reservation_protected.set(protected).unwrap();
+            }
+        }
+
+        let (tx, mut receiver) = broadcast::channel(2);
+        let sink = SamplingSink::new(tx);
+        let budget = ContentBudget::new(1, 32);
+        sink.set_budget(Some(Arc::clone(&budget)));
+        let observation = Arc::new(InspectDelivery {
+            sink: sink.clone(),
+            reservation_protected: OnceLock::new(),
+        });
+        let waker = Waker::from(Arc::clone(&observation));
+        let mut context = Context::from_waker(&waker);
+        let mut receive = std::pin::pin!(receiver.recv());
+        assert!(receive.as_mut().poll(&mut context).is_pending());
+
+        sink.send(SamplingEvent::TextDelta {
+            request_id: "request".into(),
+            text: "x".into(),
+        })
+        .unwrap();
+
+        assert_eq!(observation.reservation_protected.get(), Some(&true));
+        assert!(matches!(
+            receive.as_mut().poll(&mut context),
+            Poll::Ready(Ok(SamplingEvent::TextDelta { text, .. })) if text == "x"
+        ));
+        assert!(sink.take_one().unwrap().belongs_to(&budget));
+    }
 
     #[test]
     fn closed_send_keeps_no_reserved_content_or_error_allocation() {

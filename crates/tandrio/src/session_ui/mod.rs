@@ -361,7 +361,7 @@ mod tests {
 
     fn sample_replace_request() -> SessionReplaceRequest {
         SessionReplaceRequest {
-            operation: UiOperation::ClearingSession,
+            operation: UiOperation::Clearing,
             cwd: None,
             resume_path: None,
             abandon_path: None,

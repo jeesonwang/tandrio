@@ -630,7 +630,7 @@ impl SessionRuntime {
                 }
                 request_session_replace(
                     SessionReplaceRequest {
-                        operation: UiOperation::ClearingSession,
+                        operation: UiOperation::Clearing,
                         cwd: Some(self.handle.cwd()),
                         resume_path: None,
                         abandon_path: None,

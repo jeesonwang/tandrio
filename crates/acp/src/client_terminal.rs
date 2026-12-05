@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-// Private probe for one selected unit-test session. It stores no terminal ID,
-// payload, or printable address. A process must run only the selected test.
+// Private probe scoped to one unit-test session. It stores no terminal ID,
+// payload, or printable address.
 #[cfg(all(test, feature = "test-local-accepted"))]
 pub(crate) struct TestAnnounceProbe {
     session: String,
@@ -21,6 +21,8 @@ pub(crate) struct TestAnnounceProbe {
     pub(crate) releases: usize,
     pub(crate) conflict: bool,
     pub(crate) snapshot: usize, // 1: same Shared/None; 2: same/Some; 3: mismatch
+    pub(crate) waiting_for_operations: Arc<Notify>,
+    pub(crate) waiting_for_presentation: Arc<Notify>,
 }
 #[cfg(all(test, feature = "test-local-accepted"))]
 impl TestAnnounceProbe {
@@ -32,6 +34,8 @@ impl TestAnnounceProbe {
             releases: 0,
             conflict: false,
             snapshot: 0,
+            waiting_for_operations: Arc::new(Notify::new()),
+            waiting_for_presentation: Arc::new(Notify::new()),
         }
     }
 }
@@ -1091,6 +1095,21 @@ impl CommandHandle for ClientHandle {
         Ok(())
     }
 
+    fn announce_terminal(
+        &self,
+        observer: &dyn tools::TerminalObserver,
+    ) -> Result<(), Box<BackendError>> {
+        // The callback can publish the reference before it returns the receipt.
+        let _admission = self
+            .shared
+            .try_admit_in_flight()
+            .ok_or_else(|| BackendError::io("terminal is closing"))?;
+        if let Some(id) = self.terminal_label() {
+            self.attach_presentation(observer.created(&id)?);
+        }
+        Ok(())
+    }
+
     fn attach_presentation(&self, receipt: tools::TerminalPresentation) {
         *self.shared.presentation.lock().expect("presentation") = Some(receipt);
     }
@@ -1406,6 +1425,12 @@ impl Shared {
         if self.id.lock().expect("id").is_none() {
             return Err(BackendError::io("terminal release was not confirmed"));
         }
+        if let Some(presentation) = self.presentation.lock().expect("presentation").as_ref() {
+            presentation.close_admission();
+        }
+        // Release callers have closed operation admission. Drain any observer
+        // still publishing its reference before accepting an empty snapshot.
+        self.wait_for_admitted_operations().await?;
         let presentation = self.presentation.lock().expect("presentation").clone();
         #[cfg(all(test, feature = "test-local-accepted"))]
         if let Some(probe) = TEST_ANNOUNCE_PROBE
@@ -1432,6 +1457,15 @@ impl Shared {
             // Close before selecting: an already terminated transport can win
             // without polling the receipt waiter at all.
             presentation.close_admission();
+            #[cfg(all(test, feature = "test-local-accepted"))]
+            if let Some(probe) = TEST_ANNOUNCE_PROBE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|probe| self.session_id == probe.session)
+            {
+                probe.waiting_for_presentation.notify_one();
+            }
             let settled = tokio::select! {
                 status = presentation.close_and_settled() => status,
                 _ = self.peer.wait_transport_termination() => None,
@@ -1445,36 +1479,6 @@ impl Shared {
                 return Err(BackendError::io(
                     "terminal reference write was not confirmed",
                 ));
-            }
-        }
-        // Drain already-admitted output/wait/helper operations before sending
-        // terminal/release. If transport ends while operations remain in
-        // flight, mark unconfirmed and never send terminal/release.
-        let mut gate_rx = self.gate_changed.subscribe();
-        loop {
-            let _ = gate_rx.borrow_and_update();
-            if !self.has_unsettled_in_flight() {
-                break;
-            }
-            tokio::select! {
-                biased;
-                changed = gate_rx.changed() => {
-                    if changed.is_err() {
-                        self.unconfirmed.store(true, Ordering::SeqCst);
-                        return Err(BackendError::io(
-                            "terminal operations did not settle",
-                        ));
-                    }
-                }
-                _ = self.peer.wait_transport_termination() => {
-                    if self.has_unsettled_in_flight() {
-                        self.unconfirmed.store(true, Ordering::SeqCst);
-                        return Err(BackendError::io(
-                            "terminal operations did not settle before transport termination",
-                        ));
-                    }
-                    break;
-                }
             }
         }
         if self.unconfirmed.load(Ordering::SeqCst) {
@@ -1527,6 +1531,43 @@ impl Shared {
             | Err(PeerDispatchError::PossiblySent(error)) => {
                 self.unconfirmed.store(true, Ordering::SeqCst);
                 Err(terminal_rpc_error(ClientMethod::ReleaseTerminal, &error))
+            }
+        }
+    }
+
+    async fn wait_for_admitted_operations(&self) -> BackendResult<()> {
+        let mut gate_rx = self.gate_changed.subscribe();
+        loop {
+            let _ = gate_rx.borrow_and_update();
+            if !self.has_unsettled_in_flight() {
+                return Ok(());
+            }
+            #[cfg(all(test, feature = "test-local-accepted"))]
+            if let Some(probe) = TEST_ANNOUNCE_PROBE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|probe| self.session_id == probe.session)
+            {
+                probe.waiting_for_operations.notify_one();
+            }
+            tokio::select! {
+                biased;
+                changed = gate_rx.changed() => {
+                    if changed.is_err() {
+                        self.unconfirmed.store(true, Ordering::SeqCst);
+                        return Err(BackendError::io("terminal operations did not settle"));
+                    }
+                }
+                _ = self.peer.wait_transport_termination() => {
+                    if self.has_unsettled_in_flight() {
+                        self.unconfirmed.store(true, Ordering::SeqCst);
+                        return Err(BackendError::io(
+                            "terminal operations did not settle before transport termination",
+                        ));
+                    }
+                    return Ok(());
+                }
             }
         }
     }

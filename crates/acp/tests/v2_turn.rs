@@ -116,6 +116,80 @@ async fn idle_with(gateway: &mut AcpTestRig, reason: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_idle_background_completion_wakes_without_user_message() {
+    let completed = |text: &str| {
+        let mut response = ConversationResponse::assistant(text, vec![]);
+        response.stop_reason = Some(StopReason::Stop);
+        ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: text.into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            },
+        ])
+    };
+    let wake_text = "background task finished";
+    let mut gateway = start(Scripts::new(vec![vec![
+        completed("started"),
+        completed(wake_text),
+    ]]))
+    .await;
+    let session = gateway.open_session().await;
+    let result = gateway
+        .call("session/prompt", prompt(&session, "start the task"))
+        .await;
+    assert!(result["result"]["messageId"].is_string(), "{result}");
+    idle_with(&mut gateway, "end_turn").await;
+    let before = updates(&gateway).len();
+    let cell = gateway.gateway().lifecycle().session(&session).unwrap();
+    let tasks = cell.handle().tasks().unwrap();
+    let task_id = tasks.insert_test_task(
+        "echo background result",
+        Arc::new(std::sync::Mutex::new("background result".into())),
+        tools::TaskStatus::Running,
+    );
+    tasks
+        .commit_terminal(
+            &task_id,
+            tools::TerminationReason::Exited(0),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+
+    let wake_updates = timeout(Duration::from_secs(5), async {
+        loop {
+            let seen = updates(&gateway);
+            if seen[before..].iter().any(|update| {
+                update["sessionUpdate"] == "state_update"
+                    && update["state"] == "idle"
+                    && update["stopReason"] == "end_turn"
+            }) {
+                break seen;
+            }
+            gateway.collect().await;
+        }
+    })
+    .await
+    .expect("background wake reached the v2 idle state");
+    let wake_updates = &wake_updates[before..];
+    assert!(wake_updates.iter().any(|update| {
+        update["sessionUpdate"] == "state_update" && update["state"] == "running"
+    }));
+    assert!(wake_updates.iter().any(|update| {
+        update["sessionUpdate"] == "agent_message"
+            && update["content"].to_string().contains(wake_text)
+    }));
+    assert!(wake_updates
+        .iter()
+        .all(|update| update["sessionUpdate"] != "user_message"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_inserted_failure_and_cancel() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());

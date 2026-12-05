@@ -538,9 +538,9 @@ fn writing_tool_label(name: Option<&str>) -> String {
 
 fn ui_operation_style(kind: UiOperation) -> ((u8, u8, u8), String, bool) {
     match kind {
-        UiOperation::LoadingSession => (ACCENT_PRIMARY, "Loading session…".to_string(), false),
-        UiOperation::ClearingSession => (WRITING, "Clearing session…".to_string(), false),
-        UiOperation::ForkingSession => (ACCENT_PRIMARY, "Forking session…".to_string(), false),
+        UiOperation::Loading => (ACCENT_PRIMARY, "Loading session…".to_string(), false),
+        UiOperation::Clearing => (WRITING, "Clearing session…".to_string(), false),
+        UiOperation::Forking => (ACCENT_PRIMARY, "Forking session…".to_string(), false),
     }
 }
 
@@ -805,7 +805,7 @@ mod tests {
         let t0 = Instant::now();
         let mut status = TurnStatus::default();
         status.begin_turn(t0);
-        status.set_ui_operation(Some(UiOperation::LoadingSession), t0);
+        status.set_ui_operation(Some(UiOperation::Loading), t0);
         status.apply_event(
             &SessionEvent::OperationStarted {
                 operation: SessionOperation::Compacting,
@@ -972,7 +972,7 @@ mod tests {
         );
         assert!(!restored.contains("Compacting…"), "{restored:?}");
 
-        status.set_ui_operation(Some(UiOperation::LoadingSession), compact_at);
+        status.set_ui_operation(Some(UiOperation::Loading), compact_at);
         status.apply_event(
             &SessionEvent::TurnEnded {
                 prompt_id: "p1".into(),

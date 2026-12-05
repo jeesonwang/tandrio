@@ -403,6 +403,9 @@ impl V2Events {
                     updates.push(user_message(prompt_id, text));
                 }
             }
+            SessionEvent::BackgroundWakeStarted { .. } => {
+                updates.extend(self.foreground.begin_turn());
+            }
             SessionEvent::ToolPhaseChanged { call_id, phase } => {
                 if let Some(state) = self.phase_interaction(call_id, *phase) {
                     updates.push(state);
@@ -702,7 +705,6 @@ impl V2Events {
             | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
-            | SessionEvent::BackgroundWakeStarted { .. }
             | SessionEvent::ForegroundBashSpawned { .. }
             | SessionEvent::ForegroundBashCleared { .. } => {}
         }

@@ -18,7 +18,7 @@ use super::commands::{
 use super::compact::{
     compact_chat, format_unconfirmed, CompactFailKind, CompactOutcome, SessionOperationGuard,
 };
-use super::events::{SessionSendError, StopCause};
+use super::events::{PreparedSessionEvent, SessionSendError, StopCause};
 use super::rewind_cmd::run_rewind;
 use super::route_bind::{
     bind_recorded_route, clamp_retained_thinking, in_effect_endpoint, last_route,
@@ -2627,6 +2627,16 @@ impl SessionActor {
         start_input: TurnStart,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) -> bool {
+        self.start_turn_input_with_wake(prompt_id, start_input, respond_to, None)
+    }
+
+    fn start_turn_input_with_wake(
+        &mut self,
+        prompt_id: String,
+        start_input: TurnStart,
+        respond_to: oneshot::Sender<TurnOutcome>,
+        wake: Option<(u64, PreparedSessionEvent)>,
+    ) -> bool {
         self.turn_ctx.events.clear_budget_failure();
         let request = &start_input.request;
         if self
@@ -2660,7 +2670,10 @@ impl SessionActor {
             let _ = respond_to.send(outcome);
             return false;
         }
-        let generation = self.allocate_turn_generation();
+        let generation = wake.as_ref().map_or_else(
+            || self.allocate_turn_generation(),
+            |(generation, _)| *generation,
+        );
         if self.turn_ctx.events.is_reliable()
             && !self
                 .turn_ctx
@@ -2674,6 +2687,20 @@ impl SessionActor {
             self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             return false;
+        }
+        if let Some((_, mut start)) = wake {
+            let mut failure = None;
+            if !start.bind_committed_start(&prompt_id, generation)
+                || start.send(&mut failure).is_err()
+            {
+                self.turn_ctx
+                    .events
+                    .abandon_unpublished_start(&prompt_id, generation);
+                let _ = respond_to.send(TurnOutcome::Error {
+                    message: "background wake event delivery unavailable".into(),
+                });
+                return false;
+            }
         }
         let is_synthetic_wake = matches!(
             request,
@@ -3079,11 +3106,11 @@ impl SessionActor {
     }
 
     async fn maybe_trigger_synthetic_wake(&mut self) {
-        if self.running.is_some()
+        if self.sampler_gate_closed()
+            || self.waiting_user
             || !self.queued.is_empty()
             || self.queue_edit_hold.is_some()
             || self.cancel_episode.is_some()
-            || self.exclusive_operation_active()
             || self.exit_after_transition
             || self.shutdown_finished
             || self.local_teardown_done
@@ -3100,6 +3127,16 @@ impl SessionActor {
             return;
         }
 
+        let turn_id = format!("wake-{}", uuid::Uuid::now_v7());
+        let request = TurnRequest::BackgroundWake;
+        let Ok(queue) = self.prepare_queue_change(Some((&turn_id, &request, false, false)), false)
+        else {
+            return;
+        };
+        let Ok(completion) = self.turn_ctx.events.prepare_completion(&turn_id) else {
+            return;
+        };
+        let generation = self.allocate_turn_generation();
         let reservation = self.coordinator.lock().unwrap().reserve_next_batch(
             super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
             super::tasks::DEFAULT_MAX_NOTICE_BYTES,
@@ -3108,6 +3145,26 @@ impl SessionActor {
             return;
         };
         let delivery_id = draft.delivery_id.clone();
+        let event = SessionEvent::BackgroundWakeStarted {
+            turn_id: turn_id.clone(),
+            task_ids: task_ids.clone(),
+        };
+        let mut failure = None;
+        let start =
+            match self
+                .turn_ctx
+                .events
+                .prepare_turn_start(&turn_id, generation, event, &mut failure)
+            {
+                Ok(start) if start.can_bind_start(&turn_id, generation) => start,
+                _ => {
+                    self.coordinator
+                        .lock()
+                        .unwrap()
+                        .rollback_reservation(&task_ids, &delivery_id);
+                    return;
+                }
+            };
         match self
             .turn_ctx
             .chat
@@ -3135,30 +3192,32 @@ impl SessionActor {
                             .set_last_committed_prompt_index(Some(idx));
                     }
                 }
-                self.coordinator.lock().unwrap().commit_batch_delivered(
-                    &task_ids,
-                    &delivery_id,
-                    receipt.notice_seq,
-                    anchor,
-                    &self.turn_ctx.bridge.tasks,
-                );
-                let turn_id = format!("wake-{}", uuid::Uuid::now_v7());
-                let _ = self
-                    .turn_ctx
-                    .events
-                    .send(SessionEvent::BackgroundWakeStarted {
-                        turn_id: turn_id.clone(),
-                        task_ids,
-                    });
+                self.commit_queue_change(queue);
                 let (dummy_tx, _) = oneshot::channel();
-                self.start_turn_input(
+                let started = self.start_turn_input_with_wake(
                     turn_id,
                     TurnStart {
-                        request: TurnRequest::BackgroundWake,
+                        request,
                         persisted_prompt_index: anchor,
                     },
                     dummy_tx,
+                    Some((generation, start)),
                 );
+                let mut coordinator = self.coordinator.lock().unwrap();
+                if started {
+                    completion.commit();
+                    coordinator.commit_batch_delivered(
+                        &task_ids,
+                        &delivery_id,
+                        receipt.notice_seq,
+                        anchor,
+                        &self.turn_ctx.bridge.tasks,
+                    );
+                } else {
+                    // Retrying the same delivery ID reuses the persisted notice.
+                    coordinator.rollback_reservation(&task_ids, &delivery_id);
+                }
+                drop(coordinator);
                 self.publish_queue_state();
             }
             Err(err) => {

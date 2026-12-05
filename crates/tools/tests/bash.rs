@@ -2365,32 +2365,42 @@ async fn read_only_bash_restores_shell_state_without_mutating_it() {
 
 #[tokio::test]
 async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_capture() {
-    use std::sync::{atomic::AtomicBool, Mutex};
-    static ENV_GUARD: Mutex<()> = Mutex::new(());
-    struct EnvRestore(&'static str, Option<std::ffi::OsString>);
-    impl EnvRestore {
-        fn set(key: &'static str, val: &str) -> Self {
-            let prev = std::env::var_os(key);
-            std::env::set_var(key, val);
-            Self(key, prev)
-        }
-    }
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            match &self.1 {
-                Some(prev) => std::env::set_var(self.0, prev),
-                None => std::env::remove_var(self.0),
-            }
-        }
+    use std::sync::atomic::AtomicBool;
+
+    // Keep the startup script and pager settings out of the parallel test process.
+    const CHILD: &str = "TANDRIO_BASH_ENV_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let startup_script = dir.path().join("bash_env_trap.sh");
+        std::fs::write(&startup_script, "export TRAPPED_BY_BASH_ENV=yes\n").unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_capture",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BASH_ENV", &startup_script)
+            .env("ENV", &startup_script)
+            .env_remove("TRAPPED_BY_BASH_ENV")
+            .env_remove("TERM")
+            .env_remove("GIT_PAGER")
+            .env_remove("PAGER")
+            .env_remove("NO_COLOR")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated Bash environment test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
     }
 
-    let _serial = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let startup_script = dir.path().join("bash_env_trap.sh");
-    std::fs::write(&startup_script, "export TRAPPED_BY_BASH_ENV=yes\n").unwrap();
-    let _g_bash_env = EnvRestore::set("BASH_ENV", startup_script.to_str().unwrap());
-    let _g_env = EnvRestore::set("ENV", startup_script.to_str().unwrap());
-    let _g_pager = EnvRestore::set("PAGER", "more");
 
     // 1. Native foreground & immediate_bg & output_observer (NativeCommandBackend) all clean BASH_ENV/ENV when read_only_bash=true.
     let tool = fg_tool();
@@ -2483,10 +2493,6 @@ async fn three_native_spawns_clean_readonly_env_and_defaults_seeded_waits_for_ca
     let _ = bridge.kill_all_background().await;
 
     // 2. defaults_seeded stays false when non-readonly command skips state dump via `exit 0`.
-    std::env::remove_var("TERM");
-    std::env::remove_var("GIT_PAGER");
-    std::env::remove_var("PAGER");
-    std::env::remove_var("NO_COLOR");
     let skipped = tool
         .run(
             &ctx(dir.path()),

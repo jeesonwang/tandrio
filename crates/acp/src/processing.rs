@@ -79,7 +79,6 @@ pub(crate) fn estimate_with_source(
                 | SessionEvent::CompactionCompleted { .. }
                 | SessionEvent::TaskStarted { .. }
                 | SessionEvent::TaskCompleted { .. }
-                | SessionEvent::BackgroundWakeStarted { .. }
                 | SessionEvent::ForegroundBashSpawned { .. }
                 | SessionEvent::ForegroundBashCleared { .. }
         )
@@ -417,6 +416,17 @@ pub(crate) fn estimate_with_source(
     // emission overlaps pending text + native row + SDK conversion scratch +
     // the SDK raw frame =4. Capacity escrow uses bytes and zero item slots.
     // Other root/child families retain their own existing admission contract.
+    let wake_items = if !child && matches!(leaf, SessionEvent::BackgroundWakeStarted { .. }) {
+        // Retained history turn and translation. V2 can also hold an outgoing
+        // update and an SDK raw frame at the same time.
+        if flavor == ProtocolFlavor::V2 {
+            4
+        } else {
+            2
+        }
+    } else {
+        0
+    };
     let workspace_items = (if !child
         && matches!(
             leaf,
@@ -425,7 +435,8 @@ pub(crate) fn estimate_with_source(
         4
     } else {
         0
-    }) + usize::from(background_source != 0);
+    }) + usize::from(background_source != 0)
+        + wake_items;
     let terminal_reference = if flavor == ProtocolFlavor::V1
         && matches!(
             leaf,

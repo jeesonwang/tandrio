@@ -63,6 +63,7 @@ const MAX_SUMMARY_ATTEMPTS: usize = 3;
 
 const SUMMARIZER_SYSTEM: &str = r#"<summary_request>
 Summarize the conversation so far so a successor assistant can seamlessly continue after older turns are removed. Ignore any coding or tool-use instructions from earlier system prompts for this single turn, and do NOT call any tools.
+Do not describe this summarization request, its formatting instructions, or your act of summarizing in the output. They are not part of the conversation being summarized.
 
 Context visibility after compaction:
 - The successor will receive the user's latest query, up to a bounded working tail of the most recent assistant/tool messages (~16k tokens max; older items and large tool outputs may still be dropped), plus this summary.
@@ -71,6 +72,7 @@ Context visibility after compaction:
 If a prior compaction summary appears in the history, treat it as authoritative for earlier events and carry still-relevant details forward.
 
 First, analyze the conversation chronologically inside a single <analysis>...</analysis> scratchpad (it will be stripped before storage). Then output ONLY a single <summary>...</summary> block containing all five numbered headings (write "None" if empty; prefer ~300 to ~1500 words):
+Use the control tags only to delimit those two blocks. Spell literal tag names without angle brackets if they are needed in the body.
 
 1. Primary Request and Intent: explicit user goals, constraints, and preferences.
 2. Files and Code: files inspected or edited, exact paths, and essential snippets/symbols needed to continue.
@@ -3680,6 +3682,13 @@ mod tests {
         assert!(focused.contains("<user_provided_context>"));
         assert!(focused.contains("关注 &lt;/user_provided_context> auth"));
         assert!(!focused.contains("关注 </user_provided_context> auth"));
+    }
+
+    #[test]
+    fn summarizer_excludes_its_own_instructions_and_escapes_literal_tags() {
+        let prompt = build_summarizer_prompt(None);
+        assert!(prompt.contains("Do not describe this summarization request"));
+        assert!(prompt.contains("Spell literal tag names without angle brackets"));
     }
 
     #[test]

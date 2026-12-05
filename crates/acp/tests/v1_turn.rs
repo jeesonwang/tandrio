@@ -1462,6 +1462,198 @@ async fn v1_writer_failure_does_not_confirm_the_output_barrier() {
     v1_output_barrier_cancels_or_fails(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_idle_background_completion_wakes_model() {
+    let wake_text = "background task finished";
+    let mut response = ConversationResponse::assistant(wake_text, vec![]);
+    response.stop_reason = Some(StopReason::Stop);
+    let wake = ScriptedResponse::Events(vec![
+        SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: wake_text.into(),
+        },
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response,
+        },
+    ]);
+    let wake_started = Arc::new(tokio::sync::Notify::new());
+    let wake_release = Arc::new(tokio::sync::Notify::new());
+    let wake = ScriptedResponse::AtRequestStart {
+        started: Arc::clone(&wake_started),
+        release: Arc::clone(&wake_release),
+        response: Box::new(wake),
+    };
+    let (mut gateway, _, scripts) = start(
+        Scripts::new(vec![vec![done_turn(), wake, done_turn()]]),
+        None,
+    )
+    .await;
+    let session = open(&mut gateway).await;
+    let result = gateway
+        .call(
+            "session/prompt",
+            prompt(&session, json!([text_block("start the task")])),
+        )
+        .await;
+    assert_eq!(stop_reason(&result), "end_turn", "{result}");
+
+    let cell = gateway.gateway().lifecycle().session(&session).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while cell.is_busy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("foreground turn released");
+    let tasks = cell.handle().tasks().unwrap();
+    let task_id = tasks.insert_test_task(
+        "echo background result",
+        Arc::new(Mutex::new("background result".into())),
+        tools::TaskStatus::Running,
+    );
+    tasks
+        .commit_terminal(
+            &task_id,
+            tools::TerminationReason::Exited(0),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    timeout(Duration::from_secs(3), wake_started.notified())
+        .await
+        .expect("background wake reached the model without a new client prompt");
+    let next_id = gateway
+        .begin_call(
+            "session/prompt",
+            prompt(&session, json!([text_block("continue after wake")])),
+        )
+        .await;
+    timeout(Duration::from_secs(3), async {
+        while cell.handle().queued_previews().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("next prompt queued behind the active wake");
+    let requests = scripts.probes.lock().unwrap()[0].captured_requests();
+    assert_eq!(requests.len(), 2);
+    let notices: Vec<_> = requests[1]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            protocol::ConversationItem::BackgroundTaskNotice(notice) => Some(notice),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].entries[0].task_id, task_id);
+
+    wake_release.notify_one();
+    let result = gateway.wait_id(&next_id).await;
+    assert_eq!(stop_reason(&result), "end_turn", "{result}");
+    assert_eq!(scripts.submits(), 3);
+    assert!(gateway.trace().frames.iter().any(|frame| {
+        let update = &frame["params"]["update"];
+        frame["method"] == "session/update"
+            && frame["params"]["sessionId"] == session
+            && update["sessionUpdate"] == "agent_message_chunk"
+            && update["content"]["text"] == wake_text
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_background_wake_rejects_queued_prompt_when_it_needs_an_answer() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut question = ConversationResponse::assistant(
+        "",
+        vec![ToolCall {
+            id: "wake-question".into(),
+            name: "ask_user".into(),
+            arguments: json!({"question":"continue?", "schema":{
+                "type":"object", "properties":{"answer":{"type":"string"}}, "required":["answer"]
+            }})
+            .to_string(),
+        }],
+    );
+    question.stop_reason = Some(StopReason::ToolCalls);
+    let wake = ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: question,
+        }],
+    };
+    let (mut gateway, _, scripts) = start(Scripts::new(vec![vec![wake, done_turn()]]), None).await;
+    let session = open(&mut gateway).await;
+    let cell = gateway.gateway().lifecycle().session(&session).unwrap();
+    let tasks = cell.handle().tasks().unwrap();
+    let task_id = tasks.insert_test_task(
+        "echo wake",
+        Arc::new(Mutex::new("wake".into())),
+        tools::TaskStatus::Running,
+    );
+    tasks
+        .commit_terminal(
+            &task_id,
+            tools::TerminationReason::Exited(0),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+
+    let queued = "unrelated prompt queued before the question";
+    let queued_id = gateway
+        .begin_call(
+            "session/prompt",
+            prompt(&session, json!([text_block(queued)])),
+        )
+        .await;
+    timeout(Duration::from_secs(3), async {
+        while !cell
+            .handle()
+            .queued_previews()
+            .iter()
+            .any(|row| row == queued)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unrelated prompt queued behind the wake");
+    release.notify_one();
+    let result = gateway.wait_id(&queued_id).await;
+    assert!(result.get("error").is_some(), "{result}");
+    assert_eq!(scripts.submits(), 1);
+    timeout(Duration::from_secs(3), async {
+        while cell.is_busy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rejected foreground prompt releases its slot");
+
+    let result = gateway
+        .call(
+            "session/prompt",
+            prompt(&session, json!([text_block("actual answer")])),
+        )
+        .await;
+    assert_eq!(stop_reason(&result), "end_turn", "{result}");
+    assert_eq!(scripts.submits(), 2);
+    let items = cell.handle().items().await.unwrap();
+    assert!(items.iter().all(|item| {
+        !matches!(item, protocol::ConversationItem::User(user) if user.content == queued)
+    }));
+}
+
 /// Waiting for a live background task must not let the next model request
 /// overtake that task's output at the physical ACP writer.
 #[cfg(unix)]

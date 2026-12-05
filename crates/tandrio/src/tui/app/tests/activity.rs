@@ -2270,7 +2270,7 @@ fn expand_live_thought_compact_and_tool_finish_keep_user_fold() {
         }
     )));
 
-    v.set_ui_operation(Some(UiOperation::LoadingSession));
+    v.set_ui_operation(Some(UiOperation::Loading));
     v.apply_event(&SessionEvent::TurnEnded {
         prompt_id: "p1".into(),
         outcome: shell::TurnOutcome::Completed {

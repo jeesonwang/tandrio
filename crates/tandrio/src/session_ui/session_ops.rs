@@ -854,7 +854,7 @@ pub(crate) fn start_fork_replace(
         }
     };
     let request = SessionReplaceRequest {
-        operation: UiOperation::ForkingSession,
+        operation: UiOperation::Forking,
         cwd: None,
         resume_path: None,
         abandon_path: None,
@@ -1465,7 +1465,7 @@ mod tests {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
 
-        let finalize_fut = super::finalize_fork_with_worktree(
+        let mut finalize_fut = Box::pin(super::finalize_fork_with_worktree(
             guard,
             src_dir,
             layout,
@@ -1483,8 +1483,7 @@ mod tests {
                 let _ = done_tx.send(res.as_ref().map(|_| ()).map_err(|e| e.message.clone()));
                 res
             },
-        );
-        tokio::pin!(finalize_fut);
+        ));
 
         // Drive finalize_fork_with_worktree until the background fork task is spawned and entered.
         tokio::select! {
@@ -1548,7 +1547,7 @@ mod tests {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
 
-        let finalize_fut = super::finalize_fork_with_worktree(
+        let mut finalize_fut = Box::pin(super::finalize_fork_with_worktree(
             guard,
             repo.clone(),
             chat::SessionStorageLayout { root },
@@ -1562,8 +1561,7 @@ mod tests {
                     confirmed_unpublished: true,
                 })
             },
-        );
-        tokio::pin!(finalize_fut);
+        ));
 
         tokio::select! {
             _ = &mut finalize_fut => panic!("finalize must wait on gated fork transaction"),

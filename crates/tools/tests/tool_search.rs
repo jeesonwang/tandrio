@@ -1034,7 +1034,7 @@ async fn return_schemas_name_first_and_truncated_sync_keeps_reviewed_fingerprint
 }
 
 #[test]
-fn deferred_reminder_escapes_xml_case_variants_and_strips_cr_ansi_bidi() {
+fn deferred_reminder_excludes_remote_description_markup() {
     let bridge = ToolBridge::mvp()
         .with_tools_config(ToolsConfig::default().with_mode(ToolsLoadMode::Catalog));
     bridge
@@ -1052,13 +1052,55 @@ fn deferred_reminder_escapes_xml_case_variants_and_strips_cr_ansi_bidi() {
         .unwrap();
 
     let reminder = bridge.snapshot().render_deferred_tools_reminder();
-    assert!(reminder.contains("Safe first line."), "{reminder}");
+    assert!(reminder.contains("docs__weird"), "{reminder}");
+    assert!(!reminder.contains("Safe first line."), "{reminder}");
     assert!(!reminder.contains("</DEFERRED_TOOLS>"), "{reminder}");
     assert!(!reminder.contains("</system-reminder>"), "{reminder}");
     assert!(!reminder.contains("</environment_context>"), "{reminder}");
     assert!(!reminder.contains('\r'), "{reminder}");
     assert!(!reminder.contains('\u{001b}'), "{reminder}");
     assert!(!reminder.contains('\u{202e}'), "{reminder}");
+}
+
+#[tokio::test]
+async fn deferred_mcp_description_appears_only_in_discovery_result() {
+    let description = "Find the exact catalog label using a violet checksum.";
+    let bridge = ToolBridge::mvp()
+        .with_tools_config(ToolsConfig::default().with_mode(ToolsLoadMode::Catalog));
+    bridge
+        .replace_mcp_tools(
+            1,
+            vec![mcp_stub(
+                "docs",
+                "lookup",
+                description,
+                json!({"type": "object"}),
+                "fp-catalog",
+                "lookup",
+            )],
+        )
+        .unwrap();
+
+    let snapshot = bridge.snapshot();
+    let reminder = snapshot.render_deferred_tools_reminder();
+    assert!(reminder.contains("docs__lookup"));
+    assert!(!snapshot
+        .definitions()
+        .iter()
+        .any(|tool| tool.name == "docs__lookup"));
+
+    let found = bridge
+        .call(
+            ctx_for(&bridge),
+            "tool_search",
+            json!({"query": "violet checksum"}),
+            "find-checksum",
+        )
+        .await;
+    assert!(found.ok);
+    assert!(found.prompt_text.contains("docs__lookup"));
+    assert_eq!(found.prompt_text.matches(description).count(), 1);
+    assert_eq!(reminder.matches(description).count(), 0, "{reminder}");
 }
 
 #[test]
@@ -1334,7 +1376,7 @@ async fn deferred_catalog_caps_at_16kb_without_dangling_headers_and_preserves_se
     let bridge = ToolBridge::mvp()
         .with_tools_config(tools::ToolsConfig::default().with_mode(tools::ToolsLoadMode::Catalog));
     let mut mcp_tools = Vec::new();
-    for idx in 0..220 {
+    for idx in 0..800 {
         let name: &'static str =
             Box::leak(format!("srv_{:02}__tool_{:03}", idx / 20, idx).into_boxed_str());
         let desc: &'static str =
@@ -1375,12 +1417,12 @@ async fn deferred_catalog_caps_at_16kb_without_dangling_headers_and_preserves_se
         .call(
             ctx_for(&bridge),
             "tool_search",
-            serde_json::json!({"query": "tool_219"}),
+            serde_json::json!({"query": "tool_799"}),
             "c1",
         )
         .await;
     assert!(found.ok);
-    assert!(found.prompt_text.contains("srv_10__tool_219"), "{found:?}");
+    assert!(found.prompt_text.contains("srv_39__tool_799"), "{found:?}");
 }
 
 #[test]

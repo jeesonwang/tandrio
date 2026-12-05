@@ -8073,22 +8073,20 @@ async fn p2_large_batch_129_spawn_agent_keeps_first_request_surface() {
     }
 
     let (root_sampler, root_probe) = scripted_handle_with_limits(
-        vec![
-            calls_response(batch_calls),
-            calls_response(vec![tool_call(
-                "wt-first",
-                "wait_agent",
-                json!({"timeout_ms": 5000}),
-            )]),
-            completed("batch-129-done"),
-        ],
+        vec![calls_response(batch_calls), completed("batch-129-done")],
         64_000,
         512,
     );
 
     let child_probes: Arc<Mutex<Vec<ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
     let probes_obs = Arc::clone(&child_probes);
-    let child_batches = Arc::new(Mutex::new(VecDeque::from(vec![vec![completed("ex-ok")]])));
+    // Hold the child result until the parent has finished the spawn batch.
+    let child_release = Arc::new(Notify::new());
+    let child_batches = Arc::new(Mutex::new(VecDeque::from(vec![vec![gated_text(
+        Arc::new(Notify::new()),
+        Arc::clone(&child_release),
+        "ex-ok",
+    )]])));
 
     let wiring = SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
@@ -8130,6 +8128,7 @@ async fn p2_large_batch_129_spawn_agent_keeps_first_request_surface() {
     .unwrap();
 
     let out = prompt_outcome(&root_handle, "p-129", "spawn 129 batch").await;
+    child_release.notify_one();
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
 
     let ctrl = root_handle.agent_control().unwrap();

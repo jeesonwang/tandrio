@@ -834,6 +834,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -1024,6 +1027,9 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -2669,8 +2675,8 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
     release_restore.notify_one();
     timeout(Duration::from_secs(2), async {
         loop {
-            let ready = ui_ops.lock().expect("ui_ops").last().copied()
-                == Some(Some(UiOperation::ClearingSession));
+            let ready =
+                ui_ops.lock().expect("ui_ops").last().copied() == Some(Some(UiOperation::Clearing));
             if ready {
                 break;
             }
@@ -4912,6 +4918,9 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -5292,6 +5301,9 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -6156,6 +6168,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -6326,6 +6341,9 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -6493,6 +6511,9 @@ fn spawn_gated_delete_handle(
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -6648,6 +6669,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -6807,6 +6831,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -7271,6 +7298,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -7338,7 +7368,7 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
         let ops = ui_ops.lock().expect("ui_ops");
         assert_eq!(
             ops.last().copied(),
-            Some(Some(UiOperation::ClearingSession)),
+            Some(Some(UiOperation::Clearing)),
             "entering Creating must set the UI operation: {ops:?}"
         );
     }
@@ -7363,7 +7393,7 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
         let ops = ui_ops.lock().expect("ui_ops");
         assert_eq!(
             ops.last().copied(),
-            Some(Some(UiOperation::ClearingSession)),
+            Some(Some(UiOperation::Clearing)),
             "TurnEnded must not clear UI Creating operation: {ops:?}"
         );
         assert!(
@@ -7523,6 +7553,9 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -7979,6 +8012,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(Ok(()));
                 }
                 SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::InspectLocalAccepted { .. } => {
+                    panic!("unexpected local-acceptance probe in mock actor");
+                }
                 SessionCommand::SkillClient {
                     client_submission,
                     accepted_to,
@@ -11345,8 +11381,7 @@ async fn fork_rolls_back_worktree_when_fork_history_fails() {
             h.ui_ops
                 .lock()
                 .unwrap()
-                .iter()
-                .any(|op| *op == Some(UiOperation::ForkingSession))
+                .contains(&Some(UiOperation::Forking))
                 && h.ui_ops.lock().unwrap().last() == Some(&None)
                 && !h.systems.lock().unwrap().is_empty()
         },

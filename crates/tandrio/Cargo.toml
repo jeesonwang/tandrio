@@ -80,6 +80,8 @@ arboard = { version = "=3.5.0", features = ["wayland-data-control"] }
 image = { workspace = true }
 
 [dev-dependencies]
+# SessionCommand test doubles also cover the shell's opt-in probe variant.
+shell = { path = "../shell", features = ["test-local-accepted"] }
 tandrio = { path = ".", features = ["test-support"] }
 wiremock.workspace = true
 tempfile = { workspace = true }

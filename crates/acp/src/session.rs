@@ -1592,7 +1592,6 @@ impl SessionCell {
             }
             Err(error) => return Err(error),
         };
-        let session_id = request.session_id.clone();
         if !matches!(intake, Intake::Prompt | Intake::Skill { .. }) {
             return self
                 .drive_local_v1(rpc, prompt_id, prepared, intake, turn_cancel)
@@ -1641,34 +1640,11 @@ impl SessionCell {
             &self.inner.handle.session_id(),
             crate::session_lifecycle::ReceiptOwner::lease(lease),
         );
-        match accepted_rx.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                return self
-                    .finish(
-                        rpc,
-                        Err(ProtocolError::internal(error.to_string())),
-                        Some(&mut events),
-                        Vec::new(),
-                    )
-                    .await;
-            }
-            Err(_) => {
-                return self
-                    .finish(
-                        rpc,
-                        Err(ProtocolError::internal("prompt receipt closed")),
-                        Some(&mut events),
-                        Vec::new(),
-                    )
-                    .await;
-            }
-        }
         self.drive_turn(
             rpc,
-            &session_id,
             &prompt_id,
             turn_cancel,
+            accepted_rx,
             outcome_rx,
             &mut events,
         )
@@ -2153,9 +2129,14 @@ impl SessionCell {
                             } else {
                                 // With no active ACP consumer, this pump physically
                                 // confirms each preceding packet before reading the
-                                // next. Never infer that while an older token is retained.
-                                !inner.busy.load(Ordering::SeqCst)
-                                    && unconfirmed.is_none()
+                                // next. A client reserving its foreground slot does
+                                // not own the currently running background wake.
+                                (!inner.busy.load(Ordering::SeqCst) || {
+                                    let cursor =
+                                        inner.root_cursor.lock().expect("root source cursor");
+                                    !cursor.closed
+                                        && cursor.owns_background_wake(packet.source.as_deref())
+                                }) && unconfirmed.is_none()
                                     && deferred_command.is_none()
                                     && rx.confirmed_prefix_before(token)
                             }
@@ -2332,6 +2313,27 @@ impl SessionCell {
                     }
                     let emitted = !packet.root_rejected && !packet.writes.is_empty();
                     confirm_packet_terminal_writes(&mut packet, emitted);
+                    if let Some((prompt_id, TurnOutcome::WaitingUser { .. })) =
+                        packet.completed_background_wake(&inner)
+                    {
+                        let prompt_id = prompt_id.to_owned();
+                        // A prompt holder may have registered during this write.
+                        // Let it settle its queue entry, or release the wake before
+                        // another holder can submit a prompt behind it.
+                        let active = inner.v1_active.lock();
+                        if active.pending_handoffs != 0 {
+                            returned.push_front(packet);
+                            return false;
+                        }
+                        if let Some(sender) = active.sender.as_ref() {
+                            if sender.send(packet).is_ok() {
+                                return false;
+                            }
+                        }
+                        finish_token(&mut rx, token);
+                        inner.handle.send(SessionCommand::ReleaseTurn { prompt_id });
+                        return false;
+                    }
                     finish_token(&mut rx, token);
                     if packet.root_rejected {
                         return false;
@@ -2350,7 +2352,9 @@ impl SessionCell {
                             if waiter.send(done).is_ok() {
                                 let _ = ack_rx.await;
                             }
-                        } else if inner.v1_active.lock().sender.is_none() {
+                        } else if packet.completed_background_wake(&inner).is_some()
+                            || inner.v1_active.lock().sender.is_none()
+                        {
                             inner.handle.send(SessionCommand::ReleaseTurn {
                                 prompt_id: prompt_id.clone(),
                             });
@@ -2680,7 +2684,7 @@ impl SessionCell {
                                 finish_token(&mut rx, token);
                                 break 'event false;
                             }
-                            if matches!(packet.event, SessionEvent::PromptStarted { .. }) {
+                            if root_turn_start(&packet.event).is_some() {
                                 after_idle = false;
                                 projection_failed = false;
                             }
@@ -2961,26 +2965,44 @@ impl SessionCell {
     async fn drive_turn(
         &self,
         rpc: RpcToken,
-        _session_id: &v1::SessionId,
         prompt_id: &str,
         turn_cancel: CancellationToken,
+        mut accepted_rx: oneshot::Receiver<Result<chat::PromptAccepted, PromptInsertError>>,
         outcome_rx: oneshot::Receiver<TurnOutcome>,
         events: &mut EventHold<'_>,
     ) -> AcpResult<()> {
         let outcome_rx = outcome_rx;
         tokio::pin!(outcome_rx);
+        let mut accepted = false;
         let mut outcome = None;
         let mut ended = None;
         let mut cause = None;
         let mut tickets = Vec::new();
         let mut deadline: Option<tokio::time::Instant> = None;
         loop {
-            if outcome.is_some() && ended.is_some() {
+            if accepted && outcome.is_some() && ended.is_some() {
                 break;
             }
             tokio::select! {
                 biased;
-                result = outcome_rx.as_mut(), if outcome.is_none() => {
+                result = &mut accepted_rx, if !accepted => {
+                    match result {
+                        Ok(Ok(_)) => accepted = true,
+                        failed => {
+                            let message = match failed {
+                                Ok(Err(error)) => error.to_string(),
+                                _ => "prompt receipt closed".into(),
+                            };
+                            return self.finish(
+                                rpc,
+                                Err(ProtocolError::internal(message)),
+                                Some(events),
+                                tickets,
+                            ).await;
+                        }
+                    }
+                }
+                result = outcome_rx.as_mut(), if accepted && outcome.is_none() => {
                     match result {
                         Ok(value) => outcome = Some(value),
                         Err(_) => {
@@ -3071,14 +3093,30 @@ impl SessionCell {
                         let emitted = !packet.root_rejected && !packet.writes.is_empty();
                         confirm_packet_terminal_writes(packet, emitted);
                     }
-                    if written_window_due(&self.inner, tickets.len()) {
+                    // The actor cannot admit this prompt until the wake's exact
+                    // terminal and preceding writes have been acknowledged.
+                    let wake = packet.completed_background_wake(&self.inner).map(|(id, outcome)| {
+                        (id.to_owned(), matches!(outcome, TurnOutcome::WaitingUser { .. }))
+                    });
+                    if wake.is_some() || written_window_due(&self.inner, tickets.len()) {
                         if let Err(error) = self.inner.links.outbox.barrier(&tickets).await {
                             consumer_fault(&self.inner, error.clone());
                             return self.finish(rpc, Err(error), Some(events), tickets).await;
                         }
                         // The pump owns the receiver; return only the exact
                         // tokens whose entire ticket prefix actually flushed.
-                        events.finish_all();
+                        if let Some((wake_id, waiting_user)) = wake {
+                            if let Err(error) = events.finish_all_confirmed().await {
+                                consumer_fault(&self.inner, error.clone());
+                                return self.finish(rpc, Err(error), Some(events), tickets).await;
+                            }
+                            if waiting_user && !accepted {
+                                self.inner.handle.queue_remove(prompt_id.to_owned());
+                            }
+                            self.inner.handle.send(SessionCommand::ReleaseTurn { prompt_id: wake_id });
+                        } else {
+                            events.finish_all();
+                        }
                         tickets.clear();
                     }
                 }
@@ -4280,6 +4318,7 @@ struct RootSourceCursor {
     /// The accepted start is also the source of its prepaid completion, even
     /// when compaction advances the epoch of later displays in this turn.
     started: Option<Arc<shell::PresentationSource>>,
+    started_background_wake: bool,
     current: Option<Arc<shell::PresentationSource>>,
     closed: bool,
     boundary: Option<RootBinding>,
@@ -4295,6 +4334,15 @@ impl Drop for RootSourceCursor {
 
 fn same_root_operation(a: &shell::PresentationSource, b: &shell::PresentationSource) -> bool {
     a.generation() == b.generation() && a.display_source().owner == b.display_source().owner
+}
+fn root_turn_start(event: &SessionEvent) -> Option<&str> {
+    match event {
+        SessionEvent::PromptStarted { prompt_id, .. }
+        | SessionEvent::BackgroundWakeStarted {
+            turn_id: prompt_id, ..
+        } => Some(prompt_id),
+        _ => None,
+    }
 }
 fn root_global_event(event: &SessionEvent) -> bool {
     matches!(
@@ -4323,6 +4371,15 @@ fn root_global_event(event: &SessionEvent) -> bool {
     )
 }
 impl RootSourceCursor {
+    fn owns_background_wake(&self, source: Option<&shell::PresentationSource>) -> bool {
+        self.started_background_wake
+            && self
+                .started
+                .as_deref()
+                .zip(source)
+                .is_some_and(|(started, source)| same_root_operation(started, source))
+    }
+
     fn prune_background(&mut self) {
         let mut slot = &mut self.background;
         while slot.is_some() {
@@ -4399,8 +4456,8 @@ impl RootSourceCursor {
             // neither close nor replace the running foreground.
             return turn == Some(prompt_id.as_str());
         }
-        if let SessionEvent::PromptStarted { prompt_id, .. } = event {
-            return turn == Some(prompt_id.as_str())
+        if let Some(prompt_id) = root_turn_start(event) {
+            return turn == Some(prompt_id)
                 && source.generation() != 0
                 && self.current.as_ref().is_none_or(|previous| {
                     source.generation() > previous.generation()
@@ -4451,8 +4508,10 @@ impl RootSourceCursor {
             return;
         };
         match event {
-            SessionEvent::PromptStarted { .. } => {
+            _ if root_turn_start(event).is_some() => {
                 self.started = Some(source.clone());
+                self.started_background_wake =
+                    matches!(event, SessionEvent::BackgroundWakeStarted { .. });
                 self.current = Some(source.clone());
                 self.closed = false;
             }
@@ -4579,6 +4638,18 @@ mod packet_layout_check {
     }
 }
 impl DequeuedEvent {
+    fn completed_background_wake(&self, inner: &SessionInner) -> Option<(&str, &TurnOutcome)> {
+        let SessionEvent::TurnEnded { prompt_id, outcome } = &self.event else {
+            return None;
+        };
+        if self.root_rejected {
+            return None;
+        }
+        let cursor = inner.root_cursor.lock().expect("root source cursor");
+        (cursor.closed && cursor.owns_background_wake(self.source.as_deref()))
+            .then_some((prompt_id.as_str(), outcome))
+    }
+
     fn new(
         event: SessionEvent,
         token: Option<EventWriteToken>,
@@ -5349,7 +5420,7 @@ async fn admit_root_envelope(
     }
     if !packet.root_history_prepared {
         retain_root_history(inner, &packet.event)?;
-        if matches!(packet.event, SessionEvent::PromptStarted { .. }) {
+        if root_turn_start(&packet.event).is_some() {
             if let Some(source) = &packet.source {
                 inner
                     .history_epoch
@@ -6161,7 +6232,10 @@ fn retain_root_history(inner: &SessionInner, event: &SessionEvent) -> AcpResult<
                 .history_epoch
                 .fetch_max(source.history_epoch, Ordering::SeqCst);
         }
-        SessionEvent::PromptStarted { prompt_id, .. } => {
+        SessionEvent::PromptStarted { prompt_id, .. }
+        | SessionEvent::BackgroundWakeStarted {
+            turn_id: prompt_id, ..
+        } => {
             let mut turn = inner.history_turn.lock().expect("history turn");
             if turn.as_ref().is_none_or(|old| old.value != *prompt_id) {
                 *turn = Some(retained_identity(inner, prompt_id)?);
