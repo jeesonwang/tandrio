@@ -251,6 +251,7 @@ impl TuiView {
                     } else if self.begin_queue_edit(id.clone()) {
                         Some(InputEvent::QueueBeginEdit(id))
                     } else if queue_was_focused {
+                        self.invalidate_rail_frame();
                         if let Some(pane) = self.overlays.queue.as_mut() {
                             pane.focused = true;
                         }

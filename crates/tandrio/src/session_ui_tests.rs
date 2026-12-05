@@ -141,6 +141,7 @@ struct RecordingView<V: SessionView = NullView> {
     bound_changes: Arc<Mutex<Vec<String>>>,
     changes_snapshots: Arc<Mutex<Vec<tools::SessionChangesSnapshot>>>,
     model_footers: ModelFooterLog,
+    rail_task_snapshots: Arc<Mutex<Vec<crate::ui::RailTaskSnapshot>>>,
 }
 
 impl RecordingView<NullView> {
@@ -184,6 +185,7 @@ impl<V: SessionView> RecordingView<V> {
             bound_changes: Arc::new(Mutex::new(Vec::new())),
             changes_snapshots: Arc::new(Mutex::new(Vec::new())),
             model_footers: Arc::new(Mutex::new(Vec::new())),
+            rail_task_snapshots: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -280,6 +282,22 @@ impl<V: SessionView> SessionView for RecordingView<V> {
             .expect("changes_snapshots")
             .push(snapshot.clone());
         self.inner.set_changes(snapshot);
+    }
+    fn bind_rail_tasks(&mut self, session_id: &str, generation: u64) {
+        self.inner.bind_rail_tasks(session_id, generation);
+    }
+    fn set_rail_task_snapshot(&mut self, snapshot: &crate::ui::RailTaskSnapshot) {
+        self.rail_task_snapshots
+            .lock()
+            .unwrap()
+            .push(snapshot.clone());
+        self.inner.set_rail_task_snapshot(snapshot);
+    }
+    fn take_rail_task_refresh_request(&mut self) -> bool {
+        self.inner.take_rail_task_refresh_request()
+    }
+    fn rail_task_metadata_demand(&self) -> bool {
+        self.inner.rail_task_metadata_demand()
     }
     fn set_context_window(&mut self, window: u64) {
         self.inner.set_context_window(window);
@@ -13468,4 +13486,250 @@ async fn mid_turn_queued_new_skill_resolves_without_deadlocking_active_permissio
         .iter()
         .any(|i| matches!(i, ConversationItem::User(u) if u.content.contains("PERM-QUEUED-BODY"))));
     let _ = rt.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_responsive() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "rail-root".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/rail-root.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let (queries_tx, mut queries_rx) = mpsc::unbounded_channel();
+    let actor = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    queries_tx.send(respond_to).unwrap();
+                }
+                SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                    let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
+                    break;
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+                SessionCommand::Delete { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+                SessionCommand::Shutdown => break,
+                _ => panic!("rail metadata must not read logs, query tree tasks, or start a model"),
+            }
+        }
+    });
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    *view.input_text.lock().unwrap() = Some("draft while loading".into());
+    let draft = view.input_text.clone();
+    let snapshots = view.rail_task_snapshots.clone();
+    let modes = view.permission_modes.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+    let first = timeout(Duration::from_secs(1), queries_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let initial_modes = modes.lock().unwrap().len();
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    timeout(Duration::from_secs(1), async {
+        while modes.lock().unwrap().len() == initial_modes {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("root input must run while full metadata is pending");
+    assert!(snapshots
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.state == crate::ui::RailTaskLoadState::Loading && s.records.is_none()));
+    first
+        .send(Ok(vec![tools::TaskRecordSnapshot {
+            id: "done".into(),
+            tool_call_id: None,
+            owner_session_id: Some("rail-root".into()),
+            owner_agent_path: None,
+            command: "finished command".into(),
+            description: None,
+            cwd: None,
+            started_at_ms: 1,
+            finished_at_ms: None,
+            phase: tools::TaskPhase::Running,
+            termination: None,
+            cleanup_unconfirmed: false,
+            output_drain_incomplete: false,
+            log_availability: tools::LogAvailability::Unavailable,
+            output_bytes: 0,
+            tail_preview: String::new(),
+            needs_model_delivery: false,
+            origin_branch_active: true,
+        }]))
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while !snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.state == crate::ui::RailTaskLoadState::Ready)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    event_tx
+        .send(SessionEvent::TaskCompleted {
+            session_id: "rail-child".into(),
+            task_id: "unrelated".into(),
+            tool_call_id: None,
+            label: "unrelated".into(),
+            duration_ms: 1,
+            termination: tools::TerminationReason::Exited(0),
+            output_drain_incomplete: false,
+            cleanup_unconfirmed: false,
+            log_availability: tools::LogAvailability::Unavailable,
+            summary: String::new(),
+            correlation: None,
+        })
+        .unwrap();
+    let initial_modes = modes.lock().unwrap().len();
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    timeout(Duration::from_secs(1), async {
+        while modes.lock().unwrap().len() == initial_modes {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        queries_rx.try_recv().is_err(),
+        "unrelated child must not start a root history query"
+    );
+    // A root completion must refresh even though no model turn is running.
+    event_tx
+        .send(SessionEvent::TaskCompleted {
+            session_id: "rail-root".into(),
+            task_id: "done".into(),
+            tool_call_id: None,
+            label: "done".into(),
+            duration_ms: 1,
+            termination: tools::TerminationReason::Exited(0),
+            output_drain_incomplete: false,
+            cleanup_unconfirmed: false,
+            log_availability: tools::LogAvailability::Unavailable,
+            summary: String::new(),
+            correlation: None,
+        })
+        .unwrap();
+    let pending = timeout(Duration::from_secs(1), queries_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        queries_rx.try_recv().is_err(),
+        "unrelated child must not invalidate root history"
+    );
+    pending.send(Err("metadata unavailable".into())).unwrap();
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if snapshots
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|snapshot| snapshot.state == crate::ui::RailTaskLoadState::Failed)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the failed idle refresh must publish its status");
+    {
+        let snapshots = snapshots.lock().unwrap();
+        for snapshot in snapshots.iter().rev().take(2) {
+            let record = &snapshot.records.as_ref().unwrap()[0];
+            assert_eq!(record.id, "done");
+            assert_eq!(
+                record.phase,
+                tools::TaskPhase::Terminal,
+                "{:?}",
+                snapshot.state
+            );
+            assert_eq!(
+                record.termination,
+                Some(tools::TerminationReason::Exited(0))
+            );
+        }
+    }
+    event_tx
+        .send(SessionEvent::TaskStarted {
+            session_id: "rail-root".into(),
+            task_id: "next".into(),
+            command: "next command".into(),
+            description: None,
+            tool_call_id: None,
+            cwd: None,
+            started_at_ms: 3,
+            correlation: None,
+        })
+        .unwrap();
+    let pending = timeout(Duration::from_secs(1), queries_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
+        })
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while draft.lock().unwrap().as_deref() != Some("") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancel must clear the root draft without awaiting metadata");
+    input_tx.send(InputEvent::Eof).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(1), ui)
+            .await
+            .expect("close must not await metadata")
+            .unwrap(),
+        0
+    );
+    tokio::task::yield_now().await;
+    assert!(
+        pending.is_closed(),
+        "leaving the session must abort metadata query"
+    );
+    actor.await.unwrap();
 }

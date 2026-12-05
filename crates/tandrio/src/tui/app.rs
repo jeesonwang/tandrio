@@ -1,3 +1,4 @@
+mod activity_rail;
 mod cards;
 mod chrome;
 mod clipboard_state;
@@ -128,7 +129,7 @@ const ESC_REWIND_HINT: &str = "press again to rewind";
 enum TuiTerminal {
     Crossterm(Terminal<CrosstermBackend<Stdout>>),
     #[cfg(test)]
-    Test(Terminal<TestBackend>),
+    Test(Terminal<TestBackend>, bool),
 }
 
 #[derive(Debug)]
@@ -195,6 +196,9 @@ pub(crate) struct FrameGeometry {
     cue_button: Rect,
     /// Right rail from the last committed frame. Empty when the rail is closed.
     rail_area: Rect,
+    rail_controls: Vec<(super::rail::RailControl, Rect)>,
+    rail_lists: Vec<(super::rail::activity::RailGroupKind, Rect)>,
+    rail_generation: u64,
     #[cfg(test)]
     footer_area: Rect,
     pub(crate) card_layout: Option<CardLayout>,
@@ -215,7 +219,7 @@ impl TuiTerminal {
         match self {
             Self::Crossterm(t) => t.size(),
             #[cfg(test)]
-            Self::Test(t) => t.size(),
+            Self::Test(t, _) => t.size(),
         }
     }
 
@@ -223,7 +227,7 @@ impl TuiTerminal {
         match self {
             Self::Crossterm(t) => t.resize(area),
             #[cfg(test)]
-            Self::Test(t) => t.resize(area),
+            Self::Test(t, _) => t.resize(area),
         }
     }
 
@@ -237,7 +241,10 @@ impl TuiTerminal {
                 Ok(())
             }
             #[cfg(test)]
-            Self::Test(t) => {
+            Self::Test(t, fail_next_draw) => {
+                if std::mem::take(fail_next_draw) {
+                    return Err(io::Error::other("injected terminal draw failure"));
+                }
                 t.draw(f)?;
                 Ok(())
             }
@@ -275,12 +282,20 @@ pub struct TuiView {
     bound_changes_session: String,
     changes_generation: u64,
     running: Vec<tools::RunningTaskSnapshot>,
+    pub(crate) rail_task_snapshot: Option<crate::ui::RailTaskSnapshot>,
+    pub(crate) rail_task_group: super::rail::activity::RailGroupState,
+    rail_subagent_group: super::rail::activity::RailGroupState,
+    rail_running_cells: Vec<Position>,
+    /// Activation eligibility is revoked on a failed frame without losing geometry.
+    rail_frame_valid: bool,
+    /// Set only by successful-frame visibility integration; false until committed.
+    pub(crate) rail_task_demand: bool,
+    pub(crate) rail_task_refresh_requested: bool,
+    rail_task_all_requested: bool,
     /// Rail body height from the last layout trial. Zero before the rail is measured.
     rail_budget_height: u16,
     /// Last layout kept the full width because the mode was not Normal.
     rail_layout_suppressed: bool,
-    /// Elapsed labels painted for live subagents. Used to redraw only when they change.
-    painted_subagent_elapsed: Option<String>,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
     mention_list: Option<Vec<String>>,
@@ -335,9 +350,10 @@ pub struct TuiView {
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
-    /// Left button went down on the rail. The gesture is ignored until release,
-    /// even if the pointer leaves the rail or the rail closes.
+    /// Keep every rail-initiated gesture captured, even after its intent is canceled.
     rail_press: bool,
+    rail_control_arm: Option<activity_rail::RailControlArm>,
+    rail_completion_open: bool,
     /// Last mouse position, used to restyle interactive controls.
     pointer_position: Option<Position>,
     /// Header already selected in scrollback on mouse-down. Release toggles
@@ -397,7 +413,7 @@ impl TuiView {
     pub fn headless_for_test(width: u16, height: u16) -> Self {
         let backend = TestBackend::new(width, height);
         let terminal = Terminal::new(backend).expect("test terminal");
-        Self::new(TuiTerminal::Test(terminal), false, width, height)
+        Self::new(TuiTerminal::Test(terminal, false), false, width, height)
     }
 
     fn new(terminal: TuiTerminal, entered: bool, width: u16, height: u16) -> Self {
@@ -433,9 +449,16 @@ impl TuiView {
             bound_changes_session: String::new(),
             changes_generation: 0,
             running: Vec::new(),
+            rail_task_snapshot: None,
+            rail_task_group: Default::default(),
+            rail_subagent_group: Default::default(),
+            rail_running_cells: Vec::new(),
+            rail_frame_valid: false,
+            rail_task_demand: false,
+            rail_task_refresh_requested: false,
+            rail_task_all_requested: false,
             rail_budget_height: 0,
             rail_layout_suppressed: false,
-            painted_subagent_elapsed: None,
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
             mention_list: None,
@@ -489,6 +512,8 @@ impl TuiView {
             permission_text_selection: None,
             pointer_dragged: false,
             rail_press: false,
+            rail_control_arm: None,
+            rail_completion_open: false,
             pointer_position: None,
             header_toggle_arm: None,
             subagent_open_request: None,
@@ -669,7 +694,7 @@ impl TuiView {
     #[cfg(test)]
     pub(crate) fn test_backend(&self) -> &TestBackend {
         match &self.terminal {
-            TuiTerminal::Test(t) => t.backend(),
+            TuiTerminal::Test(t, _) => t.backend(),
             TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),
         }
     }
@@ -677,7 +702,7 @@ impl TuiView {
     #[cfg(test)]
     fn test_backend_mut(&mut self) -> &mut TestBackend {
         match &mut self.terminal {
-            TuiTerminal::Test(t) => t.backend_mut(),
+            TuiTerminal::Test(t, _) => t.backend_mut(),
             TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),
         }
     }

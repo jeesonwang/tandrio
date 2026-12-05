@@ -39,9 +39,13 @@ mod commands;
 mod event_loop;
 mod input;
 mod overlay_build;
+mod rail_tasks;
 mod restore;
 mod runtime;
 mod session_ops;
+
+#[cfg(test)]
+pub(crate) use rail_tasks::{RailTaskReceipt, RailTaskRefresh};
 
 pub(crate) use crate::ui::UiOperation;
 pub use crate::ui::{ComposerDraft, InputEvent, PromptQueueView, SessionPickerEntry, Submission};

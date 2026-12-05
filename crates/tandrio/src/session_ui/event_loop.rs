@@ -24,6 +24,7 @@ use super::overlay_build::{
     notify_user, refresh_mcps_overlay, show_rewind_report, sync_skills_cache_and_view,
     SkillReloadContext,
 };
+use super::rail_tasks::RailTaskRefresh;
 use super::runtime::{
     publish_model_footer, AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot,
 };
@@ -46,8 +47,13 @@ fn refresh_route_chrome(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
     view.set_context_window(rt.status.context_window);
 }
 
-fn publish_running_tasks(view: &mut dyn SessionView, handle: &SessionHandle) {
+fn publish_running_tasks(
+    view: &mut dyn SessionView,
+    handle: &SessionHandle,
+    rail_tasks: &mut RailTaskRefresh,
+) {
     let tasks = handle.running_tasks();
+    rail_tasks.observe_running(&tasks);
     view.set_running_tasks(&tasks);
 }
 
@@ -315,6 +321,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         rt.seed_completed_tasks(&items);
     }
     rt.sync_status_from_live();
+    let mut rail_tasks = RailTaskRefresh::default();
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -363,7 +370,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         publish_model_footer(view, &rt.status, &rt.catalog);
     }
     view.bind_subagent_reader(rt.handle.agent_control());
-    publish_running_tasks(view, &rt.handle);
+    rail_tasks.bind_view(&rt.handle, view);
     let mut changes_rx = rt.handle.subscribe_changes();
     let mut changes_open = true;
     publish_bound_changes(view, &rt.handle, &mut changes_rx);
@@ -382,6 +389,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
 
     loop {
         settle_idle_permissions(&mut rt, view);
+        if view.take_rail_task_refresh_request() {
+            rail_tasks.invalidate();
+        }
+        rail_tasks.set_demand(view.rail_task_metadata_demand());
+        rail_tasks.request(&rt.handle);
+        rail_tasks.publish_loading(view);
+        let rail_retry_deadline = rail_tasks.retry_deadline();
         tokio::select! {
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
@@ -392,7 +406,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             },
             event = events.recv(), if rt.delete_rx.is_none() => match event {
                 Some(event) => {
-                    publish_running_tasks(view, &rt.handle);
+                    publish_running_tasks(view, &rt.handle, &mut rail_tasks);
+                    if rt.owns_rail_task_event(&event) {
+                        rail_tasks.observe_task_event(&event);
+                    }
                     view.apply_event(&event);
                     rt.apply_task_lifecycle_event(&event, view).await;
                     if let SessionEvent::SubagentUpdated { snapshot } = &event {
@@ -755,7 +772,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             }, if rt.rewind_rx.is_some() => {
                 rt.rewind_rx = None;
-                publish_running_tasks(view, &rt.handle);
+                publish_running_tasks(view, &rt.handle, &mut rail_tasks);
                 changes_open = sync_changes_now(view, &rt.handle, &mut changes_rx);
                 match rewind {
                     Some(Ok(report)) => {
@@ -833,6 +850,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             None
                         };
                         rt.queued_asks.clear();
+                        rail_tasks.cancel();
                         install_prepared_session(
                             &mut rt.handle,
                             &mut events,
@@ -857,6 +875,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             branch.as_deref(),
                         )
                         .await;
+                        rail_tasks.bind_view(&rt.handle, view);
                         if let Some(warning) = abandon_warning {
                             view.system(&warning, SystemKind::Error);
                         }
@@ -963,7 +982,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             }, if term_rx.is_some() => match term {
                 Some(ev) => {
-                    publish_running_tasks(view, &rt.handle);
+                    publish_running_tasks(view, &rt.handle, &mut rail_tasks);
                     if let Some(input) = view.handle_terminal(ev) {
                         if let Some(code) = rt.dispatch_input(input, view).await {
                             return finish_session_loop(view, rt.replace_phase, code);
@@ -985,6 +1004,16 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
             },
+            receipt = rail_tasks.recv(), if rail_tasks.in_flight() => {
+                if let Some(snapshot) = receipt.and_then(|receipt| rail_tasks.accept(receipt)) {
+                    view.set_rail_task_snapshot(&snapshot);
+                }
+            },
+            _ = async {
+                if let Some(deadline) = rail_retry_deadline {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                }
+            }, if rail_retry_deadline.is_some() => {},
             snapshot = changes_rx.recv(), if changes_open => {
                 match snapshot {
                     Some(snapshot) => view.set_changes(&snapshot),
@@ -992,7 +1021,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             },
             _ = ticks.tick(), if view.needs_frame() || view.needs_running_task_poll() => {
-                publish_running_tasks(view, &rt.handle);
+                publish_running_tasks(view, &rt.handle, &mut rail_tasks);
                 view.tick(Instant::now());
             },
             _ = branch_polls.tick(), if view.branch_poll_interval().is_some() => {

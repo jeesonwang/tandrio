@@ -17,6 +17,9 @@ use tools::{
 #[path = "rail_preview.rs"]
 mod preview;
 
+#[path = "rail_compact.rs"]
+mod compact;
+
 fn todo(content: &str) -> TodoItem {
     TodoItem {
         id: content.to_string(),
@@ -334,8 +337,8 @@ fn rail_paints_subagent_status_in_running_color() {
         .modifier
         .contains(Modifier::BOLD));
     assert!(title_x > v.geometry.transcript_area.right());
-    let status_y = find_row(&v, "running").expect("running status");
-    assert_eq!(fg_of_text(&v, status_y, "running"), rgb(RUNNING));
+    let status_y = find_row(&v, "Implement Task 5").expect("running row");
+    assert_eq!(fg_of_text(&v, status_y, "⠋"), rgb(RUNNING));
     assert!(buffer_has(&v, "Implement Task 5"), "{}", v.test_backend());
 }
 
@@ -394,14 +397,14 @@ fn rail_paints_changes_and_running() {
     assert_eq!(fg_of_text(&v, file_y, "-5"), rgb(DIFF_DELETE));
     let unknown_y = find_row(&v, "notes").expect("unknown file");
     assert_eq!(fg_of_text(&v, unknown_y, "?"), rgb(MUTED));
-    let running_y = find_row(&v, "Running 1").expect("running title");
-    assert_eq!(fg_of_text(&v, running_y, "Running"), rgb(FG));
+    let running_y = find_row(&v, "Background Tasks").expect("task title");
+    assert_eq!(fg_of_text(&v, running_y, "Background Tasks"), rgb(FG));
     assert!(
-        !v.test_backend().buffer()[(column_of(&v, running_y, "Running"), running_y)]
+        !v.test_backend().buffer()[(column_of(&v, running_y, "Background Tasks"), running_y)]
             .modifier
             .contains(Modifier::BOLD)
     );
-    assert!(buffer_has(&v, "Run cargo test"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "cargo test"), "{}", v.test_backend());
 
     let mut loading = TuiView::headless_for_test(80, 24);
     loading.changes = changes_snapshot(ChangesAvailability::Loading, true, Vec::new());
@@ -477,18 +480,9 @@ fn rail_paints_known_diff_counts_without_path_tokens() {
     );
     v.draw().unwrap();
 
-    let status_y = find_row(&v, "running \u{00b7}").expect("elapsed status");
-    assert_rail_fg(&v, status_y, "running", rgb(RUNNING));
-    assert_rail_fg(&v, status_y, "\u{00b7}", rgb(DIM));
-    let elapsed_text = buffer_row(&v, status_y)
-        .split('\u{00b7}')
-        .nth(1)
-        .expect("elapsed")
-        .split_whitespace()
-        .next()
-        .expect("elapsed token")
-        .to_string();
-    assert_rail_fg(&v, status_y, &elapsed_text, rgb(MUTED));
+    let status_y = find_row(&v, "ship").expect("running row");
+    assert_rail_fg(&v, status_y, "⠋", rgb(RUNNING));
+    assert!(!buffer_has(&v, "running ·"));
 
     let totals_y = find_row(&v, "+1,413 -7").expect("totals");
     assert_rail_fg(&v, totals_y, "+1,413", rgb(DIFF_INSERT));
@@ -879,7 +873,7 @@ fn rail_running_line_uses_the_registry() {
     v.set_running_tasks(&tasks.running_snapshots());
     v.draw().unwrap();
     assert!(
-        buffer_has(&v, "Run cargo test"),
+        buffer_has(&v, "cargo test"),
         "registry command first line\n{}",
         v.test_backend()
     );
@@ -912,9 +906,12 @@ fn rail_running_task_clears_after_the_parent_turn() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_running_tasks(&tasks.running_snapshots());
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Run sleep 5"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "sleep 5"), "{}", v.test_backend());
     assert!(rail_is_open(&v), "{}", v.test_backend());
-    assert!(!v.needs_frame(), "parent turn is idle");
+    assert!(
+        v.needs_frame(),
+        "visible running task animates while parent is idle"
+    );
     assert!(v.needs_running_task_poll());
 
     *status.lock().expect("status") = TaskStatus::Exited(0);
@@ -922,7 +919,7 @@ fn rail_running_task_clears_after_the_parent_turn() {
     v.set_running_tasks(&tasks.running_snapshots());
     v.tick(Instant::now());
     assert!(
-        !buffer_has(&v, "Run sleep 5"),
+        !buffer_has(&v, "sleep 5"),
         "exited task leaves on the sample frame\n{}",
         v.test_backend()
     );
@@ -1765,13 +1762,15 @@ fn rail_plan(
     use crate::tui::rail::{plan_rail, RailInput};
 
     plan_rail(&RailInput {
-        now: chrono::Utc::now(),
         height,
         todo_hidden,
         subagents,
         todos,
         changes,
         running,
+        subagent_group: &Default::default(),
+        task_group: &Default::default(),
+        task_snapshot: None,
     })
 }
 
@@ -1789,7 +1788,7 @@ fn rail_plan_changes(frame: &crate::tui::rail::RailFrame) -> Vec<String> {
 }
 
 #[test]
-fn rail_closes_when_nothing_is_live() {
+fn rail_retains_terminal_titles_and_closes_without_history() {
     use crate::tui::rail::RailTodoMode;
 
     let mut done = running_agent("completed task should hide");
@@ -1805,16 +1804,9 @@ fn rail_closes_when_nothing_is_live() {
     view.changes = changes_snapshot(ChangesAvailability::Ready, true, Vec::new());
     view.set_running_tasks(&[]);
     view.draw().unwrap();
-    assert_eq!(view.geometry.rail_area.width, 0, "{}", view.test_backend());
-    assert_eq!(view.geometry.rail_area.height, 0, "{}", view.test_backend());
-    assert_eq!(
-        view.geometry.transcript_area.width,
-        view.geometry.footer_area.width,
-        "a wide terminal with nothing live keeps one column\n{}",
-        view.test_backend()
-    );
-    assert!(!rail_is_open(&view), "{}", view.test_backend());
-    assert!(!buffer_has(&view, "Subagents"), "{}", view.test_backend());
+    assert_eq!(view.geometry.rail_area.width, 30, "{}", view.test_backend());
+    assert!(rail_is_open(&view), "{}", view.test_backend());
+    assert!(buffer_has(&view, "Subagents 1"), "{}", view.test_backend());
     assert!(!buffer_has(&view, "Changes"), "{}", view.test_backend());
     assert!(!buffer_has(&view, "Running"), "{}", view.test_backend());
     assert!(
@@ -1822,6 +1814,7 @@ fn rail_closes_when_nothing_is_live() {
         "{}",
         view.test_backend()
     );
+    view.subagents.clear();
 
     let statuses = [
         (ChangesAvailability::Loading, true, "Changes loading"),
@@ -1900,10 +1893,9 @@ fn rail_closes_when_nothing_is_live() {
 
     let empty = changes_snapshot(ChangesAvailability::Ready, true, Vec::new());
     let closed = rail_plan(24, false, &[done], &[], &empty, &[]);
-    assert!(closed.closed);
+    assert!(!closed.closed);
     assert_eq!(closed.todo, RailTodoMode::Absent);
-    assert!(closed.blocks.is_empty());
-    assert_eq!(closed.occupied_rows(), 0);
+    assert_eq!(closed.occupied_rows(), 1);
 }
 
 #[test]
@@ -1936,11 +1928,7 @@ fn rail_child_view_keeps_the_parent_column() {
         "{}",
         view.test_backend()
     );
-    assert!(
-        buffer_has(&view, "Run cargo test"),
-        "{}",
-        view.test_backend()
-    );
+    assert!(buffer_has(&view, "cargo test"), "{}", view.test_backend());
     let parent_subagents = view.subagents.clone();
     let parent_todos = view.todos.clone();
     let parent_changes = view.changes.clone();
@@ -2039,12 +2027,12 @@ fn rail_child_view_keeps_the_parent_column() {
         view.test_backend()
     );
     assert!(
-        rail.iter().any(|row| row.contains("Running 1")),
+        rail.iter().any(|row| row.contains("Background Tasks")),
         "parent running tasks left the rail: {rail:?}\n{}",
         view.test_backend()
     );
     assert!(
-        rail.iter().any(|row| row.contains("Run cargo test")),
+        rail.iter().any(|row| row.contains("cargo test")),
         "parent command left the rail: {rail:?}\n{}",
         view.test_backend()
     );
@@ -2121,7 +2109,7 @@ fn rail_child_view_keeps_the_parent_column() {
         view.test_backend()
     );
     assert!(
-        rail.iter().any(|row| row.contains("Run cargo test")),
+        rail.iter().any(|row| row.contains("cargo test")),
         "scrolling the child dropped the parent command: {rail:?}\n{}",
         view.test_backend()
     );
@@ -2170,7 +2158,7 @@ fn rail_presentation_empty_unavailable_does_not_hold_the_column_open() {
             command: "sleep 9".into(),
         }]);
         v.draw().unwrap();
-        assert!(buffer_has(&v, "Run sleep 9"));
+        assert!(buffer_has(&v, "sleep 9"));
         assert!(buffer_has(&v, "Changes unavailable"));
         v.set_running_tasks(&[]);
         v.draw().unwrap();
@@ -2188,14 +2176,12 @@ fn rail_presentation_empty_unavailable_yields_before_live_content() {
     }];
     let roomy = rail_plan(4, false, &[], &[], &changes, &running);
     assert_eq!(rail_plan_changes(&roomy), vec!["Changes unavailable"]);
-    let tight = rail_plan(2, false, &[], &[], &changes, &running);
+    let tight = rail_plan(3, false, &[], &[], &changes, &running);
     assert!(rail_plan_changes(&tight).is_empty(), "{tight:?}");
+    assert_eq!(tight.activity_groups().count(), 1);
     assert_eq!(
-        tight.blocks,
-        vec![crate::tui::rail::RailBlock::Running(vec![
-            "Running 1".into(),
-            "Run sleep 9".into()
-        ])]
+        tight.activity_groups().next().unwrap().rows[0].label,
+        "sleep 9"
     );
     assert!(!tight.closed);
     assert!(rail_plan(1, false, &[], &[], &changes, &running).closed);
@@ -2247,7 +2233,7 @@ fn rail_presentation_all_blocks_keep_gutters_after_resize() {
                 assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 2);
                 assert_eq!(v.geometry.todo_list_area.width, 27);
                 if height == 40 {
-                    for text in ["Subagents 1", "Changes 1 file", "Running 1"] {
+                    for text in ["Subagents 1", "Changes 1 file", "Background Tasks"] {
                         let y = find_row(&v, text).unwrap();
                         assert_eq!(column_of(&v, y, text), v.geometry.rail_area.x + 2);
                     }
@@ -2320,7 +2306,7 @@ fn rail_presentation_gutters_do_not_scroll_todos_or_transcript() {
 }
 
 #[test]
-fn rail_note_on_idle_agent_keeps_rail_closed_and_nested_running_agent_renders() {
+fn rail_note_on_idle_agent_retains_title_and_nested_running_agent_renders() {
     let mut v = TuiView::headless_for_test(80, 24);
     let mut idle_build = running_agent("Idle build");
     idle_build.canonical_path = "/root/build".into();
@@ -2340,8 +2326,9 @@ fn rail_note_on_idle_agent_keeps_rail_closed_and_nested_running_agent_renders() 
         display: None,
     });
     v.draw().expect("draw idle after note");
-    assert!(!rail_is_open(&v), "{}", v.test_backend());
-    assert!(!buffer_has(&v, "Subagents"), "{}", v.test_backend());
+    assert!(rail_is_open(&v), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Subagents 1"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "Idle build"), "{}", v.test_backend());
 
     let mut nested = running_agent("Investigate crash recovery");
     nested.canonical_path = "/root/build/recovery".into();
@@ -2351,6 +2338,40 @@ fn rail_note_on_idle_agent_keeps_rail_closed_and_nested_running_agent_renders() 
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: nested });
     v.draw().expect("draw nested running");
     assert!(rail_is_open(&v), "{}", v.test_backend());
-    assert!(buffer_has(&v, "Subagents 1"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Subagents 2"), "{}", v.test_backend());
     assert!(buffer_has(&v, "Investigate crash"), "{}", v.test_backend());
+}
+
+#[test]
+fn rail_control_click_uses_committed_hit_geometry_without_changing_focus() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_subagents(&[running_agent("one worker")]);
+    v.draw().expect("initial rail frame");
+    assert!(buffer_has(&v, "Subagents 1"));
+    assert!(buffer_has(&v, "See all"));
+    let (_, rect) = v
+        .geometry
+        .rail_controls
+        .iter()
+        .find(|(control, _)| {
+            *control
+                == crate::tui::rail::RailControl::ToggleFilter(
+                    crate::tui::rail::activity::RailGroupKind::Subagents,
+                )
+        })
+        .copied()
+        .unwrap();
+    assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
+    assert!(v.rail_control_arm.is_some());
+    assert!(v.handle_crossterm(mouse_up(rect.x, rect.y)).is_none());
+    v.draw().expect("filter frame");
+    assert_eq!(
+        v.rail_subagent_group.filter,
+        crate::tui::rail::activity::RailFilter::All
+    );
+    assert!(buffer_has(&v, "Subagents 1"));
+    assert!(buffer_has(&v, "See less"));
+    assert_eq!(v.focus, Focus::Input);
+    assert!(v.selection.is_none());
+    assert!(v.text_selection.is_none());
 }

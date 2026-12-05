@@ -90,6 +90,7 @@ impl TuiView {
                 Some(InputEvent::Line("/help".into()))
             }
             Event::Resize(w, h) => {
+                self.invalidate_rail_frame();
                 self.width = w;
                 self.height = h;
                 self.text_selection = None;

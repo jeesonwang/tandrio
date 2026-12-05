@@ -10,6 +10,24 @@ use crate::ui::{
     Submission, SystemKind, ToastKind, UiOperation,
 };
 
+/// Availability of complete, own-session background task metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailTaskLoadState {
+    Loading,
+    Ready,
+    Failed,
+}
+
+/// A versioned rail snapshot. Missing records mean the total is unknown.
+#[derive(Clone, Debug)]
+pub struct RailTaskSnapshot {
+    pub session_id: String,
+    pub binding_generation: u64,
+    pub refresh_version: u64,
+    pub state: RailTaskLoadState,
+    pub records: Option<Vec<tools::TaskRecordSnapshot>>,
+}
+
 pub trait SessionView: Send {
     fn echo_user(&mut self, text: &str);
     fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
@@ -64,6 +82,20 @@ pub trait SessionView: Send {
     }
     fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
         let _ = tasks;
+    }
+    /// Establish the binding before publishing any task metadata.
+    fn bind_rail_tasks(&mut self, session_id: &str, binding_generation: u64) {
+        let _ = (session_id, binding_generation);
+    }
+    fn set_rail_task_snapshot(&mut self, snapshot: &RailTaskSnapshot) {
+        let _ = snapshot;
+    }
+    fn take_rail_task_refresh_request(&mut self) -> bool {
+        false
+    }
+    /// Demand from the last successful, unobscured frame, not activity polling.
+    fn rail_task_metadata_demand(&self) -> bool {
+        false
     }
     fn set_rewind_background_warning(&mut self, warning: Option<String>) {
         let _ = warning;

@@ -1,8 +1,8 @@
-use chrono::Utc;
-
 use super::super::card::ScreenLayout;
+use super::super::rail::activity::RailGroupKind;
 use super::super::rail::{plan_rail, RailBlock, RailFrame, RailInput, RailTodoMode};
 use super::super::TodoPalette;
+use super::activity_rail::{paint_activity_group, placed, RailActivityPaint};
 use super::cards::CardPresentation;
 use super::frame_commit::FrameCommit;
 use super::queue::QueuePresentation;
@@ -196,7 +196,6 @@ impl TuiView {
         }
         self.geometry.input_area = screen.input;
         self.geometry.queue_list_area = screen.queue_list;
-        self.geometry.todo_list_area = screen.todo_list;
         let cue_visible = screen.cue.height > 0 && cue_active && self.can_show_follow_cue();
         let footer_status_line = if screen.footer.height >= 2 {
             Some(self.prepare_status_line(footer_width))
@@ -371,7 +370,9 @@ impl TuiView {
         let resume_now = SystemTime::now();
         let theme = self.theme;
         let todo_hit = match rail_frame.as_ref() {
-            Some(frame) if frame.todo_rows > 0 => rail_todo_rect(frame, screen.rail),
+            Some(frame) if frame.todo_rows > 0 => {
+                placed(frame.todo_area, rail_content_rect(screen.rail))
+            }
             _ => screen.todo_list,
         };
         self.rail_todo_summary = rail_frame
@@ -392,13 +393,39 @@ impl TuiView {
                 current,
             );
         }
-        self.geometry.todo_list_area = todo_hit;
         let palette = todo_palette(theme);
-        let rail_lines = rail_frame.as_ref().map(|frame| {
-            rail_content_lines(frame, screen.rail, &self.todos, palette, self.todo_scroll)
-        });
-        let paint_rail = rail_lines.is_some() && screen.rail.width > 0 && screen.rail.height > 0;
+        let mut rail_paint = rail_frame
+            .as_ref()
+            .map(|frame| {
+                rail_content_lines(
+                    frame,
+                    screen.rail,
+                    &self.todos,
+                    palette,
+                    self.todo_scroll,
+                    self.animation_tick,
+                    theme,
+                )
+            })
+            .unwrap_or_default();
+        let rail_obscured = self.modal_card_open();
+        if rail_obscured {
+            rail_paint.controls.clear();
+            rail_paint.lists.clear();
+            rail_paint.running_cells.clear();
+        }
+        let rail_task_demand = rail_frame.as_ref().is_some_and(|frame| {
+            frame.activity_groups().any(|plan| {
+                plan.kind == RailGroupKind::BackgroundTasks
+                    && plan.expanded
+                    && (placed(plan.list, rail_content_rect(screen.rail)).height > 0
+                        || placed(plan.status_area, rail_content_rect(screen.rail)).height > 0)
+            })
+        }) && !rail_obscured;
+        let paint_rail =
+            !rail_paint.lines.is_empty() && screen.rail.width > 0 && screen.rail.height > 0;
         let rail_area = screen.rail;
+        let rail_lines = std::mem::take(&mut rail_paint.lines);
         let todo_lines = if rail_frame.as_ref().is_some_and(|frame| frame.todo_rows > 0)
             || screen.todo_list.height == 0
         {
@@ -539,9 +566,7 @@ impl TuiView {
                     );
                     let content = rail_content_rect(rail_area);
                     if content.width > 0 {
-                        if let Some(rail_lines) = rail_lines.as_ref() {
-                            f.render_widget(Paragraph::new(rail_lines.clone()), content);
-                        }
+                        f.render_widget(Paragraph::new(rail_lines), content);
                     }
                 }
                 if let Some(action_line) = action_line {
@@ -690,11 +715,22 @@ impl TuiView {
                 total,
                 follow_off,
                 tasks_sync,
+                rail_paint,
+                rail_task_demand,
+                rail_scrolls: rail_frame
+                    .as_ref()
+                    .map(|frame| {
+                        frame
+                            .activity_groups()
+                            .map(|plan| (plan.kind, plan.visible.start))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                todo_hit,
             },
         );
         if result.is_ok() {
             self.update_toast_visibility(toast_visible, now);
-            self.note_painted_subagent_elapsed();
         }
         result
     }
@@ -713,19 +749,21 @@ impl TuiView {
         }
     }
 
-    fn plan_rail_at(&self, height: u16) -> RailFrame {
+    pub(super) fn plan_rail_at(&self, height: u16) -> RailFrame {
         self.plan_rail_with(height, &self.running)
     }
 
     fn plan_rail_with(&self, height: u16, running: &[tools::RunningTaskSnapshot]) -> RailFrame {
         plan_rail(&RailInput {
-            now: Utc::now(),
             height,
             todo_hidden: self.todo_hidden,
             subagents: &self.subagents,
             todos: &self.todos,
             changes: &self.changes,
             running,
+            subagent_group: &self.rail_subagent_group,
+            task_group: &self.rail_task_group,
+            task_snapshot: self.rail_task_snapshot.as_ref(),
         })
     }
 
@@ -756,7 +794,7 @@ impl TuiView {
         } else {
             self.height.max(1)
         };
-        RunningPaintKey::from_frame(&self.plan_rail_with(height, running))
+        RunningPaintKey::Planned(self.plan_rail_with(height, running))
     }
 
     /// Use the same final frame allocation for permission input and painting,
@@ -921,42 +959,12 @@ struct FramePass {
 #[derive(PartialEq, Eq)]
 enum RunningPaintKey {
     Hidden,
-    Planned {
-        closed: bool,
-        todo: RailTodoMode,
-        separate: bool,
-        todo_rows: u16,
-        changes: Vec<String>,
-        running: Vec<String>,
-    },
-}
-
-impl RunningPaintKey {
-    fn from_frame(frame: &RailFrame) -> Self {
-        let mut changes = Vec::new();
-        let mut running = Vec::new();
-        for block in &frame.blocks {
-            match block {
-                RailBlock::Subagents(_) => {}
-                RailBlock::Changes(lines) => changes = lines.clone(),
-                RailBlock::Running(lines) => running = lines.clone(),
-            }
-        }
-        Self::Planned {
-            closed: frame.closed,
-            todo: frame.todo,
-            separate: frame.separate_blocks,
-            todo_rows: frame.todo_rows,
-            changes,
-            running,
-        }
-    }
+    Planned(RailFrame),
 }
 
 enum RailPiece<'a> {
-    Subagents(&'a [String]),
+    Activity(&'a super::super::rail::RailActivityGroupPlan),
     Changes(&'a [String]),
-    Running(&'a [String]),
     Todo,
 }
 
@@ -966,9 +974,9 @@ fn rail_pieces(frame: &RailFrame) -> Vec<RailPiece<'_>> {
     let mut running = None;
     for block in &frame.blocks {
         match block {
-            RailBlock::Subagents(lines) => pieces.push(RailPiece::Subagents(lines)),
+            RailBlock::Subagents(plan) => pieces.push(RailPiece::Activity(plan)),
             RailBlock::Changes(lines) => changes = Some(lines.as_slice()),
-            RailBlock::Running(lines) => running = Some(lines.as_slice()),
+            RailBlock::Running(plan) => running = Some(plan),
         }
     }
     if frame.todo_rows > 0 {
@@ -978,18 +986,9 @@ fn rail_pieces(frame: &RailFrame) -> Vec<RailPiece<'_>> {
         pieces.push(RailPiece::Changes(lines));
     }
     if let Some(lines) = running {
-        pieces.push(RailPiece::Running(lines));
+        pieces.push(RailPiece::Activity(lines));
     }
     pieces
-}
-
-fn piece_height(piece: &RailPiece<'_>, todo_rows: u16) -> usize {
-    match piece {
-        RailPiece::Subagents(lines) | RailPiece::Changes(lines) | RailPiece::Running(lines) => {
-            lines.len()
-        }
-        RailPiece::Todo => usize::from(todo_rows),
-    }
 }
 
 fn rail_content_rect(rail: Rect) -> Rect {
@@ -1005,60 +1004,36 @@ fn rail_content_rect(rail: Rect) -> Rect {
     )
 }
 
-fn rail_todo_rect(frame: &RailFrame, rail: Rect) -> Rect {
-    let content = rail_content_rect(rail);
-    if frame.todo_rows == 0 || content.width == 0 || content.height == 0 {
-        return Rect::default();
-    }
-    let pieces = rail_pieces(frame);
-    let mut y = 0usize;
-    for (index, piece) in pieces.iter().enumerate() {
-        if index > 0 && frame.separate_blocks {
-            y = y.saturating_add(1);
-        }
-        if matches!(piece, RailPiece::Todo) {
-            return Rect::new(
-                content.x,
-                content.y.saturating_add(y as u16),
-                content.width,
-                frame.todo_rows,
-            );
-        }
-        y = y.saturating_add(piece_height(piece, frame.todo_rows));
-    }
-    Rect::default()
-}
-
 fn rail_content_lines(
     frame: &RailFrame,
     rail: Rect,
     todos: &[tools::TodoItem],
     palette: TodoPalette,
     scroll: usize,
-) -> Vec<Line<'static>> {
+    tick: u64,
+    theme: ThemePreference,
+) -> RailActivityPaint {
     let width = usize::from(rail_content_rect(rail).width);
     if width == 0 || rail.height == 0 || frame.closed {
-        return Vec::new();
+        return RailActivityPaint::default();
     }
-    let mut rows = Vec::new();
+    let mut paint = RailActivityPaint::default();
+    let mut rows = Vec::with_capacity(frame.occupied_rows());
     for (index, piece) in rail_pieces(frame).iter().enumerate() {
         if index > 0 && frame.separate_blocks {
             rows.push(Line::default());
         }
         match piece {
-            RailPiece::Subagents(lines) => {
-                for (line_index, line) in lines.iter().enumerate() {
-                    rows.push(style_subagent_line(line, line_index));
-                }
+            RailPiece::Activity(plan) => {
+                let group = paint_activity_group(plan, rail_content_rect(rail), tick, theme);
+                rows.extend(group.lines);
+                paint.controls.extend(group.controls);
+                paint.lists.extend(group.lists);
+                paint.running_cells.extend(group.running_cells);
             }
             RailPiece::Changes(lines) => {
                 for line in *lines {
                     rows.push(style_changes_line(line));
-                }
-            }
-            RailPiece::Running(lines) => {
-                for line in *lines {
-                    rows.push(plain_line(line, FG));
                 }
             }
             RailPiece::Todo => {
@@ -1083,28 +1058,8 @@ fn rail_content_lines(
     while rows.len() < height {
         rows.push(Line::default());
     }
-    rows
-}
-
-fn style_subagent_line(text: &str, index: usize) -> Line<'static> {
-    if index == 0 {
-        return plain_line(text, FG);
-    }
-    if text == "steer" || text == "queue" {
-        return plain_line(text, MUTED);
-    }
-    if text == "running" {
-        return plain_line(text, RUNNING);
-    }
-    const ELAPSED_PREFIX: &str = "running \u{00b7} ";
-    if let Some(elapsed) = text.strip_prefix(ELAPSED_PREFIX) {
-        return Line::from(vec![
-            Span::styled("running".to_string(), Style::default().fg(rgb(RUNNING))),
-            Span::styled(" \u{00b7} ".to_string(), Style::default().fg(rgb(DIM))),
-            Span::styled(elapsed.to_string(), Style::default().fg(rgb(MUTED))),
-        ]);
-    }
-    plain_line(text, FG)
+    paint.lines = rows;
+    paint
 }
 
 fn style_changes_line(text: &str) -> Line<'static> {

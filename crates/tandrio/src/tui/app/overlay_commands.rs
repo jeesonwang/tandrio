@@ -2,6 +2,9 @@ use super::*;
 
 impl TuiView {
     pub(super) fn handle_overlay_command(&mut self, cmd: OverlayCommand) -> OverlayAck {
+        if matches!(&cmd, OverlayCommand::Open(_)) {
+            self.invalidate_rail_frame();
+        }
         match cmd {
             OverlayCommand::Open(open) => match open {
                 OverlayOpen::Help { session_id } => {
