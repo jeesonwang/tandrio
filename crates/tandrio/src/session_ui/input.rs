@@ -83,14 +83,11 @@ impl SessionRuntime {
                 self.pending_rewind = None;
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rewind));
                 if self.reload_rx.is_some() {
-                    view.system("cannot rewind while reload is running", SystemKind::Error);
+                    session_operation_error(view, "cannot rewind while reload is running");
                     return None;
                 }
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
-                    view.system(
-                        reject_rewind_message(self.rewind_rx.is_some()),
-                        SystemKind::Error,
-                    );
+                    session_operation_error(view, reject_rewind_message(self.rewind_rx.is_some()));
                     return None;
                 }
                 start_rewind(&self.handle, Some(target), &mut self.rewind_rx);
@@ -381,7 +378,7 @@ impl SessionRuntime {
                 then,
             } => {
                 if protocol::validate_image_spans(&text, &image_spans).is_err() {
-                    view.system("image attachment state invalid", SystemKind::Error);
+                    session_operation_error(view, "image attachment state invalid");
                     return None;
                 }
                 // Steer can become stale before the actor handles it. In that case
@@ -466,9 +463,9 @@ impl SessionRuntime {
                     Ok(tasks) => {
                         let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks }));
                     }
-                    Err(err) => view.system(
+                    Err(err) => session_operation_error(
+                        view,
                         &format!("failed to list background tasks: {err}"),
-                        SystemKind::Error,
                     ),
                 }
                 None
@@ -496,7 +493,7 @@ impl SessionRuntime {
                             }));
                     }
                     Err(err) => {
-                        view.system(&format!("task log page error: {err}"), SystemKind::Error);
+                        session_operation_error(view, &format!("task log page error: {err}"));
                     }
                 }
                 None
@@ -511,9 +508,9 @@ impl SessionRuntime {
                     .await
                 {
                     Ok(tools::KillOutcome::Unconfirmed) => {
-                        view.system(
+                        session_operation_error(
+                            view,
                             "task stop requested, but cleanup is not yet confirmed",
-                            SystemKind::Error,
                         );
                     }
                     Ok(_outcome) => {
@@ -523,7 +520,7 @@ impl SessionRuntime {
                         }
                     }
                     Err(err) => {
-                        view.system(&format!("kill task error: {err}"), SystemKind::Error);
+                        session_operation_error(view, &format!("kill task error: {err}"));
                     }
                 }
                 None
@@ -531,18 +528,14 @@ impl SessionRuntime {
             InputEvent::BackgroundActiveBash => {
                 match self.handle.background_active_bash().await {
                     Ok(task_id) => {
-                        view.toast(
+                        ephemeral_info(
+                            view,
                             &format!("backgrounded task {task_id}"),
-                            Duration::from_secs(3),
                             ToastKind::Info,
                         );
                     }
                     Err(err) => {
-                        view.toast(
-                            &format!("failed to background bash: {err}"),
-                            Duration::from_secs(3),
-                            ToastKind::Danger,
-                        );
+                        session_operation_error(view, &format!("failed to background bash: {err}"));
                     }
                 }
                 None

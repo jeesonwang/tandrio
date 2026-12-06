@@ -302,7 +302,7 @@ fn display_first_rail_frame_has_stable_follow_cue() {
 }
 
 #[test]
-fn display_centered_popup_release_does_not_select_transcript_after_close() {
+fn display_lightweight_popup_release_does_not_select_transcript_after_close() {
     let mut v = TuiView::headless_for_test(80, 24);
     fill_users(&mut v, 30);
     v.apply_event(&SessionEvent::ToolStarted {

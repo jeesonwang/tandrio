@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn modal_toasts_have_a_separate_visible_row_without_menu_hits() {
+fn modal_toasts_stay_inside_the_popup_without_menu_hits() {
     for open in [
         OverlayOpen::Help {
             session_id: "test".into(),
@@ -16,6 +16,7 @@ fn modal_toasts_have_a_separate_visible_row_without_menu_hits() {
         OverlayOpen::Mcps {
             servers: Vec::new(),
         },
+        OverlayOpen::Tasks { tasks: Vec::new() },
     ] {
         let mut v = TuiView::headless_for_test(80, 24);
         v.apply_event(&SessionEvent::TodosUpdated {
@@ -39,8 +40,8 @@ fn modal_toasts_have_a_separate_visible_row_without_menu_hits() {
         let row = find_row(&v, "visible-notification").expect("toast remains visible");
         let popup = v.overlays.modal_chrome.popup_area.expect("modal");
         assert!(
-            row >= popup.bottom(),
-            "toast covers popup\n{}",
+            row == popup.bottom() - 1,
+            "toast must use the popup border without covering its body\n{}",
             v.test_backend()
         );
         assert!(v
@@ -52,7 +53,7 @@ fn modal_toasts_have_a_separate_visible_row_without_menu_hits() {
 }
 
 #[test]
-fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
+fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
     let model = sample_model_overlay();
     for open in [
         OverlayOpen::Model {
@@ -69,6 +70,7 @@ fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
         OverlayOpen::Rename {
             initial: "session-title".into(),
         },
+        OverlayOpen::Fork { title: None },
     ] {
         let mut v = TuiView::headless_for_test(80, 24);
         v.apply_event(&SessionEvent::TodosUpdated {
@@ -85,13 +87,10 @@ fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
         v.overlay(OverlayCommand::Open(open.clone()));
         v.draw().unwrap();
         let layout = v.geometry.card_layout.as_ref().expect("operation window");
-        assert_eq!(layout.outer.y, (v.height - layout.outer.height) / 2);
-        assert_eq!(
-            layout.outer.x,
-            (v.geometry.rail_area.x - layout.outer.width) / 2
-        );
+        assert_eq!(layout.outer.bottom(), v.geometry.transcript_area.bottom());
+        assert_eq!(layout.outer.x, v.geometry.input_area.x);
+        assert_eq!(layout.outer.width, v.geometry.input_area.width);
         assert!(layout.outer.right() <= v.geometry.rail_area.x);
-        assert!(layout.outer.width < v.width - 4);
         assert!(layout
             .row_hits
             .iter()
@@ -138,6 +137,11 @@ fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
                 let state = v.overlays.copy.as_ref().expect("copy overlay stays open");
                 assert_eq!(state.selected, idx);
             }
+            OverlayOpen::Fork { .. } => {
+                let (idx, hit) = layout.row_hits.last().copied().expect("fork choice");
+                v.handle_crossterm(mouse_down(hit.x, hit.y));
+                assert_eq!(v.overlays.fork.as_ref().unwrap().selected, idx);
+            }
             other => panic!("unexpected overlay variant in loop: {other:?}"),
         }
         v.handle_crossterm(key_code(KeyCode::Esc));
@@ -147,7 +151,7 @@ fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
 }
 
 #[test]
-fn centered_card_wheel_does_not_scroll_covered_todos() {
+fn lightweight_card_wheel_does_not_scroll_background_todos() {
     let mut v = TuiView::headless_for_test(60, 24);
     v.apply_event(&SessionEvent::TodosUpdated {
         items: (0..10)
@@ -165,14 +169,17 @@ fn centered_card_wheel_does_not_scroll_covered_todos() {
     }));
     v.draw().unwrap();
     let layout = v.geometry.card_layout.as_ref().unwrap();
-    let overlap = layout.body.intersection(v.geometry.todo_list_area);
-    assert!(overlap.height > 0);
+    assert!(layout
+        .body
+        .intersection(v.geometry.todo_list_area)
+        .is_empty());
+    let position = Position::new(layout.body.x, layout.body.y);
     let todo_scroll = v.todo_scroll;
     let selected = v.overlays.copy.as_ref().unwrap().selected;
     v.handle_crossterm(mouse_scroll(
         MouseEventKind::ScrollDown,
-        overlap.x,
-        overlap.y,
+        position.x,
+        position.y,
     ));
     assert_eq!(
         v.todo_scroll, todo_scroll,

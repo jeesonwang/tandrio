@@ -49,6 +49,9 @@ fn test_wiring() -> SessionWiring {
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{sleep, timeout};
 
+#[path = "session_ui_tests/notifications.rs"]
+mod notifications;
+
 fn test_sampler_config() -> SamplerConfig {
     SamplerConfig {
         base_url: "https://example.invalid/v1".into(),
@@ -710,6 +713,29 @@ fn dump_users(users: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
 }
 
 fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
+    spawn_idle_handle_with_reload_result(session_path, Some(Err("busy".into())))
+}
+
+fn spawn_idle_handle_with_reload_result(
+    session_path: PathBuf,
+    reload_result: Option<Result<String, String>>,
+) -> SessionHandle {
+    spawn_idle_handle_with_command_results(
+        session_path,
+        reload_result,
+        Some(Ok(false)),
+        Some(RewindReport::default()),
+        Err("session shut down".into()),
+    )
+}
+
+fn spawn_idle_handle_with_command_results(
+    session_path: PathBuf,
+    reload_result: Option<Result<String, String>>,
+    compact_result: Option<Result<bool, String>>,
+    rewind_result: Option<RewindReport>,
+    kill_result: Result<tools::KillOutcome, String>,
+) -> SessionHandle {
     let cwd = session_path
         .parent()
         .map(PathBuf::from)
@@ -753,7 +779,7 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::KillSessionTask { respond_to, .. } => {
-                    let _ = respond_to.send(Err("session shut down".into()));
+                    let _ = respond_to.send(kill_result.clone());
                 }
                 SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
@@ -779,13 +805,19 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     });
                 }
                 SessionCommand::Compact { respond_to, .. } => {
-                    let _ = respond_to.send(Ok(false));
+                    if let Some(result) = &compact_result {
+                        let _ = respond_to.send(result.clone());
+                    }
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
-                    let _ = respond_to.send(RewindReport::default());
+                    if let Some(report) = &rewind_result {
+                        let _ = respond_to.send(report.clone());
+                    }
                 }
                 SessionCommand::ReloadResources { respond_to, .. } => {
-                    let _ = respond_to.send(Err("busy".into()));
+                    if let Some(result) = &reload_result {
+                        let _ = respond_to.send(result.clone());
+                    }
                 }
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
@@ -1295,7 +1327,7 @@ async fn wait_for_recorded(texts: &Arc<Mutex<Vec<String>>>, expected: &str) {
 }
 
 #[tokio::test]
-async fn rename_title_appends_session_meta_and_toasts() {
+async fn rename_title_appends_session_meta_and_reports_plain_text() {
     let (handle, cwd) = spawn_scripted(
         vec![completed_text("ok")],
         Arc::new(AtomicPermission::deny_by_default()),
@@ -1303,13 +1335,13 @@ async fn rename_title_appends_session_meta_and_toasts() {
     .await;
     let path = cwd.join("session.jsonl");
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
-    let (ui, input_tx, _systems, toasts, _overlay) =
+    let (ui, input_tx, systems, _toasts, _overlay) =
         spawn_recording_ui(handle, factory, None).await;
 
     input_tx
         .send(InputEvent::Line("/rename Fix picker wrap".into()))
         .unwrap();
-    wait_for_recorded(&toasts, "renamed").await;
+    wait_for_recorded(&systems, "renamed").await;
     assert_eq!(
         last_session_meta(&path),
         Some(SessionMetaItem {
@@ -1335,17 +1367,17 @@ async fn rename_reset_appends_null_title() {
     .await;
     let path = cwd.join("session.jsonl");
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
-    let (ui, input_tx, _systems, toasts, _overlay) =
+    let (ui, input_tx, systems, _toasts, _overlay) =
         spawn_recording_ui(handle, factory, None).await;
 
     input_tx
         .send(InputEvent::Line("/rename Fix picker wrap".into()))
         .unwrap();
-    wait_for_recorded(&toasts, "renamed").await;
+    wait_for_recorded(&systems, "renamed").await;
     input_tx
         .send(InputEvent::Line("/rename --reset".into()))
         .unwrap();
-    wait_for_recorded(&toasts, "title reset").await;
+    wait_for_recorded(&systems, "title reset").await;
     assert_eq!(
         last_session_meta(&path),
         Some(SessionMetaItem {
@@ -1468,7 +1500,7 @@ async fn rename_is_allowed_while_busy() {
     input_tx
         .send(InputEvent::Line("/rename Fix picker wrap".into()))
         .unwrap();
-    wait_for_recorded(&toasts, "renamed").await;
+    wait_for_recorded(&systems, "renamed").await;
     assert_eq!(
         last_session_meta(&path),
         Some(SessionMetaItem {
@@ -1504,14 +1536,14 @@ async fn rename_truncates_title_to_preview_chars() {
     .await;
     let path = cwd.join("session.jsonl");
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
-    let (ui, input_tx, _systems, toasts, _overlay) =
+    let (ui, input_tx, systems, _toasts, _overlay) =
         spawn_recording_ui(handle, factory, None).await;
     let title = "R".repeat(chat::SESSION_PREVIEW_TITLE_CHARS + 8);
 
     input_tx
         .send(InputEvent::Line(format!("/rename {title}")))
         .unwrap();
-    wait_for_recorded(&toasts, "renamed").await;
+    wait_for_recorded(&systems, "renamed").await;
     assert_eq!(
         last_session_meta(&path).and_then(|meta| meta.title),
         Some("R".repeat(chat::SESSION_PREVIEW_TITLE_CHARS))
@@ -3170,19 +3202,19 @@ async fn steer_slash_writes_config_and_toasts() {
     rt.handle_line("/steer extra".into(), &mut view).await;
     assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
     assert!(
-        systems
+        toasts
             .lock()
             .expect("systems")
             .iter()
             .any(|text| text.contains("invalid usage for /steer") && text.contains("/steer")),
         "args must be InvalidUsage: {:?}",
-        systems.lock().expect("systems")
-    );
-    assert!(
-        toasts.lock().expect("toasts").is_empty(),
-        "InvalidUsage must not toast: {:?}",
         toasts.lock().expect("toasts")
     );
+    assert!(
+        systems.lock().expect("systems").is_empty(),
+        "InvalidUsage must not enter the TUI conversation"
+    );
+    toasts.lock().expect("toasts").clear();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "model = \"gpt-5\"\n"
@@ -8470,6 +8502,114 @@ async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
 }
 
 #[tokio::test]
+async fn resources_reload_notifications_follow_the_view_output_channel() {
+    for hosted in [false, true] {
+        for (result, message, kind) in [
+            (
+                Some(Ok("Nothing changed".into())),
+                "Nothing changed",
+                ToastKind::Info,
+            ),
+            (
+                Some(Err("cannot reload resources".into())),
+                "cannot reload resources",
+                ToastKind::Danger,
+            ),
+            (None, "reload failed", ToastKind::Danger),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let handle =
+                spawn_idle_handle_with_reload_result(dir.path().join("session.jsonl"), result);
+            let events = handle.subscribe().unwrap();
+            let (permission, asks_rx) = InteractivePermission::pair();
+            let (input_tx, input_rx) = mpsc::unbounded_channel();
+            let mut view = RecordingView::new();
+            view.hosted = hosted;
+            let systems = view.systems.clone();
+            let toasts = view.toasts.clone();
+            let kinds = view.toast_kinds.clone();
+            let ui = tokio::spawn(async move {
+                run_session_loop_with_factory(
+                    handle,
+                    events,
+                    permission,
+                    asks_rx,
+                    input_rx,
+                    None,
+                    None,
+                    test_sampler_config(),
+                    test_wiring(),
+                    hanging_factory(Arc::new(AtomicUsize::new(0))),
+                    &mut view,
+                )
+                .await
+            });
+            input_tx.send(InputEvent::Line("/reload".into())).unwrap();
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if systems
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .chain(toasts.lock().unwrap().iter())
+                        .any(|line| line == message)
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("reload completion is reported");
+            input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), ui).await.unwrap().unwrap(),
+                0
+            );
+            let expected = vec!["reloading resources".to_string(), message.to_string()];
+            if hosted {
+                assert!(
+                    systems.lock().unwrap().is_empty(),
+                    "TUI reload notices must not enter the conversation"
+                );
+                assert_eq!(*toasts.lock().unwrap(), expected);
+                assert_eq!(*kinds.lock().unwrap(), [ToastKind::Info, kind]);
+            } else {
+                assert_eq!(*systems.lock().unwrap(), expected);
+                assert!(
+                    toasts.lock().unwrap().is_empty(),
+                    "plain output must retain both reload notices"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn resources_reload_busy_preserves_the_pending_receiver_and_output_channel() {
+    for hosted in [false, true] {
+        let mut rt = test_runtime();
+        let (_tx, rx) = oneshot::channel();
+        rt.reload_rx = Some(rx);
+        let mut view = RecordingView::new();
+        view.hosted = hosted;
+        rt.handle_line("/reload".into(), &mut view).await;
+        assert!(matches!(
+            rt.reload_rx.as_mut().unwrap().try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        if hosted {
+            assert!(view.systems.lock().unwrap().is_empty());
+            assert_eq!(*view.toasts.lock().unwrap(), ["busy"]);
+            assert_eq!(*view.toast_kinds.lock().unwrap(), [ToastKind::Danger]);
+        } else {
+            assert_eq!(*view.systems.lock().unwrap(), ["busy"]);
+            assert!(view.toasts.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn hanging_skills_reload_second_submit_is_busy() {
     let (handle, _inject, reconnects, _cancels) = spawn_hanging_reconnect_handle();
     let events = handle.subscribe().unwrap();
@@ -9004,6 +9144,7 @@ fn settings_write_failure_keeps_follow_up() {
     std::fs::write(&path, "follow_up_behavior = [\n").unwrap();
     let mut rt = runtime_at(path.as_path());
     let mut view = RecordingView::new();
+    view.hosted = true;
     apply_setting_cycle(&mut rt, SettingId::FollowUp, &mut view);
     assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
     let kinds = view.toast_kinds.lock().expect("kinds");
@@ -9273,6 +9414,7 @@ fn settings_missing_config_path_keeps_persisted_rows() {
     let mut rt = test_runtime();
     assert!(rt.config_path.is_none());
     let mut view = RecordingView::new();
+    view.hosted = true;
     apply_setting_cycle(&mut rt, SettingId::Permission, &mut view);
     assert!(rt.permission.accept_edits() && !rt.permission.bypass());
     apply_setting_cycle(&mut rt, SettingId::FollowUp, &mut view);
@@ -11413,6 +11555,7 @@ struct ForkUiHarness {
     ui: tokio::task::JoinHandle<i32>,
     input_tx: mpsc::UnboundedSender<InputEvent>,
     systems: Arc<Mutex<Vec<String>>>,
+    toasts: Arc<Mutex<Vec<String>>>,
     fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
     headers: Arc<Mutex<Vec<PathBuf>>>,
     bound_changes: Arc<Mutex<Vec<String>>>,
@@ -11515,6 +11658,7 @@ async fn spawn_fork_session_with_sampler(
     let mut view = RecordingView::new();
     view.hosted = hosted;
     let systems = view.systems.clone();
+    let toasts = view.toasts.clone();
     let fork_overlays = view.fork_overlays.clone();
     let headers = view.headers.clone();
     let bound_changes = view.bound_changes.clone();
@@ -11533,6 +11677,7 @@ async fn spawn_fork_session_with_sampler(
         ui,
         input_tx,
         systems,
+        toasts,
         fork_overlays,
         headers,
         bound_changes,
@@ -11902,7 +12047,7 @@ async fn fork_in_git_repo_without_flag_opens_picker_and_confirm_proceeds() {
     wait_fork_cond(
         || {
             h.bound_changes.lock().unwrap().len() > initial_bound
-                && h.systems
+                && h.toasts
                     .lock()
                     .unwrap()
                     .iter()
@@ -11911,6 +12056,12 @@ async fn fork_in_git_repo_without_flag_opens_picker_and_confirm_proceeds() {
         "fork confirmed and published notice",
     )
     .await;
+    assert!(!h
+        .systems
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|msg| msg.contains("Forked from")));
 
     let forked_id = h.bound_changes.lock().unwrap().last().unwrap().clone();
     assert_ne!(forked_id, h.source_id);

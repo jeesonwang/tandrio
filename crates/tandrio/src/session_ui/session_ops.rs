@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tools::{AgentSnapshot, AgentStatus, PermissionDecision};
 
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
-use crate::tui::{skill_slash_entries, SystemKind};
+use crate::tui::skill_slash_entries;
 use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, SessionView};
 
 use super::overlay_build::session_operation_error;
@@ -294,7 +294,7 @@ pub(crate) fn apply_restore_rows(
         let current = view.input_draft();
         match plan_restore(&current, &capture, rows) {
             Ok(apply) => apply_planned_restore(view, apply),
-            Err(message) => view.system(message, SystemKind::Error),
+            Err(message) => session_operation_error(view, message),
         }
     }
 }
@@ -475,7 +475,7 @@ pub(crate) async fn install_prepared_session(
             rows.retain(|row| row.canonical_path != "/root");
             view.set_subagents(&rows);
         }
-        Err(_) => view.system("subagent list unavailable", SystemKind::Error),
+        Err(_) => session_operation_error(view, "subagent list unavailable"),
     }
     for warning in shutdown_warnings {
         session_operation_error(view, &warning);

@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn modal_notice_keeps_the_status_hint_and_returns_above_input_after_close() {
+    for (width, height) in [(42, 12), (52, 18)] {
+        for (kind, open) in [
+            (
+                OverlayKind::Skills,
+                OverlayOpen::Skills { items: Vec::new() },
+            ),
+            (
+                OverlayKind::Mcps,
+                OverlayOpen::Mcps {
+                    servers: Vec::new(),
+                },
+            ),
+            (OverlayKind::Tasks, OverlayOpen::Tasks { tasks: Vec::new() }),
+        ] {
+            let mut v = TuiView::headless_for_test(width, height);
+            v.replace_items(&[ConversationItem::assistant("Keep this reply.", vec![])]);
+            let entries = v.transcript.entries().len();
+            v.overlay(OverlayCommand::Open(open));
+            let error = "读取配置失败，请检查目录权限与服务设置。".repeat(10);
+            v.toast(&error, Duration::from_secs(6), ToastKind::Danger);
+            v.draw().unwrap();
+            let popup = v.overlays.modal_chrome.popup_area.unwrap();
+            let row = find_row(&v, "/status").expect("long notice retains its detail hint");
+            assert_eq!(row, popup.bottom() - 1);
+            assert_eq!(v.test_backend().buffer()[(popup.x, row)].symbol(), "╰");
+            assert_eq!(
+                v.test_backend().buffer()[(popup.right() - 1, row)].symbol(),
+                "╯"
+            );
+            assert_eq!(v.notifications.back().unwrap().0, error);
+            v.overlay(OverlayCommand::Close(kind));
+            v.draw().unwrap();
+            let row = find_row(&v, "/status").unwrap();
+            assert!(row < v.geometry.input_area.y);
+            assert_eq!(v.transcript.entries().len(), entries);
+        }
+    }
+}
+
+#[test]
 fn polish_popup_clears_both_wide_edges_without_resetting_the_backdrop() {
     use ratatui::buffer::Buffer;
     let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 3));

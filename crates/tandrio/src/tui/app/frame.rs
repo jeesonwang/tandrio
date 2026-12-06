@@ -177,20 +177,6 @@ impl TuiView {
         };
         let overlay_area = self.overlay_area_for(screen.rail);
         let stack_width = self.frame_stack_cols.unwrap_or(footer_width);
-        let mut card_screen = screen.clone();
-        if self.centered_card_open() {
-            let (card_width, _) = super::super::modal_window::compute_modal_dims(
-                overlay_area,
-                &super::super::modal_window::ModalSizing::large(),
-            );
-            let card_height = screen.card.height.min(overlay_area.height);
-            card_screen.card = Rect::new(
-                overlay_area.x + overlay_area.width.saturating_sub(card_width) / 2,
-                overlay_area.y + overlay_area.height.saturating_sub(card_height) / 2,
-                card_width,
-                card_height,
-            );
-        }
         // Keep the pending diff in the uncovered transcript viewport.
         if self
             .permission
@@ -284,8 +270,8 @@ impl TuiView {
             is_permission: card_is_permission,
             scrollbar: card_scrollbar,
         } = self.prepare_card(
-            &card_screen,
-            card_screen.card.width.saturating_sub(2) as usize,
+            &screen,
+            screen.card.width.saturating_sub(2) as usize,
             slash_open,
             &slash_entries,
             mention_open,
@@ -439,6 +425,7 @@ impl TuiView {
             render_todo_list_in(&self.todos, screen.todo_list, palette, self.todo_scroll)
         };
 
+        let modal_notice = self.toast.as_ref().filter(|_| modal_toast);
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
             let modal_list = &mut modal_list;
@@ -696,8 +683,21 @@ impl TuiView {
                         }
                     }
                 }
-                if let Some(toast_line) = draw_toast {
-                    f.render_widget(Paragraph::new(toast_line), toast_a);
+                if let Some(mut toast_line) = draw_toast {
+                    let mut area = toast_a;
+                    if let Some((toast, popup)) = modal_notice
+                        .zip(chrome.popup_area)
+                        .filter(|(_, popup)| popup.width >= 6 && popup.height >= 2)
+                    {
+                        // Keep notices in the modal chrome, outside its list
+                        // and shortcut hit areas. Refit the detail hint to the
+                        // actual popup width, including compact empty states.
+                        area = Rect::new(popup.x + 1, popup.bottom() - 1, popup.width - 2, 1);
+                        toast_line = toast.line(area.width.saturating_sub(2) as usize);
+                        toast_line.spans.insert(0, Span::raw(" "));
+                        toast_line.spans.push(Span::raw(" "));
+                    }
+                    f.render_widget(Paragraph::new(toast_line), area);
                 }
             }
         });

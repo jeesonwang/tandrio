@@ -153,6 +153,255 @@ fn viewport(
 }
 
 #[test]
+fn lightweight_operation_cards_stay_above_the_composer() {
+    for (width, height) in [(118, 34), (80, 24), (52, 18), (42, 12), (20, 6)] {
+        for (panels, multiline, toast) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            for (kind, open) in modal_cases().into_iter().filter(|(kind, _)| {
+                matches!(
+                    kind,
+                    OverlayKind::Model
+                        | OverlayKind::Effort
+                        | OverlayKind::Copy
+                        | OverlayKind::Rename
+                        | OverlayKind::Fork
+                )
+            }) {
+                let mut v = TuiView::headless_for_test(width, height);
+                populate(&mut v, panels, multiline, false, toast);
+                let before = viewport(&v);
+                v.overlay(OverlayCommand::Open(open));
+                v.draw().unwrap();
+                let popup = v.geometry.card_layout.as_ref().unwrap().outer;
+                let transcript = v.geometry.transcript_area;
+                let input = v.geometry.input_area;
+                assert_eq!(
+                    (popup.x, popup.width),
+                    (input.x, input.width),
+                    "{kind:?} must align with the composer at {width}x{height}\n{}",
+                    v.test_backend()
+                );
+                if transcript.height > 0 {
+                    assert_eq!(
+                        popup.bottom(),
+                        transcript.bottom(),
+                        "{kind:?} floated away from the composer at {width}x{height}\n{}",
+                        v.test_backend()
+                    );
+                    assert!(popup.bottom() <= input.y);
+                } else {
+                    assert_eq!(popup.y, 0, "tiny picker must use the top fallback row");
+                }
+                assert_eq!(viewport(&v), before);
+                v.handle_crossterm(key_code(KeyCode::Esc));
+                v.draw().unwrap();
+                assert!(!v.overlay_open(kind));
+                assert!(v.geometry.card_layout.is_none());
+                assert_eq!(viewport(&v), before);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn lightweight_copy_card_scrolls_and_copies_full_text_after_resize() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(118, 34);
+    v.set_clipboard(clipboard.clone());
+    v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
+        items: (0..16)
+            .map(|i| format!("reply-{i} 中文完整内容\nsecond line"))
+            .collect(),
+    }));
+    for _ in 0..11 {
+        v.handle_crossterm(key_code(KeyCode::Down));
+    }
+    for (width, height) in [(118, 34), (52, 18), (42, 12), (80, 24)] {
+        v.test_backend_mut().resize(width, height);
+        v.handle_crossterm(Event::Resize(width, height));
+        v.draw().unwrap();
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        assert_eq!(layout.outer.bottom(), v.geometry.transcript_area.bottom());
+        let x = layout.body.x + 1;
+        let y = find_row(&v, "reply-11").expect("selected reply stays visible");
+        assert!(y < v.geometry.input_area.y);
+        v.handle_crossterm(key_code(KeyCode::Up));
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_up(x, y));
+        assert_eq!(v.overlays.copy.as_ref().unwrap().selected, 11);
+    }
+    v.handle_crossterm(key_enter());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while clipboard.texts().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(clipboard.texts(), ["reply-11 中文完整内容\nsecond line"]);
+    assert!(!v.overlay_open(OverlayKind::Copy));
+}
+
+#[test]
+fn lightweight_rename_card_keeps_cjk_text_and_cursor_visible_after_resize() {
+    let mut v = TuiView::headless_for_test(118, 34);
+    v.set_input("unfinished draft");
+    let initial = format!("{}TAIL", "会话标题".repeat(20));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+        initial: initial.clone(),
+    }));
+    for (width, height) in [(118, 34), (52, 18), (42, 12), (80, 24)] {
+        v.test_backend_mut().resize(width, height);
+        v.handle_crossterm(Event::Resize(width, height));
+        v.draw().unwrap();
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        assert_eq!(layout.outer.bottom(), v.geometry.transcript_area.bottom());
+        let body = layout.body;
+        assert!(buffer_row(&v, body.y).contains("TAIL"));
+        let cursor_x = (body.x..body.right())
+            .find(|&x| v.test_backend().buffer()[(x, body.y)].symbol() == "L")
+            .expect("visible end of title")
+            + 1;
+        assert!(cursor_x < body.right());
+        v.test_backend_mut()
+            .assert_cursor_position(Position::new(cursor_x, body.y));
+    }
+    v.handle_crossterm(key_code(KeyCode::Home));
+    v.handle_crossterm(key('新'));
+    v.handle_crossterm(key_code(KeyCode::End));
+    v.handle_crossterm(key('!'));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(format!("/rename 新{initial}!")))
+    );
+    assert!(!v.overlay_open(OverlayKind::Rename));
+    assert_eq!(v.input_text(), "unfinished draft");
+}
+
+#[test]
+fn lightweight_fork_card_keeps_choices_and_mouse_hits_aligned_after_resize() {
+    for (width, height) in [(118, 34), (52, 18), (42, 12)] {
+        let mut v = TuiView::headless_for_test(118, 34);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+            title: Some("Branch".into()),
+        }));
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.test_backend_mut().resize(width, height);
+        v.handle_crossterm(Event::Resize(width, height));
+        v.draw().unwrap();
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        assert_eq!(layout.outer.bottom(), v.geometry.transcript_area.bottom());
+        let x = layout.body.x + 1;
+        let y = find_row(&v, "Create new Git worktree").expect("worktree choice");
+        assert!(y < v.geometry.input_area.y);
+        v.handle_crossterm(key_code(KeyCode::Up));
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_up(x, y));
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ForkConfirm {
+                worktree: true,
+                title: Some("Branch".into()),
+            })
+        );
+        assert!(!v.overlay_open(OverlayKind::Fork));
+    }
+}
+
+#[test]
+fn lightweight_operation_errors_stay_above_the_composer() {
+    for (width, height) in [(52, 18), (42, 12), (20, 6)] {
+        for open in [
+            OverlayOpen::Copy {
+                items: vec!["reply".into()],
+            },
+            OverlayOpen::Rename {
+                initial: "title".into(),
+            },
+            OverlayOpen::Fork { title: None },
+        ] {
+            let mut v = TuiView::headless_for_test(width, height);
+            v.overlay(OverlayCommand::Open(open));
+            v.toast(
+                "operation failed",
+                Duration::from_secs(6),
+                ToastKind::Danger,
+            );
+            v.draw().unwrap();
+            let row = find_row(&v, "operation failed").expect("error stays visible");
+            assert!(row < v.geometry.input_area.y, "{}", v.test_backend());
+            assert!(v.geometry.card_layout.as_ref().unwrap().outer.bottom() <= row);
+        }
+    }
+}
+
+#[test]
+fn model_and_effort_cards_keep_visible_selection_and_mouse_hits_after_resize() {
+    for (kind, open, steps, command) in [
+        (
+            OverlayKind::Model,
+            OverlayOpen::Model {
+                current: "model-0".into(),
+                entries: (0..16)
+                    .map(|i| model_picker_entry(&format!("model-{i}"), "Test model"))
+                    .collect(),
+            },
+            11,
+            "/model model-11",
+        ),
+        (
+            OverlayKind::Effort,
+            OverlayOpen::Effort {
+                current: "medium".into(),
+                levels: ["off", "minimal", "low", "medium", "high", "xhigh", "auto"]
+                    .map(str::to_string)
+                    .to_vec(),
+            },
+            3,
+            "/effort auto",
+        ),
+    ] {
+        let mut v = TuiView::headless_for_test(118, 34);
+        v.overlay(OverlayCommand::Open(open));
+        for _ in 0..steps {
+            v.handle_crossterm(key_code(KeyCode::Down));
+        }
+        for (width, height) in [(118, 34), (52, 18), (42, 12), (80, 24)] {
+            v.test_backend_mut().resize(width, height);
+            v.handle_crossterm(Event::Resize(width, height));
+            v.draw().unwrap();
+            let layout = v.geometry.card_layout.as_ref().unwrap();
+            let selected = match kind {
+                OverlayKind::Model => v.overlays.model.as_ref().unwrap().selected,
+                _ => v.overlays.effort.as_ref().unwrap().selected,
+            };
+            assert_eq!(layout.outer.bottom(), v.geometry.transcript_area.bottom());
+            let hit = layout
+                .row_hits
+                .iter()
+                .find(|(index, _)| *index == selected)
+                .expect("selected item remains visible after resizing")
+                .1;
+            assert!(hit.y < v.geometry.input_area.y);
+            // Clicking chooses a row; Enter applies it. The hit must still
+            // refer to the painted row before the next keyboard-driven draw.
+            v.handle_crossterm(key_code(KeyCode::Up));
+            assert!(v.handle_crossterm(mouse_down(hit.x + 1, hit.y)).is_none());
+            assert!(v.handle_crossterm(mouse_up(hit.x + 1, hit.y)).is_none());
+            assert_eq!(
+                v.handle_crossterm(key_enter()),
+                Some(InputEvent::Line(command.into())),
+                "{kind:?} mouse hit must follow the visible row at {width}x{height}"
+            );
+        }
+    }
+}
+
+#[test]
 fn modal_open_and_close_preserve_scrollback_layout() {
     for (width, height) in [(80, 24), (60, 24), (40, 24), (80, 12), (20, 6)] {
         for (panels, multiline, scrolled, toast) in [
@@ -302,25 +551,19 @@ fn display_modals_stay_in_left_column_and_leave_rail_unchanged() {
 }
 
 #[test]
-fn display_compact_modal_keeps_its_reserved_toast_row_visible() {
+fn display_compact_help_modal_keeps_its_notification_inside_the_popup() {
     for (width, height) in [(20, 6), (80, 6), (80, 12)] {
-        for open in [
-            OverlayOpen::Help {
-                session_id: "toast".into(),
-            },
-            OverlayOpen::Copy {
-                items: vec!["reply".into()],
-            },
-        ] {
-            let mut v = TuiView::headless_for_test(width, height);
-            v.overlay(OverlayCommand::Open(open));
-            v.toast("modal notice", Duration::from_secs(60), ToastKind::Info);
-            v.draw().unwrap();
-            assert!(
-                buffer_row(&v, height - 1).contains("modal notice"),
-                "reserved modal toast missing at {width}x{height}\n{}",
-                v.test_backend()
-            );
-        }
+        let mut v = TuiView::headless_for_test(width, height);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+            session_id: "toast".into(),
+        }));
+        v.toast("modal notice", Duration::from_secs(60), ToastKind::Info);
+        v.draw().unwrap();
+        let popup = v.overlays.modal_chrome.popup_area.expect("help popup");
+        assert!(
+            buffer_row(&v, popup.bottom() - 1).contains("modal notice"),
+            "modal notification missing at {width}x{height}\n{}",
+            v.test_backend()
+        );
     }
 }

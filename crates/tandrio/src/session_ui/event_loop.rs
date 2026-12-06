@@ -337,7 +337,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             rows.retain(|row| row.canonical_path != "/root");
             view.set_subagents(&rows);
         }
-        Err(_) => view.system("subagent list unavailable", SystemKind::Error),
+        Err(_) => session_operation_error(view, "subagent list unavailable"),
     }
     let effort_auto = rt.handle.effort_auto();
     if rt.status.effort_auto != effort_auto {
@@ -400,7 +400,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                     drop
                                 }
                                 Err(_) => {
-                                    view.system("subagent list unavailable", SystemKind::Error);
+                                    session_operation_error(view, "subagent list unavailable");
                                     false
                                 }
                             };
@@ -482,9 +482,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         ..
                     } = &event
                     {
-                        view.system(
+                        session_operation_error(
+                            view,
                             &format!("skill {prompt_id}: {error}"),
-                            SystemKind::Error,
                         );
                     }
                     if let SessionEvent::TurnEnded { .. } = &event {
@@ -577,9 +577,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 rt.compact_rx = None;
                 match compact {
                     Some(Ok(Ok(true))) => {}
-                    Some(Ok(Ok(false))) => view.system("nothing to compact", SystemKind::Info),
-                    Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
-                    Some(Err(_)) | None => view.system("compact failed", SystemKind::Error),
+                    Some(Ok(Ok(false))) => ephemeral_info(view, "nothing to compact", ToastKind::Info),
+                    Some(Ok(Err(err))) => session_operation_error(view, &err),
+                    Some(Err(_)) | None => session_operation_error(view, "compact failed"),
                 }
                 maybe_clear_idle_cancelling(&rt, view);
             },
@@ -660,9 +660,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     rt.skill_home.as_deref(),
                 );
                 match reload {
-                    Some(Ok(Ok(summary))) => view.system(&summary, SystemKind::Info),
-                    Some(Ok(Err(err))) => view.system(&err, SystemKind::Error),
-                    Some(Err(_)) | None => view.system("reload failed", SystemKind::Error),
+                    Some(Ok(Ok(summary))) => ephemeral_info(view, &summary, ToastKind::Info),
+                    Some(Ok(Err(err))) => session_operation_error(view, &err),
+                    Some(Err(_)) | None => session_operation_error(view, "reload failed"),
                 }
                 maybe_clear_idle_cancelling(&rt, view);
             },
@@ -760,15 +760,16 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                 view.set_input(prompt);
                             }
                             if report.had_images {
-                                view.system(
+                                ephemeral_info(
+                                    view,
                                     "rewind restored text only; reattach images",
-                                    SystemKind::Info,
+                                    ToastKind::Info,
                                 );
                             }
                         }
                         show_rewind_report(view, &report);
                     }
-                    Some(Err(_)) | None => view.system("rewind failed", SystemKind::Error),
+                    Some(Err(_)) | None => session_operation_error(view, "rewind failed"),
                 }
                 if let Some(code) = apply_after_cancel(
                     &mut rt.after_cancel,
@@ -898,9 +899,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                         ))
                                         .await
                                     {
-                                        view.system(
+                                        session_operation_error(
+                                            view,
                                             &format!("failed to name forked session: {err}"),
-                                            SystemKind::Error,
                                         );
                                     }
                                 }
@@ -914,7 +915,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                         "Forked from {source_id} · you can continue here (use /resume to return)"
                                     )
                                 };
-                                view.system(&notice, SystemKind::Info);
+                                ephemeral_info(view, &notice, ToastKind::Info);
                             }
                         }
                     }

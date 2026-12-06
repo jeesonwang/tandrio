@@ -1191,8 +1191,8 @@ pub(crate) async fn persist_session_meta(
     view: &mut dyn SessionView,
 ) {
     match handle.push_item(ConversationItem::SessionMeta(meta)).await {
-        Ok(()) => view.toast(toast, Duration::from_secs(2), ToastKind::Info),
-        Err(err) => view.system(&format!("rename failed: {err}"), SystemKind::Error),
+        Ok(()) => ephemeral_info(view, toast, ToastKind::Info),
+        Err(err) => session_operation_error(view, &format!("rename failed: {err}")),
     }
 }
 
@@ -1214,9 +1214,9 @@ pub(crate) fn show_help(view: &mut dyn SessionView, session_id: &str) {
 
 pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindReport) {
     if report.message == "rewound" {
-        view.toast("rewound", Duration::from_secs(2), ToastKind::Info);
+        ephemeral_info(view, "rewound", ToastKind::Info);
     } else if !report.message.is_empty() {
-        view.system(&report.message, SystemKind::Error);
+        session_operation_error(view, &report.message);
     }
     if !report.restored.is_empty() {
         view.system("restored:", SystemKind::Info);
@@ -1393,7 +1393,7 @@ pub(crate) fn notify_user(
     text: &str,
     kind: SystemKind,
 ) {
-    if overlay_open {
+    if overlay_open || view.hosts_overlays() {
         view.toast(
             text,
             Duration::from_secs(2),
@@ -1489,10 +1489,7 @@ pub(crate) async fn open_tasks_overlay(handle: &SessionHandle, view: &mut dyn Se
     let tasks = match handle.list_tree_tasks().await {
         Ok(tasks) => tasks,
         Err(err) => {
-            view.system(
-                &format!("failed to list background tasks: {err}"),
-                SystemKind::Error,
-            );
+            session_operation_error(view, &format!("failed to list background tasks: {err}"));
             return;
         }
     };
@@ -1671,12 +1668,12 @@ pub(crate) fn start_resources_reload(
         || skill_toggle_rx.is_some()
         || reload_rx.is_some()
     {
-        view.system("busy", SystemKind::Error);
+        session_operation_error(view, "busy");
         return;
     }
     let submitted = handle.submit_reload_resources();
     *reload_rx = Some(submitted.completion);
-    view.system("reloading resources", SystemKind::Info);
+    ephemeral_info(view, "reloading resources", ToastKind::Info);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1718,7 +1715,7 @@ pub(crate) fn try_invoke_skill(
     image_spans: Vec<protocol::ImageSpan>,
 ) {
     if rewind_rx.is_some() {
-        view.system(reject_rewind_message(true), SystemKind::Error);
+        session_operation_error(view, reject_rewind_message(true));
         return;
     }
     match preview_skill_invoke(skills_cache, &name) {

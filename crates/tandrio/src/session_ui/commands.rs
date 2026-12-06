@@ -1,6 +1,5 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle};
 use tokio::sync::oneshot;
@@ -84,7 +83,7 @@ fn settings_snapshot(rt: &SessionRuntime) -> SettingsSnapshot {
 }
 
 fn toast_config(view: &mut dyn SessionView, text: &str) {
-    view.toast(text, Duration::from_secs(2), ToastKind::Danger);
+    session_operation_error(view, text);
 }
 
 fn write_or_toast(
@@ -152,11 +151,7 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
                 };
             }
             Err(err) => {
-                view.toast(
-                    &format!("config.toml: {err}"),
-                    Duration::from_secs(2),
-                    ToastKind::Danger,
-                );
+                model_notice(view, &format!("config.toml: {err}"));
             }
         }
     }
@@ -428,7 +423,7 @@ impl SessionRuntime {
             ParsedInput::Empty => {}
             ParsedInput::Prompt(text) => {
                 if self.rewind_rx.is_some() {
-                    view.system(reject_rewind_message(true), SystemKind::Error);
+                    session_operation_error(view, reject_rewind_message(true));
                     return None;
                 }
                 let busy =
@@ -553,13 +548,13 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Compact { focus }) => {
                 if self.reload_rx.is_some() {
-                    view.system("cannot compact while reload is running", SystemKind::Error);
+                    session_operation_error(view, "cannot compact while reload is running");
                     return None;
                 }
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
-                    view.system(
+                    session_operation_error(
+                        view,
                         reject_compact_message(self.compact_rx.is_some()),
-                        SystemKind::Error,
                     );
                     return None;
                 }
@@ -572,20 +567,17 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Rewind) => {
                 if self.reload_rx.is_some() {
-                    view.system("cannot rewind while reload is running", SystemKind::Error);
+                    session_operation_error(view, "cannot rewind while reload is running");
                     return None;
                 }
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
-                    view.system(
-                        reject_rewind_message(self.rewind_rx.is_some()),
-                        SystemKind::Error,
-                    );
+                    session_operation_error(view, reject_rewind_message(self.rewind_rx.is_some()));
                     return None;
                 }
                 let items = self.handle.rewind_history().await.unwrap_or_default();
                 let picks = rewind_picks_from_items(&items);
                 if picks.is_empty() {
-                    view.system("no rewind points recorded yet", SystemKind::Error);
+                    session_operation_error(view, "no rewind points recorded yet");
                     return None;
                 }
                 let last = picks.last().expect("non-empty rewind picks").prompt_index;
@@ -726,7 +718,7 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
                 if self.reload_rx.is_some() {
-                    view.system("reload is already running", SystemKind::Error);
+                    session_operation_error(view, "reload is already running");
                     return None;
                 }
                 if self
@@ -809,7 +801,7 @@ impl SessionRuntime {
                 };
                 if let Some(path) = self.config_path.as_deref() {
                     if let Err(err) = write_follow_up_behavior(path, next) {
-                        view.system(&err.to_string(), SystemKind::Error);
+                        session_operation_error(view, &err.to_string());
                         return None;
                     }
                 }
@@ -831,14 +823,14 @@ impl SessionRuntime {
                 open_tasks_overlay(&self.handle, view).await;
             }
             ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
-                view.system(
+                session_operation_error(
+                    view,
                     &format!("invalid usage for {command}; usage: {usage}"),
-                    SystemKind::Error,
                 );
             }
             ParsedInput::Slash(SlashCommand::Unknown(cmd)) => {
                 if is_removed_skill_slash(&cmd) {
-                    view.system(SKILL_GONE, SystemKind::Info);
+                    ephemeral_info(view, SKILL_GONE, ToastKind::Info);
                     return None;
                 }
                 if let Some((name, args)) = unknown_skill_parts(&cmd) {
@@ -851,7 +843,7 @@ impl SessionRuntime {
                     }
                     if cached_skill(&self.skills_cache, &name).is_some() {
                         if self.reload_rx.is_some() {
-                            view.system("reload is already running", SystemKind::Error);
+                            session_operation_error(view, "reload is already running");
                             return None;
                         }
                         try_invoke_skill(
@@ -870,7 +862,7 @@ impl SessionRuntime {
                         return None;
                     }
                 }
-                view.system(&format!("unknown command: {cmd}"), SystemKind::Info);
+                ephemeral_info(view, &format!("unknown command: {cmd}"), ToastKind::Info);
             }
         }
         None
@@ -898,7 +890,7 @@ impl SessionRuntime {
                     );
                 }
                 Err(err) => {
-                    view.system(&err, SystemKind::Error);
+                    session_operation_error(view, &err);
                     return Err(());
                 }
             }
@@ -931,7 +923,7 @@ impl SessionRuntime {
         match parse_input(&command_text) {
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
                 if self.reload_rx.is_some() {
-                    view.system("reload is already running", SystemKind::Error);
+                    session_operation_error(view, "reload is already running");
                     return None;
                 }
                 if self
@@ -967,7 +959,7 @@ impl SessionRuntime {
                         }
                         if cached_skill(&self.skills_cache, &name).is_some() {
                             if self.reload_rx.is_some() {
-                                view.system("reload is already running", SystemKind::Error);
+                                session_operation_error(view, "reload is already running");
                                 return None;
                             }
                             try_invoke_skill(
@@ -1004,7 +996,7 @@ impl SessionRuntime {
         force_steer: bool,
     ) {
         if self.rewind_rx.is_some() {
-            view.system(reject_rewind_message(true), SystemKind::Error);
+            session_operation_error(view, reject_rewind_message(true));
             return;
         }
         let busy = self.queue.busy() || self.compact_rx.is_some() || self.reload_rx.is_some();
