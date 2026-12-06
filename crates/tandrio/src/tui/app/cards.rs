@@ -151,28 +151,55 @@ impl TuiView {
             .as_ref()
             .filter(|_| screen.card.height > 0)
         {
-            let selected = overlay.selected;
-            let n = overlay.lines.len();
-            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
-            let content_w = inner_w.saturating_sub(usize::from(n > vis));
-            card_title = "Status".to_string();
-            card_body_lines = status_overlay::render(overlay, content_w);
-            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
-            let vis = probe.body.height as usize;
-            let scroll = if vis > 0 && selected >= vis {
-                selected.saturating_add(1).saturating_sub(vis)
+            if overlay.expanded {
+                card_title = overlay
+                    .lines
+                    .get(overlay.selected)
+                    .map(|(label, _)| format!("Status · {label}"))
+                    .unwrap_or_else(|| "Status".into());
+                let content_w = inner_w.saturating_sub(1);
+                card_body_lines = status_overlay::detail_lines(overlay, content_w);
+                let visible = layout_card(screen.card, 0, card_body_lines.len(), 0, 0)
+                    .body
+                    .height as usize;
+                let scroll = overlay
+                    .detail_scroll
+                    .min(card_body_lines.len().saturating_sub(visible));
+                if let Some(state) = self.overlays.status.as_mut() {
+                    state.detail_scroll = scroll;
+                }
+                card_scrollbar = scrollbar_thumb(scroll, card_body_lines.len(), visible);
+                card_layout = Some(layout_card(
+                    screen.card,
+                    0,
+                    card_body_lines.len(),
+                    0,
+                    scroll,
+                ));
             } else {
-                0
-            };
-            card_scrollbar = scrollbar_thumb(scroll, n, vis);
-            card_layout = Some(layout_card(
-                screen.card,
-                0,
-                card_body_lines.len(),
-                0,
-                scroll,
-            ));
-            card_selected = (!overlay.lines.is_empty()).then_some(selected);
+                let selected = overlay.selected;
+                let n = overlay.lines.len();
+                let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+                let content_w = inner_w.saturating_sub(usize::from(n > vis));
+                card_title = "Status".to_string();
+                card_body_lines = status_overlay::render(overlay, content_w);
+                let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+                let vis = probe.body.height as usize;
+                let scroll = if vis > 0 && selected >= vis {
+                    selected.saturating_add(1).saturating_sub(vis)
+                } else {
+                    0
+                };
+                card_scrollbar = scrollbar_thumb(scroll, n, vis);
+                card_layout = Some(layout_card(
+                    screen.card,
+                    0,
+                    card_body_lines.len(),
+                    0,
+                    scroll,
+                ));
+                card_selected = (!overlay.lines.is_empty()).then_some(selected);
+            }
         } else if self.overlays.agents.is_some() && screen.card.height > 0 {
             let lines = subagents_overlay::render_rows(&self.subagents, inner_w.max(1));
             let selected = self

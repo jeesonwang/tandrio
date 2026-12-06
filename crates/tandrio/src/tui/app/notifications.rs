@@ -16,6 +16,28 @@ impl Toast {
 }
 
 impl TuiView {
+    pub(super) fn prepare_toast_line(&self, width: usize) -> Option<Line<'static>> {
+        let toast = self.toast.as_ref()?;
+        let first = toast.text.lines().next().unwrap_or("");
+        let hidden_lines = first.len() < toast.text.len();
+        let summary = if hidden_lines {
+            format!("{first}…")
+        } else {
+            first.into()
+        };
+        let truncated = first.width() > width || hidden_lines;
+        let hint = " · /status";
+        let text = if truncated && toast.urgent() && width > hint.width() + 1 {
+            format!(
+                "{}{hint}",
+                truncate_ellipsis(&summary, width - hint.width())
+            )
+        } else {
+            truncate_ellipsis(&summary, width)
+        };
+        Some(paint_toast(&text, toast.kind))
+    }
+
     pub(super) fn show_toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
         // Escape's short-lived key hint is not a session notification.
         let transient = self

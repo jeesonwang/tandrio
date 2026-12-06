@@ -457,7 +457,10 @@ impl TuiView {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
-                        if !overlay.lines.is_empty() && idx < overlay.lines.len() {
+                        if !overlay.expanded
+                            && !overlay.lines.is_empty()
+                            && idx < overlay.lines.len()
+                        {
                             overlay.selected = idx;
                             self.dirty = true;
                         }

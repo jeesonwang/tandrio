@@ -2081,7 +2081,15 @@ fn search_focus_owns_letters_and_enter_only_selects_results() {
                 }));
             }
             _ => {
-                v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: vec![] }));
+                v.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
+                    servers: vec![McpsOverlayRow {
+                        name: "docs".into(),
+                        status: McpServerStatus::Ready,
+                        tool_count: 0,
+                        last_error: None,
+                        tools: Vec::new(),
+                    }],
+                }));
             }
         }
         v.draw().unwrap();

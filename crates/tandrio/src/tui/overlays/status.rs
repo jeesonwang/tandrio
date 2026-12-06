@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{overlay_blocks_modified_char, OverlayCtx};
 use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::clipboard::CopyKind;
+use crate::tui::wrap::wrap_display;
 use crate::tui::{DIM, FG};
 use crate::ui::InputEvent;
 
@@ -13,6 +14,8 @@ use crate::ui::InputEvent;
 pub struct StatusState {
     pub lines: Vec<(String, String)>,
     pub selected: usize,
+    pub expanded: bool,
+    pub detail_scroll: usize,
 }
 
 fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
@@ -29,6 +32,32 @@ pub(crate) fn handle_key(
         return None;
     }
     match key.code {
+        KeyCode::Right | KeyCode::Char(' ') if !state.lines.is_empty() => {
+            state.expanded = !state.expanded;
+            state.detail_scroll = 0;
+            None
+        }
+        KeyCode::Left | KeyCode::Esc if state.expanded => {
+            state.expanded = false;
+            state.detail_scroll = 0;
+            None
+        }
+        KeyCode::Home => {
+            if state.expanded {
+                state.detail_scroll = 0;
+            } else {
+                state.selected = 0;
+            }
+            None
+        }
+        KeyCode::End => {
+            if state.expanded {
+                state.detail_scroll = usize::MAX;
+            } else {
+                state.selected = state.lines.len().saturating_sub(1);
+            }
+            None
+        }
         KeyCode::Up | KeyCode::Char('k' | 'K') => {
             move_selection(state, -1);
             None
@@ -57,8 +86,25 @@ pub(crate) fn handle_key(
 }
 
 pub(crate) fn move_selection(state: &mut StatusState, delta: i32) {
+    if state.expanded {
+        state.detail_scroll = state.detail_scroll.saturating_add_signed(delta as isize);
+        return;
+    }
     let last = state.lines.len().saturating_sub(1) as i32;
     state.selected = (state.selected as i32).saturating_add(delta).clamp(0, last) as usize;
+}
+
+pub(crate) fn detail_lines(state: &StatusState, width: usize) -> Vec<Line<'static>> {
+    state
+        .lines
+        .get(state.selected)
+        .map(|(_, value)| {
+            wrap_display(value, width)
+                .into_iter()
+                .map(|text| Line::styled(text, Style::default().fg(rgb(FG))))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn row(label: &str, value: &str, inner_width: usize) -> Line<'static> {

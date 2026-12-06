@@ -205,6 +205,7 @@ mod tests {
                 WrapOptions {
                     width,
                     hanging_indent: line.hanging_indent,
+                    preserve_whitespace: false,
                 },
             );
             for row in wrapped {

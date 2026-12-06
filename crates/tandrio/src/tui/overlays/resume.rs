@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use chat::{transcript_preview_from_tail, TranscriptPreviewLine};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
@@ -22,11 +22,11 @@ use crate::tui::modal_list::{
     VisibleRow,
 };
 use crate::tui::modal_window::{
-    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    resume_expanded_detail_lines, ModalListRowStyle, ModalSizing, ModalWindowConfig,
-    ModalWindowState,
+    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_empty_modal,
+    render_modal_window, resume_expanded_detail_lines, ModalListRowStyle, ModalSizing,
+    ModalWindowConfig, ModalWindowState,
 };
-use crate::tui::{DIM, FG};
+use crate::tui::DIM;
 use crate::ui::{InputEvent, SessionPickerEntry};
 
 const RESUME_MODAL_SHORTCUTS: &[&str] = &[
@@ -594,29 +594,6 @@ pub(crate) struct ResumeRenderContext<'a> {
     pub now: SystemTime,
 }
 
-fn render_empty(frame: &mut Frame<'_>, area: Rect, chrome: &mut ModalWindowState) {
-    let cfg = ModalWindowConfig {
-        title: "Resume session",
-        shortcuts: &["Esc Back to chat"],
-        sizing: ModalSizing::compact(),
-    };
-    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
-        return;
-    };
-    let message = Paragraph::new(vec![
-        Line::styled(
-            "No past sessions in this folder yet.",
-            Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
-        ),
-        Line::styled(
-            "Send a message to start saving history.",
-            Style::default().fg(rgb(DIM)),
-        ),
-    ])
-    .wrap(Wrap { trim: true });
-    frame.render_widget(message, areas.content);
-}
-
 pub(crate) fn render(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
@@ -627,7 +604,16 @@ pub(crate) fn render(
 ) {
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
     if state.entries.is_empty() {
-        render_empty(frame, area, chrome);
+        render_empty_modal(
+            frame,
+            chrome,
+            "Resume session",
+            &[
+                "No past sessions in this folder yet.",
+                "Send a message to start saving history.",
+            ],
+            &["Esc Back to chat"],
+        );
         return;
     }
     let ResumeRenderContext { cwd, home, now } = context;

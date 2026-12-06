@@ -23,9 +23,9 @@ use crate::tui::modal_list::{
     toggle_fold, visible_rows, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
-    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    ModalListBadge, ModalListRightAlign, ModalListRowStyle, ModalSizing, ModalWindowConfig,
-    ModalWindowState,
+    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_empty_modal,
+    render_modal_window, ModalListBadge, ModalListRightAlign, ModalListRowStyle, ModalSizing,
+    ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
 use crate::tui::{ACCENT_ERROR, DIM};
@@ -503,6 +503,9 @@ pub(crate) fn handle_key(
     if overlay_blocks_modified_char(&key) {
         return None;
     }
+    if state.items.is_empty() {
+        return matches!(key.code, KeyCode::Char('r' | 'R')).then_some(InputEvent::SkillsReload);
+    }
     modal_list.detail_scroll = 0;
     let prep = prepare_skills_modal(state);
     let groups = skills_modal_groups(&prep);
@@ -639,6 +642,9 @@ pub(crate) fn push_query_chars(
     ctx: OverlayCtx<'_>,
     modal_list: &mut ModalListState,
 ) {
+    if state.items.is_empty() {
+        return;
+    }
     let prep = prepare_skills_modal(state);
     let groups = skills_modal_groups(&prep);
     let old = visible_rows(&groups, modal_list);
@@ -658,6 +664,11 @@ pub(crate) fn refresh(
     let Some(overlay) = state.as_mut() else {
         return;
     };
+    if items.is_empty() {
+        overlay.items = items;
+        *modal_list = ModalListState::new();
+        return;
+    }
     let old_prep = prepare_skills_modal(overlay);
     let old_groups = skills_modal_groups(&old_prep);
     let old_rows = visible_rows(&old_groups, modal_list);
@@ -699,6 +710,19 @@ pub(crate) fn render(
     cwd: &Path,
     home: Option<&Path>,
 ) {
+    if overlay.items.is_empty() {
+        render_empty_modal(
+            frame,
+            chrome,
+            "Skills",
+            &[
+                "No skills found",
+                "Place SKILL.md under .tandrio/skills, .agents/skills, or ~/.tandrio/skills",
+            ],
+            &["r reload", "Esc close"],
+        );
+        return;
+    }
     let cfg = ModalWindowConfig {
         title: "Skills",
         shortcuts: if list.search_active {
@@ -722,28 +746,6 @@ pub(crate) fn render(
     chrome.search_bar_rect = Some(search);
     paint_search_bar(frame, search, &list.query, list.search_active);
     paint_search_divider(frame.buffer_mut(), divider);
-    if overlay.items.is_empty() {
-        let lines = [
-            "No skills found",
-            "Place SKILL.md under .tandrio/skills, .agents/skills, or ~/.tandrio/skills",
-        ];
-        for (offset, text) in lines.iter().enumerate() {
-            if offset as u16 >= list_area.height {
-                break;
-            }
-            let row_rect = Rect {
-                x: list_area.x,
-                y: list_area.y.saturating_add(offset as u16),
-                width: list_area.width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(*text, Style::default().fg(rgb(DIM)))),
-                row_rect,
-            );
-        }
-        return;
-    }
     let prep = prepare_skills_modal(overlay);
     let groups = skills_modal_groups(&prep);
     let rows = visible_rows(&groups, list);

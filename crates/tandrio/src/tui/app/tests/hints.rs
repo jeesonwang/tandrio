@@ -293,6 +293,8 @@ fn empty_picker_and_copy_lists_do_not_advertise_actions() {
                 v.overlays.status = Some(StatusState {
                     lines: Vec::new(),
                     selected: 0,
+                    expanded: false,
+                    detail_scroll: 0,
                 })
             }
             4 => {

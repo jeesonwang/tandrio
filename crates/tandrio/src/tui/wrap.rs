@@ -48,6 +48,7 @@ pub(crate) struct WrappedRow {
 pub(crate) struct WrapOptions {
     pub width: usize,
     pub hanging_indent: usize,
+    pub preserve_whitespace: bool,
 }
 
 pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<WrappedRow> {
@@ -56,6 +57,7 @@ pub(crate) fn wrap_spans_with_joiners(spans: &[MdSpan], width: usize) -> Vec<Wra
         WrapOptions {
             width,
             hanging_indent: 0,
+            preserve_whitespace: false,
         },
     )
 }
@@ -106,6 +108,18 @@ pub(crate) fn wrap_spans_with_options(spans: &[MdSpan], options: WrapOptions) ->
                 line.push(span_idx, start, end, g_width, is_space, is_punct);
                 continue;
             }
+            if options.preserve_whitespace {
+                if !line.is_empty() {
+                    rows.push(WrappedRow {
+                        spans: line.flush(spans),
+                        joiner,
+                    });
+                    joiner = SelectionJoiner::Empty;
+                    limit = cont_width;
+                }
+                line.push(span_idx, start, end, g_width, false, false);
+                continue;
+            }
             if is_space {
                 if !line.is_empty() {
                     rows.push(WrappedRow {
@@ -117,17 +131,17 @@ pub(crate) fn wrap_spans_with_options(spans: &[MdSpan], options: WrapOptions) ->
                 }
                 continue;
             }
-            if matches!(span.style.role, SpanRole::Plain | SpanRole::Link)
+            let closing_phrase = matches!(span.style.role, SpanRole::Plain | SpanRole::Link)
                 && closes_cjk_phrase(grapheme)
-                && line.break_before_cjk_suffix(spans, cont_width.saturating_sub(g_width))
-            {
+                && line.break_before_cjk_suffix(spans, cont_width.saturating_sub(g_width));
+            if closing_phrase || line.break_at_cjk_boundary(spans, grapheme, span.style.role) {
                 rows.push(WrappedRow {
                     spans: line.take_broken_prefix(spans),
                     joiner,
                 });
                 joiner = SelectionJoiner::Empty;
                 limit = cont_width;
-            } else if line.break_at_last_space() {
+            } else if line.break_at_last_space(hanging) {
                 let prefix = line.take_broken_prefix(spans);
                 if !prefix.is_empty() {
                     rows.push(WrappedRow {
@@ -137,7 +151,7 @@ pub(crate) fn wrap_spans_with_options(spans: &[MdSpan], options: WrapOptions) ->
                     joiner = SelectionJoiner::Space;
                     limit = cont_width;
                 }
-            } else if line.break_at_last_punct() {
+            } else if line.break_at_last_punct(hanging) {
                 let prefix = line.take_broken_prefix(spans);
                 if !prefix.is_empty() {
                     rows.push(WrappedRow {
@@ -185,13 +199,28 @@ pub(crate) fn wrap_spans_with_options(spans: &[MdSpan], options: WrapOptions) ->
             joiner,
         });
     }
-    rebalance_orphan_extensions(&mut rows, width, hanging);
+    if !options.preserve_whitespace {
+        rebalance_orphan_extensions(&mut rows, width, hanging);
+    }
     apply_hanging_indent(&mut rows, hanging);
     rows
 }
 
 fn closes_cjk_phrase(grapheme: &str) -> bool {
     "，。！？、；：）》」』】〕〉〗〙〛…％".contains(grapheme)
+}
+
+fn cjk_grapheme(grapheme: &str) -> bool {
+    grapheme.chars().next().is_some_and(|ch| {
+        matches!(ch as u32,
+            0x2e80..=0x2fff | 0x3040..=0x30ff | 0x3400..=0x9fff |
+            0xac00..=0xd7af | 0xf900..=0xfaff | 0x20000..=0x3ffff
+        )
+    })
+}
+
+fn opens_phrase(grapheme: &str) -> bool {
+    "（《「『【〔〈〖〘〚([{".contains(grapheme)
 }
 
 #[derive(Clone, Copy)]
@@ -275,10 +304,14 @@ impl LineBuf {
         self.width += g_width;
     }
 
-    fn break_at_last_space(&mut self) -> bool {
-        let Some(space) = self.last_space.take() else {
+    fn break_at_last_space(&mut self, hanging: usize) -> bool {
+        let Some(space) = self
+            .last_space
+            .filter(|space| space.width_before >= hanging)
+        else {
             return false;
         };
+        self.last_space = None;
         let mut left = self.pieces[..space.piece_idx].to_vec();
         let piece = self.pieces[space.piece_idx];
         if space.start > piece.start {
@@ -307,10 +340,18 @@ impl LineBuf {
         true
     }
 
-    fn break_at_last_punct(&mut self) -> bool {
-        let Some(punct) = self.last_punct.take() else {
+    fn break_at_last_punct(&mut self, hanging: usize) -> bool {
+        let Some(punct) = self
+            .last_punct
+            .take()
+            .filter(|punct| punct.width_after > hanging)
+        else {
             return false;
         };
+        self.break_at(punct)
+    }
+
+    fn break_at(&mut self, punct: PunctMark) -> bool {
         if punct.width_after == 0 || punct.piece_idx >= self.pieces.len() {
             return false;
         }
@@ -342,6 +383,62 @@ impl LineBuf {
         self.last_space = None;
         self.last_punct = None;
         true
+    }
+
+    fn break_at_cjk_boundary(&mut self, spans: &[MdSpan], next: &str, next_role: SpanRole) -> bool {
+        let mut previous = None;
+        let mut candidate = None;
+        let mut width = 0;
+        let pieces = self.pieces.iter().enumerate().flat_map(|(index, piece)| {
+            spans[piece.span_idx].text[piece.start..piece.end]
+                .grapheme_indices(true)
+                .map(move |(offset, text)| {
+                    (
+                        index,
+                        piece.start + offset,
+                        text,
+                        spans[piece.span_idx].style.role,
+                    )
+                })
+        });
+        for (index, start, text, role) in
+            pieces.chain(std::iter::once((self.pieces.len(), 0, next, next_role)))
+        {
+            if let Some((mark, prev, prev_role)) = previous {
+                let prose = |role| matches!(role, SpanRole::Plain | SpanRole::Link);
+                if prose(role)
+                    && prose(prev_role)
+                    && (cjk_grapheme(text) || cjk_grapheme(prev) || closes_cjk_phrase(prev))
+                    && !opens_phrase(prev)
+                    && !closes_cjk_phrase(text)
+                    && !text.chars().all(char::is_whitespace)
+                    && !prev.chars().all(char::is_whitespace)
+                {
+                    candidate = Some(mark);
+                }
+            }
+            width += UnicodeWidthStr::width(text);
+            previous = Some((
+                PunctMark {
+                    piece_idx: index,
+                    end: start + text.len(),
+                    width_after: width,
+                },
+                text,
+                role,
+            ));
+        }
+        let Some(mark) = candidate else { return false };
+        if self
+            .last_space
+            .is_some_and(|space| space.width_before > mark.width_after)
+            || self
+                .last_punct
+                .is_some_and(|punct| punct.width_after > mark.width_after)
+        {
+            return false;
+        }
+        self.break_at(mark)
     }
 
     // Carry the preceding grapheme and any closing punctuation along with the overflow.
@@ -717,6 +814,7 @@ mod tests {
             WrapOptions {
                 width: 5,
                 hanging_indent: 2,
+                preserve_whitespace: false,
             },
         );
         let first: String = rows[0].spans.iter().map(|s| s.text.as_str()).collect();

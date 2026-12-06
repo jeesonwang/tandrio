@@ -20,8 +20,8 @@ use crate::tui::modal_list::{
     visible_rows, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
-    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
+    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_empty_modal,
+    render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::DIM;
 use crate::ui::{InputEvent, McpsOverlayRow};
@@ -277,7 +277,7 @@ pub(crate) fn handle_key(
     modal_chrome: &mut ModalWindowState,
 ) -> Option<InputEvent> {
     let _ = modal_chrome;
-    if overlay_blocks_modified_char(&key) {
+    if state.servers.is_empty() || overlay_blocks_modified_char(&key) {
         return None;
     }
     let prep = prepare_mcps_modal(state);
@@ -422,6 +422,9 @@ pub(crate) fn push_query_chars(
     ctx: OverlayCtx<'_>,
     modal_list: &mut ModalListState,
 ) {
+    if state.servers.is_empty() {
+        return;
+    }
     modal_list.detail_scroll = 0;
     let prep = prepare_mcps_modal(state);
     let groups = mcps_modal_groups(&prep);
@@ -443,6 +446,12 @@ pub(crate) fn refresh(
     let Some(overlay) = state.as_mut() else {
         return;
     };
+    if servers.is_empty() {
+        overlay.servers = servers;
+        overlay.expanded.clear();
+        *modal_list = ModalListState::new();
+        return;
+    }
     overlay
         .expanded
         .retain(|name| servers.iter().any(|row| &row.name == name));
@@ -513,6 +522,19 @@ pub(crate) fn render(
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     overlay: &McpsState,
 ) {
+    if overlay.servers.is_empty() {
+        render_empty_modal(
+            frame,
+            chrome,
+            "MCP servers",
+            &[
+                "No MCP servers configured",
+                "Add [mcp_servers.<name>] in ~/.tandrio/config.toml",
+            ],
+            &["Esc close"],
+        );
+        return;
+    }
     let prep = prepare_mcps_modal(overlay);
     let groups = mcps_modal_groups(&prep);
     let rows = visible_rows(&groups, list);
@@ -547,28 +569,6 @@ pub(crate) fn render(
     chrome.search_bar_rect = Some(search);
     paint_search_bar(frame, search, &list.query, list.search_active);
     paint_search_divider(frame.buffer_mut(), divider);
-    if overlay.servers.is_empty() {
-        let lines = [
-            "No MCP servers configured",
-            "Add [mcp_servers.<name>] in ~/.tandrio/config.toml",
-        ];
-        for (offset, text) in lines.iter().enumerate() {
-            if offset as u16 >= list_area.height {
-                break;
-            }
-            let row_rect = Rect {
-                x: list_area.x,
-                y: list_area.y.saturating_add(offset as u16),
-                width: list_area.width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(*text, Style::default().fg(rgb(DIM)))),
-                row_rect,
-            );
-        }
-        return;
-    }
     let view_rows = list_area.height as usize;
     ensure_mcps_visible(list, &rows, overlay, view_rows);
     let detail_max = selected_row(&rows, list)

@@ -3853,7 +3853,7 @@ fn ctrl_c_closes_skills_overlay() {
 }
 
 #[test]
-fn mcps_overlay_swallows_space_and_paste() {
+fn empty_mcps_overlay_swallows_space_and_paste_without_starting_hidden_search() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: vec![] }));
     let _ = v.draw();
@@ -3870,7 +3870,9 @@ fn mcps_overlay_swallows_space_and_paste() {
     assert!(v.handle_crossterm(key(' ')).is_none());
     assert!(v.handle_crossterm(Event::Paste("docs".into())).is_none());
     let _ = v.draw();
-    assert!(buffer_has(&v, "search: docs") || v.overlays.modal_list.query == "docs");
+    assert!(!v.overlays.modal_list.search_active);
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(!v.overlay_open(OverlayKind::Mcps));
 }
 
 #[test]
@@ -4231,8 +4233,9 @@ fn modal_small_screen_keeps_content_and_exit_visible() {
                 }
             }
             v.draw().unwrap();
-            assert!(
+            assert_eq!(
                 v.overlays.modal_chrome.search_bar_rect.is_some(),
+                kind != 2,
                 "{kind} {w}x{h}\n{}",
                 v.test_backend()
             );

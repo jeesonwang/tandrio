@@ -1,9 +1,10 @@
 use std::ops::Range;
 
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -15,6 +16,30 @@ use super::{
 };
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
+
+/// Clear whole wide glyphs intersecting either edge before painting an overlay.
+/// A surviving glyph just outside the left edge would make terminal diffing
+/// skip the overlay's first cell as its continuation.
+pub(crate) fn clear_overlay_area(buf: &mut Buffer, area: Rect) {
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
+    for y in area.y..area.bottom() {
+        for x in buf.area.x..area.right() {
+            let width = UnicodeWidthStr::width(buf[(x, y)].symbol()) as u16;
+            let end = x.saturating_add(width);
+            if width > 1 && ((x < area.x && end > area.x) || end > area.right()) {
+                let bg = buf[(x, y)].bg;
+                for col in x..end.min(buf.area.right()) {
+                    buf[(col, y)].reset();
+                    buf[(col, y)].set_bg(bg);
+                }
+            }
+        }
+    }
+    Clear.render(area, buf);
+}
 pub(crate) const PERMISSION_DOUBLE_CLICK_MS: u128 = 300;
 const SCROLLBAR_THUMB_BLOCK: &str = "█";
 
@@ -214,6 +239,8 @@ pub(crate) struct LayoutRequest {
     pub permission_body_lines: usize,
     pub permission_footer_lines: u16,
     pub slash_rows: usize,
+    /// Completion menus retain a row of the measured transcript.
+    pub completion: bool,
     /// Rows drawn under the capped list, such as the model name. They do not
     /// consume `MAX_BODY_ROWS`.
     pub card_footer_rows: u16,
@@ -1415,7 +1442,8 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
             // backdrop rather than resizing the input or transcript.
             Rect::new(base.input.x, 0, base.input.width, req.height.min(1))
         };
-        let height = preferred_card_height(&req).min(available.height);
+        let reserve = u16::from(req.completion && available.height > 1);
+        let height = preferred_card_height(&req).min(available.height.saturating_sub(reserve));
         base.card = Rect::new(
             available.x,
             available.bottom().saturating_sub(height),
@@ -1463,7 +1491,7 @@ pub(crate) fn render_card(
         return;
     }
 
-    frame.render_widget(Clear, layout.outer);
+    clear_overlay_area(frame.buffer_mut(), layout.outer);
 
     let first_inner_y = if layout.header.height > 0 {
         layout.header.y
@@ -1590,7 +1618,7 @@ pub(crate) fn render_permission_card(
         return;
     }
 
-    frame.render_widget(Clear, layout.outer);
+    clear_overlay_area(frame.buffer_mut(), layout.outer);
     let mut borders = Borders::NONE;
     if layout.outer.width >= 3 {
         borders |= Borders::LEFT | Borders::RIGHT;
@@ -1713,6 +1741,7 @@ mod tests {
             permission_body_lines: 0,
             permission_footer_lines: 1,
             slash_rows: 0,
+            completion: false,
             card_footer_rows: 0,
             confirmation: false,
             cue: false,

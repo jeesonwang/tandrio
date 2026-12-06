@@ -38,8 +38,20 @@ pub fn highlight_file_line(path: impl AsRef<Path>, text: &str) -> Vec<MdSpan> {
 }
 
 pub fn highlight_file_lines(path: impl AsRef<Path>, lines: &[&str]) -> Vec<Vec<MdSpan>> {
+    highlight_lines(syntax_for_file(syntax_set(), path.as_ref()), lines)
+}
+
+pub(crate) fn highlight_code_lines(language: &str, lines: &[&str]) -> Vec<Vec<MdSpan>> {
+    let set = syntax_set();
+    let token = language.split(',').next().unwrap_or(language);
+    let syntax = set
+        .find_syntax_by_token(token)
+        .unwrap_or_else(|| set.find_syntax_plain_text());
+    highlight_lines(syntax, lines)
+}
+
+fn highlight_lines(syntax: &SyntaxReference, lines: &[&str]) -> Vec<Vec<MdSpan>> {
     let syntax_set = syntax_set();
-    let syntax = syntax_for_file(syntax_set, path.as_ref());
     let highlighter = Highlighter::new(syntax_theme());
     let mut parse_state = ParseState::new(syntax);
     let mut stack = ScopeStack::new();

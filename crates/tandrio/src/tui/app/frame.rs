@@ -60,8 +60,13 @@ impl TuiView {
         } else {
             Vec::new()
         };
+        let completion_limit = if self.height <= 20 {
+            self.height.saturating_sub(9).clamp(1, 5) as usize
+        } else {
+            MAX_BODY_ROWS
+        };
         let mention_rows = if mention_open {
-            mention_hits.len().max(1)
+            mention_hits.len().max(1).min(completion_limit)
         } else {
             0
         };
@@ -87,10 +92,9 @@ impl TuiView {
         };
         let modal_toast = self.modal_toast_reserved();
         let footer_width = self.content_cols();
-        let slash_limit = if self.height <= 20 { 5 } else { MAX_BODY_ROWS };
         let fixed_slash_rows = slash_entries
             .len()
-            .min(slash_limit)
+            .min(completion_limit)
             .max(rewind_rows)
             .max(delete_rows)
             .max(copy_rows)
@@ -208,10 +212,7 @@ impl TuiView {
             super::super::permission_label(self.bypass, self.accept_edits, self.auto_approve);
         let permission_style =
             permission_label_style(self.bypass, self.accept_edits, self.auto_approve);
-        let toast_line = self
-            .toast
-            .as_ref()
-            .map(|toast| paint_toast(&truncate_cols(&toast.text, stack_width), toast.kind));
+        let toast_line = self.prepare_toast_line(stack_width);
         let (cue_line, cue_button) = if cue_visible {
             self.prepare_follow_cue(screen.cue)
         } else {
@@ -889,13 +890,25 @@ impl TuiView {
             self.used_tokens,
             self.theme,
         );
+        let card_rows = self
+            .overlays
+            .status
+            .as_ref()
+            .filter(|state| state.expanded)
+            .map(|state| {
+                status_overlay::detail_lines(state, column_width.saturating_sub(3))
+                    .len()
+                    .clamp(1, MAX_BODY_ROWS)
+            })
+            .unwrap_or(measure.fixed_slash_rows);
         let request = LayoutRequest {
             width: self.width.max(1),
             height: self.height,
             permission: self.permission.is_some(),
             permission_body_lines,
             permission_footer_lines,
-            slash_rows: measure.fixed_slash_rows.max(agents_rows),
+            slash_rows: card_rows.max(agents_rows),
+            completion: self.slash_card_open() || self.mention_card_open(),
             card_footer_rows: measure.card_footer_rows,
             confirmation: false,
             cue: false,

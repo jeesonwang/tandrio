@@ -3534,7 +3534,12 @@ mod tests {
         let blanks: Vec<(usize, ScrollAnchor)> = (0..cache.total_lines())
             .filter_map(|offset| {
                 let line = cache.visible_painted(offset, 1).into_iter().next()?;
-                if !flatten(line).trim().is_empty() {
+                // A fenced blank has visible chrome but still anchors an empty source line.
+                if !line
+                    .selectable
+                    .as_ref()
+                    .is_some_and(|text| text.text.trim().is_empty())
+                {
                     return None;
                 }
                 let anchor = cache.anchor_at(offset)?;

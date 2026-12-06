@@ -25,10 +25,10 @@ use super::wrap::{wrap_spans_with_options, WrapOptions};
 #[cfg(test)]
 use super::TranscriptModel;
 use super::{
-    content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
-    BranchSegment, ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SubagentWaitPhase,
-    SystemKind, ToastKind, ToolStatus, TranscriptEntry, WrappedRow, ACCENT_ERROR, ACCENT_PRIMARY,
-    DIM, TIMESTAMP_COLS, TOOL_PATH, WRITING,
+    content_width, format_thought, format_worked, AnchorPoint, BranchSegment, ContentRegion,
+    EntryId, MdSpan, SpanRole, SpanStyle, SubagentWaitPhase, SystemKind, ToastKind, ToolStatus,
+    TranscriptEntry, WrappedRow, ACCENT_ERROR, ACCENT_PRIMARY, DIM, TIMESTAMP_COLS, TOOL_PATH,
+    WRITING,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -1450,13 +1450,31 @@ fn wrap_span_rows(
     line_style: LineStyle,
     selectable: bool,
 ) -> Vec<PaintedLine> {
+    wrap_span_rows_indented(spans, width, line_style, selectable, 0, false)
+}
+
+fn wrap_span_rows_indented(
+    spans: &[MdSpan],
+    width: usize,
+    line_style: LineStyle,
+    selectable: bool,
+    hanging_indent: usize,
+    preserve_whitespace: bool,
+) -> Vec<PaintedLine> {
     let rows = if spans.iter().all(|s| s.text.is_empty()) {
         vec![WrappedRow {
             spans: spans.to_vec(),
             joiner: SelectionJoiner::Boundary,
         }]
     } else {
-        let wrapped = wrap_spans_with_joiners(spans, width);
+        let wrapped = wrap_spans_with_options(
+            spans,
+            WrapOptions {
+                width,
+                hanging_indent,
+                preserve_whitespace,
+            },
+        );
         if wrapped.is_empty() {
             vec![WrappedRow {
                 spans: spans.to_vec(),
@@ -1920,6 +1938,7 @@ pub(crate) fn wrap_logical_line(line: &ToolLogicalLine, width: usize) -> Vec<Wra
         WrapOptions {
             width,
             hanging_indent: line.hanging_indent,
+            preserve_whitespace: false,
         },
     );
     if wrapped.is_empty() {
@@ -2659,18 +2678,134 @@ fn painted_assistant(text: &str, time: Option<&str>, width: usize, live: bool) -
     let wrap_w = message_wrap_width(width, time);
     let mut lines: Vec<PaintedLine> = Vec::new();
     for row in parse_markdown_lines(text, wrap_w) {
+        if let Some(code) = row.code {
+            if let Some(language) = code.language {
+                let language = if language.is_empty() {
+                    "code"
+                } else {
+                    &language
+                };
+                lines.push(code_border(
+                    &format!("╭─ {language}"),
+                    wrap_w,
+                    row.spans
+                        .iter()
+                        .find_map(|span| span.source_range.as_ref().map(|range| range.start)),
+                ));
+            }
+            lines.extend(painted_code_rows(&row.spans, wrap_w));
+            if code.last {
+                lines.push(code_border(
+                    "╰─",
+                    wrap_w,
+                    row.spans
+                        .iter()
+                        .rev()
+                        .find_map(|span| span.source_range.as_ref().map(|range| range.end)),
+                ));
+            }
+            continue;
+        }
         let line_style = if row.heading {
             LineStyle::Heading
         } else {
             LineStyle::Plain
         };
-        lines.extend(wrap_span_rows(&row.spans, wrap_w, line_style, true));
+        let mut painted = wrap_span_rows_indented(
+            &row.spans,
+            wrap_w,
+            line_style,
+            true,
+            row.hanging_indent,
+            false,
+        );
+        if let (Some(offset), Some(first)) = (row.source_anchor, painted.first_mut()) {
+            if !first.spans.iter().any(|span| span.source_range.is_some()) {
+                first.spans.push(PaintedSpan {
+                    text: String::new(),
+                    style: SpanStyle::default(),
+                    source_range: Some(offset..offset),
+                });
+                first.anchor = AnchorPoint::Content {
+                    region: ContentRegion::Body,
+                    source_offset: offset,
+                };
+            }
+        }
+        lines.extend(painted);
     }
     if live {
         attach_streaming_caret(&mut lines, wrap_w);
     }
     apply_timestamp(&mut lines, time, width);
     lines
+}
+
+fn code_chrome(text: String) -> PaintedSpan {
+    PaintedSpan {
+        text,
+        style: SpanStyle {
+            role: SpanRole::ToolAuxiliary,
+            dim: true,
+            ..SpanStyle::default()
+        },
+        source_range: None,
+    }
+}
+
+fn code_border(text: &str, width: usize, source: Option<u64>) -> PaintedLine {
+    let mut spans = vec![code_chrome(truncate_ellipsis(text, width))];
+    if let Some(offset) = source {
+        spans.push(PaintedSpan {
+            text: String::new(),
+            style: SpanStyle::default(),
+            source_range: Some(offset..offset),
+        });
+    }
+    painted_line(spans, LineStyle::Plain)
+}
+
+fn painted_code_rows(spans: &[MdSpan], width: usize) -> Vec<PaintedLine> {
+    let gutter = if width >= 4 { "│ " } else { "" };
+    let content_width = width.saturating_sub(display_cols(gutter)).max(1);
+    let indentation = spans
+        .iter()
+        .flat_map(|span| span.text.chars())
+        .take_while(|&ch| ch == ' ')
+        .count()
+        .min(content_width.saturating_sub(3) / 2);
+    let hanging = (indentation + 2).min(content_width.saturating_sub(1));
+    let mut rows =
+        wrap_span_rows_indented(spans, content_width, LineStyle::Plain, true, hanging, true);
+    for row in &mut rows {
+        let mut selectable = row.selectable.take();
+        let joiner = selectable
+            .as_ref()
+            .map(|line| line.joiner)
+            .unwrap_or(SelectionJoiner::Boundary);
+        if is_continuation_joiner(joiner) {
+            if let Some(indent) = row
+                .spans
+                .first_mut()
+                .filter(|span| span.source_range.is_none())
+            {
+                let marker = if hanging == 1 {
+                    "↳".into()
+                } else {
+                    format!("{}↳ ", " ".repeat(hanging.saturating_sub(2)))
+                };
+                *indent = code_chrome(marker);
+            }
+        }
+        if !gutter.is_empty() {
+            row.spans.insert(0, code_chrome(gutter.into()));
+        }
+        if let Some(line) = selectable.as_mut() {
+            line.display_start += display_cols(gutter);
+        }
+        row.selectable = selectable;
+    }
+    rows
 }
 
 fn apply_timestamp(lines: &mut Vec<PaintedLine>, stamp: Option<&str>, width: usize) {

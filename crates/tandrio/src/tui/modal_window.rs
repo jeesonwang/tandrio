@@ -6,15 +6,16 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget};
 use ratatui::Frame;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::card::wrap_card_lines;
+use super::card::{clear_overlay_area, wrap_card_lines};
 use super::input_box::edit_window;
 use super::search_highlight::substring_spans;
 use super::theme::BACKGROUND;
+use super::wrap::wrap_display;
 use super::{shorten_cwd, ACCENT_PRIMARY, BORDER_FOCUS, DIM, FG, SELECT_BG};
 use crate::extensions_ui::{
     format_relative_time_long, format_resume_session_value, format_session_timestamp,
@@ -135,6 +136,53 @@ pub struct ModalContentArea {
     pub content: Rect,
 }
 
+/// A content-sized empty state with complete, wrapped guidance and useful shortcuts.
+pub(crate) fn render_empty_modal(
+    frame: &mut Frame<'_>,
+    state: &mut ModalWindowState,
+    title: &str,
+    messages: &[&str],
+    shortcuts: &[&str],
+) {
+    let area = state.available_area.unwrap_or_else(|| frame.area());
+    let mut sizing = ModalSizing::compact();
+    let (_, content, _) = modal_regions(area, &sizing, shortcuts);
+    let lines: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .flat_map(|(index, message)| {
+            let style = if index == 0 {
+                Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(rgb(DIM))
+            };
+            wrap_display(message, content.width as usize)
+                .into_iter()
+                .map(move |line| Line::styled(line, style))
+        })
+        .collect();
+    sizing.max_height = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(4)
+        .max(6);
+    let cfg = ModalWindowConfig {
+        title,
+        shortcuts,
+        sizing,
+    };
+    if let Some(areas) = render_modal_window(frame.buffer_mut(), area, state, &cfg) {
+        if lines.len() > areas.content.height as usize {
+            let hint = wrap_display("Resize to read all details.", areas.content.width as usize);
+            frame.render_widget(
+                Paragraph::new(hint.join("\n")).style(Style::default().fg(rgb(DIM))),
+                areas.content,
+            );
+        } else {
+            frame.render_widget(Paragraph::new(lines), areas.content);
+        }
+    }
+}
+
 fn dim_with_gutter(available: u16, max_gutter: u16, min_keep: u16) -> u16 {
     available.saturating_sub(available.saturating_sub(min_keep).min(max_gutter))
 }
@@ -230,7 +278,7 @@ pub fn render_modal_window(
         state.popup_area = Some(area);
         state.close_button_rect = None;
         state.search_bar_rect = None;
-        Clear.render(area, buf);
+        clear_overlay_area(buf, area);
         Block::default()
             .style(Style::default().bg(rgb(BACKGROUND)))
             .render(area, buf);
@@ -247,7 +295,7 @@ pub fn render_modal_window(
     }
     state.search_bar_rect = None;
     state.popup_area = Some(modal_area);
-    Clear.render(modal_area, buf);
+    clear_overlay_area(buf, modal_area);
     Block::default()
         .style(Style::default().bg(rgb(BACKGROUND)))
         .render(modal_area, buf);
@@ -302,7 +350,7 @@ fn compact_footer_line(title: &str, shortcuts: &[&str], footer_width: usize) -> 
     let action = shortcuts
         .iter()
         .copied()
-        .find(|s| s.starts_with("Enter") || *s == "↓ results");
+        .find(|s| s.starts_with("Enter") || *s == "↓ results" || *s == "r reload");
     let esc = shortcuts
         .iter()
         .copied()

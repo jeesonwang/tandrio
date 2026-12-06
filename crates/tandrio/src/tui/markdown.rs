@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use unicode_width::UnicodeWidthStr;
 
+use super::syntax_highlight::highlight_code_lines;
 use super::wrap::wrap_spans;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +66,15 @@ pub struct MdSpan {
 pub(crate) struct MdLine {
     pub spans: Vec<MdSpan>,
     pub heading: bool,
+    pub hanging_indent: usize,
+    pub code: Option<CodeLine>,
+    pub source_anchor: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodeLine {
+    pub language: Option<String>,
+    pub last: bool,
 }
 
 /// Markdown spans at the default width used by parser tests.
@@ -86,10 +96,34 @@ pub(crate) fn parse_markdown_lines(src: &str, width: usize) -> Vec<MdLine> {
         let line = lines[i];
         if line.text.starts_with("```") {
             if let Some(close) = (i + 1..lines.len()).find(|&k| lines[k].text.starts_with("```")) {
-                for line in lines.iter().copied().take(close).skip(i + 1) {
+                let language = line.text[3..].split_whitespace().next().unwrap_or("");
+                let body = &lines[i + 1..close];
+                let raw: Vec<_> = body.iter().map(|line| line.text).collect();
+                for (index, (line, highlighted)) in body
+                    .iter()
+                    .zip(highlight_code_lines(language, &raw))
+                    .enumerate()
+                {
+                    let mut spans = highlighted;
+                    for span in &mut spans {
+                        span.style.role = SpanRole::CodeBlock;
+                        if let Some(range) = &mut span.source_range {
+                            range.start += line.start as u64;
+                            range.end += line.start as u64;
+                        }
+                    }
+                    if spans.is_empty() {
+                        spans.push(code_block_span(*line));
+                    }
                     rows.push(MdLine {
-                        spans: vec![code_block_span(line)],
+                        spans,
                         heading: false,
+                        hanging_indent: 0,
+                        code: Some(CodeLine {
+                            language: (index == 0).then(|| language.to_string()),
+                            last: index + 1 == body.len(),
+                        }),
+                        source_anchor: None,
                     });
                 }
                 i = close + 1;
@@ -102,6 +136,9 @@ pub(crate) fn parse_markdown_lines(src: &str, width: usize) -> Vec<MdLine> {
                 rows.push(MdLine {
                     spans: vec![plain_line_span(line)],
                     heading: false,
+                    hanging_indent: 0,
+                    code: None,
+                    source_anchor: None,
                 });
             }
             break;
@@ -115,6 +152,9 @@ pub(crate) fn parse_markdown_lines(src: &str, width: usize) -> Vec<MdLine> {
             rows.push(MdLine {
                 spans: parse_inline(rest, line.start + prefix_len, style),
                 heading: true,
+                hanging_indent: 0,
+                code: None,
+                source_anchor: None,
             });
             i += 1;
             continue;
@@ -130,6 +170,9 @@ pub(crate) fn parse_markdown_lines(src: &str, width: usize) -> Vec<MdLine> {
             rows.push(MdLine {
                 spans,
                 heading: false,
+                hanging_indent: UnicodeWidthStr::width(prefix),
+                code: None,
+                source_anchor: None,
             });
             i += 1;
             continue;
@@ -146,6 +189,9 @@ pub(crate) fn parse_markdown_lines(src: &str, width: usize) -> Vec<MdLine> {
         rows.push(MdLine {
             spans: parse_inline(line.text, line.start, inherited),
             heading: false,
+            hanging_indent: 0,
+            code: None,
+            source_anchor: None,
         });
         i += 1;
     }
@@ -236,11 +282,9 @@ fn render_table(lines: &[SrcLine<'_>], width: usize) -> Option<(Vec<MdLine>, usi
     if columns != alignment.len() {
         return None;
     }
-    let available = width.checked_sub(3 * (columns - 1))?;
-    if available < 2 * columns {
-        return None;
-    }
+    let available = width.saturating_sub(3 * (columns - 1));
     let mut rows = vec![parse_table_row(header, true)];
+    let mut row_anchors = vec![lines[0].start as u64];
     for line in &lines[2..] {
         if line.text.starts_with("```") {
             break;
@@ -249,12 +293,29 @@ fn render_table(lines: &[SrcLine<'_>], width: usize) -> Option<(Vec<MdLine>, usi
             break;
         };
         rows.push(parse_table_row(cells, false));
+        row_anchors.push(line.start as u64);
+    }
+    let consumed = rows.len() + 1;
+    let readable: usize = (0..columns)
+        .map(|column| {
+            rows.iter()
+                .filter_map(|row| row.get(column))
+                .map(|cell| cell_width(cell).clamp(2, 6))
+                .max()
+                .unwrap_or(2)
+        })
+        .sum();
+    if available < readable {
+        return Some((render_table_records(&rows, width, &row_anchors), consumed));
     }
     let widths = table_widths(&rows, columns, available);
-    let consumed = rows.len() + 1;
     let mut rendered = Vec::new();
     for (index, row) in rows.iter().enumerate() {
+        let first = rendered.len();
         render_table_row(row, &widths, &alignment, &mut rendered);
+        if let Some(line) = rendered.get_mut(first) {
+            line.source_anchor = Some(row_anchors[index]);
+        }
         if index == 0 {
             let rule = widths
                 .iter()
@@ -264,10 +325,79 @@ fn render_table(lines: &[SrcLine<'_>], width: usize) -> Option<(Vec<MdLine>, usi
             rendered.push(MdLine {
                 spans: vec![table_chrome(rule)],
                 heading: false,
+                hanging_indent: 0,
+                code: None,
+                source_anchor: None,
             });
         }
     }
     Some((rendered, consumed))
+}
+
+fn render_table_records(
+    rows: &[Vec<Vec<MdSpan>>],
+    width: usize,
+    row_anchors: &[u64],
+) -> Vec<MdLine> {
+    let header = &rows[0];
+    let mut rendered = Vec::new();
+    for (index, row) in rows.iter().enumerate().skip(1) {
+        rendered.push(MdLine {
+            spans: vec![table_chrome(format!("Row {index}"))],
+            heading: false,
+            hanging_indent: 0,
+            code: None,
+            source_anchor: Some(row_anchors[index]),
+        });
+        for (column, label) in header.iter().enumerate() {
+            let mut spans = label.clone();
+            // Repeated field names are display labels, not positions in the table header.
+            for span in &mut spans {
+                span.source_range = None;
+            }
+            spans.push(table_chrome(": ".into()));
+            if let Some(value) = row.get(column) {
+                spans.extend(value.iter().cloned());
+            }
+            // Empty cells can carry an empty source span, which wrapping omits.
+            // Retain its position independently of the visible label and value.
+            let source_anchor = Some(
+                spans
+                    .iter()
+                    .filter_map(|span| span.source_range.as_ref().map(|range| range.start))
+                    .min()
+                    .unwrap_or(row_anchors[index]),
+            );
+            rendered.push(MdLine {
+                spans,
+                heading: false,
+                hanging_indent: (cell_width(label) + 2).min(width / 3),
+                code: None,
+                source_anchor,
+            });
+        }
+        if index + 1 < rows.len() {
+            rendered.push(MdLine {
+                spans: Vec::new(),
+                heading: false,
+                hanging_indent: 0,
+                code: None,
+                source_anchor: None,
+            });
+        }
+    }
+    if rows.len() == 1 {
+        for label in header {
+            rendered.push(MdLine {
+                spans: label.clone(),
+                heading: false,
+                hanging_indent: 0,
+                code: None,
+                source_anchor: None,
+            });
+        }
+    }
+    rendered
 }
 
 fn parse_table_row(cells: Vec<SrcLine<'_>>, bold: bool) -> Vec<Vec<MdSpan>> {
@@ -399,6 +529,9 @@ fn render_table_row(
         rendered.push(MdLine {
             spans,
             heading: false,
+            hanging_indent: 0,
+            code: None,
+            source_anchor: None,
         });
     }
 }

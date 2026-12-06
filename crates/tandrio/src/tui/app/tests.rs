@@ -1,5 +1,7 @@
 #[path = "tests/display_regressions.rs"]
 mod display_regressions;
+#[path = "tests/reading_polish.rs"]
+mod reading_polish;
 #[path = "tests/size_regressions.rs"]
 mod size_regressions;
 use super::super::clipboard::{

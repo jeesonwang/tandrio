@@ -8,7 +8,8 @@ use tools::{LogAvailability, TaskLogPage, TaskPhase, TaskRecordSnapshot, Termina
 
 use super::{overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx};
 use crate::tui::modal_window::{
-    render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
+    render_empty_modal, render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig,
+    ModalWindowState,
 };
 use crate::ui::InputEvent;
 
@@ -485,7 +486,17 @@ pub(crate) fn paint_task_row(
 }
 
 pub(crate) fn render(frame: &mut Frame<'_>, chrome: &mut ModalWindowState, state: &TasksState) {
-    let area = frame.area();
+    if state.is_list_view() && state.tasks.is_empty() {
+        render_empty_modal(
+            frame,
+            chrome,
+            "Background Tasks",
+            &["No background tasks"],
+            &["Esc close"],
+        );
+        return;
+    }
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let sizing = ModalSizing::large();
     match &state.mode {
         TasksViewMode::List => {

@@ -167,7 +167,12 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Status { lines } => {
-                self.status = Some(StatusState { lines, selected: 0 });
+                self.status = Some(StatusState {
+                    lines,
+                    selected: 0,
+                    expanded: false,
+                    detail_scroll: 0,
+                });
                 OverlayAck::Hosted
             }
             OverlayOpen::Agents => {
@@ -590,13 +595,16 @@ impl OverlayHost {
         }
         if self.status.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
+            let close = !blocked
+                && matches!(key.code, KeyCode::Esc)
+                && self.status.as_ref().is_some_and(|state| !state.expanded);
             let event = status::handle_key(
                 self.status.as_mut().unwrap(),
                 key,
                 ctx,
                 &mut self.clipboard_copy,
             );
-            if !blocked && matches!(key.code, KeyCode::Esc) {
+            if close {
                 self.status = None;
             }
             return event;
@@ -778,7 +786,13 @@ impl OverlayHost {
             status_rows: self
                 .status
                 .as_ref()
-                .map(|overlay| overlay.lines.len())
+                .map(|overlay| {
+                    if overlay.expanded {
+                        crate::tui::card::MAX_BODY_ROWS
+                    } else {
+                        overlay.lines.len()
+                    }
+                })
                 .unwrap_or(0),
             model_rows: self
                 .model

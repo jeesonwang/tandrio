@@ -299,7 +299,9 @@ impl TuiView {
                 }
             }
         } else if let Some(state) = self.overlays.tasks.as_ref() {
-            if state.is_list_view() {
+            if state.is_list_view() && state.tasks.is_empty() {
+                ActionHints::single("")
+            } else if state.is_list_view() {
                 ActionHints::new("Enter log · x stop · Esc close", "Enter · x stop · Esc")
             } else {
                 ActionHints::new("n next · p prev · x stop · Esc back", "n/p page · Esc back")
@@ -315,14 +317,23 @@ impl TuiView {
         } else if self.overlays.agents.is_some() {
             ActionHints::new("Esc close", "Esc")
         } else if let Some(state) = self.overlays.status.as_ref() {
+            if state.expanded {
+                return Some(ActionHints::new(
+                    "↑/↓ scroll · Enter copy · ←/Esc back",
+                    "↑/↓ scroll · Enter copy · Esc back",
+                ));
+            }
             // The compact label can omit "value", but only when copying is available.
             let mut hints = list_action_hints(
                 !state.lines.is_empty(),
-                state.lines.get(state.selected).map(|_| "Enter copy value"),
+                state
+                    .lines
+                    .get(state.selected)
+                    .map(|_| "→ details · Enter copy value"),
                 "Esc close",
             );
             if state.lines.get(state.selected).is_some() {
-                hints.compact = "Enter copy · Esc".into();
+                hints.compact = "→ details · Enter copy · Esc".into();
             }
             hints
         } else if let Some(state) = self.overlays.model.as_ref() {
