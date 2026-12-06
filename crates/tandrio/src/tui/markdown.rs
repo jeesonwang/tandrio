@@ -1,5 +1,9 @@
 use std::ops::Range;
 
+use unicode_width::UnicodeWidthStr;
+
+use super::wrap::wrap_spans;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalColor {
     Indexed(u8),
@@ -63,16 +67,16 @@ pub(crate) struct MdLine {
     pub heading: bool,
 }
 
-/// One group of spans per source line; does not wrap.
+/// Markdown spans at the default width used by parser tests.
 #[cfg(test)]
 pub fn parse_markdown(src: &str) -> Vec<Vec<MdSpan>> {
-    parse_markdown_lines(src)
+    parse_markdown_lines(src, 80)
         .into_iter()
         .map(|line| line.spans)
         .collect()
 }
 
-pub(crate) fn parse_markdown_lines(src: &str) -> Vec<MdLine> {
+pub(crate) fn parse_markdown_lines(src: &str, width: usize) -> Vec<MdLine> {
     let lines = src_lines(src);
     let mut rows = Vec::new();
     let mut i = 0;
@@ -131,6 +135,14 @@ pub(crate) fn parse_markdown_lines(src: &str) -> Vec<MdLine> {
             continue;
         }
 
+        if line.text.contains('|') {
+            if let Some((table, consumed)) = render_table(&lines[i..], width) {
+                rows.extend(table);
+                i += consumed;
+                continue;
+            }
+        }
+
         rows.push(MdLine {
             spans: parse_inline(line.text, line.start, inherited),
             heading: false,
@@ -145,6 +157,268 @@ pub(crate) fn parse_markdown_lines(src: &str) -> Vec<MdLine> {
 struct SrcLine<'a> {
     text: &'a str,
     start: usize,
+}
+
+#[derive(Clone, Copy)]
+enum CellAlignment {
+    Left,
+    Center,
+    Right,
+}
+
+fn table_cells(line: SrcLine<'_>) -> Option<Vec<SrcLine<'_>>> {
+    let text = line.text.trim_start();
+    let base = line.start + line.text.len() - text.len();
+    let text = text.trim_end();
+    let bytes = text.as_bytes();
+    let mut cells = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 1,
+            b'`' => {
+                if let Some(end) = find_byte(bytes, i + 1, b'`') {
+                    i = end;
+                }
+            }
+            b'|' => {
+                if i > 0 {
+                    cells.push(trim_cell(&text[start..i], base + start));
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start == 0 {
+        return None;
+    }
+    if start < text.len() {
+        cells.push(trim_cell(&text[start..], base + start));
+    }
+    (!cells.is_empty()).then_some(cells)
+}
+
+fn trim_cell(text: &str, start: usize) -> SrcLine<'_> {
+    let trimmed = text.trim_start();
+    SrcLine {
+        text: trimmed.trim_end(),
+        start: start + text.len() - trimmed.len(),
+    }
+}
+
+fn cell_alignment(cell: SrcLine<'_>) -> Option<CellAlignment> {
+    let dashes = cell.text.trim_matches(':');
+    if dashes.is_empty() || !dashes.bytes().all(|byte| byte == b'-') {
+        return None;
+    }
+    let left = cell.text.starts_with(':');
+    let right = cell.text.ends_with(':');
+    if dashes.len() + usize::from(left) + usize::from(right) != cell.text.len() {
+        return None;
+    }
+    Some(match (left, right) {
+        (true, true) => CellAlignment::Center,
+        (false, true) => CellAlignment::Right,
+        _ => CellAlignment::Left,
+    })
+}
+
+fn render_table(lines: &[SrcLine<'_>], width: usize) -> Option<(Vec<MdLine>, usize)> {
+    let header = table_cells(*lines.first()?)?;
+    let alignment = table_cells(*lines.get(1)?)?
+        .into_iter()
+        .map(cell_alignment)
+        .collect::<Option<Vec<_>>>()?;
+    let columns = header.len();
+    if columns != alignment.len() {
+        return None;
+    }
+    let available = width.checked_sub(3 * (columns - 1))?;
+    if available < 2 * columns {
+        return None;
+    }
+    let mut rows = vec![parse_table_row(header, true)];
+    for line in &lines[2..] {
+        if line.text.starts_with("```") {
+            break;
+        }
+        let Some(cells) = table_cells(*line).filter(|cells| cells.len() <= columns) else {
+            break;
+        };
+        rows.push(parse_table_row(cells, false));
+    }
+    let widths = table_widths(&rows, columns, available);
+    let consumed = rows.len() + 1;
+    let mut rendered = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        render_table_row(row, &widths, &alignment, &mut rendered);
+        if index == 0 {
+            let rule = widths
+                .iter()
+                .map(|width| "─".repeat(*width))
+                .collect::<Vec<_>>()
+                .join("─┼─");
+            rendered.push(MdLine {
+                spans: vec![table_chrome(rule)],
+                heading: false,
+            });
+        }
+    }
+    Some((rendered, consumed))
+}
+
+fn parse_table_row(cells: Vec<SrcLine<'_>>, bold: bool) -> Vec<Vec<MdSpan>> {
+    let style = SpanStyle {
+        bold,
+        ..SpanStyle::default()
+    };
+    cells
+        .into_iter()
+        .map(|cell| {
+            parse_inline(cell.text, cell.start, style)
+                .into_iter()
+                .flat_map(unescape_table_pipes)
+                .collect()
+        })
+        .collect()
+}
+
+fn unescape_table_pipes(mut span: MdSpan) -> Vec<MdSpan> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (slash, _) in span.text.match_indices("\\|") {
+        if span.text.as_bytes()[..slash]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count()
+            % 2
+            != 0
+        {
+            continue;
+        }
+        if slash > start {
+            parts.push(MdSpan {
+                text: span.text[start..slash].to_string(),
+                style: span.style,
+                source_range: span
+                    .source_range
+                    .as_ref()
+                    .map(|range| range.start + start as u64..range.start + slash as u64),
+            });
+        }
+        start = slash + 1;
+    }
+    if start > 0 {
+        span.text.drain(..start);
+        if let Some(range) = span.source_range.as_mut() {
+            range.start += start as u64;
+        }
+    }
+    parts.push(span);
+    parts
+}
+
+fn table_widths(rows: &[Vec<Vec<MdSpan>>], columns: usize, available: usize) -> Vec<usize> {
+    let mut desired = vec![2; columns];
+    for row in rows {
+        for (width, cell) in desired.iter_mut().zip(row) {
+            *width = (*width).max(cell_width(cell));
+        }
+    }
+    let mut lower = 2;
+    let mut upper = available;
+    // Share limited width across columns, capping the longest columns first.
+    while lower < upper {
+        let cap = lower + (upper - lower).div_ceil(2);
+        let total = desired.iter().map(|&width| width.min(cap)).sum::<usize>();
+        if total <= available {
+            lower = cap;
+        } else {
+            upper = cap - 1;
+        }
+    }
+    let mut remaining = available - desired.iter().map(|&width| width.min(lower)).sum::<usize>();
+    desired
+        .into_iter()
+        .map(|width| {
+            if width > lower && remaining > 0 {
+                remaining -= 1;
+                lower + 1
+            } else {
+                width.min(lower)
+            }
+        })
+        .collect()
+}
+
+fn render_table_row(
+    row: &[Vec<MdSpan>],
+    widths: &[usize],
+    alignment: &[CellAlignment],
+    rendered: &mut Vec<MdLine>,
+) {
+    let mut wrapped: Vec<_> = row
+        .iter()
+        .zip(widths)
+        .map(|(cell, width)| wrap_spans(cell, *width).into_iter())
+        .collect();
+    let height = wrapped
+        .iter()
+        .map(ExactSizeIterator::len)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    for _ in 0..height {
+        let mut spans = Vec::new();
+        for (index, (&width, &alignment)) in widths.iter().zip(alignment).enumerate() {
+            if index > 0 {
+                spans.push(table_chrome(" │ ".into()));
+            }
+            let cell = wrapped
+                .get_mut(index)
+                .and_then(Iterator::next)
+                .unwrap_or_default();
+            let padding = width.saturating_sub(cell_width(&cell));
+            let left = match alignment {
+                CellAlignment::Left => 0,
+                CellAlignment::Center => padding / 2,
+                CellAlignment::Right => padding,
+            };
+            if left > 0 {
+                spans.push(table_chrome(" ".repeat(left)));
+            }
+            spans.extend(cell);
+            if index + 1 < widths.len() && padding > left {
+                spans.push(table_chrome(" ".repeat(padding - left)));
+            }
+        }
+        rendered.push(MdLine {
+            spans,
+            heading: false,
+        });
+    }
+}
+
+fn cell_width(spans: &[MdSpan]) -> usize {
+    spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.text.as_str()))
+        .sum()
+}
+
+fn table_chrome(text: String) -> MdSpan {
+    MdSpan {
+        text,
+        style: SpanStyle {
+            dim: true,
+            ..SpanStyle::default()
+        },
+        source_range: None,
+    }
 }
 
 fn src_lines(src: &str) -> Vec<SrcLine<'_>> {
@@ -399,6 +673,25 @@ fn byte_range(start: usize, end: usize) -> Range<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_cells_keep_pipes_and_source_offsets() {
+        let src = "| Key | Value |\n| --- | --- |\n| 路径 | a\\|b |\n| Code | `c|d` |";
+        let rows = parse_markdown_lines(src, 32);
+        for (index, expected) in [(2, "路径a|b"), (3, "Codec|d")] {
+            let cells: String = rows[index]
+                .spans
+                .iter()
+                .filter(|span| span.source_range.is_some())
+                .map(|span| {
+                    let source = src_slice(src, span);
+                    assert_eq!(source, span.text);
+                    source
+                })
+                .collect();
+            assert_eq!(cells, expected);
+        }
+    }
 
     #[test]
     fn bold_and_list_and_fence() {

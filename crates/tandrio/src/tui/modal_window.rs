@@ -33,6 +33,7 @@ pub struct ModalSizing {
     pub width_pct: f32,
     pub max_width: u16,
     pub min_width: u16,
+    pub max_height: u16,
     pub v_margin: u16,
     pub h_pad: u16,
     pub v_pad: u16,
@@ -55,6 +56,7 @@ impl ModalSizing {
             width_pct: 0.9,
             max_width: 140,
             min_width: 60,
+            max_height: u16::MAX,
             v_margin: 7,
             h_pad: 2,
             v_pad: 2,
@@ -69,10 +71,25 @@ impl ModalSizing {
             width_pct: 0.60,
             max_width: 120,
             min_width: 44,
+            max_height: u16::MAX,
             v_margin: 4,
             h_pad: 2,
             v_pad: 1,
             footer_lines: 2,
+            fill: false,
+        }
+    }
+
+    pub(crate) fn compact() -> Self {
+        Self {
+            width_pct: 1.0,
+            max_width: 56,
+            min_width: 20,
+            max_height: 9,
+            v_margin: 0,
+            h_pad: 1,
+            v_pad: 0,
+            footer_lines: 1,
             fill: false,
         }
     }
@@ -82,6 +99,7 @@ impl ModalSizing {
             width_pct: 1.0,
             max_width: u16::MAX,
             min_width: 20,
+            max_height: u16::MAX,
             v_margin: 1,
             h_pad: 2,
             v_pad: 1,
@@ -125,7 +143,7 @@ pub fn compute_modal_dims(area: Rect, sizing: &ModalSizing) -> (u16, u16) {
     if sizing.fill {
         return (
             dim_with_gutter(area.width, 2, 23),
-            dim_with_gutter(area.height, 2, 11),
+            dim_with_gutter(area.height, 2, 11).min(sizing.max_height),
         );
     }
     let max_width = area.width.saturating_sub(4).min(sizing.max_width);
@@ -134,7 +152,8 @@ pub fn compute_modal_dims(area: Rect, sizing: &ModalSizing) -> (u16, u16) {
         .min(max_width)
         .max(sizing.min_width)
         .min(area.width);
-    let modal_height = dim_with_gutter(area.height, sizing.v_margin.saturating_mul(2), 22);
+    let modal_height =
+        dim_with_gutter(area.height, sizing.v_margin.saturating_mul(2), 22).min(sizing.max_height);
     (modal_width, modal_height)
 }
 

@@ -1443,11 +1443,11 @@ fn footer_shows_overlay_hints() {
     v.permission_resolved(false);
     v.handle_crossterm(key('/'));
     let _ = v.draw();
-    assert!(
-        buffer_row(&v, footer_row(&v)).trim().is_empty() && buffer_has(&v, "gpt-5"),
-        "{}",
-        v.test_backend()
+    assert_eq!(
+        buffer_row(&v, footer_row(&v)).trim(),
+        "↑/↓ select · Tab complete · Esc close"
     );
+    assert!(buffer_has(&v, "gpt-5"));
 }
 
 #[test]
@@ -1924,6 +1924,29 @@ fn resume_picker_escape_closes_without_submitting() {
 }
 
 #[test]
+fn resume_picker_empty_is_compact_and_esc_returns_to_chat() {
+    let mut v = TuiView::headless_for_test(100, 32);
+    assert!(v.handle_crossterm(key('h')).is_none());
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        entries: Vec::new(),
+    }));
+    let _ = v.draw();
+    let popup = v.overlays.modal_chrome.popup_area.expect("resume popup");
+    assert!(popup.width <= 60 && popup.height <= 10, "{popup:?}");
+    assert!(buffer_has(&v, "No past sessions in this folder yet."));
+    assert!(buffer_has(&v, "Esc Back to chat"));
+    assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
+
+    assert!(v.handle_crossterm(key('/')).is_none());
+    assert!(v.handle_crossterm(Event::Paste("query".into())).is_none());
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.overlays.resume.is_none());
+    assert!(v.handle_crossterm(key('i')).is_none());
+    assert_eq!(v.input.buffer(), "hi");
+}
+
+#[test]
 fn resume_picker_has_no_gutter_with_seven_rows() {
     let entries: Vec<SessionPickerEntry> = (0..7)
         .map(|i| picker_entry(&format!("/tmp/s{i}.jsonl"), &format!("S{i}"), ""))
@@ -2019,7 +2042,11 @@ fn resume_picker_slash_then_title_filters_without_literal_slash() {
         v.test_backend()
     );
     assert!(!buffer_has(&v, "Alpha one"), "{}", v.test_backend());
-    assert!(!buffer_has(&v, "No matches"), "{}", v.test_backend());
+    assert!(
+        !buffer_has(&v, "No sessions match your search"),
+        "{}",
+        v.test_backend()
+    );
 }
 
 #[test]
@@ -2057,6 +2084,10 @@ fn resume_picker_enter_on_empty_filter_does_not_resume() {
     }));
     assert!(v.handle_crossterm(key('/')).is_none());
     assert!(v.handle_crossterm(key('z')).is_none());
+    let _ = v.draw();
+    assert!(buffer_has(&v, "No sessions match your search"));
+    assert!(!buffer_has(&v, "No past sessions in this folder yet."));
+    assert!(v.overlays.modal_chrome.search_bar_rect.is_some());
     assert!(v.handle_crossterm(key_enter()).is_none());
     assert!(v.overlays.resume.is_some());
 }
@@ -2812,7 +2843,11 @@ fn resume_filter_does_not_clear_expanded() {
         assert!(v.handle_crossterm(key(ch)).is_none());
     }
     let _ = v.draw();
-    assert!(buffer_has(&v, "No matches"), "{}", v.test_backend());
+    assert!(
+        buffer_has(&v, "No sessions match your search"),
+        "{}",
+        v.test_backend()
+    );
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
     let _ = v.draw();
     assert!(v.overlays.resume.is_some());
@@ -2821,6 +2856,24 @@ fn resume_filter_does_not_clear_expanded() {
         "clearing the filter must keep expanded\n{}",
         v.test_backend()
     );
+}
+
+#[test]
+fn resume_picker_refresh_to_empty_displays_empty_state() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        entries: resume_entries().to_vec(),
+    }));
+    assert!(v.handle_crossterm(key('/')).is_none());
+    assert!(v.handle_crossterm(key('z')).is_none());
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
+        entries: Vec::new(),
+    }));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "No past sessions in this folder yet."));
+    assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.overlays.resume.is_none());
 }
 
 #[test]

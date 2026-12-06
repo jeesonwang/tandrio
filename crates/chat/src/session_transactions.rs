@@ -25,6 +25,43 @@ impl std::fmt::Debug for DeleteGuard {
     }
 }
 impl DeleteGuard {
+    /// Prepare deletion of the exact history selected by a filesystem picker.
+    /// The history may predate the session catalog.
+    pub fn prepare_at_path(path: &Path) -> ChatResult<Self> {
+        Self::prepare_existing_at_path(path)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound).into())
+    }
+
+    fn prepare_existing_at_path(path: &Path) -> ChatResult<Option<Self>> {
+        let id = history_filename_id(path)?;
+        let lease = SessionWriteLease::acquire(path)?;
+        match validate_source(path, id, true) {
+            Err(ChatError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !session_deletion_pending(path) =>
+            {
+                return Ok(None);
+            }
+            other => other?,
+        }
+        Self::prepare_locked(lease, id).map(Some)
+    }
+
+    fn prepare_locked(lease: SessionWriteLease, id: &str) -> ChatResult<Self> {
+        let path = lease.session_path();
+        let children = lock_descendant_writers(path)?;
+        write_intent(path, "delete", id)?;
+        Ok(Self::with_descendant_locks(lease, children))
+    }
+
+    fn with_descendant_locks(lease: SessionWriteLease, children: Vec<SessionWriteLease>) -> Self {
+        Self {
+            path: lease.session_path().to_path_buf(),
+            _root: std::sync::Arc::new(lease),
+            children: Some(children),
+        }
+    }
+
     pub(crate) fn from_writer(root: std::sync::Arc<SessionWriteLease>) -> Self {
         Self {
             path: root.session_path().to_path_buf(),
@@ -41,10 +78,108 @@ impl DeleteGuard {
     }
     pub async fn finish(&mut self) -> ChatResult<()> {
         self.lock_descendants()?;
-        crate::persist::remove_session_artifacts(&self.path).await?;
-        sync_parent(&self.path)?;
-        retire_intent(&self.path, "delete")
+        finish_delete(&self.path).await
     }
+}
+
+fn history_filename_id(path: &Path) -> ChatResult<&str> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".jsonl"))
+        .filter(|id| Uuid::parse_str(id).is_ok())
+        .ok_or_else(|| invalid("invalid session history path"))
+}
+
+/// Delete the history at an exact path. An already-deleted history returns
+/// `false` after checking for an unfinished transaction under the writer lock.
+pub async fn delete_history_at_path(path: PathBuf) -> ChatResult<bool> {
+    finish_prepared_delete(move || DeleteGuard::prepare_existing_at_path(&path)).await
+}
+
+/// Retry delete intents in the history directory. A live writer is left alone,
+/// and one failed transaction does not prevent trying the remaining entries.
+pub async fn recover_history_deletions(dir: &Path) -> ChatResult<()> {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut first_error = None;
+    while let Some(entry) = entries.next_entry().await? {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".delete-intent")
+        {
+            continue;
+        }
+        if let Err(error) = recover_delete_intent(entry.path(), None).await {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+async fn recover_delete_intent(marker: PathBuf, namespace: Option<String>) -> ChatResult<bool> {
+    finish_prepared_delete(move || prepare_delete_recovery(&marker, namespace.as_deref())).await
+}
+
+async fn finish_prepared_delete(
+    prepare: impl FnOnce() -> ChatResult<Option<DeleteGuard>> + Send + 'static,
+) -> ChatResult<bool> {
+    let prepared = tokio::task::spawn_blocking(prepare)
+        .await
+        .map_err(|error| ChatError::PersistenceFailed(error.to_string()))??;
+    match prepared {
+        Some(mut guard) => {
+            guard.finish().await?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+fn prepare_delete_recovery(
+    marker: &Path,
+    namespace: Option<&str>,
+) -> ChatResult<Option<DeleteGuard>> {
+    let path = marker.with_extension("");
+    let id = history_filename_id(&path)?;
+    if marker != intent_path(&path, "delete") {
+        return Err(invalid("invalid session transaction identity"));
+    }
+    let lease = match SessionWriteLease::acquire(&path) {
+        Ok(lease) => lease,
+        Err(ChatError::WriterActive) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // The earlier directory read may be stale if a concurrent delete has
+    // already retired the intent. Only the marker read under the lock counts.
+    let intent = match read_intent(marker) {
+        Ok(intent) => intent,
+        Err(ChatError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    if namespace.is_some_and(|ns| intent.namespace.as_deref() != Some(ns)) {
+        return Ok(None);
+    }
+    if intent.version != 1 || intent.kind != "delete" || intent.session_id != id {
+        return Err(invalid("invalid session transaction identity"));
+    }
+    let children = match lock_descendant_writers(&path) {
+        Ok(children) => children,
+        Err(ChatError::WriterActive) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(DeleteGuard::with_descendant_locks(lease, children)))
+}
+
+async fn finish_delete(path: &Path) -> ChatResult<()> {
+    crate::persist::remove_session_artifacts(path).await?;
+    sync_parent(path)?;
+    retire_intent(path, "delete")
 }
 
 pub struct ForkedSession {
@@ -632,25 +767,11 @@ impl SessionTransactions {
     /// must fail before an intent is written. Resident actor-owned preparation
     /// needs a separately proven owner API; this method cannot bypass its lease.
     pub fn prepare_delete(&self, id: &str) -> ChatResult<DeleteGuard> {
-        let (path, lease) = self.lock_source(id, true)?;
-        let children = lock_descendant_writers(&path)?;
-        write_intent(&path, "delete", id)?;
-        Ok(DeleteGuard {
-            path,
-            _root: std::sync::Arc::new(lease),
-            children: Some(children),
-        })
+        let (_, lease) = self.lock_source(id, true)?;
+        DeleteGuard::prepare_locked(lease, id)
     }
     pub async fn delete(&self, id: &str) -> ChatResult<()> {
-        let (path, _lease) = self.lock_source(id, true)?;
-        let _children = lock_descendant_writers(&path)?;
-        write_intent(&path, "delete", id)?;
-        self.finish_delete(&path).await
-    }
-    async fn finish_delete(&self, path: &Path) -> ChatResult<()> {
-        crate::persist::remove_session_artifacts(path).await?;
-        sync_parent(path)?;
-        retire_intent(path, "delete")
+        self.prepare_delete(id)?.finish().await
     }
     pub async fn fork(&self, source: &str, target: SessionDescriptor) -> ChatResult<ForkedSession> {
         let (path, _lease) = self.lock_source(source, false)?;
@@ -715,19 +836,7 @@ impl SessionTransactions {
         if self.resolve(id)? != path {
             return Err(invalid("session authority changed"));
         }
-        if session_deletion_pending(path) {
-            let intent = read_intent(&intent_path(path, "delete"))?;
-            if !deletion_retry
-                || intent.version != 1
-                || intent.kind != "delete"
-                || intent.session_id != id
-            {
-                return Err(invalid("source is being deleted"));
-            }
-            return Ok(());
-        }
-        let _source = open_regular(path)?;
-        Ok(())
+        validate_source(path, id, deletion_retry)
     }
     /// Called by the source chat actor after flushing its own writer. It already
     /// owns the source lease, so this path must never try to acquire it twice.
@@ -908,11 +1017,20 @@ impl SessionTransactions {
         for dir in self.session_dirs()? {
             for entry in std::fs::read_dir(&dir)? {
                 let entry = entry?;
-                if !entry.file_type()?.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_file() => {}
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                if name.ends_with(".delete-intent") {
+                    recovered += usize::from(
+                        recover_delete_intent(entry.path(), self.namespace.clone()).await?,
+                    );
                     continue;
                 }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.ends_with(".delete-intent") && !name.ends_with(".fork-intent") {
+                if !name.ends_with(".fork-intent") {
                     continue;
                 }
                 let intent = read_intent(&entry.path())?;
@@ -937,10 +1055,6 @@ impl SessionTransactions {
                     Err(error) => return Err(error),
                 };
                 match intent.kind.as_str() {
-                    "delete" => {
-                        let _children = lock_descendant_writers(&path)?;
-                        self.finish_delete(&path).await?;
-                    }
                     "fork" => {
                         if !path.exists() {
                             crate::persist::remove_session_artifacts(&path).await?;
@@ -1043,6 +1157,23 @@ fn valid_id(id: &str) -> ChatResult<()> {
         Ok(())
     }
 }
+
+fn validate_source(path: &Path, id: &str, deletion_retry: bool) -> ChatResult<()> {
+    if session_deletion_pending(path) {
+        let intent = read_intent(&intent_path(path, "delete"))?;
+        if !deletion_retry
+            || intent.version != 1
+            || intent.kind != "delete"
+            || intent.session_id != id
+        {
+            return Err(invalid("source is being deleted"));
+        }
+    } else {
+        open_regular(path)?;
+    }
+    Ok(())
+}
+
 fn intent_path(path: &Path, kind: &str) -> PathBuf {
     path.with_file_name(format!(
         "{}.{}-intent",
@@ -1594,6 +1725,63 @@ mod transaction_boundary_tests {
         };
         (root, SessionTransactions::new(layout), id, path, target)
     }
+
+    #[tokio::test]
+    async fn recover_finishes_a_picker_delete_for_history_without_a_catalog_entry() {
+        let (_root, transactions, _id, registered, _target) = history().await;
+        let legacy_path = registered.with_file_name(format!("{}.jsonl", Uuid::now_v7().simple()));
+        std::fs::copy(&registered, &legacy_path).unwrap();
+        let guard = DeleteGuard::prepare_at_path(&legacy_path).unwrap();
+        assert!(session_deletion_pending(&legacy_path));
+        drop(guard);
+
+        assert_eq!(transactions.recover().await.unwrap(), 1);
+        assert!(!legacy_path.exists());
+        assert!(!session_deletion_pending(&legacy_path));
+        assert!(registered.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_picker_deletes_commit_once() {
+        let (_root, _transactions, _id, path, _target) = history().await;
+        let (first, second) = tokio::join!(
+            delete_history_at_path(path.clone()),
+            delete_history_at_path(path.clone()),
+        );
+        let results = [first, second];
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Ok(true)))
+                .count(),
+            1
+        );
+        assert!(results
+            .iter()
+            .all(|result| matches!(result, Ok(_) | Err(ChatError::WriterActive))));
+        assert!(!path.exists());
+        assert!(!session_deletion_pending(&path));
+        assert!(!delete_history_at_path(path).await.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn picker_recovery_leaves_a_running_delete_alone() {
+        let (_root, _transactions, _id, path, _target) = history().await;
+        let dir = path.parent().unwrap();
+        let guard = DeleteGuard::prepare_at_path(&path).unwrap();
+
+        recover_history_deletions(dir).await.unwrap();
+        assert!(path.exists());
+        assert!(session_deletion_pending(&path));
+        drop(guard);
+
+        recover_history_deletions(dir).await.unwrap();
+        assert!(!path.exists());
+        assert!(!session_deletion_pending(&path));
+    }
+
     #[tokio::test]
     async fn stale_source_is_revalidated_after_acquiring_lease_before_any_intent() {
         for operation in ["prepare", "delete", "fork"] {

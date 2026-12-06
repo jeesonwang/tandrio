@@ -338,7 +338,7 @@ impl TuiView {
         } else if self.overlays.queue_focused() {
             self.queue_action_hints()
         } else if slash_open {
-            ActionHints::single("")
+            ActionHints::new("↑/↓ select · Tab complete · Esc close", "↑/↓ · Tab · Esc")
         } else if mention_open {
             if self.filtered_mentions().is_empty() {
                 if self.replace_pending || self.focus != Focus::Input {

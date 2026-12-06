@@ -44,6 +44,9 @@ pub enum HostError {
     Chat(#[from] chat::ChatError),
     #[error("cannot resume session: {0}")]
     Resume(String),
+    /// The session's history is already open for writing.
+    #[error("cannot resume session: {}", chat::ChatError::WriterActive)]
+    ResumeWriterActive,
 }
 
 #[derive(Clone)]
@@ -2273,7 +2276,10 @@ impl AgentHost {
                 wiring.runtime.delivery_policy.budget().cloned(),
             )
             .await
-            .map_err(|error| HostError::Resume(error.to_string()))?,
+            .map_err(|error| match error {
+                chat::ChatError::WriterActive => HostError::ResumeWriterActive,
+                other => HostError::Resume(other.to_string()),
+            })?,
             None => {
                 let path = if let Some(layout) = &wiring.workspace_config.storage {
                     chat::create_session(layout, &workspace)?.1

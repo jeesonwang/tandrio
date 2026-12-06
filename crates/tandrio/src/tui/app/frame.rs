@@ -87,8 +87,10 @@ impl TuiView {
         };
         let modal_toast = self.modal_toast_reserved();
         let footer_width = self.content_cols();
+        let slash_limit = if self.height <= 20 { 5 } else { MAX_BODY_ROWS };
         let fixed_slash_rows = slash_entries
             .len()
+            .min(slash_limit)
             .max(rewind_rows)
             .max(delete_rows)
             .max(copy_rows)

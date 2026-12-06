@@ -214,7 +214,7 @@ fn pending_slash_commands_keep_completion_but_hide_submission() {
     v.draw().unwrap();
     assert!(v.slash_card_open());
     assert_no_actions(&v, &["Enter", "submit", "Steer"]);
-    assert_eq!(action_text(&v, 80), "");
+    assert_eq!(action_text(&v, 80), "↑/↓ select · Tab complete · Esc close");
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert_eq!(v.input.buffer(), "/hel");
     v.handle_crossterm(key_code(KeyCode::Tab));

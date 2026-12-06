@@ -21,8 +21,8 @@ use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 use super::commands::send_prompt;
 use super::overlay_build::{
     current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
-    notify_user, refresh_mcps_overlay, show_rewind_report, sync_skills_cache_and_view,
-    SkillReloadContext,
+    notify_user, refresh_mcps_overlay, session_operation_error, show_rewind_report,
+    sync_skills_cache_and_view, SkillReloadContext,
 };
 use super::rail_tasks::RailTaskRefresh;
 use super::runtime::{
@@ -713,7 +713,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     Some(Ok(Ok(()))) => return finish_session_loop(view, rt.replace_phase, 0),
                     Some(Ok(Err(err))) => {
                         let msg = format!("delete failed: {}", err.message);
-                        view.system(&msg, SystemKind::Error);
+                        session_operation_error(view, &msg);
                         if err.actor_exited {
                             view.add_exit_warnings(vec![msg]);
                             return finish_session_loop(view, rt.replace_phase, 1);
@@ -734,7 +734,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                     Some(Err(_)) | None => {
                         let msg = "delete failed";
-                        view.system(msg, SystemKind::Error);
+                        session_operation_error(view, msg);
                         view.add_exit_warnings(vec![msg.to_string()]);
                         return finish_session_loop(view, rt.replace_phase, 1);
                     }
@@ -795,7 +795,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 let Some((result, abandon_path, post_replace)) = prepared else { continue };
                 rt.replace_phase = None;
                 match result {
-                    Ok(prepared) => {
+                    Ok(mut prepared) => {
                         if let Err(err) = rt.handle.shutdown_subagents().await {
                             let msg = match (post_replace, prepared.worktree_root.as_deref()) {
                                 (
@@ -807,9 +807,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                 ) => format_retained_worktree_error(&err.to_string(), wt_root),
                                 _ => err.to_string(),
                             };
-                            view.system(&msg, SystemKind::Error);
+                            prepared.guard.discard().await;
                             clear_replace_ui(view);
-                            drop(prepared);
+                            session_operation_error(view, &msg);
                             continue;
                         }
                         let abandon_warning = if abandon_path
@@ -852,7 +852,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         .await;
                         rail_tasks.bind_view(&rt.handle, view);
                         if let Some(warning) = abandon_warning {
-                            view.system(&warning, SystemKind::Error);
+                            session_operation_error(view, &warning);
                         }
                         rt.echoed.clear();
                         rt.reported_completed_tasks.clear();
@@ -919,8 +919,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                     }
                     Err(err) => {
-                        view.system(&err, SystemKind::Error);
                         clear_replace_ui(view);
+                        session_operation_error(view, &err);
                     }
                 }
             },

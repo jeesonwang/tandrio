@@ -19,6 +19,7 @@ use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{skill_slash_entries, SystemKind};
 use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, SessionView};
 
+use super::overlay_build::session_operation_error;
 use super::restore::{apply_planned_restore, plan_restore, RestoreCapture};
 use super::runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime};
 use super::UiOperation;
@@ -64,17 +65,25 @@ pub(crate) type SessionFactory =
 
 pub(crate) struct UninstalledHandleGuard {
     handle: Option<SessionHandle>,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl UninstalledHandleGuard {
     pub(crate) fn capture(handle: SessionHandle) -> Self {
         Self {
             handle: Some(handle),
+            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
     pub(crate) fn take(&mut self) -> Option<SessionHandle> {
         self.handle.take()
+    }
+
+    pub(crate) async fn discard(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            shutdown_uninstalled_session(&handle).await;
+        }
     }
 
     #[cfg(test)]
@@ -86,8 +95,18 @@ impl UninstalledHandleGuard {
 impl Drop for UninstalledHandleGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            handle.send(SessionCommand::Shutdown);
+            if let Some(runtime) = &self.runtime {
+                runtime.spawn(async move { shutdown_uninstalled_session(&handle).await });
+            } else {
+                handle.send(SessionCommand::Shutdown);
+            }
         }
+    }
+}
+
+async fn shutdown_uninstalled_session(handle: &SessionHandle) {
+    for warning in retire_session_with_warnings(handle).await {
+        tracing::warn!(session = %handle.session_id(), %warning, "discarded session cleanup failed");
     }
 }
 
@@ -100,25 +119,26 @@ pub(crate) struct PreparedSession {
 
 impl PreparedSession {
     pub(crate) async fn from_handle(handle: SessionHandle) -> Result<Self, String> {
-        let guard = UninstalledHandleGuard::capture(handle);
-        let events = guard
-            .handle
-            .as_ref()
-            .ok_or_else(|| "replacement handle missing".to_string())?
-            .subscribe()
-            .map_err(|err| format!("{err:?}"))?;
-        let items = guard
-            .handle
-            .as_ref()
-            .ok_or_else(|| "replacement handle missing".to_string())?
-            .items()
-            .await?;
-        Ok(Self {
-            guard,
-            events,
-            items,
-            worktree_root: None,
-        })
+        let mut guard = UninstalledHandleGuard::capture(handle);
+        let result = async {
+            let handle = guard.handle.as_ref().ok_or("replacement handle missing")?;
+            let events = handle.subscribe().map_err(|err| format!("{err:?}"))?;
+            let items = handle.items().await?;
+            Ok((events, items))
+        }
+        .await;
+        match result {
+            Ok((events, items)) => Ok(Self {
+                guard,
+                events,
+                items,
+                worktree_root: None,
+            }),
+            Err(err) => {
+                guard.discard().await;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -424,14 +444,11 @@ pub(crate) async fn install_prepared_session(
     mut prepared: PreparedSession,
     branch: Option<&str>,
 ) {
+    let shutdown_warnings = retire_session_with_warnings(handle).await;
     let Some(new_handle) = prepared.guard.take() else {
-        view.system("replacement handle missing", SystemKind::Error);
+        session_operation_error(view, "replacement handle missing");
         clear_replace_ui(view);
         return;
-    };
-    let shutdown_warnings = match handle.shutdown_tree_with_report().await {
-        Ok(report) => format_tree_cleanup_warnings(&report),
-        Err(err) => vec![format!("session shutdown failed: {err}")],
     };
     *handle = new_handle;
     *events = prepared.events;
@@ -461,7 +478,7 @@ pub(crate) async fn install_prepared_session(
         Err(_) => view.system("subagent list unavailable", SystemKind::Error),
     }
     for warning in shutdown_warnings {
-        view.system(&warning, SystemKind::Error);
+        session_operation_error(view, &warning);
     }
     view.set_header(branch, &handle.cwd());
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
@@ -532,8 +549,13 @@ pub(crate) fn host_session_factory(
                 wiring,
             )
             .await
-            .map_err(|err| err.to_string())?;
-            let prepared = PreparedSession::from_handle(handle).await?;
+            .map_err(|err| match err {
+                HostError::ResumeWriterActive => {
+                    "Session is in use. Close it before resuming.".into()
+                }
+                other => other.to_string(),
+            })?;
+            let mut prepared = PreparedSession::from_handle(handle).await?;
             let bind_active = resume.then(|| {
                 let recorded = prepared.items.iter().rev().find_map(|item| match item {
                     ConversationItem::Route(route) => Some(route),
@@ -549,7 +571,7 @@ pub(crate) fn host_session_factory(
                     shell::session::RouteOriginBinding::Startup
                 }
             });
-            prepared
+            let routes = prepared
                 .guard
                 .handle
                 .as_ref()
@@ -563,7 +585,11 @@ pub(crate) fn host_session_factory(
                         config.prompt_cache_enabled,
                     ),
                 )
-                .await?;
+                .await;
+            if let Err(err) = routes {
+                prepared.guard.discard().await;
+                return Err(err);
+            }
             Ok(prepared)
         })
     })
@@ -849,7 +875,7 @@ pub(crate) fn start_fork_replace(
     let fork_handle = match handle.fork_handle() {
         Ok(fork_handle) => fork_handle,
         Err(err) => {
-            view.system(&err, SystemKind::Error);
+            session_operation_error(view, &err);
             return;
         }
     };
@@ -891,27 +917,28 @@ where
     let new_handle = create_new().await.map_err(|err| err.to_string())?;
     let mut guard = UninstalledHandleGuard::capture(new_handle);
     if let Err(err) = handle.shutdown_subagents().await {
+        guard.discard().await;
         return Err(err.to_string());
     }
-    let events = guard
+    let subscribed = guard
         .handle
         .as_ref()
         .ok_or_else(|| "replacement handle missing".to_string())?
         .subscribe()
-        .map_err(|err| format!("{err:?}"))?;
+        .map_err(|err| format!("{err:?}"));
+    let events = match subscribed {
+        Ok(events) => events,
+        Err(err) => {
+            guard.discard().await;
+            return Err(err);
+        }
+    };
+    for warning in retire_session_with_warnings(handle).await {
+        eprintln!("{warning}");
+    }
     let new_handle = guard
         .take()
         .ok_or_else(|| "replacement handle missing".to_string())?;
-    match handle.shutdown_tree_with_report().await {
-        Ok(report) => {
-            for warning in format_tree_cleanup_warnings(&report) {
-                eprintln!("{warning}");
-            }
-        }
-        Err(err) => {
-            eprintln!("session shutdown failed: {err}");
-        }
-    }
     Ok((new_handle, events))
 }
 
@@ -931,8 +958,7 @@ pub(crate) async fn handle_exit_with_warnings(
     if session_is_empty(handle).await {
         match handle.delete_detailed().await {
             Ok(()) => {
-                let _ = handle.shutdown_history().await;
-                return Vec::new();
+                return retire_session_with_warnings(handle).await;
             }
             Err(err) => {
                 let delete_warning = if err.message.starts_with("session delete failed:") {
@@ -941,22 +967,7 @@ pub(crate) async fn handle_exit_with_warnings(
                     format!("session delete failed: {}", err.message)
                 };
                 let mut warnings = vec![delete_warning];
-                let mut root_confirmed = err.actor_exited;
-                if !err.actor_exited {
-                    match handle.shutdown_tree_with_report().await {
-                        Ok(report) => {
-                            root_confirmed =
-                                !report.unconfirmed_agent_paths.iter().any(|p| p == "/root");
-                            warnings.extend(format_tree_cleanup_warnings(&report));
-                        }
-                        Err(shut_err) => {
-                            warnings.push(format!("session shutdown failed: {shut_err}"));
-                        }
-                    }
-                }
-                if root_confirmed {
-                    let _ = handle.shutdown_history().await;
-                }
+                warnings.extend(retire_session_with_warnings(handle).await);
                 return warnings;
             }
         }
@@ -971,17 +982,14 @@ pub(crate) async fn shutdown_exit_with_warnings(
     if turn_running {
         wait_cancel_ack(handle).await;
     }
-    let (warnings, root_confirmed) = match handle.shutdown_tree_with_report().await {
-        Ok(report) => {
-            let root_confirmed = !report.unconfirmed_agent_paths.iter().any(|p| p == "/root");
-            (format_tree_cleanup_warnings(&report), root_confirmed)
-        }
-        Err(err) => (vec![format!("session shutdown failed: {err}")], false),
-    };
-    if root_confirmed {
-        let _ = handle.shutdown_history().await;
+    retire_session_with_warnings(handle).await
+}
+
+async fn retire_session_with_warnings(handle: &SessionHandle) -> Vec<String> {
+    match handle.retire().await {
+        Ok(report) => format_tree_cleanup_warnings(&report),
+        Err(error) => vec![format!("session shutdown failed: {error}")],
     }
-    warnings
 }
 
 fn format_tree_cleanup_warnings(report: &tools::TreeCleanupReport) -> Vec<String> {

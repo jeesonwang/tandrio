@@ -256,7 +256,14 @@ pub(crate) fn slash_completed_command_range(
 
 fn slash_match_rank(buffer: &str, command: &str) -> Option<u8> {
     if buffer == "/" {
-        return Some(0);
+        return Some(match command {
+            "/help" => 0,
+            "/new" => 1,
+            "/resume" => 2,
+            "/model" => 3,
+            "/status" => 4,
+            _ => 5,
+        });
     }
     if command.starts_with(buffer) {
         return Some(1);
@@ -477,12 +484,14 @@ mod tests {
     }
 
     #[test]
-    fn slash_matches_root_lists_copy_status_model_before_exit() {
+    fn slash_matches_root_prioritizes_session_commands() {
         let names: Vec<_> = slash_matches("/").iter().map(|e| e.command).collect();
+        assert_eq!(
+            &names[..5],
+            ["/help", "/new", "/resume", "/model", "/status"]
+        );
         let skills = names.iter().position(|c| *c == "/skills").expect("/skills");
         let copy = names.iter().position(|c| *c == "/copy").expect("/copy");
-        let status = names.iter().position(|c| *c == "/status").expect("/status");
-        let model = names.iter().position(|c| *c == "/model").expect("/model");
         let effort = names.iter().position(|c| *c == "/effort").expect("/effort");
         let rename = names.iter().position(|c| *c == "/rename").expect("/rename");
         let queue = names.iter().position(|c| *c == "/queue").expect("/queue");
@@ -495,9 +504,7 @@ mod tests {
         let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
         assert!(
             skills < copy
-                && copy < status
-                && status < model
-                && model < effort
+                && copy < effort
                 && effort < rename
                 && rename < queue
                 && queue < steer

@@ -226,8 +226,9 @@ pub type ChatResult<T> = Result<T, ChatError>;
 mod subagent_notice_tests;
 
 pub use session_transactions::{
-    session_deletion_pending, DeleteGuard, ForkIdentityKey, ForkIdentityKind, ForkIdentityManifest,
-    ForkNativeIdentity, ForkedSession, SessionTransactions,
+    delete_history_at_path, recover_history_deletions, session_deletion_pending, DeleteGuard,
+    ForkIdentityKey, ForkIdentityKind, ForkIdentityManifest, ForkNativeIdentity, ForkedSession,
+    SessionTransactions,
 };
 
 pub use native_append::{

@@ -1098,17 +1098,52 @@ fn focused_click_composer_unfocuses() {
 }
 
 #[test]
-fn slash_completion_has_no_action_hints() {
+fn slash_completion_explains_navigation_completion_and_dismissal() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_model("gpt-5");
     v.handle_crossterm(key('/'));
     let _ = v.draw();
     assert!(v.slash_card_open());
-    assert!(buffer_row(&v, footer_row(&v)).trim().is_empty());
+    assert_eq!(
+        buffer_row(&v, footer_row(&v)).trim(),
+        "↑/↓ select · Tab complete · Esc close"
+    );
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
         Some(InputEvent::Line(line)) if line == "/help"
     ));
+}
+
+#[test]
+fn slash_menu_prioritizes_session_commands_and_scrolls_on_short_screens() {
+    let mut v = TuiView::headless_for_test(52, 18);
+    v.echo_user("Review this change");
+    v.handle_crossterm(key('/'));
+    v.draw().unwrap();
+    let card = v.geometry.card_layout.as_ref().expect("commands");
+    assert!((4..=5).contains(&card.body.height));
+    assert!(card.outer.height <= 7);
+    for command in ["/help", "/new", "/resume", "/model"] {
+        assert!(buffer_has(&v, command), "{command}\n{}", v.test_backend());
+    }
+
+    let initial_end = card.row_hits.last().unwrap().0;
+    for _ in 0..=initial_end {
+        v.handle_crossterm(key_code(KeyCode::Down));
+    }
+    v.draw().unwrap();
+    let selected = v.input.slash_index();
+    assert!(selected > initial_end);
+    assert!(v
+        .geometry
+        .card_layout
+        .as_ref()
+        .unwrap()
+        .row_hits
+        .iter()
+        .any(|(idx, _)| *idx == selected));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(!v.slash_card_open());
 }
 
 #[test]
@@ -1392,14 +1427,14 @@ fn slash_commands_overlay_history_and_keep_todo_and_queue_in_place() {
         assert!(buffer_has(&v, "alpha"), "{}", v.test_backend());
         assert!(buffer_has(&v, "beta"), "{}", v.test_backend());
 
-        let delete_y = find_row(&v, "/delete").expect("delete command");
-        assert!(v.handle_crossterm(mouse_down(4, delete_y)).is_none());
+        let resume_y = find_row(&v, "/resume").expect("resume command");
+        assert!(v.handle_crossterm(mouse_down(4, resume_y)).is_none());
         assert_eq!(
             v.input
                 .selected_slash()
                 .as_ref()
                 .map(|entry| entry.command()),
-            Some("/delete")
+            Some("/resume")
         );
         assert_eq!(v.input.buffer(), "/");
         assert!(
@@ -1451,7 +1486,7 @@ fn slash_commands_keep_the_input_usable_on_short_screens() {
         v.draw().unwrap();
         assert!(matches!(
             v.handle_crossterm(key_enter()),
-            Some(InputEvent::Line(line)) if line == "/always-approve"
+            Some(InputEvent::Line(line)) if line == "/new"
         ));
     }
 }
@@ -1465,18 +1500,18 @@ fn slash_card_click_selects_without_executing() {
         v.input.selected_slash().as_ref().map(|e| e.command()),
         Some("/help")
     );
-    let delete_y = find_row(&v, "/delete").expect("slash row");
-    assert!(v.handle_crossterm(mouse_down(4, delete_y)).is_none());
+    let resume_y = find_row(&v, "/resume").expect("slash row");
+    assert!(v.handle_crossterm(mouse_down(4, resume_y)).is_none());
     assert_eq!(
         v.input.selected_slash().as_ref().map(|e| e.command()),
-        Some("/delete")
+        Some("/resume")
     );
     assert_eq!(v.input.buffer(), "/");
     let _ = v.draw();
     assert!(buffer_has(&v, "Commands"));
     assert!(matches!(
         v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line(s)) if s == "/delete"
+        Some(InputEvent::Line(s)) if s == "/resume"
     ));
 }
 

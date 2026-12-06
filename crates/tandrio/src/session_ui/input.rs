@@ -12,8 +12,8 @@ use shell::SessionCommand;
 
 use super::commands::apply_setting_cycle;
 use super::overlay_build::{
-    ephemeral_info, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
-    SkillToggleContext,
+    ephemeral_info, resume_picker_entries, session_operation_error, start_mcp_reconnect,
+    start_skills_reload, toggle_skill_enabled, SkillToggleContext,
 };
 use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime};
@@ -107,11 +107,11 @@ impl SessionRuntime {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
                 if self.rewind_rx.is_some() {
-                    view.system("cannot delete while rewind is running", SystemKind::Error);
+                    session_operation_error(view, "cannot delete while rewind is running");
                     return None;
                 }
                 if self.reload_rx.is_some() {
-                    view.system("cannot delete while reload is running", SystemKind::Error);
+                    session_operation_error(view, "cannot delete while reload is running");
                     return None;
                 }
                 if self.delete_rx.is_some() {
@@ -155,23 +155,23 @@ impl SessionRuntime {
                     return None;
                 }
                 if self.reload_rx.is_some() {
-                    view.system("cannot fork while reload is running", SystemKind::Error);
+                    session_operation_error(view, "cannot fork while reload is running");
                     return None;
                 }
                 let tasks_busy = has_active_or_pending_background_tasks(&self.handle);
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) || tasks_busy {
-                    view.system(
+                    session_operation_error(
+                        view,
                         reject_fork_message(
                             self.compact_rx.is_some(),
                             self.rewind_rx.is_some(),
                             tasks_busy,
                         ),
-                        SystemKind::Error,
                     );
                     return None;
                 }
                 if session_is_empty(&self.handle).await {
-                    view.system("cannot fork an empty session", SystemKind::Error);
+                    session_operation_error(view, "cannot fork an empty session");
                     return None;
                 }
                 if worktree {
@@ -181,9 +181,9 @@ impl SessionRuntime {
                             .await
                             .unwrap_or(false);
                     if !in_git {
-                        view.system(
+                        session_operation_error(
+                            view,
                             "cannot create worktree: not in a git repository",
-                            SystemKind::Error,
                         );
                         return None;
                     }
@@ -209,7 +209,8 @@ impl SessionRuntime {
                     );
                     return None;
                 }
-                if path == self.handle.session_path() {
+                let current = self.handle.session_path();
+                if path == current {
                     view.toast(
                         "already on this session",
                         Duration::from_secs(2),
@@ -217,26 +218,42 @@ impl SessionRuntime {
                     );
                     return None;
                 }
-                match chat::remove_session_artifacts(&path).await {
-                    Ok(()) => {
-                        view.toast("session deleted", Duration::from_secs(2), ToastKind::Info);
-                        match super::overlay_build::resume_picker_entries(
-                            &self.handle.session_path(),
-                        ) {
-                            Ok(entries) if entries.is_empty() => {
-                                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Resume));
-                                view.system("no previous session to resume", SystemKind::Info);
-                            }
+                if path.parent() != current.parent() {
+                    session_operation_error(view, "The session is outside this history list.");
+                    return None;
+                }
+                match chat::delete_history_at_path(path).await {
+                    Ok(deleted) => {
+                        let notice = if deleted {
+                            "session deleted"
+                        } else {
+                            "session already deleted"
+                        };
+                        view.toast(notice, Duration::from_secs(2), ToastKind::Info);
+                        match resume_picker_entries(&current) {
                             Ok(entries) => {
                                 let _ =
                                     view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
                                         entries,
                                     }));
                             }
-                            Err(err) => view.system(&err, SystemKind::Error),
+                            Err(err) => session_operation_error(
+                                view,
+                                &format!(
+                                    "Session deleted, but the history list could not refresh: {err}"
+                                ),
+                            ),
                         }
                     }
-                    Err(err) => view.system(&err.to_string(), SystemKind::Error),
+                    Err(chat::ChatError::WriterActive) => {
+                        session_operation_error(
+                            view,
+                            "Session is in use. Close it before deleting.",
+                        );
+                    }
+                    Err(err) => {
+                        session_operation_error(view, &format!("Cannot delete session: {err}"));
+                    }
                 }
                 None
             }
@@ -261,10 +278,7 @@ impl SessionRuntime {
                     return None;
                 }
                 if self.reload_rx.is_some() {
-                    view.system(
-                        "cannot switch session while reload is running",
-                        SystemKind::Error,
-                    );
+                    session_operation_error(view, "cannot switch session while reload is running");
                     return None;
                 }
                 let abandon_path = session_is_empty(&self.handle)

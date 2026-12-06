@@ -2072,17 +2072,19 @@ fn painted_skill_header(
 }
 
 const USER_GUTTER_COLS: usize = 2;
+const WIDE_TIMESTAMP_COLUMNS: usize = 60;
 
-fn painted_user(text: &str, time: Option<&str>, width: usize) -> Vec<PaintedLine> {
-    let visible = sanitize_user_visible(text);
-    // `width` is already inset `content_cols`; timestamps stay gated on that
-    // paint width (terminal 40–43 hide clocks).
-    let show_time = width >= 40 && time.is_some();
-    let inner = if show_time {
+fn message_wrap_width(width: usize, time: Option<&str>) -> usize {
+    if width >= WIDE_TIMESTAMP_COLUMNS && time.is_some() {
         content_width(width)
     } else {
         width
-    };
+    }
+}
+
+fn painted_user(text: &str, time: Option<&str>, width: usize) -> Vec<PaintedLine> {
+    let visible = sanitize_user_visible(text);
+    let inner = message_wrap_width(width, time);
     let gutter = if inner >= USER_GUTTER_COLS {
         USER_GUTTER_COLS
     } else {
@@ -2100,11 +2102,7 @@ fn painted_user(text: &str, time: Option<&str>, width: usize) -> Vec<PaintedLine
     if gutter > 0 {
         prefix_user_lines(&mut lines);
     }
-    if show_time {
-        if let Some(stamp) = time {
-            apply_timestamp(&mut lines, stamp, wrap_w.saturating_add(gutter));
-        }
-    }
+    apply_timestamp(&mut lines, time, width);
     lines
 }
 
@@ -2658,14 +2656,9 @@ fn split_last_grapheme_as_tail(line: &mut PaintedLine) {
 }
 
 fn painted_assistant(text: &str, time: Option<&str>, width: usize, live: bool) -> Vec<PaintedLine> {
-    let show_time = width >= 40 && time.is_some(); // paint width, already inset
-    let wrap_w = if show_time {
-        content_width(width)
-    } else {
-        width
-    };
+    let wrap_w = message_wrap_width(width, time);
     let mut lines: Vec<PaintedLine> = Vec::new();
-    for row in parse_markdown_lines(text) {
+    for row in parse_markdown_lines(text, wrap_w) {
         let line_style = if row.heading {
             LineStyle::Heading
         } else {
@@ -2676,35 +2669,32 @@ fn painted_assistant(text: &str, time: Option<&str>, width: usize, live: bool) -
     if live {
         attach_streaming_caret(&mut lines, wrap_w);
     }
-    if show_time {
-        if let Some(stamp) = time {
-            apply_timestamp(&mut lines, stamp, wrap_w);
-        }
-    }
+    apply_timestamp(&mut lines, time, width);
     lines
 }
 
-fn apply_timestamp(lines: &mut Vec<PaintedLine>, stamp: &str, content_w: usize) {
+fn apply_timestamp(lines: &mut Vec<PaintedLine>, stamp: Option<&str>, width: usize) {
+    let Some(stamp) = stamp else { return };
+    let content_w = content_width(width);
+    if content_w == width {
+        return;
+    }
     if lines.is_empty() {
         lines.push(painted_line(Vec::new(), LineStyle::Plain));
     }
-    pad_line(&mut lines[0], content_w);
-    lines[0].timestamp = Some(format!("{stamp:>TIMESTAMP_COLS$}"));
-}
-
-fn pad_line(line: &mut PaintedLine, cols: usize) {
-    let w = line
-        .spans
-        .iter()
-        .map(|s| UnicodeWidthStr::width(s.text.as_str()))
-        .sum::<usize>();
-    if w < cols {
+    let line = &mut lines[0];
+    let used: usize = line.spans.iter().map(|span| display_cols(&span.text)).sum();
+    let Some(padding) = content_w.checked_sub(used) else {
+        return;
+    };
+    if padding > 0 {
         line.spans.push(PaintedSpan {
-            text: " ".repeat(cols - w),
+            text: " ".repeat(padding),
             style: SpanStyle::default(),
             source_range: None,
         });
     }
+    line.timestamp = Some(format!("{stamp:>TIMESTAMP_COLS$}"));
 }
 
 fn display_cols(s: &str) -> usize {
@@ -5234,6 +5224,53 @@ diff --git a/script.sql b/script.sql
             wide[0].timestamp.is_some(),
             "paint width 40 (terminal 44 with hpad 2) still shows clocks"
         );
+    }
+
+    #[test]
+    fn user_timestamp_yields_to_a_message_that_fits_at_full_width() {
+        let text = "再帮我总结一下有哪些配置会影响启动。";
+        let mut t = TranscriptModel::default();
+        t.echo_user(text, chrono::Local::now());
+        let lines = render_entry_painted(&t.entries()[0], 48);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].visual_text(), format!("› {text}"));
+        assert!(lines[0].timestamp.is_none());
+    }
+
+    #[test]
+    fn assistant_markdown_tables_align_and_fit_the_available_columns() {
+        let src = "| 项目 | Limit |\n| :--- | ---: |\n| 超时 | 30 |\n| Retry | **2** |";
+        let entry = finished_assistant(src);
+        let lines = render_entry_painted(&entry, 22);
+        let text: Vec<_> = lines.iter().map(PaintedLine::visual_text).collect();
+        assert_eq!(
+            text,
+            [
+                "项目  │ Limit",
+                "──────┼──────",
+                "超时  │    30",
+                "Retry │     2"
+            ]
+        );
+        assert!(lines[3]
+            .spans
+            .iter()
+            .any(|span| span.text == "2" && span.style.bold));
+    }
+
+    #[test]
+    fn assistant_markdown_table_wraps_wide_cells_without_losing_text() {
+        let src = "| 项目 | 值 |\n| --- | --- |\n| 连接和读取超时时间 | 1234567890 |";
+        let entry = finished_assistant(src);
+        let lines = render_entry_painted(&entry, 16);
+        let text: Vec<_> = lines.iter().map(PaintedLine::visual_text).collect();
+        assert!(text.iter().all(|row| display_cols(row) <= 16), "{text:?}");
+        assert!(text[2..].iter().all(|row| row.contains('│')), "{text:?}");
+        let values: String = text[2..]
+            .iter()
+            .map(|row| row.split_once('│').unwrap().1.trim())
+            .collect();
+        assert_eq!(values, "1234567890");
     }
 
     fn live_assistant(text: &str) -> TranscriptEntry {

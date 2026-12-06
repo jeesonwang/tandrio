@@ -2,7 +2,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::text_selection::SelectionJoiner;
-use super::{MdSpan, SpanStyle};
+use super::{MdSpan, SpanRole, SpanStyle};
 
 pub const TIMESTAMP_COLS: usize = 11;
 
@@ -117,7 +117,17 @@ pub(crate) fn wrap_spans_with_options(spans: &[MdSpan], options: WrapOptions) ->
                 }
                 continue;
             }
-            if line.break_at_last_space() {
+            if matches!(span.style.role, SpanRole::Plain | SpanRole::Link)
+                && closes_cjk_phrase(grapheme)
+                && line.break_before_cjk_suffix(spans, cont_width.saturating_sub(g_width))
+            {
+                rows.push(WrappedRow {
+                    spans: line.take_broken_prefix(spans),
+                    joiner,
+                });
+                joiner = SelectionJoiner::Empty;
+                limit = cont_width;
+            } else if line.break_at_last_space() {
                 let prefix = line.take_broken_prefix(spans);
                 if !prefix.is_empty() {
                     rows.push(WrappedRow {
@@ -178,6 +188,10 @@ pub(crate) fn wrap_spans_with_options(spans: &[MdSpan], options: WrapOptions) ->
     rebalance_orphan_extensions(&mut rows, width, hanging);
     apply_hanging_indent(&mut rows, hanging);
     rows
+}
+
+fn closes_cjk_phrase(grapheme: &str) -> bool {
+    "，。！？、；：）》」』】〕〉〗〙〛…％".contains(grapheme)
 }
 
 #[derive(Clone, Copy)]
@@ -325,6 +339,43 @@ impl LineBuf {
         self.broken = Some(left);
         self.pieces = right;
         self.width = self.width.saturating_sub(punct.width_after);
+        self.last_space = None;
+        self.last_punct = None;
+        true
+    }
+
+    // Carry the preceding grapheme and any closing punctuation along with the overflow.
+    fn break_before_cjk_suffix(&mut self, spans: &[MdSpan], budget: usize) -> bool {
+        let mut suffix_width = 0;
+        let mut split = None;
+        'pieces: for (index, piece) in self.pieces.iter().enumerate().rev() {
+            let text = &spans[piece.span_idx].text[piece.start..piece.end];
+            for (offset, grapheme) in text.grapheme_indices(true).rev() {
+                let cols = UnicodeWidthStr::width(grapheme);
+                suffix_width += cols;
+                if suffix_width > budget || grapheme == " " {
+                    return false;
+                }
+                if cols > 0 && !closes_cjk_phrase(grapheme) {
+                    split = Some((index, piece.start + offset));
+                    break 'pieces;
+                }
+            }
+        }
+        let Some((index, start)) = split.filter(|_| suffix_width < self.width) else {
+            return false;
+        };
+        let piece = self.pieces[index];
+        let mut right = self.pieces.split_off(index);
+        right[0].start = start;
+        if piece.start < start {
+            self.pieces.push(Piece {
+                end: start,
+                ..piece
+            });
+        }
+        self.broken = Some(std::mem::replace(&mut self.pieces, right));
+        self.width = suffix_width;
         self.last_space = None;
         self.last_punct = None;
         true
@@ -512,6 +563,16 @@ mod tests {
             assert!(!line.contains("PM"), "{line} must not append timestamp");
             assert!(UnicodeWidthStr::width(line.as_str()) <= width);
         }
+    }
+
+    #[test]
+    fn soft_wrap_keeps_closing_cjk_punctuation_with_the_preceding_character() {
+        assert_eq!(wrap_display("甲乙丙丁。后续", 8), ["甲乙丙", "丁。后续"]);
+        assert_eq!(
+            wrap_display("甲乙丙丁。）后续", 8),
+            ["甲乙丙", "丁。）后", "续"]
+        );
+        assert_eq!(wrap_display("甲乙丙丁\n。后续", 8), ["甲乙丙丁", "。后续"]);
     }
 
     #[test]

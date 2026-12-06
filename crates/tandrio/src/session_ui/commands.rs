@@ -28,9 +28,9 @@ use super::overlay_build::{
     cached_skill, ephemeral_info, handle_copy_command, handle_effort_command, handle_model_command,
     handle_queue_command, handle_rename_command, handle_status_command, is_removed_skill_slash,
     mcp_tools_map, model_notice, open_mcps_overlay, open_session_picker, open_skills_overlay,
-    open_tasks_overlay, rewind_picks_from_items, show_help, start_mcp_reconnect,
-    start_resources_reload, start_skills_reload, sync_skills_cache_and_view, try_invoke_skill,
-    unknown_skill_parts,
+    open_tasks_overlay, rewind_picks_from_items, session_operation_error, show_help,
+    start_mcp_reconnect, start_resources_reload, start_skills_reload, sync_skills_cache_and_view,
+    try_invoke_skill, unknown_skill_parts,
 };
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
@@ -479,27 +479,27 @@ impl SessionRuntime {
                 );
             }
             ParsedInput::Slash(SlashCommand::Resume) => {
-                open_session_picker(view, &self.handle.session_path());
+                open_session_picker(view, &self.handle.session_path()).await;
             }
             ParsedInput::Slash(SlashCommand::Fork { worktree, title }) => {
                 if self.reload_rx.is_some() {
-                    view.system("cannot fork while reload is running", SystemKind::Error);
+                    session_operation_error(view, "cannot fork while reload is running");
                     return None;
                 }
                 let tasks_busy = has_active_or_pending_background_tasks(&self.handle);
                 if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) || tasks_busy {
-                    view.system(
+                    session_operation_error(
+                        view,
                         reject_fork_message(
                             self.compact_rx.is_some(),
                             self.rewind_rx.is_some(),
                             tasks_busy,
                         ),
-                        SystemKind::Error,
                     );
                     return None;
                 }
                 if session_is_empty(&self.handle).await {
-                    view.system("cannot fork an empty session", SystemKind::Error);
+                    session_operation_error(view, "cannot fork an empty session");
                     return None;
                 }
                 let cwd = self.handle.cwd();
@@ -509,9 +509,9 @@ impl SessionRuntime {
                         .unwrap_or(false);
                 match worktree {
                     Some(true) if !in_git => {
-                        view.system(
+                        session_operation_error(
+                            view,
                             "cannot create worktree: not in a git repository",
-                            SystemKind::Error,
                         );
                     }
                     Some(wt) => {
@@ -617,7 +617,7 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::New | SlashCommand::Clear) => {
                 if self.reload_rx.is_some() {
-                    view.system("cannot clear while reload is running", SystemKind::Error);
+                    session_operation_error(view, "cannot clear while reload is running");
                     return None;
                 }
                 if session_is_empty(&self.handle).await {
@@ -648,9 +648,9 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Delete) => {
                 if self.rewind_rx.is_some() {
-                    view.system("cannot delete while rewind is running", SystemKind::Error);
+                    session_operation_error(view, "cannot delete while rewind is running");
                 } else if self.reload_rx.is_some() {
-                    view.system("cannot delete while reload is running", SystemKind::Error);
+                    session_operation_error(view, "cannot delete while reload is running");
                 } else {
                     self.pending_delete = true;
                     let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Delete));

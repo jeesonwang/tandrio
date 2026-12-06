@@ -397,14 +397,18 @@ impl<V: SessionView> SessionView for RecordingView<V> {
                 self.session_pickers
                     .lock()
                     .expect("session_pickers")
-                    .push(Some(entries));
-                OverlayAck::Unhosted
+                    .push(Some(entries.clone()));
+                self.inner
+                    .overlay(OverlayCommand::Open(OverlayOpen::Resume { entries }))
             }
             OverlayCommand::Refresh(OverlayRefresh::Resume { entries }) => {
                 self.session_pickers
                     .lock()
                     .expect("session_pickers")
-                    .push(Some(entries));
+                    .push(Some(entries.clone()));
+                let _ = self
+                    .inner
+                    .overlay(OverlayCommand::Refresh(OverlayRefresh::Resume { entries }));
                 OverlayAck::Hosted
             }
             OverlayCommand::Close(OverlayKind::Resume) => {
@@ -412,6 +416,9 @@ impl<V: SessionView> SessionView for RecordingView<V> {
                     .lock()
                     .expect("session_pickers")
                     .push(None);
+                let _ = self
+                    .inner
+                    .overlay(OverlayCommand::Close(OverlayKind::Resume));
                 OverlayAck::Hosted
             }
             OverlayCommand::Close(OverlayKind::Delete) => {
@@ -4286,6 +4293,59 @@ async fn session_ui_new_session_receives_resume_path() {
 }
 
 #[tokio::test]
+async fn resume_picker_opens_for_a_workspace_with_no_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, current) = chat::create_session_file(dir.path()).unwrap();
+    let mut view = crate::tui::TuiView::headless_for_test(80, 24);
+
+    open_session_picker(&mut view, &current).await;
+
+    assert!(view.overlay_open(OverlayKind::Resume));
+}
+
+#[tokio::test]
+async fn session_operation_failures_use_toasts_in_the_tui() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_directory = dir.path().join("file");
+    std::fs::write(&not_a_directory, "").unwrap();
+    let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    view.hosted = true;
+    open_session_picker(&mut view, &not_a_directory.join("current.jsonl")).await;
+
+    let mut rt = test_runtime();
+    let (_, current) = chat::create_session_file(dir.path()).unwrap();
+    rt.handle = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(current),
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+    let (_reload, rx) = oneshot::channel();
+    rt.reload_rx = Some(rx);
+    rt.dispatch_input(
+        InputEvent::ResumeSession(dir.path().join("other.jsonl")),
+        &mut view,
+    )
+    .await;
+    rt.reload_rx = None;
+    rt.dispatch_input(InputEvent::Line("/fork".into()), &mut view)
+        .await;
+
+    assert_eq!(*view.systems.lock().unwrap(), Vec::<String>::new());
+    let toasts = view.toasts.lock().unwrap();
+    assert!(toasts.iter().any(|toast| toast.contains("session history")));
+    assert!(toasts
+        .iter()
+        .any(|toast| toast.contains("reload is running")));
+    assert!(toasts
+        .iter()
+        .any(|toast| toast == "cannot fork an empty session"));
+}
+
+#[tokio::test]
 async fn resume_picker_entries_exclude_current_and_use_first_user_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let (_, current) = chat::create_session_file(dir.path()).unwrap();
@@ -4309,7 +4369,7 @@ async fn resume_picker_entries_exclude_current_and_use_first_user_prompt() {
     );
 
     let mut view = RecordingView::new();
-    open_session_picker(&mut view, &current);
+    open_session_picker(&mut view, &current).await;
     let opened = view.session_pickers.lock().expect("session_pickers");
     assert_eq!(opened.as_slice(), &[Some(entries)]);
 }
@@ -4338,7 +4398,7 @@ async fn resume_picker_entries_hide_sessions_without_user_turns() {
     assert_eq!(entries[0].detail, "just now");
 
     let mut view = RecordingView::new();
-    open_session_picker(&mut view, &empty);
+    open_session_picker(&mut view, &empty).await;
     let opened = view.session_pickers.lock().expect("session_pickers");
     assert_eq!(opened.len(), 1);
     let listed = opened[0].as_ref().expect("picker opened");
@@ -4429,8 +4489,162 @@ async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
     assert_eq!(code, 0);
 }
 
+async fn seed_listed_history(dir: &std::path::Path, text: &str) -> PathBuf {
+    let (_, path) = chat::create_session_file(dir).unwrap();
+    let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    writer.push_user_message(text.into()).await.unwrap();
+    writer.shutdown_history().await.unwrap();
+    path
+}
+
 #[tokio::test]
-async fn resume_picker_delete_last_listed_session_closes_overlay() {
+async fn resume_picker_refreshes_when_another_window_already_deleted_the_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_listed_history(dir.path(), "shared history").await;
+    let mut first = test_runtime();
+    let mut second = test_runtime();
+    first.handle = spawn_idle_handle_at(dir.path().join("first.jsonl"));
+    second.handle = spawn_idle_handle_at(dir.path().join("second.jsonl"));
+    let mut first_view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    let mut second_view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    second_view.hosted = true;
+    first
+        .dispatch_input(InputEvent::Line("/resume".into()), &mut first_view)
+        .await;
+    second
+        .dispatch_input(InputEvent::Line("/resume".into()), &mut second_view)
+        .await;
+    assert_eq!(
+        second_view.session_pickers.lock().unwrap()[0]
+            .as_ref()
+            .unwrap()[0]
+            .path,
+        path
+    );
+
+    first
+        .dispatch_input(
+            InputEvent::DeleteListedSession(path.clone()),
+            &mut first_view,
+        )
+        .await;
+    assert!(!path.exists());
+    second
+        .dispatch_input(InputEvent::DeleteListedSession(path), &mut second_view)
+        .await;
+
+    assert!(second_view.overlay_open(OverlayKind::Resume));
+    assert_eq!(
+        second_view.session_pickers.lock().unwrap().last(),
+        Some(&Some(vec![]))
+    );
+    assert!(!second_view
+        .toast_kinds
+        .lock()
+        .unwrap()
+        .contains(&ToastKind::Danger));
+}
+
+#[tokio::test]
+async fn resume_picker_recovers_deletion_when_the_history_file_is_already_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_listed_history(dir.path(), "delete this history").await;
+    let kept = seed_listed_history(dir.path(), "keep this history").await;
+    let kept_contents = std::fs::read(&kept).unwrap();
+    let images = chat::image_dir_for(&path);
+    if images.is_dir() {
+        std::fs::remove_dir(&images).unwrap();
+    }
+    std::fs::write(&images, "a file where deletion expects a directory").unwrap();
+    let mut window = test_runtime();
+    window.handle = spawn_idle_handle_at(dir.path().join("first.jsonl"));
+    window
+        .dispatch_input(
+            InputEvent::DeleteListedSession(path.clone()),
+            &mut RecordingView::new(),
+        )
+        .await;
+    assert!(!path.exists());
+    assert!(chat::session_deletion_pending(&path));
+    std::fs::remove_file(&images).unwrap();
+    std::fs::create_dir(&images).unwrap();
+    std::fs::write(images.join("leftover.png"), "fixture").unwrap();
+    drop(window);
+
+    let mut reopened = test_runtime();
+    reopened.handle = spawn_idle_handle_at(dir.path().join("second.jsonl"));
+    let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    reopened
+        .dispatch_input(InputEvent::Line("/resume".into()), &mut view)
+        .await;
+    assert!(view.overlay_open(OverlayKind::Resume));
+    assert!(!chat::session_deletion_pending(&path));
+    assert!(!images.exists());
+    assert_eq!(std::fs::read(&kept).unwrap(), kept_contents);
+    let lists = view.session_pickers.lock().unwrap();
+    let visible = lists.last().unwrap().as_ref().unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].path, kept);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_picker_cannot_delete_with_an_active_root_or_descendant_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, current) = chat::create_session_file(dir.path()).unwrap();
+    let (listed_id, listed) = chat::create_session_file(dir.path()).unwrap();
+    let writer = ChatStateHandle::spawn(listed.clone(), "sys".into())
+        .await
+        .unwrap();
+    writer
+        .push_user_message("keep this history".into())
+        .await
+        .unwrap();
+    let child_dir = dir.path().join("subagents").join(listed_id);
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let (_, child) = chat::create_session_file(&child_dir).unwrap();
+
+    let mut rt = test_runtime();
+    rt.handle = spawn_idle_handle_at(current.clone());
+    let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    view.hosted = true;
+    open_session_picker(&mut view, &current).await;
+
+    let deletion = InputEvent::DeleteListedSession(listed.clone());
+    rt.dispatch_input(deletion, &mut view).await;
+    assert!(listed.is_file() && child.is_file());
+    assert!(!listed.with_extension("jsonl.delete-intent").exists());
+    assert!(view.overlay_open(OverlayKind::Resume));
+
+    writer.shutdown_history().await.unwrap();
+    let child_lease = chat::SessionWriteLease::acquire(&child).unwrap();
+    rt.dispatch_input(InputEvent::DeleteListedSession(listed.clone()), &mut view)
+        .await;
+    assert!(listed.is_file() && child.is_file());
+    assert!(!listed.with_extension("jsonl.delete-intent").exists());
+    assert!(view.overlay_open(OverlayKind::Resume));
+    assert!(view.systems.lock().unwrap().is_empty());
+    assert_eq!(
+        view.toasts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|text| text.contains("in use"))
+            .count(),
+        2
+    );
+
+    drop(child_lease);
+    rt.dispatch_input(InputEvent::DeleteListedSession(listed.clone()), &mut view)
+        .await;
+    assert!(!listed.exists() && !child.exists());
+    assert!(view.overlay_open(OverlayKind::Resume));
+}
+
+#[tokio::test]
+async fn resume_picker_delete_last_listed_session_refreshes_to_empty() {
     let dir = tempfile::tempdir().unwrap();
     let (_, current) = chat::create_session_file(dir.path()).unwrap();
     drop(
@@ -4468,6 +4682,7 @@ async fn resume_picker_delete_last_listed_session_closes_overlay() {
         )
         .await
     });
+    input_tx.send(InputEvent::Line("/resume".into())).unwrap();
     input_tx
         .send(InputEvent::DeleteListedSession(listed.clone()))
         .unwrap();
@@ -4476,8 +4691,8 @@ async fn resume_picker_delete_last_listed_session_closes_overlay() {
             if pickers
                 .lock()
                 .expect("session_pickers")
-                .iter()
-                .any(|entry| entry.is_none())
+                .last()
+                .is_some_and(|entry| entry.as_ref().is_some_and(Vec::is_empty))
             {
                 break;
             }
@@ -4485,9 +4700,9 @@ async fn resume_picker_delete_last_listed_session_closes_overlay() {
         }
     })
     .await
-    .expect("picker should close when no sessions remain");
+    .expect("picker should refresh to an empty list when no sessions remain");
     assert!(!listed.exists());
-    assert!(systems
+    assert!(!systems
         .lock()
         .expect("systems")
         .iter()
@@ -4501,7 +4716,7 @@ async fn resume_picker_delete_last_listed_session_closes_overlay() {
 }
 
 #[tokio::test]
-async fn resume_picker_selection_loads_selected_session() {
+async fn resume_picker_can_return_to_a_session_after_switching_away() {
     let dir = tempfile::tempdir().unwrap();
     let (id_a, path_a) = chat::create_session_file(dir.path()).unwrap();
     let (id_b, path_b) = chat::create_session_file(dir.path()).unwrap();
@@ -4509,39 +4724,74 @@ async fn resume_picker_selection_loads_selected_session() {
         .await
         .unwrap();
     chat_a.push_user_message("from A".into()).await.unwrap();
-    drop(chat_a);
+    chat_a.shutdown_history().await.unwrap();
     let chat_b = ChatStateHandle::spawn(path_b.clone(), "old-sys".into())
         .await
         .unwrap();
     chat_b.push_user_message("from B".into()).await.unwrap();
-    drop(chat_b);
+    chat_b.shutdown_history().await.unwrap();
 
-    let (permission, _asks_rx) = InteractivePermission::pair();
-    let done = Arc::new(AtomicUsize::new(0));
-    let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let factory = live_host_factory(
+        dir.path().to_path_buf(),
+        permission.clone(),
+        Arc::new(AtomicUsize::new(0)),
+    );
     let handle = AgentHost::new_session_with_max_turns(
         dir.path().to_path_buf(),
         test_sampler_config(),
-        permission,
+        permission.clone(),
         Some(path_a.clone()),
         None,
         test_wiring(),
     )
     .await
     .unwrap();
-    let (ui, input_tx) = spawn_ui_with_factory(handle, factory, None, None).await;
-    input_tx
-        .send(InputEvent::ResumeSession(path_b.clone()))
-        .unwrap();
-    let code = timeout(Duration::from_secs(15), async {
-        while done.load(Ordering::SeqCst) < 1 {
-            sleep(Duration::from_millis(5)).await;
+    let _retained_history = handle.fork_handle().unwrap();
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let bound = view.bound_changes.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
+    for (path, id, count) in [(&path_b, &id_b, 2), (&path_a, &id_a, 3)] {
+        input_tx
+            .send(InputEvent::ResumeSession(path.clone()))
+            .unwrap();
+        timeout(Duration::from_secs(4), async {
+            loop {
+                let switched = {
+                    let bound = bound.lock().unwrap();
+                    bound.len() >= count && bound.last() == Some(id)
+                };
+                if switched {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("session {id} should become active"));
+        if id == &id_b {
+            assert!(chat::SessionWriteLease::acquire(&path_a).is_ok());
         }
-        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-        ui.await.expect("ui task")
-    })
-    .await
-    .expect("ui should finish after /resume replacement");
+    }
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(5), ui).await.unwrap().unwrap();
     assert_eq!(code, 0);
 
     let jsonl_a = std::fs::read_to_string(&path_a).unwrap();
@@ -4550,6 +4800,82 @@ async fn resume_picker_selection_loads_selected_session() {
     assert!(jsonl_b.contains("from B"));
     assert!(!jsonl_b.lines().next().unwrap().contains("old-sys"));
     assert_ne!(id_a, id_b);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_busy_session_reports_a_toast_instead_of_a_transcript_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let (_, current) = chat::create_session_file(&cwd).unwrap();
+    let (_, target) = chat::create_session_file(&cwd).unwrap();
+    let other_writer = ChatStateHandle::spawn(target.clone(), "sys".into())
+        .await
+        .unwrap();
+    other_writer
+        .push_user_message("already open".into())
+        .await
+        .unwrap();
+
+    let sampler = test_sampler_config();
+    let mut wiring = test_wiring();
+    let memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let factory = super::session_ui::host_session_factory(
+        cwd,
+        memory,
+        permission.clone(),
+        None,
+        wiring.clone(),
+        Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent)),
+        Vec::new(),
+    );
+    let handle = spawn_idle_handle_at(current);
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    let systems = view.systems.clone();
+    let toasts = view.toasts.clone();
+    let kinds = view.toast_kinds.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle, events, permission, asks_rx, input_rx, None, None, sampler, wiring, factory,
+            &mut view,
+        )
+        .await
+    });
+    input_tx.send(InputEvent::ResumeSession(target)).unwrap();
+    timeout(Duration::from_secs(4), async {
+        while toasts.lock().unwrap().is_empty()
+            && !systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("cannot resume session"))
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("resume failure should be reported");
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), ui).await.unwrap().unwrap(),
+        0
+    );
+    other_writer.shutdown_history().await.unwrap();
+
+    assert_eq!(
+        &*toasts.lock().unwrap(),
+        &["Session is in use. Close it before resuming."]
+    );
+    assert_eq!(&*kinds.lock().unwrap(), &[ToastKind::Danger]);
+    assert!(!systems
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("cannot resume session")));
 }
 
 #[tokio::test]
@@ -6726,6 +7052,7 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 }
                 SessionCommand::ReleaseTurn { .. } => {}
                 SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                    shutdown.fetch_add(1, Ordering::SeqCst);
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
                 }
@@ -7160,10 +7487,13 @@ async fn uninstalled_candidate_is_shutdown_on_input_exit() {
         .expect("ui should finish after input exit")
         .expect("ui task");
     assert_eq!(code, 0);
-    assert!(
-        shutdown.load(Ordering::SeqCst) >= 1,
-        "dropping Creating must Shutdown the uninstalled candidate"
-    );
+    timeout(Duration::from_secs(2), async {
+        while shutdown.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("dropping Creating must shut down the uninstalled candidate");
 }
 
 fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
@@ -9002,6 +9332,416 @@ async fn test_history_snapshot(items: Vec<ConversationItem>) -> chat::HistorySna
     let snapshot = chat.items().await.unwrap();
     chat.shutdown_history().await.unwrap();
     snapshot
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clear_releases_the_old_history_while_the_original_handle_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = chat::create_session_file(dir.path()).unwrap();
+    let original = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(path.clone()),
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+
+    let (_replacement, _events) = handle_clear(&original, false, || async { Ok(dummy_handle()) })
+        .await
+        .unwrap();
+    assert!(chat::SessionWriteLease::acquire(&path).is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uninstalled_candidate_releases_history_after_preparation_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = chat::create_session_file(dir.path()).unwrap();
+    let candidate = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(path.clone()),
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+    let _retained_history = candidate.fork_handle().unwrap();
+    let mut events = candidate.subscribe().unwrap();
+
+    assert!(
+        matches!(PreparedSession::from_handle(candidate).await, Err(err) if err.contains("AlreadySubscribed"))
+    );
+    timeout(Duration::from_secs(2), async {
+        while events.recv().await.is_some() {}
+        while chat::SessionWriteLease::acquire(&path).is_err() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("discarded candidate must release its history even with another reference");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uninstalled_candidate_retries_after_its_first_shutdown_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed_listed_history(dir.path(), "candidate").await;
+    let candidate = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(path.clone()),
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+    let _retained_history = candidate.fork_handle().unwrap();
+    let clear_failure = candidate.shutdown_test_hold_clearer();
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    candidate.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+        started: Arc::new(Notify::new()),
+        release,
+        fail_with: Some("injected candidate shutdown failure".into()),
+    }));
+    let _events = candidate.subscribe().unwrap();
+
+    assert!(
+        matches!(PreparedSession::from_handle(candidate).await, Err(err) if err.contains("AlreadySubscribed"))
+    );
+    assert!(matches!(
+        chat::SessionWriteLease::acquire(&path),
+        Err(chat::ChatError::WriterActive)
+    ));
+    clear_failure();
+    timeout(Duration::from_secs(3), async {
+        while chat::SessionWriteLease::acquire(&path).is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the discarded candidate should release its writer once its shutdown can be retried");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_switch_releases_outgoing_history_after_shutdown_failure_or_timeout() {
+    for timed_out in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = seed_listed_history(dir.path(), "from A").await;
+        let path_b = seed_listed_history(dir.path(), "from B").await;
+        let id_a = chat::session_file_id(&path_a).unwrap();
+        let id_b = chat::session_file_id(&path_b).unwrap();
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let wiring = test_wiring().with_subagents(false);
+        let factory = live_host_factory(
+            dir.path().to_path_buf(),
+            permission.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let handle = AgentHost::new_session(
+            dir.path().to_path_buf(),
+            test_sampler_config(),
+            permission.clone(),
+            Some(path_a.clone()),
+            wiring.clone(),
+        )
+        .await
+        .unwrap();
+        if timed_out {
+            handle.set_receipt_timeout_for_test(Duration::from_millis(80));
+        }
+        let _retained_history = handle.fork_handle().unwrap();
+        let clear_failure = handle.shutdown_test_hold_clearer();
+        let release = Arc::new(Notify::new());
+        if !timed_out {
+            release.notify_one();
+        }
+        handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+            started: Arc::new(Notify::new()),
+            release: release.clone(),
+            fail_with: (!timed_out).then(|| "injected outgoing shutdown failure".into()),
+        }));
+        let events = handle.subscribe().unwrap();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let mut view = RecordingView::new();
+        let bound = view.bound_changes.clone();
+        let ui = tokio::spawn(async move {
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                test_sampler_config(),
+                wiring,
+                factory,
+                &mut view,
+            )
+            .await
+        });
+
+        input_tx.send(InputEvent::ResumeSession(path_b)).unwrap();
+        timeout(Duration::from_secs(3), async {
+            while bound.lock().unwrap().last() != Some(&id_b) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replacement should finish its bounded wait and install B");
+        assert!(matches!(
+            chat::SessionWriteLease::acquire(&path_a),
+            Err(chat::ChatError::WriterActive)
+        ));
+        if timed_out {
+            release.notify_one();
+        } else {
+            clear_failure();
+        }
+        timeout(Duration::from_secs(3), async {
+            while chat::SessionWriteLease::acquire(&path_a).is_err() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("A should release its writer after shutdown completes");
+        input_tx.send(InputEvent::ResumeSession(path_a)).unwrap();
+        timeout(Duration::from_secs(3), async {
+            while bound.lock().unwrap().last() != Some(&id_a) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the same UI must be able to resume A again");
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), ui).await.unwrap().unwrap(),
+            0
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_exit_releases_history_after_shutdown_failure_or_timeout() {
+    for timed_out in [false, true] {
+        for exit_mode in ["command", "eof", "channel_closed"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = seed_listed_history(dir.path(), "history to resume later").await;
+            let (permission, asks_rx) = InteractivePermission::pair();
+            let wiring = test_wiring()
+                .with_active_route(test_active_route())
+                .with_child_config_resolver(Arc::new(NoopChildConfigResolver));
+            let handle = AgentHost::new_session(
+                dir.path().to_path_buf(),
+                test_sampler_config(),
+                permission.clone(),
+                Some(path.clone()),
+                wiring.clone(),
+            )
+            .await
+            .unwrap();
+            handle.set_receipt_timeout_for_test(Duration::from_millis(80));
+            let _retained_history = handle.fork_handle().unwrap();
+            let clear_failure = handle.shutdown_test_hold_clearer();
+            let release = Arc::new(Notify::new());
+            if !timed_out {
+                release.notify_one();
+            }
+            handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                fail_with: (!timed_out).then(|| "injected ordinary exit shutdown failure".into()),
+            }));
+            let events = handle.subscribe().unwrap();
+            let (input_tx, input_rx) = mpsc::unbounded_channel();
+            match exit_mode {
+                "command" => input_tx.send(InputEvent::Line("/exit".into())).unwrap(),
+                "eof" => input_tx.send(InputEvent::Eof).unwrap(),
+                _ => drop(input_tx),
+            }
+            let mut view = RecordingView::new();
+            let code = timeout(
+                Duration::from_secs(2),
+                run_session_loop_with_factory(
+                    handle,
+                    events,
+                    permission,
+                    asks_rx,
+                    input_rx,
+                    None,
+                    None,
+                    test_sampler_config(),
+                    wiring,
+                    hanging_factory(Arc::new(AtomicUsize::new(0))),
+                    &mut view,
+                ),
+            )
+            .await
+            .expect("exit should return within its cleanup deadline");
+            assert_eq!(code, 0);
+            assert!(!view.exit_warnings.lock().unwrap().is_empty());
+            assert!(matches!(
+                chat::SessionWriteLease::acquire(&path),
+                Err(chat::ChatError::WriterActive)
+            ));
+            if timed_out {
+                release.notify_one();
+            } else {
+                clear_failure();
+            }
+            timeout(Duration::from_secs(3), async {
+                while chat::SessionWriteLease::acquire(&path).is_err() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{exit_mode} must continue history cleanup after returning")
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_retries_child_cleanup_after_the_root_has_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let child_capture = Arc::new(Mutex::new(None));
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: dir.path().to_path_buf(),
+        })
+        .with_active_route(test_active_route())
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
+        .with_sampler_override(scripted_handle(vec![completed_text("ok")]).0)
+        .with_child_sampler_factory(|_| scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0)
+        .with_child_observer({
+            let child_capture = child_capture.clone();
+            move |child| {
+                child.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+                    started: Arc::new(Notify::new()),
+                    release: release.clone(),
+                    fail_with: Some("injected child shutdown failure".into()),
+                }));
+                *child_capture.lock().unwrap() =
+                    Some((child.session_path(), child.shutdown_test_hold_clearer()));
+            }
+        });
+    let handle = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    handle.begin_idle_checkpoint_for_test(1);
+    let control = handle.agent_control().unwrap();
+    control
+        .spawn_agent(
+            "worker",
+            "stay running".into(),
+            None,
+            Some(tools::ForkTurns::None),
+            None,
+            None,
+            None,
+            "call-spawn-worker",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (child_path, clear_failure) = child_capture.lock().unwrap().take().unwrap();
+
+    let report = handle.retire().await.unwrap();
+    assert!(handle.is_root_shutdown_confirmed());
+    assert!(report
+        .unconfirmed_agent_paths
+        .iter()
+        .any(|path| path == "/root/worker"));
+    assert!(matches!(
+        chat::SessionWriteLease::acquire(&child_path),
+        Err(chat::ChatError::WriterActive)
+    ));
+    clear_failure();
+    timeout(Duration::from_secs(3), async {
+        while chat::SessionWriteLease::acquire(&child_path).is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("retirement must keep retrying the unconfirmed child");
+    timeout(Duration::from_secs(3), async {
+        while !handle.retire().await.unwrap().is_clean() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("retirement must publish the confirmed tree cleanup");
+    assert!(chat::SessionWriteLease::acquire(&handle.session_path()).is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exit_retains_the_writer_until_a_root_without_subagents_confirms_shutdown() {
+    for has_history in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, path) = chat::create_session_file(dir.path()).unwrap();
+        let handle = AgentHost::new_session(
+            dir.path().to_path_buf(),
+            test_sampler_config(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            Some(path.clone()),
+            test_wiring().with_subagents(false),
+        )
+        .await
+        .unwrap();
+        if has_history {
+            handle
+                .push_item(ConversationItem::user("keep this history"))
+                .await
+                .unwrap();
+        }
+        let release = Arc::new(Notify::new());
+        release.notify_one();
+        handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+            started: Arc::new(Notify::new()),
+            release,
+            fail_with: Some("injected shutdown failure".into()),
+        }));
+
+        let warnings = crate::session_ui::handle_exit_with_warnings(&handle, false).await;
+        assert!(warnings
+            .iter()
+            .any(|text| text.contains("injected shutdown failure")));
+        assert!(matches!(
+            chat::SessionWriteLease::acquire(&path),
+            Err(chat::ChatError::WriterActive)
+        ));
+        handle.set_shutdown_test_hold(None);
+        timeout(Duration::from_secs(3), async {
+            while chat::SessionWriteLease::acquire(&path).is_err() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("exit should continue retrying cleanup after the failure clears");
+        assert!(crate::session_ui::handle_exit_with_warnings(&handle, false)
+            .await
+            .is_empty());
+        assert!(chat::SessionWriteLease::acquire(&path).is_ok());
+    }
 }
 
 #[tokio::test]
@@ -13140,6 +13880,10 @@ async fn prompt_queue_state_idle_clears_cancelling_when_cancel_wait_already_sett
                         running_key: None,
                         queued: Vec::new(),
                     });
+                }
+                SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                    let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
+                    break;
                 }
                 SessionCommand::Shutdown => break,
                 _ => {}

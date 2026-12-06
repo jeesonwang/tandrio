@@ -138,7 +138,7 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Resume { entries } => {
-                self.resume = ResumeState::new(&entries);
+                self.resume = Some(ResumeState::new(entries));
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
@@ -277,15 +277,11 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayRefresh::Resume { entries } => {
-                resume::refresh(
-                    &mut self.resume,
-                    &mut self.modal_list,
-                    entries,
-                    ctx.width,
-                    ctx.height,
-                );
-                if self.resume.is_none() {
-                    self.modal_chrome = ModalWindowState::new();
+                if let Some(state) = self.resume.as_mut() {
+                    if entries.is_empty() {
+                        self.modal_chrome = ModalWindowState::new();
+                    }
+                    resume::refresh(state, &mut self.modal_list, entries, ctx.width, ctx.height);
                 }
                 OverlayAck::Hosted
             }

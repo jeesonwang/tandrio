@@ -5,9 +5,9 @@ use std::time::SystemTime;
 use chat::{transcript_preview_from_tail, TranscriptPreviewLine};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use super::{
@@ -26,7 +26,7 @@ use crate::tui::modal_window::{
     resume_expanded_detail_lines, ModalListRowStyle, ModalSizing, ModalWindowConfig,
     ModalWindowState,
 };
-use crate::tui::DIM;
+use crate::tui::{DIM, FG};
 use crate::ui::{InputEvent, SessionPickerEntry};
 
 const RESUME_MODAL_SHORTCUTS: &[&str] = &[
@@ -48,13 +48,13 @@ pub struct ResumeState {
 }
 
 impl ResumeState {
-    pub(crate) fn new(entries: &[SessionPickerEntry]) -> Option<Self> {
-        (!entries.is_empty()).then(|| Self {
-            entries: entries.to_vec(),
+    pub(crate) fn new(entries: Vec<SessionPickerEntry>) -> Self {
+        Self {
+            entries,
             pending_delete: false,
             expanded: None,
             transcript_cache: BTreeMap::new(),
-        })
+        }
     }
 
     pub(crate) fn load_transcript(&mut self, path: &Path) {
@@ -75,15 +75,6 @@ fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
 struct ResumeModalPrep {
     ids: Vec<String>,
     search: Vec<String>,
-}
-
-impl ResumeModalPrep {
-    fn empty() -> Self {
-        Self {
-            ids: Vec::new(),
-            search: Vec::new(),
-        }
-    }
 }
 
 fn prepare_resume_modal(state: &ResumeState) -> ResumeModalPrep {
@@ -305,7 +296,7 @@ pub(crate) fn handle_key(
     modal_chrome: &mut ModalWindowState,
 ) -> Option<InputEvent> {
     let _ = modal_chrome;
-    if overlay_blocks_modified_char(&key) {
+    if state.entries.is_empty() || overlay_blocks_modified_char(&key) {
         return None;
     }
     let prep = prepare_resume_modal(state);
@@ -506,6 +497,9 @@ pub(crate) fn push_query_chars(
     ctx: OverlayCtx<'_>,
     modal_list: &mut ModalListState,
 ) {
+    if state.entries.is_empty() {
+        return;
+    }
     modal_list.detail_scroll = 0;
     disarm_delete(state);
     let prep = prepare_resume_modal(state);
@@ -519,53 +513,35 @@ pub(crate) fn push_query_chars(
 }
 
 pub(crate) fn refresh(
-    state: &mut Option<ResumeState>,
+    state: &mut ResumeState,
     modal_list: &mut ModalListState,
     entries: Vec<SessionPickerEntry>,
     width: u16,
     height: u16,
 ) {
     if entries.is_empty() {
-        *state = None;
+        *state = ResumeState::new(entries);
         *modal_list = ModalListState::new();
         return;
     }
-    let Some(old) = state.as_ref() else {
-        return;
-    };
-    let old_prep = prepare_resume_modal(old);
+    let old_prep = prepare_resume_modal(state);
     let old_groups = resume_modal_groups(&old_prep);
     let old_rows = visible_rows_ex(&old_groups, modal_list, false);
-    let expanded = old
+    state.expanded = state
         .expanded
-        .clone()
+        .take()
         .filter(|path| entries.iter().any(|entry| &entry.path == path));
-    let transcript_cache = match (expanded.as_ref(), old) {
-        (Some(path), old) => old
-            .transcript_cache
-            .get(path)
-            .cloned()
-            .map(|cached| BTreeMap::from([(path.clone(), cached)]))
-            .unwrap_or_default(),
-        _ => BTreeMap::new(),
-    };
-    *state = Some(ResumeState {
-        entries,
-        pending_delete: false,
-        expanded,
-        transcript_cache,
-    });
-    let new_prep = state
-        .as_ref()
-        .map(prepare_resume_modal)
-        .unwrap_or_else(ResumeModalPrep::empty);
+    state
+        .transcript_cache
+        .retain(|path, _| state.expanded.as_ref() == Some(path));
+    state.entries = entries;
+    disarm_delete(state);
+    let new_prep = prepare_resume_modal(state);
     let new_groups = resume_modal_groups(&new_prep);
     let new_rows = visible_rows_ex(&new_groups, modal_list, false);
     retain_selection(modal_list, &old_rows, &new_rows);
-    if let Some(state) = state.as_ref() {
-        let list_view_rows = list_view_rows(width, height, state, modal_list.search_active);
-        resume_sync_scroll(modal_list, new_rows.len(), list_view_rows);
-    }
+    let list_view_rows = list_view_rows(width, height, state, modal_list.search_active);
+    resume_sync_scroll(modal_list, new_rows.len(), list_view_rows);
 }
 
 fn detail_scroll_max(
@@ -618,6 +594,29 @@ pub(crate) struct ResumeRenderContext<'a> {
     pub now: SystemTime,
 }
 
+fn render_empty(frame: &mut Frame<'_>, area: Rect, chrome: &mut ModalWindowState) {
+    let cfg = ModalWindowConfig {
+        title: "Resume session",
+        shortcuts: &["Esc Back to chat"],
+        sizing: ModalSizing::compact(),
+    };
+    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+        return;
+    };
+    let message = Paragraph::new(vec![
+        Line::styled(
+            "No past sessions in this folder yet.",
+            Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            "Send a message to start saving history.",
+            Style::default().fg(rgb(DIM)),
+        ),
+    ])
+    .wrap(Wrap { trim: true });
+    frame.render_widget(message, areas.content);
+}
+
 pub(crate) fn render(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
@@ -626,12 +625,16 @@ pub(crate) fn render(
     state: &ResumeState,
     context: ResumeRenderContext<'_>,
 ) {
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
+    if state.entries.is_empty() {
+        render_empty(frame, area, chrome);
+        return;
+    }
     let ResumeRenderContext { cwd, home, now } = context;
     let prep = prepare_resume_modal(state);
     let groups = resume_modal_groups(&prep);
     let rows = visible_rows_ex(&groups, list, false);
     sync_selection(list, &rows);
-    let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let (title, all_shortcuts) = if state.pending_delete {
         ("Delete this session?", RESUME_DELETE_SHORTCUTS)
     } else if list.search_active {
@@ -672,7 +675,11 @@ pub(crate) fn render(
     let view_rows = list_area.height as usize;
     if rows.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
+            Paragraph::new(Span::styled(
+                "No sessions match your search",
+                Style::default().fg(rgb(DIM)),
+            ))
+            .wrap(Wrap { trim: true }),
             list_area,
         );
         return;

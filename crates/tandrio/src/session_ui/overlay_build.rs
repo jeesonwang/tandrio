@@ -529,6 +529,14 @@ pub(crate) fn ephemeral_info(view: &mut dyn SessionView, text: &str, kind: Toast
     }
 }
 
+pub(crate) fn session_operation_error(view: &mut dyn SessionView, text: &str) {
+    if view.hosts_overlays() {
+        view.toast(text, Duration::from_secs(4), ToastKind::Danger);
+    } else {
+        view.system(text, SystemKind::Error);
+    }
+}
+
 struct ReloadedCatalog {
     origins: BTreeMap<String, ProviderOrigin>,
     preserved_route_headers: Option<(Vec<(String, String)>, sampler::HeaderValues)>,
@@ -1276,16 +1284,26 @@ pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerE
         .collect())
 }
 
-pub(crate) fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
+pub(crate) async fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
+    let recovery = match current.parent() {
+        Some(dir) => chat::recover_history_deletions(dir).await,
+        None => Ok(()),
+    };
     match resume_picker_entries(current) {
-        Ok(entries) if entries.is_empty() => {
-            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Resume));
-            view.system("no previous session to resume", SystemKind::Info);
-        }
         Ok(entries) => {
-            let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Resume { entries }));
+            let is_empty = entries.is_empty();
+            let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Resume { entries }));
+            if is_empty && ack == OverlayAck::Unhosted {
+                view.system("no previous session to resume", SystemKind::Info);
+            }
+            if let Err(err) = recovery {
+                session_operation_error(
+                    view,
+                    &format!("Cannot finish deleting session history: {err}"),
+                );
+            }
         }
-        Err(err) => view.system(&err, SystemKind::Error),
+        Err(err) => session_operation_error(view, &format!("Cannot read session history: {err}")),
     }
 }
 

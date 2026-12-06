@@ -3,7 +3,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chat::rewind::CheckpointTaint;
@@ -62,10 +62,12 @@ struct CleanupProgress {
     chat_delete_attempted: bool,
 }
 
+type TreeCleanupResult = Result<TreeCleanupReport, String>;
+
 #[derive(Clone)]
 struct InflightCleanup {
     mode: CleanupMode,
-    tree_rx: watch::Receiver<Option<Result<TreeCleanupReport, String>>>,
+    tree_rx: watch::Receiver<Option<TreeCleanupResult>>,
     delete_rx: watch::Receiver<Option<Result<(), String>>>,
 }
 
@@ -92,6 +94,8 @@ pub struct TreeCleanupCoordinator {
     inflight: Mutex<Option<InflightCleanup>>,
     delete_completed: AtomicBool,
     root_confirmed: AtomicBool,
+    residency: Mutex<ResidentHold>,
+    retirement: OnceLock<watch::Receiver<Option<TreeCleanupResult>>>,
     #[cfg(test)]
     panic_next_cleanup: AtomicBool,
 }
@@ -111,6 +115,8 @@ impl TreeCleanupCoordinator {
             inflight: Mutex::new(None),
             delete_completed: AtomicBool::new(false),
             root_confirmed: AtomicBool::new(false),
+            residency: Mutex::new(ResidentHold(None)),
+            retirement: OnceLock::new(),
             #[cfg(test)]
             panic_next_cleanup: AtomicBool::new(false),
         })
@@ -450,6 +456,72 @@ impl TreeCleanupCoordinator {
         self.root_confirmed.load(Ordering::Acquire)
     }
 
+    async fn shutdown_history(&self) -> Result<(), String> {
+        let chat = self
+            .target
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat
+            .clone();
+        if let Some(chat) = chat {
+            chat.shutdown_history()
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        if self.is_root_confirmed() {
+            self.residency.lock().expect("residency").0.take();
+        }
+        Ok(())
+    }
+
+    async fn retire(self: &Arc<Self>) -> Result<TreeCleanupReport, String> {
+        let update = self.retirement.get_or_init(|| {
+            let (report, update) = watch::channel(None);
+            let cleanup = self.clone();
+            // The waiter can time out or be dropped without taking ownership
+            // of cleanup away from this retiring session.
+            tokio::spawn(async move { cleanup.finish_retirement(report).await });
+            update
+        });
+        let wait = self.cleanup_timeout();
+        Self::await_tree_watch_until(
+            update.clone(),
+            tokio::time::Instant::now() + wait,
+            wait,
+            "session retirement",
+        )
+        .await
+    }
+
+    async fn finish_retirement(self: Arc<Self>, update: watch::Sender<Option<TreeCleanupResult>>) {
+        let mut retry_delay = Duration::from_millis(150);
+        loop {
+            let mut report = self.shutdown_tree_with_report().await;
+            let done = if self.is_root_confirmed() {
+                match self.shutdown_history().await {
+                    Ok(()) => report.as_ref().is_ok_and(TreeCleanupReport::is_clean),
+                    Err(error) => {
+                        match &mut report {
+                            Ok(report) => report.errors.push(("history".into(), error)),
+                            Err(report) => {
+                                report.push_str(&format!("; history cleanup failed: {error}"))
+                            }
+                        }
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            update.send_replace(Some(report));
+            if done {
+                return;
+            }
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
+        }
+    }
+
     pub async fn shutdown_subagents(self: &Arc<Self>) -> Result<(), SubagentError> {
         let has_manager = {
             let t = self.target.lock().unwrap_or_else(|p| p.into_inner());
@@ -685,7 +757,6 @@ impl Drop for ResidentHold {
 }
 
 pub struct SessionHandle {
-    residency: Mutex<ResidentHold>,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     event_rx: Mutex<Option<SessionEventReceiver>>,
     session_id: String,
@@ -952,7 +1023,6 @@ impl SessionHandle {
             )),
         );
         Self {
-            residency: Mutex::new(ResidentHold(None)),
             cmd_tx,
             event_rx: Mutex::new(Some(event_rx)),
             session_id,
@@ -1728,6 +1798,18 @@ impl SessionHandle {
         self.cleanup_coordinator.shutdown_tree_with_report().await
     }
 
+    /// Whether the root session has confirmed shutdown, independently of descendant cleanup.
+    pub fn is_root_shutdown_confirmed(&self) -> bool {
+        self.cleanup_coordinator.is_root_confirmed()
+    }
+
+    /// Retire the session and its history writer. The caller waits for a
+    /// bounded report, while cleanup retries until the writer can safely close.
+    pub async fn retire(&self) -> Result<TreeCleanupReport, String> {
+        self.hub.cancel_immediate_turn();
+        self.cleanup_coordinator.retire().await
+    }
+
     pub async fn shutdown_with_report(&self) -> Result<tools::ShutdownCleanupReport, String> {
         self.hub.cancel_immediate_turn();
         self.cleanup_coordinator.shutdown_with_report().await
@@ -2131,7 +2213,11 @@ impl SessionHandle {
     }
 
     pub fn hold_residency(&self, lease: protocol::ContentReservation) {
-        let mut residency = self.residency.lock().expect("residency");
+        let mut residency = self
+            .cleanup_coordinator
+            .residency
+            .lock()
+            .expect("residency");
         // A second attachment refers to the same real actor, not a new slot.
         // Never replace and prematurely release its original owner lease.
         if residency.0.is_none() {
@@ -2139,15 +2225,7 @@ impl SessionHandle {
         }
     }
     pub async fn shutdown_history(&self) -> Result<(), String> {
-        if let Some(chat) = &self.chat {
-            chat.shutdown_history()
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        if self.cleanup_coordinator.is_root_confirmed() {
-            self.residency.lock().expect("residency").0.take();
-        }
-        Ok(())
+        self.cleanup_coordinator.shutdown_history().await
     }
 
     pub fn prepare_native_assistant(

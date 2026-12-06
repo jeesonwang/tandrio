@@ -137,8 +137,7 @@ pub async fn run_headless_with_event_observer(
         }
     };
 
-    // Single unified post-order tree shutdown (descendants + /root local cleanup).
-    let tree_result = handle.shutdown_tree_with_report().await;
+    let tree_result = handle.retire().await;
 
     // Drain any buffered events (including child transitions emitted during shutdown)
     // and sync with final agent snapshots without duplicating already-emitted status lines.
@@ -165,7 +164,7 @@ pub async fn run_headless_with_event_observer(
     }
     drop(events);
     let mut exit_code = code;
-    let root_confirmed = match &tree_result {
+    match &tree_result {
         Ok(report) => {
             if !report.is_clean() {
                 write_tree_cleanup_diagnostics(stderr, report);
@@ -173,19 +172,9 @@ pub async fn run_headless_with_event_observer(
                     exit_code = 1;
                 }
             }
-            !report.unconfirmed_agent_paths.iter().any(|p| p == "/root")
         }
         Err(err) => {
             let _ = writeln!(stderr, "session shutdown failed: {err}");
-            if exit_code == 0 {
-                exit_code = 1;
-            }
-            false
-        }
-    };
-    if root_confirmed {
-        if let Err(err) = handle.shutdown_history().await {
-            let _ = writeln!(stderr, "history cleanup failed: {err}");
             if exit_code == 0 {
                 exit_code = 1;
             }
@@ -648,6 +637,124 @@ mod tests {
             scripted_call("c2", "bash", &bash),
             scripted_text("wrote"),
         ]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_retries_root_shutdown_failure_and_timeout_before_releasing_history() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        for timed_out in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("headless.jsonl");
+            let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+                .await
+                .unwrap();
+            let (sampler, _) = sampler::scripted_handle(vec![scripted_text("done")]);
+            let handle = shell::AgentHost::new_session_with_handles(
+                dir.path().to_path_buf(),
+                sampler,
+                chat,
+                Arc::new(crate::HeadlessPermission::new(true)),
+                test_wiring().with_subagents(false),
+            );
+            handle.set_receipt_timeout_for_test(Duration::from_millis(80));
+            let _retained_history = handle.fork_handle().unwrap();
+            let clear_failure = handle.shutdown_test_hold_clearer();
+            let release = Arc::new(Notify::new());
+            if !timed_out {
+                release.notify_one();
+            }
+            handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+                started: Arc::new(Notify::new()),
+                release: release.clone(),
+                fail_with: (!timed_out).then(|| "injected headless shutdown failure".into()),
+            }));
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+
+            let code = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_headless(
+                    handle,
+                    "go".into(),
+                    &mut stdout,
+                    &mut stderr,
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .expect("headless cleanup must have a bounded wait");
+            assert_eq!(code, 1);
+            assert!(!stderr.is_empty());
+            assert!(matches!(
+                chat::SessionWriteLease::acquire(&path),
+                Err(chat::ChatError::WriterActive)
+            ));
+            if timed_out {
+                release.notify_one();
+            } else {
+                clear_failure();
+            }
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while chat::SessionWriteLease::acquire(&path).is_err() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("headless cleanup must release the writer after root confirmation");
+            assert!(std::fs::read_to_string(path).unwrap().contains("done"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_retries_history_close_failure() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headless-close.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = sampler::scripted_handle(vec![scripted_text("done")]);
+        let handle = shell::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            sampler,
+            chat,
+            Arc::new(crate::HeadlessPermission::new(true)),
+            test_wiring(),
+        );
+        let _retained_history = handle.fork_handle().unwrap();
+        chat::persist_fault::fail_history_close_with_message_for(
+            path.clone(),
+            "injected close failure",
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = run_headless(
+            handle,
+            "go".into(),
+            &mut stdout,
+            &mut stderr,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(String::from_utf8(stderr)
+            .unwrap()
+            .contains("injected close failure"));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while chat::SessionWriteLease::acquire(&path).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("history flush and close should be retried after headless returns");
     }
 
     async fn ready_confirmed_write(handle: &shell::SessionHandle) {
