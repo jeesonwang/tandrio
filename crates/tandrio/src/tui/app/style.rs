@@ -20,11 +20,11 @@ pub(super) fn reset_bg() -> Color {
     }
 }
 
-pub(super) fn permission_label_style(
+pub(super) fn permission_mode_style(
     bypass: bool,
     accept_edits: bool,
     auto_approve: bool,
-) -> Style {
+) -> Option<Style> {
     let color = if bypass {
         FAILED
     } else if auto_approve {
@@ -32,9 +32,9 @@ pub(super) fn permission_label_style(
     } else if accept_edits {
         WRITING
     } else {
-        DIM
+        return None;
     };
-    Style::default().fg(rgb(color))
+    Some(Style::default().fg(rgb(color)))
 }
 
 pub(super) fn paint_toast(text: &str, kind: ToastKind) -> Line<'static> {

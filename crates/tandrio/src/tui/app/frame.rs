@@ -196,8 +196,7 @@ impl TuiView {
         };
         let permission_text =
             super::super::permission_label(self.bypass, self.accept_edits, self.auto_approve);
-        let permission_style =
-            permission_label_style(self.bypass, self.accept_edits, self.auto_approve);
+        let mode_style = permission_mode_style(self.bypass, self.accept_edits, self.auto_approve);
         let toast_line = self.prepare_toast_line(stack_width);
         let (cue_line, cue_button) = if cue_visible {
             self.prepare_follow_cue(screen.cue)
@@ -490,23 +489,23 @@ impl TuiView {
                     f.render_widget(Paragraph::new(queue_list_lines), queue_a);
                 }
                 if input_a.height > 0 {
-                    let border = if input_focused {
-                        rgb(BORDER_FOCUS)
-                    } else {
-                        rgb(BORDER)
-                    };
-                    let mut block = Block::default().border_style(Style::default().fg(border));
+                    let border_style = mode_style.unwrap_or_else(|| {
+                        let color = if input_focused { BORDER_FOCUS } else { BORDER };
+                        Style::default().fg(rgb(color))
+                    });
+                    let mut block = Block::default().border_style(border_style);
                     if input_a.height >= 2 {
                         block = block.borders(Borders::ALL).border_type(BorderType::Rounded);
                         let label_budget = (input_a.width as usize).saturating_sub(5);
                         if label_budget > 0 {
                             let label = truncate_ellipsis(permission_text, label_budget);
-                            let edge = Style::default().fg(border);
+                            let label_style =
+                                mode_style.unwrap_or_else(|| Style::default().fg(rgb(DIM)));
                             block = block.title_bottom(
                                 Line::from(vec![
-                                    Span::styled(" ", edge),
-                                    Span::styled(label, permission_style),
-                                    Span::styled(" ─", edge),
+                                    Span::styled(" ", border_style),
+                                    Span::styled(label, label_style),
+                                    Span::styled(" ─", border_style),
                                 ])
                                 .right_aligned(),
                             );

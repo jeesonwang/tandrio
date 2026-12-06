@@ -1498,42 +1498,34 @@ fn input_border_paints_permission_mode_colors() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_model("instruct_model");
 
-    v.set_permission_mode(true, false, false);
-    v.draw().unwrap();
-    let y = v.geometry.input_area.bottom() - 1;
-    assert!(buffer_row(&v, y).contains("always-approve"));
-    assert_eq!(fg_of_text(&v, y, "always-approve"), rgb(FAILED));
-    assert_eq!(
-        fg_of_text(&v, status_footer_row(&v), "instruct_model"),
-        rgb(ACCENT_PRIMARY)
-    );
-    assert!(!buffer_row(&v, footer_row(&v)).contains("always-approve"));
-
-    v.set_permission_mode(false, true, false);
-    v.draw().unwrap();
-    let y = v.geometry.input_area.bottom() - 1;
-    assert!(buffer_row(&v, y).contains("accept-edits"));
-    assert_eq!(fg_of_text(&v, y, "accept-edits"), rgb(WRITING));
-    assert_eq!(
-        fg_of_text(&v, status_footer_row(&v), "instruct_model"),
-        rgb(ACCENT_PRIMARY)
-    );
-
-    v.set_permission_mode(false, false, true);
-    v.draw().unwrap();
-    let y = v.geometry.input_area.bottom() - 1;
-    assert!(buffer_row(&v, y).contains("auto"));
-    assert_eq!(fg_of_text(&v, y, "auto"), rgb(RUNNING));
-
-    v.set_permission_mode(false, false, false);
-    v.draw().unwrap();
-    let y = v.geometry.input_area.bottom() - 1;
-    assert!(buffer_row(&v, y).contains("default"));
-    assert_eq!(fg_of_text(&v, y, "default"), rgb(DIM));
-    assert_eq!(
-        fg_of_text(&v, status_footer_row(&v), "instruct_model"),
-        rgb(ACCENT_PRIMARY)
-    );
+    for ((bypass, accept_edits, auto_approve), label, label_color, border_color) in [
+        ((false, true, false), "accept-edits", WRITING, WRITING),
+        ((false, false, true), "auto", RUNNING, RUNNING),
+        ((true, false, false), "always-approve", FAILED, FAILED),
+        ((false, false, false), "default", DIM, BORDER_FOCUS),
+    ] {
+        v.set_permission_mode(bypass, accept_edits, auto_approve);
+        v.draw().unwrap();
+        let input = v.geometry.input_area;
+        let bottom = input.bottom() - 1;
+        assert_eq!(fg_of_text(&v, bottom, label), rgb(label_color));
+        let buffer = v.test_backend().buffer();
+        assert_eq!(
+            buffer[(input.x, input.y)].fg,
+            rgb(border_color),
+            "top border in {label} mode"
+        );
+        assert_eq!(
+            buffer[(input.right() - 1, bottom)].fg,
+            rgb(border_color),
+            "bottom border in {label} mode"
+        );
+        assert_eq!(
+            fg_of_text(&v, status_footer_row(&v), "instruct_model"),
+            rgb(ACCENT_PRIMARY)
+        );
+        assert!(!buffer_row(&v, footer_row(&v)).contains(label));
+    }
 }
 
 #[test]
