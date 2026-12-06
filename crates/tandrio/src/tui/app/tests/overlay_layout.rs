@@ -278,6 +278,8 @@ fn lightweight_rename_card_keeps_cjk_text_and_cursor_visible_after_resize() {
         v.handle_crossterm(key_enter()),
         Some(InputEvent::Line(format!("/rename 新{initial}!")))
     );
+    assert!(v.overlay_open(OverlayKind::Rename));
+    v.handle_crossterm(key_code(KeyCode::Esc));
     assert!(!v.overlay_open(OverlayKind::Rename));
     assert_eq!(v.input_text(), "unfinished draft");
 }

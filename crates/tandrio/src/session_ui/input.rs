@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use crate::permission_ui::PermissionAsk;
 use crate::tui::{
     cycle_permission_mode, permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind,
@@ -57,11 +55,7 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast(
-                        "session operation in progress",
-                        Duration::from_secs(2),
-                        ToastKind::Danger,
-                    );
+                    session_operation_error(view, "session operation in progress");
                     return None;
                 }
                 self.handle_line(line, view).await
@@ -70,11 +64,7 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast(
-                        "session operation in progress",
-                        Duration::from_secs(2),
-                        ToastKind::Danger,
-                    );
+                    session_operation_error(view, "session operation in progress");
                     return None;
                 }
                 self.handle_submission(submission, view, false).await
@@ -112,11 +102,7 @@ impl SessionRuntime {
                     return None;
                 }
                 if self.delete_rx.is_some() {
-                    view.toast(
-                        "delete already in progress",
-                        Duration::from_secs(2),
-                        ToastKind::Danger,
-                    );
+                    session_operation_error(view, "delete already in progress");
                     return None;
                 }
                 if cancellable_busy(&self.queue, &self.compact_rx) {
@@ -144,11 +130,7 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast(
-                        "session operation in progress",
-                        Duration::from_secs(2),
-                        ToastKind::Danger,
-                    );
+                    session_operation_error(view, "session operation in progress");
                     return None;
                 }
                 if self.reload_rx.is_some() {
@@ -199,20 +181,12 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast(
-                        "session operation in progress",
-                        Duration::from_secs(2),
-                        ToastKind::Danger,
-                    );
+                    session_operation_error(view, "session operation in progress");
                     return None;
                 }
                 let current = self.handle.session_path();
                 if path == current {
-                    view.toast(
-                        "already on this session",
-                        Duration::from_secs(2),
-                        ToastKind::Info,
-                    );
+                    ephemeral_info(view, "already on this session", ToastKind::Info);
                     return None;
                 }
                 if path.parent() != current.parent() {
@@ -226,7 +200,7 @@ impl SessionRuntime {
                         } else {
                             "session already deleted"
                         };
-                        view.toast(notice, Duration::from_secs(2), ToastKind::Info);
+                        ephemeral_info(view, notice, ToastKind::Info);
                         match resume_picker_entries(&current) {
                             Ok(entries) => {
                                 let _ =
@@ -259,19 +233,11 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast(
-                        "session operation in progress",
-                        Duration::from_secs(2),
-                        ToastKind::Danger,
-                    );
+                    session_operation_error(view, "session operation in progress");
                     return None;
                 }
                 if path == self.handle.session_path() {
-                    view.toast(
-                        "already on this session",
-                        Duration::from_secs(2),
-                        ToastKind::Info,
-                    );
+                    ephemeral_info(view, "already on this session", ToastKind::Info);
                     return None;
                 }
                 if self.reload_rx.is_some() {
@@ -358,7 +324,7 @@ impl SessionRuntime {
                 if let Ok(Some(text)) = self.handle.queue_take(prompt_id).await {
                     view.set_input(&text);
                     if had_draft {
-                        view.toast("replaced draft", Duration::from_secs(2), ToastKind::Info);
+                        ephemeral_info(view, "replaced draft", ToastKind::Info);
                     }
                 }
                 None
@@ -417,11 +383,7 @@ impl SessionRuntime {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
-                    view.toast(
-                        "session operation in progress",
-                        Duration::from_secs(2),
-                        ToastKind::Danger,
-                    );
+                    session_operation_error(view, "session operation in progress");
                     return None;
                 }
                 let submission = view.take_input_submission()?;
@@ -568,11 +530,7 @@ impl SessionRuntime {
                     return None;
                 }
                 if self.rewind_rx.is_some() {
-                    view.toast(
-                        "rewind cannot be stopped",
-                        Duration::from_secs(2),
-                        ToastKind::Danger,
-                    );
+                    session_operation_error(view, "rewind cannot be stopped");
                     abort_queued_edit(&self.handle, view, queue_edit_aborted, &edit_stash);
                     return None;
                 }

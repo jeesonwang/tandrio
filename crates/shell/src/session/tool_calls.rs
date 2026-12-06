@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use protocol::{
-    repaired_tool_arguments, ConversationItem, ImageRef, InvocationOutcome, InvocationPhase,
-    ToolCall, ToolResultItem, WaitingUserControl,
+    repaired_tool_arguments, unpack_responses_tool_id, ApiBackend, ConversationItem, ImageRef,
+    InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem, WaitingUserControl,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -1252,6 +1253,40 @@ fn streamed_call_matches(early: &ToolCall, final_call: &ToolCall) -> bool {
                 .is_ok_and(|args| parse_tool_arguments(&early.arguments) == Ok(args)))
 }
 
+fn responses_stream_aliases<'a>(
+    streamed: impl Iterator<Item = &'a ToolCall>,
+    final_calls: &[ToolCall],
+) -> HashMap<String, String> {
+    fn unique_by_wire_id<'a>(
+        calls: impl Iterator<Item = &'a ToolCall>,
+    ) -> HashMap<&'a str, Option<&'a ToolCall>> {
+        let mut unique = HashMap::new();
+        for call in calls {
+            let wire_id = unpack_responses_tool_id(&call.id).call_id;
+            if !wire_id.is_empty() {
+                unique
+                    .entry(wire_id)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(call));
+            }
+        }
+        unique
+    }
+
+    // The fc_ item ID is replay metadata. Pair differing encodings only
+    // when the wire call ID and the executed request identify a single call.
+    let streamed = unique_by_wire_id(streamed);
+    unique_by_wire_id(final_calls.iter())
+        .into_iter()
+        .filter_map(|(wire_id, final_call)| {
+            let final_call = final_call?;
+            let early = streamed.get(wire_id).copied().flatten()?;
+            (early.id != final_call.id && streamed_call_matches(early, final_call))
+                .then(|| (final_call.id.clone(), early.id.clone()))
+        })
+        .collect()
+}
+
 struct EarlyDispatched {
     call: ToolCall,
     state: EarlyState,
@@ -1434,12 +1469,37 @@ pub struct StreamToolDispatcher {
     tools: tools::ToolSnapshot,
     hold_remaining: bool,
     pushed_ids: std::collections::HashSet<String>,
-    prepared_ids: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    prepared_calls: Arc<std::sync::Mutex<HashMap<String, PreparedStreamCall>>>,
     early_tx: Option<mpsc::UnboundedSender<ToolCall>>,
     worker_handle: Option<JoinHandle<Vec<EarlyDispatched>>>,
     done_tx: mpsc::UnboundedSender<Completion>,
     done_rx: Option<mpsc::UnboundedReceiver<Completion>>,
     running_handles: RunningHandles,
+}
+
+#[derive(Clone)]
+struct PreparedStreamCall {
+    display_id: String,
+    name: String,
+}
+
+impl PreparedStreamCall {
+    fn discarded(&self, events: &super::SessionEventSender, outcome: InvocationOutcome) {
+        let preview = if outcome == InvocationOutcome::Cancelled {
+            "cancelled"
+        } else {
+            "not selected by the final model response"
+        };
+        let _ = events.send(SessionEvent::tool_finished(
+            self.display_id.clone(),
+            self.name.clone(),
+            outcome,
+            "",
+            preview,
+            false,
+            None,
+        ));
+    }
 }
 
 impl StreamToolDispatcher {
@@ -1458,7 +1518,7 @@ impl StreamToolDispatcher {
         let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
         let (early_tx, mut early_rx) = mpsc::unbounded_channel::<ToolCall>();
         let (done_tx, done_rx) = mpsc::unbounded_channel::<Completion>();
-        let prepared_ids = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let prepared_calls = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let running_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let worker_ctx = ctx.clone();
@@ -1468,7 +1528,7 @@ impl StreamToolDispatcher {
         let worker_rejection = batch_rejection.clone();
         let worker_tools = tools.clone();
         let worker_done_tx = done_tx.clone();
-        let worker_prepared = Arc::clone(&prepared_ids);
+        let worker_prepared = Arc::clone(&prepared_calls);
         let worker_handles = Arc::clone(&running_handles);
 
         let worker_handle = tokio::spawn(async move {
@@ -1583,7 +1643,7 @@ impl StreamToolDispatcher {
                             &worker_tools,
                             &worker_done_tx,
                             &worker_handles,
-                            CompletionTarget::Streamed(call.id.clone()),
+                            CompletionTarget::Streamed(display_id),
                             prepared,
                         );
                         dispatched.push(EarlyDispatched {
@@ -1611,7 +1671,7 @@ impl StreamToolDispatcher {
             tools: tools.clone(),
             hold_remaining: false,
             pushed_ids: std::collections::HashSet::new(),
-            prepared_ids,
+            prepared_calls,
             early_tx: Some(early_tx),
             worker_handle: Some(worker_handle),
             done_tx,
@@ -1642,20 +1702,34 @@ impl StreamToolDispatcher {
     }
 
     pub fn was_prepared(&self, call_id: &str) -> bool {
-        self.prepared_ids
+        self.prepared_calls
             .lock()
             .map(|map| map.contains_key(call_id))
             .unwrap_or(false)
     }
 
     pub fn prepared_call_ids(&self) -> std::collections::HashMap<String, String> {
-        self.prepared_ids
+        self.prepared_calls
             .lock()
-            .map(|map| map.clone())
+            .map(|map| {
+                map.iter()
+                    .map(|(id, call)| (id.clone(), call.display_id.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
-    pub async fn abort_discard(mut self) -> std::collections::HashMap<String, String> {
+    pub async fn abort_discard(self) -> HashMap<String, String> {
+        self.abort_except(&[]).await
+    }
+
+    /// Truncated calls in the final response get their terminal event when
+    /// that response is handled. Every other preview ends here.
+    pub(crate) async fn abort_truncated(self, final_calls: &[ToolCall]) -> HashMap<String, String> {
+        self.abort_except(final_calls).await
+    }
+
+    async fn abort_except(mut self, final_calls: &[ToolCall]) -> HashMap<String, String> {
         self.batch_cancel.cancel();
         drop(self.early_tx.take());
         if let Some(handle) = self.worker_handle.take() {
@@ -1670,7 +1744,22 @@ impl StreamToolDispatcher {
                 }
             }
         }
-        self.prepared_call_ids()
+        let prepared = self
+            .prepared_calls
+            .lock()
+            .map(|mut calls| std::mem::take(&mut *calls))
+            .unwrap_or_default();
+        let final_ids: std::collections::HashSet<_> =
+            final_calls.iter().map(|call| call.id.as_str()).collect();
+        prepared
+            .into_iter()
+            .map(|(id, call)| {
+                if !final_ids.contains(id.as_str()) {
+                    call.discarded(&self.ctx.events, InvocationOutcome::Cancelled);
+                }
+                (id, call.display_id)
+            })
+            .collect()
     }
 
     pub async fn finish_batch(self, final_calls: Vec<ToolCall>) -> ToolBatch {
@@ -1710,30 +1799,19 @@ impl StreamToolDispatcher {
             early_map.insert(slot.call.id.clone(), slot);
         }
 
-        let final_ids: std::collections::HashSet<&str> =
-            final_calls.iter().map(|c| c.id.as_str()).collect();
-        for (id, slot) in &mut early_map {
-            if !final_ids.contains(id.as_str()) {
-                if let EarlyState::Running {
-                    handle,
-                    ref mut lock_releaser,
-                    ..
-                } = &mut slot.state
-                {
-                    handle.abort();
-                    if let Some(releaser) = lock_releaser.take() {
-                        releaser.release_if_active();
-                    }
-                }
-            }
-        }
-
+        let aliases = if !self.ctx.events.is_reliable()
+            && self.ctx.provider_scope.backend == ApiBackend::Responses
+        {
+            responses_stream_aliases(early_map.values().map(|slot| &slot.call), &final_calls)
+        } else {
+            HashMap::new()
+        };
         // The provider can reuse an ID within a batch. Identical streamed and
         // final arguments identify a slot only when one raw call matches them.
         let mut matched_slots = std::collections::HashMap::new();
         for (raw, call) in final_calls.iter().enumerate() {
             if early_map
-                .get(&call.id)
+                .get(aliases.get(&call.id).unwrap_or(&call.id))
                 .is_some_and(|early| streamed_call_matches(&early.call, call))
             {
                 matched_slots
@@ -1747,17 +1825,26 @@ impl StreamToolDispatcher {
             selected_call_matches: bool,
             call: ToolCall,
             early_state: Option<EarlyState>,
+            early_display_id: Option<String>,
         }
 
+        let mut unused_prepared = self
+            .prepared_calls
+            .lock()
+            .map(|calls| calls.clone())
+            .unwrap_or_default();
         let mut reconciled = Vec::with_capacity(final_calls.len());
         for (raw, call) in final_calls.into_iter().enumerate() {
             if batch.is_some_and(|b| !b.entries[raw].selected) {
                 continue;
             }
-            if let Some(early) = early_map.remove(&call.id) {
+            if let Some(mut early) = early_map.remove(aliases.get(&call.id).unwrap_or(&call.id)) {
+                let early_display_id = unused_prepared
+                    .remove(&early.call.id)
+                    .map(|call| call.display_id);
                 let final_args = repaired_tool_arguments(&call.arguments)
                     .unwrap_or_else(|| call.arguments.clone());
-                if final_args != early.call.arguments {
+                if final_args != early.call.arguments && !aliases.contains_key(&call.id) {
                     let _ = self.ctx.events.send(SessionEvent::Notice {
                         text: format!(
                             "Tool call \"{}\" (id: {}) argument mismatch between stream and final response; keeping streamed version",
@@ -1766,15 +1853,18 @@ impl StreamToolDispatcher {
                     });
                 }
                 let selected_call_matches = matched_slots.get(&call.id) == Some(&Some(raw));
+                early.call.id = call.id;
                 reconciled.push(ReconciledItem {
                     raw,
                     selected_call_matches,
                     call: early.call,
                     early_state: Some(early.state),
+                    early_display_id,
                 });
             } else {
                 let repaired = repaired_tool_arguments(&call.arguments)
                     .unwrap_or_else(|| call.arguments.clone());
+                let early_display_id = unused_prepared.remove(&call.id).map(|call| call.display_id);
                 reconciled.push(ReconciledItem {
                     raw,
                     selected_call_matches: true,
@@ -1784,18 +1874,41 @@ impl StreamToolDispatcher {
                         arguments: repaired,
                     },
                     early_state: None,
+                    early_display_id,
                 });
             }
         }
 
+        for early in early_map.into_values() {
+            if let EarlyState::Running {
+                handle,
+                lock_releaser,
+                ..
+            } = early.state
+            {
+                handle.abort();
+                if let Some(releaser) = lock_releaser {
+                    releaser.release_if_active();
+                }
+            }
+        }
+        for call in unused_prepared.into_values() {
+            call.discarded(&self.ctx.events, InvocationOutcome::Skipped);
+        }
+
         let mut slots = Vec::with_capacity(reconciled.len());
         for item in &reconciled {
-            let display_id = match ensure_prepared(
-                &self.ctx,
-                &item.call,
-                &self.tools,
-                &self.reviewed,
-                &self.prepared_ids,
+            let display_id = match item.early_display_id.clone().map_or_else(
+                || {
+                    ensure_prepared(
+                        &self.ctx,
+                        &item.call,
+                        &self.tools,
+                        &self.reviewed,
+                        &self.prepared_calls,
+                    )
+                },
+                Ok,
             ) {
                 Ok(id) => id,
                 Err(message) => {
@@ -1807,6 +1920,12 @@ impl StreamToolDispatcher {
                     });
                 }
             };
+            if aliases.contains_key(&item.call.id) && display_id != item.call.id {
+                let _ = self.ctx.events.send(SessionEvent::ToolCallReconciled {
+                    call_id: display_id.clone(),
+                    provider_call_id: item.call.id.clone(),
+                });
+            }
             let binding = batch.map(|batch| {
                 let entry = &batch.entries[item.raw];
                 chat::ToolResultBinding {
@@ -2076,30 +2195,39 @@ fn ensure_prepared(
     call: &ToolCall,
     tools: &tools::ToolSnapshot,
     reviewed: &tools::ReviewedDeclarations,
-    prepared_ids: &std::sync::Mutex<std::collections::HashMap<String, String>>,
+    prepared_calls: &std::sync::Mutex<HashMap<String, PreparedStreamCall>>,
 ) -> Result<String, &'static str> {
-    let existing = prepared_ids
+    let existing = prepared_calls
         .lock()
         .ok()
-        .and_then(|map| map.get(&call.id).cloned());
+        .and_then(|map| map.get(&call.id).map(|call| call.display_id.clone()));
     if let Some(display_id) = existing {
         return Ok(display_id);
     }
     let Ok(display_id) = ctx.events.alloc_tool_display_id(&call.id) else {
         return Err("tool display identity allocation failed");
     };
-    let inserted = prepared_ids
+    let inserted = prepared_calls
         .lock()
         .map(|mut map| {
             if let Some(prev) = map.get(&call.id) {
-                (false, prev.clone())
+                (false, prev.display_id.clone())
             } else {
-                map.insert(call.id.clone(), display_id.clone());
+                map.insert(
+                    call.id.clone(),
+                    PreparedStreamCall {
+                        display_id: display_id.clone(),
+                        name: call.name.clone(),
+                    },
+                );
                 (true, display_id.clone())
             }
         })
         .unwrap_or_else(|_| (true, display_id.clone()));
     if inserted.0 && !emit_prepared(ctx, call, tools, reviewed, &inserted.1) {
+        if let Ok(mut map) = prepared_calls.lock() {
+            map.remove(&call.id);
+        }
         return Err("content budget exceeded");
     }
     Ok(inserted.1)
@@ -2686,7 +2814,7 @@ impl Coordinator<'_> {
         let index = match completion.target {
             CompletionTarget::Final(index) => index,
             CompletionTarget::Streamed(id) => {
-                let Some(index) = self.slots.iter().position(|s| s.id == id) else {
+                let Some(index) = self.slots.iter().position(|s| s.display_id == id) else {
                     return;
                 };
                 index
@@ -7442,6 +7570,41 @@ pub(super) mod tests {
         let results = tool_results(&chat.items().await.unwrap());
         assert_eq!(results.len(), 2);
         assert!(results[0].contains("world"));
+    }
+
+    #[test]
+    fn responses_stream_aliases_require_an_unambiguous_matching_call() {
+        use super::responses_stream_aliases;
+
+        let early = tool_call("read", "read_file", r#"{"target_file":"first.txt"}"#);
+        let same = ToolCall {
+            id: "read|fc_first".into(),
+            ..early.clone()
+        };
+        let ambiguous = ToolCall {
+            id: "read|fc_second".into(),
+            ..early.clone()
+        };
+        let changed = tool_call(
+            "read|fc_first",
+            "read_file",
+            r#"{"target_file":"second.txt"}"#,
+        );
+        let unrelated = ToolCall {
+            id: "other|fc_first".into(),
+            ..early.clone()
+        };
+
+        assert!(
+            responses_stream_aliases([&early].into_iter(), &[same.clone(), ambiguous.clone()])
+                .is_empty()
+        );
+        assert!(responses_stream_aliases(
+            [&early, &ambiguous].into_iter(),
+            std::slice::from_ref(&same),
+        )
+        .is_empty());
+        assert!(responses_stream_aliases([&early].into_iter(), &[changed, unrelated]).is_empty());
     }
 
     #[tokio::test]

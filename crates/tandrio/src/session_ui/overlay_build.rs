@@ -1120,7 +1120,7 @@ pub(crate) async fn handle_rename_command(
     view: &mut dyn SessionView,
 ) {
     if reset {
-        persist_session_meta(
+        if persist_session_meta(
             handle,
             SessionMetaItem {
                 title: None,
@@ -1129,8 +1129,10 @@ pub(crate) async fn handle_rename_command(
             "title reset",
             view,
         )
-        .await;
-        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
+        .await
+        {
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
+        }
         return;
     }
     let Some(title) = title.filter(|title| !title.is_empty()) else {
@@ -1152,7 +1154,7 @@ pub(crate) async fn handle_rename_command(
         .chars()
         .take(chat::SESSION_PREVIEW_TITLE_CHARS)
         .collect();
-    persist_session_meta(
+    if persist_session_meta(
         handle,
         SessionMetaItem {
             title: Some(title),
@@ -1161,8 +1163,10 @@ pub(crate) async fn handle_rename_command(
         "renamed",
         view,
     )
-    .await;
-    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
+    .await
+    {
+        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
+    }
 }
 
 pub(crate) fn handle_queue_command(queue: &PromptQueueView, view: &mut dyn SessionView) {
@@ -1189,10 +1193,16 @@ pub(crate) async fn persist_session_meta(
     meta: SessionMetaItem,
     toast: &str,
     view: &mut dyn SessionView,
-) {
+) -> bool {
     match handle.push_item(ConversationItem::SessionMeta(meta)).await {
-        Ok(()) => ephemeral_info(view, toast, ToastKind::Info),
-        Err(err) => session_operation_error(view, &format!("rename failed: {err}")),
+        Ok(()) => {
+            ephemeral_info(view, toast, ToastKind::Info);
+            true
+        }
+        Err(err) => {
+            session_operation_error(view, &format!("rename failed: {err}"));
+            false
+        }
     }
 }
 
@@ -1214,7 +1224,12 @@ pub(crate) fn show_help(view: &mut dyn SessionView, session_id: &str) {
 
 pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindReport) {
     if report.message == "rewound" {
-        ephemeral_info(view, "rewound", ToastKind::Info);
+        let notice = if report.had_images {
+            "rewound · reattach images"
+        } else {
+            "rewound"
+        };
+        ephemeral_info(view, notice, ToastKind::Info);
     } else if !report.message.is_empty() {
         session_operation_error(view, &report.message);
     }

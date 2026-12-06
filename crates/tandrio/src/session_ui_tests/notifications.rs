@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::Submission;
 
 fn assert_notice<V: SessionView>(
     view: &RecordingView<V>,
@@ -336,6 +337,15 @@ async fn transient_rewind_completions_use_the_view_channel() {
                 "rewound",
                 ToastKind::Info,
             ),
+            (
+                Some(RewindReport {
+                    message: "rewound".into(),
+                    had_images: true,
+                    ..Default::default()
+                }),
+                "rewound · reattach images",
+                ToastKind::Info,
+            ),
             (None, "rewind failed", ToastKind::Danger),
         ] {
             assert_loop_notices(
@@ -348,6 +358,166 @@ async fn transient_rewind_completions_use_the_view_channel() {
             )
             .await;
         }
+    }
+}
+
+#[tokio::test]
+async fn audit_fixes_rename_failure_keeps_the_exact_editable_draft() {
+    let mut rt = test_runtime();
+    let mut view = TuiView::headless_for_test(42, 12);
+    view.set_input("unfinished composer draft");
+    view.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+        initial: String::new(),
+    }));
+    view.handle_terminal(crossterm::event::Event::Paste("Retry-title-👩‍💻".into()));
+    let event = view
+        .handle_terminal(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ))
+        .expect("rename submission");
+    assert_eq!(event, InputEvent::Line("/rename Retry-title-👩‍💻".into()));
+    assert!(
+        view.overlay_open(OverlayKind::Rename),
+        "submission waits for its save acknowledgement"
+    );
+    rt.dispatch_input(event, &mut view).await;
+    assert!(
+        view.overlay_open(OverlayKind::Rename),
+        "write failure preserves the editor"
+    );
+    assert_eq!(view.input_text(), "unfinished composer draft");
+    view.draw().unwrap();
+    let buffer = view.test_backend().buffer();
+    let screen = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        screen.contains("Retry-title-") && screen.contains("rename failed:"),
+        "{screen}"
+    );
+    view.handle_terminal(crossterm::event::Event::Key(
+        crossterm::event::KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
+    ));
+    assert_eq!(
+        view.handle_terminal(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        )),
+        Some(InputEvent::Line("/rename Retry-title-👩‍💻!".into()))
+    );
+    view.handle_terminal(crossterm::event::Event::Key(
+        crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    ));
+    assert!(!view.overlay_open(OverlayKind::Rename));
+}
+
+#[tokio::test]
+async fn audit_fixes_rename_success_closes_after_the_save_acknowledgement() {
+    let (handle, cwd) =
+        spawn_scripted(Vec::new(), Arc::new(AtomicPermission::deny_by_default())).await;
+    let mut rt = test_runtime();
+    rt.handle = handle;
+    let mut view = TuiView::headless_for_test(52, 18);
+    view.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+        initial: "Saved title".into(),
+    }));
+    let event = view
+        .handle_terminal(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ))
+        .unwrap();
+    assert!(view.overlay_open(OverlayKind::Rename));
+    rt.dispatch_input(event, &mut view).await;
+    assert!(!view.overlay_open(OverlayKind::Rename));
+    assert_eq!(
+        last_session_meta(&cwd.join("session.jsonl"))
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Saved title")
+    );
+    rt.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn audit_fixes_pending_session_rejections_preserve_text_and_state() {
+    for hosted in [false, true] {
+        for input in [
+            InputEvent::Line("/new".into()),
+            InputEvent::ComposerSubmit(Submission {
+                text: "queued text".into(),
+                command_text: "queued text".into(),
+                image_spans: Vec::new(),
+            }),
+            InputEvent::ResumeSession(PathBuf::from("/tmp/other.jsonl")),
+            InputEvent::DeleteListedSession(PathBuf::from("/tmp/other.jsonl")),
+            InputEvent::ForkConfirm {
+                worktree: false,
+                title: None,
+            },
+            InputEvent::SteerSubmit,
+            InputEvent::DeleteConfirm,
+        ] {
+            let deletion = matches!(input, InputEvent::DeleteConfirm);
+            let mut rt = test_runtime();
+            let (_tx, rx) = oneshot::channel();
+            rt.delete_rx = Some(rx);
+            let mut view = RecordingView::new();
+            view.hosted = hosted;
+            rt.dispatch_input(input, &mut view).await;
+            assert_notice(
+                &view,
+                hosted,
+                if deletion {
+                    "delete already in progress"
+                } else {
+                    "session operation in progress"
+                },
+                ToastKind::Danger,
+            );
+            assert!(matches!(
+                rt.delete_rx.as_mut().unwrap().try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(rt.replace_phase.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn audit_fixes_redundant_session_selections_and_rewind_cancel_keep_text() {
+    for hosted in [false, true] {
+        for input in [
+            InputEvent::ResumeSession(PathBuf::from("/tmp/dummy.jsonl")),
+            InputEvent::DeleteListedSession(PathBuf::from("/tmp/dummy.jsonl")),
+        ] {
+            let mut rt = test_runtime();
+            let mut view = RecordingView::new();
+            view.hosted = hosted;
+            rt.dispatch_input(input, &mut view).await;
+            assert_notice(&view, hosted, "already on this session", ToastKind::Info);
+            assert!(rt.replace_phase.is_none());
+        }
+        let mut rt = test_runtime();
+        let (_tx, rx) = oneshot::channel();
+        rt.rewind_rx = Some(rx);
+        let mut view = RecordingView::new();
+        view.hosted = hosted;
+        rt.dispatch_input(
+            InputEvent::CtrlC {
+                queue_edit_aborted: false,
+                editing_prompt_id: None,
+                edit_stash: None,
+            },
+            &mut view,
+        )
+        .await;
+        assert_notice(&view, hosted, "rewind cannot be stopped", ToastKind::Danger);
+        assert!(rt.rewind_rx.is_some());
     }
 }
 

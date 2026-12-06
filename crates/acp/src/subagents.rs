@@ -2589,6 +2589,10 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
         } => B::fields(&(call_id, name, text), limit)
             .saturating_add(bytes.len().div_ceil(3).saturating_mul(4).saturating_mul(2)),
         SessionEvent::ToolPhaseChanged { call_id, .. } => B::fields(call_id, limit),
+        SessionEvent::ToolCallReconciled {
+            call_id,
+            provider_call_id,
+        } => B::fields(&(call_id, provider_call_id), limit),
         SessionEvent::TodosUpdated {
             items, prompt_text, ..
         } => items

@@ -643,8 +643,10 @@ impl OverlayHost {
         }
         if self.rename.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
-            let close = !blocked && matches!(key.code, KeyCode::Esc | KeyCode::Enter);
             let event = rename::handle_key(self.rename.as_mut().unwrap(), key, ctx);
+            let close = !blocked
+                && (matches!(key.code, KeyCode::Esc)
+                    || (matches!(key.code, KeyCode::Enter) && event.is_none()));
             if close {
                 self.rename = None;
             }

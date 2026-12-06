@@ -702,6 +702,7 @@ impl V2Events {
             | SessionEvent::ForkBarrier { .. }
             | SessionEvent::OutputBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
+            | SessionEvent::ToolCallReconciled { .. }
             | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }

@@ -51,6 +51,144 @@ use tokio::time::{sleep, timeout};
 
 #[path = "session_ui_tests/notifications.rs"]
 mod notifications;
+#[path = "session_ui_tests/tool_lifecycle.rs"]
+mod tool_lifecycle;
+
+#[tokio::test]
+async fn responses_read_and_search_finish_on_their_original_tui_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fixture.txt"), "one needle\n").unwrap();
+    let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let read = tool_call("read", "read_file", r#"{"target_file":"fixture.txt"}"#);
+    let search = tool_call(
+        "search|fc_search",
+        "grep",
+        r#"{"pattern":"needle","path":"fixture.txt"}"#,
+    );
+    // Responses can report the fc_ item ID on only one of the two packets.
+    let final_calls = vec![
+        ToolCall {
+            id: "read|fc_read".into(),
+            ..read.clone()
+        },
+        ToolCall {
+            id: "search".into(),
+            ..search.clone()
+        },
+    ];
+    let release = Arc::new(Notify::new());
+    let (sampler, _) = scripted_handle(vec![
+        ScriptedResponse::PrefixGated {
+            prefix: vec![read, search]
+                .into_iter()
+                .enumerate()
+                .map(|(index, call)| SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: index as u32,
+                    call,
+                })
+                .collect(),
+            started: Arc::new(Notify::new()),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", final_calls.clone()),
+            }],
+        },
+        completed_text("Done."),
+    ]);
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().to_path_buf(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        SessionWiring::new(ProviderScope::new(ApiBackend::Responses, "test", "gpt-5")),
+    );
+    let mut events = handle.subscribe().unwrap();
+    let mut view = TuiView::headless_for_test(80, 24);
+    view.begin_turn();
+    let _turn = handle
+        .submit_prompt("Read and search the test file".into())
+        .unwrap();
+    let (started, finished, aliases) = timeout(Duration::from_secs(5), async {
+        let mut started = Vec::new();
+        let mut finished = Vec::new();
+        let mut aliases = Vec::new();
+        while let Some(event) = events.recv().await {
+            view.apply_event(&event);
+            match event {
+                SessionEvent::ToolStarted { call_id, .. } => {
+                    started.push(call_id);
+                    if started.len() == 2 {
+                        view.draw().unwrap();
+                        assert!(view.test_backend().to_string().contains("2 running"));
+                        release.notify_one();
+                    }
+                }
+                SessionEvent::ToolFinished {
+                    call_id, outcome, ..
+                } => finished.push((call_id, outcome)),
+                SessionEvent::ToolCallReconciled {
+                    call_id,
+                    provider_call_id,
+                } => {
+                    aliases.push((call_id, provider_call_id));
+                }
+                SessionEvent::TurnEnded { outcome, .. } => {
+                    assert!(
+                        matches!(outcome, TurnOutcome::Completed { .. }),
+                        "{outcome:?}"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (started, finished, aliases)
+    })
+    .await
+    .expect("both read-only tools and the next sample should complete");
+    view.draw().unwrap();
+    let screen = view.test_backend().to_string();
+    let persisted: Vec<_> = handle
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    handle.shutdown().await.unwrap();
+
+    assert!(!screen.contains("running"), "{screen}");
+    assert!(
+        screen.contains("Searched 1 pattern") && screen.contains("Read 1 file"),
+        "{screen}"
+    );
+    assert_eq!(started.len(), 2, "each tool executes once");
+    assert_eq!(finished.len(), 2);
+    assert_eq!(
+        aliases,
+        [
+            ("read".to_owned(), "read|fc_read".to_owned()),
+            ("search|fc_search".to_owned(), "search".to_owned())
+        ],
+    );
+    assert!(
+        finished.iter().all(|(id, outcome)| {
+            started.contains(id) && *outcome == protocol::InvocationOutcome::Succeeded
+        }),
+        "{started:?} {finished:?}"
+    );
+    assert_eq!(
+        persisted,
+        [final_calls[0].id.clone(), final_calls[1].id.clone()]
+    );
+}
 
 fn test_sampler_config() -> SamplerConfig {
     SamplerConfig {
@@ -1692,7 +1830,7 @@ async fn queue_null_view_prints_preview_fifo() {
 }
 
 #[tokio::test]
-async fn queue_take_replaces_draft_and_toasts() {
+async fn queue_take_replaces_draft_and_reports_plain_text() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (handle, _) = spawn_scripted(
@@ -1712,7 +1850,7 @@ async fn queue_take_replaces_draft_and_toasts() {
     )
     .await;
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
-    let (ui, input_tx, _, toasts, queue, input_text) = spawn_recording_ui_tracked(
+    let (ui, input_tx, systems, _, queue, input_text) = spawn_recording_ui_tracked(
         handle,
         factory,
         Some("running".into()),
@@ -1733,7 +1871,7 @@ async fn queue_take_replaces_draft_and_toasts() {
     let prompt_id = queue.lock().expect("queue").queued[0].prompt_id.clone();
 
     input_tx.send(InputEvent::QueueTake(prompt_id)).unwrap();
-    wait_for_recorded(&toasts, "replaced draft").await;
+    wait_for_recorded(&systems, "replaced draft").await;
     timeout(Duration::from_secs(2), async {
         loop {
             if input_text.lock().expect("input_text").as_deref() == Some("first-queued") {
@@ -3054,7 +3192,7 @@ async fn ctrl_c_keep_queue_rewind_intercept_aborts_edit() {
         .await;
     assert!(code.is_none());
     assert!(view
-        .toasts
+        .systems
         .lock()
         .unwrap()
         .iter()
@@ -4466,7 +4604,7 @@ async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let mut view = RecordingView::new();
     let pickers = view.session_pickers.clone();
-    let toasts = view.toasts.clone();
+    let systems = view.systems.clone();
     let ui = tokio::spawn(async move {
         run_session_loop_with_factory(
             handle,
@@ -4508,11 +4646,11 @@ async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
     assert!(keep.exists(), "unrelated session must stay");
     assert_eq!(last.len(), 1);
     assert_eq!(last[0].path, keep);
-    assert!(toasts
+    assert!(systems
         .lock()
-        .expect("toasts")
+        .expect("systems")
         .iter()
-        .any(|toast| toast == "session deleted"));
+        .any(|line| line == "session deleted"));
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     let code = timeout(Duration::from_secs(2), ui)
         .await
@@ -5878,9 +6016,7 @@ async fn rewind_had_images_restores_text_only_notice() {
             let text = input_text.lock().expect("input_text").clone();
             let lines = systems.lock().expect("systems").clone();
             if text.as_deref() == Some("[Image: a.png] look")
-                && lines
-                    .iter()
-                    .any(|line| line == "rewind restored text only; reattach images")
+                && lines.iter().any(|line| line == "rewound · reattach images")
             {
                 break;
             }
@@ -5893,7 +6029,7 @@ async fn rewind_had_images_restores_text_only_notice() {
     assert_eq!(
         lines
             .iter()
-            .filter(|line| line.as_str() == "rewind restored text only; reattach images")
+            .filter(|line| line.as_str() == "rewound · reattach images")
             .count(),
         1
     );
@@ -6055,7 +6191,7 @@ async fn busy_delete_then_exit_still_deletes() {
     let handle =
         spawn_latched_counted_handle(open_rx, delete_count.clone(), shutdown_count.clone());
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
-    let (ui, input_tx, _systems, toasts, _overlay) =
+    let (ui, input_tx, systems, _toasts, _overlay) =
         spawn_recording_ui(handle, factory, Some("hi".into())).await;
 
     sleep(Duration::from_millis(50)).await;
@@ -6064,9 +6200,9 @@ async fn busy_delete_then_exit_still_deletes() {
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     sleep(Duration::from_millis(50)).await;
     assert!(
-        toasts
+        systems
             .lock()
-            .expect("toasts")
+            .expect("systems")
             .iter()
             .any(|text| text == "session operation in progress"),
         "/exit after delete confirm must be rejected"
@@ -6092,7 +6228,7 @@ async fn delete_in_progress_rejects_new() {
     let handle = spawn_gated_delete_handle(open_rx, delete_count.clone(), shutdown_count.clone());
     let calls = Arc::new(AtomicUsize::new(0));
     let factory = hanging_factory(calls.clone());
-    let (ui, input_tx, _systems, toasts, _overlay) =
+    let (ui, input_tx, systems, _toasts, _overlay) =
         spawn_recording_ui(handle, factory, None).await;
 
     input_tx.send(InputEvent::Line("/delete".into())).unwrap();
@@ -6108,9 +6244,9 @@ async fn delete_in_progress_rejects_new() {
     sleep(Duration::from_millis(50)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(
-        toasts
+        systems
             .lock()
-            .expect("toasts")
+            .expect("systems")
             .iter()
             .any(|text| text == "session operation in progress"),
         "/new during delete must be rejected"
@@ -7341,6 +7477,7 @@ async fn ctrl_c_during_rewind_toasts_and_does_not_cancel() {
     let (permission, asks_rx) = InteractivePermission::pair();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let mut view = RecordingView::new();
+    view.hosted = true;
     let toasts = view.toasts.clone();
     let ui = tokio::spawn(async move {
         run_session_loop_with_factory(
@@ -8515,6 +8652,11 @@ async fn resources_reload_notifications_follow_the_view_output_channel() {
                 "cannot reload resources",
                 ToastKind::Danger,
             ),
+            (
+                Some(Ok("Reloaded: AGENTS.md (1) (partial errors: SKILL.md permission denied)".into())),
+                "Reload partially failed: Reloaded: AGENTS.md (1) (partial errors: SKILL.md permission denied)",
+                ToastKind::Danger,
+            ),
             (None, "reload failed", ToastKind::Danger),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -8547,13 +8689,7 @@ async fn resources_reload_notifications_follow_the_view_output_channel() {
             input_tx.send(InputEvent::Line("/reload".into())).unwrap();
             timeout(Duration::from_secs(2), async {
                 loop {
-                    if systems
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .chain(toasts.lock().unwrap().iter())
-                        .any(|line| line == message)
-                    {
+                    if systems.lock().unwrap().len() + toasts.lock().unwrap().len() >= 2 {
                         break;
                     }
                     tokio::task::yield_now().await;

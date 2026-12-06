@@ -1205,8 +1205,8 @@ fn rename_overlay_enter_emits_rename_line() {
         Some(InputEvent::Line(ref line)) if line == "/rename Fix picker wrap"
     ));
     assert!(
-        v.overlays.rename.is_none(),
-        "nonempty Enter closes after submit"
+        v.overlays.rename.is_some(),
+        "nonempty Enter waits for the save acknowledgement"
     );
 }
 

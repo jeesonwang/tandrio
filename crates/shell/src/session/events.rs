@@ -400,6 +400,11 @@ pub enum SessionEvent {
         summary: String,
         display: Option<ToolDisplayData>,
     },
+    /// Link a streamed display row to the final call recorded in history.
+    ToolCallReconciled {
+        call_id: String,
+        provider_call_id: String,
+    },
     ToolPhaseChanged {
         call_id: String,
         phase: InvocationPhase,
@@ -3845,6 +3850,7 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::ReasoningDelta { .. }
         | SessionEvent::ToolCallWriting { .. }
         | SessionEvent::ToolCallPrepared { .. }
+        | SessionEvent::ToolCallReconciled { .. }
         | SessionEvent::ToolStarted { .. }
         | SessionEvent::ToolTerminalAvailable { .. }
         | SessionEvent::ToolFinished { .. }
@@ -3906,6 +3912,10 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
             display,
         } => strings([call_id, name, summary])
             .saturating_add(display.as_ref().map_or(0, display_heap_bytes)),
+        SessionEvent::ToolCallReconciled {
+            call_id,
+            provider_call_id,
+        } => strings([call_id, provider_call_id]),
         SessionEvent::ToolFinished {
             call_id,
             name,
@@ -4217,7 +4227,9 @@ fn display_heap_bytes(display: &ToolDisplayData) -> usize {
 
 fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
     match event {
-        SessionEvent::CommandsChanged { .. } => event_payload_bytes(event),
+        SessionEvent::CommandsChanged { .. } | SessionEvent::ToolCallReconciled { .. } => {
+            event_payload_bytes(event)
+        }
         SessionEvent::TurnEnded { prompt_id, outcome }
         | SessionEvent::PromptCompletedBeforeStart {
             prompt_id, outcome, ..

@@ -512,6 +512,7 @@ impl V1Events {
             | SessionEvent::ForkBarrier { .. }
             | SessionEvent::OutputBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
+            | SessionEvent::ToolCallReconciled { .. }
             | SessionEvent::StreamStarted
             | SessionEvent::ToolCallWriting { .. }
             | SessionEvent::PromptQueued { .. }

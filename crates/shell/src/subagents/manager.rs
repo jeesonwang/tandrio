@@ -421,6 +421,7 @@ pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
             | SessionEvent::TextDelta { .. }
             | SessionEvent::ReasoningDelta { .. }
             | SessionEvent::ToolCallPrepared { .. }
+            | SessionEvent::ToolCallReconciled { .. }
             | SessionEvent::ToolStarted { .. }
             | SessionEvent::ToolTerminalAvailable { .. }
             | SessionEvent::ToolFinished { .. }

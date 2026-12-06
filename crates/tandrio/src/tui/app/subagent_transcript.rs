@@ -1218,6 +1218,30 @@ fn starter_matches_prompt(item: &ConversationItem, prompt_text: &str) -> bool {
     }
 }
 
+fn tool_replay_aliases(events: &[SessionEvent]) -> HashMap<&str, &str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::ToolCallReconciled {
+                call_id,
+                provider_call_id,
+            } => Some((call_id.as_str(), provider_call_id.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_replay_id(event: &SessionEvent) -> Option<&str> {
+    match event {
+        SessionEvent::ToolCallPrepared { call_id, .. }
+        | SessionEvent::ToolStarted { call_id, .. }
+        | SessionEvent::ToolOutputDelta { call_id, .. }
+        | SessionEvent::ToolOutputBytes { call_id, .. }
+        | SessionEvent::ToolFinished { call_id, .. } => Some(call_id),
+        _ => None,
+    }
+}
+
 fn replay_post_persisted_mirror_events(
     transcript: &mut TranscriptModel,
     items: &[ConversationItem],
@@ -1276,22 +1300,26 @@ fn replay_post_persisted_mirror_events(
         return;
     }
 
-    let completed_call_ids: HashSet<&str> = items
+    let mut completed_call_ids = HashSet::new();
+    for item in items {
+        match item {
+            ConversationItem::Assistant(assistant) => {
+                for call in &assistant.tool_calls {
+                    completed_call_ids.remove(call.id.as_str());
+                }
+            }
+            ConversationItem::ToolResult(result) => {
+                completed_call_ids.insert(result.tool_call_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    let aliases = tool_replay_aliases(replay_slice);
+    let persisted_id = |id| aliases.get(id).copied().unwrap_or(id);
+    let replay_call_ids: HashMap<&str, &str> = replay_slice
         .iter()
-        .filter_map(|item| match item {
-            ConversationItem::ToolResult(tr) => Some(tr.tool_call_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    let replay_call_ids: HashSet<&str> = replay_slice
-        .iter()
-        .filter_map(|ev| match ev {
-            SessionEvent::ToolCallPrepared { call_id, .. }
-            | SessionEvent::ToolStarted { call_id, .. }
-            | SessionEvent::ToolOutputDelta { call_id, .. }
-            | SessionEvent::ToolFinished { call_id, .. } => Some(call_id.as_str()),
-            _ => None,
-        })
+        .filter_map(tool_replay_id)
+        .map(|id| (persisted_id(id), id))
         .collect();
     let last_aborted_start = items
         .iter()
@@ -1302,19 +1330,20 @@ fn replay_post_persisted_mirror_events(
         .rposition(is_turn_starter_item)
         .map_or(last_aborted_start, |rel| last_aborted_start + rel);
 
-    let prepared_only_calls: HashMap<&str, String> = items[active_turn_start..]
+    let prepared_only_calls: HashMap<&str, (String, &str)> = items[active_turn_start..]
         .iter()
         .flat_map(|item| match item {
             ConversationItem::Assistant(a) => a
                 .tool_calls
                 .iter()
-                .filter(|c| {
-                    !completed_call_ids.contains(c.id.as_str())
-                        && replay_call_ids.contains(c.id.as_str())
-                })
-                .map(|c| {
-                    let (effective_name, _) = tools::resolve_persisted_tool_call(c, None);
-                    (c.id.as_str(), effective_name)
+                .filter_map(|call| {
+                    let id = call.id.as_str();
+                    let &display_id = replay_call_ids.get(id)?;
+                    if completed_call_ids.contains(id) {
+                        return None;
+                    }
+                    let (name, _) = tools::resolve_persisted_tool_call(call, None);
+                    Some((id, (name, display_id)))
                 })
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
@@ -1323,13 +1352,15 @@ fn replay_post_persisted_mirror_events(
 
     let last_persisted_prepared_idx = replay_slice.iter().rposition(|ev| match ev {
         SessionEvent::ToolCallPrepared { call_id, .. } => {
-            completed_call_ids.contains(call_id.as_str())
-                || prepared_only_calls.contains_key(call_id.as_str())
+            let id = persisted_id(call_id);
+            completed_call_ids.contains(id) || prepared_only_calls.contains_key(id)
         }
         _ => false,
     });
     let last_persisted_done_idx = replay_slice.iter().rposition(|ev| match ev {
-        SessionEvent::ToolFinished { call_id, .. } => completed_call_ids.contains(call_id.as_str()),
+        SessionEvent::ToolFinished { call_id, .. } => {
+            completed_call_ids.contains(persisted_id(call_id))
+        }
         _ => false,
     });
     let persisted_step_cutoff = last_persisted_prepared_idx.max(last_persisted_done_idx);
@@ -1397,11 +1428,26 @@ fn replay_post_persisted_mirror_events(
     };
 
     transcript.replace_items_with_mirrored_reasoning(items, rows, &matched.mirrored_reasoning);
-    for (&call_id, tool_name) in &prepared_only_calls {
+    if tail_starter_matches {
+        let mut counts = HashMap::new();
+        for item in tail_items {
+            if let ConversationItem::Assistant(assistant) = item {
+                for call in &assistant.tool_calls {
+                    *counts.entry(call.id.as_str()).or_insert(0usize) += 1;
+                }
+            }
+        }
+        for (id, count) in counts {
+            if count == 1 {
+                transcript.track_replayed_tool(id);
+            }
+        }
+    }
+    for (&call_id, (tool_name, display_id)) in &prepared_only_calls {
         if TranscriptModel::is_subagent_tool_name(tool_name) {
             transcript.remove_placeholder_failed_tool(call_id);
         } else {
-            transcript.resume_inflight_tool(call_id);
+            transcript.resume_inflight_tool(call_id, display_id);
         }
     }
 
@@ -1426,18 +1472,13 @@ fn replay_post_persisted_mirror_events(
         {
             continue;
         }
+        if tool_replay_id(event).is_some_and(|id| completed_call_ids.contains(persisted_id(id))) {
+            continue;
+        }
         match event {
-            SessionEvent::ToolCallPrepared { call_id, .. }
-            | SessionEvent::ToolStarted { call_id, .. }
-            | SessionEvent::ToolOutputDelta { call_id, .. }
-            | SessionEvent::ToolFinished { call_id, .. }
-                if completed_call_ids.contains(call_id.as_str()) =>
-            {
-                continue;
-            }
             SessionEvent::ToolCallPrepared { call_id, name, .. }
                 if !TranscriptModel::is_subagent_tool_name(name)
-                    && prepared_only_calls.contains_key(call_id.as_str()) =>
+                    && prepared_only_calls.contains_key(persisted_id(call_id)) =>
             {
                 continue;
             }
@@ -1772,17 +1813,19 @@ pub(super) fn check_turn_slice_persisted(
 
     let mut turn_call_ids: Vec<&str> = Vec::new();
     let mut last_tool_idx: Option<usize> = None;
+    let aliases = tool_replay_aliases(turn_slice);
     for (idx, ev) in turn_slice.iter().enumerate() {
         match ev {
             SessionEvent::ToolCallPrepared { call_id, .. }
             | SessionEvent::ToolStarted { call_id, .. }
             | SessionEvent::ToolFinished { call_id, .. } => {
                 last_tool_idx = Some(idx);
-                if !turn_call_ids.contains(&call_id.as_str()) {
-                    turn_call_ids.push(call_id.as_str());
+                let id = aliases.get(call_id.as_str()).copied().unwrap_or(call_id);
+                if !turn_call_ids.contains(&id) {
+                    turn_call_ids.push(id);
                 }
             }
-            SessionEvent::ToolOutputDelta { .. } => {
+            SessionEvent::ToolOutputDelta { .. } | SessionEvent::ToolOutputBytes { .. } => {
                 last_tool_idx = Some(idx);
             }
             _ => {}
@@ -2343,4 +2386,134 @@ mod tests {
             transcript.entries()
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tool_lifecycle_disk_overlay_merges_responses_stream_alias() {
+    let assistant = ConversationItem::assistant(
+        "",
+        vec![protocol::ToolCall {
+            id: "read-id|fc_item".into(),
+            name: "read_file".into(),
+            arguments: r#"{"target_file":"fixture.txt"}"#.into(),
+        }],
+    );
+    let base = vec![ConversationItem::user("Child prompt"), assistant];
+    let mut events = vec![
+        SessionEvent::PromptStarted {
+            prompt_id: "p".into(),
+            text: "Child prompt".into(),
+            skill_name: None,
+        },
+        SessionEvent::ToolCallPrepared {
+            call_id: "read-id".into(),
+            name: "read_file".into(),
+            summary: "fixture.txt".into(),
+            display: None,
+        },
+        SessionEvent::ToolStarted {
+            call_id: "read-id".into(),
+            name: "read_file".into(),
+            summary: "fixture.txt".into(),
+            display: None,
+        },
+        SessionEvent::ToolCallReconciled {
+            call_id: "read-id".into(),
+            provider_call_id: "read-id|fc_item".into(),
+        },
+    ];
+    let tool_count = |t: &TranscriptModel| {
+        t.entries()
+            .iter()
+            .filter(|entry| matches!(entry, TranscriptEntry::Tool { .. }))
+            .count()
+    };
+    let mut transcript = TranscriptModel::default();
+    let (alias, earlier) = events.split_last().unwrap();
+    replay_post_persisted_mirror_events(&mut transcript, &base, earlier, &[]);
+    apply_child_event(&mut transcript, alias);
+    assert_eq!(tool_count(&transcript), 1, "{:?}", transcript.entries());
+
+    replay_post_persisted_mirror_events(&mut transcript, &base, &events, &[]);
+    assert_eq!(tool_count(&transcript), 1, "{:?}", transcript.entries());
+    assert!(transcript.entries().iter().any(|entry| matches!(
+        entry,
+        TranscriptEntry::Tool { call_id: Some(id), status: crate::tui::ToolStatus::Running, .. }
+            if id == "read-id"
+    )));
+
+    let mut base = base;
+    base.push(ConversationItem::tool_result(
+        "read-id|fc_item",
+        "tool output",
+    ));
+    events.push(SessionEvent::tool_finished(
+        "read-id",
+        "read_file",
+        protocol::InvocationOutcome::Succeeded,
+        "fixture.txt (1 of 1)",
+        "tool output",
+        false,
+        None,
+    ));
+    replay_post_persisted_mirror_events(&mut transcript, &base, &events, &[]);
+    assert_eq!(tool_count(&transcript), 1, "{:?}", transcript.entries());
+}
+
+#[cfg(test)]
+#[test]
+fn tool_lifecycle_disk_overlay_does_not_repeat_completed_bash_byte_output() {
+    let output = "ONE-OUTPUT-LINE\n";
+    let items = vec![
+        ConversationItem::user("Child prompt"),
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "bash-id".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"printf ONE-OUTPUT-LINE"}"#.into(),
+            }],
+        ),
+        ConversationItem::tool_result("bash-id", output),
+    ];
+    let events = vec![
+        SessionEvent::PromptStarted {
+            prompt_id: "p".into(),
+            text: "Child prompt".into(),
+            skill_name: None,
+        },
+        SessionEvent::ToolCallPrepared {
+            call_id: "bash-id".into(),
+            name: "bash".into(),
+            summary: "printf ONE-OUTPUT-LINE".into(),
+            display: None,
+        },
+        SessionEvent::ToolOutputBytes {
+            call_id: "bash-id".into(),
+            name: "bash".into(),
+            text: output.into(),
+            bytes: output.as_bytes().to_vec(),
+        },
+        SessionEvent::tool_finished(
+            "bash-id",
+            "bash",
+            protocol::InvocationOutcome::Succeeded,
+            "",
+            output,
+            false,
+            None,
+        ),
+    ];
+    let mut transcript = TranscriptModel::default();
+    replay_post_persisted_mirror_events(&mut transcript, &items, &events, &[]);
+    let body = transcript
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            TranscriptEntry::Tool { output, .. } => Some(output),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(body, output);
 }

@@ -174,6 +174,8 @@ pub struct TranscriptModel {
     content_revision: u64,
     render_revision: u64,
     turn_started: Option<Instant>,
+    live_tool_start: EntryId,
+    replay_tools_in_active_turn: HashMap<String, EntryId>,
     thought_started: Option<Instant>,
     pending_permission: Option<EntryId>,
     running_prompt_id: Option<String>,
@@ -192,6 +194,8 @@ impl Default for TranscriptModel {
             content_revision: 0,
             render_revision: next_render_revision(),
             turn_started: None,
+            live_tool_start: EntryId(0),
+            replay_tools_in_active_turn: HashMap::new(),
             thought_started: None,
             pending_permission: None,
             running_prompt_id: None,
@@ -462,6 +466,10 @@ impl TranscriptModel {
                     self.bump_revision();
                 }
             }
+            SessionEvent::ToolCallReconciled {
+                call_id,
+                provider_call_id,
+            } => self.merge_replayed_tool_alias(call_id, provider_call_id),
             SessionEvent::ToolPhaseChanged { .. }
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
@@ -492,8 +500,11 @@ impl TranscriptModel {
                 self.finish_thought(tick);
                 self.finish_assistant();
             }
+            SessionEvent::Retrying { .. } => {
+                self.settle_unfinished_tools();
+                self.live_tool_start = EntryId(self.next_entry_id);
+            }
             SessionEvent::ToolCallWriting { .. }
-            | SessionEvent::Retrying { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptStarted { .. }
             | SessionEvent::PromptSteered { .. }
@@ -542,8 +553,11 @@ impl TranscriptModel {
             SessionEvent::TurnEnded { outcome, .. } => {
                 self.finish_thought(tick);
                 self.finish_assistant();
+                self.settle_unfinished_tools();
                 self.apply_turn_ended(outcome, tick);
                 self.turn_started = None;
+                self.live_tool_start = EntryId(self.next_entry_id);
+                self.replay_tools_in_active_turn.clear();
             }
             SessionEvent::InteractionOpened { .. } | SessionEvent::InteractionClosed { .. } => {}
         }
@@ -598,7 +612,7 @@ impl TranscriptModel {
             return;
         }
         if let Some(call_id) = call_id {
-            if let Some(index) = self.tool_index_by_call_id(call_id) {
+            if let Some(index) = self.live_tool_index(call_id) {
                 let id = self.entries[index].id();
                 self.pending_permission = Some(id);
                 if let Some(TranscriptEntry::Tool {
@@ -919,15 +933,18 @@ impl TranscriptModel {
     }
 
     fn subagent_call_index(&self, call_id: &str) -> Option<usize> {
-        self.entries.iter().rposition(|entry| match entry {
-            TranscriptEntry::SubagentSlot { call_id: id, .. } if id == call_id => true,
-            TranscriptEntry::SubagentWait {
-                call_id: Some(id), ..
-            } if id == call_id => true,
-            TranscriptEntry::SubagentRow {
-                call_id: Some(id), ..
-            } if id == call_id => true,
-            _ => false,
+        self.entries.iter().rposition(|entry| {
+            entry.id() >= self.live_tool_start
+                && match entry {
+                    TranscriptEntry::SubagentSlot { call_id: id, .. } if id == call_id => true,
+                    TranscriptEntry::SubagentWait {
+                        call_id: Some(id), ..
+                    } if id == call_id => true,
+                    TranscriptEntry::SubagentRow {
+                        call_id: Some(id), ..
+                    } if id == call_id => true,
+                    _ => false,
+                }
         })
     }
 
@@ -965,6 +982,7 @@ impl TranscriptModel {
         self.turn_started = None;
         self.thought_started = None;
         self.running_prompt_id = None;
+        self.replay_tools_in_active_turn.clear();
         self.subagent_snapshots = rows
             .iter()
             .filter(|row| row.canonical_path != "/root")
@@ -1298,6 +1316,7 @@ impl TranscriptModel {
             apply_snapshot_to_entry(entry, &snapshot, now_local);
         }
         self.entries = entries;
+        self.live_tool_start = EntryId(self.next_entry_id);
         self.bump_revision();
     }
 
@@ -1736,6 +1755,11 @@ impl TranscriptModel {
         })
     }
 
+    fn live_tool_index(&self, call_id: &str) -> Option<usize> {
+        self.tool_index_by_call_id(call_id)
+            .filter(|&index| self.entries[index].id() >= self.live_tool_start)
+    }
+
     fn user_skill_index(&self, prompt_id: &str) -> Option<usize> {
         self.entries.iter().rposition(|entry| {
             matches!(
@@ -1890,17 +1914,18 @@ impl TranscriptModel {
     }
 
     fn upsert_tool_mut(&mut self, call_id: &str, name: &str) -> Option<&mut TranscriptEntry> {
-        let index = self.tool_index_by_call_id(call_id).or_else(|| {
+        let index = self.live_tool_index(call_id).or_else(|| {
             self.entries.iter().rposition(|entry| {
-                matches!(
-                    entry,
-                    TranscriptEntry::Tool {
-                        call_id: None,
-                        name: tool_name,
-                        status: ToolStatus::Running,
-                        ..
-                    } if tool_name == name
-                )
+                entry.id() >= self.live_tool_start
+                    && matches!(
+                        entry,
+                        TranscriptEntry::Tool {
+                            call_id: None,
+                            name: tool_name,
+                            status: ToolStatus::Running,
+                            ..
+                        } if tool_name == name
+                    )
             })
         })?;
         self.entries.get_mut(index)
@@ -1925,10 +1950,43 @@ impl TranscriptModel {
         }
     }
 
-    pub(crate) fn resume_inflight_tool(&mut self, call_id: &str) {
-        if let Some(TranscriptEntry::Tool { status, .. }) = self.tool_mut(call_id, "") {
-            if *status == ToolStatus::Failed {
-                *status = ToolStatus::Running;
+    pub(crate) fn resume_inflight_tool(&mut self, persisted_id: &str, display_id: &str) {
+        let Some(index) = self.tool_index_by_call_id(persisted_id) else {
+            return;
+        };
+        if let TranscriptEntry::Tool {
+            id,
+            call_id,
+            status: status @ ToolStatus::Failed,
+            ..
+        } = &mut self.entries[index]
+        {
+            *call_id = Some(display_id.to_string());
+            *status = ToolStatus::Running;
+            self.live_tool_start = self.live_tool_start.min(*id);
+            self.bump_revision();
+        }
+    }
+
+    pub(super) fn track_replayed_tool(&mut self, provider_call_id: &str) {
+        if let Some(index) = self.tool_index_by_call_id(provider_call_id) {
+            self.replay_tools_in_active_turn
+                .insert(provider_call_id.to_string(), self.entries[index].id());
+        }
+    }
+
+    fn merge_replayed_tool_alias(&mut self, display_id: &str, provider_call_id: &str) {
+        let Some(replayed) = self.replay_tools_in_active_turn.remove(provider_call_id) else {
+            return;
+        };
+        let Some(live_index) = self.live_tool_index(display_id) else {
+            return;
+        };
+        if self.entries[live_index].id() != replayed {
+            // The child's disk snapshot can arrive before its alias event.
+            // Keep the live row so its pending output and selection survive.
+            if let Some(index) = self.entries.iter().position(|entry| entry.id() == replayed) {
+                self.entries.remove(index);
                 self.bump_revision();
             }
         }
@@ -1957,21 +2015,10 @@ impl TranscriptModel {
     }
 
     fn tool_mut(&mut self, call_id: &str, name: &str) -> Option<&mut TranscriptEntry> {
-        let index = self
-            .entries
-            .iter()
-            .rposition(|entry| {
-                matches!(
-                    entry,
-                    TranscriptEntry::Tool {
-                        call_id: Some(tool_call_id),
-                        ..
-                    } if tool_call_id == call_id
-                )
-            })
-            .or_else(|| {
-                self.entries.iter().rposition(|entry| {
-                    matches!(
+        let index = self.live_tool_index(call_id).or_else(|| {
+            self.entries.iter().rposition(|entry| {
+                entry.id() >= self.live_tool_start
+                    && matches!(
                         entry,
                         TranscriptEntry::Tool {
                             call_id: None,
@@ -1979,9 +2026,29 @@ impl TranscriptModel {
                             ..
                         } if tool_name == name
                     )
-                })
-            })?;
+            })
+        })?;
         self.entries.get_mut(index)
+    }
+
+    fn settle_unfinished_tools(&mut self) {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if let TranscriptEntry::Tool {
+                id,
+                status: status @ ToolStatus::Running,
+                ..
+            } = entry
+            {
+                if *id >= self.live_tool_start {
+                    *status = ToolStatus::Failed;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

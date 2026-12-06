@@ -1689,14 +1689,13 @@ async fn process_conversation_turn_inner(
         // completion whose input already exceeds the window, or a length stop that
         // produced no output after filling at least 99% of it. Cached tokens are
         // already inside input_tokens. Compact before persisting either case.
-        let mut early_prepared_ids = std::collections::HashMap::new();
         let pause_turn_capped = stop_reason == Some(StopReason::PauseTurn)
             && paused_turn_continuations >= MAX_PAUSED_TURN_CONTINUATIONS;
         if !pause_turn_capped {
             if let Some(input) = reported_overflow_input(&response, window) {
                 if turn.allow(CompactTrigger::Hard, ctx.compact.load(), input) {
                     if let Some(d) = stream_dispatcher.take() {
-                        early_prepared_ids = d.abort_discard().await;
+                        d.abort_discard().await;
                     }
                     if cancel.is_cancelled() {
                         return TurnOutcome::Cancelled;
@@ -1975,7 +1974,7 @@ async fn process_conversation_turn_inner(
 
         let batch = if committed_batch.is_some() && ctx.events.is_reliable() {
             if let Some(d) = stream_dispatcher.take() {
-                early_prepared_ids.extend(d.abort_discard().await);
+                d.abort_discard().await;
             }
             if stop_reason == Some(StopReason::MaxTokens) {
                 fail_truncated_tool_calls_with_batch(
@@ -1998,9 +1997,10 @@ async fn process_conversation_turn_inner(
                 .await
             }
         } else if stop_reason == Some(StopReason::MaxTokens) {
-            if let Some(d) = stream_dispatcher.take() {
-                early_prepared_ids.extend(d.abort_discard().await);
-            }
+            let early_prepared_ids = match stream_dispatcher.take() {
+                Some(d) => d.abort_truncated(&tool_calls).await,
+                None => std::collections::HashMap::new(),
+            };
             fail_truncated_tool_calls_with_prepared(
                 tool_calls,
                 &ctx,

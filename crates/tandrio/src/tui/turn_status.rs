@@ -178,6 +178,7 @@ impl TurnStatus {
             | SessionEvent::Usage { .. }
             | SessionEvent::CompactionCompleted { .. }
             | SessionEvent::ToolPhaseChanged { .. }
+            | SessionEvent::ToolCallReconciled { .. }
             | SessionEvent::SkillInvocationUpdated { .. }
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }

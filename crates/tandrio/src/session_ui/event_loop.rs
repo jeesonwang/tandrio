@@ -660,6 +660,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     rt.skill_home.as_deref(),
                 );
                 match reload {
+                    // Partial reloads still arrive as successful actor replies.
+                    Some(Ok(Ok(summary))) if summary.contains(" (partial errors: ") => {
+                        session_operation_error(view, &format!("Reload partially failed: {summary}"));
+                    }
                     Some(Ok(Ok(summary))) => ephemeral_info(view, &summary, ToastKind::Info),
                     Some(Ok(Err(err))) => session_operation_error(view, &err),
                     Some(Err(_)) | None => session_operation_error(view, "reload failed"),
@@ -758,13 +762,6 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             refresh_route_chrome(&mut rt, view);
                             if let Some(prompt) = report.prompt_text.as_deref() {
                                 view.set_input(prompt);
-                            }
-                            if report.had_images {
-                                ephemeral_info(
-                                    view,
-                                    "rewind restored text only; reattach images",
-                                    ToastKind::Info,
-                                );
                             }
                         }
                         show_rewind_report(view, &report);
