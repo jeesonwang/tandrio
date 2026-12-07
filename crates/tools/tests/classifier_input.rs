@@ -568,6 +568,30 @@ fn spawn_agent_projection_omits_default_fork_turns_and_optional_model_fields() {
 }
 
 #[test]
+fn spawn_agent_projection_preserves_messages_up_to_the_tool_byte_limit() {
+    let spawn_tool = SpawnAgentTool::new(Arc::new(NoopAgentControl));
+    let limit = 64 * 1024;
+    let mut args = SpawnAgentArgs {
+        task_name: "child".into(),
+        message: "é".repeat(limit / 2),
+        agent_type: None,
+        fork_turns: Some("all".into()),
+        model: None,
+        reasoning_effort: None,
+    };
+    assert_eq!(args.message.len(), limit);
+    let projection = spawn_tool.classifier_projection(&args);
+    assert!(!projection.truncated);
+    let parsed: Value = serde_json::from_str(&projection.text).unwrap();
+    assert!(parsed["message"] == args.message);
+
+    args.message.push('x');
+    let over_limit = spawn_tool.classifier_projection(&args);
+    assert!(over_limit.truncated);
+    assert!(over_limit.text.len() < args.message.len());
+}
+
+#[test]
 fn bash_redaction_never_smuggles_shell_execution_and_json_preserves_multiline_and_colliding_keys() {
     let bash = make_bash_tool();
     let payloads = [

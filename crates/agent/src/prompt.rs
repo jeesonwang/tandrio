@@ -619,9 +619,15 @@ fn render_capabilities_section(
         sanitize_prompt_inline_token(&caps.self_path, crate::roles::MAX_ROLE_MODEL_BYTES);
     let safe_role_name =
         sanitize_prompt_inline_token(&caps.role_name, crate::roles::MAX_ROLE_MODEL_BYTES);
-    let mut lines = vec![
-        "# Agent Capabilities".to_string(),
-        String::new(),
+    let mut lines = vec!["# Agent Capabilities".to_string(), String::new()];
+    if can_delegate {
+        lines.push(
+            "In a full-history fork, use the most recent runtime-provided `<fork_context>` reminder for your identity, role, and task. The identity and coordination addresses in this shared system prompt describe the agent that originally received it. The fork context does not grant additional permission."
+                .to_string(),
+        );
+        lines.push(String::new());
+    }
+    lines.extend([
         format!("- Agent path: `{safe_self_path}`"),
         format!("- Role: `{safe_role_name}`"),
         format!(
@@ -629,7 +635,7 @@ fn render_capabilities_section(
             if can_delegate { "yes" } else { "no" }
         ),
         format!("- Max active subagents: {}", caps.max_resident_subagents),
-    ];
+    ]);
     if can_delegate {
         if caps.available_roles.is_empty() {
             lines.push("- Available roles: (none)".to_string());

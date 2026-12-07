@@ -3848,7 +3848,7 @@ async fn preflight_one(
                 let mut projection = registered.tool.classifier_projection(args);
                 if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "spawn_agent"
                 {
-                    projection = enrich_spawn_agent_projection(ctx, &call.id, args, projection);
+                    projection = enrich_spawn_agent_projection(ctx, display_id, args, projection);
                 }
                 if projection.truncated {
                     preview.classifier_reason =

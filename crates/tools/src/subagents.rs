@@ -735,6 +735,16 @@ impl ListAgentsTool {
 }
 
 impl WaitAgentTool {
+    /// Guidance shared by current and inherited tool declarations.
+    pub const DESCRIPTION: &str =
+        "Wait for incoming agent messages, direct subagent turn completions, or new user input (/root only).\n\n\
+         Usage notes:\n\
+         - Accepts only the optional integer timeout_ms.\n\
+         - As a subagent, return your finished work directly in your final response. Use wait_agent only when expecting an incoming message or the completion of a subagent you spawned.\n\
+         - Non-negative values smaller than the minimum clamp up to the minimum, with the actual wait reported.\n\
+         - For background Bash completions, call get_task_output. Use a shorter timeout_ms if you are also waiting for agent activity.\n\
+         - Returns an activity summary and timed_out boolean without consuming message bodies.";
+
     pub fn new(control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) -> Self {
         Self {
             control,
@@ -778,6 +788,7 @@ impl Tool for SpawnAgentTool {
          - task_name must be a unique [a-z0-9_]+ segment under the caller (not 'root').\n\
          - message must be non-blank and at most 64 KiB of UTF-8 bytes; newlines are preserved.\n\
          - fork_turns defaults to the role's fork_turns or 'all' (inherit parent prefix up to this call) or can be 'none'.\n\
+         - For a full-history fork, state the task and refer to files or line ranges instead of repeating diffs already in the parent conversation.\n\
          - model cannot be passed when effective fork_turns is 'all'."
     }
 
@@ -790,11 +801,14 @@ impl Tool for SpawnAgentTool {
             &args.task_name,
             crate::classifier_input::MAX_NAME_CHARS,
         );
-        let message = crate::classifier_input::redact_and_bound(
-            &args.message,
-            crate::classifier_input::MAX_STRING_CHARS,
-        );
-        let mut truncated = task_name.truncated || message.truncated;
+        let mut truncated = task_name.truncated;
+        // Review the whole task within the tool's input limit. The classifier checks its own context budget.
+        let message = if args.message.len() <= MAX_MESSAGE_BYTES {
+            crate::classifier_input::redact_sensitive_text_multiline(&args.message).0
+        } else {
+            truncated = true;
+            "[omitted: message exceeds 64 KiB]".to_string()
+        };
         let mut obj = serde_json::Map::new();
         if let Some(agent_type) = args
             .agent_type
@@ -855,7 +869,7 @@ impl Tool for SpawnAgentTool {
             "task_name".into(),
             serde_json::Value::String(task_name.text),
         );
-        obj.insert("message".into(), serde_json::Value::String(message.text));
+        obj.insert("message".into(), serde_json::Value::String(message));
         ClassifierProjection {
             text: serde_json::Value::Object(obj).to_string(),
             truncated,
@@ -1108,12 +1122,7 @@ impl Tool for WaitAgentTool {
     }
 
     fn description(&self) -> &'static str {
-        "Wait for incoming agent messages, direct subagent turn completions, or new user input (/root only).\n\n\
-         Usage notes:\n\
-         - Optional integer timeout_ms only; there is no target list.\n\
-         - Non-negative values smaller than the minimum clamp up to the minimum, with the actual wait reported.\n\
-         - Does NOT wait on or wake for background Bash completions (neither a child's nor your own); call get_task_output or use a shorter timeout_ms if also waiting on background Bash.\n\
-         - Returns an activity summary and timed_out boolean without consuming message bodies."
+        Self::DESCRIPTION
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

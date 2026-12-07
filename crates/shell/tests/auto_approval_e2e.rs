@@ -2440,6 +2440,9 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
     let aux = MockAuxClient::new();
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
 
+    let prefix = "Review dependency edges. ".repeat(100);
+    let task = format!("{prefix}\nAPI_KEY=fixture-secret\nCheck the final dependency edge.");
+    let reviewed_task = format!("{prefix}\nAPI_KEY=[REDACTED]\nCheck the final dependency edge.");
     let root_path = base.join("root_spawn_proj.jsonl");
     let chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
         .await
@@ -2454,7 +2457,7 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
             "spawn_agent",
             json!({
                 "task_name": "cross_worker",
-                "message": "audit dependency graph",
+                "message": task,
                 "agent_type": "default",
                 "fork_turns": "none",
                 "model": "beta/model-beta"
@@ -2467,7 +2470,7 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
         repo,
         sampler,
         chat,
-        perm,
+        perm.clone(),
         SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "alpha",
@@ -2493,6 +2496,7 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
     );
     let calls = aux.calls_for(AuxModelRole::ApprovalClassify);
     assert_eq!(calls.len(), 1);
+    assert!(perm.previews().is_empty());
     let prompt_body = calls[0]
         .items
         .iter()
@@ -2502,6 +2506,10 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let (_, projection) = prompt_body.split_once("```json\n").unwrap();
+    let (projection, _) = projection.split_once("\n```").unwrap();
+    let args: serde_json::Value = serde_json::from_str(projection).unwrap();
+    assert_eq!(args["message"], reviewed_task);
     assert!(
         prompt_body.contains(r#""effective_fork_turns":"none""#),
         "{prompt_body}"
@@ -2517,6 +2525,49 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
     assert!(
         prompt_body.contains(r#""cross_provider":true"#),
         "{prompt_body}"
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_agent_layer3_context_budget_exhaustion_asks_human() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let main = route_snapshot("main", "main-model", false, None, BTreeMap::new());
+    let mut small = route_snapshot("small", "small-model", false, None, BTreeMap::new());
+    small.endpoint.context_window = 512;
+    let perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
+    let (handle, _) = run_session(
+        repo,
+        tmp.path().join("storage"),
+        perm.clone(),
+        MockAuxClient::new(),
+        SmallModelRoute::Available(small),
+        vec![main.clone()],
+        main,
+        vec![
+            completed_calls(vec![tool_call(
+                "spawn-over-context",
+                "spawn_agent",
+                json!({"task_name":"review", "fork_turns":"all", "message":"Review scope. ".repeat(240)}),
+            )]),
+            completed_text("handled approval"),
+        ],
+        |w| {
+            w.with_child_config_resolver(Arc::new(ChildTestResolver))
+                .with_aux_llm_client(Arc::new(shell::SamplerAuxClient::native()))
+        },
+    )
+    .await;
+
+    let _ = prompt(&handle, "p-over-context", "review the changes").await;
+    let previews = perm.previews();
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0].0, "spawn_agent");
+    assert_eq!(
+        previews[0].1.classifier_reason.as_deref(),
+        Some("approval classifier request failed")
     );
     handle.shutdown().await.unwrap();
 }

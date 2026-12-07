@@ -169,6 +169,193 @@ async fn stdio_binary_and_cli_conflicts() {
     assert_eq!(requests_during_initialize, 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn responses_full_fork_reuses_parent_request_surface() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock as HttpMock, MockServer, Request, ResponseTemplate};
+
+    const PARENT_TASK: &str = "Delegate the ACP fork cache fixture.";
+    const CHILD_DONE: &str = "ACP_FORK_CHILD_DONE";
+    const SPAWN_CALL: &str = "call-fork-spawn";
+    const ASK_CALL: &str = "call-fork-ask";
+    const WAIT_CALL: &str = "call-fork-wait";
+
+    let is_child = |request: &Value| {
+        request["input"]
+            .to_string()
+            .contains("<fork_context agent_path=")
+    };
+    let is_parent = |request: &Value| {
+        request["input"].to_string().contains(PARENT_TASK)
+            && request["instructions"]
+                .as_str()
+                .is_some_and(|s| s.contains("# Agent Capabilities"))
+    };
+    let tool_output = |request: &Value, call_id: &str| {
+        request["input"]
+            .as_array()
+            .and_then(|items| {
+                items.iter().find(|item| {
+                    item["type"] == "function_call_output" && item["call_id"] == call_id
+                })
+            })
+            .and_then(|item| item.get("output"))
+            .cloned()
+    };
+    let function = |call_id: &str, name: &str, arguments: Value| {
+        json!({"type":"function_call", "id":format!("fc-{call_id}"), "call_id":call_id,
+            "name":name, "arguments":arguments.to_string()})
+    };
+    let message = |text: &str| json!({"type":"message", "role":"assistant", "content":[{"type":"output_text","text":text}]});
+
+    let server = MockServer::start().await;
+    HttpMock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(move |request: &Request| {
+            let request: Value = request.body_json().unwrap();
+            let output = if is_child(&request) {
+                if tool_output(&request, ASK_CALL).is_some() {
+                    message(CHILD_DONE)
+                } else {
+                    function(ASK_CALL, "ask_user", json!({"question":"Choose a color."}))
+                }
+            } else if is_parent(&request) {
+                if request["input"].to_string().contains(CHILD_DONE)
+                    || tool_output(&request, WAIT_CALL).is_some()
+                {
+                    message("ACP_FORK_PARENT_DONE")
+                } else if tool_output(&request, SPAWN_CALL).is_some() {
+                    function(WAIT_CALL, "wait_agent", json!({"timeout_ms":5_000}))
+                } else {
+                    function(SPAWN_CALL, "spawn_agent", json!({
+                        "task_name":"cache_probe", "fork_turns":"all", "message":"Run the child cache fixture."
+                    }))
+                }
+            } else {
+                message("ACP Fork Cache Fixture")
+            };
+            let event = json!({"type":"response.completed", "response":{
+                "id":"resp-acp-fork", "status":"completed", "output":[output],
+                "usage":{"input_tokens":3000,"output_tokens":20}
+            }});
+            ResponseTemplate::new(200).set_body_raw(
+                format!("event: response.completed\ndata: {event}\n\n"),
+                "text/event-stream",
+            )
+        })
+        .mount(&server)
+        .await;
+
+    let state = tempfile::tempdir().unwrap();
+    let config = state.path().join(".tandrio");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            r#"
+api = "responses"
+base_url = "{}/v1"
+api_key = "fixture"
+auth_scheme = "bearer"
+model = "stdio-model"
+model_discovery = false
+context_window = 64000
+prompt_cache = true
+supports_prompt_cache_key = true
+"#,
+            server.uri(),
+        ),
+    )
+    .unwrap();
+
+    let mut agent = Agent::spawn(Path::new(env!("CARGO_BIN_EXE_tandrio")), state.path());
+    let init = agent
+        .call(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
+    let auth = agent
+        .call("authenticate", json!({"methodId":"configured_credentials"}))
+        .await;
+    assert!(auth.get("result").is_some(), "{auth}");
+    let session = open_session(&mut agent, state.path()).await;
+    let finished = agent
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId":session, "prompt":[{"type":"text","text":PARENT_TASK}]
+            }),
+        )
+        .await;
+    let (_, stderr, exit) = agent.close().await;
+    assert!(exit.success(), "{exit}: {stderr}");
+    assert_eq!(
+        finished["result"]["stopReason"], "end_turn",
+        "{finished}: {stderr}"
+    );
+
+    let requests: Vec<Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.body_json().unwrap())
+        .collect();
+    let parent = requests
+        .iter()
+        .find(|request| is_parent(request) && !is_child(request))
+        .expect("expected a parent Responses request");
+    let child = requests
+        .iter()
+        .find(|request| is_child(request))
+        .expect("expected a full-fork child Responses request");
+    assert!(parent["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "ask_user"));
+    let tool_names = |request: &Value| -> Vec<Value> {
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].clone())
+            .collect()
+    };
+    assert_eq!(
+        tool_names(parent),
+        tool_names(child),
+        "full fork changed tool declarations"
+    );
+    assert_eq!(
+        parent["tools"], child["tools"],
+        "full fork changed tool schemas"
+    );
+    assert!(parent["prompt_cache_key"]
+        .as_str()
+        .is_some_and(|key| !key.is_empty()));
+    assert_eq!(parent["prompt_cache_key"], child["prompt_cache_key"]);
+    assert_eq!(parent["instructions"], child["instructions"]);
+    assert!(child["input"]
+        .as_array()
+        .unwrap()
+        .starts_with(parent["input"].as_array().unwrap()));
+
+    let refusal = requests
+        .iter()
+        .filter(|request| is_child(request))
+        .find_map(|request| tool_output(request, ASK_CALL))
+        .expect("expected the child's denied ask_user tool result");
+    assert!(
+        refusal
+            .to_string()
+            .contains("tool 'ask_user' is not allowed in this agent session"),
+        "{refusal}"
+    );
+}
+
 fn assert_conflicts(bin: &Path) {
     let cases = [
         vec!["--acp", "-p"],

@@ -3367,6 +3367,113 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_wait_agent_waits_for_mail_and_subtask_results() {
+    let bounds = WaitBounds {
+        min_ms: 10,
+        default_ms: 200,
+        max_ms: 3_000,
+    };
+    let finish_subtask = Arc::new(Notify::new());
+    let fixture = GatedTreeFixture::new(
+        2,
+        bounds,
+        vec![],
+        vec![
+            vec![
+                calls_response(vec![tool_call(
+                    "wait-for-mail",
+                    "wait_agent",
+                    json!({"timeout_ms": 3_000}),
+                )]),
+                calls_response(vec![tool_call(
+                    "spawn-subtask",
+                    "spawn_agent",
+                    json!({"task_name": "check", "message": "Check the clarification", "fork_turns": "none"}),
+                )]),
+                calls_response(vec![tool_call(
+                    "wait-for-subtask",
+                    "wait_agent",
+                    json!({"timeout_ms": 3_000}),
+                )]),
+                completed("review result"),
+            ],
+            vec![gated_text(
+                Arc::new(Notify::new()),
+                Arc::clone(&finish_subtask),
+                "check complete",
+            )],
+        ],
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let root = fixture.control();
+    let cancel = CancellationToken::new();
+    let parked = Arc::new(Notify::new());
+    fixture.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked)),
+        ..Default::default()
+    });
+    root.spawn_agent(
+        "reviewer",
+        "Review independently and return the result.".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "spawn-reviewer",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(2), parked.notified())
+        .await
+        .expect("mailbox wait must park even with no direct subagent tasks");
+    root.send_agent_message(
+        "/root/reviewer",
+        "REVIEW_CLARIFICATION".into(),
+        AgentMessageMode::Note,
+        None,
+        "new-note",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(2), parked.notified())
+        .await
+        .expect("default wait must park for an in-flight subtask");
+    finish_subtask.notify_one();
+    let child = wait_for_status(root.as_ref(), "/root/reviewer", AgentStatus::Completed).await;
+    let items = read_jsonl_items(Path::new(child.session_path.as_deref().unwrap()));
+    let wait_result = |id| {
+        let result = items.iter().find_map(|item| match item {
+            ConversationItem::ToolResult(result) if result.tool_call_id == id => Some(result),
+            _ => None,
+        });
+        let result = result.expect("recorded wait_agent result");
+        assert_eq!(result.ok, Some(true), "{}", result.content);
+        serde_json::from_str::<AgentWaitResult>(&result.content).unwrap()
+    };
+    let mail_wait = wait_result("wait-for-mail");
+    assert!(!mail_wait.timed_out, "{mail_wait:?}");
+    assert!(
+        mail_wait.message.contains("[/root message]"),
+        "{mail_wait:?}"
+    );
+    assert!(!mail_wait.message.contains("REVIEW_CLARIFICATION"));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::AgentMessage(note) if note.body == "REVIEW_CLARIFICATION"
+    )));
+    let subtask_wait = wait_result("wait-for-subtask");
+    assert!(!subtask_wait.timed_out, "{subtask_wait:?}");
+    assert!(subtask_wait
+        .message
+        .contains("[/root/reviewer/check turn_result]"));
+    fixture.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     // Part A: <= 8 KiB UTF-8-truncated TurnResult persisted on idle /root immediately;
     // on_sampling_submitted advances cursor despite higher-notice_seq BackgroundTaskNotice;
@@ -6981,6 +7088,27 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
     assert_eq!(child_reqs[0].tools, root_reqs[0].tools);
     assert_eq!(child_reqs[0].items.first(), root_reqs[0].items.first());
     assert_eq!(child_reqs[0].items.get(1), root_reqs[0].items.get(1));
+    let root_wire = encode_responses(&root_reqs[0]).unwrap();
+    let child_wire = encode_responses(&child_reqs[0]).unwrap();
+    assert_eq!(root_wire["instructions"], child_wire["instructions"]);
+    assert_eq!(root_wire["tools"], child_wire["tools"]);
+    assert_eq!(root_wire["input"][0], child_wire["input"][0]);
+    assert!(root_wire["instructions"].as_str().unwrap().contains(
+        "use the most recent runtime-provided `<fork_context>` reminder for your identity, role, and task"
+    ));
+    let child_boundary = child_wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["content"][0]["text"].as_str())
+        .find(|text| text.contains("<fork_context agent_path=\"/root/cached_child\""))
+        .expect("child fork boundary on the wire");
+    assert!(child_boundary
+        .contains("Earlier agent identities and tasks belong to the inherited conversation"));
+    assert!(child_boundary.contains("Carry out your own assigned task"));
+    assert!(
+        child_boundary.contains("Your final response is delivered to your parent automatically")
+    );
 
     // 2. Trailing <fork_context> right after TurnAborted("fork_boundary"), before Followup.
     let child_history = read_jsonl_items(Path::new(child_snap.session_path.as_deref().unwrap()));
@@ -7052,6 +7180,18 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
     wait_for_status(ctrl.as_ref(), "/root/evictor", AgentStatus::Completed).await;
     wait_for_resident(ctrl.as_ref(), "/root/cached_child", false).await;
 
+    // Simulate a snapshot saved with the former mailbox option.
+    let mut legacy_surface = store.read_fork_surface(&child_snap.session_id).unwrap();
+    let legacy_wait = legacy_surface
+        .tool_specs
+        .iter_mut()
+        .find(|spec| spec.name == "wait_agent")
+        .expect("inherited wait_agent declaration");
+    legacy_wait.parameters["properties"]["wait_for_messages"] =
+        json!({"type": "boolean", "default": false});
+    legacy_wait.description = "Set wait_for_messages=true to wait for mail.".into();
+    std::fs::write(&surface_path, serde_json::to_vec(&legacy_surface).unwrap()).unwrap();
+
     ctrl.send_agent_message(
         "/root/cached_child",
         "second turn".into(),
@@ -7071,6 +7211,11 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
         "cold-reloaded fork_turns=all child must keep inherited System prompt frozen"
     );
     assert_eq!(child_reqs_after[0].tools, root_reqs[0].tools);
+    assert_eq!(
+        store.read_fork_surface(&child_snap.session_id).unwrap(),
+        legacy_surface,
+        "request compatibility must leave the persisted fork surface intact"
+    );
 
     let root_path = root_handle.session_path();
     root_handle.shutdown_tree_with_report().await.unwrap();

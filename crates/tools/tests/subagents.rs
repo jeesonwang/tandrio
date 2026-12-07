@@ -688,6 +688,18 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
         "{wait_res}"
     );
 
+    let calls_before_invalid_wait = fake.calls().len();
+    let obsolete_arg = bridge
+        .call(
+            ctx(),
+            "wait_agent",
+            json!({"timeout_ms": 10_000, "wait_for_messages": true}),
+            "c-wait-obsolete-arg",
+        )
+        .await;
+    assert!(!obsolete_arg.ok, "{obsolete_arg:?}");
+    assert_eq!(fake.calls().len(), calls_before_invalid_wait);
+
     for bad_ms in [-1_i64, 3_600_001] {
         let bad_wait = bridge
             .call(

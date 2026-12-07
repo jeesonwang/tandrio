@@ -927,10 +927,22 @@ pub(crate) struct TurnExecution {
 
 impl TurnExecution {
     fn request_tools(&self, ctx: &TurnCtx) -> Vec<protocol::ToolSpec> {
-        ctx.inherited_fork_surface
-            .as_ref()
-            .map(|surface| surface.tool_specs.clone())
-            .unwrap_or_else(|| self.tools.definitions())
+        let Some(surface) = &ctx.inherited_fork_surface else {
+            return self.tools.definitions();
+        };
+        let mut specs = surface.tool_specs.clone();
+        // Refresh the inherited wait declaration while preserving its timeout bounds and tool order.
+        if let Some(wait) = specs.iter_mut().find(|spec| spec.name == "wait_agent") {
+            if let Some(properties) = wait
+                .parameters
+                .get_mut("properties")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                properties.retain(|name, _| name == "timeout_ms");
+            }
+            wait.description = tools::WaitAgentTool::DESCRIPTION.to_string();
+        }
+        specs
     }
 }
 
@@ -1957,29 +1969,48 @@ async fn process_conversation_turn_inner(
             None
         };
 
+        let reliable_batch = committed_batch
+            .as_ref()
+            .filter(|_| ctx.events.is_reliable());
         let bind_turn_id = active_turn_id(&ctx);
         if let Ok(mut slot) = ctx.request_surfaces.lock() {
             let reviewed = ctx.bridge.reviewed_declarations();
-            for call in &tool_calls {
-                if super::tool_calls::is_spawn_agent_invocation(call, &exec.tools, reviewed) {
-                    slot.record_in_batch(
-                        batch_id,
-                        bind_turn_id.clone(),
-                        call.id.clone(),
-                        step_context.clone(),
-                    );
+            for (index, call) in tool_calls.iter().enumerate() {
+                if !super::tool_calls::is_spawn_agent_invocation(call, &exec.tools, reviewed) {
+                    continue;
                 }
+                // Reliable dispatch passes the reserved display ID to ToolContext.
+                // Native dispatch uses the provider ID, including for early calls.
+                let execution_call_id = if let Some(batch) = reliable_batch {
+                    let Some(display_id) = batch
+                        .entries
+                        .get(index)
+                        .filter(|entry| entry.selected && entry.provider_call_id == call.id)
+                        .and_then(|entry| entry.display_id.as_deref())
+                    else {
+                        continue;
+                    };
+                    display_id
+                } else {
+                    &call.id
+                };
+                slot.record_in_batch(
+                    batch_id,
+                    bind_turn_id.clone(),
+                    execution_call_id,
+                    step_context.clone(),
+                );
             }
         }
 
-        let batch = if committed_batch.is_some() && ctx.events.is_reliable() {
+        let batch = if let Some(reliable_batch) = reliable_batch {
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
             }
             if stop_reason == Some(StopReason::MaxTokens) {
                 fail_truncated_tool_calls_with_batch(
                     tool_calls,
-                    committed_batch.as_ref(),
+                    Some(reliable_batch),
                     &ctx,
                     &exec.tools,
                     &cancel,
@@ -1988,7 +2019,7 @@ async fn process_conversation_turn_inner(
             } else {
                 execute_batch_with_reads(
                     tool_calls,
-                    committed_batch.as_ref(),
+                    Some(reliable_batch),
                     &ctx,
                     &cancel,
                     &exec.tools,

@@ -1202,7 +1202,15 @@ pub fn unpack_responses_tool_id(stored: &str) -> ResponsesToolId<'_> {
 }
 
 pub fn wrap_system_reminder(content: &str) -> String {
-    if content.contains("<system-reminder>") {
+    if content.starts_with("<fork_context ") && content.ends_with("</fork_context>") {
+        // Apply the handoff at encoding so persisted fork boundaries also get it.
+        format!(
+            "<system-reminder>\n\
+             You are the child agent named in this fork context. Earlier agent identities and tasks belong to the inherited conversation.\n\
+             Carry out your own assigned task. Your final response is delivered to your parent automatically. You do not need to send a separate message or wait to deliver it.\n\n\
+             {content}\n</system-reminder>"
+        )
+    } else if content.contains("<system-reminder>") {
         content.to_string()
     } else {
         format!("<system-reminder>\n{content}\n</system-reminder>")

@@ -54,6 +54,8 @@ When working in subdirectories not listed above, check for additional AGENTS.md 
 
 # Agent Capabilities
 
+In a full-history fork, use the most recent runtime-provided `<fork_context>` reminder for your identity, role, and task. The identity and coordination addresses in this shared system prompt describe the agent that originally received it. The fork context does not grant additional permission.
+
 - Agent path: `/root`
 - Role: `default`
 - Can delegate subagents: yes
