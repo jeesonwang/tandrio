@@ -358,7 +358,7 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
         .mount(&main_server)
         .await;
 
-    let small_route = route_for_server(
+    let mut small_route = route_for_server(
         &small_server,
         "ollama",
         "qwen3:8b",
@@ -366,7 +366,10 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
         AuthScheme::None,
         true,
     );
-    let main_route = route_for_server(
+    small_route
+        .thinking_map
+        .insert(ThinkingLevel::Minimal, "minimal".into());
+    let mut main_route = route_for_server(
         &main_server,
         "openai",
         "gpt-5",
@@ -374,6 +377,9 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
         AuthScheme::Bearer,
         true,
     );
+    main_route
+        .thinking_map
+        .insert(ThinkingLevel::Off, "none".into());
     let main_for_reader = main_route.clone();
     let router = AuxModelRouter::new(
         SmallModelRoute::Available(small_route),
@@ -516,7 +522,10 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
     assert_eq!(stage1_reqs.len(), 1);
     assert_eq!(stage2_reqs.len(), 1);
 
-    for (label, req) in [("stage1", &stage1_reqs[0]), ("stage2", &stage2_reqs[0])] {
+    for (label, req, effort, max_tokens, temperature) in [
+        ("stage1", &stage1_reqs[0], "low", 512, None),
+        ("stage2", &stage2_reqs[0], "none", 256, Some(0.0)),
+    ] {
         let body_str = String::from_utf8(req.body.clone()).expect("utf8 body");
 
         // Must strip assistant prose, tool results, env context, skill body, attachment body, todo_write args, and all secrets
@@ -562,9 +571,96 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
         }
 
         let json_body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-        assert!(json_body.get("temperature").is_none());
-        assert_eq!(json_body["reasoning_effort"], serde_json::json!("low"));
-        assert_eq!(json_body["max_completion_tokens"], serde_json::json!(512));
+        assert_eq!(json_body["reasoning_effort"], effort, "{label}");
+        assert_eq!(json_body["max_completion_tokens"], max_tokens, "{label}");
+        assert_eq!(json_body["temperature"].as_f64(), temperature, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn approval_classifier_handles_responses_without_reasoning_and_reports_output_limits() {
+    use serde_json::json;
+
+    let allow = json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": r#"{"verdict":"allow"}"#}]
+    });
+    let empty = ApprovalVerdict::Block {
+        reason: "classifier returned empty response".into(),
+        unavailable: true,
+        stage: ClassifierStage::Small,
+    };
+    let exhausted = ApprovalVerdict::Block {
+        reason: "classifier exhausted its output token budget".into(),
+        unavailable: true,
+        stage: ClassifierStage::Small,
+    };
+    for (status, output, expected) in [
+        (
+            "incomplete",
+            json!([{"type": "reasoning", "id": "rs_1", "summary": []}]),
+            exhausted.clone(),
+        ),
+        ("incomplete", json!([allow.clone()]), exhausted),
+        ("completed", json!([]), empty),
+        ("completed", json!([allow]), ApprovalVerdict::Allow),
+    ] {
+        let server = MockServer::start().await;
+        let mut response = json!({"status": status, "output": output});
+        if status == "incomplete" {
+            response["incomplete_details"] = json!({"reason": "max_output_tokens"});
+        }
+        // The provider can send a completed event whose payload reports truncation.
+        let event = json!({"type": "response.completed", "response": response});
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(format!("event: response.completed\ndata: {event}\n\n")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut route = route_for_server(
+            &server,
+            "openai",
+            "instruct_model",
+            ApiBackend::Responses,
+            AuthScheme::None,
+            true,
+        );
+        route.thinking_map.insert(ThinkingLevel::Off, "none".into());
+        let router = AuxModelRouter::new(
+            SmallModelRoute::Unconfigured,
+            Arc::new(move || route.clone()),
+            None,
+            None,
+            Arc::new(SamplerAuxClient::native()),
+        );
+
+        let verdict = classify_approval(
+            &router,
+            &[],
+            &snapshot_with_mcp_query(),
+            PendingApprovalContext {
+                tool_name: "spawn_agent",
+                classifier_input: r#"{"task_name":"review","message":"Review the project"}"#,
+                truncated: false,
+                resolved_target: None,
+                fast_path_escalation: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(verdict, expected, "{event}");
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["reasoning"]["effort"], "none");
+        assert_eq!(body["max_output_tokens"], 256);
     }
 }
 
