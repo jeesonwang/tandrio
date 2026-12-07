@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::time::Instant;
 
+use protocol::conversation::responses::reasoning_display_text;
 use protocol::{
     pack_responses_tool_id, validate_provider_state_limits, ApiBackend, AssistantPhase,
     BackendToolCallItem, ConversationItem, ConversationResponse, ProviderRawItem, ProviderScope,
@@ -300,21 +301,11 @@ fn items_from_output(
             Some("reasoning") => {
                 result.flush_assistant();
                 let encrypted = item["encrypted_content"].as_str().map(str::to_string);
-                let summary_text = item["summary"]
-                    .as_array()
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .filter_map(|p| p["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("")
-                    })
-                    .filter(|t| !t.is_empty());
                 result
                     .items
                     .push(ConversationItem::Reasoning(ReasoningItem {
                         scope: scope.clone(),
-                        text: summary_text,
+                        text: reasoning_display_text(item),
                         encrypted,
                         id: item["id"].as_str().map(str::to_string),
                         raw: Some(captured.raw.clone()),

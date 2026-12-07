@@ -7,6 +7,30 @@ use super::{
 };
 use crate::ApiBackend;
 
+/// Extract the display text of a Responses reasoning output item.
+pub fn reasoning_display_text(item: &Value) -> Option<String> {
+    if item["type"] != "reasoning" {
+        return None;
+    }
+    let summary: String = item["summary"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    if !summary.is_empty() {
+        return Some(summary);
+    }
+
+    let content: String = item["content"]
+        .as_array()?
+        .iter()
+        .filter(|part| part["type"] == "reasoning_text")
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    (!content.is_empty()).then_some(content)
+}
+
 pub fn encode_responses(req: &ConversationRequest) -> Result<Value, ProviderStateError> {
     encode_responses_with_options(req, None)
 }

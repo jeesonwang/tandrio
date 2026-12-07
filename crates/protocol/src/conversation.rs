@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -449,6 +450,18 @@ pub struct ReasoningItem {
 }
 
 impl ReasoningItem {
+    /// Return saved display text, or recover it from an older Responses item.
+    pub fn display_text(&self) -> Option<Cow<'_, str>> {
+        if let Some(text) = self.text.as_deref().filter(|text| !text.is_empty()) {
+            return Some(Cow::Borrowed(text));
+        }
+        if self.scope.backend != ApiBackend::Responses {
+            return None;
+        }
+        let raw = self.raw.as_ref()?.parse_wire_copy().ok()?;
+        responses::reasoning_display_text(&raw).map(Cow::Owned)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.as_deref().unwrap_or("").is_empty()
             && self.encrypted.as_deref().unwrap_or("").is_empty()

@@ -51,6 +51,8 @@ use tokio::time::{sleep, timeout};
 
 #[path = "session_ui_tests/notifications.rs"]
 mod notifications;
+#[path = "session_ui_tests/thought_resume.rs"]
+mod thought_resume;
 #[path = "session_ui_tests/tool_lifecycle.rs"]
 mod tool_lifecycle;
 

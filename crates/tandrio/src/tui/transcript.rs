@@ -1164,15 +1164,14 @@ impl TranscriptModel {
                 }
                 ConversationItem::Reasoning(item) => {
                     let text = item
-                        .text
-                        .as_deref()
-                        .filter(|body| !body.is_empty())
-                        .or_else(|| mirrored_reasoning.get(&index).copied());
+                        .display_text()
+                        .map(|text| text.into_owned())
+                        .or_else(|| mirrored_reasoning.get(&index).map(|&text| text.to_owned()));
                     entries.push(self.history_thought(text, item.duration_ms));
                 }
                 ConversationItem::Assistant(assistant) => {
                     if let Some(&text) = mirrored_reasoning.get(&index) {
-                        entries.push(self.history_thought(Some(text), None));
+                        entries.push(self.history_thought(Some(text.to_owned()), None));
                     }
                     if !assistant.content.is_empty() {
                         entries.push(TranscriptEntry::Assistant {
@@ -1327,10 +1326,14 @@ impl TranscriptModel {
         self.bump_revision();
     }
 
-    fn history_thought(&mut self, text: Option<&str>, duration_ms: Option<u64>) -> TranscriptEntry {
+    fn history_thought(
+        &mut self,
+        text: Option<String>,
+        duration_ms: Option<u64>,
+    ) -> TranscriptEntry {
         TranscriptEntry::Thought {
             id: self.alloc_id(),
-            text: text.map(str::to_owned),
+            text,
             duration: duration_ms.map(Duration::from_millis),
             live: false,
             collapsed: true,
