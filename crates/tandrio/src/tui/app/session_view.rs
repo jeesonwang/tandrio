@@ -340,6 +340,9 @@ impl SessionView for TuiView {
             }
             _ => None,
         };
+        if let Some(tools::ToolDisplayData::PermissionDetails(details)) = &preview.display {
+            state.details = Some(crate::tui::transcript::sanitize_user_visible(details));
+        }
         if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
             state.edit_preview = true;
             state.summary = format!(

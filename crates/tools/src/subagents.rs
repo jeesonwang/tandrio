@@ -15,7 +15,7 @@ use crate::task_logs::TaskLogPage;
 use crate::tasks::{KillOutcome, ShutdownCleanupReport, TaskRecordSnapshot};
 use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 
-const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 impl AgentSnapshot {
     /// Actual in-memory clone footprint, including non-serialized live fields.
@@ -146,6 +146,20 @@ fn validate_message(message: &str) -> Result<(), &'static str> {
         return Err("Message exceeds 64 KiB.");
     }
     Ok(())
+}
+
+fn project_agent_message(message: &str) -> ClassifierProjection {
+    // Review the whole task or message within the execution limit.
+    if message.len() > MAX_MESSAGE_BYTES {
+        return ClassifierProjection {
+            text: "[omitted: message exceeds 64 KiB]".into(),
+            truncated: true,
+        };
+    }
+    ClassifierProjection {
+        text: crate::classifier_input::redact_sensitive_text_multiline(message).0,
+        truncated: false,
+    }
 }
 
 fn invalid_arguments(message: &str) -> ToolRunResult {
@@ -548,16 +562,6 @@ pub trait AgentControl: Send + Sync {
     /// or file bytes.
     fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError>;
 
-    /// Resolve a role's configured default model token for preflight/classifier preview.
-    fn role_default_model(&self, _agent_type: Option<&str>) -> Option<String> {
-        None
-    }
-
-    /// Resolve a role's configured default `fork_turns` for preflight/classifier preview.
-    fn role_default_fork_turns(&self, _agent_type: Option<&str>) -> Option<ForkTurns> {
-        None
-    }
-
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError>;
 
     async fn read_tree_task_log_page(
@@ -801,14 +805,8 @@ impl Tool for SpawnAgentTool {
             &args.task_name,
             crate::classifier_input::MAX_NAME_CHARS,
         );
-        let mut truncated = task_name.truncated;
-        // Review the whole task within the tool's input limit. The classifier checks its own context budget.
-        let message = if args.message.len() <= MAX_MESSAGE_BYTES {
-            crate::classifier_input::redact_sensitive_text_multiline(&args.message).0
-        } else {
-            truncated = true;
-            "[omitted: message exceeds 64 KiB]".to_string()
-        };
+        let message = project_agent_message(&args.message);
+        let mut truncated = task_name.truncated || message.truncated;
         let mut obj = serde_json::Map::new();
         if let Some(agent_type) = args
             .agent_type
@@ -869,7 +867,7 @@ impl Tool for SpawnAgentTool {
             "task_name".into(),
             serde_json::Value::String(task_name.text),
         );
-        obj.insert("message".into(), serde_json::Value::String(message));
+        obj.insert("message".into(), serde_json::Value::String(message.text));
         ClassifierProjection {
             text: serde_json::Value::Object(obj).to_string(),
             truncated,
@@ -967,10 +965,7 @@ impl Tool for SendAgentMessageTool {
             &args.target,
             crate::classifier_input::MAX_NAME_CHARS,
         );
-        let message = crate::classifier_input::redact_and_bound(
-            &args.message,
-            crate::classifier_input::MAX_STRING_CHARS,
-        );
+        let message = project_agent_message(&args.message);
         let text = serde_json::json!({
             "target": target.text,
             "mode": args.mode,

@@ -565,6 +565,7 @@ pub struct CapturedRequestContext {
     pub(crate) cache_policy: prompt_cache::ForkCachePolicy,
     pub surface: Arc<crate::subagents::ForkRequestSurface>,
     pub role_catalog: Arc<agent::RoleCatalog>,
+    pub(crate) parent_history_len: usize,
 }
 
 /// Bounded per-call cache of exact request contexts captured right before sampling.
@@ -1890,7 +1891,7 @@ impl ExtensionOps {
     }
 }
 
-pub(crate) use processing::PresentationCache;
+pub(crate) use processing::{PresentationCache, COMPLETION_NOTICE_BYTES};
 
 #[cfg(test)]
 mod tests {

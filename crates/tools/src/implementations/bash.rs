@@ -1592,10 +1592,9 @@ impl Tool for BashTool {
     }
 
     fn classifier_projection(&self, args: &Self::Args) -> ClassifierProjection {
-        let command = crate::classifier_input::redact_and_bound_multiline(
-            &args.command,
-            crate::classifier_input::MAX_STRING_CHARS,
-        );
+        // Review the entire command subject to the classifier's context budget.
+        let command =
+            crate::classifier_input::redact_and_bound_multiline(&args.command, usize::MAX);
         let mut obj = serde_json::Map::new();
         obj.insert("command".into(), serde_json::Value::String(command.text));
         if let Some(timeout) = args.timeout {

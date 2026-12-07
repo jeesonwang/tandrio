@@ -67,10 +67,6 @@ pub fn child_control_for(
 
 #[async_trait]
 impl AgentControl for AgentControlView {
-    fn role_default_fork_turns(&self, agent_type: Option<&str>) -> Option<ForkTurns> {
-        self.manager.role_default_fork_turns(agent_type)
-    }
-
     async fn spawn_agent(
         &self,
         task_name: &str,
@@ -183,10 +179,6 @@ impl AgentControl for AgentControlView {
     fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError> {
         let resolved = self.resolve_view_path(target_path)?;
         self.manager.read_transcript(resolved.as_str())
-    }
-
-    fn role_default_model(&self, agent_type: Option<&str>) -> Option<String> {
-        self.manager.role_default_model(agent_type)
     }
 
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {

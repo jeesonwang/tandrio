@@ -57,6 +57,8 @@ pub struct AuxCallOptions {
 pub enum AuxLlmError {
     #[error("aux llm request timed out")]
     Timeout,
+    #[error("aux llm request exceeded context budget: {0}")]
+    ContextExceeded(String),
     #[error("aux llm request cancelled")]
     Cancelled,
     #[error("aux llm provider unauthorized or disabled: {0}")]
@@ -580,7 +582,17 @@ fn apply_options_to_request(
         }
     }
     if matches!(request.reasoning, ReasoningRequest::Omit) {
-        request.reasoning = resolve_reasoning_request(route, options.thinking_level);
+        let approval_off = options.role == AuxModelRole::ApprovalClassify
+            && options.thinking_level == Some(ThinkingLevel::Off)
+            && route.reasoning;
+        request.reasoning = if approval_off && route.endpoint.api_backend == ApiBackend::Messages {
+            ReasoningRequest::MessagesDisabled
+        } else if approval_off && !route.thinking_map.contains_key(&ThinkingLevel::Off) {
+            // An unsupported Off level must not clamp upward to active reasoning.
+            ReasoningRequest::Omit
+        } else {
+            resolve_reasoning_request(route, options.thinking_level)
+        };
     }
 }
 
@@ -632,14 +644,60 @@ fn map_one_shot_error(err: OneShotSamplingError) -> AuxLlmError {
         OneShotSamplingError::Timeout => AuxLlmError::Timeout,
         OneShotSamplingError::Cancelled => AuxLlmError::Cancelled,
         OneShotSamplingError::Access(access_err) => map_access_error(access_err),
-        OneShotSamplingError::BudgetShortfall { .. } => AuxLlmError::RequestFailed(err.to_string()),
+        OneShotSamplingError::BudgetShortfall { .. } => {
+            AuxLlmError::ContextExceeded(err.to_string())
+        }
         OneShotSamplingError::Sampling(sampling_err) => match sampling_err {
             SamplingError::Auth { .. } => {
                 AuxLlmError::UnauthorizedOrDisabled(sampling_err.to_string())
             }
             SamplingError::Cancelled => AuxLlmError::Cancelled,
+            overflow if overflow.is_context_overflow_hint() => {
+                AuxLlmError::ContextExceeded(overflow.to_string())
+            }
             other => AuxLlmError::RequestFailed(other.to_string()),
         },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExtractedUserText {
+    Text(String),
+    Empty,
+    Unavailable,
+}
+
+pub(crate) fn extract_user_text_status_with_store(
+    user: &UserItem,
+    client_store: Option<&chat::ClientContentStore>,
+) -> ExtractedUserText {
+    if let Some(skill) = &user.skill_invocation {
+        return extract_skill_user_text(skill)
+            .map_or(ExtractedUserText::Empty, ExtractedUserText::Text);
+    }
+    if let Some(authored) = &user.user_authored_text {
+        return if !authored.trim().is_empty() {
+            ExtractedUserText::Text(authored.clone())
+        } else {
+            ExtractedUserText::Empty
+        };
+    }
+    if let Some(meta) = &user.client_message {
+        // Legacy ACP items have `client_message: Some` and `user_authored_text: None`.
+        // Their `content` field mixes user text with embedded resources; never fall back to it.
+        let Some(blocks) =
+            client_store.and_then(|store| store.load_blocks_sync(&meta.content_ref).ok())
+        else {
+            return ExtractedUserText::Unavailable;
+        };
+        return extract_user_text_from_client_blocks(&blocks)
+            .map_or(ExtractedUserText::Empty, ExtractedUserText::Text);
+    }
+    let text = strip_attached_file_blocks(&user.content);
+    if !text.trim().is_empty() {
+        ExtractedUserText::Text(text)
+    } else {
+        ExtractedUserText::Empty
     }
 }
 
@@ -647,26 +705,10 @@ pub(crate) fn extract_user_text_source_with_store(
     user: &UserItem,
     client_store: Option<&chat::ClientContentStore>,
 ) -> Option<String> {
-    if let Some(skill) = &user.skill_invocation {
-        return extract_skill_user_text(skill);
+    match extract_user_text_status_with_store(user, client_store) {
+        ExtractedUserText::Text(text) => Some(text),
+        ExtractedUserText::Empty | ExtractedUserText::Unavailable => None,
     }
-    if let Some(authored) = &user.user_authored_text {
-        if !authored.trim().is_empty() {
-            return Some(authored.clone());
-        }
-        return None;
-    }
-    if let Some(meta) = &user.client_message {
-        // Legacy ACP items have `client_message: Some` and `user_authored_text: None`.
-        // Their `content` field mixes user text with embedded resources; never fall back to it.
-        let blocks = client_store?.load_blocks_sync(&meta.content_ref).ok()?;
-        return extract_user_text_from_client_blocks(&blocks);
-    }
-    let text = strip_attached_file_blocks(&user.content);
-    if !text.trim().is_empty() {
-        return Some(text);
-    }
-    None
 }
 
 pub(crate) fn strip_attached_file_blocks(raw: &str) -> String {

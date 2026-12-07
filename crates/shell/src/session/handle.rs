@@ -888,8 +888,12 @@ impl SessionRef {
     pub(crate) async fn append_agent_message(
         &self,
         message: protocol::AgentMessageDraft,
-    ) -> Result<protocol::AgentMessageReceipt, String> {
-        append_agent_message_on_chat(self.chat.as_ref(), message).await
+    ) -> chat::ChatResult<protocol::AgentMessageReceipt> {
+        self.chat
+            .as_ref()
+            .ok_or(chat::ChatError::ActorClosed)?
+            .append_agent_message(message)
+            .await
     }
 
     pub(crate) async fn snapshot_for_fork(&self) -> Result<ForkSnapshot, String> {

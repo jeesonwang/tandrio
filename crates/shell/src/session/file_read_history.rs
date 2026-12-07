@@ -931,6 +931,10 @@ impl ForkReadHistory {
         }
     }
 
+    pub(crate) fn excluded_prompt_indexes(&self) -> &BTreeSet<u64> {
+        &self.excluded
+    }
+
     pub(crate) fn inherited(
         self,
         copied: &[(usize, usize)],

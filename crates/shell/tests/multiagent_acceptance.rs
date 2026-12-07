@@ -7271,6 +7271,350 @@ async fn v2_delta_fork_all_prefix_cache_sidecar_effort_auto_and_reload() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_fork_copies_the_parent_model_visible_prefix() {
+    let fixture = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call(
+                "spawn-visible",
+                "spawn_agent",
+                json!({"task_name": "review", "fork_turns": "all", "message": "Review the tests."}),
+            )]),
+            completed("Review started."),
+        ],
+        vec![("default", vec![vec![completed("Review complete.")]])],
+        Arc::new(AtomicPermission::allow_all()),
+        |wiring, _| wiring,
+    )
+    .await;
+    let hidden = "Keep this turn in display history only.";
+    fixture
+        .root_chat
+        .push_item(ConversationItem::user(
+            "<environment_context>\nReview workspace\n</environment_context>",
+        ))
+        .await
+        .unwrap();
+    let index = fixture.root_chat.reserve_prompt_index().await.unwrap();
+    fixture
+        .root_chat
+        .push_indexed_user_message(hidden.into(), index)
+        .await
+        .unwrap();
+    fixture
+        .root_chat
+        .push_item(ConversationItem::assistant("Hidden turn output.", vec![]))
+        .await
+        .unwrap();
+    fixture
+        .root_chat
+        .associate_prompt_id("hidden", index)
+        .await
+        .unwrap();
+    fixture
+        .root_chat
+        .exclude_turn_from_model_context("hidden")
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        prompt_outcome(&fixture.root_handle, "fork-visible", "Delegate a review.").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let control = fixture.root_handle.agent_control().unwrap();
+    wait_for_status(control.as_ref(), "/root/review", AgentStatus::Completed).await;
+    let parent = &fixture.root_probe.captured_requests()[0];
+    let child_probe = fixture.child_probes.lock().unwrap()["default:all"][0].clone();
+    let child = &child_probe.captured_requests()[0];
+    let child_text = serde_json::to_string(&child.items).unwrap();
+    assert!(!child_text.contains(hidden) && !child_text.contains("Hidden turn output."));
+    let parent_wire = encode_chat_completions(parent).unwrap();
+    let child_wire = encode_chat_completions(child).unwrap();
+    let parent_prefix = parent_wire["messages"].as_array().unwrap();
+    let child_messages = child_wire["messages"].as_array().unwrap();
+    assert_eq!(
+        child_messages.get(..parent_prefix.len()),
+        Some(parent_prefix.as_slice()),
+        "a display-only turn changed the inherited request prefix"
+    );
+    fixture.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_fork_preserves_unavailable_legacy_client_text() {
+    let fixture = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call(
+                "spawn-legacy",
+                "spawn_agent",
+                json!({"task_name": "review", "fork_turns": "all", "message": "Review the tests."}),
+            )]),
+            completed("Review started."),
+        ],
+        vec![("default", vec![vec![completed("Review complete.")]])],
+        Arc::new(AtomicPermission::allow_all()),
+        |wiring, _| wiring,
+    )
+    .await;
+    let ConversationItem::User(mut legacy) = ConversationItem::user("Legacy display content.")
+    else {
+        unreachable!()
+    };
+    legacy.client_message = Some(protocol::ClientMessageMeta {
+        message_id: "old-client-message".into(),
+        content_ref: protocol::StoredContentRef {
+            relative_path: "missing.json".into(),
+            sha256: "0".repeat(64),
+            bytes: 30,
+        },
+        history_epoch: 0,
+    });
+    fixture
+        .root_chat
+        .push_item(ConversationItem::User(legacy))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        prompt_outcome(&fixture.root_handle, "fork-legacy", "Delegate a review.").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let control = fixture.root_handle.agent_control().unwrap();
+    wait_for_status(control.as_ref(), "/root/review", AgentStatus::Completed).await;
+    let child_probe = fixture.child_probes.lock().unwrap()["default:all"][0].clone();
+    let captures = child_probe.captured_requests();
+    let pending = shell::aux_model::PendingApprovalContext {
+        tool_name: "bash",
+        classifier_input: r#"{"command":"git status"}"#,
+        truncated: false,
+        resolved_target: None,
+        fast_path_escalation: None,
+    };
+    let classifier = shell::aux_model::approval::build_classifier_transcript(
+        &captures[0].items,
+        &tools::ToolSnapshot::default(),
+        &pending,
+    );
+    assert!(matches!(
+        classifier.last(),
+        Some(ConversationItem::User(user)) if user.content.starts_with("Host notice: Some user instructions are unavailable.")
+    ));
+    fixture.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_fork_keeps_historical_calls_without_replaying_current_sibling_tasks() {
+    let first = "Review the parser for correctness.";
+    let second = "Review tests for coverage.";
+    let historical = "Summarize the previous review.";
+    let fixture = HostFixture::new(
+        vec![
+            calls_response(vec![
+                tool_call(
+                    "fork-a",
+                    "spawn_agent",
+                    json!({
+                        "task_name":"parser", "fork_turns":"all", "message":first
+                    }),
+                ),
+                tool_call(
+                    "fork-b",
+                    "spawn_agent",
+                    json!({
+                        "task_name":"coverage", "fork_turns":"all", "message":second
+                    }),
+                ),
+            ]),
+            completed("Both reviews started."),
+        ],
+        vec![(
+            "default",
+            vec![vec![completed("Done")], vec![completed("Done")]],
+        )],
+        Arc::new(AtomicPermission::allow_all()),
+        |wiring, _| wiring,
+    )
+    .await;
+    fixture
+        .root_handle
+        .push_item(ConversationItem::user("Review the earlier changes."))
+        .await
+        .unwrap();
+    fixture
+        .root_handle
+        .push_item(ConversationItem::assistant(
+            "",
+            vec![tool_call(
+                "old-spawn",
+                "spawn_agent",
+                json!({"task_name":"earlier", "message":historical}),
+            )],
+        ))
+        .await
+        .unwrap();
+    fixture
+        .root_handle
+        .push_item(ConversationItem::tool_result(
+            "old-spawn",
+            "Earlier review complete.",
+        ))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        prompt_outcome(
+            &fixture.root_handle,
+            "fork-review",
+            "Run two independent reviews."
+        )
+        .await,
+        TurnOutcome::Completed { .. }
+    ));
+    let control = fixture.root_handle.agent_control().unwrap();
+    for path in ["/root/parser", "/root/coverage"] {
+        wait_for_status(control.as_ref(), path, AgentStatus::Completed).await;
+    }
+    let probes = fixture.child_probes.lock().unwrap()["default:all"].clone();
+    assert_eq!(probes.len(), 2);
+    for probe in probes {
+        let request = &probe.captured_requests()[0];
+        assert_tool_pairing(request);
+        let calls: Vec<&ToolCall> = request
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Assistant(a) => Some(a.tool_calls.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(calls
+            .iter()
+            .any(|call| call.id == "old-spawn" && call.arguments.contains(historical)));
+        for id in ["fork-a", "fork-b"] {
+            let call = calls.iter().find(|call| call.id == id).unwrap();
+            assert!(!call.arguments.contains(first) && !call.arguments.contains(second));
+        }
+        let task = request
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::AgentMessage(task) if task.kind == AgentMessageKind::Followup => {
+                    Some(task)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let expected = if task.recipient_path == "/root/parser" {
+            first
+        } else {
+            second
+        };
+        assert_eq!(task.body, expected);
+    }
+    fixture.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn structured_result_preserves_json_within_the_agent_message_limit() {
+    let review = json!({
+        "overall_correctness": "correct",
+        "explanation": "Verified the parser behavior. ".repeat(350),
+        "confidence": 0.95,
+    });
+    let output = review.to_string();
+    assert!(output.len() > NOTICE_CAP);
+    let oversized = json!({
+        "overall_correctness": "correct",
+        "explanation": "Verified the parser behavior. ".repeat(2_400),
+        "confidence": 0.95,
+    })
+    .to_string();
+    assert!(oversized.len() > 64 * 1024);
+    let fixture = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call("start-review", "spawn_agent", json!({
+                "task_name":"review", "agent_type":"reviewer", "message":"Review tests and return your findings."
+            }))]),
+            completed("Review started."),
+            calls_response(vec![tool_call("start-large-review", "spawn_agent", json!({
+                "task_name":"large_review", "agent_type":"reviewer", "message":"Review the rest of the tests."
+            }))]),
+            completed("Review read."),
+        ],
+        vec![("reviewer", vec![vec![completed(&output)], vec![completed(&oversized)]])],
+        Arc::new(AtomicPermission::allow_all()),
+        |wiring, _| wiring,
+    ).await;
+    let _ = prompt_outcome(&fixture.root_handle, "start", "Delegate a review.").await;
+    let is_review_result = |item: &ConversationItem| {
+        matches!(item, ConversationItem::AgentMessage(message)
+            if message.kind == AgentMessageKind::TurnResult
+                && message.sender_path == "/root/review")
+    };
+    wait_until_async("structured result in parent history", || async {
+        fixture
+            .root_handle
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .any(is_review_result)
+    })
+    .await;
+    let items = fixture.root_handle.items().await.unwrap();
+    let mut results = items.iter().filter(|item| is_review_result(item));
+    let Some(ConversationItem::AgentMessage(result)) = results.next() else {
+        panic!("expected the review result");
+    };
+    assert!(results.next().is_none());
+    assert_eq!(result.status, Some(protocol::AgentTurnStatus::Completed));
+    assert!(!result.truncated);
+    assert_eq!(serde_json::from_str::<Value>(&result.body).unwrap(), review);
+    assert_eq!(result.body, output);
+
+    let control = fixture.root_handle.agent_control().unwrap();
+    let child = wait_for_status(control.as_ref(), "/root/review", AgentStatus::Completed).await;
+    let preview = child.message.as_deref().expect("review preview");
+    assert!(child.result_truncated && preview.len() <= NOTICE_CAP);
+    assert!(output.starts_with(preview));
+
+    let _ = prompt_outcome(&fixture.root_handle, "continued", "Read the review.").await;
+    assert!(fixture
+        .root_probe
+        .captured_requests()
+        .iter()
+        .any(|request| request.items.iter().any(|item| {
+            matches!(item, ConversationItem::AgentMessage(message) if message == result)
+        })));
+
+    let is_oversized_result = |item: &ConversationItem| {
+        matches!(item, ConversationItem::AgentMessage(message)
+            if message.kind == AgentMessageKind::TurnResult
+                && message.sender_path == "/root/large_review")
+    };
+    wait_until_async("oversized result notice", || async {
+        fixture
+            .root_handle
+            .items()
+            .await
+            .unwrap()
+            .iter()
+            .any(is_oversized_result)
+    })
+    .await;
+    let items = fixture.root_handle.items().await.unwrap();
+    let Some(ConversationItem::AgentMessage(result)) =
+        items.iter().find(|item| is_oversized_result(item))
+    else {
+        panic!("expected a result for the oversized output");
+    };
+    assert_eq!(result.status, Some(protocol::AgentTurnStatus::Errored));
+    assert!(result.truncated && result.body.len() <= NOTICE_CAP);
+    assert!(result.body.contains("65536-byte agent message limit"));
+    fixture.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
     let custom_model = plain_route("custom", "custom-model", 64_000, true);
     let f = HostFixture::new(

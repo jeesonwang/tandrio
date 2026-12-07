@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use protocol::{clamp_thinking_level, ConversationItem, RouteItem, ThinkingLevel};
 use sampler::{derive_provider_scope, EndpointUpdate, SamplerConfig, SamplerHandle};
 
-use super::RouteSnapshot;
+use super::{RouteSnapshot, TurnCtx};
 
 /// Memory route after a resume or rewind bind. The sampler is already on this
 /// endpoint when `sampling_blocked` is false.
@@ -273,6 +273,20 @@ pub(crate) fn in_effect_endpoint(sampler: &SamplerHandle, accepts_images: bool) 
     endpoint.max_completion_tokens = sampler.max_completion_tokens();
     endpoint.accepts_images = accepts_images;
     endpoint
+}
+
+pub(crate) fn current_route_snapshot(ctx: &TurnCtx) -> RouteSnapshot {
+    let endpoint = in_effect_endpoint(&ctx.sampler, ctx.accepts_images);
+    let startup_thinking = *ctx.thinking_level.lock().unwrap_or_else(|p| p.into_inner());
+    RouteSnapshot {
+        route_name: ctx.route_name.clone(),
+        model_id: endpoint.model.clone(),
+        parallel_tool_calls: endpoint.parallel_tool_calls,
+        endpoint,
+        reasoning: ctx.reasoning,
+        startup_thinking,
+        thinking_map: ctx.thinking_map.clone(),
+    }
 }
 
 fn bind_startup(

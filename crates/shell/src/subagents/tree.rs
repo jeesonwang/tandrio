@@ -1582,11 +1582,29 @@ impl TreeState {
         }
     }
 
+    #[cfg(test)]
     pub fn finish_turn_and_claim_next(
         &mut self,
         session_id: &str,
         finished_turn_id: &str,
         outcome: &TurnOutcome,
+        allow_chain: bool,
+    ) -> Option<NextAgentTurn> {
+        self.finish_turn_and_claim_next_with_terminal(
+            session_id,
+            finished_turn_id,
+            outcome,
+            None,
+            allow_chain,
+        )
+    }
+
+    pub fn finish_turn_and_claim_next_with_terminal(
+        &mut self,
+        session_id: &str,
+        finished_turn_id: &str,
+        outcome: &TurnOutcome,
+        resolved_terminal: Option<(AgentTurnStatus, Option<String>, bool)>,
         allow_chain: bool,
     ) -> Option<NextAgentTurn> {
         let (runtime_gen, stopping, active_turn_id) = {
@@ -1697,12 +1715,20 @@ impl TreeState {
         }
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
             if !was_result_delivered {
-                if node.status != AgentStatus::Shutdown {
-                    node.status = agent_status_from_turn_outcome(outcome);
-                }
-                if node.last_turn_id.as_deref() != Some(finished_turn_id) {
-                    node.last_turn_message = None;
-                    node.last_turn_truncated = false;
+                if let Some((turn_status, message, truncated)) = resolved_terminal {
+                    if node.status != AgentStatus::Shutdown {
+                        node.status = agent_status_from_turn_status(turn_status);
+                    }
+                    node.last_turn_message = message;
+                    node.last_turn_truncated = truncated;
+                } else {
+                    if node.status != AgentStatus::Shutdown {
+                        node.status = agent_status_from_turn_outcome(outcome);
+                    }
+                    if node.last_turn_id.as_deref() != Some(finished_turn_id) {
+                        node.last_turn_message = None;
+                        node.last_turn_truncated = false;
+                    }
                 }
             }
             node.last_turn_id = Some(finished_turn_id.to_string());

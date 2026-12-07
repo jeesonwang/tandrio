@@ -308,61 +308,6 @@ fn find_route_by_token(
     )))
 }
 
-pub(crate) fn preview_route_for_token(
-    routes: &[RouteSnapshot],
-    parent_provider: &str,
-    parent_model: &str,
-    raw_token: &str,
-) -> Result<(String, String), String> {
-    let token = raw_token.trim();
-    if token.is_empty() {
-        return Err("model must not be empty".to_string());
-    }
-
-    if let Some(route) = routes
-        .iter()
-        .find(|r| !r.route_name.is_empty() && format!("{}/{}", r.route_name, r.model_id) == token)
-    {
-        return Ok((route.route_name.clone(), route.model_id.clone()));
-    }
-
-    let by_model: Vec<&RouteSnapshot> = routes.iter().filter(|r| r.model_id == token).collect();
-    if by_model.len() == 1 {
-        return Ok((by_model[0].route_name.clone(), by_model[0].model_id.clone()));
-    }
-    if by_model.len() > 1 {
-        if let Some(same_provider) = by_model.iter().find(|r| r.route_name == parent_provider) {
-            return Ok((
-                same_provider.route_name.clone(),
-                same_provider.model_id.clone(),
-            ));
-        }
-        return Err(format!("ambiguous model '{token}'; specify provider/model"));
-    }
-
-    let by_route_name: Vec<&RouteSnapshot> = routes
-        .iter()
-        .filter(|r| !r.route_name.is_empty() && r.route_name == token)
-        .collect();
-    if by_route_name.len() == 1 {
-        return Ok((
-            by_route_name[0].route_name.clone(),
-            by_route_name[0].model_id.clone(),
-        ));
-    }
-
-    if routes.is_empty()
-        && (token == parent_model
-            || token == parent_provider
-            || (!parent_provider.is_empty()
-                && token == format!("{parent_provider}/{parent_model}")))
-    {
-        return Ok((parent_provider.to_string(), parent_model.to_string()));
-    }
-
-    Err(format!("unknown model '{token}'"))
-}
-
 pub fn available_model_options(
     routes: &[RouteSnapshot],
     fallback_route: &RouteSnapshot,
@@ -809,6 +754,7 @@ pub fn build_child_initial_items(
         initial_task,
         fork_turns,
         parent_items,
+        &BTreeSet::new(),
         parent_is_mid_turn,
         None,
     )
@@ -816,6 +762,42 @@ pub fn build_child_initial_items(
 }
 
 pub(crate) type ForkedHistoryItems = (Vec<ConversationItem>, Vec<(usize, usize)>);
+
+pub(crate) fn omit_replayed_task_messages(items: &mut [ConversationItem]) {
+    const OMITTED: &str = "[task omitted at the fork boundary]";
+    for item in items {
+        let ConversationItem::Assistant(assistant) = item else {
+            continue;
+        };
+        for call in &mut assistant.tool_calls {
+            let deferred_spawn = call.name == "tool_call"
+                && tools::resolve_persisted_tool_call(call, None).0 == "spawn_agent";
+            if call.name != "spawn_agent" && !deferred_spawn {
+                continue;
+            }
+            let mut args = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                .ok()
+                .or_else(|| {
+                    protocol::repaired_tool_arguments(&call.arguments).and_then(|repaired| {
+                        serde_json::from_str::<serde_json::Value>(&repaired).ok()
+                    })
+                })
+                .unwrap_or_else(|| serde_json::json!({}));
+            let task_args = if deferred_spawn {
+                args.get_mut("arguments")
+                    .and_then(serde_json::Value::as_object_mut)
+            } else {
+                args.as_object_mut()
+            };
+            if let Some(task_args) = task_args {
+                task_args.insert("message".into(), OMITTED.into());
+                call.arguments = args.to_string();
+            } else {
+                call.arguments = "{}".into();
+            }
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_child_initial_items_with_rows(
@@ -827,6 +809,7 @@ pub(crate) fn build_child_initial_items_with_rows(
     initial_task: &str,
     fork_turns: ForkTurns,
     parent_items: &[ConversationItem],
+    excluded_prompt_indexes: &BTreeSet<u64>,
     parent_is_mid_turn: bool,
     execution_restrictions: Option<&str>,
 ) -> Result<ForkedHistoryItems, SubagentError> {
@@ -840,7 +823,12 @@ pub(crate) fn build_child_initial_items_with_rows(
         return Ok((items, copied));
     }
 
-    for (parent_row, item) in parent_items.iter().enumerate() {
+    // Use the parent's visibility filter without renumbering rows needed for
+    // file-read proof and tool-result bindings.
+    for parent_row in
+        protocol::RequestBuilder::selected_indices(parent_items, excluded_prompt_indexes)
+    {
+        let item = &parent_items[parent_row];
         match item {
             ConversationItem::System(_)
             | ConversationItem::SessionMeta(_)
@@ -1350,6 +1338,59 @@ mod tests {
 
     use super::*;
     use crate::session::RouteSnapshot;
+
+    #[test]
+    fn fork_replay_omits_deferred_spawn_messages_but_keeps_tool_ids_and_other_arguments() {
+        let mut items = [ConversationItem::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "delegate".into(),
+                    name: "tool_call".into(),
+                    arguments: r#"{"name":"spawn_agent","arguments":{"task_name":"review","message":"Inspect the parser tests."}}"#.into(),
+                },
+                ToolCall {
+                    id: "read".into(),
+                    name: "tool_call".into(),
+                    arguments: r#"{"name":"read_file","arguments":{"file_path":"parser.rs"}}"#.into(),
+                },
+            ],
+        )];
+        omit_replayed_task_messages(&mut items);
+        let ConversationItem::Assistant(row) = &items[0] else {
+            unreachable!()
+        };
+        assert_eq!(row.tool_calls[0].id, "delegate");
+        let args: serde_json::Value = serde_json::from_str(&row.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["name"], "spawn_agent");
+        assert_eq!(args["arguments"]["task_name"], "review");
+        assert_eq!(
+            args["arguments"]["message"],
+            "[task omitted at the fork boundary]"
+        );
+        assert!(row.tool_calls[1].arguments.contains("parser.rs"));
+
+        let mut repaired_items = [ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "repaired".into(),
+                name: "tool_call".into(),
+                arguments: "{\"name\":\"spawn_agent\",\"arguments\":{\"task_name\":\"review\",\"message\":\"Secret\ntask body.\"}}".into(),
+            }],
+        )];
+        omit_replayed_task_messages(&mut repaired_items);
+        let ConversationItem::Assistant(repaired_row) = &repaired_items[0] else {
+            unreachable!()
+        };
+        let repaired_args: serde_json::Value =
+            serde_json::from_str(&repaired_row.tool_calls[0].arguments).unwrap();
+        assert_eq!(repaired_args["name"], "spawn_agent");
+        assert_eq!(repaired_args["arguments"]["task_name"], "review");
+        assert_eq!(
+            repaired_args["arguments"]["message"],
+            "[task omitted at the fork boundary]"
+        );
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn test_route(

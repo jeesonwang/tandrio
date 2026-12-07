@@ -47,12 +47,6 @@ impl AgentControlSlot {
 
 #[async_trait]
 impl AgentControl for AgentControlSlot {
-    fn role_default_fork_turns(&self, agent_type: Option<&str>) -> Option<ForkTurns> {
-        self.bound()
-            .ok()
-            .and_then(|control| control.role_default_fork_turns(agent_type))
-    }
-
     async fn spawn_agent(
         &self,
         task_name: &str,
@@ -154,12 +148,6 @@ impl AgentControl for AgentControlSlot {
 
     fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError> {
         self.bound()?.read_transcript(target_path)
-    }
-
-    fn role_default_model(&self, agent_type: Option<&str>) -> Option<String> {
-        self.bound()
-            .ok()
-            .and_then(|control| control.role_default_model(agent_type))
     }
 
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {

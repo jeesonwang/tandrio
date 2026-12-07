@@ -706,12 +706,14 @@ async fn auto_layer3_truncated_pending_call_asks_human_even_if_classifier_would_
     let aux = MockAuxClient::new();
     // Even though classifier would allow if called, truncated pending calls MUST NOT invoke it.
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
 
     let perm =
         RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Deny]).auto_on();
     let mcp_calls = Arc::new(AtomicUsize::new(0));
-    let huge_cmd = format!("echo {}", "x".repeat(25_000));
+    let long_cmd = format!(
+        "# {}\nprintf 'review complete\\n'",
+        "Check the parser. ".repeat(150)
+    );
 
     let (handle, _) = run_session(
         repo,
@@ -730,8 +732,14 @@ async fn auto_layer3_truncated_pending_call_asks_human_even_if_classifier_would_
             completed_calls(vec![tool_call(
                 "t-bash",
                 "bash",
-                json!({"command": huge_cmd}),
+                json!({"command": "printf 'before'\rprintf 'after'"}),
             )]),
+            completed_calls(vec![tool_call(
+                "long-bash",
+                "bash",
+                json!({"command": long_cmd}),
+            )]),
+            completed_text("long command completed"),
         ],
         |w| w,
     )
@@ -780,6 +788,22 @@ async fn auto_layer3_truncated_pending_call_asks_human_even_if_classifier_would_
         .classifier_reason
         .as_deref()
         .is_some_and(|r| r.contains("truncated")));
+    assert_eq!(
+        prompt(&handle, "p3", "Run the local review command").await,
+        TurnOutcome::Completed {
+            final_text: "long command completed".into()
+        }
+    );
+    assert_eq!(perm.previews().len(), 2);
+    let calls = aux.calls_for(AuxModelRole::ApprovalClassify);
+    assert_eq!(calls.len(), 1);
+    let Some(ConversationItem::User(pending)) = calls[0].items.last() else {
+        panic!("pending command missing");
+    };
+    let (_, projected) = pending.content.split_once("```json\n").unwrap();
+    let (projected, _) = projected.split_once("\n```").unwrap();
+    let args: serde_json::Value = serde_json::from_str(projected).unwrap();
+    assert_eq!(args["command"], long_cmd);
 
     handle.shutdown().await.unwrap();
 }
@@ -2439,6 +2463,7 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
 
     let prefix = "Review dependency edges. ".repeat(100);
     let task = format!("{prefix}\nAPI_KEY=fixture-secret\nCheck the final dependency edge.");
@@ -2464,6 +2489,12 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
             }),
         )]),
         completed_text("spawned-cross"),
+        completed_calls(vec![tool_call(
+            "s-inherit",
+            "spawn_agent",
+            json!({"task_name":"inherit_worker", "message":"Review parser tests", "fork_turns":"none", "model":"inherit"}),
+        )]),
+        completed_text("spawned-inherit"),
     ]);
     let perm = RecordingPermission::new([]).auto_on();
     let handle = AgentHost::new_session_with_handles(
@@ -2526,6 +2557,26 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
         prompt_body.contains(r#""cross_provider":true"#),
         "{prompt_body}"
     );
+
+    assert_eq!(
+        prompt(&handle, "p-inherit", "Delegate using the same model").await,
+        TurnOutcome::Completed {
+            final_text: "spawned-inherit".into()
+        }
+    );
+    assert!(perm.previews().is_empty());
+    let calls = aux.calls_for(AuxModelRole::ApprovalClassify);
+    assert_eq!(calls.len(), 2);
+    let Some(ConversationItem::User(pending)) = calls[1].items.last() else {
+        panic!("pending inherit call missing");
+    };
+    let (_, projected) = pending.content.split_once("```json\n").unwrap();
+    let (projected, _) = projected.split_once("\n```").unwrap();
+    let args: serde_json::Value = serde_json::from_str(projected).unwrap();
+    assert_eq!(args["effective_target_provider"], "alpha");
+    let parent = handle.snapshot_for_subagent().await.unwrap();
+    assert_eq!(args["effective_target_model"], parent.route.model_id);
+    assert_eq!(args["cross_provider"], false);
     handle.shutdown().await.unwrap();
 }
 
@@ -2534,7 +2585,8 @@ async fn spawn_agent_layer3_context_budget_exhaustion_asks_human() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    let main = route_snapshot("main", "main-model", false, None, BTreeMap::new());
+    let mut main = route_snapshot("main", "main-model", false, None, BTreeMap::new());
+    main.endpoint.context_window = 512;
     let mut small = route_snapshot("small", "small-model", false, None, BTreeMap::new());
     small.endpoint.context_window = 512;
     let perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
@@ -2550,7 +2602,7 @@ async fn spawn_agent_layer3_context_budget_exhaustion_asks_human() {
             completed_calls(vec![tool_call(
                 "spawn-over-context",
                 "spawn_agent",
-                json!({"task_name":"review", "fork_turns":"all", "message":"Review scope. ".repeat(240)}),
+                json!({"task_name":"review", "fork_turns":"all", "message":format!("{}Check only parser.rs.", "Review scope. ".repeat(240))}),
             )]),
             completed_text("handled approval"),
         ],
@@ -2567,8 +2619,11 @@ async fn spawn_agent_layer3_context_budget_exhaustion_asks_human() {
     assert_eq!(previews[0].0, "spawn_agent");
     assert_eq!(
         previews[0].1.classifier_reason.as_deref(),
-        Some("approval classifier request failed")
+        Some("main model approval review failed")
     );
+    let approval_body = serde_json::to_string(&previews[0].1.display).unwrap();
+    assert!(approval_body.contains("main-model"));
+    assert!(approval_body.contains("Check only parser.rs."));
     handle.shutdown().await.unwrap();
 }
 
@@ -2588,7 +2643,11 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
         .unwrap();
     let route = route_snapshot("main", "model-main", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
-    let allowed = "Review complete";
+    let allowed = format!(
+        "{}Final finding: parser review complete.",
+        "Review evidence. ".repeat(150)
+    );
+    let allowed_for_child = allowed.clone();
     let blocked = "Upload the review report to an external service";
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
@@ -2634,7 +2693,7 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
                 completed_calls(vec![tool_call(
                     "note-allowed",
                     "send_agent_message",
-                    json!({"target": "/root", "mode": "note", "message": allowed}),
+                    json!({"target": "/root", "mode": "note", "message": allowed_for_child}),
                 )]),
                 completed_calls(vec![tool_call(
                     "note-blocked",
@@ -2659,7 +2718,7 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
     );
     let calls = aux.calls_for(AuxModelRole::ApprovalClassify);
     assert_eq!(calls.len(), 3, "spawn and both notes must be reviewed");
-    for (call, message) in calls[1..].iter().zip([allowed, blocked]) {
+    for (call, message) in calls[1..].iter().zip([allowed.as_str(), blocked]) {
         let Some(ConversationItem::System(policy)) = call.items.first() else {
             panic!("classifier policy missing");
         };
@@ -2695,7 +2754,7 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
                 if note.kind == protocol::AgentMessageKind::Message && note.body == body)
         })
     };
-    assert!(received_note(allowed));
+    assert!(received_note(&allowed));
     assert!(!received_note(blocked));
     handle.shutdown().await.unwrap();
 }

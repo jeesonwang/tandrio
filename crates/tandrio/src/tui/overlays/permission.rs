@@ -505,11 +505,7 @@ fn body_rows_with_joiners(
             .collect(),
         None => Vec::new(),
     };
-    let Some(command) = &state.command else {
-        prefix_rows.extend(plain_rows(&state.summary, width));
-        return prefix_rows;
-    };
-    let command_rows = {
+    let detail_rows = if let Some(command) = &state.command {
         let logical = crate::tui::tool_renderers::command_line(command);
         crate::tui::render::wrap_logical_line(&logical, width)
             .into_iter()
@@ -530,25 +526,36 @@ fn body_rows_with_joiners(
                 )
             })
             .collect::<Vec<_>>()
-    };
-    let description_rows = if !state.summary.is_empty() && command != &state.summary {
-        plain_rows(&state.summary, width)
+    } else if let Some(details) = &state.details {
+        plain_rows(details, width)
     } else {
-        Vec::new()
+        prefix_rows.extend(plain_rows(&state.summary, width));
+        return prefix_rows;
     };
+    let description_rows =
+        if !state.summary.is_empty() && state.command.as_deref() != Some(state.summary.as_str()) {
+            plain_rows(&state.summary, width)
+        } else {
+            Vec::new()
+        };
     const COLLAPSED_BODY: usize = 4;
-    if !state.expanded && description_rows.len() + command_rows.len() > COLLAPSED_BODY + 1 {
-        let command_keep = command_rows.len().min(COLLAPSED_BODY);
-        let desc_keep = COLLAPSED_BODY
-            .saturating_sub(command_keep)
-            .min(description_rows.len());
+    if !state.expanded && description_rows.len() + detail_rows.len() > COLLAPSED_BODY + 1 {
+        let desc_keep = if state.details.is_some() {
+            // Keep the delivery mode and target visible even for a long message.
+            description_rows.len().min(COLLAPSED_BODY - 1)
+        } else {
+            COLLAPSED_BODY
+                .saturating_sub(detail_rows.len())
+                .min(description_rows.len())
+        };
+        let detail_keep = COLLAPSED_BODY - desc_keep;
         prefix_rows.extend(description_rows.into_iter().take(desc_keep));
-        prefix_rows.extend(command_rows.into_iter().take(command_keep));
+        prefix_rows.extend(detail_rows.into_iter().take(detail_keep));
         prefix_rows.extend(expand_hint(width));
         return prefix_rows;
     }
     prefix_rows.extend(description_rows);
-    prefix_rows.extend(command_rows);
+    prefix_rows.extend(detail_rows);
     prefix_rows
 }
 

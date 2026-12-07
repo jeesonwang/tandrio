@@ -48,6 +48,7 @@ async fn permission_preview_checked(
                 })
             }),
         ),
+        "spawn_agent" | "send_agent_message" => agent_permission_preview(name, args),
         _ => (
             history_summary_with_home_and_mode(
                 &ctx.cwd,
@@ -70,6 +71,40 @@ async fn permission_preview_checked(
         source_session_id: None,
         classifier_reason: None,
     }
+}
+
+fn agent_permission_preview(name: &str, args: &Value) -> (String, Option<ToolDisplayData>) {
+    let argument = |key| args.get(key).and_then(Value::as_str).unwrap_or_default();
+    let message = argument("message");
+    let message = if message.len() > crate::subagents::MAX_MESSAGE_BYTES {
+        "Message exceeds the 64 KiB agent message limit.".to_owned()
+    } else {
+        let clean = crate::sanitize_display_text(message);
+        crate::classifier_input::redact_sensitive_text_multiline(&clean).0
+    };
+    let (summary, details) = if name == "spawn_agent" {
+        let task = crate::classifier_input::redact_and_bound(
+            argument("task_name"),
+            crate::classifier_input::MAX_NAME_CHARS,
+        )
+        .text;
+        let role = argument("agent_type").trim();
+        let role = if role.is_empty() { "default" } else { role };
+        let role = crate::classifier_input::redact_and_bound(
+            role,
+            crate::classifier_input::MAX_NAME_CHARS,
+        )
+        .text;
+        (task, format!("Agent role: {role}\n\n{message}"))
+    } else {
+        let target = crate::classifier_input::redact_sensitive_text(argument("target"));
+        let mode = crate::classifier_input::redact_sensitive_text(argument("mode"));
+        (
+            serde_json::json!({ "target": target, "mode": mode }).to_string(),
+            message,
+        )
+    };
+    (summary, Some(ToolDisplayData::PermissionDetails(details)))
 }
 
 /// Build the diff directly from the snapshot returned by edit preflight.
@@ -565,6 +600,36 @@ mod permission_preview_tests {
             panic!("missing execute preview")
         };
         assert_eq!(display.command, command);
+    }
+
+    #[tokio::test]
+    async fn agent_permission_previews_include_the_message_tail() {
+        let message = format!(
+            "{}Approved scope ends here.",
+            "Check the parser.\n".repeat(650)
+        );
+        let ctx = context(std::path::Path::new("."));
+        for (name, args) in [
+            (
+                "spawn_agent",
+                serde_json::json!({"task_name":"review","agent_type":"reviewer","message":message}),
+            ),
+            (
+                "send_agent_message",
+                serde_json::json!({"target":"/root/review","mode":"note","message":message}),
+            ),
+        ] {
+            let preview = permission_preview(&ctx, "call", name, &args).await;
+            let display = serde_json::to_string(&preview.display).unwrap();
+            assert!(
+                display.contains("Approved scope ends here."),
+                "{name} has no message tail"
+            );
+            assert!(
+                display.contains(r"Check the parser.\n"),
+                "{name} lost the line breaks"
+            );
+        }
     }
 
     #[tokio::test]

@@ -946,7 +946,7 @@ impl TurnExecution {
     }
 }
 
-fn active_turn_id(ctx: &TurnCtx) -> Option<String> {
+pub(super) fn active_turn_id(ctx: &TurnCtx) -> Option<String> {
     let change_turn_id = ctx
         .change_turn
         .lock()
@@ -1542,6 +1542,7 @@ async fn process_conversation_turn_inner(
             cache_policy: binding.fork_policy(),
             surface: step_surface,
             role_catalog: step_role_catalog,
+            parent_history_len: sample_anchor.item_count as usize,
         };
         let agent_message_ids: Vec<String> = req
             .items

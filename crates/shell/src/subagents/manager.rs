@@ -53,13 +53,13 @@ use super::tree::{
     ResidentRuntime, TeardownGuard, TerminalDisposition, TreeAdmissionFence, TreeNode, TreeState,
 };
 use crate::session::rewind_state::RewindAdmission;
+use crate::session::COMPLETION_NOTICE_BYTES as MAX_NOTICE_BYTES;
 use crate::session::{
     AgentEventCorrelation, AgentInboxDrainer, NextAgentTurn, SessionCommand, SessionEvent,
     SessionEventReceiver, SessionHandle, SessionRef, TurnOutcome, SHUTDOWN_TURN_ERROR,
 };
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
-const MAX_NOTICE_BYTES: usize = 8 * 1024;
 const CANCELLED_BODY: &str = "The turn was cancelled.";
 pub const DEFAULT_WAIT_COALESCE_MS: u64 = 1_500;
 
@@ -1952,6 +1952,76 @@ impl NodeInboxDrainer {
     }
 }
 
+async fn settle_result_budget_failure(
+    shared: &SharedTree,
+    session_id: &str,
+    seq: u64,
+    session_ref: &SessionRef,
+) -> Result<bool, String> {
+    const REASON: &str = "parent session content budget exceeded";
+    const BODY: &str = "Could not deliver the complete subagent result because the parent session exceeded its content budget. The original result is in the subagent transcript.";
+    let fallback = {
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(draft) = state
+            .nodes_by_session
+            .get(session_id)
+            .and_then(|node| node.inbox.pending_message(seq))
+        else {
+            return Ok(false);
+        };
+        AgentMessageDraft {
+            message_id: draft.message_id.clone(),
+            sender_session_id: draft.sender_session_id.clone(),
+            sender_path: draft.sender_path.clone(),
+            recipient_session_id: draft.recipient_session_id.clone(),
+            recipient_path: draft.recipient_path.clone(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: draft.turn_id.clone(),
+            status: Some(AgentTurnStatus::Errored),
+            body: BODY.into(),
+            truncated: true,
+        }
+    };
+    let stored = match session_ref.append_agent_message(fallback.clone()).await {
+        Ok(_) => true,
+        Err(chat::ChatError::ContentBudgetExceeded) => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    let sender_record = {
+        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(parent) = state.nodes_by_session.get_mut(session_id) {
+            parent.inbox.commit_delivered(&[seq]);
+            if !stored {
+                // The notice could not enter history even in its bounded form.
+                // Preserve a failure signal for a waiter without blocking the inbox.
+                parent.activity_log.push(
+                    None,
+                    None,
+                    fallback.sender_path,
+                    AgentMessageKind::TurnResult,
+                    fallback.turn_id.clone(),
+                    BODY,
+                );
+            }
+        }
+        let resident = state
+            .runtimes_by_session
+            .contains_key(&fallback.sender_session_id);
+        state
+            .nodes_by_session
+            .get_mut(&fallback.sender_session_id)
+            .filter(|sender| sender.last_turn_id == fallback.turn_id)
+            .and_then(|sender| {
+                sender.undelivered_result_reason = Some(REASON.into());
+                node_to_record(sender, resident).ok()
+            })
+    };
+    if let Some(record) = sender_record {
+        let _ = shared.store.write_record(&record);
+    }
+    Ok(stored)
+}
+
 #[async_trait]
 impl AgentInboxDrainer for NodeInboxDrainer {
     async fn drain_ready(
@@ -2026,7 +2096,18 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         let mut count = 0usize;
         for env in envelopes {
             let session_ref = check_live_runtime()?;
-            session_ref.append_agent_message(env.draft).await?;
+            let is_result = env.draft.kind == AgentMessageKind::TurnResult;
+            match session_ref.append_agent_message(env.draft).await {
+                Ok(_) => {}
+                Err(chat::ChatError::ContentBudgetExceeded) if is_result => {
+                    count += usize::from(
+                        settle_result_budget_failure(&shared, &session_id, env.seq, &session_ref)
+                            .await?,
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error.to_string()),
+            }
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
                 node.inbox.commit_delivered(&[env.seq]);
@@ -2127,6 +2208,34 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                 })
         };
 
+        let resolved_terminal = if let TurnOutcome::Completed { final_text } = outcome {
+            let schema_and_role = {
+                let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state.nodes_by_session.get(&session_id).and_then(|node| {
+                    node.creation_config.as_ref().and_then(|cfg| {
+                        cfg.output
+                            .as_ref()
+                            .map(|s| (node.role_name.clone(), s.clone()))
+                    })
+                })
+            };
+            schema_and_role.map(|(role_name, schema)| {
+                let resolved = resolve_terminal_output(
+                    AgentTurnStatus::Completed,
+                    final_text.clone(),
+                    false,
+                    Some((&role_name, &schema)),
+                );
+                (
+                    resolved.status,
+                    Some(resolved.preview),
+                    resolved.preview_truncated,
+                )
+            })
+        } else {
+            None
+        };
+
         let (next, stopping_or_closed, claimed_record, should_emit_claim) = {
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(entry) = state.pending_initial_turns.get_mut(&session_id) {
@@ -2135,10 +2244,11 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                     return None;
                 }
             }
-            let next = state.finish_turn_and_claim_next(
+            let next = state.finish_turn_and_claim_next_with_terminal(
                 &session_id,
                 finished_turn_id,
                 outcome,
+                resolved_terminal,
                 allow_chain,
             );
             let mut should_emit_claim = false;
@@ -2636,17 +2746,6 @@ impl AgentTreeManager {
             .has_open_agents()
     }
 
-    pub fn role_default_model(&self, agent_type: Option<&str>) -> Option<String> {
-        let catalog = self
-            .shared
-            .role_catalog
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        fork::resolve_role(&catalog, agent_type)
-            .ok()
-            .and_then(|role| role.default_model)
-    }
-
     #[cfg(test)]
     pub fn set_child_shutdown_test_hold(
         &self,
@@ -3086,18 +3185,6 @@ impl AgentTreeManager {
         }
     }
 
-    pub fn role_default_fork_turns(&self, agent_type: Option<&str>) -> Option<ForkTurns> {
-        let catalog = self
-            .shared
-            .role_catalog
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        let role_name = agent_type.unwrap_or("default");
-        catalog
-            .get(role_name)
-            .map(|role| role.fork_turns.unwrap_or(ForkTurns::All))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent(
         &self,
@@ -3413,7 +3500,14 @@ impl AgentTreeManager {
             })
             .flatten();
         let captured_fork_surface = if effective_fork_turns == ForkTurns::All {
-            captured_ctx.map(|ctx| (*ctx.surface).clone())
+            captured_ctx.map(|ctx| {
+                // The triggering calls were appended after the parent's sampled prefix.
+                // Keep that prefix and only remove delegation bodies from the new calls.
+                if let Some(new_items) = fork_snap.items.get_mut(ctx.parent_history_len..) {
+                    fork::omit_replayed_task_messages(new_items);
+                }
+                (*ctx.surface).clone()
+            })
         } else {
             None
         };
@@ -7927,6 +8021,58 @@ async fn try_evict_one_resident(
     }
 }
 
+struct ResolvedTerminalOutput {
+    status: AgentTurnStatus,
+    preview: String,
+    preview_truncated: bool,
+    full_result: Option<String>,
+}
+
+fn resolve_terminal_output(
+    status: AgentTurnStatus,
+    raw_text: String,
+    truncated: bool,
+    schema_and_role: Option<(&str, &agent::RoleOutputSchema)>,
+) -> ResolvedTerminalOutput {
+    let output_check = (status == AgentTurnStatus::Completed)
+        .then_some(schema_and_role)
+        .flatten()
+        .map(|(role_name, schema)| {
+            agent::validate_role_output_json(schema, &raw_text).map_err(|err| (role_name, err))
+        });
+    match output_check {
+        Some(Err((role_name, err_msg))) => {
+            let (formatted, err_capped) =
+                cap_structured_output_notice(role_name, &err_msg, &raw_text);
+            ResolvedTerminalOutput {
+                status: AgentTurnStatus::Errored,
+                preview: formatted,
+                preview_truncated: truncated || err_capped,
+                full_result: None,
+            }
+        }
+        Some(Ok(())) if raw_text.len() > MAX_MESSAGE_BYTES => ResolvedTerminalOutput {
+            status: AgentTurnStatus::Errored,
+            preview: format!(
+                "Structured output exceeds the {MAX_MESSAGE_BYTES}-byte agent message limit. Return a smaller JSON result."
+            ),
+            preview_truncated: true,
+            full_result: None,
+        },
+        check => {
+            let (preview, capped) = cap_notice(&raw_text);
+            // Keep the existing snapshot size while delivering valid JSON intact.
+            let full_result = (check.is_some() && capped).then_some(raw_text);
+            ResolvedTerminalOutput {
+                status,
+                preview,
+                preview_truncated: truncated || capped,
+                full_result,
+            }
+        }
+    }
+}
+
 async fn route_turn_terminal_shared(
     shared: &Arc<SharedTree>,
     session_id: &str,
@@ -7938,38 +8084,31 @@ async fn route_turn_terminal_shared(
 ) {
     park_terminal_route_gate(shared).await;
     let raw_text = message.unwrap_or_default();
-    let output_check = if status == AgentTurnStatus::Completed {
-        let schema_and_role = {
-            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            state.nodes_by_session.get(session_id).and_then(|node| {
-                node.creation_config.as_ref().and_then(|cfg| {
-                    cfg.output
-                        .as_ref()
-                        .map(|s| (node.role_name.clone(), s.clone()))
-                })
+    let schema_and_role = if status == AgentTurnStatus::Completed {
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        state.nodes_by_session.get(session_id).and_then(|node| {
+            node.creation_config.as_ref().and_then(|cfg| {
+                cfg.output
+                    .as_ref()
+                    .map(|s| (node.role_name.clone(), s.clone()))
             })
-        };
-        match schema_and_role {
-            Some((role_name, schema)) => agent::validate_role_output_json(&schema, &raw_text)
-                .err()
-                .map(|err_msg| (role_name, err_msg)),
-            None => None,
-        }
+        })
     } else {
         None
     };
-    let (status, bounded_body, capped) = match output_check {
-        Some((role_name, err_msg)) => {
-            let (formatted, err_capped) =
-                cap_structured_output_notice(&role_name, &err_msg, &raw_text);
-            (AgentTurnStatus::Errored, formatted, truncated || err_capped)
-        }
-        None => {
-            let (bounded, notice_capped) = cap_notice(&raw_text);
-            (status, bounded, truncated || notice_capped)
-        }
-    };
-    let final_truncated = capped;
+    let ResolvedTerminalOutput {
+        status,
+        preview,
+        preview_truncated,
+        full_result,
+    } = resolve_terminal_output(
+        status,
+        raw_text,
+        truncated,
+        schema_and_role
+            .as_ref()
+            .map(|(role_name, schema)| (role_name.as_str(), schema)),
+    );
 
     let (sender_record, parent_session_id, parent_pin, parent_gen, parent_idle_flush) = {
         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -7978,8 +8117,8 @@ async fn route_turn_terminal_shared(
             runtime_gen,
             turn_id,
             status,
-            Some(bounded_body.clone()),
-            final_truncated,
+            Some(preview.clone()),
+            preview_truncated,
         );
         let TerminalDisposition::Deliver {
             parent_session_id,
@@ -8048,6 +8187,10 @@ async fn route_turn_terminal_shared(
                         .is_some_and(|pnode| pnode.status != AgentStatus::Running);
 
                 let msg_id = format!("turn-result:{session_id}:{turn_id}");
+                let (body, message_truncated) = match full_result {
+                    Some(body) => (body, truncated),
+                    None => (preview, preview_truncated),
+                };
                 let draft = AgentMessageDraft {
                     message_id: msg_id.clone(),
                     sender_session_id: session_id.to_string(),
@@ -8061,8 +8204,8 @@ async fn route_turn_terminal_shared(
                     kind: AgentMessageKind::TurnResult,
                     turn_id: Some(turn_id.to_string()),
                     status: Some(status),
-                    body: bounded_body,
-                    truncated: final_truncated,
+                    body,
+                    truncated: message_truncated,
                 };
                 if let Some(pnode) = state.nodes_by_session.get_mut(parent_id) {
                     let inbox_seq = pnode.inbox.enqueue(draft, DeliveryTiming::Note);
@@ -8272,10 +8415,36 @@ async fn commit_accepted_spawn_parts(
                     .expect("pre-validated turn start");
                 let mut early_dispatch = None;
                 if let Some((outcome, _allow_chain)) = early {
-                    let _ = state.finish_turn_and_claim_next(
+                    let resolved_terminal = if let TurnOutcome::Completed { final_text } = &outcome
+                    {
+                        state
+                            .nodes_by_session
+                            .get(&ctx.child_session_id)
+                            .and_then(|node| {
+                                node.creation_config.as_ref().and_then(|cfg| {
+                                    cfg.output.as_ref().map(|schema| {
+                                        let resolved = resolve_terminal_output(
+                                            AgentTurnStatus::Completed,
+                                            final_text.clone(),
+                                            false,
+                                            Some((&node.role_name, schema)),
+                                        );
+                                        (
+                                            resolved.status,
+                                            Some(resolved.preview),
+                                            resolved.preview_truncated,
+                                        )
+                                    })
+                                })
+                            })
+                    } else {
+                        None
+                    };
+                    let _ = state.finish_turn_and_claim_next_with_terminal(
                         &ctx.child_session_id,
                         &ctx.turn_id,
                         &outcome,
+                        resolved_terminal,
                         false,
                     );
                     if let Some(node) = state.nodes_by_session.get_mut(&ctx.child_session_id) {
@@ -9054,27 +9223,40 @@ async fn handle_child_event(
                 let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
                 std::mem::take(&mut st.stream_partial)
             };
-            let stopping_or_closed = {
+            let (stopping_or_closed, has_output_schema) = {
                 let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                state.admission_mode() != AdmissionMode::Open
+                let stopping_or_closed = state.admission_mode() != AdmissionMode::Open
                     || shared.fence.is_closed()
                     || state
                         .runtimes_by_session
                         .get(session_id)
-                        .is_some_and(|rt| rt.stopping)
+                        .is_some_and(|rt| rt.stopping);
+                let has_output_schema = state
+                    .nodes_by_session
+                    .get(session_id)
+                    .and_then(|node| node.creation_config.as_ref())
+                    .is_some_and(|config| config.output.is_some());
+                (stopping_or_closed, has_output_schema)
             };
-            let (turn_status, raw_body) =
-                turn_status_and_body_from_outcome(&outcome, &partial, stopping_or_closed);
-            route_turn_terminal_shared(
-                shared,
-                session_id,
-                runtime_gen,
-                &prompt_id,
-                turn_status,
-                raw_body,
-                false,
-            )
-            .await;
+            // Prepared terminal events only carry a display prefix. The actor's
+            // inbox callback routes the full outcome for structured validation.
+            let clipped_structured_output = workspace.is_some()
+                && has_output_schema
+                && matches!(&outcome, TurnOutcome::Completed { final_text } if final_text.len() > MAX_NOTICE_BYTES);
+            if !clipped_structured_output {
+                let (turn_status, raw_body) =
+                    turn_status_and_body_from_outcome(&outcome, &partial, stopping_or_closed);
+                route_turn_terminal_shared(
+                    shared,
+                    session_id,
+                    runtime_gen,
+                    &prompt_id,
+                    turn_status,
+                    raw_body,
+                    false,
+                )
+                .await;
+            }
             {
                 let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
                 if st.ended_turns.len() >= 128 {

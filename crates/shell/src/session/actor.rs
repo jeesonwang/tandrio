@@ -4828,16 +4828,7 @@ impl SessionActor {
     }
 
     fn effective_route(&self) -> RouteSnapshot {
-        let endpoint = in_effect_endpoint(&self.turn_ctx.sampler, self.turn_ctx.accepts_images);
-        RouteSnapshot {
-            route_name: self.turn_ctx.route_name.clone(),
-            model_id: endpoint.model.clone(),
-            parallel_tool_calls: endpoint.parallel_tool_calls,
-            endpoint,
-            reasoning: self.turn_ctx.reasoning,
-            startup_thinking: self.stored_thinking(),
-            thinking_map: self.turn_ctx.thinking_map.clone(),
-        }
+        super::route_bind::current_route_snapshot(&self.turn_ctx)
     }
 
     fn publish_live_config(&self) {

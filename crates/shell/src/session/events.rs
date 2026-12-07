@@ -4222,6 +4222,7 @@ fn display_heap_bytes(display: &ToolDisplayData) -> usize {
             &d.args_preview,
             &d.body_preview,
         ]),
+        ToolDisplayData::PermissionDetails(text) => text.capacity(),
     }
 }
 

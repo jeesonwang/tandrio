@@ -11071,6 +11071,112 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_ready_continues_after_a_turn_result_exceeds_content_budget() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let budget = protocol::ContentBudget::new(256, 32 * 1024);
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        dir.path().join("limited-inbox.jsonl"),
+        "sys".into(),
+        None,
+        Some(budget.clone()),
+    )
+    .await
+    .unwrap();
+    let root_gen = {
+        let mut handles = h.manager.shared.live_handles.lock().unwrap();
+        let live = handles.get_mut(&h.root_id).unwrap();
+        live.session_ref.set_chat_for_test(Some(chat.clone()));
+        live.runtime_gen
+    };
+    let output = serde_json::json!({"explanation":"Verified behavior. ".repeat(2_500)}).to_string();
+    assert!(output.len() > 32 * 1024 && output.len() < 64 * 1024);
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        let root = state.nodes_by_session.get_mut(&h.root_id).unwrap();
+        for (id, kind, body) in [
+            ("large-result", AgentMessageKind::TurnResult, output),
+            (
+                "next-note",
+                AgentMessageKind::Message,
+                "The tests are ready.".into(),
+            ),
+        ] {
+            let is_result = kind == AgentMessageKind::TurnResult;
+            root.inbox.enqueue(
+                protocol::AgentMessageDraft {
+                    message_id: id.into(),
+                    sender_session_id: "child-1".into(),
+                    sender_path: "/root/reviewer".into(),
+                    recipient_session_id: h.root_id.clone(),
+                    recipient_path: "/root".into(),
+                    kind,
+                    turn_id: is_result.then(|| "review-turn".to_owned()),
+                    status: is_result.then_some(protocol::AgentTurnStatus::Completed),
+                    body,
+                    truncated: false,
+                },
+                DeliveryTiming::Note,
+            );
+        }
+    }
+    let drainer =
+        super::NodeInboxDrainer::for_session(&h.manager.shared, h.root_id.clone(), root_gen);
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 2);
+    let history = chat.items().await.unwrap();
+    assert!(history.iter().any(|item| matches!(
+        item, ConversationItem::AgentMessage(msg) if msg.message_id == "large-result"
+            && msg.status == Some(protocol::AgentTurnStatus::Errored) && msg.truncated
+            && msg.body.contains("content budget")
+    )));
+    assert!(history.iter().any(|item| matches!(
+        item, ConversationItem::AgentMessage(msg) if msg.message_id == "next-note"
+    )));
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 0);
+    drop(history);
+
+    let usage = budget.snapshot();
+    let reserved = budget
+        .try_reserve(0, usage.max_bytes - usage.bytes)
+        .unwrap();
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        state
+            .nodes_by_session
+            .get_mut(&h.root_id)
+            .unwrap()
+            .inbox
+            .enqueue(
+                protocol::AgentMessageDraft {
+                    message_id: "unfunded-result".into(),
+                    sender_session_id: "child-1".into(),
+                    sender_path: "/root/reviewer".into(),
+                    recipient_session_id: h.root_id.clone(),
+                    recipient_path: "/root".into(),
+                    kind: AgentMessageKind::TurnResult,
+                    turn_id: Some("later-review".into()),
+                    status: Some(protocol::AgentTurnStatus::Completed),
+                    body: "Review finished.".into(),
+                    truncated: false,
+                },
+                DeliveryTiming::Note,
+            );
+    }
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 0);
+    drop(reserved);
+    let wait = tokio::time::timeout(
+        Duration::from_secs(2),
+        h.manager
+            .wait_agent(&h.root_id, None, &CancellationToken::new()),
+    )
+    .await
+    .expect("budget failure should wake the waiter")
+    .unwrap();
+    assert!(!wait.timed_out && wait.message.contains("content budget"));
+    assert_eq!(drainer.drain_ready(false, false, "").await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_ready_abort_mid_batch_keeps_first_envelope_committed() {
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -13511,6 +13617,7 @@ fn fork_surface_slot_pins_active_batch_past_128_and_trims_after_drop() {
     let role_catalog = Arc::new(RoleCatalog::builtin());
     let make_ctx = |label: &str| CapturedRequestContext {
         cache_policy: Default::default(),
+        parent_history_len: 0,
         surface: Arc::new(ForkRequestSurface {
             effective_system_prompt: format!("sys-{label}"),
             tool_specs: Vec::new(),
@@ -15124,4 +15231,112 @@ async fn pc_request_warm_eviction() {
         reopened.shutdown().await.unwrap();
         reopened.shutdown_history().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn structured_output_terminal_state_resolved_before_terminal_route_settles() {
+    let invalid_output = "not-json ".repeat(1_100);
+    assert!(invalid_output.len() > 8 * 1024);
+    let oversized_output = serde_json::json!({
+        "overall_correctness": "correct",
+        "explanation": "ok ".repeat(24_000),
+        "confidence": 0.9,
+    })
+    .to_string();
+    assert!(oversized_output.len() > 64 * 1024);
+    let valid_output = serde_json::json!({
+        "overall_correctness": "correct",
+        "explanation": "ok ".repeat(3_500),
+        "confidence": 0.9,
+    })
+    .to_string();
+    assert!(valid_output.len() > 8 * 1024 && valid_output.len() <= 64 * 1024);
+
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "reviewer",
+            vec![
+                vec![completed_text_response(&invalid_output)],
+                vec![completed_text_response(&oversized_output)],
+                vec![completed_text_response(&valid_output)],
+            ],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    for (idx, (task_name, expected_status, expected_substr, expect_truncated)) in [
+        (
+            "bad_rev",
+            AgentStatus::Errored,
+            "Structured output validation failed",
+            true,
+        ),
+        (
+            "oversized_rev",
+            AgentStatus::Errored,
+            "65536-byte agent message limit",
+            true,
+        ),
+        ("valid_rev", AgentStatus::Completed, "explanation", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let route_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+        h.manager.set_terminal_route_gate(Some(route_gate.clone()));
+        let spawn = h
+            .manager
+            .spawn_agent(
+                &h.root_id,
+                task_name,
+                format!("review {idx}"),
+                Some("reviewer"),
+                Some(ForkTurns::None),
+                None,
+                None,
+                Some("u1"),
+                &format!("c-rev-{idx}"),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let sid = h
+            .manager
+            .resolve_target(&h.root_id, &spawn.task_name)
+            .unwrap();
+        let turn_settled = h.manager.turn_settled_notify_for_test();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let snap = loop {
+            let notified = turn_settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let snap = h.manager.snapshot(&sid).unwrap();
+            if snap.status != AgentStatus::Running {
+                break snap;
+            }
+            tokio::time::timeout_at(deadline, notified).await.unwrap();
+        };
+        assert_eq!(
+            snap.status, expected_status,
+            "{task_name} snapshot before route_turn_terminal_shared: {snap:?}"
+        );
+        assert_eq!(snap.result_truncated, expect_truncated);
+        assert!(
+            snap.message
+                .as_deref()
+                .is_some_and(|m| m.contains(expected_substr)),
+            "{task_name} missing preview {expected_substr}: {:?}",
+            snap.message
+        );
+
+        h.manager.set_terminal_route_gate(None);
+        route_gate.release.notify_waiters();
+    }
+
+    h.manager.shutdown_descendants().await.unwrap();
 }

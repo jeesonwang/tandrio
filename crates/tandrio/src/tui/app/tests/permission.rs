@@ -999,6 +999,29 @@ fn set_permission_preview_closes_copy_overlay() {
 }
 
 #[test]
+fn agent_permission_card_expands_to_show_the_message_tail() {
+    let mut view = TuiView::headless_for_test(80, 24);
+    let summary = r#"{"mode":"note","target":"/root"}"#;
+    let mut preview = tools::PermissionPreview::new("agent-call", summary);
+    let details = format!("{}Review only parser.rs.", "Review the tests.\n".repeat(40));
+    preview.display = Some(tools::ToolDisplayData::PermissionDetails(details));
+    view.set_permission_preview("send_agent_message", &preview);
+    let state = view.permission.as_mut().unwrap();
+    let body = |state: &crate::tui::card::PermissionCardState| {
+        crate::tui::overlays::permission::body_rows(state, 60)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let collapsed = body(state);
+    assert!(collapsed.contains(summary), "{collapsed}");
+    assert!(collapsed.contains("Ctrl-F to expand"));
+    state.expanded = true;
+    assert!(body(state).contains("Review only parser.rs."));
+}
+
+#[test]
 fn set_permission_preview_sanitizes_classifier_reason() {
     let mut v = TuiView::headless_for_test(80, 24);
     let mut preview = tools::PermissionPreview::new("bash", "Allow Bash?");

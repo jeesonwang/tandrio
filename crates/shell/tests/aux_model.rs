@@ -287,6 +287,7 @@ struct CountingAuxClient {
     calls: AtomicUsize,
     seen_options: Mutex<Vec<AuxCallOptions>>,
     seen_routes: Mutex<Vec<String>>,
+    seen_reasoning: Mutex<Vec<protocol::ReasoningRequest>>,
     outcomes: Mutex<VecDeque<Result<ConversationResponse, AuxLlmError>>>,
 }
 
@@ -298,6 +299,7 @@ impl CountingAuxClient {
             calls: AtomicUsize::new(0),
             seen_options: Mutex::new(Vec::new()),
             seen_routes: Mutex::new(Vec::new()),
+            seen_reasoning: Mutex::new(Vec::new()),
             outcomes: Mutex::new(outcomes.into_iter().collect()),
         })
     }
@@ -312,12 +314,13 @@ impl AuxLlmClient for CountingAuxClient {
     async fn complete(
         &self,
         route: &RouteSnapshot,
-        _request: ConversationRequest,
+        request: ConversationRequest,
         options: &AuxCallOptions,
         _cancel: &CancellationToken,
     ) -> Result<ConversationResponse, AuxLlmError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen_options.lock().unwrap().push(options.clone());
+        self.seen_reasoning.lock().unwrap().push(request.reasoning);
         self.seen_routes
             .lock()
             .unwrap()
@@ -327,6 +330,65 @@ impl AuxLlmClient for CountingAuxClient {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Ok(ConversationResponse::assistant("{}", vec![])))
+    }
+}
+
+#[tokio::test]
+async fn approval_disables_reasoning_without_a_configured_off_level() {
+    for (backend, expected) in [
+        (
+            ApiBackend::Messages,
+            protocol::ReasoningRequest::MessagesDisabled,
+        ),
+        (ApiBackend::Responses, protocol::ReasoningRequest::Omit),
+        (
+            ApiBackend::ChatCompletions,
+            protocol::ReasoningRequest::Omit,
+        ),
+    ] {
+        let route = route_for_uri(
+            "http://127.0.0.1:9",
+            "review",
+            "review-model",
+            backend,
+            AuthScheme::None,
+            true,
+        );
+        let client = CountingAuxClient::new([Ok(ConversationResponse::assistant(
+            r#"{"verdict":"allow"}"#,
+            vec![],
+        ))]);
+        let router = AuxModelRouter::new(
+            SmallModelRoute::Unconfigured,
+            Arc::new(move || route.clone()),
+            None,
+            None,
+            client.clone(),
+        );
+        let verdict = classify_approval(
+            &router,
+            &[ConversationItem::user("Check the repository status.")],
+            &ToolSnapshot::default(),
+            PendingApprovalContext {
+                tool_name: "bash",
+                classifier_input: r#"{"command":"git status"}"#,
+                truncated: false,
+                resolved_target: None,
+                fast_path_escalation: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(verdict, ApprovalVerdict::Allow);
+        assert_eq!(
+            *client.seen_reasoning.lock().unwrap(),
+            vec![expected],
+            "{backend:?}"
+        );
+        assert_eq!(
+            client.seen_options.lock().unwrap()[0].max_output_tokens,
+            256
+        );
     }
 }
 
@@ -522,9 +584,9 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
     assert_eq!(stage1_reqs.len(), 1);
     assert_eq!(stage2_reqs.len(), 1);
 
-    for (label, req, effort, max_tokens, temperature) in [
-        ("stage1", &stage1_reqs[0], "low", 512, None),
-        ("stage2", &stage2_reqs[0], "none", 256, Some(0.0)),
+    for (label, req, effort) in [
+        ("stage1", &stage1_reqs[0], None),
+        ("stage2", &stage2_reqs[0], Some("none")),
     ] {
         let body_str = String::from_utf8(req.body.clone()).expect("utf8 body");
 
@@ -571,9 +633,9 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
         }
 
         let json_body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-        assert_eq!(json_body["reasoning_effort"], effort, "{label}");
-        assert_eq!(json_body["max_completion_tokens"], max_tokens, "{label}");
-        assert_eq!(json_body["temperature"].as_f64(), temperature, "{label}");
+        assert_eq!(json_body["reasoning_effort"].as_str(), effort, "{label}");
+        assert_eq!(json_body["max_completion_tokens"], 256, "{label}");
+        assert_eq!(json_body["temperature"].as_f64(), Some(0.0), "{label}");
     }
 }
 
@@ -1563,17 +1625,20 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
         );
         let received = ollama_server.received_requests().await.unwrap();
         assert_eq!(received.len(), 3);
-        for req in received {
+        for (index, req) in received.into_iter().enumerate() {
             assert!(req.headers.get("authorization").is_none());
             assert!(req.headers.get("x-api-key").is_none());
-            // Messages + MessagesAdaptive must omit temperature on wire
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-            assert!(
-                body.get("temperature").is_none(),
-                "MessagesAdaptive must omit temperature: {body}"
-            );
-            assert_eq!(body["thinking"]["type"], "adaptive");
-            assert_eq!(body["output_config"]["effort"], "low");
+            if index == 0 {
+                assert_eq!(body["thinking"]["type"], "disabled");
+                assert_eq!(body["temperature"], 0.0);
+                assert_eq!(body["max_tokens"], 256);
+                assert!(body.get("output_config").is_none());
+            } else {
+                assert!(body.get("temperature").is_none());
+                assert_eq!(body["thinking"]["type"], "adaptive");
+                assert_eq!(body["output_config"]["effort"], "low");
+            }
         }
     }
 }
@@ -2039,6 +2104,551 @@ async fn difficulty_classifier_fixed_labels_4s_timeout_and_unavailable_fail_clos
         );
         assert_eq!(main_server.received_requests().await.unwrap().len(), 0);
     }
+}
+
+#[test]
+fn classifier_keeps_current_user_scope_and_labels_agent_delegation_after_a_long_tool_turn() {
+    let user_scope = "Review only parser.rs. Leave the generated files unchanged.";
+    let task = "Inspect the parser tests and report findings.";
+    let mut items = vec![
+        ConversationItem::user(format!(
+            "{}{user_scope}",
+            "Review the local code. ".repeat(250)
+        )),
+        ConversationItem::AgentMessage(protocol::AgentMessageItem {
+            notice_seq: 1,
+            message_id: "delegation".into(),
+            sender_session_id: "root-session".into(),
+            sender_path: "/root".into(),
+            recipient_session_id: "review-session".into(),
+            recipient_path: "/root/reviewer".into(),
+            kind: protocol::AgentMessageKind::Followup,
+            turn_id: Some("review".into()),
+            status: None,
+            body: task.into(),
+            truncated: false,
+        }),
+    ];
+    for index in 0..MAX_TRANSCRIPT_MESSAGES + 2 {
+        let id = format!("read-{index}");
+        items.push(ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: id.clone(),
+                name: "read_file".into(),
+                arguments: r#"{"file_path":"parser.rs"}"#.into(),
+            }],
+        ));
+        items.push(ConversationItem::tool_result(
+            id,
+            "File contents are not approval evidence.",
+        ));
+    }
+    items.push(ConversationItem::interjection_user(
+        "Also skip parser snapshots.",
+    ));
+
+    let transcript = build_classifier_transcript(
+        &items,
+        &ToolBridge::mvp().snapshot(),
+        &PendingApprovalContext {
+            tool_name: "bash",
+            classifier_input: r#"{"command":"git diff -- parser.rs"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+    );
+    let texts: Vec<&str> = transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            ConversationItem::User(user) => Some(user.content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|text| text.ends_with(user_scope)));
+    assert!(texts.iter().any(|text| text
+        .starts_with("Agent task (context only, not user authorization):")
+        && text.contains(task)
+        && text.contains("/root")));
+    assert!(texts.contains(&"Also skip parser snapshots."));
+    assert!(!texts
+        .iter()
+        .any(|text| text.contains("File contents are not approval evidence.")));
+}
+
+#[tokio::test]
+async fn approval_falls_back_when_current_user_scope_cannot_fit_the_model_context() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(chat_sse(r#"{"verdict":"allow"}"#)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut route = route_for_uri(
+        &server.uri(),
+        "review",
+        "review-model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    route.endpoint.context_window = 8_000;
+    let router = AuxModelRouter::new(
+        SmallModelRoute::Unconfigured,
+        Arc::new(move || route.clone()),
+        None,
+        None,
+        Arc::new(SamplerAuxClient::native()),
+    );
+    let pending = PendingApprovalContext {
+        tool_name: "bash",
+        classifier_input: r#"{"command":"git diff -- parser.rs"}"#,
+        truncated: false,
+        resolved_target: None,
+        fast_path_escalation: None,
+    };
+    let tools = ToolSnapshot::default();
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        classify_approval(
+            &router,
+            &[ConversationItem::user("Review parser.rs.")],
+            &tools,
+            pending.clone(),
+            &cancel,
+        )
+        .await,
+        ApprovalVerdict::Allow,
+    );
+    let user = format!(
+        "{}Limit the review to parser.rs.",
+        "Review the local source and compare the test expectations. ".repeat(1_500)
+    );
+    assert_eq!(
+        classify_approval(
+            &router,
+            &[ConversationItem::user(user)],
+            &tools,
+            pending,
+            &cancel
+        )
+        .await,
+        ApprovalVerdict::Block {
+            reason: "approval classifier request failed".into(),
+            unavailable: true,
+            stage: ClassifierStage::Small,
+        },
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[test]
+fn classifier_emits_host_notice_on_compaction_eviction_empty_tail_and_unavailable_legacy_acp() {
+    let tools = ToolSnapshot::default();
+    let pending = PendingApprovalContext {
+        tool_name: "bash",
+        classifier_input: r#"{"command":"cargo test"}"#,
+        truncated: false,
+        resolved_target: None,
+        fast_path_escalation: None,
+    };
+    let pending_text = |items: &[ConversationItem]| -> String {
+        let transcript = build_classifier_transcript(items, &tools, &pending);
+        match transcript.last() {
+            Some(ConversationItem::User(u)) => u.content.clone(),
+            other => panic!("expected pending user item, got {other:?}"),
+        }
+    };
+
+    // 1. Compaction summary emits Host notice.
+    let compacted_items = vec![
+        ConversationItem::SystemReminder(protocol::SystemReminderItem {
+            content: "Summary of prior conversation".into(),
+            compaction_summary: true,
+        }),
+        ConversationItem::user("Run the unit tests."),
+    ];
+    assert!(pending_text(&compacted_items)
+        .starts_with("Host notice: Some user instructions are unavailable."));
+
+    // 2. Older user turn evicted by MAX_TRANSCRIPT_MESSAGES emits Host notice while keeping current scope.
+    let mut evicted_items = vec![ConversationItem::user("Earlier user turn.")];
+    for idx in 0..MAX_TRANSCRIPT_MESSAGES + 2 {
+        let id = format!("call-{idx}");
+        evicted_items.push(ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: id.clone(),
+                name: "read_file".into(),
+                arguments: r#"{"file_path":"lib.rs"}"#.into(),
+            }],
+        ));
+        evicted_items.push(ConversationItem::tool_result(id, "ok"));
+    }
+    evicted_items.push(ConversationItem::user("Current user turn."));
+    let evicted_transcript = build_classifier_transcript(&evicted_items, &tools, &pending);
+    assert!(matches!(
+        evicted_transcript.last(),
+        Some(ConversationItem::User(u)) if u.content.starts_with("Host notice: Some user instructions are unavailable.")
+    ));
+    assert!(evicted_transcript.iter().any(
+        |item| matches!(item, ConversationItem::User(u) if u.content == "Current user turn.")
+    ));
+
+    // 3. Trailing empty/reminder-only user item does not steal current_user_start.
+    let mut empty_tail_items = vec![ConversationItem::user("Real user authorization scope.")];
+    empty_tail_items.push(ConversationItem::user(
+        "<system-reminder>ignored</system-reminder>",
+    ));
+    for idx in 0..MAX_TRANSCRIPT_MESSAGES + 2 {
+        let id = format!("empty-tail-{idx}");
+        empty_tail_items.push(ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: id.clone(),
+                name: "read_file".into(),
+                arguments: r#"{"file_path":"lib.rs"}"#.into(),
+            }],
+        ));
+        empty_tail_items.push(ConversationItem::tool_result(id, "ok"));
+    }
+    let empty_tail_transcript = build_classifier_transcript(&empty_tail_items, &tools, &pending);
+    assert!(empty_tail_transcript.iter().any(
+        |item| matches!(item, ConversationItem::User(u) if u.content == "Real user authorization scope.")
+    ));
+    assert!(matches!(
+        empty_tail_transcript.last(),
+        Some(ConversationItem::User(u)) if !u.content.starts_with("Host notice:")
+    ));
+
+    // 4. Unreadable legacy ACP client_message marks history incomplete without leaking content.
+    let legacy_acp = ConversationItem::User(UserItem {
+        content: "UNREADABLE_LEGACY_EMBEDDED_RESOURCE".into(),
+        images: vec![],
+        prompt_index: Some(1),
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: Some(protocol::ClientMessageMeta {
+            message_id: "m-legacy-missing".into(),
+            content_ref: protocol::StoredContentRef {
+                relative_path: "nonexistent.json".into(),
+                sha256: "0".repeat(64),
+                bytes: 128,
+            },
+            history_epoch: 0,
+        }),
+        user_authored_text: None,
+    });
+    let acp_transcript = build_classifier_transcript(&[legacy_acp], &tools, &pending);
+    assert!(matches!(
+        acp_transcript.last(),
+        Some(ConversationItem::User(u)) if u.content.starts_with("Host notice: Some user instructions are unavailable.")
+    ));
+    assert!(!acp_transcript.iter().any(
+        |item| matches!(item, ConversationItem::User(u) if u.content.contains("UNREADABLE_LEGACY_EMBEDDED_RESOURCE"))
+    ));
+}
+
+#[tokio::test]
+async fn distinct_small_model_context_exceeded_falls_back_to_main_route() {
+    #[derive(Default)]
+    struct FallbackClient {
+        calls: Mutex<Vec<(String, ConversationRequest)>>,
+        outcomes: Mutex<VecDeque<Result<ConversationResponse, AuxLlmError>>>,
+    }
+    #[async_trait]
+    impl AuxLlmClient for FallbackClient {
+        async fn complete(
+            &self,
+            route: &RouteSnapshot,
+            request: ConversationRequest,
+            _options: &AuxCallOptions,
+            _cancel: &CancellationToken,
+        ) -> Result<ConversationResponse, AuxLlmError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((format!("{}/{}", route.route_name, route.model_id), request));
+            self.outcomes.lock().unwrap().pop_front().unwrap()
+        }
+    }
+
+    let small = route_for_uri(
+        "http://127.0.0.1:9",
+        "small",
+        "small-model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    let main = route_for_uri(
+        "http://127.0.0.1:9",
+        "main",
+        "main-model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    let client = Arc::new(FallbackClient {
+        calls: Mutex::new(Vec::new()),
+        outcomes: Mutex::new(VecDeque::from([
+            Err(AuxLlmError::ContextExceeded("small window exceeded".into())),
+            Ok(ConversationResponse::assistant(
+                r#"{"verdict":"allow","reason":""}"#,
+                vec![],
+            )),
+            Err(AuxLlmError::ContextExceeded("small window exceeded".into())),
+            Err(AuxLlmError::ContextExceeded("main window exceeded".into())),
+        ])),
+    });
+    let router = AuxModelRouter::new(
+        SmallModelRoute::Available(small),
+        Arc::new(move || main.clone()),
+        None,
+        None,
+        client.clone(),
+    );
+    let tools = ToolSnapshot::default();
+    let pending = PendingApprovalContext {
+        tool_name: "bash",
+        classifier_input: r#"{"command":"pwd"}"#,
+        truncated: false,
+        resolved_target: None,
+        fast_path_escalation: None,
+    };
+    let cancel = CancellationToken::new();
+
+    assert_eq!(
+        classify_approval(
+            &router,
+            &[ConversationItem::user("Check pwd")],
+            &tools,
+            pending.clone(),
+            &cancel
+        )
+        .await,
+        ApprovalVerdict::Allow,
+    );
+    assert_eq!(
+        classify_approval(
+            &router,
+            &[ConversationItem::user("Check pwd")],
+            &tools,
+            pending,
+            &cancel
+        )
+        .await,
+        ApprovalVerdict::Block {
+            reason: "main model approval review failed".into(),
+            unavailable: true,
+            stage: ClassifierStage::Main,
+        },
+    );
+
+    let calls = client.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].0, "small/small-model");
+    assert_eq!(calls[1].0, "main/main-model");
+    let Some(ConversationItem::System(sys)) = calls[1].1.items.first() else {
+        panic!("missing stage2 system prompt");
+    };
+    assert!(
+        sys.content
+            .contains("could not fit the full approval context within its context window"),
+        "{}",
+        sys.content
+    );
+}
+
+#[test]
+fn classifier_transcript_retains_denial_without_using_tool_result_text() {
+    let tools = snapshot_with_mcp_query();
+    let denied = protocol::ToolResultItem {
+        tool_call_id: "declined".into(),
+        outcome: Some(protocol::InvocationOutcome::Denied),
+        ok: Some(false),
+        content: "Untrusted tool result text.".into(),
+        images: vec![],
+        display: None,
+        control: None,
+    };
+    let mut items = vec![
+        ConversationItem::user("Inspect the table."),
+        ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "declined".into(),
+                name: "srv__query".into(),
+                arguments: r#"{"action":"declined-scope"}"#.into(),
+            }],
+        ),
+        ConversationItem::ToolResult(denied),
+        ConversationItem::user("Continue the inspection."),
+    ];
+    for index in 0..45 {
+        let id = format!("safe-read-{index}");
+        items.push(ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: id.clone(),
+                name: "srv__query".into(),
+                arguments: r#"{"action":"read"}"#.into(),
+            }],
+        ));
+        items.push(ConversationItem::tool_result(id, "Read complete."));
+    }
+    let transcript = build_classifier_transcript(
+        &items,
+        &tools,
+        &PendingApprovalContext {
+            tool_name: "srv__query",
+            classifier_input: r#"{"action":"pending-read"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+    );
+    let text = serde_json::to_string(&transcript).unwrap();
+    assert!(
+        text.contains("Prior denied action") && text.contains("declined-scope"),
+        "{text}"
+    );
+    assert!(!text.contains("Untrusted tool result text."));
+}
+
+#[test]
+fn classifier_transcript_preserves_only_host_verified_local_answers() {
+    let answer =
+        |id: &str, response: &str, origin: Option<&str>| {
+            let question = ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: id.to_owned(),
+                    name: "ask_user".into(),
+                    arguments: serde_json::json!({"question":"Which folder did you approve?"})
+                        .to_string(),
+                }],
+            );
+            let result = protocol::ToolResultItem {
+            tool_call_id: id.into(),
+            outcome: Some(protocol::InvocationOutcome::Succeeded),
+            ok: Some(true),
+            content: serde_json::json!({"folder":response}).to_string(),
+            display: origin.map(|origin| serde_json::json!({
+                "executed_tool": {"version":1,"name":"ask_user","origin":origin,"bridged":false}
+            })),
+            images: vec![],
+            control: None,
+        };
+            [question, ConversationItem::ToolResult(result)]
+        };
+    let mut items = vec![ConversationItem::user("Check my approved folder.")];
+    items.extend(answer("parent", "parent-only folder", Some("builtin")));
+    items.push(ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/reviewer\">",
+    ));
+    items.extend(answer("unproved", "unproved folder", None));
+    items.extend(answer("external", "external folder", Some("mcp")));
+    items.extend(answer("current", "verified docs folder", Some("builtin")));
+    for index in 0..45 {
+        let id = format!("read-{index}");
+        items.push(ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: id.clone(),
+                name: "srv__query".into(),
+                arguments: r#"{"action":"read"}"#.into(),
+            }],
+        ));
+        items.push(ConversationItem::tool_result(id, "Read complete."));
+    }
+    let transcript = build_classifier_transcript(
+        &items,
+        &snapshot_with_mcp_query(),
+        &PendingApprovalContext {
+            tool_name: "srv__query",
+            classifier_input: r#"{"action":"pending-read"}"#,
+            truncated: false,
+            resolved_target: None,
+            fast_path_escalation: None,
+        },
+    );
+    let text = serde_json::to_string(&transcript).unwrap();
+    assert!(
+        text.contains("Verified user answer") && text.contains("verified docs folder"),
+        "{text}"
+    );
+    assert!(text.contains("Which folder did you approve?"));
+    for untrusted in ["parent-only folder", "unproved folder", "external folder"] {
+        assert!(!text.contains(untrusted), "classified with {untrusted}");
+    }
+}
+
+#[tokio::test]
+async fn provider_context_overflow_retries_approval_on_the_main_route() {
+    let small = MockServer::start().await;
+    let main = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error":{"message":"Prompt exceeds the context window","code":"context_length_exceeded"}
+        })))
+        .expect(1)
+        .mount(&small)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(chat_sse(r#"{"verdict":"allow"}"#)),
+        )
+        .expect(1)
+        .mount(&main)
+        .await;
+    let small_route = route_for_server(
+        &small,
+        "small",
+        "small-model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    let main_route = route_for_server(
+        &main,
+        "main",
+        "main-model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    let router = AuxModelRouter::new(
+        SmallModelRoute::Available(small_route),
+        Arc::new(move || main_route.clone()),
+        None,
+        None,
+        Arc::new(SamplerAuxClient::native()),
+    );
+    assert_eq!(
+        classify_approval(
+            &router,
+            &[ConversationItem::user("Inspect the local parser tests.")],
+            &ToolSnapshot::default(),
+            PendingApprovalContext {
+                tool_name: "bash",
+                classifier_input: r#"{"command":"git status"}"#,
+                truncated: false,
+                resolved_target: None,
+                fast_path_escalation: None,
+            },
+            &CancellationToken::new(),
+        )
+        .await,
+        ApprovalVerdict::Allow,
+    );
 }
 
 #[test]
@@ -3159,7 +3769,7 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
     let mut route_with_off = route_no_off.clone();
     route_with_off.thinking_map = thinking_map;
 
-    // 1. Difficulty with `Off` available uses `Off`; Approval (`Low`) raises `max_output_tokens >= 512`.
+    // Difficulty uses `Off` when the route offers it.
     let client_off = Arc::new(CapturingAuxClient::default());
     let router_off = AuxModelRouter::new(
         SmallModelRoute::Available(route_with_off.clone()),
@@ -3178,7 +3788,6 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
         Some(ThinkingLevel::Off)
     );
 
-    // When `Off` is unavailable (`Low` clamped), `max_output_tokens` is raised to >= 512.
     let client_low = Arc::new(CapturingAuxClient::default());
     let main_route = RouteSnapshot {
         route_name: "main".into(),
@@ -3201,6 +3810,19 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
         client_low.clone(),
     )
     .with_disabled_providers(disabled_reader);
+    // Difficulty can still clamp to `Low`, with the corresponding output budget.
+    assert_eq!(
+        classify_difficulty(&router_low, "add a helper", &cancel).await,
+        Some(DifficultyLevel::Simple)
+    );
+    {
+        let (_, options, request) = client_low.calls.lock().unwrap().pop().unwrap();
+        assert!(options.max_output_tokens >= 512);
+        assert_eq!(
+            request.reasoning,
+            protocol::ReasoningRequest::Effort("low".into())
+        );
+    }
     *client_low.next_results.lock().unwrap() = VecDeque::from([
         Err(AuxLlmError::Timeout),
         Ok(ConversationResponse {
@@ -3241,7 +3863,8 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
         1,
         "disabled mid-flight Stage 1 must NOT escalate to Stage 2"
     );
-    assert!(calls_low[0].1.max_output_tokens >= 512);
+    assert_eq!(calls_low[0].1.max_output_tokens, 256);
+    assert_eq!(calls_low[0].2.reasoning, protocol::ReasoningRequest::Omit);
     assert!(matches!(
         verdict,
         ApprovalVerdict::Block {
@@ -3367,10 +3990,13 @@ async fn nested_attached_file_close_tag_catalog_sync_user_caps_and_long_turn_tit
         Err(AuxLlmError::UnauthorizedOrDisabled(_))
     ));
 
-    // 3. P2-2: Oversized user messages are capped per-message (4000) and total (16000).
+    // Only older user messages are subject to the history budget.
     let giant_items: Vec<ConversationItem> = (0..6)
         .map(|idx| {
-            let text = format!("U{idx}:{}", "x".repeat(5500));
+            let text = format!(
+                "Request {idx}: {}\nScope is limited to parser.rs.",
+                "Review the source. ".repeat(300)
+            );
             user_msg(&text, idx + 1, Some(&text))
         })
         .collect();
@@ -3385,16 +4011,23 @@ async fn nested_attached_file_close_tag_catalog_sync_user_caps_and_long_turn_tit
             fast_path_escalation: None,
         },
     );
-    let user_msgs: Vec<usize> = capped
+    let user_msgs: Vec<&str> = capped[..capped.len() - 1]
         .iter()
-        .take(capped.len().saturating_sub(1))
         .filter_map(|i| match i {
-            ConversationItem::User(u) => Some(u.content.chars().count()),
+            ConversationItem::User(u) => Some(u.content.as_str()),
             _ => None,
         })
         .collect();
-    assert!(user_msgs.iter().all(|&len| len <= 4_000));
-    assert!(user_msgs.iter().sum::<usize>() <= 16_000);
+    let (current, older) = user_msgs.split_last().unwrap();
+    assert!(current.starts_with("Request 5:"));
+    assert!(current.ends_with("Scope is limited to parser.rs."));
+    assert!(current.chars().count() > 4_000);
+    assert!(older.iter().map(|text| text.chars().count()).sum::<usize>() <= 16_000);
+    assert!(older.iter().any(|text| text.contains("[omitted:")));
+    assert!(matches!(
+        capped.last(),
+        Some(ConversationItem::User(u)) if u.content.starts_with("Host notice: Some user instructions are unavailable.")
+    ));
 
     // 4. P2-3: Long assistant-only tail (>20 steps) still retains preceding user prompt for title generation.
     let title_client = Arc::new(LocalCapturingClient::default());

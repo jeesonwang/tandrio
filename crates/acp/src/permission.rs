@@ -608,6 +608,29 @@ mod tests {
     }
 
     #[test]
+    fn v1_and_v2_permission_requests_include_the_agent_message_tail() {
+        let mut preview = PermissionPreview::new("agent-call", "/root/reviewer");
+        let body = format!(
+            "{}Review only parser.rs.",
+            "Review the tests.\n".repeat(500)
+        );
+        preview.display = Some(tools::ToolDisplayData::PermissionDetails(body));
+        for build in [v1_params, v2_params] {
+            let params = build(
+                std::path::Path::new("/tmp"),
+                "send_agent_message",
+                "session",
+                "this agent note",
+                &preview,
+                "agent-call",
+                false,
+            )
+            .unwrap();
+            assert!(params.to_string().contains("Review only parser.rs."));
+        }
+    }
+
+    #[test]
     fn v1_and_v2_params_include_classifier_reason_when_present() {
         let mut preview = PermissionPreview::new("bash", "Allow Bash?");
         preview.classifier_reason = Some("modifies protected config".into());

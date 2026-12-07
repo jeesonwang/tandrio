@@ -242,6 +242,7 @@ pub enum ToolDisplayData {
     Task(TaskDisplay),
     Mcp(McpDisplay),
     Skill(SkillDisplay),
+    PermissionDetails(String),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

@@ -3193,15 +3193,18 @@ fn check_live_post_lock_permission(
     }
 }
 
-fn enrich_spawn_agent_projection(
+struct SpawnApprovalTarget {
+    fork_turns: String,
+    provider: String,
+    model: String,
+    cross_provider: bool,
+}
+
+fn resolve_spawn_approval_target(
     ctx: &TurnCtx,
     call_id: &str,
     args: &serde_json::Value,
-    mut projection: tools::ClassifierProjection,
-) -> tools::ClassifierProjection {
-    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&projection.text) else {
-        return projection;
-    };
+) -> SpawnApprovalTarget {
     let agent_type = args
         .get("agent_type")
         .and_then(serde_json::Value::as_str)
@@ -3212,121 +3215,134 @@ fn enrich_spawn_agent_projection(
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let change_turn_id = ctx
-        .change_turn
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let active_turn_id = ctx
-        .current_turn_id
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-        .or_else(|| (!change_turn_id.is_empty()).then_some(change_turn_id));
-    let captured_role = ctx
+    let active_turn_id = super::turn::active_turn_id(ctx);
+    let captured = ctx
         .request_surfaces
         .lock()
         .ok()
-        .and_then(|guard| guard.get(active_turn_id.as_deref(), call_id))
-        .and_then(|captured| {
-            captured
-                .role_catalog
-                .get(agent_type.unwrap_or("default"))
-                .cloned()
-        });
-    let (effective_fork_turns, fork_none) = match raw_fork {
-        Some("all") => ("all", false),
-        Some("none") => ("none", true),
-        Some(other) => (other, false),
-        None => {
-            let role_default = captured_role
-                .as_ref()
-                .and_then(|role| role.fork_turns)
-                .or_else(|| {
-                    ctx.bridge
-                        .agent_control()
-                        .and_then(|control| control.role_default_fork_turns(agent_type))
-                });
-            match role_default {
-                Some(tools::ForkTurns::None) => ("none", true),
-                Some(tools::ForkTurns::All) | None => ("all", false),
-            }
-        }
+        .and_then(|guard| guard.get(active_turn_id.as_deref(), call_id));
+    use crate::subagents::fork::{resolve_child_route_and_effort, resolve_role};
+    let role = match captured.as_ref() {
+        Some(context) => resolve_role(&context.role_catalog, agent_type),
+        None => resolve_role(
+            &ctx.role_catalog.read().unwrap_or_else(|p| p.into_inner()),
+            agent_type,
+        ),
     };
-    let parent_provider = if !ctx.route_name.is_empty() {
-        ctx.route_name.as_str()
+    let fork_turns = match raw_fork {
+        Some("all") => Some(tools::ForkTurns::All),
+        Some("none") => Some(tools::ForkTurns::None),
+        Some(_) => None,
+        None => Some(
+            role.as_ref()
+                .ok()
+                .and_then(|role| role.fork_turns)
+                .unwrap_or_default(),
+        ),
+    };
+    let effective_fork_turns = match fork_turns {
+        Some(tools::ForkTurns::All) => "all",
+        Some(tools::ForkTurns::None) => "none",
+        None => raw_fork.unwrap_or_default(),
+    };
+    let parent = super::route_bind::current_route_snapshot(ctx);
+    let parent_provider = if !parent.route_name.is_empty() {
+        parent.route_name.as_str()
     } else {
         ctx.provider_scope.provider_id.as_str()
     };
-    let parent_model = ctx.provider_scope.model.as_str();
-    let explicit_model = args
-        .get("model")
+    let explicit_model = args.get("model").and_then(serde_json::Value::as_str);
+    let reasoning = args
+        .get("reasoning_effort")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let requested_token = if explicit_model.is_some() {
-        explicit_model
-    } else if fork_none {
-        captured_role
-            .and_then(|role| role.default_model)
-            .or_else(|| {
-                ctx.bridge
-                    .agent_control()
-                    .and_then(|control| control.role_default_model(agent_type))
-            })
-    } else {
-        None
+        .filter(|s| !s.is_empty());
+    let selected = role
+        .as_ref()
+        .ok()
+        .zip(fork_turns)
+        .and_then(|(role, turns)| {
+            resolve_child_route_and_effort(
+                &parent,
+                captured
+                    .as_ref()
+                    .map_or(parent.startup_thinking, |context| {
+                        context.surface.effective_thinking_level
+                    }),
+                &ctx.routes,
+                role,
+                turns,
+                explicit_model,
+                reasoning,
+                ctx.default_thinking_level,
+            )
+            .ok()
+            .map(|(route, _)| route)
+        });
+    let (target_provider, target_model, cross_provider) = match selected.as_ref() {
+        Some(route) => {
+            let provider = if route.route_name.is_empty() {
+                parent_provider
+            } else {
+                &route.route_name
+            };
+            (
+                provider,
+                route.model_id.as_str(),
+                provider != parent_provider,
+            )
+        }
+        None => {
+            let unresolved_model = explicit_model
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .or_else(|| {
+                    (fork_turns == Some(tools::ForkTurns::None))
+                        .then_some(
+                            role.as_ref()
+                                .ok()
+                                .and_then(|role| role.default_model.as_deref())
+                                .map(str::trim)
+                                .filter(|token| !token.is_empty()),
+                        )
+                        .flatten()
+                })
+                .unwrap_or_default();
+            ("unresolved", unresolved_model, true)
+        }
     };
-    let (target_provider, target_model, cross_provider) = match requested_token {
-        Some(token) => match crate::subagents::fork::preview_route_for_token(
-            &ctx.routes,
-            parent_provider,
-            parent_model,
-            &token,
-        ) {
-            Ok((provider, model)) => {
-                let cross = !provider.is_empty()
-                    && !parent_provider.is_empty()
-                    && provider != parent_provider;
-                (provider, model, cross)
-            }
-            Err(_) => ("unresolved".to_string(), token, true),
-        },
-        None => (parent_provider.to_string(), parent_model.to_string(), false),
-    };
-    let bounded_fork = tools::classifier_input::redact_and_bound(
-        effective_fork_turns,
-        tools::classifier_input::MAX_NAME_CHARS,
-    );
-    let bounded_provider = tools::classifier_input::redact_and_bound(
-        &target_provider,
-        tools::classifier_input::MAX_NAME_CHARS,
-    );
-    let bounded_model = tools::classifier_input::redact_and_bound(
-        &target_model,
-        tools::classifier_input::MAX_NAME_CHARS,
-    );
-    projection.truncated |=
-        bounded_fork.truncated || bounded_provider.truncated || bounded_model.truncated;
-    map.insert(
-        "effective_fork_turns".into(),
-        serde_json::Value::String(bounded_fork.text),
-    );
-    map.insert(
-        "effective_target_provider".into(),
-        serde_json::Value::String(bounded_provider.text),
-    );
-    map.insert(
-        "effective_target_model".into(),
-        serde_json::Value::String(bounded_model.text),
-    );
-    map.insert(
-        "cross_provider".into(),
-        serde_json::Value::Bool(cross_provider),
-    );
-    projection.text = serde_json::Value::Object(map).to_string();
-    projection
+    SpawnApprovalTarget {
+        fork_turns: effective_fork_turns.into(),
+        provider: target_provider.into(),
+        model: target_model.into(),
+        cross_provider,
+    }
+}
+
+impl SpawnApprovalTarget {
+    fn enrich_projection(
+        &self,
+        mut projection: tools::ClassifierProjection,
+    ) -> tools::ClassifierProjection {
+        let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&projection.text) else {
+            return projection;
+        };
+        for (key, value) in [
+            ("effective_fork_turns", &self.fork_turns),
+            ("effective_target_provider", &self.provider),
+            ("effective_target_model", &self.model),
+        ] {
+            let bounded = tools::classifier_input::redact_and_bound(
+                value,
+                tools::classifier_input::MAX_NAME_CHARS,
+            );
+            projection.truncated |= bounded.truncated;
+            map.insert(key.into(), bounded.text.into());
+        }
+        map.insert("cross_provider".into(), self.cross_provider.into());
+        projection.text = serde_json::Value::Object(map).to_string();
+        projection
+    }
 }
 
 fn sanitize_reason_or_default(raw: &str, fallback: &str) -> String {
@@ -3737,6 +3753,22 @@ async fn preflight_one(
         admission.approved_target.as_deref(),
     )
     .await;
+    let spawn_target = (registered.origin == ToolOrigin::Builtin
+        && registered.tool.id() == "spawn_agent")
+        .then(|| resolve_spawn_approval_target(ctx, display_id, args));
+    if let (Some(target), Some(ToolDisplayData::PermissionDetails(details))) =
+        (&spawn_target, &mut preview.display)
+    {
+        details.insert_str(
+            0,
+            &format!(
+                "Fork history: {}\nProvider: {}\nModel: {}\n",
+                tools::redact_sensitive_text(&target.fork_turns),
+                tools::redact_sensitive_text(&target.provider),
+                tools::redact_sensitive_text(&target.model),
+            ),
+        );
+    }
     let summary = preview.summary.clone();
     let mut approved_remote_target: Option<tools::PathIdentity> = None;
     let (decision, approval_origin) =
@@ -3846,9 +3878,8 @@ async fn preflight_one(
                 )
             } else {
                 let mut projection = registered.tool.classifier_projection(args);
-                if registered.origin == ToolOrigin::Builtin && registered.tool.id() == "spawn_agent"
-                {
-                    projection = enrich_spawn_agent_projection(ctx, display_id, args, projection);
+                if let Some(target) = &spawn_target {
+                    projection = target.enrich_projection(projection);
                 }
                 if projection.truncated {
                     preview.classifier_reason =
@@ -11867,5 +11898,55 @@ pub(super) mod tests {
             matches!(targets.as_slice(), [super::DiscoveryTarget::Local(p)] if p.ends_with("pkg/lib.rs")),
             "expected DiscoveryTarget::Local for local ACP FS override"
         );
+    }
+
+    #[tokio::test]
+    async fn enrich_spawn_agent_projection_preserves_unresolved_role_default_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ctx, _, _) = turn_ctx_with_backends(
+            tmp.path().to_path_buf(),
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            Arc::new(tools::NativeCommandBackend::default()),
+            tools::FileOpLock::new(),
+            false,
+        )
+        .await;
+        let mut catalog = agent::RoleCatalog::builtin();
+        catalog
+            .register(agent::AgentRole {
+                name: "custom_unresolved".into(),
+                description: "Role with missing route model".into(),
+                fork_turns: Some(tools::ForkTurns::None),
+                default_model: Some("missing-provider/missing-model".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        *ctx.role_catalog.write().unwrap() = catalog;
+
+        let args = serde_json::json!({
+            "task_name": "worker",
+            "agent_type": "custom_unresolved",
+            "message": "Inspect parser",
+        });
+        let base = tools::ClassifierProjection {
+            text: serde_json::json!({
+                "task_name": "worker",
+                "agent_type": "custom_unresolved",
+                "message": "Inspect parser",
+            })
+            .to_string(),
+            truncated: false,
+        };
+        let enriched =
+            super::resolve_spawn_approval_target(&ctx, "call-1", &args).enrich_projection(base);
+        let parsed: serde_json::Value = serde_json::from_str(&enriched.text).unwrap();
+        assert_eq!(parsed["effective_fork_turns"], "none");
+        assert_eq!(parsed["effective_target_provider"], "unresolved");
+        assert_eq!(
+            parsed["effective_target_model"],
+            "missing-provider/missing-model"
+        );
+        assert_eq!(parsed["cross_provider"], true);
     }
 }

@@ -666,6 +666,10 @@ impl ChildSessionFactory {
             }
         }
         let restrictions = build_fork_restrictions_summary(&config);
+        let no_exclusions = std::collections::BTreeSet::new();
+        let excluded_prompt_indexes = parent_reads
+            .as_ref()
+            .map_or(&no_exclusions, |reads| reads.excluded_prompt_indexes());
         let (mut initial_items, copied_rows) = build_child_initial_items_with_rows(
             child_system_prompt,
             child_env_context,
@@ -675,6 +679,7 @@ impl ChildSessionFactory {
             &req.initial_task,
             req.fork_turns,
             &req.parent_items,
+            excluded_prompt_indexes,
             req.parent_is_mid_turn,
             restrictions.as_deref(),
         )?;
@@ -691,12 +696,16 @@ impl ChildSessionFactory {
                     for item in &mut initial_items {
                         if let ConversationItem::User(u) = item {
                             if u.client_message.is_some() && u.user_authored_text.is_none() {
-                                let extracted =
-                                    crate::aux_model::extract_user_text_source_with_store(
+                                use crate::aux_model::ExtractedUserText;
+                                u.user_authored_text =
+                                    match crate::aux_model::extract_user_text_status_with_store(
                                         u,
                                         Some(&store),
-                                    );
-                                u.user_authored_text = Some(extracted.unwrap_or_default());
+                                    ) {
+                                        ExtractedUserText::Text(text) => Some(text),
+                                        ExtractedUserText::Empty => Some(String::new()),
+                                        ExtractedUserText::Unavailable => None,
+                                    };
                             }
                         }
                     }

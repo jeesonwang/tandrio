@@ -59,6 +59,13 @@ impl NodeInbox {
         seq
     }
 
+    pub(crate) fn pending_message(&self, seq: u64) -> Option<&AgentMessageDraft> {
+        self.pending
+            .iter()
+            .find(|env| env.seq == seq)
+            .map(|env| &env.draft)
+    }
+
     /// Returns envelopes eligible for the requested drain boundary in acceptance sequence order
     /// without removing them until [`Self::commit_delivered`] runs.
     pub fn pending_for_drain(

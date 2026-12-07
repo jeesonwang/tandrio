@@ -333,14 +333,16 @@ fn builtin_tools_project_only_security_fields_and_redact_secrets() {
     assert!(!cmd.contains("sk-1234567890"), "{cmd}");
     assert!(!bash_proj.text.contains("SECRET_DESC"));
 
-    let clipped_bash = bash.classifier_projection(&BashArgs {
-        command: "x".repeat(MAX_STRING_CHARS + 50),
+    let long_command = format!("# {}\nprintf 'finished\\n'", "review ".repeat(400));
+    let long_bash = bash.classifier_projection(&BashArgs {
+        command: long_command.clone(),
         timeout: None,
         description: None,
         block_until_ms: None,
     });
-    assert!(clipped_bash.truncated);
-    assert!(clipped_bash.text.contains("…[truncated 50 chars]"));
+    assert!(!long_bash.truncated);
+    let parsed: Value = serde_json::from_str(&long_bash.text).unwrap();
+    assert_eq!(parsed["command"], long_command);
 
     // SpawnAgentTool & SendAgentMessageTool
     let control: Arc<dyn AgentControl> = Arc::new(NoopAgentControl);
@@ -370,16 +372,28 @@ fn builtin_tools_project_only_security_fields_and_redact_secrets() {
     assert!(!spawn_msg.contains("hunter2"));
 
     let send_tool = SendAgentMessageTool::new(Arc::clone(&control));
+    let prefix = "Review evidence. ".repeat(150);
     let send_proj = send_tool.classifier_projection(&SendAgentMessageArgs {
         target: "/root/worker".into(),
-        message: "OPENAI_API_KEY=sk-1234567890 proceed".into(),
+        message: format!("{prefix}\nOPENAI_API_KEY=sk-1234567890\nFinal scope: parser tests."),
         mode: AgentMessageMode::Steer,
     });
     assert!(!send_proj.truncated);
     let send_json: Value = serde_json::from_str(&send_proj.text).expect("valid send JSON");
     assert_eq!(send_json["target"], "/root/worker");
     assert_eq!(send_json["mode"], "steer");
-    assert_eq!(send_json["message"], "OPENAI_API_KEY=[REDACTED] proceed");
+    assert_eq!(
+        send_json["message"],
+        format!("{prefix}\nOPENAI_API_KEY=[REDACTED]\nFinal scope: parser tests.")
+    );
+    let oversized_message = "é".repeat(32 * 1024 + 1);
+    let oversized_send = send_tool.classifier_projection(&SendAgentMessageArgs {
+        target: "/root".into(),
+        message: oversized_message.clone(),
+        mode: AgentMessageMode::Note,
+    });
+    assert!(oversized_send.truncated);
+    assert!(oversized_send.text.len() < oversized_message.len());
 
     // ToolCallTool fail-closed + project_tool_call_classifier_input single-layer unwrap
     let mut map = serde_json::Map::new();
@@ -415,11 +429,8 @@ fn builtin_tools_project_only_security_fields_and_redact_secrets() {
             "arguments": {"command": "x".repeat(MAX_STRING_CHARS + 12)}
         })),
         ClassifierProjection {
-            text: serde_json::to_string(&json!({
-                "command": format!("{}…[truncated 12 chars]", "x".repeat(MAX_STRING_CHARS))
-            }))
-            .unwrap(),
-            truncated: true,
+            text: json!({"command": "x".repeat(MAX_STRING_CHARS + 12)}).to_string(),
+            truncated: false,
         }
     );
 
@@ -487,7 +498,8 @@ fn multibyte_utf8_and_control_chars_bounded_without_panic() {
         .chars()
         .any(|c| !matches!(c, '\n' | '\t')
             && (c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))));
-    assert!(cmd.ends_with("…[truncated 4003 chars]"));
+    assert_eq!(cmd.chars().count(), 6003);
+    assert!(cmd.ends_with("\n  "));
 
     // Ensure exported constants and helpers match §5.3.2 contract
     assert_eq!(MAX_NAME_CHARS, 200);

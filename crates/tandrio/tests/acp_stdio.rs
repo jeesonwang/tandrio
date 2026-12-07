@@ -170,7 +170,7 @@ async fn stdio_binary_and_cli_conflicts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn responses_full_fork_reuses_parent_request_surface() {
+async fn responses_full_fork_reuses_parent_request_surface_and_delivers_structured_result() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock as HttpMock, MockServer, Request, ResponseTemplate};
 
@@ -179,6 +179,13 @@ async fn responses_full_fork_reuses_parent_request_surface() {
     const SPAWN_CALL: &str = "call-fork-spawn";
     const ASK_CALL: &str = "call-fork-ask";
     const WAIT_CALL: &str = "call-fork-wait";
+    let review = json!({
+        "overall_correctness": "correct",
+        "explanation": format!("{}{CHILD_DONE}", "Verified the review fixture. ".repeat(350)),
+        "confidence": 0.95
+    });
+    let review_body = review.to_string();
+    assert!(review_body.len() > 8192);
 
     let is_child = |request: &Value| {
         request["input"]
@@ -215,7 +222,7 @@ async fn responses_full_fork_reuses_parent_request_surface() {
             let request: Value = request.body_json().unwrap();
             let output = if is_child(&request) {
                 if tool_output(&request, ASK_CALL).is_some() {
-                    message(CHILD_DONE)
+                    message(&review_body)
                 } else {
                     function(ASK_CALL, "ask_user", json!({"question":"Choose a color."}))
                 }
@@ -228,7 +235,7 @@ async fn responses_full_fork_reuses_parent_request_surface() {
                     function(WAIT_CALL, "wait_agent", json!({"timeout_ms":5_000}))
                 } else {
                     function(SPAWN_CALL, "spawn_agent", json!({
-                        "task_name":"cache_probe", "fork_turns":"all", "message":"Run the child cache fixture."
+                        "task_name":"cache_probe", "agent_type":"reviewer", "fork_turns":"all", "message":"Run the child cache fixture."
                     }))
                 }
             } else {
@@ -354,6 +361,21 @@ supports_prompt_cache_key = true
             .contains("tool 'ask_user' is not allowed in this agent session"),
         "{refusal}"
     );
+    let result_message = requests
+        .iter()
+        .filter(|request| is_parent(request) && !is_child(request))
+        .flat_map(|request| request["input"].as_array().unwrap())
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter_map(|block| block["text"].as_str())
+        .find(|text| text.contains("kind=\"turn_result\" from=\"/root/cache_probe\""))
+        .expect("expected the child's turn result in the parent's model request");
+    let (header, payload) = result_message.split_once(">\n").unwrap();
+    assert!(header.contains("status=\"completed\""), "{header}");
+    assert!(!header.contains("truncated=\"true\""), "{header}");
+    let body: String = serde_json::from_str(payload.strip_suffix("\n</agent_message>").unwrap())
+        .expect("expected a JSON-encoded result body");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), review);
 }
 
 fn assert_conflicts(bin: &Path) {

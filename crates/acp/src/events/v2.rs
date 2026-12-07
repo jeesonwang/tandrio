@@ -1118,6 +1118,9 @@ pub(crate) fn display_parts(
                 vec![text_tool(&skill.body_preview)],
             )
         }
+        ToolDisplayData::PermissionDetails(text) => {
+            (v2::ToolKind::Other, Vec::new(), vec![text_tool(text)])
+        }
     }
 }
 
