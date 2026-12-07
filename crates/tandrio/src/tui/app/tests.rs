@@ -261,7 +261,7 @@ fn row_keeps_diamond(v: &TuiView, needle: &str) {
     let row = buffer_row(v, y);
     assert!(row.contains('◆'), "{needle} should keep diamond: {row:?}");
     assert!(
-        !row.contains('›') && !row.contains('⌄'),
+        !row.contains('▸') && !row.contains('▾'),
         "{needle} should not swap to a fold glyph: {row:?}"
     );
 }
@@ -381,13 +381,14 @@ fn assert_middle_search_stays_selectable(width: u16, height: u16) {
         .map(|n| format!("unique-long-read-{n}"))
         .collect::<Vec<_>>()
         .join("\n");
+    finish_view_tool(&mut v, "seed", "read_file", "src/first.rs");
     start_view_read(&mut v, "r1", "src/long.rs", &long_read);
     finish_view_read(&mut v, "r1", "src/long.rs", &long_read);
     start_view_search(&mut v, "s1", "e2eMid", "e2eMidHit");
     finish_view_search(&mut v, "s1", "e2eMid", "e2eMidHit");
     start_view_read(&mut v, "r2", "src/tail.rs", "unique-tail-body");
     finish_view_read(&mut v, "r2", "src/tail.rs", "unique-tail-body");
-    let group_id = tool_id(&v, "r1");
+    let group_id = tool_id(&v, "seed");
     let read_id = tool_id(&v, "r1");
     let search_id = tool_id(&v, "s1");
     v.transcript.set_collapsed(read_id, false);

@@ -164,6 +164,13 @@ impl TranscriptEntry {
                 | Self::SubagentWait { .. }
         )
     }
+
+    pub(crate) fn activity_collapsed(&self) -> Option<bool> {
+        match self {
+            Self::Tool { collapsed, .. } | Self::Thought { collapsed, .. } => Some(*collapsed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -4287,7 +4294,7 @@ mod tests {
         t.toggle_collapsed(empty_id);
         assert_eq!(
             render_entry(&t.entries()[1], 80),
-            ["◆ Thought", "│ Thought details unavailable"]
+            ["◆ Thought", "│", "│ Thought details unavailable"]
         );
     }
 
@@ -5888,7 +5895,7 @@ mod tests {
 
     #[test]
     fn replayed_groups_keep_legacy_and_structured_member_bodies() {
-        for name in ["read_file", "list_dir"] {
+        for name in ["list_dir", "read_file"] {
             for structured in [false, true] {
                 let display = if !structured {
                     serde_json::Value::Null
@@ -5915,15 +5922,25 @@ mod tests {
                 }
                 let mut cache = crate::tui::scrollback::ScrollbackCache::new();
                 cache.sync_activity(&t, 80, None, &units, &state, 1);
-                let text = cache
+                let lines = cache
                     .visible_painted(0, 100)
                     .iter()
                     .map(|line| line.visual_text())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                    .collect::<Vec<_>>();
+                let first_body = lines
+                    .iter()
+                    .position(|line| line.contains("FIRST_BODY"))
+                    .expect("first tool output");
+                assert_eq!(lines[first_body - 1], "│", "{name}: {lines:?}");
+                assert!(lines[first_body - 2].starts_with('◆'), "{name}: {lines:?}");
+                assert!(lines[first_body + 1].is_empty(), "{name}: {lines:?}");
+                assert!(lines[first_body + 2].starts_with('◆'), "{name}: {lines:?}");
+                assert_eq!(lines[first_body + 3], "│", "{name}: {lines:?}");
                 assert!(
-                    text.contains("FIRST_BODY") && text.contains("SECOND_BODY"),
-                    "{name} structured={structured}: {text}"
+                    lines[first_body + 4..]
+                        .iter()
+                        .any(|line| line.contains("SECOND_BODY")),
+                    "{name} structured={structured}: {lines:?}"
                 );
             }
         }

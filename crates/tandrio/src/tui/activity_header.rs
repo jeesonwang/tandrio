@@ -4,8 +4,8 @@ use unicode_width::UnicodeWidthStr;
 use super::markdown::{MdSpan, SpanRole, SpanStyle};
 use super::transcript::{ToolStatus, TranscriptEntry};
 
-const INDICATOR_COLLAPSED: &str = "›";
-const INDICATOR_EXPANDED: &str = "⌄";
+const INDICATOR_COLLAPSED: &str = "▸";
+const INDICATOR_EXPANDED: &str = "▾";
 const ELLIPSIS: &str = "…";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +60,16 @@ pub(crate) struct ActivityHeader {
 }
 
 impl ActivityHeader {
+    pub(crate) fn status(&self) -> ToolStatus {
+        if self.running > 0 {
+            ToolStatus::Running
+        } else if self.failed > 0 {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Ok
+        }
+    }
+
     pub(crate) fn from_members(members: &[&TranscriptEntry]) -> Self {
         let mut buckets = Vec::new();
         let mut running = 0;
@@ -71,21 +81,17 @@ impl ActivityHeader {
             let Some(kind) = ActivityKind::from_tool_name(name) else {
                 continue;
             };
-            match status {
-                ToolStatus::Running => running += 1,
-                ToolStatus::Failed => failed += 1,
-                ToolStatus::Ok => {}
-            }
+            let is_running = *status == ToolStatus::Running;
+            running += usize::from(is_running);
+            failed += usize::from(*status == ToolStatus::Failed);
             if let Some((_, count, has_running)) = buckets
                 .iter_mut()
                 .find(|(existing, _, _)| *existing == kind)
             {
                 *count += 1;
-                if matches!(status, ToolStatus::Running) {
-                    *has_running = true;
-                }
+                *has_running |= is_running;
             } else {
-                buckets.push((kind, 1, matches!(status, ToolStatus::Running)));
+                buckets.push((kind, 1, is_running));
             }
         }
         Self {
@@ -317,7 +323,7 @@ mod tests {
             h.label(),
             "Read 2 files, Searching 1 pattern · 1 running · 1 failed"
         );
-        for (width, expected) in [(5, "› !~"), (2, "!~"), (1, "!"), (0, "")] {
+        for (width, expected) in [(5, "▸ !~"), (2, "!~"), (1, "!"), (0, "")] {
             let text: String = h
                 .spans(false, width)
                 .iter()
@@ -332,11 +338,11 @@ mod tests {
         let h = sample_mixed();
         assert_eq!(
             joined(&h.spans(false, 80)),
-            "› Read 2 files, Searching 1 pattern · 1 running · 1 failed"
+            "▸ Read 2 files, Searching 1 pattern · 1 running · 1 failed"
         );
         assert_eq!(
             joined(&h.spans(true, 80)),
-            "⌄ Read 2 files, Searching 1 pattern · 1 running · 1 failed"
+            "▾ Read 2 files, Searching 1 pattern · 1 running · 1 failed"
         );
         for width in [80, 20, 5, 4, 2, 1, 0] {
             let spans = h.spans(false, width);
@@ -383,7 +389,7 @@ mod tests {
             .expect("failed span");
         assert_eq!(running.text, " · 1 running");
         assert_eq!(failed.text, " · 1 failed");
-        assert_eq!(joined(&h.spans(false, 5)), "› !~");
+        assert_eq!(joined(&h.spans(false, 5)), "▸ !~");
         assert_eq!(joined(&h.spans(false, 2)), "!~");
         assert_eq!(joined(&h.spans(false, 1)), "!");
         assert_eq!(joined(&h.spans(false, 0)), "");
@@ -399,7 +405,7 @@ mod tests {
         };
         assert_eq!(h.label(), "Read 3 files · 2 failed");
         let spans = h.spans(false, 80);
-        assert_eq!(joined(&spans), "› Read 3 files · 2 failed");
+        assert_eq!(joined(&spans), "▸ Read 3 files · 2 failed");
         assert!(has_role(&spans, SpanRole::ToolFailed));
         assert!(!has_role(&spans, SpanRole::ToolRunning));
         assert_eq!(
@@ -437,7 +443,7 @@ mod tests {
         assert_eq!(h.label(), "Read 2 files, Searched 1 pattern");
         assert_eq!(
             joined(&h.spans(false, 80)),
-            "› Read 2 files, Searched 1 pattern"
+            "▸ Read 2 files, Searched 1 pattern"
         );
         for width in [80, 20, 5, 4, 2, 1, 0] {
             let spans = h.spans(false, width);
@@ -456,8 +462,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(joined(&h.spans(false, 1)), "›");
-        assert_eq!(joined(&h.spans(true, 1)), "⌄");
+        assert_eq!(joined(&h.spans(false, 1)), "▸");
+        assert_eq!(joined(&h.spans(true, 1)), "▾");
         assert_eq!(joined(&h.spans(false, 0)), "");
     }
 
@@ -470,7 +476,7 @@ mod tests {
         };
         assert_eq!(running.label(), "Searching 1 pattern · 1 running");
         let spans = running.spans(false, 80);
-        assert_eq!(joined(&spans), "› Searching 1 pattern · 1 running");
+        assert_eq!(joined(&spans), "▸ Searching 1 pattern · 1 running");
         assert!(has_role(&spans, SpanRole::ToolRunning));
         assert!(!has_role(&spans, SpanRole::ToolFailed));
         assert_eq!(joined(&running.spans(false, 1)), "~");
@@ -488,7 +494,7 @@ mod tests {
         };
         assert_eq!(failed.label(), "Read 1 file · 1 failed");
         let spans = failed.spans(false, 80);
-        assert_eq!(joined(&spans), "› Read 1 file · 1 failed");
+        assert_eq!(joined(&spans), "▸ Read 1 file · 1 failed");
         assert!(has_role(&spans, SpanRole::ToolFailed));
         assert!(!has_role(&spans, SpanRole::ToolRunning));
         assert_eq!(joined(&failed.spans(false, 1)), "!");

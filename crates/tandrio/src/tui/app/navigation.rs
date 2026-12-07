@@ -2,11 +2,7 @@ use super::super::sticky::{header_rows, scroll_to_uncover, viewport_slots, Viewp
 use super::*;
 
 pub(super) fn entry_member_collapsed(transcript: &TranscriptModel, id: EntryId) -> Option<bool> {
-    match transcript.entry(id) {
-        Some(TranscriptEntry::Thought { collapsed, .. })
-        | Some(TranscriptEntry::Tool { collapsed, .. }) => Some(*collapsed),
-        _ => None,
-    }
+    transcript.entry(id)?.activity_collapsed()
 }
 
 impl TuiView {

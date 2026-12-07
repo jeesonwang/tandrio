@@ -69,7 +69,13 @@ impl TuiView {
                 anchor.visual = None;
             } else if let InteractionTarget::Member(id) = anchor.target {
                 if let Some(group_id) = group_id_of(&self.activity_units, id) {
-                    if !self.activity_state.expanded(group_id) {
+                    if !self.activity_state.expanded(group_id)
+                        && self
+                            .transcript
+                            .entry(id)
+                            .and_then(TranscriptEntry::activity_collapsed)
+                            == Some(true)
+                    {
                         anchor.target = InteractionTarget::GroupHeader(group_id);
                         anchor.point = AnchorPoint::Header;
                         anchor.visual = None;

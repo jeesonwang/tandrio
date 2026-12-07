@@ -912,15 +912,17 @@ fn expanded_grouped_tools_stay_bright_and_use_dim_rail() {
     let code = read_row.find("fn grouped_attach").expect("code");
     assert_eq!(read_rail, content_x(&grouped) as usize, "{read_row:?}");
     assert!(code > read_rail + 1, "{read_row:?}");
-    let group_header = find_row(&grouped, "Listed 1 dir").expect("group header");
+    assert!(buffer_has(&grouped, "Listed 1 dir, Read 1 file"));
+
+    grouped.transcript.set_collapsed(read_id, true);
+    grouped.draw().expect("draw collapsed read member");
+    let group_header = find_row(&grouped, "Listed 1 dir, Read 1 file").expect("group header");
     assert!(
         !buffer_row(&grouped, group_header).contains('│'),
         "group header stays rail-less\n{}",
         grouped.test_backend()
     );
 
-    grouped.transcript.set_collapsed(read_id, true);
-    grouped.draw().expect("draw collapsed read member");
     let collapsed_read = find_row(&grouped, "one.rs").expect("collapsed read");
     assert_eq!(fg_of_text(&grouped, collapsed_read, "Read"), rgb(MUTED));
     assert_eq!(fg_of_text(&grouped, collapsed_read, "one.rs"), rgb(MUTED));

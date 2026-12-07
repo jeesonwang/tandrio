@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use super::activity::scan_activity;
-use super::activity::{ActivityRun, ActivityState, ActivityUnit, InteractionTarget};
+use super::activity::{
+    visible_group_members, ActivityRun, ActivityState, ActivityUnit, InteractionTarget,
+};
 use super::activity_header::ActivityHeader;
 use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
@@ -68,6 +70,7 @@ struct CachedEntry {
     entry_index: usize,
     start_line: usize,
     lines: Vec<CachedLine>,
+    targets: Vec<InteractionTarget>,
     gap_after: usize,
     snapshot: TranscriptEntry,
     member_keys: Vec<MemberCacheKey>,
@@ -81,7 +84,12 @@ struct DisplayEntry<'a> {
     snapshot: Cow<'a, TranscriptEntry>,
     members: Vec<&'a TranscriptEntry>,
     gap_after: usize,
-    group_expanded: Option<bool>,
+    group: Option<DisplayGroup>,
+}
+
+struct DisplayGroup {
+    expanded: bool,
+    header: ActivityHeader,
 }
 
 #[cfg(test)]
@@ -244,7 +252,7 @@ impl ScrollbackCache {
             .take_while(|(cached, entry)| {
                 cached.id == entry.snapshot.id()
                     && cached.member_ids == entry.member_ids
-                    && cached.group_expanded == entry.group_expanded
+                    && cached.group_expanded == entry.group.as_ref().map(|group| group.expanded)
                     && cached.snapshot == *entry.snapshot.as_ref()
                     && cached.member_keys.len() == entry.members.len()
                     && cached
@@ -273,6 +281,19 @@ impl ScrollbackCache {
         for entry in entries.iter().skip(common) {
             let lines = cached_lines(entry, width, cwd, show_timestamps);
             let len = lines.len();
+            let targets = if entry.group.is_some() {
+                let mut targets = lines
+                    .iter()
+                    .filter(|line| line.interactive_header)
+                    .filter_map(|line| line.painted.target)
+                    .collect::<Vec<_>>();
+                targets.dedup();
+                targets
+            } else if entry.snapshot.is_interactive() {
+                vec![InteractionTarget::Member(entry.snapshot.id())]
+            } else {
+                Vec::new()
+            };
             for (offset, id) in entry.member_ids.iter().copied().enumerate() {
                 self.last_index
                     .insert(id, entry.entry_index.saturating_add(offset));
@@ -283,11 +304,12 @@ impl ScrollbackCache {
                 entry_index: entry.entry_index,
                 start_line,
                 lines,
+                targets,
                 gap_after: entry.gap_after,
                 snapshot: entry.snapshot.as_ref().clone(),
                 member_keys: member_cache_keys(entry),
                 style_generation: RENDERER_STYLE_GENERATION,
-                group_expanded: entry.group_expanded,
+                group_expanded: entry.group.as_ref().map(|group| group.expanded),
             });
             start_line += len + entry.gap_after;
         }
@@ -373,10 +395,12 @@ impl ScrollbackCache {
             line.painted
                 .target
                 .unwrap_or(InteractionTarget::Member(line.anchor_entry_id))
-        } else if entry.group_expanded.is_some() {
-            InteractionTarget::GroupHeader(entry.id)
         } else {
-            InteractionTarget::Member(entry.id)
+            entry
+                .targets
+                .last()
+                .copied()
+                .unwrap_or(InteractionTarget::Member(entry.id))
         };
         Some(ScrollAnchor {
             target,
@@ -418,7 +442,7 @@ impl ScrollbackCache {
 
     pub(crate) fn line_hit(&self, offset: usize) -> Option<LineHit> {
         let (entry, line) = self.line_at(offset)?;
-        if line.painted.anchor == AnchorPoint::After && line.painted.spans.is_empty() {
+        if line.painted.anchor == AnchorPoint::After {
             return None;
         }
         let target = line
@@ -433,28 +457,10 @@ impl ScrollbackCache {
     }
 
     pub(crate) fn interactive_targets(&self) -> Vec<InteractionTarget> {
-        let mut out = Vec::new();
-        for entry in &self.entries {
-            match entry.group_expanded {
-                Some(false) => out.push(InteractionTarget::GroupHeader(entry.id)),
-                Some(true) => {
-                    out.push(InteractionTarget::GroupHeader(entry.id));
-                    out.extend(
-                        entry
-                            .member_ids
-                            .iter()
-                            .copied()
-                            .map(InteractionTarget::Member),
-                    );
-                }
-                None => {
-                    if entry.snapshot.is_interactive() {
-                        out.push(InteractionTarget::Member(entry.id));
-                    }
-                }
-            }
-        }
-        out
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.targets.iter().copied())
+            .collect()
     }
 
     pub(crate) fn target_span(&self, target: InteractionTarget) -> Option<(usize, usize)> {
@@ -462,7 +468,8 @@ impl ScrollbackCache {
         let mut end = None;
         for entry in &self.entries {
             for (i, line) in entry.lines.iter().enumerate() {
-                if line.painted.target != Some(target) {
+                if line.painted.target != Some(target) || line.painted.anchor == AnchorPoint::After
+                {
                     continue;
                 }
                 let offset = entry.start_line + i;
@@ -493,17 +500,12 @@ impl ScrollbackCache {
         };
         let mut keep = HashSet::new();
         for entry in &self.entries {
-            if entry.group_expanded == Some(false) {
-                continue;
-            }
             for key in &entry.member_keys {
                 let id = key.entry.id();
-                let body_open = match &key.entry {
-                    TranscriptEntry::Thought { collapsed, .. }
-                    | TranscriptEntry::Tool { collapsed, .. } => !*collapsed,
-                    _ => false,
-                };
-                if body_open || focus == Some(id) || pinned == Some(id) {
+                if key.entry.activity_collapsed() == Some(false)
+                    || (entry.group_expanded != Some(false)
+                        && (focus == Some(id) || pinned == Some(id)))
+                {
                     keep.insert(id);
                 }
             }
@@ -733,14 +735,20 @@ impl ScrollbackCache {
     }
 
     fn after_line(&self, target: InteractionTarget) -> Option<usize> {
-        // A spacer between expanded members is an After row inside the group.
-        // The entry-tail gap is only the fallback when that row is gone.
         if let Some(offset) =
             self.find_target_line(target, |line| line.painted.anchor == AnchorPoint::After)
         {
             return Some(offset);
         }
         let cached = self.cached_for_target(target)?;
+        if cached.group_expanded.is_some() && cached.targets.last() != Some(&target) {
+            let last_row = cached
+                .lines
+                .iter()
+                .rposition(|line| line.painted.target == Some(target))
+                .unwrap_or(0);
+            return Some(cached.start_line + last_row);
+        }
         Some(
             cached.start_line
                 + if cached.gap_after > 0 {
@@ -839,7 +847,17 @@ fn display_entries<'a>(
     }
     for index in 0..display.len() {
         let gap_after = display.get(index + 1).map_or(1, |next| {
-            usize::from(!collapsed_activity(&display[index]) || !collapsed_activity(next))
+            let left = &display[index];
+            let left_compact = if let Some(group) = &left.group {
+                visible_group_members(&left.members, group.expanded)
+                    .next_back()
+                    .is_none_or(|member| member.activity_collapsed() == Some(true))
+            } else {
+                left.snapshot.activity_collapsed() == Some(true)
+            };
+            let right_compact =
+                next.group.is_some() || next.snapshot.activity_collapsed() == Some(true);
+            usize::from(!left_compact || !right_compact)
         });
         display[index].gap_after = gap_after;
     }
@@ -853,7 +871,7 @@ fn single_display_entry<'a>(entry_index: usize, entry: &'a TranscriptEntry) -> D
         snapshot: Cow::Borrowed(entry),
         members: vec![entry],
         gap_after: 0,
-        group_expanded: None,
+        group: None,
     }
 }
 
@@ -869,7 +887,6 @@ fn activity_group_entry<'a>(
         .collect();
     let expanded = state.expanded(run.group_id);
     let header = ActivityHeader::from_members(&members);
-    let status = group_status(&members);
     DisplayEntry {
         entry_index: run.entry_range.start,
         member_ids: run.members.clone(),
@@ -882,33 +899,12 @@ fn activity_group_entry<'a>(
             output_base_offset: 0,
             output_truncated: false,
             collapsed: !expanded,
-            status,
+            status: header.status(),
             display: None,
         }),
         members,
         gap_after: 0,
-        group_expanded: Some(expanded),
-    }
-}
-
-fn group_status(members: &[&TranscriptEntry]) -> ToolStatus {
-    let mut running = false;
-    let mut failed = false;
-    for member in members {
-        if let TranscriptEntry::Tool { status, .. } = member {
-            match status {
-                ToolStatus::Failed => failed = true,
-                ToolStatus::Running => running = true,
-                ToolStatus::Ok => {}
-            }
-        }
-    }
-    if running {
-        ToolStatus::Running
-    } else if failed {
-        ToolStatus::Failed
-    } else {
-        ToolStatus::Ok
+        group: Some(DisplayGroup { expanded, header }),
     }
 }
 
@@ -954,22 +950,6 @@ impl MemberCacheKey {
     }
 }
 
-fn collapsed_activity(entry: &DisplayEntry<'_>) -> bool {
-    if let Some(expanded) = entry.group_expanded {
-        return !expanded;
-    }
-    matches!(
-        entry.snapshot.as_ref(),
-        TranscriptEntry::Thought {
-            collapsed: true,
-            ..
-        } | TranscriptEntry::Tool {
-            collapsed: true,
-            ..
-        }
-    )
-}
-
 fn cached_entry_end(entry: &CachedEntry) -> usize {
     entry.start_line + entry.lines.len() + entry.gap_after
 }
@@ -981,14 +961,12 @@ fn cached_lines(
     show_timestamps: bool,
 ) -> Vec<CachedLine> {
     let snapshot = entry.snapshot.as_ref();
-    let painted = if matches!(
-        snapshot,
-        TranscriptEntry::Tool { name, .. } if name == "activity_group"
-    ) {
+    let painted = if let Some(group) = &entry.group {
         render_activity_group(
             snapshot.id(),
             &entry.members,
-            entry.group_expanded.unwrap_or(false),
+            &group.header,
+            group.expanded,
             width,
             cwd,
         )
@@ -1505,16 +1483,17 @@ mod tests {
     }
 
     #[test]
-    fn expanded_grouped_searches_have_body_and_member_gaps() {
+    fn opened_grouped_searches_share_one_gap() {
         let mut model = TranscriptModel::default();
         finish_search_with_hits(&mut model, "s1", false, 1);
         finish_search_with_hits(&mut model, "s2", false, 1);
+        finish_tool(&mut model, "r1", "read_file", "remaining.rs");
         let ids = model
             .entries()
             .iter()
             .map(TranscriptEntry::id)
             .collect::<Vec<_>>();
-        for id in ids {
+        for id in ids[..2].iter().copied() {
             model.set_collapsed(id, false);
         }
         let mut cache = ScrollbackCache::new();
@@ -1535,9 +1514,36 @@ mod tests {
             .iter()
             .position(|line| line.contains("hit-1"))
             .unwrap();
-        assert_eq!(headers[1], first_hit + 2, "blank after hits: {lines:?}");
+        assert_eq!(headers[1], first_hit + 2, "{lines:?}");
         assert!(lines[first_hit + 1].is_empty());
         assert!(cache.line_hit(first_hit + 1).is_none());
+        assert_eq!(
+            cache.line_hit(headers[1]).unwrap().target,
+            InteractionTarget::Member(ids[1])
+        );
+    }
+
+    #[test]
+    fn opening_tools_keeps_summary_totals_and_category_order() {
+        let mut model = TranscriptModel::default();
+        finish_search_with_hits(&mut model, "s1", false, 1);
+        finish_read_with_display(&mut model, "r1", "example.rs", "fn example() {}");
+        finish_search_with_hits(&mut model, "s2", false, 1);
+        let mut cache = ScrollbackCache::new();
+        sync_groups(&mut cache, &model, 80, true);
+        assert_eq!(
+            flatten(cache.visible_painted(0, 1)[0]),
+            "▾ Searched 2 patterns, Read 1 file"
+        );
+
+        for id in model.interactive_ids() {
+            model.set_collapsed(id, false);
+            sync_groups(&mut cache, &model, 80, true);
+            assert_eq!(
+                flatten(cache.visible_painted(0, 1)[0]),
+                "▾ Searched 2 patterns, Read 1 file"
+            );
+        }
     }
 
     #[test]
@@ -1545,6 +1551,7 @@ mod tests {
         let mut model = TranscriptModel::default();
         finish_read_with_display(&mut model, "a", "src/a.rs", "fn a() {}");
         finish_read_with_display(&mut model, "b", "src/b.rs", "fn b() {}");
+        finish_tool(&mut model, "c", "read_file", "src/remaining.rs");
         let first = model.entries()[0].id();
         let second = model.entries()[1].id();
         model.set_collapsed(first, false);
@@ -1577,8 +1584,10 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect();
-        assert!(collapsed.iter().all(|line| !line.contains("fn a()")));
-        assert!(collapsed.iter().all(|line| !line.contains("fn b()")));
+        assert!(collapsed.iter().any(|line| line.contains("fn a()")));
+        assert!(collapsed.iter().any(|line| line.contains("fn b()")));
+        assert!(collapsed.iter().any(|line| line.contains("Read 3 files")));
+        assert!(collapsed.iter().all(|line| !line.contains("remaining.rs")));
 
         state.set_expanded(run.group_id, true);
         cache.sync_activity(&model, 80, None, &units, &state, 1);
@@ -1619,7 +1628,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["› Read 3 files", ""]);
+        assert_eq!(lines, ["▸ Read 3 files", ""]);
     }
 
     #[test]
@@ -1639,7 +1648,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "⌄ Read 3 files",
+                "▾ Read 3 files",
                 "◆ Read  app.rs",
                 "◆ Read  render.rs",
                 "◆ Read  theme.rs",
@@ -1817,6 +1826,7 @@ mod tests {
         let mut model = TranscriptModel::default();
         finish_read_with_display(&mut model, "c1", "a.rs", "fn a() {}");
         finish_read_with_display(&mut model, "c2", "b.rs", "fn b() {}");
+        finish_tool(&mut model, "c3", "read_file", "remaining.rs");
         let first = model.entries()[0].id();
         let second = model.entries()[1].id();
         model.set_collapsed(first, false);
@@ -1850,9 +1860,7 @@ mod tests {
             .unwrap();
         assert_eq!(first_body, first_header + 2, "blank before body: {lines:?}");
         assert_eq!(lines[first_header + 1], "│");
-        assert_eq!(second_header, first_body + 2, "blank after body: {lines:?}");
-        assert!(lines[first_body + 1].is_empty());
-        assert!(cache.line_hit(first_body + 1).is_none());
+        assert_eq!(second_header, first_body + 2, "{lines:?}");
         assert!(
             lines
                 .iter()
@@ -1870,7 +1878,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("Read 2 files") && !line.contains('│')),
+                .any(|line| line.contains("Read 3 files") && !line.contains('│')),
             "group header stays rail-less: {lines:?}"
         );
     }
@@ -1896,6 +1904,7 @@ mod tests {
                 depth: 1,
             }],
         );
+        finish_tool(&mut model, "l3", "list_dir", "remaining");
         let first = model.entries()[0].id();
         let second = model.entries()[1].id();
         model.set_collapsed(first, false);
@@ -1923,25 +1932,19 @@ mod tests {
             .iter()
             .position(|line| line.contains("List  tests"))
             .unwrap();
+        assert_eq!(next_header, first_file + 2, "{lines:?}");
         assert_eq!(
-            next_header,
-            first_file + 2,
-            "one blank row between expanded members: {lines:?}"
-        );
-        assert!(lines[first_file + 1].is_empty(), "{lines:?}");
-        assert!(cache.line_hit(first_file + 1).is_none());
-        assert_eq!(cache.text_point(first_file + 1, 0, true), None);
-        assert_eq!(
-            cache.anchor_at(first_file + 1).map(|anchor| anchor.target),
-            Some(InteractionTarget::Member(first))
+            cache.anchor_at(next_header).map(|anchor| anchor.target),
+            Some(InteractionTarget::Member(second))
         );
         let last_file = lines.iter().position(|line| line.contains("b.rs")).unwrap();
-        assert_eq!(
-            lines.len(),
-            last_file + 2,
-            "one trailing gap after the group: {lines:?}"
-        );
         assert!(lines[last_file + 1].is_empty(), "{lines:?}");
+        assert!(lines[0].contains("Listed 3 dirs"), "{lines:?}");
+        assert!(
+            lines[last_file + 2].contains("List  remaining"),
+            "{lines:?}"
+        );
+        assert!(lines.last().is_some_and(String::is_empty), "{lines:?}");
         assert!(
             lines
                 .iter()
@@ -1965,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_grouped_list_keeps_one_gap_before_thought() {
+    fn opened_list_has_one_gap_before_following_thought() {
         let mut model = TranscriptModel::default();
         finish_list_with_display(
             &mut model,
@@ -2025,8 +2028,8 @@ mod tests {
             .iter()
             .position(|line| line.contains("Thought"))
             .expect("following thought");
-        assert_eq!(thought, notice + 2, "one blank row after List: {lines:?}");
-        assert!(lines[notice + 1].is_empty(), "{lines:?}");
+        assert_eq!(thought, notice + 2, "{lines:?}");
+        assert!(lines[notice + 1].is_empty());
         assert!(cache.line_hit(notice + 1).is_none());
     }
 
@@ -2104,7 +2107,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["› Read 2 files, Listed 2 dirs", ""]);
+        assert_eq!(lines, ["▸ Read 2 files, Listed 2 dirs", ""]);
     }
 
     #[test]
@@ -2157,7 +2160,7 @@ mod tests {
         assert_eq!(lines[0], "first reply");
         assert_eq!(lines[1], "");
         assert!(
-            lines[2].starts_with("› Read 1 file, Listed 1 dir"),
+            lines[2].starts_with("▸ Read 1 file, Listed 1 dir"),
             "{lines:?}"
         );
         assert_eq!(lines[3], "");
@@ -2214,7 +2217,7 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["› Read 5 files · 1 failed", ""]);
+        assert_eq!(lines, ["▸ Read 5 files · 1 failed", ""]);
     }
 
     #[test]
@@ -2453,7 +2456,7 @@ mod tests {
             "crossing members includes the next header label: {copied:?}"
         );
         assert!(
-            !copied.contains('◆') && !copied.contains('›') && !copied.contains('⌄'),
+            !copied.contains('◆') && !copied.contains('▸') && !copied.contains('▾'),
             "copy must omit indicators: {copied:?}"
         );
         assert!(
@@ -2591,7 +2594,7 @@ mod tests {
         let header = copy_line_containing(&cache, "Read 2 files");
         assert!(header.contains("Read 2 files"), "{header:?}");
         assert!(
-            !header.contains('›') && !header.contains('⌄') && !header.contains('◆'),
+            !header.contains('▸') && !header.contains('▾') && !header.contains('◆'),
             "{header:?}"
         );
 
@@ -2871,101 +2874,51 @@ mod tests {
     }
 
     #[test]
-    fn expanded_member_gap_anchor_survives_relayout() {
+    fn expanded_member_output_separator_anchor_survives_relayout() {
         let mut model = TranscriptModel::default();
         finish_read_with_display(&mut model, "a", "src/a.rs", "fn a() {}");
         finish_read_with_display(&mut model, "b", "src/b.rs", "fn b() {}");
         let first = model.entries()[0].id();
-        let second = model.entries()[1].id();
         model.set_collapsed(first, false);
-        model.set_collapsed(second, false);
         let mut cache = ScrollbackCache::new();
         sync_groups(&mut cache, &model, 80, true);
 
-        let gap = (0..cache.total_lines())
-            .find(|&offset| {
-                cache.anchor_at(offset).is_some_and(|anchor| {
-                    anchor.point == AnchorPoint::After
-                        && anchor.target == InteractionTarget::Member(first)
-                })
-            })
-            .expect("blank between expanded members");
-        assert!(
-            cache.visible_painted(gap, 1)[0].spans.is_empty(),
-            "member spacer is a blank row"
-        );
-        let next_member = (gap + 1..cache.total_lines())
-            .find(|&offset| {
-                cache
-                    .visible_painted(offset, 1)
-                    .first()
-                    .is_some_and(|line| flatten(line).contains("src/b.rs"))
-            })
-            .expect("second member header");
+        let (header, _) = cache.target_span(InteractionTarget::Member(first)).unwrap();
+        let anchor = cache
+            .anchor_at(header + 1)
+            .expect("output separator anchor");
+        assert_eq!(anchor.target, InteractionTarget::Member(first));
+        assert_eq!(anchor.point, AnchorPoint::BeforeOutput);
+        let heading_gap = cache.anchor_at(1).unwrap();
+        assert_eq!(heading_gap.target, InteractionTarget::GroupHeader(first));
+        assert_eq!(heading_gap.point, AnchorPoint::After);
+        let tail_anchor = cache.anchor_at(cache.total_lines() - 1).unwrap();
         assert_eq!(
-            cache.anchor_at(next_member).unwrap().target,
-            InteractionTarget::Member(second)
+            tail_anchor.target,
+            InteractionTarget::Member(model.entries()[1].id())
         );
-        let anchor = cache.anchor_at(gap).expect("gap anchor");
-        let tail = (0..cache.total_lines())
-            .rev()
-            .find(|&offset| {
-                cache.anchor_at(offset).is_some_and(|anchor| {
-                    anchor.point == AnchorPoint::After
-                        && matches!(anchor.target, InteractionTarget::GroupHeader(_))
-                })
-            })
-            .expect("group tail gap");
-        assert_ne!(gap, tail);
-        let tail_anchor = cache.anchor_at(tail).expect("tail anchor");
-        let generation = cache.generation();
+        assert_eq!(tail_anchor.point, AnchorPoint::After);
 
-        sync_groups(&mut cache, &model, 36, true);
-        assert!(
-            cache.generation() > generation,
-            "width change rebuilds layout"
-        );
-        let resolved = cache.resolve(&model, &anchor);
-        let resolved_anchor = cache.anchor_at(resolved).expect("resolved gap");
-        assert_eq!(resolved_anchor.point, AnchorPoint::After);
-        assert_eq!(resolved_anchor.target, InteractionTarget::Member(first));
-        assert!(cache.visible_painted(resolved, 1)[0].spans.is_empty());
-        let resolved_next = (resolved + 1..cache.total_lines())
-            .find(|&offset| {
-                cache
-                    .visible_painted(offset, 1)
-                    .first()
-                    .is_some_and(|line| flatten(line).contains("src/b.rs"))
-            })
-            .expect("second member still follows the spacer");
-        assert!(resolved < resolved_next);
-        let resolved_tail = cache.resolve(&model, &tail_anchor);
-        assert_ne!(resolved, resolved_tail);
-        assert!(matches!(
-            cache.anchor_at(resolved_tail).map(|anchor| anchor.target),
-            Some(InteractionTarget::GroupHeader(_))
-        ));
+        for append in [false, true] {
+            if append {
+                model.echo_user("after the group", now());
+            }
+            sync_groups(&mut cache, &model, 36, true);
+            let resolved = cache.resolve(&model, &anchor);
+            let resolved_anchor = cache
+                .anchor_at(resolved)
+                .expect("resolved output separator");
+            assert_eq!(resolved_anchor.target, anchor.target);
+            assert_eq!(resolved_anchor.point, anchor.point);
+            assert_eq!(flatten(cache.visible_painted(resolved, 1)[0]), "│");
 
-        model.echo_user("after the group", now());
-        sync_groups(&mut cache, &model, 36, true);
-        let after_append = cache.resolve(&model, &anchor);
-        assert_eq!(
-            cache
-                .anchor_at(after_append)
-                .expect("gap after append")
-                .target,
-            InteractionTarget::Member(first)
-        );
-        assert!(
-            cache.visible_painted(after_append, 1)[0].spans.is_empty(),
-            "appended transcript must not pull the spacer to the group tail"
-        );
-        assert!((after_append + 1..cache.total_lines()).any(|offset| {
-            cache
-                .visible_painted(offset, 1)
-                .first()
-                .is_some_and(|line| flatten(line).contains("fn b()"))
-        }));
+            assert_eq!(cache.resolve(&model, &heading_gap), 1);
+            let resolved_tail = cache.resolve(&model, &tail_anchor);
+            assert!(resolved_tail > resolved);
+            let resolved_tail_anchor = cache.anchor_at(resolved_tail).unwrap();
+            assert_eq!(resolved_tail_anchor.target, tail_anchor.target);
+            assert_eq!(resolved_tail_anchor.point, tail_anchor.point);
+        }
     }
 
     #[test]

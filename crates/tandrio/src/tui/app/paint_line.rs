@@ -23,8 +23,10 @@ pub(super) fn paint_entry_line(
         .spans
         .into_iter()
         .map(|span| {
-            let text = if span.style.role == SpanRole::ToolIndicator {
-                selection_indicator_glyph(header).to_string()
+            let text = if span.style.role == SpanRole::ToolIndicator
+                && !header.is_some_and(|header| header.group)
+            {
+                "◆".to_string()
             } else {
                 span.text
             };
@@ -65,19 +67,6 @@ pub(super) fn paint_entry_line(
     painted.spans = apply_tool_frame(painted.spans, frame, animation_tick);
     painted.spans = apply_line_background(painted.spans, background, frame, width);
     pad_line_to_width(painted, width)
-}
-
-pub(super) fn selection_indicator_glyph(header: Option<HeaderPresentation>) -> &'static str {
-    match header {
-        Some(header) if header.group => {
-            if header.expanded {
-                "⌄"
-            } else {
-                "›"
-            }
-        }
-        _ => "◆",
-    }
 }
 
 pub(super) fn pad_line_to_width(mut line: Line<'static>, width: usize) -> Line<'static> {

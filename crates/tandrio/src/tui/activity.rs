@@ -19,6 +19,7 @@ impl InteractionTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActivityRun {
+    // The group retains its identity across member folds.
     pub group_id: EntryId,
     pub members: Vec<EntryId>,
     pub entry_range: Range<usize>,
@@ -72,6 +73,16 @@ pub(crate) fn scan_activity(entries: &[TranscriptEntry]) -> Vec<ActivityUnit> {
     units
 }
 
+pub(crate) fn visible_group_members<'a>(
+    members: &'a [&'a TranscriptEntry],
+    expanded: bool,
+) -> impl DoubleEndedIterator<Item = &'a TranscriptEntry> {
+    members
+        .iter()
+        .copied()
+        .filter(move |entry| expanded || entry.activity_collapsed() == Some(false))
+}
+
 impl ActivityState {
     pub(crate) fn revision(&self) -> u64 {
         self.revision
@@ -122,6 +133,8 @@ impl ActivityState {
         }
 
         let mut next_expanded = HashMap::new();
+        // An open body remains visible inside a closed group after regrouping.
+        let needs_reveal = |id: &EntryId| keep_visible.contains(id) && !body_expanded(entries, *id);
         for unit in current {
             let ActivityUnit::Group(run) = unit else {
                 continue;
@@ -133,14 +146,10 @@ impl ActivityState {
                 .filter(|(old, _)| old.members.iter().any(|id| new_members.contains(id)))
                 .collect();
             let expanded = if sources.len() > 1 {
-                sources.iter().any(|(_, open)| *open)
-                    || run.members.iter().any(|id| keep_visible.contains(id))
+                sources.iter().any(|(_, open)| *open) || run.members.iter().any(needs_reveal)
             } else if let Some((old, open)) = sources.first() {
                 let old_members: HashSet<EntryId> = old.members.iter().copied().collect();
-                *open
-                    || new_members
-                        .difference(&old_members)
-                        .any(|id| keep_visible.contains(id))
+                *open || new_members.difference(&old_members).any(needs_reveal)
             } else {
                 run.members
                     .iter()
@@ -718,7 +727,7 @@ mod tests {
                 left_open: false,
                 right_open: false,
                 thought_visible: true,
-                expect_open: true,
+                expect_open: false,
             },
         ] {
             let mut model = TranscriptModel::default();

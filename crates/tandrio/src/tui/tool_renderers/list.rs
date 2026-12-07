@@ -8,7 +8,13 @@ use crate::tui::{MdSpan, SpanStyle};
 pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
     match ctx.display {
         Some(ToolDisplayData::List(display)) => render_display(display),
-        _ => render_generic(ctx),
+        _ => {
+            let mut lines = render_generic(ctx);
+            if !lines.is_empty() {
+                lines.insert(0, spacer_line());
+            }
+            lines
+        }
     }
 }
 

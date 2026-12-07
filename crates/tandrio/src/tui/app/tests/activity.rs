@@ -35,13 +35,9 @@ async fn clicking_group_header_and_first_member_are_independent() {
     finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
     let first = v.transcript.entries()[0].id();
     let second = v.transcript.entries()[1].id();
-    v.transcript.set_collapsed(first, false);
-    v.transcript.set_collapsed(second, false);
-    let _ = v.draw();
-    assert!(
-        v.activity_state.expanded(first),
-        "expanded members keep the new group open"
-    );
+    v.sync_scrollback();
+    v.activity_state.set_expanded(first, true);
+    v.draw().expect("draw open group");
 
     let header_y = find_row(&v, "Read 2 files").expect("group header");
     let member_y = find_row(&v, "app.rs").expect("first member");
@@ -70,14 +66,14 @@ async fn clicking_group_header_and_first_member_are_independent() {
     assert!(matches!(
         v.transcript.entry(first),
         Some(TranscriptEntry::Tool {
-            collapsed: false,
+            collapsed: true,
             ..
         })
     ));
     assert!(matches!(
         v.transcript.entry(second),
         Some(TranscriptEntry::Tool {
-            collapsed: false,
+            collapsed: true,
             ..
         })
     ));
@@ -102,7 +98,7 @@ async fn clicking_group_header_and_first_member_are_independent() {
         matches!(
             v.transcript.entry(first),
             Some(TranscriptEntry::Tool {
-                collapsed: false,
+                collapsed: true,
                 ..
             })
         ),
@@ -112,19 +108,19 @@ async fn clicking_group_header_and_first_member_are_independent() {
     assert!(v.handle_crossterm(mouse_up(2, member_y)).is_none());
     assert!(
         v.activity_state.expanded(first),
-        "folding a member must not fold the group"
+        "opening a member must keep the group open"
     );
     assert!(matches!(
         v.transcript.entry(first),
         Some(TranscriptEntry::Tool {
-            collapsed: true,
+            collapsed: false,
             ..
         })
     ));
     assert!(matches!(
         v.transcript.entry(second),
         Some(TranscriptEntry::Tool {
-            collapsed: false,
+            collapsed: true,
             ..
         })
     ));
@@ -160,7 +156,7 @@ async fn clicking_group_header_and_first_member_are_independent() {
         "header copy should keep the visible label: {copied:?}"
     );
     assert!(
-        !copied[0].contains('›') && !copied[0].contains('⌄') && !copied[0].contains('◆'),
+        !copied[0].contains('▸') && !copied[0].contains('▾') && !copied[0].contains('◆'),
         "header copy must omit the indicator: {copied:?}"
     );
 }
@@ -258,7 +254,7 @@ fn selected_tool_cards_keep_diamond() {
 }
 
 #[test]
-fn activity_group_header_keeps_fold_glyphs() {
+fn activity_group_fold_markers_keep_the_title_in_the_same_column() {
     let mut v = TuiView::headless_for_test(80, 24);
     start_view_read(&mut v, "r1", "one.rs", "fn one() {}");
     finish_view_read(&mut v, "r1", "one.rs", "fn one() {}");
@@ -266,31 +262,392 @@ fn activity_group_header_keeps_fold_glyphs() {
     finish_view_read(&mut v, "r2", "two.rs", "fn two() {}");
     v.draw().expect("collapsed group");
     let header_y = find_row(&v, "Read 2 files").expect("group header");
-    let collapsed = buffer_row(&v, header_y);
-    assert!(collapsed.contains('›'), "{collapsed:?}");
-    assert!(
-        !collapsed.contains('◆') && !collapsed.contains('⌄'),
-        "{collapsed:?}"
-    );
+    let marker_x = content_x(&v);
+    let check_heading = |view: &TuiView, row, marker| {
+        let buffer = view.test_backend().buffer();
+        assert_eq!(buffer[(marker_x, row)].symbol(), marker);
+        assert_eq!(buffer[(marker_x + 1, row)].symbol(), " ");
+        assert_eq!(buffer[(marker_x + 2, row)].symbol(), "R");
+    };
+    check_heading(&v, header_y, "▸");
 
     let group_id = tool_id(&v, "r1");
     v.focus = Focus::Scrollback;
     v.selection = Some(InteractionTarget::GroupHeader(group_id));
     v.draw().expect("selected collapsed group");
-    let selected = buffer_row(&v, header_y);
-    assert!(selected.contains('›'), "{selected:?}");
-    assert!(!selected.contains('◆'), "{selected:?}");
+    check_heading(&v, header_y, "▸");
 
     v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     v.draw().expect("expanded group");
     let expanded_y = find_row(&v, "Read 2 files").expect("expanded header");
-    let expanded = buffer_row(&v, expanded_y);
-    assert!(expanded.contains('⌄'), "{expanded:?}");
-    assert!(!expanded.contains('◆'), "{expanded:?}");
+    assert_eq!(expanded_y, header_y);
+    check_heading(&v, expanded_y, "▾");
 
     v.selection = Some(InteractionTarget::Member(group_id));
     v.draw().expect("selected member");
     row_keeps_diamond(&v, "one.rs");
+}
+
+#[test]
+fn opening_first_member_keeps_group_heading_and_member_columns() {
+    for width in [42, 80] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        finish_view_tool(&mut v, "before", "bash", "echo before");
+        v.transcript.set_collapsed(tool_id(&v, "before"), true);
+        start_view_read(&mut v, "r1", "one.rs", "fn one() {}");
+        finish_view_read(&mut v, "r1", "one.rs", "fn one() {}");
+        finish_view_tool(&mut v, "r2", "read_file", "two.rs");
+        v.sync_scrollback();
+        let first = tool_id(&v, "r1");
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::GroupHeader(first));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        v.draw().expect("draw open group");
+
+        let group = find_row(&v, "Read 2 files").expect("group header");
+        assert_eq!(find_row(&v, "echo before"), Some(group - 1));
+        let member = find_row(&v, "one.rs").expect("first member");
+        let member_col = usize::from(content_x(&v));
+        assert_eq!(member, group + 1);
+        assert_eq!(buffer_row(&v, member).find('◆'), Some(member_col));
+        assert_eq!(find_row(&v, "two.rs"), Some(member + 1));
+
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        v.draw().expect("draw open member");
+
+        let summary = find_row(&v, "Read 2 files").expect("same group total");
+        assert_eq!(summary, group);
+        assert_eq!(find_row(&v, "echo before"), Some(summary - 1));
+        let member = find_row(&v, "one.rs").expect("expanded member header");
+        let body = find_row(&v, "fn one() {}").expect("member output");
+        assert_eq!(member, summary + 2);
+        assert!(buffer_row(&v, summary + 1).trim().is_empty());
+        assert_eq!(buffer_row(&v, member).find('◆'), Some(member_col));
+        assert_eq!(body, member + 2);
+        assert_eq!(buffer_row(&v, member + 1).trim(), "│");
+        assert_eq!(buffer_row(&v, body).find('│'), Some(member_col));
+        assert_eq!(find_row(&v, "two.rs"), Some(body + 2));
+
+        v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        v.draw().expect("draw first member folded again");
+        assert_eq!(find_row(&v, "Read 2 files"), Some(group));
+        assert_eq!(find_row(&v, "one.rs"), Some(group + 1));
+    }
+}
+
+#[test]
+fn standalone_tool_gains_one_gap_on_each_side_when_open() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    finish_view_tool(&mut v, "before", "bash", "echo before");
+    start_view_read(&mut v, "r1", "solo.rs", "fn solo() {}");
+    finish_view_read(&mut v, "r1", "solo.rs", "fn solo() {}");
+    finish_view_tool(&mut v, "after", "bash", "echo after");
+    v.sync_scrollback();
+    for call in ["before", "after"] {
+        v.transcript.set_collapsed(tool_id(&v, call), true);
+    }
+    let target = InteractionTarget::Member(tool_id(&v, "r1"));
+    v.focus = Focus::Scrollback;
+    v.selection = Some(target);
+    v.draw().expect("draw collapsed standalone read");
+    let before = find_row(&v, "echo before").expect("previous tool");
+    let title = find_row(&v, "solo.rs").expect("standalone tool");
+    assert_eq!(title, before + 1);
+    assert_eq!(find_row(&v, "echo after"), Some(title + 1));
+
+    v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    v.draw().expect("draw expanded standalone read");
+    let before = find_row(&v, "echo before").expect("previous tool");
+    let title = find_row(&v, "solo.rs").expect("expanded title");
+    let body = find_row(&v, "fn solo() {}").expect("read output");
+    assert_eq!(title, before + 2);
+    assert_eq!(body, title + 2);
+    assert_eq!(find_row(&v, "echo after"), Some(body + 2));
+
+    v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    v.draw().expect("draw recollapsed standalone read");
+    let title = find_row(&v, "solo.rs").expect("recollapsed title");
+    assert_eq!(find_row(&v, "echo before"), Some(title - 1));
+    assert_eq!(find_row(&v, "echo after"), Some(title + 1));
+}
+
+#[test]
+fn expanded_activity_cards_share_single_gaps() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    finish_view_tool(&mut v, "before", "bash", "echo before");
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "plan for the next read".into(),
+    });
+    start_view_read(&mut v, "r1", "solo.rs", "fn solo() {}");
+    finish_view_read(&mut v, "r1", "solo.rs", "fn solo() {}");
+    finish_view_tool(&mut v, "after", "bash", "echo after");
+    for call in ["before", "after"] {
+        v.transcript.set_collapsed(tool_id(&v, call), true);
+    }
+    let thought = v
+        .transcript
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            TranscriptEntry::Thought { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("thought entry");
+    let read = tool_id(&v, "r1");
+    v.focus = Focus::Scrollback;
+    for id in [thought, read] {
+        v.selection = Some(InteractionTarget::Member(id));
+        v.handle_crossterm(key_enter());
+    }
+    v.draw().expect("draw both expanded cards");
+    let previous = find_row(&v, "echo before").unwrap();
+    let thought = find_row(&v, "Thought").unwrap();
+    let reasoning = find_row(&v, "plan for the next read").unwrap();
+    let read = find_row(&v, "solo.rs").unwrap();
+    let output = find_row(&v, "fn solo() {}").unwrap();
+    assert_eq!(thought, previous + 2);
+    assert_eq!(reasoning, thought + 2);
+    assert_eq!(read, reasoning + 2);
+    assert_eq!(output, read + 2);
+    assert_eq!(find_row(&v, "echo after"), Some(output + 2));
+}
+
+#[test]
+fn group_thought_spacing_is_the_same_after_first_and_later_members() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    finish_view_tool(&mut v, "r1", "read_file", "one.rs");
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "first thought body".into(),
+    });
+    finish_view_tool(&mut v, "r2", "read_file", "two.rs");
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "second thought body".into(),
+    });
+    finish_view_tool(&mut v, "r3", "read_file", "three.rs");
+    let thoughts = v
+        .transcript
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::Thought { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(thoughts.len(), 2);
+    v.sync_scrollback();
+    v.focus = Focus::Scrollback;
+    v.selection = Some(InteractionTarget::GroupHeader(tool_id(&v, "r1")));
+    v.handle_crossterm(key_enter());
+    v.draw().expect("draw group with folded thoughts");
+    let header = find_row(&v, "Read 3 files").unwrap();
+    let first_read = find_row(&v, "one.rs").unwrap();
+    let second_read = find_row(&v, "two.rs").unwrap();
+    assert_eq!(first_read, header + 1);
+    assert_eq!(second_read, first_read + 2);
+    assert_eq!(find_row(&v, "three.rs"), Some(second_read + 2));
+
+    for id in thoughts {
+        v.selection = Some(InteractionTarget::Member(id));
+        v.handle_crossterm(key_enter());
+    }
+    v.draw().expect("draw group with both thoughts open");
+    assert_eq!(find_row(&v, "Read 3 files"), Some(header));
+    assert_eq!(find_row(&v, "one.rs"), Some(header + 1));
+    for (before, text, after) in [
+        ("one.rs", "first thought body", "two.rs"),
+        ("two.rs", "second thought body", "three.rs"),
+    ] {
+        let before = find_row(&v, before).unwrap();
+        let body = find_row(&v, text).unwrap();
+        assert_eq!(body, before + 4, "{text}\n{}", v.test_backend());
+        assert!(buffer_row(&v, body - 2).contains("Thought"));
+        assert!(buffer_row(&v, before + 1).trim().is_empty());
+        assert!(buffer_row(&v, body + 1).trim().is_empty());
+        assert_eq!(find_row(&v, after), Some(body + 2));
+    }
+}
+
+#[test]
+fn wrapped_group_member_does_not_trap_down_navigation() {
+    let mut v = TuiView::headless_for_test(42, 24);
+    let path = "crates/tandrio/src/tui/tests/a-very-long-workspace-path-that-wraps-at-forty-two-columns.rs";
+    start_view_read(&mut v, "a", path, "fn long_path() {}");
+    finish_view_read(&mut v, "a", path, "fn long_path() {}");
+    finish_view_tool(&mut v, "b", "read_file", "next.rs");
+    let first = tool_id(&v, "a");
+    let second = tool_id(&v, "b");
+    v.sync_scrollback();
+    v.activity_state.set_expanded(first, true);
+    v.transcript.set_collapsed(first, false);
+    v.draw().expect("draw wrapped group card");
+    let target = InteractionTarget::Member(first);
+    v.focus = Focus::Scrollback;
+    v.selection = Some(target);
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(
+        v.selection,
+        Some(InteractionTarget::Member(second)),
+        "targets: {:?}\n{}",
+        v.scrollback.interactive_targets(),
+        v.test_backend()
+    );
+}
+
+#[test]
+fn collapsed_group_keeps_gaps_at_visible_open_bodies() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    for (id, path, body) in [
+        ("a", "one.rs", "first read body"),
+        ("b", "two.rs", "second read body"),
+        ("c", "three.rs", "third read body"),
+        ("d", "four.rs", "fourth read body"),
+    ] {
+        start_view_read(&mut v, id, path, body);
+        finish_view_read(&mut v, id, path, body);
+    }
+    finish_view_tool(&mut v, "tail", "bash", "echo after");
+    let first = tool_id(&v, "a");
+    v.transcript.set_collapsed(tool_id(&v, "tail"), true);
+    v.sync_scrollback();
+    v.focus = Focus::Scrollback;
+    let group = InteractionTarget::GroupHeader(first);
+    v.selection = Some(group);
+    v.handle_crossterm(key_enter());
+    for call in ["b", "c"] {
+        v.selection = Some(InteractionTarget::Member(tool_id(&v, call)));
+        v.handle_crossterm(key_enter());
+    }
+    v.draw().expect("draw open group");
+    assert_eq!(
+        find_row(&v, "three.rs"),
+        find_row(&v, "second read body").map(|y| y + 2)
+    );
+    v.selection = Some(group);
+    v.handle_crossterm(key_enter());
+    v.draw().expect("draw collapsed group with open members");
+    assert!(!buffer_has(&v, "four.rs"));
+    let between = find_row(&v, "three.rs").unwrap() - find_row(&v, "second read body").unwrap() - 1;
+    let edge = find_row(&v, "echo after").unwrap() - find_row(&v, "third read body").unwrap() - 1;
+    assert_eq!([between, edge], [1, 1], "{}", v.test_backend());
+}
+
+#[test]
+fn closed_group_does_not_reopen_when_an_open_thought_joins_it() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    finish_view_tool(&mut v, "a", "read_file", "one.rs");
+    finish_view_tool(&mut v, "b", "read_file", "two.rs");
+    let group_id = tool_id(&v, "a");
+    let group = InteractionTarget::GroupHeader(group_id);
+    v.sync_scrollback();
+    v.focus = Focus::Scrollback;
+    v.selection = Some(group);
+    v.handle_crossterm(key_enter());
+    assert!(v.activity_state.expanded(group_id));
+    v.handle_crossterm(key_enter());
+    assert!(!v.activity_state.expanded(group_id));
+
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "thought already visible before the next tool".into(),
+    });
+    let thought = thought_id(&v);
+    v.selection = Some(InteractionTarget::Member(thought));
+    v.handle_crossterm(key_enter());
+    v.draw().expect("draw standalone open thought");
+    assert!(!v.activity_state.expanded(group_id));
+    assert!(buffer_has(&v, "thought already visible"));
+
+    finish_view_tool(&mut v, "c", "read_file", "three.rs");
+    v.draw().expect("draw merged group");
+    assert!(buffer_has(&v, "thought already visible"));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
+    assert!(!v.activity_state.expanded(group_id), "{}", v.test_backend());
+}
+
+#[test]
+fn group_gap_alone_does_not_make_previous_member_visible() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    finish_view_tool(&mut v, "a", "read_file", "one.rs");
+    start_view_read(&mut v, "b", "two.rs", "second read body");
+    finish_view_read(&mut v, "b", "two.rs", "second read body");
+    let first = tool_id(&v, "a");
+    let second = tool_id(&v, "b");
+    v.transcript.set_collapsed(second, false);
+    v.sync_scrollback();
+    v.activity_state.set_expanded(first, true);
+    v.draw().expect("draw group with a gap");
+    let (row, _) = v
+        .scrollback
+        .target_span(InteractionTarget::Member(first))
+        .unwrap();
+    let gap = row + 1;
+    assert!(v.scrollback.line_hit(gap).is_none());
+    assert_eq!(v.scrollback.interactive_in_view(gap, 1), []);
+}
+
+#[test]
+fn opened_group_members_keep_total_and_survive_group_collapse() {
+    for width in [42, 80] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        for (call, path, output) in [
+            ("r1", "one.rs", "first output"),
+            ("r2", "two.rs", "second output"),
+            ("r3", "three.rs", "third output"),
+            ("r4", "four.rs", "fourth output"),
+        ] {
+            start_view_read(&mut v, call, path, output);
+            finish_view_read(&mut v, call, path, output);
+        }
+        let group = InteractionTarget::GroupHeader(tool_id(&v, "r1"));
+        v.sync_scrollback();
+        v.focus = Focus::Scrollback;
+        v.selection = Some(group);
+        v.handle_crossterm(key_enter());
+        v.draw().expect("draw group before opening members");
+        let initial_header = find_row(&v, "Read 4 files").unwrap();
+        v.handle_crossterm(key_code(KeyCode::Right));
+        let first = InteractionTarget::Member(tool_id(&v, "r1"));
+        assert_eq!(v.selection, Some(first));
+        v.handle_crossterm(key_enter());
+        v.draw().expect("draw expanded first member");
+        let output = find_row(&v, "first output").unwrap();
+        let header = find_row(&v, "Read 4 files").expect("full summary");
+        assert_eq!(header, initial_header);
+        assert_eq!(find_row(&v, "one.rs"), Some(header + 2));
+        assert_eq!(find_row(&v, "two.rs"), Some(output + 2));
+        assert_eq!(v.scrollback.interactive_targets()[..2], [group, first]);
+
+        v.selection = Some(InteractionTarget::Member(tool_id(&v, "r3")));
+        v.handle_crossterm(key_enter());
+        v.draw().expect("draw expanded middle member");
+        let header = find_row(&v, "Read 4 files").expect("same summary");
+        assert_eq!(header, initial_header);
+        assert_eq!(find_row(&v, "one.rs"), Some(header + 2));
+        let output = find_row(&v, "third output").unwrap();
+        assert_eq!(find_row(&v, "four.rs"), Some(output + 2));
+
+        v.selection = Some(group);
+        v.handle_crossterm(key_enter());
+        v.draw()
+            .expect("draw collapsed group with both open bodies");
+        assert_eq!(find_row(&v, "Read 4 files"), Some(initial_header));
+        assert!(buffer_has(&v, "first output"));
+        assert!(buffer_has(&v, "third output"));
+        assert!(!buffer_has(&v, "two.rs"));
+        assert!(!buffer_has(&v, "four.rs"));
+
+        v.handle_crossterm(key_enter());
+        v.handle_crossterm(key_code(KeyCode::Right));
+        assert_eq!(v.selection, Some(first));
+        v.handle_crossterm(key_enter());
+        v.draw()
+            .expect("draw first member folded back into the group");
+        let header = find_row(&v, "Read 4 files").unwrap();
+        assert_eq!(header, initial_header);
+        assert_eq!(find_row(&v, "one.rs"), Some(header + 1));
+        assert!(!buffer_has(&v, "first output"));
+        assert!(buffer_has(&v, "third output"));
+    }
 }
 
 #[test]
@@ -557,9 +914,14 @@ fn activity_e2e_session_events_keep_targets_body_revision_and_anchors() {
     v.handle_scrollback_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     let _ = v.draw();
     assert!(!v.activity_state.expanded(read_id));
-    assert!(!painted_has(&v, "fn e2e_read_body() {}"));
-    assert!(!painted_has(&v, "e2e-thought-plan"));
-    let mut collapsed_targets = vec![InteractionTarget::GroupHeader(read_id)];
+    assert!(painted_has(&v, "fn e2e_read_body() {}"));
+    assert!(painted_has(&v, "e2e-thought-plan"));
+    let mut collapsed_targets = vec![
+        InteractionTarget::GroupHeader(read_id),
+        InteractionTarget::Member(read_id),
+        InteractionTarget::Member(thought),
+        InteractionTarget::Member(fill_id),
+    ];
     collapsed_targets.extend(tail_users.iter().copied());
     assert_eq!(v.scrollback.interactive_targets(), collapsed_targets);
     assert!(matches!(
@@ -675,7 +1037,7 @@ fn activity_copy_omits_gutter_and_keeps_error_reasons() {
     let header = copy_painted_needle(&v, "Read 2 files");
     assert!(header.contains("Read 2 files"), "{header:?}");
     assert!(
-        !header.contains('›') && !header.contains('⌄') && !header.contains('◆'),
+        !header.contains('▸') && !header.contains('▾') && !header.contains('◆'),
         "titles must omit indicators: {header:?}"
     );
 

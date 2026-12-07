@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::extensions_ui::truncate_ellipsis;
 
-use super::activity::InteractionTarget;
+use super::activity::{visible_group_members, InteractionTarget};
 use super::activity_header::ActivityHeader;
 use super::markdown::parse_markdown_lines;
 use super::overlays::subagents::status_word;
@@ -606,13 +606,37 @@ pub(crate) fn render_activity_member(
 pub(crate) fn render_activity_group(
     group_id: EntryId,
     members: &[&TranscriptEntry],
+    header: &ActivityHeader,
     expanded: bool,
     width: usize,
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
-    let header = ActivityHeader::from_members(members);
-    let status = group_tool_status(members);
-    let mut header_line = painted_activity_header_line(&header, expanded, width, status);
+    let mut lines = vec![painted_group_header(group_id, header, expanded, width)];
+    let mut previous = InteractionTarget::GroupHeader(group_id);
+    let mut prev_collapsed = true;
+    for member in visible_group_members(members, expanded) {
+        let collapsed = member_collapsed(member);
+        if !prev_collapsed || !collapsed {
+            let mut gap = painted_line(Vec::new(), LineStyle::Plain);
+            gap.anchor = AnchorPoint::After;
+            gap.target = Some(previous);
+            gap.anchor_entry_id = Some(previous.entry_id());
+            lines.push(gap);
+        }
+        lines.extend(render_activity_member(member, width, cwd));
+        previous = InteractionTarget::Member(member.id());
+        prev_collapsed = collapsed;
+    }
+    lines
+}
+
+fn painted_group_header(
+    group_id: EntryId,
+    header: &ActivityHeader,
+    expanded: bool,
+    width: usize,
+) -> PaintedLine {
+    let mut header_line = painted_activity_header_line(header, expanded, width, header.status());
     header_line.target = Some(InteractionTarget::GroupHeader(group_id));
     header_line.header = Some(HeaderPresentation {
         expanded,
@@ -623,20 +647,7 @@ pub(crate) fn render_activity_group(
     });
     header_line.anchor = AnchorPoint::Header;
     header_line.anchor_entry_id = Some(group_id);
-    let mut lines = vec![header_line];
-    if !expanded {
-        return lines;
-    }
-    for (index, member) in members.iter().enumerate() {
-        lines.extend(render_activity_member(member, width, cwd));
-        if index + 1 < members.len() && !member_collapsed(member) {
-            let mut gap = painted_line(Vec::new(), LineStyle::ToolOutput);
-            gap.anchor = AnchorPoint::After;
-            gap.anchor_entry_id = Some(member.id());
-            lines.push(gap);
-        }
-    }
-    lines
+    header_line
 }
 
 fn painted_activity_header_line(
@@ -656,38 +667,8 @@ fn painted_activity_header_line(
     line
 }
 
-fn group_tool_status(members: &[&TranscriptEntry]) -> ToolStatus {
-    let mut running = false;
-    let mut failed = false;
-    for member in members {
-        if let TranscriptEntry::Tool { status, .. } = member {
-            match status {
-                ToolStatus::Failed => failed = true,
-                ToolStatus::Running => running = true,
-                ToolStatus::Ok => {}
-            }
-        }
-    }
-    if running {
-        ToolStatus::Running
-    } else if failed {
-        ToolStatus::Failed
-    } else {
-        ToolStatus::Ok
-    }
-}
-
 fn member_collapsed(entry: &TranscriptEntry) -> bool {
-    matches!(
-        entry,
-        TranscriptEntry::Thought {
-            collapsed: true,
-            ..
-        } | TranscriptEntry::Tool {
-            collapsed: true,
-            ..
-        }
-    )
+    entry.activity_collapsed() == Some(true)
 }
 
 fn render_member_header(
@@ -1224,6 +1205,7 @@ fn framed_thought_body(
     let body_width = width.saturating_sub(frame.cols()).max(1);
     let mut lines = painted_thought_body(text, duration, live, body_width);
     apply_frame_to_lines(&mut lines, frame);
+    lines.insert(0, tool_output_spacer(thought_rail(0)));
     lines
 }
 
@@ -4237,9 +4219,10 @@ mod tests {
         t.toggle_collapsed(id);
         let lines = render_entry(&t.entries()[0], 80);
         assert_eq!(lines[0], "◆ Thought for 3.2s");
+        assert_eq!(lines[1], "│");
         assert!(lines.iter().any(|line| line.contains("secret plan")));
         assert!(
-            lines.iter().skip(1).all(|line| line.starts_with("│ ")),
+            lines.iter().skip(2).all(|line| line.starts_with("│ ")),
             "expanded thought body keeps the rail under the diamond: {lines:?}"
         );
     }
@@ -4268,12 +4251,12 @@ mod tests {
         t.toggle_collapsed(id);
         assert_eq!(
             render_entry(&t.entries()[0], 80),
-            ["◆ Thought", "│ Thought details unavailable"]
+            ["◆ Thought", "│", "│ Thought details unavailable"]
         );
         let painted = render_entry_painted(&t.entries()[0], 80);
         assert!(matches!(painted[0].frame, ToolFrame::None));
         assert!(matches!(
-            painted[1].frame,
+            painted[2].frame,
             ToolFrame::Rail {
                 indent: BODY_RAIL_INDENT,
                 ..
@@ -4292,7 +4275,7 @@ mod tests {
             "an expanded thought title stays in the collapsed column: {visuals:?}"
         );
         assert!(
-            visuals.iter().skip(1).all(|line| line.starts_with("│ ")),
+            visuals.iter().skip(2).all(|line| line.starts_with("│ ")),
             "an expanded thought body keeps the rail under the diamond: {visuals:?}"
         );
     }
@@ -6148,8 +6131,8 @@ diff --git a/script.sql b/script.sql
             .expect("header should be copyable");
         assert!(
             !selectable.text.contains('◆')
-                && !selectable.text.contains('›')
-                && !selectable.text.contains('⌄'),
+                && !selectable.text.contains('▸')
+                && !selectable.text.contains('▾'),
             "{selectable:?}"
         );
         assert!(
@@ -6208,8 +6191,8 @@ diff --git a/script.sql b/script.sql
                 );
                 assert!(
                     !selectable.text.contains('◆')
-                        && !selectable.text.contains('›')
-                        && !selectable.text.contains('⌄'),
+                        && !selectable.text.contains('▸')
+                        && !selectable.text.contains('▾'),
                     "copy included indicator at {width}: {:?}",
                     selectable.text
                 );
