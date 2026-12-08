@@ -108,6 +108,14 @@ pub fn mutation_intent_for(
     }
 }
 
+/// Final admission decision for an upcoming Bash dispatch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellDispatchCheck {
+    Proceed,
+    Recheck,
+    Cancelled,
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
@@ -141,6 +149,12 @@ pub struct ToolContext {
     pub output_pump_slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub tool_snapshot: Option<crate::ToolSnapshot>,
     pub read_only_bash: bool,
+    /// Shell state and startup configuration approved for this Bash invocation.
+    pub approved_shell_state: Option<Arc<crate::ShellStateSnapshot>>,
+    pub approved_shell_environment: Option<Arc<crate::ShellEnvironmentEvidence>>,
+    /// Called after approval checks and immediately before Bash dispatch. The
+    /// shell state lock may be held, so the callback must not acquire it.
+    pub shell_dispatch_check: Option<Arc<dyn Fn() -> ShellDispatchCheck + Send + Sync>>,
     pub home_dir: Option<PathBuf>,
 }
 
@@ -203,6 +217,9 @@ impl ToolContext {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            approved_shell_state: None,
+            approved_shell_environment: None,
+            shell_dispatch_check: None,
             home_dir: None,
         }
     }
@@ -1160,6 +1177,8 @@ pub struct ToolRunResult {
 /// Typed tool control. Callers must not infer this by scanning result text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolControl {
+    /// The Bash invocation needs fresh approval and has not been dispatched.
+    ShellStateChanged,
     WaitingUser {
         question_id: String,
         message: String,

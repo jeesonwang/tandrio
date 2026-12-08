@@ -1,9 +1,12 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use protocol::ExecutionOwner;
 
 use crate::backends::BackendShell;
+
+pub(crate) const READONLY_STARTUP_ENV_KEYS: [&str; 2] = ["BASH_ENV", "ENV"];
 
 const DROP_PREFIX: &str = "TANDRIO_";
 const DROP_EXACT: &[&str] = &["_", "SHLVL", "PPID", "PWD", "OLDPWD", "PS1", "PS2"];
@@ -115,38 +118,42 @@ impl ShellState {
     }
 
     pub fn parse_exports(&self) -> Option<Vec<(String, String)>> {
-        if self.exports.is_empty() {
-            return Some(Vec::new());
-        }
-        let mut parsed = Vec::new();
-        let mut rest = self.exports.as_str();
-        while !rest.is_empty() {
-            rest = rest.strip_prefix("export ")?;
-            let eq = rest.find('=')?;
-            let name = &rest[..eq];
-            if !valid_export_name(name) {
-                return None;
-            }
-            rest = rest[eq + 1..].strip_prefix('\'')?;
-            let mut value = String::new();
-            loop {
-                let quote_idx = rest.find('\'')?;
-                value.push_str(&rest[..quote_idx]);
-                rest = &rest[quote_idx + 1..];
-                if let Some(after_escape) = rest.strip_prefix("\\''") {
-                    value.push('\'');
-                    rest = after_escape;
-                } else {
-                    break;
-                }
-            }
-            if !rest.is_empty() {
-                rest = rest.strip_prefix('\n')?;
-            }
-            parsed.push((name.to_string(), value));
-        }
-        Some(parsed)
+        parse_shell_exports(&self.exports)
     }
+}
+
+pub(crate) fn parse_shell_exports(exports: &str) -> Option<Vec<(String, String)>> {
+    if exports.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut parsed = Vec::new();
+    let mut rest = exports;
+    while !rest.is_empty() {
+        rest = rest.strip_prefix("export ")?;
+        let eq = rest.find('=')?;
+        let name = &rest[..eq];
+        if !valid_export_name(name) {
+            return None;
+        }
+        rest = rest[eq + 1..].strip_prefix('\'')?;
+        let mut value = String::new();
+        loop {
+            let quote_idx = rest.find('\'')?;
+            value.push_str(&rest[..quote_idx]);
+            rest = &rest[quote_idx + 1..];
+            if let Some(after_escape) = rest.strip_prefix("\\''") {
+                value.push('\'');
+                rest = after_escape;
+            } else {
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            rest = rest.strip_prefix('\n')?;
+        }
+        parsed.push((name.to_string(), value));
+    }
+    Some(parsed)
 }
 
 const UNCONDITIONAL_UNSAFE_ENV_KEYS: &[&str] = &[
@@ -234,12 +241,23 @@ pub fn is_unsafe_startup_env_key(key: &str) -> bool {
 }
 
 pub fn has_unsafe_shell_env_override(exports: &[(String, String)], check_host_env: bool) -> bool {
-    if check_host_env
-        && UNCONDITIONAL_UNSAFE_ENV_KEYS
+    has_unsafe_shell_env_override_with(
+        exports,
+        check_host_env.then_some(|key: &str| std::env::var_os(key)),
+    )
+}
+
+pub(crate) fn has_unsafe_shell_env_override_with(
+    exports: &[(String, String)],
+    inherited: Option<impl Fn(&str) -> Option<OsString>>,
+) -> bool {
+    if let Some(get) = &inherited {
+        if UNCONDITIONAL_UNSAFE_ENV_KEYS
             .iter()
-            .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()))
-    {
-        return true;
+            .any(|key| get(key).is_some_and(|val| !val.is_empty()))
+        {
+            return true;
+        }
     }
 
     for (key, value) in exports {
@@ -247,11 +265,11 @@ pub fn has_unsafe_shell_env_override(exports: &[(String, String)], check_host_en
             return true;
         }
         if DELTA_UNSAFE_ENV_KEYS.contains(&key.as_str()) {
-            if !check_host_env {
-                if !value.is_empty() {
-                    return true;
-                }
-            } else if std::env::var(key).ok().as_deref() != Some(value.as_str()) {
+            let unsafe_override = match &inherited {
+                Some(get) => get(key).as_deref() != Some(std::ffi::OsStr::new(value)),
+                None => !value.is_empty(),
+            };
+            if unsafe_override {
                 return true;
             }
         }

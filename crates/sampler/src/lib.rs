@@ -16,6 +16,8 @@ mod redact;
 pub use redact::ErrorRedactor as EndpointRedactor;
 mod retry;
 mod stream;
+mod structured_response;
+pub use structured_response::StructuredResponseFailure;
 
 #[cfg(feature = "test-util")]
 pub mod scripted;
@@ -43,7 +45,10 @@ pub use headers::{
     DEFAULT_USER_AGENT,
 };
 pub use models::{discover_standard_models, DiscoveredModel, DiscoveryRequest};
-pub use one_shot::{complete_once, OneShotSampler, OneShotSamplingError};
+pub use one_shot::{
+    complete_once, ContextHeadroomEvidence, OneShotCompletion, OneShotFailure, OneShotSampler,
+    OneShotSamplingError, SamplingEndpointIdentity,
+};
 pub use stream::chat_completions::ChatCompletionsAccumulator;
 pub use stream::messages::MessagesAccumulator;
 pub use stream::responses::ResponsesAccumulator;

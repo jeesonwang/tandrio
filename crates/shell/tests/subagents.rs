@@ -3535,6 +3535,7 @@ async fn child_file_read_waits_for_publication_and_cannot_run_after_cancel() {
                 discovery_files: native,
                 commands: Arc::new(tools::NativeCommandBackend::new()),
             },
+            native_shell_files: None,
             budget: None,
             discovery: None,
             interaction: None,

@@ -13,7 +13,7 @@ use shell::{
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
-use tools::{AgentSnapshot, AgentStatus, PermissionDecision};
+use tools::{AgentSnapshot, AgentStatus};
 
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::skill_slash_entries;
@@ -1201,14 +1201,14 @@ fn drop_matching_permission_asks(
     let mut dropped_active = false;
     if matches_active {
         if let Some(ask) = rt.active_ask.take() {
-            let _ = ask.reply.send(PermissionDecision::Cancelled);
+            ask.cancel();
             dropped_active = true;
         }
     }
     let mut kept = VecDeque::new();
     while let Some(ask) = rt.queued_asks.pop_front() {
         if matches(&ask) {
-            let _ = ask.reply.send(PermissionDecision::Cancelled);
+            ask.cancel();
         } else {
             kept.push_back(ask);
         }
@@ -1234,7 +1234,7 @@ pub(crate) fn cancel_active_permission_ask(
     let Some(ask) = rt.active_ask.take() else {
         return false;
     };
-    let _ = ask.reply.send(PermissionDecision::Cancelled);
+    ask.cancel();
     promote_permission_ask(rt, view);
     true
 }

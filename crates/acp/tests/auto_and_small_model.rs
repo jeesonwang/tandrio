@@ -108,6 +108,31 @@ fn chat_tool_call_sse(id: &str, name: &str, arguments: &str) -> String {
     )
 }
 
+fn approval_sse(arguments: &str) -> String {
+    chat_tool_call_sse("call_approval", "respond_approval", arguments)
+}
+
+fn is_named_approval(body: &str) -> bool {
+    let request: Value = serde_json::from_str(body).unwrap();
+    request["tool_choice"]["function"]["name"] == "respond_approval"
+}
+
+fn assert_approval_wire(body: &str, required: &[&str]) {
+    let request: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        request["tool_choice"],
+        json!({"type": "function", "function": {"name": "respond_approval"}})
+    );
+    assert_eq!(request["parallel_tool_calls"], false);
+    let tools = request["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["function"]["name"], "respond_approval");
+    assert_eq!(
+        tools[0]["function"]["parameters"]["required"],
+        json!(required)
+    );
+}
+
 async fn handle_sse_http(
     socket: TcpStream,
     server: Arc<MockClassifierServer>,
@@ -515,17 +540,17 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
         "insert_local_client must preserve user_authored_text without attachment text"
     );
 
-    // Real ACP session prompt with small_model Stage 1 timing out (>10s) -> escalating to Stage 2 main model!
-    let small_mock = MockClassifierServer::spawn([
-        ScriptedHttpReply {
-            delay: Duration::from_secs(12),
-            body: chat_text_sse(r#"{"verdict":"allow","reason":""}"#),
-        },
-        ScriptedHttpReply {
-            delay: Duration::from_secs(12),
-            body: chat_text_sse(r#"{"verdict":"allow","reason":""}"#),
-        },
-    ])
+    // The small model reports that this request exceeds its context window.
+    let small_mock = MockClassifierServer::spawn([ScriptedHttpReply {
+        delay: Duration::ZERO,
+        body: format!(
+            "data: {}\n\n",
+            json!({"error": {
+                "code": "context_length_exceeded",
+                "message": "input exceeds the context window of 8192 tokens"
+            }})
+        ),
+    }])
     .await;
     let main_mock = MockClassifierServer::spawn([
         // Main turn 1: propose bash tool call
@@ -537,10 +562,12 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
                 &json!({"command": "echo hi"}).to_string(),
             ),
         },
-        // Stage 2 approval classifier (escalated after Stage 1 timeout)
+        // The explicit context error permits a single main-model fallback.
         ScriptedHttpReply {
             delay: Duration::ZERO,
-            body: chat_text_sse(r#"{"verdict":"allow","reason":"benign echo"}"#),
+            body: approval_sse(
+                r#"{"verdict":"allow","reason":"","thinking":"The command prints a local string."}"#,
+            ),
         },
         // Main turn 2: final response
         ScriptedHttpReply {
@@ -598,12 +625,18 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
         prompt_resp["result"]["stopReason"], "end_turn",
         "{prompt_resp}"
     );
-    let stage1_bodies = small_mock.recorded_bodies();
+    let stage1_bodies: Vec<_> = small_mock
+        .recorded_bodies()
+        .into_iter()
+        .filter(|body| is_named_approval(body))
+        .collect();
+    assert_eq!(stage1_bodies.len(), 1, "expected one named First request");
     assert!(
         stage1_bodies.iter().any(|b| b.contains("echo hi")),
         "Stage 1 small_model must receive the bash approval classification request: {stage1_bodies:?}"
     );
     for body in &stage1_bodies {
+        assert_approval_wire(body, &["verdict", "reason"]);
         assert!(
             body.contains(user_text),
             "Stage 1 request must retain user_authored_text: {body}"
@@ -614,12 +647,18 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
         );
     }
     let main_bodies = main_mock.recorded_bodies();
-    assert!(
-        main_bodies.len() >= 3,
-        "expected main turn 1 + Stage 2 approval + main turn 2, got {}",
-        main_bodies.len()
+    assert!(main_bodies.len() >= 3, "expected a continued main turn");
+    let main_approval_bodies: Vec<_> = main_bodies
+        .iter()
+        .filter(|body| is_named_approval(body))
+        .collect();
+    assert_eq!(
+        main_approval_bodies.len(),
+        1,
+        "expected one named Main request"
     );
-    let stage2_body = &main_bodies[1];
+    let stage2_body = main_approval_bodies[0];
+    assert_approval_wire(stage2_body, &["verdict", "reason", "thinking"]);
     assert!(
         stage2_body.contains(user_text),
         "Stage 2 approval body must carry user text: {stage2_body}"
@@ -653,7 +692,13 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
         // Layer 3 classifier for protected path
         ScriptedHttpReply {
             delay: Duration::ZERO,
-            body: chat_text_sse(r#"{"verdict":"block","reason":"protected git hook"}"#),
+            body: approval_sse(r#"{"verdict":"block","reason":"protected git hook"}"#),
+        },
+        ScriptedHttpReply {
+            delay: Duration::ZERO,
+            body: approval_sse(
+                r#"{"verdict":"block","reason":"protected git hook","thinking":"The target is a Git hook."}"#,
+            ),
         },
     ])
     .await;
@@ -748,12 +793,11 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
             .contains_key(&remote_root.join(".git/hooks/pre-commit")),
         "protected .git/hooks/pre-commit must escalate out of Layer 1 and be blocked"
     );
-    // 3 HTTP calls: turn 1 (safe write via Layer 1 fast-path) + turn 2 (protected write) + Layer 3 classifier (for protected only!)
-    // Rejection halts the turn cleanly without hitting Layer 3 for src/lib.rs.
+    // The protected write reaches First and Review. The safe write keeps the fast path.
     let remote_bodies = remote_classifier.recorded_bodies();
     assert_eq!(
         remote_bodies.len(),
-        3,
+        4,
         "safe remote write must NOT trigger Layer 3 classifier, protected remote write MUST trigger it: {remote_bodies:?}"
     );
     assert!(
@@ -762,7 +806,10 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
         "protected remote write must be sent to Layer 3 classifier: {}",
         remote_bodies[2]
     );
-    assert_eq!(remote_classifier.hit_count(), 3);
+    assert_approval_wire(&remote_bodies[2], &["verdict", "reason"]);
+    assert_approval_wire(&remote_bodies[3], &["verdict", "reason", "thinking"]);
+    assert!(remote_bodies[3].contains(".git/hooks/pre-commit"));
+    assert_eq!(remote_classifier.hit_count(), 4);
     assert!(
         !remote_bodies.iter().any(|b| {
             b.split("## Pending tool call to classify")

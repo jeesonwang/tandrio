@@ -39,6 +39,7 @@ pub fn encode_responses_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
 ) -> Result<Value, ProviderStateError> {
+    req.validate_tool_choice()?;
     let mut body = json!({"model": req.model, "stream": true});
     let mark_breakpoints = super::apply_openai_prompt_cache(req, ApiBackend::Responses, &mut body)?;
     let normalized = super::normalize_notices(&req.items)?;
@@ -211,10 +212,17 @@ pub fn encode_responses_with_options(
                 "parameters": t.parameters,
             }))
             .collect::<Vec<_>>());
-        if req.tool_choice == ToolChoice::None {
-            body["tool_choice"] = json!("none");
-        } else if let Some(parallel) = req.parallel_tool_calls {
-            body["parallel_tool_calls"] = json!(parallel);
+        match &req.tool_choice {
+            ToolChoice::None => body["tool_choice"] = json!("none"),
+            ToolChoice::Named(name) => {
+                body["tool_choice"] = json!({"type": "function", "name": name});
+                body["parallel_tool_calls"] = json!(false);
+            }
+            ToolChoice::Auto => {
+                if let Some(parallel) = req.parallel_tool_calls {
+                    body["parallel_tool_calls"] = json!(parallel);
+                }
+            }
         }
     }
     if let Some(max_tokens) = max_completion_tokens {

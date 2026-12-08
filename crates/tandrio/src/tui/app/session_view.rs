@@ -320,6 +320,7 @@ impl SessionView for TuiView {
             self.transcript.set_permission_preview(name, preview);
         }
         let mut state = PermissionCardState::new(name, &preview.summary);
+        state.requirement = preview.requirement;
         state.source_agent_id = source_agent.clone();
         state.source_agent_path = preview.source_agent_path.clone();
         state.classifier_reason = preview
@@ -359,6 +360,10 @@ impl SessionView for TuiView {
                 .set_permission_waiting(true, Instant::now());
         }
         self.dirty = true;
+    }
+
+    fn permission_presented(&self) -> bool {
+        self.permission_frame_drawn
     }
 
     fn permission_resolved(&mut self, allowed: bool) {

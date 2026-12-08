@@ -13,7 +13,8 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::shell_state::{append_shell_state_capture, OwnedStateDump};
+use crate::shell_state::{append_shell_state_capture, OwnedStateDump, READONLY_STARTUP_ENV_KEYS};
+use crate::ShellEnvironmentEvidence;
 
 use super::command::{
     command_model_text, ensure_command_sandbox, ByteSpan, ByteStream, CommandBackend,
@@ -160,13 +161,48 @@ impl CommandBackend for NativeCommandBackend {
         super::ReadonlyEnvPolicy::InheritsHostProcess
     }
 
+    fn native_shell_environment_backend(&self) -> Option<&Self> {
+        Some(self)
+    }
+
     async fn spawn(
         &self,
         spec: CommandSpec,
         cancel: CancellationToken,
     ) -> BackendResult<Arc<dyn CommandHandle>> {
+        if let Some(approved) = &spec.approved_shell_environment {
+            ensure_command_sandbox(&spec, false)?;
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
+            }
+            let exports = spec
+                .restored_shell
+                .as_ref()
+                .map_or("", |state| state.exports.as_str());
+            let current = ShellEnvironmentEvidence::capture_for_exports(
+                self,
+                exports,
+                spec.clean_readonly_env,
+            );
+            if **approved != current || !spec.env.is_empty() {
+                return Err(BackendError::conflict("approved shell environment changed"));
+            }
+        }
+        self.spawn_local(spec, cancel, || Ok(()))
+    }
+}
+
+impl NativeCommandBackend {
+    /// Called synchronously by Bash while its approved state is locked. The
+    /// only per-call environment overrides on this path are Bash's defaults.
+    pub(crate) fn spawn_local<E: From<BackendError>>(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+        before_spawn: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Arc<dyn CommandHandle>, E> {
         // No OS sandbox is implemented. Required fails before any file or process.
-        ensure_command_sandbox(&spec, false)?;
+        ensure_command_sandbox(&spec, false).map_err(|err| *err)?;
         self.creates.fetch_add(1, Ordering::SeqCst);
         let dump = if spec.capture_shell_state {
             Some(
@@ -180,10 +216,22 @@ impl CommandBackend for NativeCommandBackend {
             Some(dump) => append_shell_state_capture(&spec.command, dump.path()),
             None => spec.command.clone(),
         };
-        let mut child = spawn_shell(&command, &spec.cwd, &spec.env, spec.clean_readonly_env)
+        let mut command = shell_command(
+            &command,
+            &spec.cwd,
+            &spec.env,
+            spec.clean_readonly_env,
+            spec.approved_shell_environment.as_deref(),
+        );
+        if spec.approved_shell_environment.is_some() && cancel.is_cancelled() {
+            return Err(BackendError::cancelled().into());
+        }
+        before_spawn()?;
+        let mut child = command
+            .spawn()
             .map_err(|err| BackendError::io(err.to_string()))?;
         let Some(pid) = child.id() else {
-            return Err(BackendError::io("no pid"));
+            return Err(BackendError::io("no pid").into());
         };
         self.spawns.fetch_add(1, Ordering::SeqCst);
         let pgid = pid as i32;
@@ -288,12 +336,13 @@ impl CommandHandle for NativeHandle {
     }
 }
 
-fn spawn_shell(
+fn shell_command(
     command: &str,
     cwd: &Path,
     env: &BTreeMap<OsString, OsString>,
     clean_readonly_env: bool,
-) -> std::io::Result<Child> {
+    approved_environment: Option<&ShellEnvironmentEvidence>,
+) -> Command {
     let shell = crate::shell_state::resolve_posix_shell();
     let mut cmd = Command::new(shell.binary_path());
     cmd.arg("-c")
@@ -304,13 +353,18 @@ fn spawn_shell(
         .stderr(std::process::Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    for (key, value) in env {
-        cmd.env(key, value);
+    if let Some(inherited) =
+        approved_environment.and_then(ShellEnvironmentEvidence::native_inherited)
+    {
+        cmd.env_clear().envs(inherited);
     }
+    cmd.envs(env);
     if clean_readonly_env {
-        cmd.env_remove("BASH_ENV").env_remove("ENV");
+        for key in READONLY_STARTUP_ENV_KEYS {
+            cmd.env_remove(key);
+        }
     }
-    cmd.spawn()
+    cmd
 }
 
 async fn supervise(

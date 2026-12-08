@@ -134,7 +134,21 @@ pub(crate) const PERMISSION_CHOICES: [PermissionChoice; 4] = [
     },
 ];
 
+const ONCE_CHOICES: [PermissionChoice; 2] = [
+    PermissionChoice {
+        label: "Allow once",
+        short_label: "Once",
+        ..PERMISSION_CHOICES[0]
+    },
+    PermissionChoice {
+        label: "Reject",
+        short_label: "Reject",
+        ..PERMISSION_CHOICES[3]
+    },
+];
+
 pub(crate) struct PermissionCardState {
+    pub(crate) requirement: tools::PermissionRequirement,
     pub(crate) tool_name: String,
     pub(crate) summary: String,
     pub(crate) source_agent_id: Option<String>,
@@ -152,6 +166,7 @@ pub(crate) struct PermissionCardState {
 impl PermissionCardState {
     pub(crate) fn new(tool_name: &str, summary: &str) -> Self {
         Self {
+            requirement: Default::default(),
             tool_name: tool_name.to_string(),
             summary: summary.to_string(),
             source_agent_id: None,
@@ -180,8 +195,17 @@ impl PermissionCardState {
         }
     }
 
+    pub(crate) fn choices(&self) -> &'static [PermissionChoice] {
+        match self.requirement {
+            tools::PermissionRequirement::CallOnly | tools::PermissionRequirement::Once => {
+                &ONCE_CHOICES
+            }
+            tools::PermissionRequirement::Standard => &PERMISSION_CHOICES,
+        }
+    }
+
     pub(crate) fn option_count(&self) -> usize {
-        PERMISSION_CHOICES.len()
+        self.choices().len()
     }
 
     pub(crate) fn move_selection(&mut self, delta: i32) {
@@ -197,7 +221,7 @@ impl PermissionCardState {
     }
 
     pub(crate) fn submit_key(&self) -> &'static str {
-        PERMISSION_CHOICES
+        self.choices()
             .get(self.selected)
             .map(|choice| choice.submit)
             .unwrap_or("n")
@@ -333,8 +357,7 @@ pub(crate) fn permission_title(width: u16) -> &'static str {
 }
 
 pub(crate) fn permission_digit_index(key: char) -> Option<usize> {
-    let idx = key.to_digit(10)?.checked_sub(1)? as usize;
-    (idx < PERMISSION_CHOICES.len()).then_some(idx)
+    Some(key.to_digit(10)?.checked_sub(1)? as usize)
 }
 
 pub(crate) fn permission_content_width(width: usize) -> usize {
@@ -355,6 +378,7 @@ fn permission_content_origin(area: Rect) -> (u16, u16) {
 }
 
 pub(crate) fn permission_option_line(
+    choices: &[PermissionChoice],
     index: usize,
     selected: bool,
     hovered: bool,
@@ -363,7 +387,7 @@ pub(crate) fn permission_option_line(
     if inner_width == 0 {
         return Line::default();
     }
-    let Some(choice) = PERMISSION_CHOICES.get(index) else {
+    let Some(choice) = choices.get(index) else {
         return Line::default();
     };
     let row_bg = if selected {
@@ -1610,9 +1634,9 @@ fn paint_footer(frame: &mut Frame<'_>, lines: &[Line<'static>], area: Rect) {
 pub(crate) fn render_permission_card(
     frame: &mut Frame<'_>,
     layout: &CardLayout,
-    title: &str,
     header_lines: &[String],
     body_lines: &[Line<'static>],
+    choices: &[PermissionChoice],
     selected: usize,
     hovered: Option<usize>,
 ) {
@@ -1644,7 +1668,10 @@ pub(crate) fn render_permission_card(
         let mut rows = Vec::with_capacity(layout.header.height as usize);
         if layout.header.height >= 1 {
             rows.push(Line::from(Span::styled(
-                truncate_width(title, layout.header.width as usize),
+                truncate_width(
+                    permission_title(layout.outer.width),
+                    layout.header.width as usize,
+                ),
                 Style::default()
                     .fg(rgb(FG))
                     .bg(rgb(PERMISSION_BG))
@@ -1694,7 +1721,7 @@ pub(crate) fn render_permission_card(
         let rows: Vec<Line> = (0..layout.footer.height as usize)
             .map(|row| {
                 let idx = layout.row_hits.get(row).map(|(idx, _)| *idx).unwrap_or(row);
-                permission_option_line(idx, selected == idx, hovered == Some(idx), width)
+                permission_option_line(choices, idx, selected == idx, hovered == Some(idx), width)
             })
             .collect();
         let row_bgs: Vec<Color> = (0..rows.len())
@@ -2185,7 +2212,7 @@ mod tests {
 
     #[test]
     fn permission_option_lines_put_selection_marker_before_number() {
-        let selected = permission_option_line(0, true, false, 40);
+        let selected = permission_option_line(&PERMISSION_CHOICES, 0, true, false, 40);
         let selected_text: String = selected
             .spans
             .iter()
@@ -2193,7 +2220,7 @@ mod tests {
             .collect();
         assert!(selected_text.starts_with("(●) 1. Allow"));
 
-        let unselected = permission_option_line(1, false, false, 40);
+        let unselected = permission_option_line(&PERMISSION_CHOICES, 1, false, false, 40);
         let unselected_text: String = unselected
             .spans
             .iter()
@@ -2219,7 +2246,7 @@ mod tests {
 
     #[test]
     fn permission_option_lines_compact_when_narrow() {
-        let wide = permission_option_line(0, true, false, 40);
+        let wide = permission_option_line(&PERMISSION_CHOICES, 0, true, false, 40);
         let wide_text: String = wide
             .spans
             .iter()
@@ -2229,12 +2256,12 @@ mod tests {
         assert!(wide_text.contains("Allow"));
         assert!(wide_text.contains('●'));
 
-        let mid = permission_option_line(1, false, false, 16);
+        let mid = permission_option_line(&PERMISSION_CHOICES, 1, false, false, 16);
         let mid_text: String = mid.spans.iter().map(|span| span.content.as_ref()).collect();
         assert!(mid_text.contains("Session") || mid_text.contains("Allow for this session"));
         assert!(UnicodeWidthStr::width(mid_text.trim_end()) <= 16);
 
-        let narrow = permission_option_line(3, false, false, 10);
+        let narrow = permission_option_line(&PERMISSION_CHOICES, 3, false, false, 10);
         let narrow_text: String = narrow
             .spans
             .iter()

@@ -34,6 +34,14 @@ enum MockReply {
     },
 }
 
+fn approval_reply(arguments: &str) -> MockReply {
+    MockReply::ToolCall {
+        id: "call_approval".into(),
+        name: "respond_approval".into(),
+        arguments: arguments.into(),
+    }
+}
+
 struct MockLlmServer {
     url: String,
     hits: AtomicUsize,
@@ -396,9 +404,12 @@ async fn cli_permission_conflict_rejects_any_two_or_three_flags_with_exit_2_and_
     let safe_path = work.path().join("safe.txt");
     let bash_marker = work.path().join("bash_ran.txt");
 
-    let small_mock = MockLlmServer::spawn([MockReply::Text(
-        r#"{"verdict":"block","reason":"shell write requires approval"}"#.into(),
-    )])
+    let small_mock = MockLlmServer::spawn([
+        approval_reply(r#"{"verdict":"block","reason":"shell write requires approval"}"#),
+        approval_reply(
+            r#"{"verdict":"block","reason":"shell write requires approval","thinking":"The command writes a file."}"#,
+        ),
+    ])
     .await;
     let main_mock = MockLlmServer::spawn([
         MockReply::ToolCall {
@@ -414,7 +425,7 @@ async fn cli_permission_conflict_rejects_any_two_or_three_flags_with_exit_2_and_
             id: "call_bash".into(),
             name: "bash".into(),
             arguments: json!({
-                "command": format!("echo ran > {}", bash_marker.display())
+                "command": "echo ran > bash_ran.txt"
             })
             .to_string(),
         },
@@ -485,9 +496,10 @@ model = "qwen3:8b"
         !bash_marker.exists(),
         "Layer 3 blocked bash must NOT execute under -p --auto"
     );
-    assert!(
-        small_mock.hit_count() >= 1,
-        "small_model classifier should be called for Layer 3 bash (not Layer 1 write_file)"
+    assert_eq!(
+        small_mock.hit_count(),
+        2,
+        "small_model must classify and review the bash command only"
     );
 }
 
@@ -503,11 +515,11 @@ async fn headless_print_surfaces_invalid_small_model_warning_on_stderr_and_falls
             id: "call_bash".into(),
             name: "bash".into(),
             arguments: json!({
-                "command": format!("echo ok > {}", bash_marker.display())
+                "command": "echo ok > bash_allowed.txt"
             })
             .to_string(),
         },
-        MockReply::Text(r#"{"verdict":"allow","reason":""}"#.into()),
+        approval_reply(r#"{"verdict":"allow","reason":""}"#),
         MockReply::Text("finished".into()),
     ])
     .await;

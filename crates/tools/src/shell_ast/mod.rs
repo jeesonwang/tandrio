@@ -1,3 +1,6 @@
+pub(crate) mod access;
+mod access_commands;
+mod dangerous;
 mod git_config;
 mod safety_rules;
 
@@ -1257,7 +1260,20 @@ fn classify_internal(
     let Some(tree) = parse_shell_tree(command) else {
         return ShellCommandSafety::Unknown;
     };
-    let root = tree.root_node();
+    classify_parsed(
+        tree.root_node(),
+        command,
+        git_probe,
+        allow_continuation_recheck,
+    )
+}
+
+fn classify_parsed(
+    root: Node<'_>,
+    command: &str,
+    git_probe: GitConfigProbe<'_>,
+    allow_continuation_recheck: bool,
+) -> ShellCommandSafety {
     if root.named_child_count() == 0 || root.has_error() {
         return ShellCommandSafety::Unknown;
     }

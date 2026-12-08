@@ -179,6 +179,39 @@ impl MessagesAccumulator {
         self.stopped = true;
     }
 
+    // Named responses can deliver the complete input on block start. Preserve
+    // that object without prefixing the usual empty placeholder to JSON deltas.
+    pub(crate) fn apply_named(
+        &mut self,
+        ev: &super::ParsedSseEvent,
+    ) -> Result<(), crate::SamplingError> {
+        let data = crate::actor::parse_sse_data(&ev.raw_data)?;
+        let event = if ev.event == "message" {
+            data["type"].as_str().unwrap_or(&ev.event)
+        } else {
+            &ev.event
+        };
+        self.apply(event, &data)
+            .map_err(crate::SamplingError::from_provider_state)?;
+        if let Some(slot) = data["index"]
+            .as_u64()
+            .and_then(|i| u32::try_from(i).ok())
+            .and_then(|i| self.tool_slots.get(&i))
+        {
+            let args = &mut self.tools[*slot].arguments;
+            if event == "content_block_start"
+                && data["content_block"]["input"]
+                    .as_object()
+                    .is_some_and(|o| !o.is_empty())
+            {
+                *args = data["content_block"]["input"].to_string();
+            } else if event == "content_block_stop" && args.is_empty() {
+                args.push_str("{}");
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply(
         &mut self,
         event: &str,

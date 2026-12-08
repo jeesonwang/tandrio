@@ -59,8 +59,25 @@ pub(crate) fn untracked_redirect_client_message(
 }
 
 struct RedirectTracking {
-    same_origin_only: bool,
+    scope: RedirectScope,
     outcome: Cell<RedirectOutcome>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RedirectScope {
+    Any,
+    SameOrigin,
+    FixedEndpoint,
+}
+
+impl RedirectScope {
+    pub(crate) fn for_request(same_origin_only: bool) -> Self {
+        if same_origin_only {
+            Self::SameOrigin
+        } else {
+            Self::Any
+        }
+    }
 }
 
 /// Report redirects for this execution only. The policy runs while reqwest's
@@ -68,12 +85,12 @@ struct RedirectTracking {
 pub(crate) async fn execute_tracked(
     client: &SamplingHttpClient,
     request: reqwest::Request,
-    same_origin_only: bool,
+    scope: RedirectScope,
 ) -> Result<(reqwest::Response, RedirectOutcome), reqwest::Error> {
     REDIRECT
         .scope(
             RedirectTracking {
-                same_origin_only,
+                scope,
                 outcome: Cell::new(RedirectOutcome::Direct),
             },
             async {
@@ -100,11 +117,14 @@ impl SamplingHttpClient {
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let blocked = REDIRECT
                     .try_with(|state| {
-                        let blocked = state.same_origin_only
-                            && attempt
+                        let blocked = match state.scope {
+                            RedirectScope::Any => false,
+                            RedirectScope::FixedEndpoint => true,
+                            RedirectScope::SameOrigin => attempt
                                 .previous()
                                 .last()
-                                .is_some_and(|from| from.origin() != attempt.url().origin());
+                                .is_some_and(|from| from.origin() != attempt.url().origin()),
+                        };
                         state.outcome.set(if blocked {
                             RedirectOutcome::Blocked
                         } else {

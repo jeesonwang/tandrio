@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,8 +9,8 @@ use tools::implementations::bash::{
     clamp_timeout, BashArgs, BashTool, DEFAULT_BACKGROUND_MAX_RUNTIME,
 };
 use tools::{
-    BashRegistry, NativeCommandBackend, TaskRegistry, Tool, ToolBridge, ToolContext,
-    ToolDisplayData, ToolDisplayStatus, ToolRunResult,
+    BashRegistry, NativeCommandBackend, ShellDispatchCheck, TaskRegistry, Tool, ToolBridge,
+    ToolContext, ToolDisplayData, ToolDisplayStatus, ToolRunResult,
 };
 
 fn ctx(cwd: &Path) -> ToolContext {
@@ -2361,6 +2362,332 @@ async fn read_only_bash_restores_shell_state_without_mutating_it() {
     let guard = state.lock().unwrap();
     assert_eq!(guard.cwd, subdir);
     assert_eq!(guard.exports, "export FOO='bar'\n");
+}
+
+struct DiscardOutput;
+
+#[async_trait::async_trait]
+impl tools::ToolOutputObserver for DiscardOutput {
+    async fn send(&self, _delta: tools::ToolOutputDelta) -> bool {
+        true
+    }
+}
+
+fn approved_context(tool: &BashTool, mut context: ToolContext) -> ToolContext {
+    let mut state = tool.state.lock().unwrap().snapshot();
+    if state.cwd.as_os_str().is_empty() {
+        state.cwd.clone_from(&context.cwd);
+    }
+    let state = Arc::new(state);
+    let environment = tools::ShellEnvironmentEvidence::capture(
+        tool.backend.as_ref(),
+        &state,
+        context.read_only_bash,
+    );
+    context.approved_shell_state = Some(state);
+    context.approved_shell_environment = Some(Arc::new(environment));
+    context
+}
+
+fn count_dispatch_checks(ctx: &mut ToolContext, decision: ShellDispatchCheck) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = calls.clone();
+    ctx.shell_dispatch_check = Some(Arc::new(move || {
+        callback_calls.fetch_add(1, Ordering::SeqCst);
+        decision
+    }));
+    calls
+}
+
+#[tokio::test]
+async fn stale_shell_approval_never_dispatches_or_registers_a_task() {
+    let dir = tempfile::tempdir().unwrap();
+    for (block_until_ms, use_backend) in [
+        (None, false),
+        (Some(0), false),
+        (None, true),
+        (Some(0), true),
+    ] {
+        for change in ["cwd", "exports", "cleanup"] {
+            let native = Arc::new(NativeCommandBackend::new());
+            let tool = fg_tool().with_backend(native.clone());
+            let mut context = approved_context(&tool, ctx(dir.path()));
+            let dispatch_checks = count_dispatch_checks(&mut context, ShellDispatchCheck::Proceed);
+            match change {
+                "cwd" => tool.state.lock().unwrap().cwd = dir.path().join("changed"),
+                "exports" => tool.state.lock().unwrap().exports = "export STALE='changed'\n".into(),
+                "cleanup" => context.read_only_bash = true,
+                _ => unreachable!(),
+            }
+            if use_backend {
+                context = context.with_output_observer(Arc::new(DiscardOutput));
+            }
+            let marker = dir.path().join("dispatch-marker");
+            let args = BashArgs {
+                command: format!("printf launched > '{}'", marker.display()),
+                timeout: Some(5_000),
+                description: None,
+                block_until_ms,
+            };
+            let result = tool.run(&context, args.clone()).await;
+            assert_eq!(result.control, Some(tools::ToolControl::ShellStateChanged));
+            assert!(result.prompt_text.is_empty());
+            assert_eq!(native.creates(), 0);
+            assert_eq!(native.spawns(), 0);
+            assert!(tool.tasks.snapshots().is_empty());
+            assert!(!marker.exists());
+
+            context.cancel.cancel();
+            let cancelled = tool.run(&context, args).await;
+            assert_eq!(cancelled.outcome, protocol::InvocationOutcome::Cancelled);
+            assert!(cancelled.control.is_none());
+            assert!(!marker.exists());
+            assert_eq!(dispatch_checks.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_launches_bind_the_verified_readonly_environment() {
+    const CHILD: &str = "TANDRIO_BOUND_ENV_TEST_CHILD";
+    const PROBE_VALUE: &str = "private-launch-probe";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let startup = dir.path().join("startup.sh");
+        std::fs::write(&startup, "export STARTUP_RAN=yes\n").unwrap();
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_launches_bind_the_verified_readonly_environment",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("BASH_ENV", &startup)
+            .env("ENV", &startup)
+            .env("APPROVED_PROBE", PROBE_VALUE)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    for (background, use_backend) in [(false, false), (true, false), (false, true), (true, true)] {
+        let backend = Arc::new(NativeCommandBackend::new());
+        let tool = fg_tool().with_backend(backend.clone());
+        let mut context = approved_context(&tool, ctx(dir.path()).with_read_only_bash(true));
+        let state = context.approved_shell_state.as_ref().unwrap();
+        let clean = context.approved_shell_environment.as_ref().unwrap();
+        let inherited = tools::ShellEnvironmentEvidence::capture(backend.as_ref(), state, false);
+        assert!(!inherited.is_verified());
+        assert!(clean.is_verified());
+        assert_ne!(clean.fingerprint(), inherited.fingerprint());
+        assert!(!format!("{clean:?}").contains(PROBE_VALUE));
+        assert!(!format!("{clean:?}").contains("fingerprint"));
+
+        let mut unsafe_snapshot = state.as_ref().clone();
+        unsafe_snapshot.exports = "export ENV='startup.sh'\n".into();
+        assert!(!tools::ShellEnvironmentEvidence::capture(
+            backend.as_ref(),
+            &unsafe_snapshot,
+            true
+        )
+        .is_verified());
+        if use_backend {
+            context = context.with_output_observer(Arc::new(DiscardOutput));
+        }
+        let dispatch_checks = count_dispatch_checks(&mut context, ShellDispatchCheck::Proceed);
+        let result = tool
+            .run(
+                &context,
+                BashArgs {
+                    command: r#"printf '%s|%s|%s|%s|%s' "$APPROVED_PROBE" "${BASH_ENV:-clean}" "${ENV:-clean}" "${STARTUP_RAN:-no}" "$PAGER""#.into(),
+                    timeout: Some(5_000),
+                    description: None,
+                    block_until_ms: background.then_some(0),
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        assert!(result.control.is_none());
+        let output = if background {
+            let id = task_id(&result.prompt_text);
+            let task = tool.tasks.wait(&id, 5_000).await.unwrap();
+            assert_eq!(task.status, tools::TaskStatus::Exited(0));
+            task.output
+        } else {
+            result.prompt_text
+        };
+        assert!(
+            output.contains(&format!("{PROBE_VALUE}|clean|clean|no|cat")),
+            "{output}"
+        );
+        assert_eq!(backend.spawns(), usize::from(use_backend));
+        assert_eq!(dispatch_checks.load(Ordering::SeqCst), 1);
+        tool.tasks.kill_all().await;
+    }
+}
+
+#[tokio::test]
+async fn dispatch_check_can_recheck_or_cancel_every_native_launch_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("dispatch-marker");
+    for (background, use_backend) in [(false, false), (true, false), (false, true), (true, true)] {
+        for decision in [ShellDispatchCheck::Recheck, ShellDispatchCheck::Cancelled] {
+            let backend = Arc::new(NativeCommandBackend::new());
+            let tool = fg_tool().with_backend(backend.clone());
+            let mut context = approved_context(&tool, ctx(dir.path()));
+            if use_backend {
+                context = context.with_output_observer(Arc::new(DiscardOutput));
+            }
+            let dispatch_checks = count_dispatch_checks(&mut context, decision);
+            let result = tool
+                .run(
+                    &context,
+                    BashArgs {
+                        command: format!("printf launched > '{}'", marker.display()),
+                        timeout: Some(5_000),
+                        description: None,
+                        block_until_ms: background.then_some(0),
+                    },
+                )
+                .await;
+            if decision == ShellDispatchCheck::Recheck {
+                assert_eq!(result.control, Some(tools::ToolControl::ShellStateChanged));
+                assert!(result.prompt_text.is_empty());
+            } else {
+                assert_eq!(result.outcome, protocol::InvocationOutcome::Cancelled);
+                assert!(result.control.is_none());
+            }
+            assert_eq!(dispatch_checks.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.spawns(), 0);
+            assert!(tool.tasks.snapshots().is_empty());
+            assert!(!marker.exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_command_spec_cannot_override_its_approved_environment() {
+    use tools::CommandBackend;
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = NativeCommandBackend::new();
+    let state = tools::ShellState::new(dir.path().to_path_buf()).snapshot();
+    let evidence = Arc::new(tools::ShellEnvironmentEvidence::capture(
+        &backend, &state, true,
+    ));
+    let mut spec = tools::CommandSpec::new(
+        "printf approved".into(),
+        state.cwd.clone(),
+        Default::default(),
+        Duration::from_secs(5),
+        ctx(dir.path()).execution_owner,
+        tools::SandboxRequirement::NotRequired,
+    );
+    spec.restored_shell = Some(state);
+    spec.approved_shell_environment = Some(evidence);
+    spec.clean_readonly_env = true;
+
+    let mut overridden = spec.clone();
+    overridden
+        .env
+        .insert("APPROVAL_OVERRIDE".into(), "changed".into());
+    let error = backend
+        .spawn(overridden, CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), tools::BackendErrorKind::Conflict);
+    assert_eq!(backend.creates(), 0);
+    assert_eq!(backend.spawns(), 0);
+
+    let handle = backend.spawn(spec, CancellationToken::new()).await.unwrap();
+    assert_eq!(handle.wait().await.unwrap().code, Some(0));
+    assert_eq!(handle.output(None).await.unwrap().stdout_text(), "approved");
+    handle.release().await.unwrap();
+}
+
+#[tokio::test]
+async fn unbound_clean_backend_receives_evidence_without_verifying_it() {
+    struct UnboundBackend(std::sync::Mutex<Option<tools::CommandSpec>>);
+
+    #[async_trait::async_trait]
+    impl tools::CommandBackend for UnboundBackend {
+        fn readonly_env_policy(&self) -> tools::ReadonlyEnvPolicy {
+            tools::ReadonlyEnvPolicy::CleanIsolated
+        }
+
+        fn shell_capability(&self) -> tools::BackendShell {
+            tools::BackendShell::Bash {
+                program: "/bin/bash".into(),
+            }
+        }
+
+        async fn spawn(
+            &self,
+            spec: tools::CommandSpec,
+            _cancel: CancellationToken,
+        ) -> tools::BackendResult<Arc<dyn tools::CommandHandle>> {
+            *self.0.lock().unwrap() = Some(spec);
+            Ok(Arc::new(tools::IdleCommandHandle))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(UnboundBackend(std::sync::Mutex::new(None)));
+    let tool = fg_tool().with_backend(backend.clone());
+    let mut context = approved_context(&tool, ctx(dir.path()).with_read_only_bash(true));
+    let args = BashArgs {
+        command: "printf safe".into(),
+        timeout: Some(5_000),
+        description: None,
+        block_until_ms: None,
+    };
+    let dispatch_checks = count_dispatch_checks(&mut context, ShellDispatchCheck::Proceed);
+    tool.state.lock().unwrap().exports = "export STALE='changed'\n".into();
+    let stale = tool.run(&context, args.clone()).await;
+    assert_eq!(stale.control, Some(tools::ToolControl::ShellStateChanged));
+    assert_eq!(dispatch_checks.load(Ordering::SeqCst), 0);
+    assert!(backend.0.lock().unwrap().is_none());
+    context = approved_context(&tool, context);
+
+    let dispatch_checks = count_dispatch_checks(&mut context, ShellDispatchCheck::Recheck);
+    let recheck = tool.run(&context, args.clone()).await;
+    assert_eq!(recheck.control, Some(tools::ToolControl::ShellStateChanged));
+    assert_eq!(dispatch_checks.load(Ordering::SeqCst), 1);
+    assert!(backend.0.lock().unwrap().is_none());
+
+    let dispatch_checks = count_dispatch_checks(&mut context, ShellDispatchCheck::Cancelled);
+    let cancelled = tool.run(&context, args.clone()).await;
+    assert_eq!(cancelled.outcome, protocol::InvocationOutcome::Cancelled);
+    assert!(cancelled.control.is_none());
+    assert_eq!(dispatch_checks.load(Ordering::SeqCst), 1);
+    assert!(backend.0.lock().unwrap().is_none());
+
+    let dispatch_checks = count_dispatch_checks(&mut context, ShellDispatchCheck::Proceed);
+    let evidence = context.approved_shell_environment.as_ref().unwrap();
+    assert!(!evidence.is_verified());
+    let result = tool.run(&context, args).await;
+    assert!(result.ok);
+    assert_eq!(dispatch_checks.load(Ordering::SeqCst), 1);
+    let spec = backend.0.lock().unwrap().take().unwrap();
+    assert!(spec.shell_dispatch_check.is_none());
+    assert!(Arc::ptr_eq(
+        evidence,
+        spec.approved_shell_environment.as_ref().unwrap()
+    ));
+    assert_eq!(
+        spec.restored_shell.as_ref(),
+        context.approved_shell_state.as_deref()
+    );
 }
 
 #[tokio::test]

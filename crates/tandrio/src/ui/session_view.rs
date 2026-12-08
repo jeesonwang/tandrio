@@ -39,7 +39,19 @@ pub trait SessionView: Send {
     fn system(&mut self, text: &str, kind: SystemKind);
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>);
     fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
-        self.set_permission_ask(Some((name, &tools::plain_text_preview(preview))));
+        let mut text = tools::plain_text_preview(preview);
+        if preview.requirement == tools::PermissionRequirement::Once {
+            let reason = preview.classifier_reason.as_deref().unwrap_or_default();
+            text = format!("{reason}\n{}", tools::sanitize_display_text(&text));
+        }
+        if !preview.requirement.allows_reusable() {
+            text.push_str("\n1/y Allow once · 2/n Reject");
+        }
+        self.set_permission_ask(Some((name, &text)));
+    }
+    /// Text hosts present synchronously. The terminal waits for a committed frame.
+    fn permission_presented(&self) -> bool {
+        true
     }
     fn permission_resolved(&mut self, allowed: bool);
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool);

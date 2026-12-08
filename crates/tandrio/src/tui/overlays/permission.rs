@@ -9,7 +9,7 @@ use super::overlay_blocks_modified_char;
 use crate::tui::app::{compose_style, truncate_cols, TuiView};
 use crate::tui::card::{
     permission_digit_index, permission_option_line, permission_title, wrap_card_lines,
-    PermissionCardState, PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
+    PermissionCardState, PERMISSION_DOUBLE_CLICK_MS,
 };
 use crate::tui::clipboard::CopyKind;
 use crate::tui::text_selection::{
@@ -28,11 +28,20 @@ pub(crate) struct PermissionTextSelectionState {
 }
 
 pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> {
+    let state = view.permission.as_ref()?;
+    let shortcut = match key.code {
+        KeyCode::Char(ch) => permission_digit_index(ch).or_else(|| {
+            state
+                .choices()
+                .iter()
+                .position(|choice| choice.key == ch.to_ascii_lowercase())
+        }),
+        _ => None,
+    };
     if !context_visible(view)
-        && matches!(
-            key.code,
-            KeyCode::Char('y' | 'Y' | 'a' | 'A' | 'w' | 'W' | '1' | '2' | '3')
-        )
+        && shortcut
+            .and_then(|idx| state.choices().get(idx))
+            .is_some_and(|c| c.key != 'n')
     {
         SessionView::toast(
             view,
@@ -104,12 +113,7 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => None,
         KeyCode::Enter => submit_selection(view),
         KeyCode::Esc => Some(InputEvent::Line("n".into())),
-        KeyCode::Char(ch) => {
-            if let Some(idx) = permission_digit_index(ch) {
-                return submit_index(view, idx);
-            }
-            key_line(key)
-        }
+        KeyCode::Char(_) => submit_index(view, shortcut?),
         _ => None,
     }
 }
@@ -255,6 +259,7 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
 
     for (row, (idx, _)) in layout.row_hits.iter().enumerate() {
         let line = permission_option_line(
+            state.choices(),
             *idx,
             state.selected == *idx,
             state.hovered == Some(*idx),
@@ -285,7 +290,12 @@ pub(crate) fn submit_selection(view: &mut TuiView) -> Option<InputEvent> {
 }
 
 pub(crate) fn submit_index(view: &mut TuiView, idx: usize) -> Option<InputEvent> {
-    if idx != 3 && !context_visible(view) {
+    let state = view.permission.as_ref()?;
+    let choice = state.choices().get(idx)?;
+    if choice.key != 'n' && !view.permission_presented() {
+        return None;
+    }
+    if choice.key != 'n' && !context_visible(view) {
         SessionView::toast(
             view,
             "Resize to review command · Esc cancel",
@@ -334,6 +344,7 @@ pub(crate) fn handle_click(view: &mut TuiView, pos: Position) -> Option<InputEve
         return None;
     };
     let state = view.permission.as_mut()?;
+    state.choices().get(idx)?;
     state.select(idx);
     state.hovered = Some(idx);
     view.permission_press = Some(idx);
@@ -402,6 +413,8 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
 }
 
 pub(crate) fn clear_state(view: &mut TuiView) {
+    view.geometry.card_layout = None;
+    view.permission_frame_drawn = false;
     view.permission = None;
     view.permission_text_selection = None;
     view.permission_press = None;
@@ -439,16 +452,6 @@ fn page(view: &TuiView) -> usize {
         .as_ref()
         .map(|layout| (layout.body.height as usize).max(1))
         .unwrap_or(1)
-}
-
-fn key_line(key: KeyEvent) -> Option<InputEvent> {
-    match key.code {
-        KeyCode::Char(ch) => PERMISSION_CHOICES
-            .iter()
-            .find(|choice| choice.key == ch.to_ascii_lowercase())
-            .map(|choice| InputEvent::Line(choice.submit.into())),
-        _ => None,
-    }
 }
 
 fn is_copy_chord(key: &KeyEvent) -> bool {

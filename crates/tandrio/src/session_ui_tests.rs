@@ -13,9 +13,10 @@ use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
     apply_restore_rows, apply_setting_cycle, handle_clear, handle_exit, open_session_picker,
     resume_picker_entries, run_session_loop, run_session_loop_with_factory,
-    run_session_ui_with_input, show_settings, AfterCancel, CancelWait, InputEvent, PreparedSession,
-    PromptQueueView, SessionFactory, SessionPickerEntry, SessionRuntime, SessionUiOptions,
-    StatusSnapshot, TerminalEvents, UiOperation,
+    run_session_ui_with_input, show_settings, AfterCancel, CancelWait, CapturedTerminalEvent,
+    InputEvent, PreparedSession, PromptQueueView, SessionFactory, SessionPickerEntry,
+    SessionRuntime, SessionUiOptions, StatusSnapshot, TerminalEventCapture, TerminalEvents,
+    UiOperation,
 };
 use crate::settings_menu::SettingId;
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind, TuiView};
@@ -3618,7 +3619,7 @@ async fn permission_ctrl_c_is_cancelled_not_deny() {
         async move { p.request("write_file", "diff", None).await }
     });
     let ask = asks.recv().await.unwrap();
-    let _ = ask.reply.send(PermissionDecision::Cancelled);
+    ask.cancel();
     assert_eq!(request.await.unwrap(), PermissionDecision::Cancelled);
 }
 
@@ -3659,7 +3660,7 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
     let ui = tokio::spawn(run_session_loop(
         handle,
         events,
-        permission,
+        permission.clone(),
         asks_rx,
         input_rx,
         Some("write it".into()),
@@ -3670,7 +3671,12 @@ async fn permission_ask_is_serviced_while_turn_is_running() {
     timeout(Duration::from_secs(2), hit.notified())
         .await
         .expect("permission request should start");
-    input_tx.send(InputEvent::Line("n".into())).unwrap();
+    wait_fork_cond(
+        || permission.presented_prompt().is_some(),
+        "presented permission",
+    )
+    .await;
+    input_tx.send(permission.capture_line("n")).unwrap();
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
 
     let code = timeout(Duration::from_secs(5), ui)
@@ -3721,7 +3727,12 @@ async fn permission_a_grants_path_and_allows() {
     timeout(Duration::from_secs(2), hit.notified())
         .await
         .expect("permission request should start");
-    input_tx.send(InputEvent::Line("a".into())).unwrap();
+    wait_fork_cond(
+        || permission.presented_prompt().is_some(),
+        "presented permission",
+    )
+    .await;
+    input_tx.send(permission.capture_line("a")).unwrap();
     timeout(Duration::from_secs(2), async {
         while !cwd.join("created.txt").exists() {
             sleep(Duration::from_millis(5)).await;
@@ -3795,7 +3806,12 @@ async fn permission_w_enables_bypass_and_allows_current_call() {
     timeout(Duration::from_secs(2), hit.notified())
         .await
         .expect("permission request should start");
-    input_tx.send(InputEvent::Line("w".into())).unwrap();
+    wait_fork_cond(
+        || permission.presented_prompt().is_some(),
+        "presented permission",
+    )
+    .await;
+    input_tx.send(permission.capture_line("w")).unwrap();
     timeout(Duration::from_secs(2), async {
         while !cwd.join("created.txt").exists() || !cwd.join("second.txt").exists() {
             sleep(Duration::from_millis(5)).await;
@@ -6502,7 +6518,7 @@ async fn spawn_ui_with_factory(
     handle: SessionHandle,
     factory: SessionFactory,
     first_prompt: Option<String>,
-    term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
+    term_rx: Option<mpsc::UnboundedReceiver<CapturedTerminalEvent>>,
 ) -> (
     tokio::task::JoinHandle<i32>,
     mpsc::UnboundedSender<InputEvent>,
@@ -7586,7 +7602,9 @@ async fn replacement_future_keeps_terminal_and_tick_progressing() {
 
     let before_ticks = ticks.load(Ordering::SeqCst);
     term_tx
-        .send(crossterm::event::Event::Resize(80, 24))
+        .send(
+            TerminalEventCapture::default().capture(crossterm::event::Event::Resize(80, 24), None),
+        )
         .unwrap();
     timeout(Duration::from_secs(2), async {
         while terminals.load(Ordering::SeqCst) < 1 || ticks.load(Ordering::SeqCst) <= before_ticks {
@@ -8152,11 +8170,12 @@ async fn hanging_mcp_reconnect_still_handles_keyboard_ctrl_c_and_quit() {
 
     let before_ticks = ticks.load(Ordering::SeqCst);
     term_tx
-        .send(crossterm::event::Event::Key(
-            crossterm::event::KeyEvent::new(
+        .send(TerminalEventCapture::default().capture(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Char('x'),
                 crossterm::event::KeyModifiers::NONE,
-            ),
+            )),
+            None,
         ))
         .unwrap();
     input_tx
@@ -8602,11 +8621,12 @@ async fn hanging_skills_reload_still_handles_keyboard_ctrl_c_and_quit() {
 
     let before_ticks = ticks.load(Ordering::SeqCst);
     term_tx
-        .send(crossterm::event::Event::Key(
-            crossterm::event::KeyEvent::new(
+        .send(TerminalEventCapture::default().capture(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Char('x'),
                 crossterm::event::KeyModifiers::NONE,
-            ),
+            )),
+            None,
         ))
         .unwrap();
     input_tx
@@ -8866,11 +8886,12 @@ async fn hanging_skill_submit_still_handles_next_prompt_cancel_and_quit() {
 
     let before_ticks = ticks.load(Ordering::SeqCst);
     term_tx
-        .send(crossterm::event::Event::Key(
-            crossterm::event::KeyEvent::new(
+        .send(TerminalEventCapture::default().capture(
+            crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Char('x'),
                 crossterm::event::KeyModifiers::NONE,
-            ),
+            )),
+            None,
         ))
         .unwrap();
     input_tx
@@ -10958,9 +10979,11 @@ fn root_ask(
 ) {
     let (reply, rx) = oneshot::channel();
     let ask = crate::permission_ui::PermissionAsk {
+        prompt_id: uuid::Uuid::now_v7(),
         name: name.into(),
         summary: format!("allow {name}"),
         preview: Some(tools::PermissionPreview {
+            requirement: Default::default(),
             call_id: format!("call-{name}"),
             summary: format!("allow {name}"),
             display: None,
@@ -10971,7 +10994,7 @@ fn root_ask(
             classifier_reason: None,
         }),
         grant: None,
-        reply,
+        reply: crate::permission_ui::PermissionAskReply::Standard(reply),
     };
     (ask, rx)
 }
@@ -10986,9 +11009,11 @@ fn subagent_ask(
 ) {
     let (reply, rx) = oneshot::channel();
     let ask = crate::permission_ui::PermissionAsk {
+        prompt_id: uuid::Uuid::now_v7(),
         name: name.into(),
         summary: format!("allow {name}"),
         preview: Some(tools::PermissionPreview {
+            requirement: Default::default(),
             call_id: format!("call-{name}"),
             summary: format!("allow {name}"),
             display: None,
@@ -10999,7 +11024,7 @@ fn subagent_ask(
             classifier_reason: None,
         }),
         grant: None,
-        reply,
+        reply: crate::permission_ui::PermissionAskReply::Standard(reply),
     };
     (ask, rx)
 }
@@ -12586,11 +12611,12 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
     let systems = view.systems.clone();
     let turn_ended = view.turn_ended.clone();
 
+    let ui_permission = permission.clone();
     let ui = tokio::spawn(async move {
         run_session_loop_with_factory(
             handle,
             events,
-            permission,
+            ui_permission,
             asks_rx,
             input_rx,
             None,
@@ -12610,7 +12636,12 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
         "source session permission ask",
     )
     .await;
-    input_tx.send(InputEvent::Line("a".into())).unwrap();
+    wait_fork_cond(
+        || permission.presented_prompt().is_some(),
+        "presented permission",
+    )
+    .await;
+    input_tx.send(permission.capture_line("a")).unwrap();
     wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
     assert!(repo.join("fork-perm-check.txt").exists());
 
@@ -12659,7 +12690,12 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
         "forked session must prompt for bash again",
     )
     .await;
-    input_tx.send(InputEvent::Line("n".into())).unwrap();
+    wait_fork_cond(
+        || permission.presented_prompt().is_some(),
+        "presented permission",
+    )
+    .await;
+    input_tx.send(permission.capture_line("n")).unwrap();
     wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 3, "third turn end").await;
     assert!(
         !switched_cwd.join("fork-perm-check.txt").exists(),
@@ -12790,6 +12826,7 @@ async fn tui_permission_cycle_auto_label_status_footer_and_card_classifier_reaso
     // 4. PermissionPreview::classifier_reason renders Auto check banner on permission card
     let mut ask_view = TuiView::headless_for_test(90, 28);
     let preview = tools::PermissionPreview {
+        requirement: Default::default(),
         call_id: "call-1".into(),
         summary: "curl https://example.com/secret".into(),
         display: Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
@@ -14493,7 +14530,7 @@ async fn mid_turn_queued_new_skill_resolves_without_deadlocking_active_permissio
         .await
         .expect("ask1 timeout")
         .unwrap();
-    assert!(ask1.reply.send(PermissionDecision::Allow).is_ok());
+    assert!(ask1.respond_standard(PermissionDecision::Allow).is_ok());
 
     let ask2 = timeout(Duration::from_secs(5), asks_rx.recv())
         .await
@@ -14528,7 +14565,7 @@ async fn mid_turn_queued_new_skill_resolves_without_deadlocking_active_permissio
 
     // Release ask2 (and bypass remaining prompts if any) so Turn 1 finishes and queued Turn 2 runs.
     rt.permission.set_bypass(true);
-    assert!(ask2.reply.send(PermissionDecision::Allow).is_ok());
+    assert!(ask2.respond_standard(PermissionDecision::Allow).is_ok());
 
     timeout(Duration::from_secs(10), async {
         let mut ended = 0usize;

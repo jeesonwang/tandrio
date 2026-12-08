@@ -365,7 +365,7 @@ impl SessionFactory for TandrioSessionFactory {
         let authority = selected.authority();
         let standalone_reader = selected.standalone_source_reader();
         let image_source = selected.standalone_image_source();
-        let files = if authority == "native" {
+        let (files, native_shell_files): (Arc<dyn FileBackend>, _) = if authority == "native" {
             let mut native = NativeFileBackend::new(
                 bindings.workspace.clone(),
                 policy.clone(),
@@ -374,11 +374,13 @@ impl SessionFactory for TandrioSessionFactory {
             if selected.disk_edit() {
                 native = native.with_disk_edit();
             }
-            Arc::new(native) as Arc<dyn tools::FileBackend>
+            // Capture the newly allocated execution backend before erasing its type.
+            let native = Arc::new(native);
+            (native.clone(), (!remote).then_some(native))
         } else {
-            selected
+            (selected, None)
         };
-        let files = match (standalone_reader, image_source) {
+        let (files, native_shell_files) = match (standalone_reader, image_source) {
             (Some(reader), Some(image)) => {
                 let image = if image.authority() == "native" {
                     Arc::new(NativeFileBackend::new(
@@ -389,9 +391,13 @@ impl SessionFactory for TandrioSessionFactory {
                 } else {
                     image
                 };
-                acp::with_standalone_reader_and_images(files, reader, image)
+                // The split reader is a distinct execution backend allocation.
+                (
+                    acp::with_standalone_reader_and_images(files, reader, image),
+                    None,
+                )
             }
-            _ => files,
+            _ => (files, native_shell_files),
         };
         let discovery: Arc<dyn tools::FileBackend> =
             if matches!(bindings.workspace.namespace(), "native" | "local") {
@@ -428,6 +434,7 @@ impl SessionFactory for TandrioSessionFactory {
             .with_mcp_servers(servers)
             .with_mcp_bindings(bindings.mcp_bindings)
             .with_backends(bindings.workspace.clone(), backends)
+            .with_native_shell_files(native_shell_files)
             .with_delivery_policy(bindings.delivery.clone())
             .with_route_catalog(routes, cfg.catalog.default_thinking_level)
             .with_route_slots(startup.clone(), live)

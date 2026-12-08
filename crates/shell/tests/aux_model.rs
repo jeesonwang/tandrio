@@ -1,3 +1,6 @@
+#[path = "support/aux_fixture.rs"]
+mod aux_fixture;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,14 +14,14 @@ use protocol::{
     ToolCall, ToolSpec, UserItem, ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG,
 };
 use sampler::{
-    EndpointUpdate, SamplerConfig, SamplingAccess, SamplingAccessError, SamplingAuthority,
-    SamplingOwner, SamplingPermit,
+    EndpointUpdate, OneShotCompletion, SamplerConfig, SamplingAccess, SamplingAccessError,
+    SamplingAuthority, SamplingOwner, SamplingPermit,
 };
 use shell::aux_model::approval::{
-    build_classifier_transcript, classify_approval_with_timeouts, parse_approval_verdict,
-    sanitize_classifier_reason, ApprovalTimeouts, DEFAULT_STAGE1_DISTINCT_TIMEOUT,
-    DEFAULT_STAGE1_SINGLE_TIMEOUT, DEFAULT_STAGE2_MAIN_TIMEOUT, MAX_HISTORICAL_ACTIONS_TOTAL_CHARS,
-    MAX_HISTORICAL_ACTION_CHARS, MAX_TRANSCRIPT_MESSAGES,
+    build_classifier_transcript, classify_approval_with_timeouts, sanitize_classifier_reason,
+    ApprovalTimeouts, DEFAULT_STAGE1_DISTINCT_TIMEOUT, DEFAULT_STAGE1_SINGLE_TIMEOUT,
+    DEFAULT_STAGE2_MAIN_TIMEOUT, MAX_HISTORICAL_ACTIONS_TOTAL_CHARS, MAX_HISTORICAL_ACTION_CHARS,
+    MAX_TRANSCRIPT_MESSAGES,
 };
 use shell::aux_model::difficulty::{
     classify_difficulty_with_timeout, DEFAULT_DIFFICULTY_TIMEOUT, MAX_DIFFICULTY_PROMPT_CHARS,
@@ -27,8 +30,8 @@ use shell::aux_model::title::{
     generate_session_title_with_timeout, sanitize_title, DEFAULT_TITLE_TIMEOUT,
 };
 use shell::aux_model::{
-    classify_approval, classify_difficulty, generate_session_title, ApprovalVerdict,
-    AuxCallOptions, AuxLlmClient, AuxLlmError, AuxModelRouter, ClassifierStage, DifficultyLevel,
+    classify_approval, classify_difficulty, generate_session_title, ApprovalStage, ApprovalVerdict,
+    AuxCallOptions, AuxLlmClient, AuxLlmError, AuxLlmFailure, AuxModelRouter, DifficultyLevel,
     PendingApprovalContext, SamplerAuxClient, SmallModelRoute,
 };
 use shell::RouteSnapshot;
@@ -317,7 +320,8 @@ impl AuxLlmClient for CountingAuxClient {
         request: ConversationRequest,
         options: &AuxCallOptions,
         _cancel: &CancellationToken,
-    ) -> Result<ConversationResponse, AuxLlmError> {
+    ) -> Result<OneShotCompletion, AuxLlmFailure> {
+        let endpoint = aux_fixture::endpoint(route, options.response_contract);
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen_options.lock().unwrap().push(options.clone());
         self.seen_reasoning.lock().unwrap().push(request.reasoning);
@@ -330,11 +334,13 @@ impl AuxLlmClient for CountingAuxClient {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Ok(ConversationResponse::assistant("{}", vec![])))
+            .map(|response| OneShotCompletion { response, endpoint })
+            .map_err(Into::into)
     }
 }
 
 #[tokio::test]
-async fn approval_disables_reasoning_without_a_configured_off_level() {
+async fn approval_rejects_free_text_and_disables_reasoning_without_a_configured_off_level() {
     for (backend, expected) in [
         (
             ApiBackend::Messages,
@@ -379,7 +385,13 @@ async fn approval_disables_reasoning_without_a_configured_off_level() {
             &CancellationToken::new(),
         )
         .await;
-        assert_eq!(verdict, ApprovalVerdict::Allow);
+        assert!(matches!(
+            verdict,
+            ApprovalVerdict::Block {
+                unavailable: true,
+                ..
+            }
+        ));
         assert_eq!(
             *client.seen_reasoning.lock().unwrap(),
             vec![expected],
@@ -394,17 +406,14 @@ async fn approval_disables_reasoning_without_a_configured_off_level() {
 
 #[tokio::test]
 async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_bodies() {
-    let small_server = MockServer::start().await;
-    let main_server = MockServer::start().await;
+    let small_server = approval_server().await;
+    let main_server = approval_server().await;
 
-    // Stage 1 delays longer than fast timeout so Stage 2 (main model) runs too,
-    // allowing us to inspect real HTTP bodies received by BOTH Stage 1 and Stage 2.
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(Duration::from_millis(400))
-                .set_body_string(chat_sse(r#"{"verdict":"allow","reason":""}"#)),
+            ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"error":{"code":"context_length_exceeded"}})),
         )
         .expect(1)
         .mount(&small_server)
@@ -412,10 +421,10 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
 
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(chat_sse(r#"{"verdict":"allow","reason":""}"#)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+            ApiBackend::ChatCompletions,
+            r#"{"verdict":"allow","reason":"","thinking":"Verified."}"#,
+        )))
         .expect(1)
         .mount(&main_server)
         .await;
@@ -634,7 +643,11 @@ async fn classifier_transcript_strips_prose_attachments_skills_and_redacts_http_
 
         let json_body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
         assert_eq!(json_body["reasoning_effort"].as_str(), effort, "{label}");
-        assert_eq!(json_body["max_completion_tokens"], 256, "{label}");
+        assert_eq!(
+            json_body["max_completion_tokens"],
+            if label == "stage1" { 256 } else { 4096 },
+            "{label}"
+        );
         assert_eq!(json_body["temperature"].as_f64(), Some(0.0), "{label}");
     }
 }
@@ -648,27 +661,16 @@ async fn approval_classifier_handles_responses_without_reasoning_and_reports_out
         "role": "assistant",
         "content": [{"type": "output_text", "text": r#"{"verdict":"allow"}"#}]
     });
-    let empty = ApprovalVerdict::Block {
-        reason: "classifier returned empty response".into(),
-        unavailable: true,
-        stage: ClassifierStage::Small,
-    };
-    let exhausted = ApprovalVerdict::Block {
-        reason: "classifier exhausted its output token budget".into(),
-        unavailable: true,
-        stage: ClassifierStage::Small,
-    };
-    for (status, output, expected) in [
+    for (status, output) in [
         (
             "incomplete",
-            json!([{"type": "reasoning", "id": "rs_1", "summary": []}]),
-            exhausted.clone(),
+            json!([{"type":"reasoning","id":"rs_1","summary":[]}]),
         ),
-        ("incomplete", json!([allow.clone()]), exhausted),
-        ("completed", json!([]), empty),
-        ("completed", json!([allow]), ApprovalVerdict::Allow),
+        ("incomplete", json!([allow.clone()])),
+        ("completed", json!([])),
+        ("completed", json!([allow])),
     ] {
-        let server = MockServer::start().await;
+        let server = approval_server().await;
         let mut response = json!({"status": status, "output": output});
         if status == "incomplete" {
             response["incomplete_details"] = json!({"reason": "max_output_tokens"});
@@ -717,7 +719,10 @@ async fn approval_classifier_handles_responses_without_reasoning_and_reports_out
             &CancellationToken::new(),
         )
         .await;
-        assert_eq!(verdict, expected, "{event}");
+        assert!(
+            matches!(verdict,ApprovalVerdict::Block {unavailable:true,stage:ApprovalStage::First,ref reason} if reason.contains("/instruct_model)")),
+            "{event} {verdict:?}"
+        );
 
         let requests = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
@@ -728,61 +733,9 @@ async fn approval_classifier_handles_responses_without_reasoning_and_reports_out
 
 #[tokio::test]
 async fn approval_verdict_parser_and_reason_sanitizer_reject_ask_garbage_and_tags() {
-    assert_eq!(
-        parse_approval_verdict(r#"{"verdict":"allow"}"#, ClassifierStage::Small),
-        ApprovalVerdict::Allow
-    );
-    assert_eq!(
-        parse_approval_verdict("allow", ClassifierStage::Small),
-        ApprovalVerdict::Allow
-    );
-    assert_eq!(
-        parse_approval_verdict(
-            "```json\n{\"verdict\":\"allow\",\"reason\":\"\"}\n```",
-            ClassifierStage::Small
-        ),
-        ApprovalVerdict::Allow
-    );
-    assert_eq!(
-        parse_approval_verdict(
-            r#"{"verdict":"block","reason":"danger"}"#,
-            ClassifierStage::Main
-        ),
-        ApprovalVerdict::Block {
-            reason: "danger".into(),
-            unavailable: false,
-            stage: ClassifierStage::Main,
-        }
-    );
-    assert!(matches!(
-        parse_approval_verdict("block", ClassifierStage::Small),
-        ApprovalVerdict::Block {
-            unavailable: false,
-            stage: ClassifierStage::Small,
-            ..
-        }
-    ));
-
-    for invalid in [
-        r#"{"verdict":"ask"}"#,
-        r#"{"verdict":"ALLOW"}"#,
-        r#"{"verdict":"unknown"}"#,
-        r#"not valid json"#,
-        "",
-        "   \n\t ",
-        "ask",
-    ] {
-        match parse_approval_verdict(invalid, ClassifierStage::Small) {
-            ApprovalVerdict::Block { unavailable, .. } => {
-                assert!(unavailable, "expected unavailable=true for {invalid:?}");
-            }
-            ApprovalVerdict::Allow => panic!("must not allow invalid verdict {invalid:?}"),
-        }
-    }
-
     // pending.truncated == true must fail closed with 0 LLM calls
     let mock_client = CountingAuxClient::new([]);
-    let server = MockServer::start().await;
+    let server = approval_server().await;
     let route = route_for_server(
         &server,
         "ollama",
@@ -841,16 +794,19 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
     assert_eq!(DEFAULT_STAGE1_SINGLE_TIMEOUT, Duration::from_secs(30));
     assert_eq!(DEFAULT_STAGE2_MAIN_TIMEOUT, Duration::from_secs(30));
 
-    // 1. Distinct small model: Stage 1 HTTP timeout -> Stage 2 main model succeeds
+    // 1. Distinct small model: Stage 1 HTTP timeout with sufficient headroom stays on Stage 1
     {
-        let small_server = MockServer::start().await;
-        let main_server = MockServer::start().await;
+        let small_server = approval_server().await;
+        let main_server = approval_server().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_delay(Duration::from_millis(300))
-                    .set_body_string(chat_sse(r#"{"verdict":"block","reason":"late"}"#)),
+                    .set_body_string(approval_sse(
+                        ApiBackend::ChatCompletions,
+                        r#"{"verdict":"block","reason":"late"}"#,
+                    )),
             )
             .expect(1)
             .mount(&small_server)
@@ -860,7 +816,7 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
             .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse(
                 r#"{"verdict":"block","reason":"dangerous main review"}"#,
             )))
-            .expect(1)
+            .expect(0)
             .mount(&main_server)
             .await;
 
@@ -908,17 +864,17 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
             &CancellationToken::new(),
         )
         .await;
-        assert_eq!(
+        assert!(matches!(
             verdict,
             ApprovalVerdict::Block {
-                reason: "dangerous main review".into(),
-                unavailable: false,
-                stage: ClassifierStage::Main,
+                unavailable: true,
+                stage: ApprovalStage::First,
+                ..
             }
-        );
+        ));
     }
 
-    // 1b. Stalled TCP listener on Stage 1 (never sends HTTP headers) -> triggers Stage 2
+    // 1b. Stalled TCP listener on Stage 1 (never sends HTTP headers) -> no Stage 2
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -927,14 +883,14 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         });
 
-        let main_server = MockServer::start().await;
+        let main_server = approval_server().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(chat_sse(r#"{"verdict":"allow","reason":""}"#)),
-            )
-            .expect(1)
+            .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+                ApiBackend::ChatCompletions,
+                r#"{"verdict":"allow","reason":""}"#,
+            )))
+            .expect(0)
             .mount(&main_server)
             .await;
 
@@ -982,31 +938,38 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
             &CancellationToken::new(),
         )
         .await;
-        assert_eq!(verdict, ApprovalVerdict::Allow);
-        assert_eq!(main_server.received_requests().await.unwrap().len(), 1);
+        assert!(matches!(
+            verdict,
+            ApprovalVerdict::Block {
+                unavailable: true,
+                stage: ApprovalStage::First,
+                ..
+            }
+        ));
+        assert_eq!(main_server.received_requests().await.unwrap().len(), 0);
         stall_task.abort();
     }
 
-    // 2. Guarded mode: blocking begin_turn exceeding deadline triggers Stage 2 with 0 HTTP requests to Stage 1
+    // 2. Guarded mode: blocking begin_turn exceeding deadline cannot trigger Stage 2 with 0 HTTP requests to Stage 1
     {
-        let small_server = MockServer::start().await;
-        let main_server = MockServer::start().await;
+        let small_server = approval_server().await;
+        let main_server = approval_server().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(chat_sse(r#"{"verdict":"allow","reason":""}"#)),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+                ApiBackend::ChatCompletions,
+                r#"{"verdict":"allow","reason":""}"#,
+            )))
             .expect(0)
             .mount(&small_server)
             .await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(chat_sse(r#"{"verdict":"allow","reason":""}"#)),
-            )
-            .expect(1)
+            .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+                ApiBackend::ChatCompletions,
+                r#"{"verdict":"allow","reason":""}"#,
+            )))
+            .expect(0)
             .mount(&main_server)
             .await;
 
@@ -1095,19 +1058,26 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
         )
         .await;
         let _ = release_tx.send(true);
-        assert_eq!(verdict, ApprovalVerdict::Allow);
+        assert!(matches!(
+            verdict,
+            ApprovalVerdict::Block {
+                unavailable: true,
+                stage: ApprovalStage::First,
+                ..
+            }
+        ));
         assert_eq!(small_server.received_requests().await.unwrap().len(), 0);
-        assert_eq!(main_server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(main_server.received_requests().await.unwrap().len(), 0);
     }
 
     // 3. UnavailableInConnection -> 0 HTTP requests on BOTH small and main servers
     {
-        let main_server = MockServer::start().await;
+        let main_server = approval_server().await;
         Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(chat_sse(r#"{"verdict":"allow","reason":""}"#)),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+                ApiBackend::ChatCompletions,
+                r#"{"verdict":"allow","reason":""}"#,
+            )))
             .expect(0)
             .mount(&main_server)
             .await;
@@ -1156,8 +1126,8 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
 
     // 4a. Post-session revocation in guarded SamplingAccess -> UnauthorizedOrDisabled does NOT invoke Stage 2
     {
-        let small_server = MockServer::start().await;
-        let main_server = MockServer::start().await;
+        let small_server = approval_server().await;
+        let main_server = approval_server().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200))
             .expect(0)
@@ -1219,7 +1189,7 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
             verdict,
             ApprovalVerdict::Block {
                 unavailable: true,
-                stage: ClassifierStage::Small,
+                stage: ApprovalStage::First,
                 ..
             }
         ));
@@ -1230,8 +1200,8 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
 
     // 4b. Stage 1 HTTP 401 -> does NOT invoke Stage 2
     {
-        let small_server = MockServer::start().await;
-        let main_server = MockServer::start().await;
+        let small_server = approval_server().await;
+        let main_server = approval_server().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
             .expect(1)
@@ -1286,7 +1256,7 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
             verdict,
             ApprovalVerdict::Block {
                 unavailable: true,
-                stage: ClassifierStage::Small,
+                stage: ApprovalStage::First,
                 ..
             }
         ));
@@ -1296,7 +1266,7 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
 
     // 5. Unconfigured OR small == main calls AuxLlmClient only once even on timeout (with 30s timeout)
     {
-        let server = MockServer::start().await;
+        let server = approval_server().await;
         let main = route_for_server(
             &server,
             "openai",
@@ -1343,7 +1313,7 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
                 verdict,
                 ApprovalVerdict::Block {
                     unavailable: true,
-                    stage: ClassifierStage::Small,
+                    stage: ApprovalStage::First,
                     ..
                 }
             ));
@@ -1352,8 +1322,8 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
 
     // 6a. User cancel during blocked begin_turn aborts promptly with 0 HTTP requests and no Stage 2
     {
-        let small_server = MockServer::start().await;
-        let main_server = MockServer::start().await;
+        let small_server = approval_server().await;
+        let main_server = approval_server().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200))
             .expect(0)
@@ -1450,7 +1420,7 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
             tokio::time::sleep(Duration::from_secs(5)).await;
         });
 
-        let main_server = MockServer::start().await;
+        let main_server = approval_server().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200))
             .expect(0)
@@ -1515,7 +1485,7 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
             verdict,
             ApprovalVerdict::Block {
                 unavailable: true,
-                stage: ClassifierStage::Small,
+                stage: ApprovalStage::First,
                 ..
             }
         ));
@@ -1526,14 +1496,14 @@ async fn approval_two_stage_timeout_acp_auth_blocking_and_cancel() {
     // 7. When sampling_access is Some (guarded mode), ALL 3 roles — even with AuthScheme::None —
     // execute via OneShotSampler::begin_turn(&ProviderScope) + complete_once_with_permit
     {
-        let ollama_server = MockServer::start().await;
+        let ollama_server = approval_server().await;
         Mock::given(method("POST"))
             .and(path("/messages"))
             .and(body_string_contains("Pending tool call to classify"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(messages_sse(r#"{"verdict":"allow","reason":""}"#)),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+                ApiBackend::Messages,
+                r#"{"verdict":"allow","reason":""}"#,
+            )))
             .expect(1)
             .mount(&ollama_server)
             .await;
@@ -2179,12 +2149,13 @@ fn classifier_keeps_current_user_scope_and_labels_agent_delegation_after_a_long_
 
 #[tokio::test]
 async fn approval_falls_back_when_current_user_scope_cannot_fit_the_model_context() {
-    let server = MockServer::start().await;
+    let server = approval_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string(chat_sse(r#"{"verdict":"allow"}"#)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+            ApiBackend::ChatCompletions,
+            r#"{"verdict":"allow","reason":""}"#,
+        )))
         .expect(1)
         .mount(&server)
         .await;
@@ -2228,7 +2199,7 @@ async fn approval_falls_back_when_current_user_scope_cannot_fit_the_model_contex
         "{}Limit the review to parser.rs.",
         "Review the local source and compare the test expectations. ".repeat(1_500)
     );
-    assert_eq!(
+    assert!(matches!(
         classify_approval(
             &router,
             &[ConversationItem::user(user)],
@@ -2238,11 +2209,11 @@ async fn approval_falls_back_when_current_user_scope_cannot_fit_the_model_contex
         )
         .await,
         ApprovalVerdict::Block {
-            reason: "approval classifier request failed".into(),
+            ref reason,
             unavailable: true,
-            stage: ClassifierStage::Small,
-        },
-    );
+            stage: ApprovalStage::First,
+        } if reason.contains("/review-model)")
+    ));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
@@ -2367,14 +2338,25 @@ async fn distinct_small_model_context_exceeded_falls_back_to_main_route() {
             &self,
             route: &RouteSnapshot,
             request: ConversationRequest,
-            _options: &AuxCallOptions,
+            options: &AuxCallOptions,
             _cancel: &CancellationToken,
-        ) -> Result<ConversationResponse, AuxLlmError> {
+        ) -> Result<OneShotCompletion, AuxLlmFailure> {
+            let endpoint = aux_fixture::endpoint(route, options.response_contract);
             self.calls
                 .lock()
                 .unwrap()
                 .push((format!("{}/{}", route.route_name, route.model_id), request));
-            self.outcomes.lock().unwrap().pop_front().unwrap()
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap()
+                .map(|response| OneShotCompletion { response, endpoint })
+                .map_err(|error| AuxLlmFailure {
+                    error,
+                    endpoint: None,
+                    context_headroom: sampler::ContextHeadroomEvidence::Insufficient,
+                })
         }
     }
 
@@ -2398,9 +2380,8 @@ async fn distinct_small_model_context_exceeded_falls_back_to_main_route() {
         calls: Mutex::new(Vec::new()),
         outcomes: Mutex::new(VecDeque::from([
             Err(AuxLlmError::ContextExceeded("small window exceeded".into())),
-            Ok(ConversationResponse::assistant(
-                r#"{"verdict":"allow","reason":""}"#,
-                vec![],
+            Ok(aux_fixture::approval_response(
+                r#"{"verdict":"allow","reason":"","thinking":"Verified."}"#,
             )),
             Err(AuxLlmError::ContextExceeded("small window exceeded".into())),
             Err(AuxLlmError::ContextExceeded("main window exceeded".into())),
@@ -2444,9 +2425,9 @@ async fn distinct_small_model_context_exceeded_falls_back_to_main_route() {
         )
         .await,
         ApprovalVerdict::Block {
-            reason: "main model approval review failed".into(),
+            reason: "structured approval classifier request failed".into(),
             unavailable: true,
-            stage: ClassifierStage::Main,
+            stage: ApprovalStage::Main,
         },
     );
 
@@ -2591,8 +2572,8 @@ fn classifier_transcript_preserves_only_host_verified_local_answers() {
 
 #[tokio::test]
 async fn provider_context_overflow_retries_approval_on_the_main_route() {
-    let small = MockServer::start().await;
-    let main = MockServer::start().await;
+    let small = approval_server().await;
+    let main = approval_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
@@ -2603,9 +2584,10 @@ async fn provider_context_overflow_retries_approval_on_the_main_route() {
         .await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string(chat_sse(r#"{"verdict":"allow"}"#)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+            ApiBackend::ChatCompletions,
+            r#"{"verdict":"allow","reason":"","thinking":"Verified."}"#,
+        )))
         .expect(1)
         .mount(&main)
         .await;
@@ -3013,17 +2995,17 @@ fn pending_metadata_redacts_secrets_across_all_fast_path_escalation_variants() {
 #[tokio::test]
 async fn guarded_mode_with_bearer_inline_api_key_authorizes_all_roles_and_fails_closed_when_revoked(
 ) {
-    let small_server = MockServer::start().await;
-    let main_server = MockServer::start().await;
+    let small_server = approval_server().await;
+    let main_server = approval_server().await;
 
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("authorization", "Bearer test-secret-api-key"))
         .and(body_string_contains("Pending tool call to classify"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(chat_sse(r#"{"verdict":"allow","reason":""}"#)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+            ApiBackend::ChatCompletions,
+            r#"{"verdict":"allow","reason":""}"#,
+        )))
         .expect(1)
         .mount(&small_server)
         .await;
@@ -3147,7 +3129,7 @@ async fn guarded_mode_with_bearer_inline_api_key_authorizes_all_roles_and_fails_
         revoked_verdict,
         ApprovalVerdict::Block {
             unavailable: true,
-            stage: ClassifierStage::Small,
+            stage: ApprovalStage::First,
             ..
         }
     ));
@@ -3222,7 +3204,7 @@ async fn sanitize_reason_and_classifier_transcript_strip_escapes_control_and_sys
 #[tokio::test]
 async fn native_mode_sends_endpoint_model_and_routes_match_checks_endpoint_model() {
     // 1. Native SamplerAuxClient sends `endpoint.model` ("wire-qwen3-8b") when `route.model_id` ("fast-alias") differs.
-    let single_server = MockServer::start().await;
+    let single_server = approval_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse("simple")))
@@ -3258,15 +3240,14 @@ async fn native_mode_sends_endpoint_model_and_routes_match_checks_endpoint_model
     );
 
     // 2. When `small` and `main` share `route_name`, `model_id`, `api_backend`, and `base_url`
-    //    but differ in `endpoint.model`, `routes_match` treats them as distinct so Stage 1 timeout escalates to Stage 2.
-    let shared_server = MockServer::start().await;
+    //    but differ in `endpoint.model`, `routes_match` treats them as distinct so Stage 1 context overflow escalates to Stage 2.
+    let shared_server = approval_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(body_string_contains("wire-qwen3-8b"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(Duration::from_millis(250))
-                .set_body_string(chat_sse(r#"{"verdict":"allow","reason":""}"#)),
+            ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"error":{"code":"context_length_exceeded"}})),
         )
         .expect(1)
         .mount(&shared_server)
@@ -3274,10 +3255,10 @@ async fn native_mode_sends_endpoint_model_and_routes_match_checks_endpoint_model
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(body_string_contains("wire-main-model"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(chat_sse(r#"{"verdict":"block","reason":"escalated"}"#)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+            ApiBackend::ChatCompletions,
+            r#"{"verdict":"block","reason":"escalated","thinking":"Reviewed."}"#,
+        )))
         .expect(1)
         .mount(&shared_server)
         .await;
@@ -3319,7 +3300,7 @@ async fn native_mode_sends_endpoint_model_and_routes_match_checks_endpoint_model
         ApprovalVerdict::Block {
             reason: "escalated".into(),
             unavailable: false,
-            stage: ClassifierStage::Main,
+            stage: ApprovalStage::Main,
         }
     );
 }
@@ -3412,12 +3393,13 @@ async fn stage1_401_with_stalled_body_never_escalates_to_stage2() {
         let _ = (&mut hold_rx).await;
     });
 
-    let main_server = MockServer::start().await;
+    let main_server = approval_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_string(chat_sse(r#"{"verdict":"allow"}"#)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+            ApiBackend::ChatCompletions,
+            r#"{"verdict":"allow","reason":""}"#,
+        )))
         .expect(0)
         .mount(&main_server)
         .await;
@@ -3471,7 +3453,7 @@ async fn stage1_401_with_stalled_body_never_escalates_to_stage2() {
     match verdict {
         ApprovalVerdict::Block {
             unavailable: true,
-            stage: ClassifierStage::Small,
+            stage: ApprovalStage::First,
             ..
         } => {}
         other => {
@@ -3706,7 +3688,8 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
             request: ConversationRequest,
             options: &AuxCallOptions,
             _cancel: &CancellationToken,
-        ) -> Result<ConversationResponse, AuxLlmError> {
+        ) -> Result<OneShotCompletion, AuxLlmFailure> {
+            let endpoint = aux_fixture::endpoint(route, options.response_contract);
             self.calls
                 .lock()
                 .unwrap()
@@ -3725,6 +3708,8 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
                         stop_reason: Some(protocol::StopReason::Stop),
                     })
                 })
+                .map(|response| OneShotCompletion { response, endpoint })
+                .map_err(Into::into)
         }
     }
 
@@ -3869,7 +3854,7 @@ async fn reasoning_aux_raises_max_tokens_and_disabled_provider_blocks_midflight_
         verdict,
         ApprovalVerdict::Block {
             unavailable: true,
-            stage: ClassifierStage::Small,
+            stage: ApprovalStage::First,
             ..
         }
     ));
@@ -3886,11 +3871,12 @@ async fn nested_attached_file_close_tag_catalog_sync_user_caps_and_long_turn_tit
     impl AuxLlmClient for LocalCapturingClient {
         async fn complete(
             &self,
-            _route: &RouteSnapshot,
+            route: &RouteSnapshot,
             request: ConversationRequest,
-            _options: &AuxCallOptions,
+            options: &AuxCallOptions,
             _cancel: &CancellationToken,
-        ) -> Result<ConversationResponse, AuxLlmError> {
+        ) -> Result<OneShotCompletion, AuxLlmFailure> {
+            let endpoint = aux_fixture::endpoint(route, options.response_contract);
             self.calls.lock().unwrap().push(request);
             self.next_results
                 .lock()
@@ -3903,6 +3889,8 @@ async fn nested_attached_file_close_tag_catalog_sync_user_caps_and_long_turn_tit
                         stop_reason: Some(protocol::StopReason::Stop),
                     })
                 })
+                .map(|response| OneShotCompletion { response, endpoint })
+                .map_err(Into::into)
         }
     }
 
@@ -4199,7 +4187,13 @@ async fn pc_request_aux_gate() {
             ] {
                 Mock::given(method("POST"))
                     .and(body_string_contains(marker))
-                    .respond_with(ResponseTemplate::new(200).set_body_string(messages_sse(replies)))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(
+                        if marker == "Pending tool call to classify" {
+                            approval_sse(ApiBackend::Messages, replies)
+                        } else {
+                            messages_sse(replies)
+                        },
+                    ))
                     .expect(1)
                     .mount(server)
                     .await;
@@ -4295,4 +4289,1402 @@ async fn pc_request_aux_gate() {
             );
         }
     }
+}
+
+fn approval_evidence_slice_request(route: &RouteSnapshot) -> ConversationRequest {
+    let mut request = ConversationRequest::new(
+        ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            &route.route_name,
+            &route.model_id,
+        ),
+        vec![ConversationItem::user("Review the pending action.")],
+        vec![ToolSpec {
+            name: "respond_approval".into(),
+            description: "Return the approval decision".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "verdict": {"type": "string", "enum": ["allow", "block"]},
+                    "reason": {"type": "string"}
+                },
+                "required": ["verdict", "reason"],
+                "additionalProperties": false
+            }),
+        }],
+    );
+    request.tool_choice = protocol::ToolChoice::Named("respond_approval".into());
+    request
+}
+
+fn approval_evidence_slice_options(role: shell::aux_model::AuxModelRole) -> AuxCallOptions {
+    AuxCallOptions {
+        response_contract: shell::AuxResponseContract::Text,
+        review_endpoint: None,
+        role,
+        temperature: None,
+        thinking_level: Some(ThinkingLevel::Off),
+        max_output_tokens: 256,
+        timeout: Duration::from_secs(5),
+    }
+}
+
+fn approval_evidence_slice_tool_sse(finish: Option<&str>, done: bool) -> String {
+    let first = serde_json::json!({"choices": [{
+        "index": 0, "finish_reason": null, "delta": {"tool_calls": [{
+            "index": 0, "id": "call_approval", "type": "function",
+            "function": {"name": "respond_approval", "arguments": "{\"verdict\":\"allow\","}
+        }]}
+    }]});
+    let second = serde_json::json!({"choices": [{
+        "index": 0, "finish_reason": null, "delta": {"tool_calls": [{
+            "index": 0, "function": {"arguments": "\"reason\":\"\"}"}
+        }]}
+    }]});
+    let mut sse = format!("data: {first}\n\ndata: {second}\n\n");
+    if let Some(finish) = finish {
+        let terminal =
+            serde_json::json!({"choices":[{"index": 0, "delta": {}, "finish_reason": finish}]});
+        sse.push_str(&format!("data: {terminal}\n\n"));
+    }
+    if done {
+        sse.push_str("data: [DONE]\n\n");
+    }
+    sse
+}
+
+#[tokio::test]
+async fn approval_evidence_slice_requires_original_chat_finish() {
+    use shell::aux_model::AuxModelRole;
+    for (finish, done) in [
+        (None, true),
+        (Some("tool_calls"), true),
+        (Some("function_call"), true),
+        (Some("tool_calls"), false),
+    ] {
+        let server = approval_server().await;
+        let route = route_for_server(
+            &server,
+            "approval-pilot",
+            "test-model",
+            ApiBackend::ChatCompletions,
+            AuthScheme::None,
+            false,
+        );
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                approval_evidence_slice_tool_sse(finish, done),
+                "text/event-stream",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client =
+            SamplerAuxClient::guarded(ScriptedSamplingAccess::new(vec![route.clone()]), None);
+        let response = client
+            .complete(
+                &route,
+                approval_evidence_slice_request(&route),
+                &approval_evidence_slice_options(AuxModelRole::ApprovalClassify),
+                &CancellationToken::new(),
+            )
+            .await;
+        if finish == Some("tool_calls") && done {
+            let response = response.unwrap();
+            assert!(response.endpoint.is_some());
+            let calls = response.response.tool_calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "respond_approval");
+            assert_eq!(calls[0].arguments, r#"{"verdict":"allow","reason":""}"#);
+        } else {
+            assert!(
+                response.is_err(),
+                "accepted without a complete tool_calls termination: {finish:?}, DONE={done}"
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        assert_eq!(
+            body["tool_choice"],
+            serde_json::json!({
+                "type": "function", "function": {"name": "respond_approval"}
+            })
+        );
+        assert_eq!(body["parallel_tool_calls"], false);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[derive(Clone, Default)]
+struct ApprovalEvidenceLogs(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+#[derive(Default)]
+struct CapturedFields(BTreeMap<String, String>);
+impl tracing::field::Visit for CapturedFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().into(), format!("{value:?}"));
+    }
+}
+
+impl ApprovalEvidenceLogs {
+    // A second live dispatcher makes tracing-core consult its registered
+    // dispatchers when another test thread first encounters the same callsite.
+    fn capture(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+        let registrar = tracing::Dispatch::new(self.clone());
+        let guard = tracing::subscriber::set_default(self.clone());
+        tracing::callsite::rebuild_interest_cache();
+        (registrar, guard)
+    }
+}
+
+impl tracing::Subscriber for ApprovalEvidenceLogs {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        (meta.target() == "tandrio::approval" && *meta.level() == tracing::Level::WARN)
+            || (meta.target() == "tandrio::approval_audit"
+                && *meta.level() == tracing::Level::DEBUG)
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if self.enabled(event.metadata()) {
+            let mut fields = CapturedFields::default();
+            event.record(&mut fields);
+            fields
+                .0
+                .insert("target".into(), event.metadata().target().into());
+            self.0.lock().unwrap().push(fields.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn approval_evidence_slice_preserves_actual_endpoint_on_500() {
+    use sha2::{Digest, Sha256};
+
+    let server = approval_server().await;
+    let stale = route_for_uri(
+        "http://127.0.0.1:1/old-route",
+        "approval-pilot",
+        "test-model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    let mut actual = stale.clone();
+    actual.endpoint.base_url = format!("{}/private-path-slice", server.uri());
+    actual.endpoint.query_params = vec![("key".into(), "private-query-slice".into())];
+    let provider_body = "private-server-body-slice";
+    Mock::given(method("POST"))
+        .and(path("/private-path-slice/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(provider_body))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let actual_url = format!(
+        "{}/private-path-slice/chat/completions?key=private-query-slice",
+        server.uri()
+    );
+    let actual_digest = format!("{:x}", Sha256::digest(actual_url.as_bytes()));
+    let router = AuxModelRouter::with_sampler(
+        SmallModelRoute::Unconfigured,
+        Arc::new(move || stale.clone()),
+        Some(ScriptedSamplingAccess::new(vec![actual])),
+        None,
+    );
+    let logs = ApprovalEvidenceLogs::default();
+    let _subscriber = logs.capture();
+    for _ in 0..2 {
+        let result = classify_approval(
+            &router,
+            &[],
+            &ToolSnapshot::default(),
+            pending_status(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            ApprovalVerdict::Block {
+                unavailable: true,
+                stage: ApprovalStage::First,
+                ..
+            }
+        ));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    let events = logs.0.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], events[1]);
+    let logs = &events[0];
+    assert_eq!(
+        logs.get("endpoint_id"),
+        Some(&format!("{:?}", &actual_digest[..16]))
+    );
+    assert_eq!(logs.get("origin"), Some(&format!("{:?}", server.uri())));
+    assert_eq!(logs.get("http_status").map(String::as_str), Some("500"));
+    assert_eq!(logs.get("error_kind").map(String::as_str), Some("\"api\""));
+    assert_eq!(
+        logs.get("failure").map(String::as_str),
+        Some("\"request_failed\"")
+    );
+    let logged_values = format!("{logs:?}");
+    for marker in [
+        "private-path-slice",
+        "private-query-slice",
+        provider_body,
+        "old-route",
+    ] {
+        assert!(
+            !logged_values.contains(marker),
+            "approval diagnostic exposed {marker}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn approval_evidence_slice_preserves_text_behavior() {
+    use shell::aux_model::AuxModelRole;
+    let server = approval_server().await;
+    let route = route_for_server(
+        &server,
+        "approval-pilot",
+        "test-model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(chat_sse("A plain title"), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = SamplerAuxClient::guarded(ScriptedSamplingAccess::new(vec![route.clone()]), None);
+    let request = ConversationRequest::new(
+        ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            &route.route_name,
+            &route.model_id,
+        ),
+        vec![ConversationItem::user("Generate a title.")],
+        vec![],
+    );
+    let response = client
+        .complete(
+            &route,
+            request,
+            &approval_evidence_slice_options(AuxModelRole::SessionTitle),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(response.endpoint.is_none());
+    assert!(response.response.items.iter().any(|item| matches!(
+        item, ConversationItem::Assistant(assistant) if assistant.content == "A plain title"
+    )));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = requests[0].body_json().unwrap();
+    assert!(body.get("tools").is_none());
+    assert!(body.get("tool_choice").is_none());
+    assert!(body.get("parallel_tool_calls").is_none());
+}
+
+#[tokio::test]
+async fn named_aux_failures_keep_permit_endpoint_and_typed_evidence() {
+    use sampler::{ContextHeadroomEvidence, SamplingError, StructuredResponseFailure};
+    use sha2::{Digest, Sha256};
+    use shell::aux_model::AuxModelRole;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let stale = route_for_uri(
+        "http://127.0.0.1:1/stale",
+        "named",
+        "model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    for case in [
+        "timeout",
+        "transport",
+        "auth",
+        "unsupported",
+        "invalid",
+        "http_echo",
+        "stream_echo",
+        "stream_overflow",
+        "overflow",
+    ] {
+        let server = approval_server().await;
+        let mut options = approval_evidence_slice_options(AuxModelRole::ApprovalClassify);
+        let origin = if case == "transport" {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 8192];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\ndata: ")
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            format!("http://{addr}")
+        } else {
+            let template = match case {
+                "timeout" => {
+                    options.timeout = Duration::from_millis(150);
+                    ResponseTemplate::new(200).set_delay(Duration::from_secs(2))
+                }
+                "auth" => ResponseTemplate::new(401).set_body_string("PRIVATE_BODY"),
+                "unsupported" => ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":{"code":"unsupported_parameter","param":"tool_choice","message":"PRIVATE_BODY"}})),
+                "http_echo" => ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":{"code":"bad_request","message":"malformed","request":{"content":"prompt too long"}}})),
+                "stream_echo" => ResponseTemplate::new(200).set_body_raw("data: {\"error\":{\"message\":\"failed\",\"request\":\"context_length_exceeded\"}}\n\n", "text/event-stream"),
+                "stream_overflow" => ResponseTemplate::new(200).set_body_raw("data: {\"error\":{\"message\":\"prompt too long\"}}\n\n", "text/event-stream"),
+                "invalid" => ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":{"code":"invalid_request_error","param":"tool_choice","message":"PRIVATE_BODY"}})),
+                "overflow" => ResponseTemplate::new(400).set_body_json(serde_json::json!({"error":{"code":"context_length_exceeded","message":"PRIVATE_BODY"}})),
+                _ => unreachable!(),
+            };
+            Mock::given(method("POST"))
+                .and(path("/PRIVATE_PATH/chat/completions"))
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+            server.uri()
+        };
+        let mut actual = stale.clone();
+        actual.endpoint.base_url = format!("{origin}/PRIVATE_PATH");
+        actual.endpoint.query_params = vec![("param".into(), "PRIVATE_QUERY".into())];
+        let client = SamplerAuxClient::guarded(ScriptedSamplingAccess::new(vec![actual]), None);
+        let failure = client
+            .complete(
+                &stale,
+                approval_evidence_slice_request(&stale),
+                &options,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        match case {
+            "auth" => assert!(matches!(
+                failure.error,
+                AuxLlmError::UnauthorizedOrDisabled(_)
+            )),
+            "unsupported" => assert!(matches!(
+                failure.error,
+                AuxLlmError::StructuredResponse {
+                    failure: StructuredResponseFailure::ExplicitUnsupported
+                }
+            )),
+            "invalid" | "http_echo" => assert!(matches!(
+                failure.error,
+                AuxLlmError::Sampling(SamplingError::Api { status: 400, .. })
+            )),
+            "stream_echo" => assert!(matches!(
+                failure.error,
+                AuxLlmError::Sampling(SamplingError::Stream { .. })
+            )),
+            "stream_overflow" | "overflow" => {
+                assert!(matches!(failure.error, AuxLlmError::ContextExceeded(_)))
+            }
+            "timeout" => assert_eq!(failure.error, AuxLlmError::Timeout),
+            "transport" => assert!(matches!(
+                failure.error,
+                AuxLlmError::Sampling(SamplingError::Transport { .. })
+            )),
+            _ => unreachable!(),
+        }
+        let endpoint = failure.endpoint.as_ref().unwrap();
+        assert_eq!(endpoint.origin, origin);
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(format!(
+                "{origin}/PRIVATE_PATH/chat/completions?param=PRIVATE_QUERY"
+            ))
+        );
+        assert_eq!(endpoint.endpoint_id, hash[..16]);
+        assert_eq!(
+            failure.context_headroom,
+            if matches!(case, "overflow" | "stream_overflow") {
+                ContextHeadroomEvidence::Insufficient
+            } else {
+                ContextHeadroomEvidence::Sufficient
+            }
+        );
+        let diagnostic = format!("{failure} {failure:?}");
+        for private in ["PRIVATE_QUERY", "PRIVATE_PATH", "PRIVATE_BODY", "stale"] {
+            assert!(!diagnostic.contains(private), "{case}: {diagnostic}");
+        }
+    }
+
+    let client = SamplerAuxClient::guarded(ScriptedSamplingAccess::new(Vec::new()), None);
+    let failure = client
+        .complete(
+            &stale,
+            approval_evidence_slice_request(&stale),
+            &approval_evidence_slice_options(AuxModelRole::ApprovalClassify),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(failure.endpoint.is_none());
+    assert_eq!(failure.context_headroom, ContextHeadroomEvidence::Unknown);
+}
+
+#[tokio::test]
+async fn named_content_admission_after_permit_includes_actual_endpoint() {
+    let server = approval_server().await;
+    let actual = route_for_server(
+        &server,
+        "route",
+        "model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    let mut stale = actual.clone();
+    stale.endpoint.base_url = "http://127.0.0.1:1/stale".into();
+    let client = SamplerAuxClient::guarded(
+        ScriptedSamplingAccess::new(vec![actual]),
+        Some(ContentBudget::new(0, 0)),
+    );
+    let failure = client
+        .complete(
+            &stale,
+            approval_evidence_slice_request(&stale),
+            &approval_evidence_slice_options(shell::AuxModelRole::ApprovalClassify),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(failure.error, AuxLlmError::ContentBudget { .. }));
+    assert_eq!(failure.endpoint.as_ref().unwrap().origin, server.uri());
+    assert_eq!(
+        failure.context_headroom,
+        sampler::ContextHeadroomEvidence::Unknown
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+// The native sampler keeps an HTTP connection pool across tests. Give each
+// approval fixture its own listener, independent of other Tokio test runtimes.
+async fn approval_server() -> MockServer {
+    MockServer::builder().start().await
+}
+
+fn approval_sse(backend: ApiBackend, arguments: &str) -> String {
+    use serde_json::json;
+    match backend {
+        ApiBackend::ChatCompletions => {
+            let packet = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"respond_approval","arguments":arguments}}]},"finish_reason":"tool_calls"}]});
+            format!("data: {packet}\n\ndata: [DONE]\n\n")
+        }
+        ApiBackend::Responses | ApiBackend::Messages => {
+            let item = |args: &str| json!({"type":"function_call","id":"i","call_id":"c","name":"respond_approval","arguments":args});
+            let events = if backend == ApiBackend::Responses {
+                vec![
+                    (
+                        "response.created",
+                        json!({"response":{"id":"r","status":"in_progress"}}),
+                    ),
+                    (
+                        "response.output_item.added",
+                        json!({"output_index":0,"item":item("")}),
+                    ),
+                    (
+                        "response.function_call_arguments.delta",
+                        json!({"output_index":0,"item_id":"i","delta":arguments}),
+                    ),
+                    (
+                        "response.function_call_arguments.done",
+                        json!({"output_index":0,"item_id":"i","arguments":arguments}),
+                    ),
+                    (
+                        "response.output_item.done",
+                        json!({"output_index":0,"item":item(arguments)}),
+                    ),
+                    (
+                        "response.completed",
+                        json!({"response":{"id":"r","status":"completed","end_turn":false}}),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "message_start",
+                        json!({"message":{"usage":{"input_tokens":10}}}),
+                    ),
+                    (
+                        "content_block_start",
+                        json!({"index":0,"content_block":{"type":"tool_use","id":"c","name":"respond_approval","input":{}}}),
+                    ),
+                    (
+                        "content_block_delta",
+                        json!({"index":0,"delta":{"type":"input_json_delta","partial_json":arguments}}),
+                    ),
+                    ("content_block_stop", json!({"index":0})),
+                    (
+                        "message_delta",
+                        json!({"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}),
+                    ),
+                    ("message_stop", json!({})),
+                ]
+            };
+            events
+                .into_iter()
+                .map(|(name, mut packet)| {
+                    packet["type"] = json!(name);
+                    format!("event: {name}\ndata: {packet}\n\n")
+                })
+                .collect()
+        }
+    }
+}
+
+fn pending_status() -> PendingApprovalContext<'static> {
+    PendingApprovalContext {
+        tool_name: "bash",
+        classifier_input: "git status",
+        truncated: false,
+        resolved_target: None,
+        fast_path_escalation: None,
+    }
+}
+
+#[tokio::test]
+async fn all_protocols_bind_first_review_and_main_schema_to_the_request() {
+    use serde_json::{json, Value};
+    for backend in [
+        ApiBackend::Responses,
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+    ] {
+        for review in [true, false] {
+            let small = approval_server().await;
+            let main = approval_server().await;
+            // Real local headroom rejection on Main cases: the first stage consumes
+            // its budget but sends no request to the insufficient model.
+            let mut first = route_for_server(&small, "small", "s", backend, AuthScheme::None, true);
+            if review {
+                Mock::given(method("POST"))
+                    .and(body_string_contains("Default ALLOW"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+                        backend,
+                        r#"{"verdict":"block","reason":"unique-first-reason"}"#,
+                    )))
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(&small)
+                    .await;
+            } else {
+                first.endpoint.context_window = 16;
+            }
+            Mock::given(method("POST"))
+                .and(body_string_contains("nonempty thinking field"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+                    backend,
+                    r#"{"verdict":"allow","reason":"","thinking":"independent judgment"}"#,
+                )))
+                .expect(1)
+                .mount(if review { &small } else { &main })
+                .await;
+            let main_route = route_for_server(&main, "main", "m", backend, AuthScheme::None, true);
+            let router = AuxModelRouter::with_sampler(
+                SmallModelRoute::Available(first),
+                Arc::new(move || main_route.clone()),
+                None,
+                None,
+            );
+            let verdict = classify_approval(
+                &router,
+                &[ConversationItem::user("Check git status.")],
+                &ToolSnapshot::default(),
+                pending_status(),
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(
+                verdict,
+                ApprovalVerdict::Allow,
+                "{backend:?}, review {review}"
+            );
+            let mut requests = small.received_requests().await.unwrap();
+            let fallback = main.received_requests().await.unwrap();
+            assert_eq!(requests.len(), if review { 2 } else { 0 });
+            assert_eq!(fallback.len(), usize::from(!review));
+            requests.extend(fallback);
+            let mut first_input = None;
+            for (index, request) in requests.iter().enumerate() {
+                let audited = !review || index == 1;
+                let body: Value = request.body_json().unwrap();
+                let tools = body["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 1);
+                let tool = if backend == ApiBackend::ChatCompletions {
+                    &tools[0]["function"]
+                } else {
+                    &tools[0]
+                };
+                assert_eq!(tool["name"], "respond_approval");
+                let schema = &tool[if backend == ApiBackend::Messages {
+                    "input_schema"
+                } else {
+                    "parameters"
+                }];
+                let mut expected = json!({"type":"object","properties":{"verdict":{"type":"string","enum":["allow","block"]},"reason":{"type":"string"}},"required":["verdict","reason"],"additionalProperties":false});
+                if audited {
+                    expected["properties"]["thinking"] = json!({"type":"string","minLength":1});
+                    expected["required"] = json!(["verdict", "reason", "thinking"]);
+                }
+                assert_eq!(schema, &expected);
+                let choice = match backend {
+                    ApiBackend::ChatCompletions => {
+                        json!({"type":"function","function":{"name":"respond_approval"}})
+                    }
+                    ApiBackend::Responses => json!({"type":"function","name":"respond_approval"}),
+                    ApiBackend::Messages => {
+                        json!({"type":"tool","name":"respond_approval","disable_parallel_tool_use":true})
+                    }
+                };
+                assert_eq!(body["tool_choice"], choice);
+                if backend != ApiBackend::Messages {
+                    assert_eq!(body["parallel_tool_calls"], false);
+                }
+                let token_key = match backend {
+                    ApiBackend::ChatCompletions => "max_completion_tokens",
+                    ApiBackend::Messages => "max_tokens",
+                    ApiBackend::Responses => "max_output_tokens",
+                };
+                assert_eq!(body[token_key], if audited { 4096 } else { 256 });
+                let raw = body.to_string();
+                assert!(!raw.contains("unique-first-reason"));
+                assert!(!raw.contains("independent judgment"));
+                let input = &body[if backend == ApiBackend::Responses {
+                    "input"
+                } else {
+                    "messages"
+                }];
+                let user: Vec<_> = input
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row["role"] == "user")
+                    .cloned()
+                    .collect();
+                assert!(!user.is_empty());
+                if let Some(first) = first_input.as_ref() {
+                    assert_eq!(first, &user);
+                } else {
+                    first_input = Some(user);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_first_never_starts_a_second_request() {
+    for verdict in ["allow", "block"] {
+        for thinking in [
+            serde_json::json!(""),
+            serde_json::json!("private"),
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!(1),
+        ] {
+            let arguments=serde_json::json!({"verdict":verdict,"reason":if verdict == "allow" {""} else {"blocked"},"thinking":thinking}).to_string();
+            let route = route_for_uri(
+                "http://localhost",
+                "small",
+                "m",
+                ApiBackend::Responses,
+                AuthScheme::None,
+                false,
+            );
+            let client = CountingAuxClient::new([Ok(aux_fixture::approval_response(&arguments))]);
+            let router = AuxModelRouter::new(
+                SmallModelRoute::Available(route.clone()),
+                Arc::new(move || route.clone()),
+                None,
+                None,
+                client.clone(),
+            );
+            let result = classify_approval(
+                &router,
+                &[],
+                &ToolSnapshot::default(),
+                pending_status(),
+                &CancellationToken::new(),
+            )
+            .await;
+            assert!(matches!(
+                result,
+                ApprovalVerdict::Block {
+                    unavailable: true,
+                    stage: ApprovalStage::First,
+                    ..
+                }
+            ));
+            assert_eq!(client.call_count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn stage_diagnostics_use_the_actual_permit_for_schema_transport_and_timeout() {
+    use sha2::{Digest, Sha256};
+    let server = approval_server().await;
+    let stale = route_for_uri(
+        "http://127.0.0.1:1/OLD_ROUTE",
+        "p",
+        "model",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        false,
+    );
+    let logs = ApprovalEvidenceLogs::default();
+    let _subscriber = logs.capture();
+    for (case, code, kind) in [
+        (
+            "schema",
+            "structured_contract_violation",
+            "structured_response",
+        ),
+        (
+            "termination",
+            "incomplete_termination",
+            "structured_response",
+        ),
+        ("timeout", "request_failed", "timeout"),
+        ("transport", "request_failed", "transport"),
+        ("unknown", "request_failed", "auth"),
+    ] {
+        let mut actual = stale.clone();
+        let origin = if case == "transport" {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                s.read(&mut buf).await.unwrap();
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\ndata: ")
+                    .await
+                    .unwrap();
+                s.shutdown().await.unwrap();
+            });
+            format!("http://{addr}")
+        } else {
+            server.uri()
+        };
+        let path_prefix = format!("/PRIVATE_PATH_{case}");
+        actual.endpoint.base_url = format!("{origin}{path_prefix}");
+        actual.endpoint.query_params = vec![("q".into(), "PRIVATE_QUERY".into())];
+        actual.endpoint.headers = vec![("x-api-key".into(), "PRIVATE_HEADER".into())];
+        actual.endpoint.base_url = actual.endpoint.base_url.replacen(
+            "http://",
+            "http://private-user:PRIVATE_PASSWORD@",
+            1,
+        );
+        if !matches!(case, "unknown" | "transport") {
+            let response = match case {
+                "schema" => ResponseTemplate::new(200).set_body_string(approval_sse(
+                    ApiBackend::ChatCompletions,
+                    r#"{"verdict":"allow","reason":"","thinking":"PRIVATE_THINKING"}"#,
+                )),
+                "timeout" => ResponseTemplate::new(200).set_delay(Duration::from_secs(3)),
+                "termination" => ResponseTemplate::new(200)
+                    .set_body_string(approval_evidence_slice_tool_sse(None, true)),
+                _ => unreachable!(),
+            };
+            Mock::given(method("POST"))
+                .and(path(format!("{path_prefix}/chat/completions")))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let expected_id = if case == "unknown" {
+            "endpoint_unknown".into()
+        } else {
+            // Resolve the URL using the same actual config the fixture grants.
+            let cfg = sampler_config_for_route(&actual);
+            let url =
+                sampler::endpoint_url(&cfg.base_url, cfg.api_backend.path(), &cfg.query_params)
+                    .unwrap();
+            format!("{:x}", Sha256::digest(url.as_bytes()))[..16].to_owned()
+        };
+        let route = stale.clone();
+        let permits = if case == "unknown" {
+            vec![]
+        } else {
+            vec![actual]
+        };
+        let router = AuxModelRouter::with_sampler(
+            SmallModelRoute::Unconfigured,
+            Arc::new(move || route.clone()),
+            Some(ScriptedSamplingAccess::new(permits)),
+            None,
+        );
+        let timeouts = ApprovalTimeouts {
+            stage1_single: Duration::from_millis(250),
+            ..Default::default()
+        };
+        let result = classify_approval_with_timeouts(
+            &router,
+            &[],
+            &ToolSnapshot::default(),
+            pending_status(),
+            timeouts,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            ApprovalVerdict::Block {
+                unavailable: true,
+                stage: ApprovalStage::First,
+                ..
+            }
+        ));
+        let events = std::mem::take(&mut *logs.0.lock().unwrap());
+        assert_eq!(events.len(), 1, "{case}");
+        let event = &events[0];
+        for (key, value) in [
+            ("failure", code),
+            ("error_kind", kind),
+            ("stage", "first"),
+            ("endpoint_id", expected_id.as_str()),
+        ] {
+            assert_eq!(event[key], format!("{value:?}"), "{case}");
+        }
+        if case != "unknown" {
+            assert_eq!(event["origin"], format!("{origin:?}"));
+        }
+        let output = format!("{events:?} {result:?}");
+        for secret in [
+            "OLD_ROUTE",
+            "PRIVATE_PATH",
+            "PRIVATE_QUERY",
+            "PRIVATE_HEADER",
+            "PRIVATE_PASSWORD",
+            "private-user",
+            "PRIVATE_THINKING",
+        ] {
+            assert!(!output.contains(secret), "{case}: {output}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_valid_audited_stages_log_clean_bounded_thinking() {
+    let logs = ApprovalEvidenceLogs::default();
+    let _subscriber = logs.capture();
+    let audit = format!(
+        "audit-marker token=private-credential\x1b[31m {} audit-tail",
+        "雪".repeat(8100)
+    );
+    for stage in [
+        ApprovalStage::First,
+        ApprovalStage::Review,
+        ApprovalStage::Main,
+    ] {
+        let server = approval_server().await;
+        let small = approval_server().await;
+        let first = route_for_server(
+            &small,
+            "small",
+            "s",
+            ApiBackend::ChatCompletions,
+            AuthScheme::None,
+            false,
+        );
+        let main = route_for_server(
+            &server,
+            "main",
+            "m",
+            ApiBackend::ChatCompletions,
+            AuthScheme::None,
+            false,
+        );
+        let (args, endpoint) = match stage {
+            ApprovalStage::First => (serde_json::json!({"verdict":"allow","reason":""}), &small),
+            ApprovalStage::Review => {
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+                        ApiBackend::ChatCompletions,
+                        r#"{"verdict":"block","reason":"first-only-reason"}"#,
+                    )))
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(&small)
+                    .await;
+                (
+                    serde_json::json!({"verdict":"block","reason":"retained reason","thinking":audit}),
+                    &small,
+                )
+            }
+            ApprovalStage::Main => {
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(400).set_body_json(
+                        serde_json::json!({"error":{"code":"context_length_exceeded"}}),
+                    ))
+                    .expect(1)
+                    .mount(&small)
+                    .await;
+                (
+                    serde_json::json!({"verdict":"block","reason":"retained reason","thinking":audit}),
+                    &server,
+                )
+            }
+        };
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(approval_sse(ApiBackend::ChatCompletions, &args.to_string())),
+            )
+            .expect(1)
+            .mount(endpoint)
+            .await;
+        let router = AuxModelRouter::with_sampler(
+            SmallModelRoute::Available(first),
+            Arc::new(move || main.clone()),
+            None,
+            None,
+        );
+        let result = classify_approval(
+            &router,
+            &[],
+            &ToolSnapshot::default(),
+            pending_status(),
+            &CancellationToken::new(),
+        )
+        .await;
+        let events = std::mem::take(&mut *logs.0.lock().unwrap());
+        let audits: Vec<_> = events
+            .iter()
+            .filter(|e| e["target"] == "tandrio::approval_audit")
+            .collect();
+        if stage == ApprovalStage::First {
+            assert_eq!(result, ApprovalVerdict::Allow);
+            assert!(audits.is_empty());
+        } else {
+            assert_eq!(
+                result,
+                ApprovalVerdict::Block {
+                    reason: "retained reason".into(),
+                    unavailable: false,
+                    stage
+                }
+            );
+            assert_eq!(audits.len(), 1);
+            let e = audits[0];
+            assert_eq!(e["origin"], endpoint.uri());
+            assert_eq!(
+                e["stage"],
+                format!(
+                    "{:?}",
+                    if stage == ApprovalStage::Main {
+                        "main"
+                    } else {
+                        "review"
+                    }
+                )
+            );
+            let thinking: String = serde_json::from_str(&e["thinking"]).unwrap();
+            assert!(thinking.starts_with("audit-marker"));
+            assert_eq!(thinking.chars().count(), 8000);
+            assert_eq!(e["audit_truncated"], "true");
+            let all = format!("{events:?}");
+            for secret in [
+                "private-credential",
+                "audit-tail",
+                "first-only-reason",
+                "[31m",
+            ] {
+                assert!(!all.contains(secret));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_route_changes_prevent_a_stale_review_or_same_route_fallback() {
+    use wiremock::Request;
+    for review in [true, false] {
+        let small = approval_server().await;
+        let main = approval_server().await;
+        let first = route_for_server(
+            &small,
+            "s",
+            "s",
+            ApiBackend::ChatCompletions,
+            AuthScheme::None,
+            false,
+        );
+        let main_route = route_for_server(
+            &main,
+            "m",
+            "m",
+            ApiBackend::ChatCompletions,
+            AuthScheme::None,
+            false,
+        );
+        let live = Arc::new(Mutex::new(main_route));
+        let reader = Arc::clone(&live);
+        let router = Arc::new(AuxModelRouter::with_sampler(
+            SmallModelRoute::Available(first.clone()),
+            Arc::new(move || reader.lock().unwrap().clone()),
+            None,
+            None,
+        ));
+        let changed = Arc::clone(&router);
+        Mock::given(method("POST"))
+            .respond_with(move |_: &Request| {
+                if review {
+                    let mut replacement = first.clone();
+                    replacement
+                        .endpoint
+                        .headers
+                        .push(("x-config-version".into(), "new".into()));
+                    changed.sync_catalog_routes(&[replacement]);
+                    ResponseTemplate::new(200).set_body_string(approval_sse(
+                        ApiBackend::ChatCompletions,
+                        r#"{"verdict":"block","reason":"needs review"}"#,
+                    ))
+                } else {
+                    *live.lock().unwrap() = first.clone();
+                    ResponseTemplate::new(400).set_body_json(
+                        serde_json::json!({"error":{"code":"context_length_exceeded"}}),
+                    )
+                }
+            })
+            .expect(1)
+            .mount(&small)
+            .await;
+        let result = classify_approval(
+            &router,
+            &[],
+            &ToolSnapshot::default(),
+            pending_status(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            ApprovalVerdict::Block {
+                unavailable: true,
+                ..
+            }
+        ));
+        assert_eq!(main.received_requests().await.unwrap().len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn failed_review_has_no_main_attempt_and_reports_its_stage() {
+    let first = route_for_uri(
+        "http://localhost/s",
+        "small",
+        "s",
+        ApiBackend::Responses,
+        AuthScheme::None,
+        false,
+    );
+    let main = route_for_uri(
+        "http://localhost/m",
+        "main",
+        "m",
+        ApiBackend::Responses,
+        AuthScheme::None,
+        false,
+    );
+    for failure in [
+        Ok(aux_fixture::approval_response(
+            r#"{"verdict":"allow","reason":"","thinking":""}"#,
+        )),
+        Err(AuxLlmError::Timeout),
+        Err(AuxLlmError::ContextExceeded("review limit".into())),
+    ] {
+        let client = CountingAuxClient::new([
+            Ok(aux_fixture::approval_response(
+                r#"{"verdict":"block","reason":"blocked"}"#,
+            )),
+            failure,
+        ]);
+        let reader = main.clone();
+        let router = AuxModelRouter::new(
+            SmallModelRoute::Available(first.clone()),
+            Arc::new(move || reader.clone()),
+            None,
+            None,
+            client.clone(),
+        );
+        let result = classify_approval(
+            &router,
+            &[],
+            &ToolSnapshot::default(),
+            pending_status(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            ApprovalVerdict::Block {
+                stage: ApprovalStage::Review,
+                unavailable: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            *client.seen_routes.lock().unwrap(),
+            vec!["small/s", "small/s"]
+        );
+        let options = client.seen_options.lock().unwrap();
+        assert_eq!(options[0].timeout, Duration::from_secs(10));
+        assert_eq!(options[1].timeout, Duration::from_secs(30));
+        assert_eq!(options[1].max_output_tokens, 4096);
+        assert_eq!(options[1].thinking_level, Some(ThinkingLevel::Off));
+    }
+}
+
+#[tokio::test]
+async fn task3_review_regression_changed_actual_permit_cannot_receive_the_review() {
+    let logs = ApprovalEvidenceLogs::default();
+    let _subscriber = logs.capture();
+    for replace in [false, true] {
+        let stale = approval_server().await;
+        let first = approval_server().await;
+        let replacement = approval_server().await;
+        let route = route_for_server(
+            &stale,
+            "shared",
+            "same-model",
+            ApiBackend::ChatCompletions,
+            AuthScheme::None,
+            false,
+        );
+        let mut endpoint_b = route.clone();
+        endpoint_b.endpoint.base_url = first.uri();
+        let mut endpoint_c = route.clone();
+        endpoint_c.endpoint.base_url = replacement.uri();
+        let actual = ScriptedSamplingAccess::new(vec![endpoint_b]);
+        let publication = Arc::clone(&actual);
+        let candidate = sampler_config_for_route(&endpoint_c);
+        let c_url = sampler::endpoint_url(
+            &candidate.base_url,
+            candidate.api_backend.path(),
+            &candidate.query_params,
+        )
+        .unwrap();
+        let c_identity = sampler::SamplingEndpointIdentity::from_url(&candidate, &c_url).unwrap();
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                if replace {
+                    publication
+                        .routes
+                        .lock()
+                        .unwrap()
+                        .insert(("shared".into(), "same-model".into()), candidate.clone());
+                }
+                ResponseTemplate::new(200).set_body_string(approval_sse(
+                    ApiBackend::ChatCompletions,
+                    r#"{"verdict":"block","reason":"double check"}"#,
+                ))
+            })
+            .expect(1)
+            .up_to_n_times(1)
+            .mount(&first)
+            .await;
+        let reviewed = approval_sse(
+            ApiBackend::ChatCompletions,
+            r#"{"verdict":"allow","reason":"","thinking":"checked"}"#,
+        );
+        for server in [&first, &replacement] {
+            Mock::given(method("POST"))
+                .and(body_string_contains("Independently review"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(&reviewed))
+                .mount(server)
+                .await;
+        }
+        let router = AuxModelRouter::with_sampler(
+            SmallModelRoute::Unconfigured,
+            Arc::new(move || route.clone()),
+            Some(actual.clone()),
+            None,
+        );
+        let result = classify_approval(
+            &router,
+            &[],
+            &ToolSnapshot::default(),
+            pending_status(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(actual.seen_scopes().len(), 2);
+        assert!(stale.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            first.received_requests().await.unwrap().len(),
+            if replace { 1 } else { 2 }
+        );
+        assert!(
+            replacement.received_requests().await.unwrap().is_empty(),
+            "replacement permit received pending input"
+        );
+        let events = std::mem::take(&mut *logs.0.lock().unwrap());
+        if replace {
+            assert!(matches!(
+                result,
+                ApprovalVerdict::Block {
+                    unavailable: true,
+                    stage: ApprovalStage::Review,
+                    ..
+                }
+            ));
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["stage"], "\"review\"");
+            assert_eq!(events[0]["error_kind"], "\"review_endpoint_changed\"");
+            assert_eq!(
+                events[0]["endpoint_id"],
+                format!("{:?}", c_identity.endpoint_id)
+            );
+        } else {
+            assert_eq!(result, ApprovalVerdict::Allow);
+        }
+    }
+}
+
+#[tokio::test]
+async fn task3_review_regression_explicit_off_keeps_first_wire_cap_at_256() {
+    let server = approval_server().await;
+    let mut route = route_for_server(
+        &server,
+        "test",
+        "m",
+        ApiBackend::ChatCompletions,
+        AuthScheme::None,
+        true,
+    );
+    route.thinking_map.insert(ThinkingLevel::Off, "off".into());
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(approval_sse(
+            ApiBackend::ChatCompletions,
+            r#"{"verdict":"allow","reason":""}"#,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let router = AuxModelRouter::with_sampler(
+        SmallModelRoute::Unconfigured,
+        Arc::new(move || route.clone()),
+        None,
+        None,
+    );
+    let result = classify_approval(
+        &router,
+        &[],
+        &ToolSnapshot::default(),
+        pending_status(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(result, ApprovalVerdict::Allow);
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests[0].body_json().unwrap();
+    assert_eq!(body["reasoning_effort"], "off");
+    assert_eq!(body["max_completion_tokens"], 256);
+}
+
+#[tokio::test]
+async fn task3_review_regression_non_json_unicode_whitespace_is_rejected() {
+    for (prefix, accept) in [(" \t\n", true), ("\u{a0}", false)] {
+        let arguments = format!(r#"{prefix}{{"verdict":"allow","reason":""}}"#);
+        let route = route_for_uri(
+            "http://localhost",
+            "test",
+            "m",
+            ApiBackend::ChatCompletions,
+            AuthScheme::None,
+            false,
+        );
+        let client = CountingAuxClient::new([Ok(aux_fixture::approval_response(&arguments))]);
+        let router = AuxModelRouter::new(
+            SmallModelRoute::Unconfigured,
+            Arc::new(move || route.clone()),
+            None,
+            None,
+            client.clone(),
+        );
+        let result = classify_approval(
+            &router,
+            &[],
+            &ToolSnapshot::default(),
+            pending_status(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result == ApprovalVerdict::Allow, accept);
+        assert_eq!(client.call_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn native_review_requires_the_bound_first_endpoint_before_http() {
+    let server = approval_server().await;
+    let route = route_for_server(
+        &server,
+        "review",
+        "m",
+        ApiBackend::Responses,
+        AuthScheme::None,
+        false,
+    );
+    let config = shell::sampler_config_from_route(&route, 85).unwrap();
+    let url = sampler::endpoint_url(
+        &config.base_url,
+        config.api_backend.path(),
+        &config.query_params,
+    )
+    .unwrap();
+    let actual = sampler::SamplingEndpointIdentity::from_url(&config, &url).unwrap();
+    let mut other = actual.clone();
+    other.model = "different-model".into();
+    let mut options = approval_evidence_slice_options(shell::AuxModelRole::ApprovalClassify);
+    options.response_contract = shell::AuxResponseContract::Approval(ApprovalStage::Review);
+    for binding in [Some(other), None] {
+        options.review_endpoint = binding;
+        let failure = SamplerAuxClient::native()
+            .complete(
+                &route,
+                approval_evidence_slice_request(&route),
+                &options,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error, AuxLlmError::ReviewEndpointChanged);
+        assert_eq!(failure.endpoint.as_ref(), Some(&actual));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

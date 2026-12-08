@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use protocol::{
-    ApiBackend, ContentBudget, ContentReservation, ConversationRequest, ConversationResponse,
-    ProviderScope, RequestPayload,
+    ApiBackend, ContentBudget, ContentReservation, ConversationItem, ConversationRequest,
+    ConversationResponse, ProviderScope, RequestPayload, ToolChoice,
 };
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{GuardedAccess, SamplingAccess, SamplingAccessError, SamplingPermit};
@@ -14,20 +15,22 @@ use crate::actor::{
     header_text, map_sse_error, AttemptOutcome, StreamSession,
 };
 use crate::budget::{
-    estimate_request_token_budget, minimum_output_tokens, resolve_output_budget,
-    REQUEST_TOKEN_SAFETY_MARGIN,
+    estimate_request_token_budget, minimum_output_tokens, REQUEST_TOKEN_SAFETY_MARGIN,
 };
 use crate::client::{
     apply_auth, apply_headers, blocked_redirect_error, endpoint_url, execute_tracked,
-    untracked_redirect_client_message, RedirectOutcome, SamplingHttpClient,
+    untracked_redirect_client_message, RedirectOutcome, RedirectScope, SamplingHttpClient,
 };
 use crate::config::SamplerConfig;
 use crate::events::{is_context_overflow_hint, SamplingError};
 use crate::headers::{resolve_request_headers, ResolvedRequestHeaders};
 use crate::provider_error::normalize_provider_error;
 use crate::redact::ErrorRedactor;
-use crate::retry::{classify_with_retry_hint, to_error};
-use crate::stream::{SseParser, StreamKind};
+use crate::retry::{classify_stream_payload, classify_with_retry_hint, to_error, RetryClass};
+use crate::stream::{ParsedSseEvent, SseParseError, SseParser, StreamKind};
+use crate::structured_response::{
+    explicit_tool_rejection, StructuredResponseFailure, StructuredResponseGuard,
+};
 
 /// Failure returned by bounded, zero-retry one-shot side-channel sampling.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -37,11 +40,237 @@ pub enum OneShotSamplingError {
     #[error("one-shot sampling cancelled")]
     Cancelled,
     #[error("output budget of {available} tokens is below minimum {minimum}")]
-    BudgetShortfall { available: u32, minimum: u32 },
+    OutputLimit { available: u32, minimum: u32 },
     #[error(transparent)]
     Access(#[from] SamplingAccessError),
     #[error(transparent)]
     Sampling(#[from] SamplingError),
+    #[error("context headroom of {available} tokens is below minimum {minimum}")]
+    ContextHeadroom { available: u32, minimum: u32 },
+    #[error("content budget exceeded: {bytes} bytes")]
+    ContentBudget { bytes: usize },
+    #[error("{failure}")]
+    StructuredResponse { failure: StructuredResponseFailure },
+}
+
+impl From<StructuredResponseFailure> for OneShotSamplingError {
+    fn from(failure: StructuredResponseFailure) -> Self {
+        Self::StructuredResponse { failure }
+    }
+}
+
+/// Result of a zero-retry auxiliary sample with its actual named-tool endpoint.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OneShotCompletion {
+    pub response: ConversationResponse,
+    pub endpoint: Option<SamplingEndpointIdentity>,
+}
+
+impl std::fmt::Debug for OneShotCompletion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OneShotCompletion")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Headroom established by the actual request budget or an explicit provider error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextHeadroomEvidence {
+    Unknown,
+    Sufficient,
+    Insufficient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{error}")]
+pub struct OneShotFailure {
+    pub error: OneShotSamplingError,
+    pub endpoint: Option<SamplingEndpointIdentity>,
+    pub context_headroom: ContextHeadroomEvidence,
+}
+
+impl From<OneShotSamplingError> for OneShotFailure {
+    fn from(error: OneShotSamplingError) -> Self {
+        Self {
+            error,
+            endpoint: None,
+            context_headroom: ContextHeadroomEvidence::Unknown,
+        }
+    }
+}
+
+impl From<SamplingAccessError> for OneShotFailure {
+    fn from(error: SamplingAccessError) -> Self {
+        OneShotSamplingError::Access(error).into()
+    }
+}
+
+/// Safe diagnostic identity for the endpoint used to construct the HTTP request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SamplingEndpointIdentity {
+    pub provider_id: String,
+    pub model: String,
+    pub backend: ApiBackend,
+    pub origin: String,
+    pub endpoint_id: String,
+}
+
+impl SamplingEndpointIdentity {
+    /// Identify the resolved URL of the request sent by a transport.
+    pub fn from_url(config: &SamplerConfig, url: &str) -> Result<Self, StructuredResponseFailure> {
+        let origin = reqwest::Url::parse(url)
+            .map_err(|_| StructuredResponseFailure::ContractViolation)?
+            .origin()
+            .ascii_serialization();
+        let mut endpoint_id = format!("{:x}", Sha256::digest(url.as_bytes()));
+        endpoint_id.truncate(16);
+        let redactor = ErrorRedactor::from_config(config);
+        let dynamic = config
+            .header_values
+            .may_resolve_credentials(&config.headers);
+        let identifier = |value: &str| {
+            if dynamic || redactor.contains_endpoint_value(value) {
+                "<redacted>".to_owned()
+            } else {
+                value.to_owned()
+            }
+        };
+        Ok(Self {
+            provider_id: identifier(&config.provider_scope.provider_id),
+            model: identifier(&config.model),
+            backend: config.api_backend,
+            origin,
+            endpoint_id,
+        })
+    }
+}
+
+struct OneShotEndpoint {
+    url: String,
+    identity: Option<SamplingEndpointIdentity>,
+}
+
+impl OneShotEndpoint {
+    fn url(config: &SamplerConfig) -> Result<String, OneShotSamplingError> {
+        endpoint_url(
+            &config.base_url,
+            config.api_backend.path(),
+            &config.query_params,
+        )
+        .map_err(|message| {
+            ErrorRedactor::from_config(config)
+                .error(SamplingError::Config { message })
+                .into()
+        })
+    }
+
+    fn resolve(config: &SamplerConfig, choice: &ToolChoice) -> Result<Self, OneShotSamplingError> {
+        let url = Self::url(config)?;
+        let identity = if matches!(choice, ToolChoice::Named(_)) {
+            Some(SamplingEndpointIdentity::from_url(config, &url)?)
+        } else {
+            None
+        };
+        Ok(Self { url, identity })
+    }
+
+    fn failure(
+        &self,
+        error: OneShotSamplingError,
+        mut headroom: ContextHeadroomEvidence,
+    ) -> OneShotFailure {
+        let error = match error {
+            OneShotSamplingError::ContextHeadroom { .. } => {
+                headroom = ContextHeadroomEvidence::Insufficient;
+                error
+            }
+            OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { bytes }) => {
+                OneShotSamplingError::ContentBudget { bytes }
+            }
+            OneShotSamplingError::Sampling(mut source) => {
+                let overflow = source.is_context_overflow_hint();
+                if overflow {
+                    headroom = ContextHeadroomEvidence::Insufficient;
+                }
+                if self.identity.is_some() {
+                    source = named_sampling_error(source);
+                    if overflow && !source.is_context_overflow_hint() {
+                        source = SamplingError::ContextOverflow(Box::new(source));
+                    }
+                }
+                OneShotSamplingError::Sampling(source)
+            }
+            other => other,
+        };
+        OneShotFailure {
+            error,
+            endpoint: self.identity.clone(),
+            context_headroom: headroom,
+        }
+    }
+}
+
+// Diagnostics for a forced tool must never expose provider text, URLs, or credentials.
+// Retain the typed source, HTTP status and retry policy for the caller.
+fn named_sampling_error(error: SamplingError) -> SamplingError {
+    let message = || "named tool request failed".to_string();
+    match error {
+        SamplingError::Auth { status, .. } => SamplingError::Auth {
+            status,
+            message: message(),
+        },
+        SamplingError::Api {
+            status,
+            should_retry,
+            ..
+        } => SamplingError::Api {
+            status,
+            should_retry,
+            error_code: None,
+            message: message(),
+        },
+        SamplingError::Transport { .. } => SamplingError::Transport { message: message() },
+        SamplingError::Config { .. } => SamplingError::Config { message: message() },
+        SamplingError::Stream {
+            should_retry,
+            error_code,
+            ..
+        } => SamplingError::Stream {
+            should_retry,
+            error_code: error_code.filter(|code| code == "authentication_error"),
+            message: message(),
+        },
+        SamplingError::Image { .. } => SamplingError::Image { message: message() },
+        SamplingError::ProviderRefusal { .. } => {
+            SamplingError::ProviderRefusal { message: message() }
+        }
+        SamplingError::ProviderState(mut state) => {
+            match &mut state {
+                protocol::ProviderStateError::InvalidRawItem { id, .. }
+                | protocol::ProviderStateError::ItemTooLarge { id, .. } => *id = None,
+                protocol::ProviderStateError::UnfinishedToolGroup { missing_call_ids } => {
+                    missing_call_ids.clear()
+                }
+                _ => {}
+            }
+            SamplingError::ProviderState(state)
+        }
+        SamplingError::ContextOverflow(inner) => {
+            SamplingError::ContextOverflow(Box::new(named_sampling_error(*inner)))
+        }
+        other => other,
+    }
+}
+
+impl SamplingPermit {
+    /// Resolve the safe identity for a local failure after this permit was issued.
+    /// A caller that did not receive a permit has no such identity.
+    pub fn sampling_endpoint_identity(&self) -> Option<SamplingEndpointIdentity> {
+        let config = &self.snapshot.config;
+        let url = OneShotEndpoint::url(config).ok()?;
+        SamplingEndpointIdentity::from_url(config, &url).ok()
+    }
 }
 
 /// Executor-bound handle for bounded, zero-retry one-shot side-channel sampling.
@@ -103,27 +332,27 @@ impl OneShotSampler {
         max_output_tokens: u32,
         timeout: Duration,
         cancel: &CancellationToken,
-    ) -> Result<ConversationResponse, OneShotSamplingError> {
+    ) -> Result<OneShotCompletion, OneShotFailure> {
         let guarded = self
             .guarded
             .as_ref()
             .ok_or(SamplingAccessError::OwnerMismatch)?;
         let request = request.into();
-        if let Some(budget) = &self.budget {
-            if !request.belongs_to(budget) {
-                return Err(OneShotSamplingError::Access(
-                    SamplingAccessError::ContentBudgetExceeded,
-                ));
-            }
-        }
         guarded.validate_submission(permit, &request.provider_scope)?;
         if request.model != permit.scope().model {
-            return Err(OneShotSamplingError::Access(
-                SamplingAccessError::ScopeMismatch,
-            ));
+            return Err(OneShotSamplingError::Access(SamplingAccessError::ScopeMismatch).into());
+        }
+        let endpoint = OneShotEndpoint::resolve(&permit.snapshot.config, &request.tool_choice)?;
+        let early = |error| endpoint.failure(error, ContextHeadroomEvidence::Unknown);
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|budget| !request.belongs_to(budget))
+        {
+            return Err(early(OneShotSamplingError::ContentBudget { bytes: 0 }));
         }
         if cancel.is_cancelled() {
-            return Err(OneShotSamplingError::Cancelled);
+            return Err(early(OneShotSamplingError::Cancelled));
         }
         let deadline = tokio::time::Instant::now() + timeout;
         let source = Arc::clone(&guarded.source);
@@ -131,22 +360,21 @@ impl OneShotSampler {
         let recheck = tokio::task::spawn_blocking(move || source.is_current(&permit_probe));
         let current = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
+            _ = cancel.cancelled() => return Err(early(OneShotSamplingError::Cancelled)),
+            _ = tokio::time::sleep_until(deadline) => return Err(early(OneShotSamplingError::Timeout)),
             res = recheck => match res {
                 Ok(current) => current,
-                Err(_) => return Err(OneShotSamplingError::Access(SamplingAccessError::Unavailable)),
+                Err(_) => return Err(early(SamplingAccessError::Unavailable.into())),
             },
         };
         if !current {
-            return Err(OneShotSamplingError::Access(
-                SamplingAccessError::AuthRequired,
-            ));
+            return Err(early(SamplingAccessError::AuthRequired.into()));
         }
         let mut config = permit.snapshot.config.clone();
         config.provider_scope = permit.snapshot.replay_scope.clone();
         complete_once_inner_with_deadline(
             &self.client,
+            endpoint,
             &config,
             &request,
             max_output_tokens,
@@ -166,11 +394,9 @@ impl OneShotSampler {
         max_output_tokens: u32,
         timeout: Duration,
         cancel: &CancellationToken,
-    ) -> Result<ConversationResponse, OneShotSamplingError> {
+    ) -> Result<OneShotCompletion, OneShotFailure> {
         if self.guarded.is_some() {
-            return Err(OneShotSamplingError::Access(
-                SamplingAccessError::AuthRequired,
-            ));
+            return Err(OneShotSamplingError::Access(SamplingAccessError::AuthRequired).into());
         }
         complete_once(
             &self.client,
@@ -198,12 +424,21 @@ pub async fn complete_once(
     max_output_tokens: u32,
     timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<ConversationResponse, OneShotSamplingError> {
+) -> Result<OneShotCompletion, OneShotFailure> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let payload = normalized_request_payload(config, request)?;
+    let endpoint = OneShotEndpoint::resolve(config, &request.tool_choice)?;
+    let payload = normalized_request_payload(config, request)
+        .map_err(|error| endpoint.failure(error, ContextHeadroomEvidence::Unknown))?;
+    if matches!(payload.tool_choice, ToolChoice::Named(_)) && payload.model != config.model {
+        return Err(endpoint.failure(
+            SamplingAccessError::ScopeMismatch.into(),
+            ContextHeadroomEvidence::Unknown,
+        ));
+    }
     let client = client.into();
     complete_once_inner_with_deadline(
         &client,
+        endpoint,
         config,
         &payload,
         max_output_tokens,
@@ -227,12 +462,17 @@ fn normalized_request_payload(
     } else {
         &payload.provider_scope
     };
-    let mut builder = payload
-        .try_to_builder()
-        .map_err(|_| OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { bytes: 0 }))?;
+    let mut builder =
+        payload
+            .try_to_builder()
+            .map_err(|err| OneShotSamplingError::ContentBudget {
+                bytes: err.requested_bytes,
+            })?;
     builder
         .set_route(scope)
-        .map_err(|_| OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { bytes: 0 }))?;
+        .map_err(|err| OneShotSamplingError::ContentBudget {
+            bytes: err.requested_bytes,
+        })?;
     Ok(builder.freeze())
 }
 
@@ -241,27 +481,14 @@ fn resolve_one_shot_output_budget(
     config: &SamplerConfig,
     max_output_tokens: u32,
 ) -> Result<u32, OneShotSamplingError> {
-    let estimate = estimate_request_token_budget(request);
     let minimum = minimum_output_tokens(config.api_backend);
-    if config.context_window > 0 {
-        let remaining_room = config
-            .context_window
-            .saturating_sub(estimate.conservative_input_tokens())
-            .saturating_sub(REQUEST_TOKEN_SAFETY_MARGIN);
-        if remaining_room < u64::from(minimum) {
-            return Err(OneShotSamplingError::BudgetShortfall {
-                available: remaining_room.min(u64::from(u32::MAX)) as u32,
-                minimum,
-            });
-        }
-    }
     let configured_max = if config.max_completion_tokens > 0 {
         max_output_tokens.min(config.max_completion_tokens)
     } else {
         max_output_tokens
     };
     if configured_max < minimum {
-        return Err(OneShotSamplingError::BudgetShortfall {
+        return Err(OneShotSamplingError::OutputLimit {
             available: configured_max,
             minimum,
         });
@@ -269,12 +496,15 @@ fn resolve_one_shot_output_budget(
     if config.context_window == 0 {
         return Ok(configured_max);
     }
-    resolve_output_budget(estimate, config.context_window, configured_max, minimum).map_err(
-        |shortfall| OneShotSamplingError::BudgetShortfall {
-            available: shortfall.available,
-            minimum: shortfall.minimum,
-        },
-    )
+    let available = config
+        .context_window
+        .saturating_sub(estimate_request_token_budget(request).conservative_input_tokens())
+        .saturating_sub(REQUEST_TOKEN_SAFETY_MARGIN)
+        .min(u64::from(u32::MAX)) as u32;
+    if available < minimum {
+        return Err(OneShotSamplingError::ContextHeadroom { available, minimum });
+    }
+    Ok(configured_max.min(available))
 }
 
 const MAX_DIAGNOSTIC_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -283,65 +513,89 @@ const ERROR_BODY_GRACE: Duration = Duration::from_millis(200);
 #[allow(clippy::too_many_arguments)]
 async fn complete_once_inner_with_deadline(
     client: &SamplingHttpClient,
+    endpoint: OneShotEndpoint,
     config: &SamplerConfig,
     request: &RequestPayload,
     max_output_tokens: u32,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     budget: Option<Arc<ContentBudget>>,
-) -> Result<ConversationResponse, OneShotSamplingError> {
-    if cancel.is_cancelled() {
-        return Err(OneShotSamplingError::Cancelled);
+) -> Result<OneShotCompletion, OneShotFailure> {
+    let mut headroom = ContextHeadroomEvidence::Unknown;
+    let result = async {
+        if cancel.is_cancelled() {
+            return Err(OneShotSamplingError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(OneShotSamplingError::Timeout);
+        }
+        let tokens = resolve_one_shot_output_budget(request, config, max_output_tokens);
+        let output_tokens = match &tokens {
+            Ok(tokens) => {
+                if config.context_window > 0 {
+                    headroom = ContextHeadroomEvidence::Sufficient;
+                }
+                *tokens
+            }
+            Err(OneShotSamplingError::ContextHeadroom { minimum, .. }) if budget.is_some() => {
+                *minimum
+            }
+            Err(error) => return Err(error.clone()),
+        };
+        let mut redactor = ErrorRedactor::from_config(config);
+        let (body, encode_charges) = encode_one_shot_body(
+            config,
+            request,
+            output_tokens,
+            deadline,
+            cancel,
+            budget.as_ref(),
+            &redactor,
+        )
+        .await?;
+        tokens?;
+        let headers = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
+            resolved = resolve_request_headers(&config.headers, config.header_values) => resolved,
+        };
+        redactor.add_header_values(&headers.pairs);
+        run_single_attempt(
+            client,
+            &endpoint.url,
+            config,
+            request,
+            body,
+            encode_charges,
+            deadline,
+            cancel,
+            budget,
+            &headers,
+            &redactor,
+        )
+        .await
     }
-    if tokio::time::Instant::now() >= deadline {
-        return Err(OneShotSamplingError::Timeout);
+    .await;
+    match result {
+        Ok(response) => Ok(OneShotCompletion {
+            response,
+            endpoint: endpoint.identity,
+        }),
+        Err(error) => Err(endpoint.failure(error, headroom)),
     }
-    let output_tokens = resolve_one_shot_output_budget(request, config, max_output_tokens)?;
-    let mut redactor = ErrorRedactor::from_config(config);
-    let headers = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
-        _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
-        resolved = resolve_request_headers(&config.headers, config.header_values) => resolved,
-    };
-    redactor.add_header_values(&headers.pairs);
-
-    run_single_attempt(
-        client,
-        config,
-        request,
-        output_tokens,
-        deadline,
-        cancel,
-        budget,
-        &headers,
-        &redactor,
-    )
-    .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_single_attempt(
-    client: &SamplingHttpClient,
+async fn encode_one_shot_body(
     config: &SamplerConfig,
     request: &RequestPayload,
     output_tokens: u32,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
-    budget: Option<Arc<ContentBudget>>,
-    headers: &ResolvedRequestHeaders,
+    budget: Option<&Arc<ContentBudget>>,
     redactor: &ErrorRedactor,
-) -> Result<ConversationResponse, OneShotSamplingError> {
-    let url = endpoint_url(
-        &config.base_url,
-        config.api_backend.path(),
-        &config.query_params,
-    )
-    .map_err(|message| {
-        OneShotSamplingError::Sampling(redactor.error(SamplingError::Config { message }))
-    })?;
-
-    let (body, _encode_charges) = if crate::image_prepare::request_has_images(request) {
+) -> Result<(serde_json::Value, Vec<ContentReservation>), OneShotSamplingError> {
+    if crate::image_prepare::request_has_images(request) {
         let encoded = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
@@ -353,10 +607,10 @@ async fn run_single_attempt(
                 output_tokens,
                 config.include_stream_options,
                 true,
-                budget.clone(),
+                budget.cloned(),
             ) => res,
         };
-        encoded.map_err(|outcome| map_attempt_outcome_error(outcome, redactor))?
+        encoded.map_err(|outcome| map_attempt_outcome_error(outcome, redactor))
     } else {
         encode_body(
             config.api_backend,
@@ -364,21 +618,49 @@ async fn run_single_attempt(
             output_tokens,
             config.include_stream_options,
             true,
-            budget.clone(),
+            budget.cloned(),
         )
-        .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?
-    };
+        .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn run_single_attempt(
+    client: &SamplingHttpClient,
+    url: &str,
+    config: &SamplerConfig,
+    request: &RequestPayload,
+    body: serde_json::Value,
+    encode_charges: Vec<ContentReservation>,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    budget: Option<Arc<ContentBudget>>,
+    headers: &ResolvedRequestHeaders,
+    redactor: &ErrorRedactor,
+) -> Result<ConversationResponse, OneShotSamplingError> {
+    let mut guard = match &request.tool_choice {
+        ToolChoice::Named(name) => Some(StructuredResponseGuard::new(config.api_backend, name)),
+        _ => None,
+    };
     let identified = body.get("prompt_cache_key").is_some();
     let same_origin_only = identified || headers.has_dynamic_values;
-    if same_origin_only && !client.tracks_redirects() {
+    let redirect_scope = if guard.is_some() {
+        RedirectScope::FixedEndpoint
+    } else {
+        RedirectScope::for_request(same_origin_only)
+    };
+    if (same_origin_only || guard.is_some()) && !client.tracks_redirects() {
         return Err(SamplingError::Config {
-            message: untracked_redirect_client_message(identified, headers.has_dynamic_values)
-                .into(),
+            message: if guard.is_some() {
+                "named tool requests require shared_sampling_client or SamplingHttpClient::from_builder"
+            } else {
+                untracked_redirect_client_message(identified, headers.has_dynamic_values)
+            }
+            .into(),
         }
         .into());
     }
-    let builder = client.post(&url).json(&body);
+    let builder = client.post(url).json(&body);
     drop(body);
     let builder =
         apply_auth(builder, config.auth_scheme, config.api_key.as_deref()).map_err(|message| {
@@ -397,7 +679,7 @@ async fn run_single_attempt(
         biased;
         _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
         _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
-        res = execute_tracked(client, http, same_origin_only) => match res {
+        res = execute_tracked(client, http, redirect_scope) => match res {
             Ok(response) => response,
             Err(err) => {
                 if err.is_timeout() {
@@ -411,14 +693,23 @@ async fn run_single_attempt(
             }
         },
     };
-    drop(_encode_charges);
+    drop(encode_charges);
 
     let status = response.status().as_u16();
     if redirect == RedirectOutcome::Blocked {
+        if guard.is_some() {
+            return Err(SamplingError::Api {
+                status,
+                message: "redirect blocked for a named tool request".into(),
+                error_code: None,
+                should_retry: Some(false),
+            }
+            .into());
+        }
         return Err(blocked_redirect_error(status, identified, headers.has_dynamic_values).into());
     }
     if status != 200 {
-        let error = build_http_error(response, status, deadline, cancel).await?;
+        let error = build_http_error(response, status, deadline, cancel, guard.is_some()).await?;
         return Err(OneShotSamplingError::Sampling(redactor.error(error)));
     }
 
@@ -426,7 +717,11 @@ async fn run_single_attempt(
         StreamKind::from_backend(config.api_backend),
         config.provider_scope.clone(),
     );
-    let mut parser = SseParser::default();
+    let mut parser = SseParser::with_strict_utf8(guard.is_some());
+    let parse_failure = |err| match err {
+        SseParseError::InvalidUtf8 => StructuredResponseFailure::ContractViolation.into(),
+        other => OneShotSamplingError::Sampling(redactor.error(map_sse_error(other))),
+    };
     let mut stream = response.bytes_stream();
     let mut parser_budget: Option<ContentReservation> = None;
     let mut retained_budget: Option<ContentReservation> = None;
@@ -457,9 +752,7 @@ async fn run_single_attempt(
         };
         let pending_parser_bytes = parser.buffered_bytes().saturating_add(bytes.len());
         sync_parser_budget(budget.as_ref(), &mut parser_budget, pending_parser_bytes)?;
-        let events = parser
-            .push(&bytes)
-            .map_err(|err| OneShotSamplingError::Sampling(redactor.error(map_sse_error(err))))?;
+        let events = parser.push(&bytes).map_err(parse_failure)?;
         let batch_bytes: usize = events
             .iter()
             .map(|ev| ev.event.len().saturating_add(ev.raw_data.len()))
@@ -467,9 +760,7 @@ async fn run_single_attempt(
         let _batch_held = reserve_sse_copy(budget.as_ref(), batch_bytes)?;
         sync_parser_budget(budget.as_ref(), &mut parser_budget, parser.buffered_bytes())?;
         for ev in events {
-            session
-                .apply(&ev)
-                .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?;
+            apply_one_shot_event(&mut session, &mut guard, &ev, budget.as_ref(), redactor)?;
             charge_retained_session(
                 budget.as_ref(),
                 &mut retained_budget,
@@ -477,23 +768,18 @@ async fn run_single_attempt(
                 session.retained_bytes(),
             )?;
             if session.is_finished() {
-                return finish_one_shot_session(session, redactor);
+                return finish_one_shot_session(session, redactor, guard, &request.tool_choice);
             }
         }
     }
 
-    if let Some(ev) = parser
-        .finish()
-        .map_err(|err| OneShotSamplingError::Sampling(redactor.error(map_sse_error(err))))?
-    {
+    if let Some(ev) = parser.finish().map_err(parse_failure)? {
         let _held = reserve_sse_copy(
             budget.as_ref(),
             ev.event.len().saturating_add(ev.raw_data.len()),
         )?;
         drop(parser_budget.take());
-        session
-            .apply(&ev)
-            .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?;
+        apply_one_shot_event(&mut session, &mut guard, &ev, budget.as_ref(), redactor)?;
         charge_retained_session(
             budget.as_ref(),
             &mut retained_budget,
@@ -505,9 +791,12 @@ async fn run_single_attempt(
     }
 
     if session.is_finished() {
-        return finish_one_shot_session(session, redactor);
+        return finish_one_shot_session(session, redactor, guard, &request.tool_choice);
     }
 
+    if guard.is_some() {
+        return Err(StructuredResponseFailure::IncompleteTermination.into());
+    }
     let message = session.incomplete_message().to_string();
     Err(OneShotSamplingError::Sampling(
         redactor.error(SamplingError::Transport { message }),
@@ -562,11 +851,130 @@ async fn read_error_body_bounded(
     Ok(String::from_utf8_lossy(&collected).into_owned())
 }
 
+// The shared retry hint also handles request-body limits and context metadata.
+// A provider must report an actual model input overflow to justify a model fallback.
+fn named_context_overflow(status: Option<u16>, code: Option<&str>, message: Option<&str>) -> bool {
+    let code = code.unwrap_or_default().to_ascii_lowercase();
+    if matches!(
+        code.as_str(),
+        "context_length_exceeded" | "context_window_exceeded" | "model_context_window_exceeded"
+    ) {
+        return true;
+    }
+    let msg = message.unwrap_or_default().trim().to_ascii_lowercase();
+    let byte_limit = msg.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
+        matches!(
+            word,
+            "byte" | "bytes" | "kb" | "kib" | "mb" | "mib" | "gb" | "gib"
+        )
+    }) || msg.contains("request body")
+        || msg.contains("payload");
+    let size_rejection =
+        status == Some(413) || matches!(code.as_str(), "request_too_large" | "payload_too_large");
+    if !size_rejection
+        && !byte_limit
+        && (code == "prompt_too_long"
+            || matches!(
+                msg.trim_end_matches('.'),
+                "prompt too long" | "prompt is too long" | "prompt is too long for this model"
+            ))
+    {
+        return true;
+    }
+    let statement = msg.trim_end_matches(['.', '!']);
+    let limit_in_statement = statement
+        .strip_prefix("input exceeds the context window of ")
+        .or_else(|| statement.strip_prefix("prompt exceeds the context window of "))
+        .and_then(|quantity| {
+            quantity
+                .strip_suffix(" tokens")
+                .or_else(|| quantity.strip_suffix(" token"))
+        })
+        .and_then(parse_token_number);
+    if limit_in_statement.is_some() {
+        return true;
+    }
+    if !byte_limit
+        && [
+            "input exceeds the context window",
+            "prompt exceeds the context window",
+            "maximum context length exceeded",
+            "context window exceeded",
+        ]
+        .iter()
+        .any(|phrase| {
+            msg == *phrase
+                || msg
+                    .strip_prefix(phrase)
+                    .is_some_and(|suffix| suffix.starts_with([':', '.']))
+        })
+    {
+        return true;
+    }
+
+    // Compare counts with token units. A bare size error, or a statement
+    // advertising a maximum without the actual input size, supplies no evidence.
+    let prompt_comparison = msg
+        .strip_prefix("prompt too long:")
+        .or_else(|| msg.strip_prefix("prompt is too long:"))
+        .and_then(|counts| counts.split_once(" tokens > "));
+    if let Some((input, maximum)) = prompt_comparison {
+        let actual = parse_token_number(input.trim());
+        let mut fields = maximum.split_whitespace();
+        let limit = fields.next().and_then(parse_token_number);
+        if matches!(fields.next(), Some("maximum" | "max" | "tokens"))
+            && actual
+                .zip(limit)
+                .is_some_and(|(actual, limit)| actual > limit)
+        {
+            return true;
+        }
+    }
+    let token_count = |suffix: &str| -> Option<u64> {
+        let (count, unit) = suffix.trim_start().split_once(' ')?;
+        let unit = unit.split(|c: char| !c.is_ascii_alphabetic()).next()?;
+        matches!(unit, "token" | "tokens")
+            .then(|| parse_token_number(count))
+            .flatten()
+    };
+    let Some((_, comparison)) = msg.split_once("maximum context length is ") else {
+        return false;
+    };
+    let Some(limit) = token_count(comparison) else {
+        return false;
+    };
+    ["your messages resulted in ", "you requested "]
+        .iter()
+        .any(|marker| {
+            comparison
+                .split_once(marker)
+                .and_then(|(_, n)| token_count(n))
+                .is_some_and(|n| n > limit)
+        })
+}
+
+fn parse_token_number(word: &str) -> Option<u64> {
+    let mut groups = word.split(',');
+    let leading = groups.next()?;
+    if !leading.bytes().all(|c| c.is_ascii_digit()) || (word.contains(',') && leading.len() > 3) {
+        return None;
+    }
+    let mut number: u64 = leading.parse().ok()?;
+    for group in groups {
+        if group.len() != 3 || !group.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        number = number.checked_mul(1000)?.checked_add(group.parse().ok()?)?;
+    }
+    Some(number)
+}
+
 async fn build_http_error(
     response: reqwest::Response,
     status: u16,
     deadline: tokio::time::Instant,
     cancel: &CancellationToken,
+    named: bool,
 ) -> Result<SamplingError, OneShotSamplingError> {
     let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
     let retry_after = header_text(response.headers(), reqwest::header::RETRY_AFTER.as_str());
@@ -581,14 +989,42 @@ async fn build_http_error(
     )
     .await?;
     let normalized = normalize_provider_error(&body);
+    if named && classify_stream_payload("", normalized.code.as_deref()) == RetryClass::FatalAuth {
+        return Ok(SamplingError::Auth {
+            status,
+            message: "named tool request failed".into(),
+        });
+    }
+    if named
+        && (400..500).contains(&status)
+        && !matches!(status, 401 | 403)
+        && serde_json::from_str::<serde_json::Value>(&body)
+            .is_ok_and(|root| explicit_tool_rejection(root.get("error").unwrap_or(&root)))
+    {
+        return Err(StructuredResponseFailure::ExplicitUnsupported.into());
+    }
     let error_code = normalized.code;
     let hint_message = match normalized.message.as_deref() {
+        // Only a provider's error fields can establish context insufficiency for
+        // a forced tool. Gateways sometimes echo user input alongside the error.
+        message if named => message.unwrap_or_default().to_owned(),
         Some(message) if !message.is_empty() => format!("{message}\n{body}"),
         _ => body.clone(),
     };
-    let context_overflow = is_context_overflow_hint(&hint_message, error_code.as_deref());
-    let diagnostic =
-        diagnostic_provider_body(&body, normalized.message.as_deref(), error_code.as_deref());
+    let context_overflow = if named {
+        named_context_overflow(
+            Some(status),
+            error_code.as_deref(),
+            normalized.message.as_deref(),
+        )
+    } else {
+        is_context_overflow_hint(&hint_message, error_code.as_deref())
+    };
+    let diagnostic = if named {
+        "named tool request failed".to_owned()
+    } else {
+        diagnostic_provider_body(&body, normalized.message.as_deref(), error_code.as_deref())
+    };
     if matches!(status, 401 | 403) {
         return Ok(SamplingError::Auth {
             status,
@@ -603,7 +1039,13 @@ async fn build_http_error(
         retry_after.as_deref(),
         should_retry,
     );
-    let error = to_error(class, status, &diagnostic, error_code, should_retry);
+    let error = to_error(
+        class,
+        status,
+        &diagnostic,
+        if named { None } else { error_code },
+        should_retry,
+    );
     if context_overflow && !error.is_context_overflow_hint() {
         Ok(SamplingError::ContextOverflow(Box::new(error)))
     } else {
@@ -684,17 +1126,108 @@ fn reserve_sse_copy(
     })
 }
 
+fn apply_one_shot_event(
+    session: &mut StreamSession,
+    guard: &mut Option<StructuredResponseGuard<'_>>,
+    event: &ParsedSseEvent,
+    budget: Option<&Arc<ContentBudget>>,
+    redactor: &ErrorRedactor,
+) -> Result<(), OneShotSamplingError> {
+    if let Some(guard) = guard {
+        // A decoded tree is transient and bounded by the raw event size and serde's
+        // depth limit. Account conservatively for dense arrays of scalar values.
+        let _temporary = reserve_sse_copy(
+            budget,
+            event
+                .raw_data
+                .len()
+                .saturating_mul(std::mem::size_of::<serde_json::Value>()),
+        )?;
+        guard.observe(event)?;
+        if let StreamSession::Messages(messages) = session {
+            messages
+                .apply_named(event)
+                .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))?;
+            if messages.stop_reason == Some(protocol::StopReason::ModelContextWindowExceeded) {
+                return Err(SamplingError::ContextWindowExceeded.into());
+            }
+            return Ok(());
+        }
+    }
+    session
+        .apply(event)
+        .map(|_| ())
+        .map_err(|err| OneShotSamplingError::Sampling(redactor.error(err)))
+}
+
 fn finish_one_shot_session(
     session: StreamSession,
     redactor: &ErrorRedactor,
+    guard: Option<StructuredResponseGuard<'_>>,
+    tool_choice: &ToolChoice,
 ) -> Result<ConversationResponse, OneShotSamplingError> {
-    match finish_session(session) {
-        AttemptOutcome::Success(response) => Ok(response),
-        AttemptOutcome::Fatal(err) => Err(OneShotSamplingError::Sampling(redactor.error(err))),
-        AttemptOutcome::Retry { final_error, .. } => {
-            Err(OneShotSamplingError::Sampling(redactor.error(final_error)))
+    let mut stream_context = None;
+    if let Some(guard) = guard {
+        if let Some(fault) = session.fault() {
+            let provider = normalize_provider_error(&fault.body);
+            // Auth takes precedence even if a gateway also mentions a prompt size.
+            if classify_stream_payload("", provider.code.as_deref()) == RetryClass::FatalAuth {
+                return Err(SamplingError::Stream {
+                    message: "named tool request failed".into(),
+                    error_code: Some("authentication_error".into()),
+                    should_retry: Some(false),
+                }
+                .into());
+            }
+            stream_context = Some(named_context_overflow(
+                None,
+                provider.code.as_deref(),
+                provider.message.as_deref(),
+            ));
+        } else {
+            guard.finish()?;
         }
-        AttemptOutcome::Cancelled => Err(OneShotSamplingError::Cancelled),
+    }
+    match finish_session(session) {
+        AttemptOutcome::Success(response) => {
+            if let ToolChoice::Named(name) = tool_choice {
+                let mut calls = response.items.iter().flat_map(|item| match item {
+                    ConversationItem::Assistant(assistant) => assistant.tool_calls.as_slice(),
+                    _ => &[],
+                });
+                let valid_call = calls.next().is_some_and(|call| {
+                    call.name == *name
+                        && !call.id.is_empty()
+                        && call.arguments.trim_start().starts_with('{')
+                        && serde_json::from_str::<&serde_json::value::RawValue>(&call.arguments)
+                            .is_ok()
+                });
+                if !valid_call
+                    || calls.next().is_some()
+                    || response.items.iter().any(|item| match item {
+                        ConversationItem::Assistant(a) => !a.content.trim().is_empty(),
+                        ConversationItem::Reasoning(_) => false,
+                        _ => true,
+                    })
+                {
+                    return Err(StructuredResponseFailure::ContractViolation.into());
+                }
+            }
+            Ok(response)
+        }
+        AttemptOutcome::Fatal(error @ SamplingError::Stream { .. })
+        | AttemptOutcome::Retry {
+            final_error: error @ SamplingError::Stream { .. },
+            ..
+        } if stream_context.is_some() => {
+            let safe = named_sampling_error(error);
+            if stream_context == Some(true) {
+                Err(SamplingError::ContextOverflow(Box::new(safe)).into())
+            } else {
+                Err(safe.into())
+            }
+        }
+        outcome => Err(map_attempt_outcome_error(outcome, redactor)),
     }
 }
 

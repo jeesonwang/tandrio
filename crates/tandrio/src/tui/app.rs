@@ -36,13 +36,15 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Local;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+    MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -66,9 +68,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
     allocate_screen, layout_card, layout_permission_card, mention_row, outer_hpad, outer_vpad,
-    paint_overlay_scrollbar, permission_content_width, permission_title, render_card,
-    render_permission_card, scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest,
-    PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
+    paint_overlay_scrollbar, permission_content_width, render_card, render_permission_card,
+    scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
+    MAX_BODY_ROWS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 use super::file_mentions::{
@@ -277,6 +279,7 @@ pub struct TuiView {
     queued: Vec<QueuedPromptView>,
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
+    pub(crate) permission_frame_drawn: bool,
     subagents: Vec<tools::AgentSnapshot>,
     changes: tools::TurnDiffSnapshot,
     bound_changes_session: String,
@@ -385,9 +388,21 @@ impl TuiView {
             EnableMouseCapture,
             EnableBracketedPaste
         ) {
-            let _ = disable_raw_mode();
+            restore_terminal();
             return Err(err);
         }
+        if let Err(err) = execute!(
+            out,
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                    | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+            )
+        ) {
+            restore_terminal();
+            return Err(err);
+        }
+        KEYBOARD_FLAGS_PUSHED.store(true, Ordering::Release);
         install_panic_hook();
         let backend = CrosstermBackend::new(out);
         let terminal = match Terminal::new(backend) {
@@ -444,6 +459,7 @@ impl TuiView {
             queued: Vec::new(),
             editing_queue: None,
             permission: None,
+            permission_frame_drawn: false,
             subagents: Vec::new(),
             changes: empty_turn_diff(),
             bound_changes_session: String::new(),
@@ -740,7 +756,12 @@ impl Drop for TuiView {
     }
 }
 
+static KEYBOARD_FLAGS_PUSHED: AtomicBool = AtomicBool::new(false);
+
 fn restore_terminal() {
+    if KEYBOARD_FLAGS_PUSHED.swap(false, Ordering::AcqRel) {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = disable_raw_mode();
     let _ = execute!(
         stdout(),

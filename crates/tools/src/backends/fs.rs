@@ -122,6 +122,8 @@ pub struct BackendError {
     pub owner: Option<ExecutionOwner>,
     /// Set only when this backend observed cancel before it issued the write.
     proved_unstarted: bool,
+    /// A process-local dispatch check proved the command has not started.
+    shell_dispatch_recheck: bool,
     /// The message originated outside the process and must not enter tool or UI output.
     untrusted_detail: bool,
     /// This exact unknown operation was already registered by the backend.
@@ -189,6 +191,18 @@ impl BackendError {
         Self::plain(BackendErrorKind::Conflict, message)
     }
 
+    pub(crate) fn shell_dispatch_recheck() -> Self {
+        Self {
+            shell_dispatch_recheck: true,
+            ..Self::conflict("shell approval changed before dispatch")
+        }
+    }
+
+    /// Whether a local dispatch check rejected this command before it started.
+    pub fn is_shell_dispatch_recheck(&self) -> bool {
+        self.kind == BackendErrorKind::Conflict && self.shell_dispatch_recheck
+    }
+
     pub fn cancelled() -> Self {
         Self::plain(BackendErrorKind::Cancelled, "cancelled")
     }
@@ -201,6 +215,7 @@ impl BackendError {
             operation_id: None,
             owner: None,
             proved_unstarted: true,
+            shell_dispatch_recheck: false,
             untrusted_detail: false,
             quarantine_recorded: false,
         }
@@ -226,6 +241,7 @@ impl BackendError {
             operation_id: Some(operation_id.into()),
             owner: Some(owner),
             proved_unstarted: false,
+            shell_dispatch_recheck: false,
             untrusted_detail: false,
             quarantine_recorded: false,
         }
@@ -238,6 +254,7 @@ impl BackendError {
             operation_id: None,
             owner: None,
             proved_unstarted: false,
+            shell_dispatch_recheck: false,
             untrusted_detail: false,
             quarantine_recorded: false,
         }

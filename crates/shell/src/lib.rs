@@ -7,9 +7,10 @@ pub mod slash_commands;
 mod subagents;
 
 pub use aux_model::{
-    classify_approval, classify_difficulty, generate_session_title, ApprovalVerdict,
-    AuxCallOptions, AuxLlmClient, AuxLlmError, AuxModelRole, AuxModelRouter, ClassifierStage,
-    DifficultyLevel, MainRouteReader, PendingApprovalContext, SamplerAuxClient, SmallModelRoute,
+    classify_approval, classify_difficulty, generate_session_title, ApprovalRequestBudget,
+    ApprovalStage, ApprovalVerdict, AuxCallOptions, AuxLlmClient, AuxLlmError, AuxLlmFailure,
+    AuxModelRole, AuxModelRouter, AuxResponseContract, DifficultyLevel, MainRouteReader,
+    PendingApprovalContext, SamplerAuxClient, SmallModelRoute,
 };
 
 pub use extensions::{

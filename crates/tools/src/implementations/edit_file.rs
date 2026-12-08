@@ -522,6 +522,9 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            approved_shell_state: None,
+            approved_shell_environment: None,
+            shell_dispatch_check: None,
             home_dir: None,
         };
         let result = EditFileTool
@@ -601,6 +604,9 @@ mod tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            approved_shell_state: None,
+            approved_shell_environment: None,
+            shell_dispatch_check: None,
             home_dir: None,
         };
         let swap_target = target.clone();

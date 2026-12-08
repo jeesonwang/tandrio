@@ -26,6 +26,7 @@ pub const NATIVE_AUTHORITY: &str = "native";
 #[derive(Clone)]
 pub struct NativeFileBackend {
     workspace: WorkspaceIdentity,
+    shell_authorized_workspace: Option<WorkspaceIdentity>,
     read_guard: ReadPathGuard,
     write_guard: WritePathGuard,
     lock: FileOpLock,
@@ -62,6 +63,7 @@ impl NativeFileBackend {
         let write_guard = WritePathGuard::from_policy(&session, cwd);
         Self {
             workspace,
+            shell_authorized_workspace: None,
             read_guard,
             write_guard,
             lock,
@@ -69,6 +71,36 @@ impl NativeFileBackend {
             boundary,
             read_limits: None,
             pinned_roots: None,
+        }
+    }
+
+    /// Binds shell path proof to the host's separate authorized workspace. The
+    /// authorized roots must be a prefix of the runtime workspace in the same
+    /// namespace. File operations continue to use the original backend scope.
+    pub fn with_shell_authorized_workspace(mut self, workspace: WorkspaceIdentity) -> Self {
+        self.shell_authorized_workspace = Some(workspace);
+        self
+    }
+
+    // A host pathname walk cannot serve as evidence for pinned descriptors.
+    // The optional read scope narrows walks when the host declared two scopes.
+    pub(crate) fn shell_roots(
+        &self,
+        workspace: &WorkspaceIdentity,
+    ) -> Option<(&[PathBuf], Option<&[PathBuf]>)> {
+        if self.pinned_roots.is_some() {
+            return None;
+        }
+        match &self.shell_authorized_workspace {
+            Some(authorized)
+                if authorized == workspace
+                    && authorized.namespace() == self.workspace.namespace()
+                    && self.workspace.roots().starts_with(authorized.roots()) =>
+            {
+                Some((&self.boundary, Some(authorized.roots())))
+            }
+            None if &self.workspace == workspace => Some((&self.boundary, None)),
+            _ => None,
         }
     }
 

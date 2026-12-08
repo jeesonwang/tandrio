@@ -28,6 +28,7 @@ pub fn encode_messages_with_cache_control(
     max_completion_tokens: Option<u32>,
     allow_cache_control: bool,
 ) -> Result<Value, ProviderStateError> {
+    req.validate_tool_choice()?;
     let normalized = super::normalize_notices(&req.items)?;
     let items = normalized.as_ref();
     let tool_ids = MessagesToolIdMap::from_items(items);
@@ -162,10 +163,16 @@ pub fn encode_messages_with_cache_control(
                 "input_schema": t.parameters,
             }))
             .collect::<Vec<_>>());
-        if req.tool_choice == ToolChoice::None {
-            body["tool_choice"] = json!({"type": "none"});
-        } else if req.parallel_tool_calls == Some(false) {
-            body["tool_choice"] = json!({"type": "auto", "disable_parallel_tool_use": true});
+        match &req.tool_choice {
+            ToolChoice::None => body["tool_choice"] = json!({"type": "none"}),
+            ToolChoice::Named(name) => {
+                body["tool_choice"] =
+                    json!({"type": "tool", "name": name, "disable_parallel_tool_use": true});
+            }
+            ToolChoice::Auto if req.parallel_tool_calls == Some(false) => {
+                body["tool_choice"] = json!({"type": "auto", "disable_parallel_tool_use": true});
+            }
+            ToolChoice::Auto => {}
         }
     }
     match &req.reasoning {

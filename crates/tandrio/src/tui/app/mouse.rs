@@ -1,6 +1,16 @@
 use super::*;
 
 impl TuiView {
+    /// End a stale gesture without hitting the current frame or completing a selection.
+    pub(crate) fn cancel_pointer_capture(&mut self) {
+        self.rail_press = false;
+        self.cancel_rail_control_arm();
+        self.modal_pointer_capture = false;
+        self.header_toggle_arm = None;
+        self.pointer_dragged = false;
+        self.permission_press = None;
+    }
+
     pub(super) fn note_pointer(&mut self, column: u16, row: u16) {
         let point = Position::new(column, row);
         if self

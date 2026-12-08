@@ -7,14 +7,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use acp::{
-    ProtocolFlavor, ServerLimits, SessionFactory, SessionStorageLayout, ShellSessionFactory,
+    AcpResult, FactoryContext, ProtocolFlavor, RuntimeSession, ServerLimits, SessionBindings,
+    SessionFactory, SessionStart, SessionStorageLayout, ShellSessionFactory,
 };
-use protocol::{ConversationResponse, StopReason, ToolCall};
+use protocol::{ConversationResponse, ExecutionOwner, StopReason, ToolCall};
 use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedResponse};
 use serde_json::{json, Value};
 use shell::{PermissionMode, RouteSnapshot};
 use tokio::time::timeout;
-use tools::PermissionDecision;
+use tokio_util::sync::CancellationToken;
+use tools::{
+    DangerousShellKind, OnceApprovalBinding, OnceApprovalReason, OnceApprovalReply,
+    OnceApprovalRequest, PermissionDecision, PermissionPreview, PermissionRequirement,
+};
 
 mod common;
 
@@ -277,6 +282,117 @@ fn scope_wording(names: &[String]) -> String {
         "option names do not share one scope wording: {names:?}"
     );
     tails[0].to_string()
+}
+
+struct CaptureRuntime {
+    inner: ShellSessionFactory,
+    handle: Arc<Mutex<Option<Arc<shell::SessionHandle>>>>,
+}
+
+#[async_trait::async_trait]
+impl SessionFactory for CaptureRuntime {
+    fn storage(&self) -> Option<SessionStorageLayout> {
+        self.inner.storage()
+    }
+
+    async fn create(
+        &self,
+        start: SessionStart,
+        bindings: SessionBindings,
+    ) -> AcpResult<RuntimeSession> {
+        let runtime = self.inner.create(start, bindings).await?;
+        *self.handle.lock().unwrap() = Some(Arc::clone(&runtime.handle));
+        Ok(runtime)
+    }
+
+    async fn catalog(&self, context: &FactoryContext) -> AcpResult<Vec<RouteSnapshot>> {
+        self.inner.catalog(context).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_once_has_two_wire_choices_and_rejects_stale_replies_in_both_versions() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let home = tempfile::tempdir().unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let factory = CaptureRuntime {
+            inner: Scripts::new(Vec::new())
+                .factory(home.path())
+                .with_permission_mode(PermissionMode::Auto),
+            handle: Arc::clone(&captured),
+        };
+        let mut gateway = AcpTestRig::start_with_factory(
+            flavor,
+            ServerLimits::default(),
+            Arc::new(factory),
+            home,
+        )
+        .await;
+        assert!(gateway.initialize().await.get("result").is_some());
+        let session = gateway.open_session().await;
+        let handle = captured.lock().unwrap().take().unwrap();
+        let permission = handle.permission();
+        let owner = ExecutionOwner {
+            session_id: handle.session_id(),
+            executor_id: Some(handle.session_id()),
+            turn_id: Some("once-transport-test".into()),
+        };
+        let turn_cancel = CancellationToken::new();
+        permission.bind_turn(&owner, 1, &turn_cancel);
+
+        for (seen, option) in ["allow-always", "unknown", "allow-once", "allow-once"]
+            .into_iter()
+            .enumerate()
+        {
+            let call_id = format!("once-{seen}");
+            let binding = OnceApprovalBinding::new(owner.clone(), call_id.clone(), [250; 32]);
+            let mut preview = PermissionPreview::new(&call_id, "Confirm the pending Shell action");
+            preview.execution_owner = Some(owner.clone());
+            preview.requirement = PermissionRequirement::Once;
+            let request = OnceApprovalRequest {
+                tool_name: "bash".into(),
+                binding: binding.clone(),
+                preview,
+                reason: OnceApprovalReason::Dangerous(DangerousShellKind::GitDiscard),
+            };
+            let scoped = Arc::clone(&permission);
+            let pending = tokio::spawn(async move { scoped.request_once(&request).await });
+            let frame = wait_permission(&mut gateway, seen).await;
+            assert_eq!(frame["params"]["sessionId"], session);
+            let options = frame["params"]["options"].as_array().unwrap();
+            let ids: Vec<_> = options
+                .iter()
+                .map(|option| option["optionId"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, ["allow-once", "reject-once"]);
+            let kinds = option_kinds(&frame);
+            assert_eq!(kinds, ["allow_once", "reject_once"]);
+            let wire = frame_text(&frame);
+            assert!(!wire.contains("fingerprint"));
+            if seen == 3 {
+                permission.bind_turn(&owner, 2, &turn_cancel);
+            }
+            gateway
+                .reply(
+                    frame["id"].as_str().unwrap(),
+                    json!({"outcome": {"outcome": "selected", "optionId": option}}),
+                )
+                .await;
+            let reply = timeout(Duration::from_secs(5), pending)
+                .await
+                .expect("once reply must settle")
+                .unwrap();
+            match (seen, reply) {
+                (2, OnceApprovalReply::Confirmed(receipt)) => assert!(receipt.consume(&binding)),
+                (2, _) => panic!("live allow-once did not confirm"),
+                (_, OnceApprovalReply::Confirmed(_)) => {
+                    panic!("invalid choice or stale generation produced a receipt")
+                }
+                _ => {}
+            }
+        }
+        permission.clear_turn(&owner, 2);
+    }
 }
 
 struct LateReply {

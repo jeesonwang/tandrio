@@ -346,6 +346,15 @@ pub(crate) struct SessionRuntime {
 }
 
 impl SessionRuntime {
+    pub(crate) fn publish_presented_permission(&self, view: &dyn crate::ui::SessionView) {
+        let id = self
+            .active_ask
+            .as_ref()
+            .filter(|ask| !ask.reply.is_closed() && view.permission_presented())
+            .map(|ask| ask.prompt_id);
+        self.permission.set_presented_prompt(id);
+    }
+
     pub(crate) fn sync_status_from_live(&mut self) {
         let live = self
             .route_memory

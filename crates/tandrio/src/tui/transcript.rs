@@ -3653,6 +3653,7 @@ mod tests {
 
     fn permission_edit_preview() -> tools::PermissionPreview {
         tools::PermissionPreview {
+            requirement: Default::default(),
             source_agent_id: None,
             execution_owner: None,
             source_agent_path: None,
@@ -3772,6 +3773,7 @@ mod tests {
     fn structured_permission_preview_merges_by_call_id() {
         let mut t = TranscriptModel::default();
         let preview = tools::PermissionPreview {
+            requirement: Default::default(),
             source_agent_id: None,
             execution_owner: None,
             source_agent_path: None,
@@ -3823,6 +3825,7 @@ mod tests {
         t.set_permission_preview(
             "edit_file",
             &tools::PermissionPreview {
+                requirement: Default::default(),
                 source_agent_id: None,
                 execution_owner: None,
                 source_agent_path: None,
@@ -3897,6 +3900,7 @@ mod tests {
         t.set_permission_preview(
             "edit_file",
             &tools::PermissionPreview {
+                requirement: Default::default(),
                 source_agent_id: None,
                 execution_owner: None,
                 source_agent_path: None,
@@ -4341,6 +4345,7 @@ mod tests {
 
     fn bash_permission_preview(call_id: &str, summary: &str) -> tools::PermissionPreview {
         tools::PermissionPreview {
+            requirement: Default::default(),
             source_agent_id: None,
             execution_owner: None,
             source_agent_path: None,
@@ -6175,6 +6180,7 @@ mod tests {
         t.set_permission_preview(
             "docs / search",
             &tools::PermissionPreview {
+                requirement: Default::default(),
                 source_agent_id: None,
                 execution_owner: None,
                 source_agent_path: None,

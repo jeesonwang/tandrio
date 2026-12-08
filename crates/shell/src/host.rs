@@ -63,6 +63,8 @@ pub struct SessionInheritance {
     /// Each path still requires the applicable permission and backend checks.
     pub authorized_workspace: Option<WorkspaceIdentity>,
     pub backends: ToolBackends,
+    /// Concrete handle for the inherited execution files, if explicitly installed.
+    pub native_shell_files: Option<Arc<NativeFileBackend>>,
     pub budget: Option<Arc<protocol::ContentBudget>>,
     pub discovery: Option<Arc<dyn DiscoverySource>>,
     pub interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
@@ -143,6 +145,7 @@ pub struct WorkspaceWiring {
     workspace: Option<WorkspaceIdentity>,
     authorized_workspace: Option<WorkspaceIdentity>,
     backends: Option<ToolBackends>,
+    native_shell_files: Option<Arc<NativeFileBackend>>,
     storage: Option<chat::SessionStorageLayout>,
     interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
 }
@@ -158,6 +161,7 @@ impl Default for WorkspaceWiring {
             workspace: None,
             authorized_workspace: None,
             backends: None,
+            native_shell_files: None,
             storage: None,
             interaction: None,
         }
@@ -416,6 +420,13 @@ impl SessionWiring {
         self.workspace_config.authorized_workspace = Some(workspace.clone());
         self.workspace_config.workspace = Some(workspace);
         self.workspace_config.backends = Some(backends);
+        self.workspace_config.native_shell_files = None;
+        self
+    }
+
+    /// Supplies the concrete native handle from the installed execution file backend.
+    pub fn with_native_shell_files(mut self, files: Option<Arc<NativeFileBackend>>) -> Self {
+        self.workspace_config.native_shell_files = files;
         self
     }
 
@@ -879,6 +890,7 @@ fn build_prompt_and_bridge(
             .clone()
             .unwrap_or_else(|| workspace_mutations().lock_for(&files.authority()));
         ToolBridge::mvp_with(Some(files), commands, lock)
+            .with_native_shell_files(wiring.workspace_config.native_shell_files.clone())
     } else {
         let mut bridge = ToolBridge::mvp();
         if let Some(lock) = wiring.workspace_config.file_op_lock.clone() {
@@ -1835,6 +1847,11 @@ pub(crate) async fn build_child_bridge_overrides(
     };
     Ok(Some(subagent_fork::ChildBridgeOverrides {
         files: Some(Arc::clone(&inherited.backends.files)),
+        native_shell_files: if remote_workspace {
+            None
+        } else {
+            inherited.native_shell_files.clone()
+        },
         commands: Some(Arc::clone(&inherited.backends.commands)),
         remote_workspace,
         agents_text,
@@ -2206,7 +2223,7 @@ impl AgentHost {
                     "remote workspace requires bound backends".into(),
                 ));
             }
-            wiring = install_native(&workspace, wiring);
+            wiring = install_native(&workspace, &authorized_workspace, wiring);
         } else {
             wiring.workspace_config.workspace = Some(workspace.clone());
             if wiring.workspace_config.file_op_lock.is_none() {
@@ -2596,26 +2613,37 @@ fn install_disabled_providers(handle: &SessionHandle, wiring: &SessionWiring) {
     }
 }
 
-fn install_native(workspace: &WorkspaceIdentity, mut wiring: SessionWiring) -> SessionWiring {
+fn install_native(
+    workspace: &WorkspaceIdentity,
+    authorized_workspace: &WorkspaceIdentity,
+    mut wiring: SessionWiring,
+) -> SessionWiring {
     let lock = wiring
         .workspace_config
         .file_op_lock
         .clone()
         .unwrap_or_else(|| workspace_mutations().lock_for(&"native".into()));
-    let files = Arc::new(NativeFileBackend::new(
+    let files = NativeFileBackend::new(
         workspace.clone(),
         wiring.workspace_config.policy.clone(),
         lock.clone(),
-    ));
+    );
+    let files = Arc::new(if workspace == authorized_workspace {
+        files
+    } else {
+        files.with_shell_authorized_workspace(authorized_workspace.clone())
+    });
     wiring.workspace_config.file_op_lock = Some(lock);
-    wiring.with_backends(
-        workspace.clone(),
-        ToolBackends {
-            files: files.clone(),
-            commands: Arc::new(NativeCommandBackend::new()),
-            discovery_files: files,
-        },
-    )
+    wiring
+        .with_backends(
+            workspace.clone(),
+            ToolBackends {
+                files: files.clone(),
+                commands: Arc::new(NativeCommandBackend::new()),
+                discovery_files: files.clone(),
+            },
+        )
+        .with_native_shell_files(Some(files))
 }
 
 async fn prepare_agents(
@@ -2948,6 +2976,8 @@ mod tests {
         let gate = RootPromptCacheSwitch::default();
         let role = AuxModelRole::ApprovalClassify;
         let options = AuxCallOptions {
+            response_contract: crate::aux_model::AuxResponseContract::Text,
+            review_endpoint: None,
             role,
             temperature: None,
             thinking_level: None,
@@ -3733,7 +3763,7 @@ mod tests {
         let backends1 = ToolBackends {
             files: files1.clone(),
             commands: Arc::new(NativeCommandBackend::new()),
-            discovery_files: files1,
+            discovery_files: files1.clone(),
         };
         let files2 = Arc::new(NativeFileBackend::new(
             ws2.clone(),
@@ -3785,6 +3815,7 @@ mod tests {
             .with_active_route(route.clone())
             .with_persisted_routes(true)
             .with_backends(ws1.clone(), backends1.clone())
+            .with_native_shell_files(Some(files1))
             .with_policy(policy)
             .with_tool_scope(restricted_scope.clone())
             .with_can_background_bash(false)
@@ -3903,6 +3934,12 @@ mod tests {
                 .map(|r| r.route_name.as_str()),
             Some("secondary")
         );
+
+        let replaced_wiring = wiring.clone().with_backends(ws2.clone(), backends2.clone());
+        assert!(replaced_wiring
+            .workspace_config()
+            .native_shell_files
+            .is_none());
 
         wiring.workspace_config_mut().tool_scope = ToolScope::All;
         wiring.workspace_config_mut().workspace = Some(ws2.clone());
@@ -4440,6 +4477,19 @@ mod tests {
         .await
         .unwrap();
 
+        let root_bridge = root_handle.tool_bridge().unwrap();
+        let root_native = root_bridge.native_shell_files().unwrap();
+        let root_files: Arc<dyn FileBackend> = root_native.clone();
+        assert!(Arc::ptr_eq(&root_bridge.files().unwrap(), &root_files));
+        assert!(Arc::ptr_eq(
+            root_native,
+            root_handle
+                .inheritance()
+                .unwrap()
+                .native_shell_files
+                .as_ref()
+                .unwrap(),
+        ));
         assert_eq!(root_perm.setter_counts(), (1, 0, 0));
         assert_eq!(root_handle.repo_root(), Some(local_repo.as_path()));
         assert_eq!(
@@ -4531,8 +4581,9 @@ mod tests {
             backends: ToolBackends {
                 files: local_files.clone(),
                 commands: Arc::new(NativeCommandBackend::new()),
-                discovery_files: local_files,
+                discovery_files: local_files.clone(),
             },
+            native_shell_files: Some(local_files.clone()),
             budget: Some(Arc::clone(&local_child_budget)),
             discovery: None,
             interaction: None,
@@ -4568,6 +4619,10 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(Arc::ptr_eq(
+            loaded_local_child.bridge.native_shell_files().unwrap(),
+            &local_files,
+        ));
         let local_child_handle = finish_child_session(
             local_child_cfg,
             loaded_local_child,
@@ -4895,6 +4950,7 @@ mod tests {
             workspace: remote_ws.clone(),
             authorized_workspace: Some(remote_ws),
             backends: remote_backends.clone(),
+            native_shell_files: None,
             budget: Some(Arc::clone(&remote_child_budget)),
             discovery: None,
             interaction: None,

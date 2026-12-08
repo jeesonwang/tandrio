@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -324,8 +324,146 @@ pub fn memory_key(
     })
 }
 
+/// Only standard approval may create a reusable permission grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PermissionRequirement {
+    #[default]
+    Standard,
+    /// Ordinary approval of the exact accesses in the current call.
+    CallOnly,
+    /// Trusted one-time approval, returned as a bound receipt.
+    Once,
+}
+
+impl PermissionRequirement {
+    pub fn allows_reusable(self) -> bool {
+        self == Self::Standard
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct OnceApprovalBinding {
+    pub request_id: String,
+    pub owner: ExecutionOwner,
+    pub call_id: String,
+    pub execution_fingerprint: [u8; 32],
+}
+
+impl OnceApprovalBinding {
+    pub fn new(
+        owner: ExecutionOwner,
+        call_id: impl Into<String>,
+        execution_fingerprint: [u8; 32],
+    ) -> Self {
+        Self {
+            request_id: uuid::Uuid::now_v7().to_string(),
+            owner,
+            call_id: call_id.into(),
+            execution_fingerprint,
+        }
+    }
+}
+
+impl fmt::Debug for OnceApprovalBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OnceApprovalBinding")
+            .field("owner", &self.owner)
+            .field("call_id", &self.call_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum OnceApprovalReason {
+    Dangerous(crate::DangerousShellKind),
+    Unverifiable(crate::ShellAnalysisIssue),
+}
+
+impl OnceApprovalReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Dangerous(kind) => kind.message(),
+            Self::Unverifiable(issue) => issue.message(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OnceApprovalRequest {
+    pub tool_name: String,
+    pub binding: OnceApprovalBinding,
+    pub preview: PermissionPreview,
+    pub reason: OnceApprovalReason,
+}
+
+/// Escape controls and backslashes so every printable suffix survives and literal
+/// backslash sequences stay distinguishable from rendered control characters.
+fn visible_command_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() || ch == '\\' {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+impl OnceApprovalRequest {
+    /// Prepare the prompt only when it describes the bound call and execution owner.
+    pub fn host_preview(&self) -> Option<PermissionPreview> {
+        if self.binding.request_id.is_empty()
+            || self.binding.owner.session_id.is_empty()
+            || self
+                .binding
+                .owner
+                .turn_id
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+            || self.binding.call_id.is_empty()
+            || self.preview.call_id != self.binding.call_id
+            || self.preview.execution_owner.as_ref() != Some(&self.binding.owner)
+        {
+            return None;
+        }
+        let mut preview = self.preview.clone();
+        preview.summary = visible_command_text(&preview.summary);
+        if let Some(crate::ToolDisplayData::Execute(display)) = &mut preview.display {
+            display.command = visible_command_text(&display.command);
+        }
+        preview.requirement = PermissionRequirement::Once;
+        preview.classifier_reason = Some(self.reason.message().to_owned());
+        Some(preview)
+    }
+}
+
+#[derive(Debug)]
+pub enum OnceApprovalReply {
+    Confirmed(OnceApprovalReceipt),
+    Denied,
+    Cancelled,
+    Unavailable,
+}
+
+/// Non-reusable attestation of a trusted host response to one bound request.
+#[derive(Debug)]
+pub struct OnceApprovalReceipt(OnceApprovalBinding);
+
+impl OnceApprovalReceipt {
+    pub fn for_binding(binding: &OnceApprovalBinding) -> Self {
+        Self(binding.clone())
+    }
+
+    pub fn consume(self, expected: &OnceApprovalBinding) -> bool {
+        self.0 == *expected
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PermissionPreview {
+    pub requirement: PermissionRequirement,
     pub call_id: String,
     pub summary: String,
     pub display: Option<crate::ToolDisplayData>,
@@ -344,6 +482,7 @@ pub struct PermissionPreview {
 impl PermissionPreview {
     pub fn new(call_id: impl Into<String>, summary: impl Into<String>) -> Self {
         Self {
+            requirement: PermissionRequirement::Standard,
             call_id: call_id.into(),
             summary: summary.into(),
             display: None,
@@ -372,6 +511,13 @@ pub trait PermissionHandle: Send + Sync {
     ) -> PermissionDecision {
         self.request(name, &crate::preview::plain_text_preview(preview), grant)
             .await
+    }
+    async fn request_once(&self, _request: &OnceApprovalRequest) -> OnceApprovalReply {
+        OnceApprovalReply::Unavailable
+    }
+    /// One coherent observation of mode and transition generation, if supported.
+    fn mode_snapshot(&self) -> Option<(AtomicModeState, u64)> {
+        None
     }
     fn set_bypass(&self, on: bool);
     fn bypass(&self) -> bool;
@@ -404,7 +550,7 @@ pub trait PermissionHandle: Send + Sync {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomicModeState {
     Default = 0,
     AcceptEdits = 1,
@@ -415,7 +561,7 @@ pub enum AtomicModeState {
 /// Thread-safe mutually exclusive permission mode storage shared by
 /// permission handles across crates.
 pub struct PermissionModeFlags {
-    state: AtomicU8,
+    state: AtomicU64,
 }
 
 impl Default for PermissionModeFlags {
@@ -427,27 +573,50 @@ impl Default for PermissionModeFlags {
 impl PermissionModeFlags {
     pub fn new_default() -> Self {
         Self {
-            state: AtomicU8::new(AtomicModeState::Default as u8),
+            state: AtomicU64::new(AtomicModeState::Default as u64),
         }
     }
 
     pub fn new_bypass() -> Self {
         Self {
-            state: AtomicU8::new(AtomicModeState::Bypass as u8),
+            state: AtomicU64::new(AtomicModeState::Bypass as u64),
         }
     }
 
+    pub fn snapshot(&self) -> (AtomicModeState, u64) {
+        let word = self.state.load(Ordering::SeqCst);
+        let mode = match word & 3 {
+            1 => AtomicModeState::AcceptEdits,
+            2 => AtomicModeState::Auto,
+            3 => AtomicModeState::Bypass,
+            _ => AtomicModeState::Default,
+        };
+        (mode, word >> 2)
+    }
+
     pub fn set_mode_flag(&self, target: AtomicModeState, on: bool) {
-        if on {
-            self.state.store(target as u8, Ordering::SeqCst);
-        } else {
-            let _ = self.state.compare_exchange(
-                target as u8,
-                AtomicModeState::Default as u8,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-        }
+        // The low two bits identify the mode. Update it and the generation together.
+        let _ = self
+            .state
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
+                let current = word & 3;
+                let next = if on {
+                    target as u64
+                } else if current == target as u64 {
+                    AtomicModeState::Default as u64
+                } else {
+                    return None;
+                };
+                if current == next {
+                    return None;
+                }
+                Some(
+                    ((word & !3)
+                        .checked_add(4)
+                        .expect("permission mode generation exhausted"))
+                        | next,
+                )
+            });
     }
 
     pub fn set_bypass(&self, on: bool) {
@@ -455,7 +624,7 @@ impl PermissionModeFlags {
     }
 
     pub fn bypass(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == AtomicModeState::Bypass as u8
+        self.snapshot().0 == AtomicModeState::Bypass
     }
 
     pub fn set_accept_edits(&self, on: bool) {
@@ -463,7 +632,7 @@ impl PermissionModeFlags {
     }
 
     pub fn accept_edits(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == AtomicModeState::AcceptEdits as u8
+        self.snapshot().0 == AtomicModeState::AcceptEdits
     }
 
     pub fn set_auto_approve(&self, on: bool) {
@@ -471,7 +640,7 @@ impl PermissionModeFlags {
     }
 
     pub fn auto_approve(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == AtomicModeState::Auto as u8
+        self.snapshot().0 == AtomicModeState::Auto
     }
 
     pub fn apply_flags(&self, bypass: bool, accept_edits: bool, auto_approve: bool) {
@@ -484,7 +653,7 @@ impl PermissionModeFlags {
         } else {
             AtomicModeState::Default
         };
-        self.state.store(next as u8, Ordering::SeqCst);
+        self.set_mode_flag(next, true);
     }
 }
 
@@ -520,6 +689,10 @@ impl AtomicPermission {
 
 #[async_trait]
 impl PermissionHandle for AtomicPermission {
+    fn mode_snapshot(&self) -> Option<(AtomicModeState, u64)> {
+        Some(self.mode_state.snapshot())
+    }
+
     async fn request(
         &self,
         _name: &str,
@@ -603,6 +776,96 @@ mod preview_compatibility_tests {
     }
 
     #[tokio::test]
+    async fn permission_receipts_require_an_explicit_host_and_match_every_binding_field() {
+        let owner = ExecutionOwner {
+            session_id: "session".into(),
+            turn_id: Some("turn".into()),
+            executor_id: Some("executor".into()),
+        };
+        let binding = OnceApprovalBinding::new(owner.clone(), "call", [137; 32]);
+        let mut preview = PermissionPreview::new("call", "command");
+        preview.execution_owner = Some(owner.clone());
+        let request = OnceApprovalRequest {
+            tool_name: "bash".into(),
+            binding: binding.clone(),
+            preview,
+            reason: OnceApprovalReason::Unverifiable(crate::ShellAnalysisIssue::DynamicPath),
+        };
+        let legacy = LegacyPermission(Mutex::new(String::new()));
+        for host in [
+            &legacy as &dyn PermissionHandle,
+            &AtomicPermission::allow_all(),
+        ] {
+            assert!(matches!(
+                host.request_once(&request).await,
+                OnceApprovalReply::Unavailable
+            ));
+        }
+        assert!(legacy.0.lock().unwrap().is_empty());
+        assert!(OnceApprovalReceipt::for_binding(&binding).consume(&binding));
+        let fresh = OnceApprovalBinding::new(owner, "call", [137; 32]);
+        assert!(!OnceApprovalReceipt::for_binding(&binding).consume(&fresh));
+        for field in 0..5 {
+            let mut changed = binding.clone();
+            match field {
+                0 => changed.owner.session_id.push('2'),
+                1 => changed.owner.turn_id = None,
+                2 => changed.owner.executor_id = None,
+                3 => changed.call_id.push('2'),
+                _ => changed.execution_fingerprint[0] ^= 1,
+            }
+            assert!(!OnceApprovalReceipt::for_binding(&binding).consume(&changed));
+        }
+        assert!(!format!("{request:?}").contains("137, 137"));
+        assert!(!format!("{:?}", OnceApprovalReceipt::for_binding(&binding)).contains("137, 137"));
+    }
+
+    #[test]
+    fn once_permission_preview_preserves_printable_command_content_after_escape() {
+        let owner = ExecutionOwner {
+            session_id: "session".into(),
+            executor_id: None,
+            turn_id: Some("turn".into()),
+        };
+        let command = "echo \x1b]0;hidden title\x07; echo \\n\n\x1b]unterminated; echo suffix";
+        let mut preview = PermissionPreview::new("call", command);
+        preview.execution_owner = Some(owner.clone());
+        preview.display = Some(crate::ToolDisplayData::Execute(crate::ExecuteDisplay {
+            command: command.into(),
+            task_id: None,
+            terminal_id: None,
+        }));
+        let req = OnceApprovalRequest {
+            tool_name: "bash".into(),
+            binding: OnceApprovalBinding::new(owner, "call", [0; 32]),
+            preview,
+            reason: OnceApprovalReason::Unverifiable(crate::ShellAnalysisIssue::DynamicPath),
+        };
+        let shown = req.host_preview().unwrap();
+        let Some(crate::ToolDisplayData::Execute(ref exec)) = shown.display else {
+            panic!("missing command")
+        };
+        let expected =
+            r"echo \u{1b}]0;hidden title\u{7}; echo \\n\n\u{1b}]unterminated; echo suffix";
+        assert_eq!(shown.summary, expected);
+        assert_eq!(exec.command, expected);
+    }
+
+    #[test]
+    fn permission_mode_snapshot_detects_aba_but_ignores_repeated_setters() {
+        let flags = PermissionModeFlags::new_default();
+        flags.set_auto_approve(true);
+        let (mode, first) = flags.snapshot();
+        assert_eq!(mode, AtomicModeState::Auto);
+        flags.set_bypass(false);
+        flags.apply_flags(false, false, true);
+        assert_eq!(flags.snapshot(), (mode, first));
+        flags.apply_flags(true, false, false);
+        flags.set_auto_approve(true);
+        assert_eq!(flags.snapshot(), (mode, first + 2));
+    }
+
+    #[tokio::test]
     async fn legacy_permission_receives_command_and_edit_details() {
         let legacy = LegacyPermission(Mutex::new(String::new()));
         let command = format!(
@@ -610,6 +873,7 @@ mod preview_compatibility_tests {
             "x".repeat(crate::MAX_DISPLAY_BYTES + 1)
         );
         let preview = PermissionPreview {
+            requirement: Default::default(),
             source_agent_id: None,
             execution_owner: None,
             source_agent_path: None,
@@ -633,6 +897,7 @@ mod preview_compatibility_tests {
         );
 
         let preview = PermissionPreview {
+            requirement: Default::default(),
             source_agent_id: None,
             execution_owner: None,
             source_agent_path: None,

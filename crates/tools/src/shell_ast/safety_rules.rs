@@ -61,7 +61,7 @@ fn parse_sed_single_address(s: &str, start: usize) -> Option<usize> {
 
 /// Parses `\s*(?:(?:\d+|\$)(?:\s*,\s*(?:\d+|\$))?|\/(?:\\[\s\S]|[^/\\])*\/)?\s*`
 /// from `start`, returning the byte offset of the sed command character.
-fn parse_sed_address(script: &str, start: usize) -> usize {
+pub(super) fn parse_sed_address(script: &str, start: usize) -> usize {
     let mut pos = skip_whitespace(script, start);
     if let Some(after_first) = parse_sed_single_address(script, pos) {
         pos = after_first;
@@ -80,7 +80,7 @@ fn parse_sed_address(script: &str, start: usize) -> usize {
     skip_whitespace(script, pos)
 }
 
-fn scan_delimited_section(script: &str, start: usize, delimiter: char) -> Option<usize> {
+pub(super) fn scan_delimited_section(script: &str, start: usize, delimiter: char) -> Option<usize> {
     let mut escaped = false;
     for (rel_idx, ch) in script[start..].char_indices() {
         if escaped {
@@ -414,13 +414,13 @@ pub(crate) fn classify_sed_command_safety(args: &[String]) -> ShellCommandSafety
     }
 }
 
-struct SplitAwkResult<'a> {
-    statements: Vec<&'a str>,
+pub(super) struct SplitAwkResult<'a> {
+    pub(super) statements: Vec<&'a str>,
     ambiguous_slash: bool,
     unsupported_at: bool,
 }
 
-fn split_awk_statements(script: &str) -> SplitAwkResult<'_> {
+pub(super) fn split_awk_statements(script: &str) -> SplitAwkResult<'_> {
     let mut statements = Vec::new();
     let mut ambiguous_slash = false;
     let mut unsupported_at = false;

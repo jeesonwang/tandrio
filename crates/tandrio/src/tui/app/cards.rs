@@ -35,27 +35,19 @@ impl TuiView {
         let mut card_hovered = None;
         let mut card_is_permission = false;
         let mut card_scrollbar = None;
-        if self.permission.is_some() && screen.card.height > 0 {
+        if let Some(state) = self.permission.as_ref().filter(|_| screen.card.height > 0) {
             let perm_inner = permission_content_width(screen.card.width as usize);
-            let body_scroll = self
-                .permission
-                .as_ref()
-                .map(|state| {
-                    card_title = permission_title(screen.card.width).to_string();
-                    card_header_lines = vec![state.header_tool_line()];
-                    card_body_lines = permission_overlay::body_rows(state, perm_inner);
-                    card_selected = Some(state.selected);
-                    card_hovered = state.hovered;
-                    state.body_scroll
-                })
-                .unwrap_or(0);
+            card_header_lines = vec![state.header_tool_line()];
+            card_body_lines = permission_overlay::body_rows(state, perm_inner);
+            card_selected = Some(state.selected);
+            card_hovered = state.hovered;
             let layout = layout_permission_card(
                 screen.card,
                 2,
                 card_body_lines.len(),
-                PERMISSION_CHOICES.len() as u16,
-                body_scroll,
-                card_selected.unwrap_or(0),
+                state.option_count() as u16,
+                state.body_scroll,
+                state.selected,
             );
             if let Some(state) = self.permission.as_mut() {
                 let vis = layout.body.height as usize;

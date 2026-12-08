@@ -1,4 +1,5 @@
 pub mod approval;
+mod approval_response;
 pub mod difficulty;
 pub mod title;
 
@@ -7,12 +8,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use protocol::{
-    clamp_thinking_level, ApiBackend, ContentBudget, ConversationRequest, ConversationResponse,
-    ProviderScope, ReasoningRequest, RequestBuilder, Temperature, ThinkingLevel, UserItem,
+    clamp_thinking_level, ApiBackend, ContentBudget, ConversationRequest, ProviderScope,
+    ReasoningRequest, RequestBuilder, Temperature, ThinkingLevel, UserItem,
 };
 use sampler::{
-    shared_sampling_client, OneShotSampler, OneShotSamplingError, SamplingAccess,
-    SamplingAccessError, SamplingError, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+    shared_sampling_client, ContextHeadroomEvidence, OneShotCompletion, OneShotFailure,
+    OneShotSampler, OneShotSamplingError, SamplingAccess, SamplingAccessError,
+    SamplingEndpointIdentity, SamplingError, StructuredResponseFailure,
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -20,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 use crate::session::{sampler_config_from_route, RouteSnapshot};
 
 pub use approval::{
-    classify_approval, classify_approval_for_session, ApprovalVerdict, ClassifierStage,
-    PendingApprovalContext,
+    classify_approval, classify_approval_for_session, ApprovalRequestBudget, ApprovalStage,
+    ApprovalVerdict, PendingApprovalContext,
 };
 pub use difficulty::{classify_difficulty, DifficultyLevel};
 pub use title::generate_session_title;
@@ -44,13 +47,44 @@ pub enum SmallModelRoute {
     UnavailableInConnection { provider: String, model: String },
 }
 
+/// The response expected by this individual auxiliary request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxResponseContract {
+    Text,
+    Approval(ApprovalStage),
+}
+
 #[derive(Debug, Clone)]
 pub struct AuxCallOptions {
     pub role: AuxModelRole,
+    pub response_contract: AuxResponseContract,
+    /// Actual First destination; required on Review before sending any input.
+    pub review_endpoint: Option<SamplingEndpointIdentity>,
     pub temperature: Option<Temperature>,
     pub thinking_level: Option<ThinkingLevel>,
     pub max_output_tokens: u32,
     pub timeout: Duration,
+}
+
+impl AuxCallOptions {
+    // Resolve the actual destination lazily. Text, First and Main never need a comparison.
+    fn review_endpoint_failure(
+        &self,
+        resolve_actual: impl FnOnce() -> Option<SamplingEndpointIdentity>,
+    ) -> Option<AuxLlmFailure> {
+        if self.response_contract != AuxResponseContract::Approval(ApprovalStage::Review) {
+            return None;
+        }
+        let actual = resolve_actual();
+        if actual.is_some() && actual == self.review_endpoint {
+            return None;
+        }
+        Some(AuxLlmFailure {
+            error: AuxLlmError::ReviewEndpointChanged,
+            endpoint: actual,
+            context_headroom: ContextHeadroomEvidence::Unknown,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -59,12 +93,41 @@ pub enum AuxLlmError {
     Timeout,
     #[error("aux llm request exceeded context budget: {0}")]
     ContextExceeded(String),
+    #[error("approval review endpoint changed")]
+    ReviewEndpointChanged,
     #[error("aux llm request cancelled")]
     Cancelled,
     #[error("aux llm provider unauthorized or disabled: {0}")]
     UnauthorizedOrDisabled(String),
+    #[error("output limit of {available} tokens is below minimum {minimum}")]
+    OutputLimit { available: u32, minimum: u32 },
+    #[error("content budget exceeded: {bytes} bytes")]
+    ContentBudget { bytes: usize },
+    #[error("{failure}")]
+    StructuredResponse { failure: StructuredResponseFailure },
+    #[error(transparent)]
+    Sampling(SamplingError),
     #[error("aux llm request failed: {0}")]
     RequestFailed(String),
+}
+
+/// An auxiliary failure with evidence from the actual sampling attempt.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{error}")]
+pub struct AuxLlmFailure {
+    pub error: AuxLlmError,
+    pub endpoint: Option<SamplingEndpointIdentity>,
+    pub context_headroom: ContextHeadroomEvidence,
+}
+
+impl From<AuxLlmError> for AuxLlmFailure {
+    fn from(error: AuxLlmError) -> Self {
+        Self {
+            error,
+            endpoint: None,
+            context_headroom: ContextHeadroomEvidence::Unknown,
+        }
+    }
 }
 
 #[async_trait]
@@ -75,7 +138,7 @@ pub trait AuxLlmClient: Send + Sync {
         request: ConversationRequest,
         options: &AuxCallOptions,
         cancel: &CancellationToken,
-    ) -> Result<ConversationResponse, AuxLlmError>;
+    ) -> Result<OneShotCompletion, AuxLlmFailure>;
 }
 
 pub struct SamplerAuxClient {
@@ -145,9 +208,9 @@ impl AuxLlmClient for SamplerAuxClient {
         mut request: ConversationRequest,
         options: &AuxCallOptions,
         cancel: &CancellationToken,
-    ) -> Result<ConversationResponse, AuxLlmError> {
+    ) -> Result<OneShotCompletion, AuxLlmFailure> {
         if cancel.is_cancelled() {
-            return Err(AuxLlmError::Cancelled);
+            return Err(AuxLlmError::Cancelled.into());
         }
 
         let deadline = Instant::now() + options.timeout;
@@ -163,7 +226,8 @@ impl AuxLlmClient for SamplerAuxClient {
             if provider_id.is_empty() || model_id.is_empty() {
                 return Err(AuxLlmError::UnauthorizedOrDisabled(
                     "missing provider or model id for guarded aux sampling".into(),
-                ));
+                )
+                .into());
             }
             let scope = ProviderScope::new(route.endpoint.api_backend, provider_id, model_id);
             let sampler = Arc::clone(&self.sampler);
@@ -171,26 +235,39 @@ impl AuxLlmClient for SamplerAuxClient {
                 let begin_handle = tokio::task::spawn_blocking(move || sampler.begin_turn(&scope));
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Err(AuxLlmError::Cancelled),
+                    _ = cancel.cancelled() => return Err(AuxLlmError::Cancelled.into()),
                     res = tokio::time::timeout_at(deadline, begin_handle) => match res {
-                        Err(_elapsed) => return Err(AuxLlmError::Timeout),
+                        Err(_elapsed) => return Err(AuxLlmError::Timeout.into()),
                         Ok(Err(join_err)) => {
                             return Err(AuxLlmError::RequestFailed(format!(
                                 "aux sampling authorization failed: {join_err}"
-                            )));
+                            )).into());
                         }
-                        Ok(Ok(Err(access_err))) => return Err(map_access_error(access_err)),
+                        Ok(Ok(Err(access_err))) => return Err(map_access_error(access_err).into()),
                         Ok(Ok(Ok(permit))) => permit,
                     },
                 }
             };
 
+            let named = matches!(options.response_contract, AuxResponseContract::Approval(_))
+                || matches!(request.tool_choice, protocol::ToolChoice::Named(_));
+            let local_failure = |error| AuxLlmFailure {
+                error,
+                endpoint: if named {
+                    permit.sampling_endpoint_identity()
+                } else {
+                    None
+                },
+                context_headroom: ContextHeadroomEvidence::Unknown,
+            };
             if cancel.is_cancelled() {
-                return Err(AuxLlmError::Cancelled);
+                return Err(local_failure(AuxLlmError::Cancelled));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(AuxLlmError::Timeout);
+
+            if let Some(failure) =
+                options.review_endpoint_failure(|| permit.sampling_endpoint_identity())
+            {
+                return Err(failure);
             }
 
             stamp_aux_cache(
@@ -199,11 +276,33 @@ impl AuxLlmClient for SamplerAuxClient {
                 permit.prompt_cache_policy().enabled,
             );
             let mut builder = RequestBuilder::adopt(request, self.content_budget.as_ref())
-                .map_err(|err| AuxLlmError::RequestFailed(err.to_string()))?;
-            builder
-                .set_route(permit.replay_scope())
-                .map_err(|err| AuxLlmError::RequestFailed(err.to_string()))?;
+                .map_err(|err| {
+                    local_failure(AuxLlmError::ContentBudget {
+                        bytes: err.requested_bytes,
+                    })
+                })?;
+            builder.set_route(permit.replay_scope()).map_err(|err| {
+                local_failure(AuxLlmError::ContentBudget {
+                    bytes: err.requested_bytes,
+                })
+            })?;
+            if matches!(options.response_contract, AuxResponseContract::Approval(_)) {
+                builder
+                    .set_tool_choice(&protocol::ToolChoice::Named(
+                        approval_response::RESPONSE_TOOL.into(),
+                    ))
+                    .map_err(|err| {
+                        local_failure(AuxLlmError::ContentBudget {
+                            bytes: err.requested_bytes,
+                        })
+                    })?;
+                builder.set_parallel_tool_calls(Some(false));
+            }
             let payload = builder.freeze();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(local_failure(AuxLlmError::Timeout));
+            }
 
             self.sampler
                 .complete_once_with_permit(
@@ -218,12 +317,30 @@ impl AuxLlmClient for SamplerAuxClient {
         } else {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(AuxLlmError::Timeout);
+                return Err(AuxLlmError::Timeout.into());
             }
             let config = sampler_config_from_route(route, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT)
                 .map_err(AuxLlmError::RequestFailed)?;
             request.provider_scope = config.provider_scope.clone();
             request.model = config.model.clone();
+
+            if matches!(options.response_contract, AuxResponseContract::Approval(_)) {
+                request.tool_choice =
+                    protocol::ToolChoice::Named(approval_response::RESPONSE_TOOL.into());
+                request.parallel_tool_calls = Some(false);
+            }
+
+            if let Some(failure) = options.review_endpoint_failure(|| {
+                let url = sampler::endpoint_url(
+                    &config.base_url,
+                    config.api_backend.path(),
+                    &config.query_params,
+                )
+                .ok()?;
+                SamplingEndpointIdentity::from_url(&config, &url).ok()
+            }) {
+                return Err(failure);
+            }
 
             sampler::complete_once(
                 self.sampler.client(),
@@ -249,13 +366,14 @@ impl AuxLlmClient for UnavailableAuxClient {
         _request: ConversationRequest,
         _options: &AuxCallOptions,
         cancel: &CancellationToken,
-    ) -> Result<ConversationResponse, AuxLlmError> {
+    ) -> Result<OneShotCompletion, AuxLlmFailure> {
         if cancel.is_cancelled() {
-            return Err(AuxLlmError::Cancelled);
+            return Err(AuxLlmError::Cancelled.into());
         }
         Err(AuxLlmError::UnauthorizedOrDisabled(
             "aux model unavailable in idle or test context".into(),
-        ))
+        )
+        .into())
     }
 }
 
@@ -485,7 +603,7 @@ impl AuxModelRouter {
         items: Vec<protocol::ConversationItem>,
         options: &AuxCallOptions,
         cancel: &CancellationToken,
-    ) -> Result<(ConversationResponse, bool), AuxLlmError> {
+    ) -> Result<(OneShotCompletion, bool), AuxLlmFailure> {
         let (route, distinct) = self.resolve_route(role)?;
         let resp = self
             .complete_on_route(&route, items, options, cancel)
@@ -499,15 +617,16 @@ impl AuxModelRouter {
         items: Vec<protocol::ConversationItem>,
         options: &AuxCallOptions,
         cancel: &CancellationToken,
-    ) -> Result<ConversationResponse, AuxLlmError> {
+    ) -> Result<OneShotCompletion, AuxLlmFailure> {
         if cancel.is_cancelled() {
-            return Err(AuxLlmError::Cancelled);
+            return Err(AuxLlmError::Cancelled.into());
         }
         if self.is_provider_disabled(&route.route_name) {
             return Err(AuxLlmError::UnauthorizedOrDisabled(format!(
                 "provider {} is disabled in current connection",
                 route.route_name
-            )));
+            ))
+            .into());
         }
         // Bind the gate when this call starts. A classifier may have selected
         // its route earlier. Guarded calls take their policy from their permit.
@@ -520,7 +639,13 @@ impl AuxModelRouter {
             route
         };
         let scope = provider_scope_for_route(route);
-        let mut request = ConversationRequest::new(scope, items, Vec::new());
+        let tools = match options.response_contract {
+            AuxResponseContract::Text => Vec::new(),
+            AuxResponseContract::Approval(stage) => {
+                vec![approval_response::approval_response_tool(stage)]
+            }
+        };
+        let mut request = ConversationRequest::new(scope, items, tools);
         stamp_aux_cache(
             &mut request,
             route.endpoint.api_backend,
@@ -532,7 +657,9 @@ impl AuxModelRouter {
             &request.reasoning,
             ReasoningRequest::MessagesAdaptive { .. }
         ) || matches!(&request.reasoning, ReasoningRequest::Effort(e) if !e.eq_ignore_ascii_case("none"));
-        if reasoning_active && effective_options.max_output_tokens < MIN_REASONING_AUX_OUTPUT_TOKENS
+        if options.response_contract == AuxResponseContract::Text
+            && reasoning_active
+            && effective_options.max_output_tokens < MIN_REASONING_AUX_OUTPUT_TOKENS
         {
             let raised = if route.endpoint.max_completion_tokens > 0 {
                 MIN_REASONING_AUX_OUTPUT_TOKENS.min(route.endpoint.max_completion_tokens)
@@ -635,28 +762,44 @@ fn map_access_error(err: SamplingAccessError) -> AuxLlmError {
         | SamplingAccessError::ScopeMismatch => {
             AuxLlmError::UnauthorizedOrDisabled(err.to_string())
         }
-        SamplingAccessError::ContentBudgetExceeded => AuxLlmError::RequestFailed(err.to_string()),
+        SamplingAccessError::ContentBudgetExceeded => AuxLlmError::ContentBudget { bytes: 0 },
     }
 }
 
-fn map_one_shot_error(err: OneShotSamplingError) -> AuxLlmError {
-    match err {
+fn map_one_shot_error(failure: OneShotFailure) -> AuxLlmFailure {
+    let error = match failure.error {
         OneShotSamplingError::Timeout => AuxLlmError::Timeout,
         OneShotSamplingError::Cancelled => AuxLlmError::Cancelled,
-        OneShotSamplingError::Access(access_err) => map_access_error(access_err),
-        OneShotSamplingError::BudgetShortfall { .. } => {
-            AuxLlmError::ContextExceeded(err.to_string())
+        OneShotSamplingError::Access(access) => map_access_error(access),
+        error @ OneShotSamplingError::ContextHeadroom { .. } => {
+            AuxLlmError::ContextExceeded(error.to_string())
         }
-        OneShotSamplingError::Sampling(sampling_err) => match sampling_err {
-            SamplingError::Auth { .. } => {
-                AuxLlmError::UnauthorizedOrDisabled(sampling_err.to_string())
+        OneShotSamplingError::OutputLimit { available, minimum } => {
+            AuxLlmError::OutputLimit { available, minimum }
+        }
+        OneShotSamplingError::ContentBudget { bytes } => AuxLlmError::ContentBudget { bytes },
+        OneShotSamplingError::StructuredResponse { failure } => {
+            AuxLlmError::StructuredResponse { failure }
+        }
+        OneShotSamplingError::Sampling(error) => match error {
+            SamplingError::Auth { .. } => AuxLlmError::UnauthorizedOrDisabled(error.to_string()),
+            SamplingError::Stream { ref error_code, .. }
+                if failure.endpoint.is_some()
+                    && error_code.as_deref() == Some("authentication_error") =>
+            {
+                AuxLlmError::UnauthorizedOrDisabled(error.to_string())
             }
             SamplingError::Cancelled => AuxLlmError::Cancelled,
             overflow if overflow.is_context_overflow_hint() => {
                 AuxLlmError::ContextExceeded(overflow.to_string())
             }
-            other => AuxLlmError::RequestFailed(other.to_string()),
+            other => AuxLlmError::Sampling(other),
         },
+    };
+    AuxLlmFailure {
+        error,
+        endpoint: failure.endpoint,
+        context_headroom: failure.context_headroom,
     }
 }
 

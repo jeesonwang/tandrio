@@ -457,6 +457,7 @@ fn select_permission_body(v: &mut TuiView, start: u16, end: u16, row: u16) {
 
 fn edit_permission_preview(path: &str) -> tools::PermissionPreview {
     tools::PermissionPreview {
+        requirement: Default::default(),
         source_agent_id: None,
         execution_owner: None,
         source_agent_path: None,

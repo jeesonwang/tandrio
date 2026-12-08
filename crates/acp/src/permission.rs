@@ -13,7 +13,10 @@ use tools::permission::{
     access_range, approval_scope, memory_key, scope_wording, split_source, with_source,
     ApprovalScope, PermissionModeFlags,
 };
-use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
+use tools::{
+    OnceApprovalReceipt, OnceApprovalReply, OnceApprovalRequest, PermissionDecision,
+    PermissionGrant, PermissionHandle, PermissionPreview,
+};
 
 use crate::gateway::ClientPeer;
 use crate::protocol::ProtocolFlavor;
@@ -58,6 +61,200 @@ impl AcpPermission {
             memory: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
         }
+    }
+
+    async fn permission_session(
+        &self,
+        preview: &PermissionPreview,
+        root: &str,
+        once: bool,
+    ) -> Option<String> {
+        let projection = self.permit.subagents.lock().expect("subagents").clone();
+        if once {
+            if self.peer.connection_id() != self.connection {
+                return None;
+            }
+            let crate::gateway::DirectSessionBinding::Live(registered) =
+                self.peer.direct_session_binding(root)
+            else {
+                return None;
+            };
+            if !Arc::ptr_eq(&registered, &self.permit) {
+                return None;
+            }
+            self.permit.while_live(|| ())?;
+            let owner = preview.execution_owner.as_ref()?;
+            turn_key(owner)?;
+            if preview.source_agent_id.is_none() {
+                if owner.session_id != root
+                    || preview.source_session_id.is_some()
+                    || preview.source_agent_path.is_some()
+                {
+                    return None;
+                }
+            } else if projection.is_none() {
+                return None;
+            }
+        }
+        let routed = match projection {
+            Some(projection) => projection.permission_session(preview).await.ok()?,
+            None => root.to_owned(),
+        };
+        if once && preview.source_agent_id.is_none() && routed != root {
+            return None;
+        }
+        Some(routed)
+    }
+
+    async fn prompt(
+        &self,
+        name: &str,
+        preview: &PermissionPreview,
+        grant: Option<PermissionGrant>,
+        once: bool,
+    ) -> PermissionDecision {
+        let resource_session = self.permit.id();
+        let Some(session_id) = self
+            .permission_session(preview, &resource_session, once)
+            .await
+        else {
+            return PermissionDecision::Deny;
+        };
+        if session_id.is_empty() || self.shutdown.is_cancelled() {
+            return PermissionDecision::Deny;
+        }
+        let scope = grant
+            .as_ref()
+            .filter(|_| preview.requirement.allows_reusable())
+            .and_then(|grant| self.scope_for(name, preview, grant));
+        let proved = scope.as_ref().is_some_and(|scope| self.proved(scope));
+        let wording = self.wording(name, grant.as_ref());
+        let call_id = wire_call_id(name, preview);
+        let params = match self.flavor {
+            ProtocolFlavor::V2 => v2_params(
+                &self.cwd,
+                name,
+                &session_id,
+                &wording,
+                preview,
+                &call_id,
+                proved,
+            ),
+            ProtocolFlavor::V1 => v1_params(
+                &self.cwd,
+                name,
+                &session_id,
+                &wording,
+                preview,
+                &call_id,
+                proved,
+            ),
+        };
+        let params = match params {
+            Some(params) => params,
+            None => return PermissionDecision::Deny,
+        };
+        let tracked = preview
+            .execution_owner
+            .as_ref()
+            .and_then(|owner| self.live(owner));
+        if preview
+            .execution_owner
+            .as_ref()
+            .and_then(turn_key)
+            .is_some()
+            && tracked.is_none()
+        {
+            return PermissionDecision::Deny;
+        }
+        let generation = tracked.as_ref().map(|(generation, _)| *generation);
+        let turn_cancel = tracked.as_ref().map(|(_, cancel)| cancel.clone());
+        let rpc_cancel = turn_cancel
+            .clone()
+            .map(|token| token.child_token())
+            .unwrap_or_default();
+        let mut cancel_on_drop = CancelOnDrop(Some(rpc_cancel.clone()));
+        let owner = ResourceOwner::new(self.connection, resource_session.clone());
+        let request = self.peer.request(
+            ClientMethod::RequestPermission,
+            params,
+            owner,
+            rpc_cancel.clone(),
+        );
+        tokio::pin!(request);
+        let result = if let Some(turn_cancel) = turn_cancel {
+            tokio::select! {
+                biased;
+                _ = turn_cancel.cancelled() => {
+                    rpc_cancel.cancel();
+                    return PermissionDecision::Cancelled;
+                }
+                _ = self.shutdown.cancelled() => {
+                    rpc_cancel.cancel();
+                    return PermissionDecision::Cancelled;
+                }
+                result = &mut request => result,
+            }
+        } else {
+            request.await
+        };
+        cancel_on_drop.0.take();
+        let Ok(value) = result else {
+            return if rpc_cancel.is_cancelled() || self.shutdown.is_cancelled() {
+                PermissionDecision::Cancelled
+            } else {
+                PermissionDecision::Deny
+            };
+        };
+        if once
+            && (self.permit.id() != resource_session
+                || self
+                    .permission_session(preview, &resource_session, true)
+                    .await
+                    .as_ref()
+                    != Some(&session_id))
+        {
+            return PermissionDecision::Deny;
+        }
+        if preview
+            .execution_owner
+            .as_ref()
+            .and_then(turn_key)
+            .is_some()
+        {
+            let live = preview.execution_owner.as_ref().and_then(|owner| {
+                let key = turn_key(owner)?;
+                self.turns
+                    .lock()
+                    .expect("permission turns")
+                    .get(&key)
+                    .cloned()
+            });
+            if !reply_is_current(
+                self.connection,
+                self.shutdown.is_cancelled(),
+                preview.execution_owner.as_ref(),
+                generation,
+                live.as_ref(),
+            ) {
+                return PermissionDecision::Deny;
+            }
+        }
+        let decision = decision_from_reply(&value, proved);
+        if proved {
+            if let Some(scope) = scope {
+                let option = value
+                    .pointer("/outcome/optionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(remembered) = remember_option(option) {
+                    if remembered == decision {
+                        self.remember_decision(&scope, remembered);
+                    }
+                }
+            }
+        }
+        decision
     }
 
     fn scope_for(
@@ -201,6 +398,7 @@ impl PermissionHandle for AcpPermission {
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
         let preview = PermissionPreview {
+            requirement: Default::default(),
             call_id: String::new(),
             summary: summary.to_string(),
             display: None,
@@ -219,140 +417,27 @@ impl PermissionHandle for AcpPermission {
         preview: &PermissionPreview,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
-        let resource_session = self.permit.id();
-        let projection = self.permit.subagents.lock().expect("subagents").clone();
-        let session_id = if let Some(projection) = projection {
-            match projection.permission_session(preview).await {
-                Ok(id) => id,
-                Err(_) => return PermissionDecision::Deny,
+        self.prompt(name, preview, grant, false).await
+    }
+
+    async fn request_once(&self, request: &OnceApprovalRequest) -> OnceApprovalReply {
+        let Some(preview) = request.host_preview() else {
+            return OnceApprovalReply::Denied;
+        };
+        // With no grant the RPC offers only the two one-shot options and never consults memory.
+        match self.prompt(&request.tool_name, &preview, None, true).await {
+            PermissionDecision::Allow => {
+                OnceApprovalReply::Confirmed(OnceApprovalReceipt::for_binding(&request.binding))
             }
-        } else {
-            resource_session.clone()
-        };
-        if session_id.is_empty() || self.shutdown.is_cancelled() {
-            return PermissionDecision::Deny;
-        }
-        let scope = grant
-            .as_ref()
-            .and_then(|grant| self.scope_for(name, preview, grant));
-        let proved = scope.as_ref().is_some_and(|scope| self.proved(scope));
-        let wording = self.wording(name, grant.as_ref());
-        let call_id = wire_call_id(name, preview);
-        let params = match self.flavor {
-            ProtocolFlavor::V2 => v2_params(
-                &self.cwd,
-                name,
-                &session_id,
-                &wording,
-                preview,
-                &call_id,
-                proved,
-            ),
-            ProtocolFlavor::V1 => v1_params(
-                &self.cwd,
-                name,
-                &session_id,
-                &wording,
-                preview,
-                &call_id,
-                proved,
-            ),
-        };
-        let params = match params {
-            Some(params) => params,
-            None => return PermissionDecision::Deny,
-        };
-        let tracked = preview
-            .execution_owner
-            .as_ref()
-            .and_then(|owner| self.live(owner));
-        if preview
-            .execution_owner
-            .as_ref()
-            .and_then(turn_key)
-            .is_some()
-            && tracked.is_none()
-        {
-            return PermissionDecision::Deny;
-        }
-        let generation = tracked.as_ref().map(|(generation, _)| *generation);
-        let turn_cancel = tracked.as_ref().map(|(_, cancel)| cancel.clone());
-        let rpc_cancel = turn_cancel
-            .clone()
-            .map(|token| token.child_token())
-            .unwrap_or_default();
-        let mut cancel_on_drop = CancelOnDrop(Some(rpc_cancel.clone()));
-        let owner = ResourceOwner::new(self.connection, resource_session);
-        let request = self.peer.request(
-            ClientMethod::RequestPermission,
-            params,
-            owner,
-            rpc_cancel.clone(),
-        );
-        tokio::pin!(request);
-        let result = if let Some(turn_cancel) = turn_cancel {
-            tokio::select! {
-                biased;
-                _ = turn_cancel.cancelled() => {
-                    rpc_cancel.cancel();
-                    return PermissionDecision::Cancelled;
-                }
-                _ = self.shutdown.cancelled() => {
-                    rpc_cancel.cancel();
-                    return PermissionDecision::Cancelled;
-                }
-                result = &mut request => result,
-            }
-        } else {
-            request.await
-        };
-        cancel_on_drop.0.take();
-        let Ok(value) = result else {
-            return if rpc_cancel.is_cancelled() || self.shutdown.is_cancelled() {
-                PermissionDecision::Cancelled
-            } else {
-                PermissionDecision::Deny
-            };
-        };
-        if preview
-            .execution_owner
-            .as_ref()
-            .and_then(turn_key)
-            .is_some()
-        {
-            let live = preview.execution_owner.as_ref().and_then(|owner| {
-                let key = turn_key(owner)?;
-                self.turns
-                    .lock()
-                    .expect("permission turns")
-                    .get(&key)
-                    .cloned()
-            });
-            if !reply_is_current(
-                self.connection,
-                self.shutdown.is_cancelled(),
-                preview.execution_owner.as_ref(),
-                generation,
-                live.as_ref(),
-            ) {
-                return PermissionDecision::Deny;
+            PermissionDecision::Cancelled => OnceApprovalReply::Cancelled,
+            PermissionDecision::Deny | PermissionDecision::AllowSession => {
+                OnceApprovalReply::Denied
             }
         }
-        let decision = decision_from_reply(&value, proved);
-        if proved {
-            if let Some(scope) = scope {
-                let option = value
-                    .pointer("/outcome/optionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if let Some(remembered) = remember_option(option) {
-                    if remembered == decision {
-                        self.remember_decision(&scope, remembered);
-                    }
-                }
-            }
-        }
-        decision
+    }
+
+    fn mode_snapshot(&self) -> Option<(tools::permission::AtomicModeState, u64)> {
+        Some(self.mode_state.snapshot())
     }
 
     fn set_bypass(&self, on: bool) {

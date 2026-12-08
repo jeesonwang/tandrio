@@ -2,7 +2,9 @@ use super::*;
 
 impl TuiView {
     pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
-        if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release) {
+        if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release ||
+            (key.kind == KeyEventKind::Repeat && self.permission.is_some()))
+        {
             return None;
         }
         if let Event::Mouse(MouseEvent {

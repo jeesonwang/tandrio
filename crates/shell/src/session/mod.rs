@@ -29,6 +29,7 @@ pub mod rewind_state;
 mod route_bind;
 #[cfg(test)]
 mod route_tests;
+mod shell_approval;
 mod spawn;
 mod stationarity;
 mod steer;

@@ -276,14 +276,16 @@ impl TuiView {
     }
 
     fn context_action_hints(&self, slash_open: bool, mention_open: bool) -> Option<ActionHints> {
-        let hints = if self.permission.is_some() {
-            if permission_overlay::context_visible(self) {
+        let hints = if let Some(state) = &self.permission {
+            if !permission_overlay::context_visible(self) {
+                ActionHints::single("n/Esc cancel")
+            } else if !state.requirement.allows_reusable() {
+                ActionHints::new("y allow once · n/Esc reject", "y once · Esc")
+            } else {
                 ActionHints::new(
                     "y allow once · a allow for session · w always allow · n/Esc cancel",
                     "y allow · Esc",
                 )
-            } else {
-                ActionHints::single("n/Esc cancel")
             }
         } else if self.overlays.delete.is_some() {
             ActionHints::new("y delete · n/Esc cancel", "y delete · Esc")

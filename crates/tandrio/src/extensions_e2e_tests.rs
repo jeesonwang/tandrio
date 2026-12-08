@@ -296,6 +296,7 @@ fn identities(model: &TranscriptModel) -> Vec<String> {
 }
 
 struct LiveUi {
+    permission: Arc<InteractivePermission>,
     session_path: PathBuf,
     input_tx: mpsc::UnboundedSender<InputEvent>,
     ui: tokio::task::JoinHandle<i32>,
@@ -338,11 +339,12 @@ async fn spawn_live_ui(scripts: Vec<ScriptedResponse>, with_mcp: bool, with_skil
     let permission_ask = view.permission_ask.clone();
     let systems = view.systems.clone();
     let turn_ended = view.turn_ended.clone();
+    let ui_permission = permission.clone();
     let ui = tokio::spawn(async move {
         run_session_loop_with_factory(
             handle,
             events,
-            permission,
+            ui_permission,
             asks_rx,
             input_rx,
             None,
@@ -355,6 +357,7 @@ async fn spawn_live_ui(scripts: Vec<ScriptedResponse>, with_mcp: bool, with_skil
         .await
     });
     LiveUi {
+        permission,
         session_path,
         input_tx,
         ui,
@@ -431,7 +434,8 @@ async fn model_load_skill_then_mcp_allow_matches_replay() {
         name.contains("docs") || name.contains("echo"),
         "MCP ask should identify the tool, got {name}"
     );
-    ui.input_tx.send(InputEvent::Line("y".into())).unwrap();
+    wait_until(|| ui.permission.presented_prompt().is_some()).await;
+    ui.input_tx.send(ui.permission.capture_line("y")).unwrap();
     wait_turns(&ui.turn_ended, 1).await;
 
     let live = {
@@ -482,7 +486,8 @@ async fn model_load_skill_then_mcp_deny_matches_replay() {
         .unwrap();
     let (name, _) = wait_permission(&ui.permission_ask).await;
     assert!(name.contains("docs") || name.contains("echo"), "{name}");
-    ui.input_tx.send(InputEvent::Line("n".into())).unwrap();
+    wait_until(|| ui.permission.presented_prompt().is_some()).await;
+    ui.input_tx.send(ui.permission.capture_line("n")).unwrap();
     wait_turns(&ui.turn_ended, 1).await;
 
     let live = {

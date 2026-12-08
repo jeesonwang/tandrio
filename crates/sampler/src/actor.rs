@@ -18,7 +18,7 @@ use crate::access::{GuardedAccess, PermitSnapshot};
 use crate::budget::{minimum_output_tokens, resolve_output_budget, RequestTokenEstimate};
 use crate::client::{
     apply_auth, apply_headers, blocked_redirect_error, endpoint_url, execute_tracked,
-    untracked_redirect_client_message, RedirectOutcome, SamplingHttpClient,
+    untracked_redirect_client_message, RedirectOutcome, RedirectScope, SamplingHttpClient,
 };
 use crate::config::{derive_provider_scope, SamplerConfig};
 use crate::events::{is_context_overflow_hint, SamplingError, SamplingEvent};
@@ -1269,7 +1269,7 @@ async fn send_encoded(
         }
         let (response, redirect) = tokio::select! {
             _ = cancel.cancelled() => return Err(AttemptOutcome::Cancelled),
-            res = execute_tracked(client, http, same_origin_only) => match res {
+            res = execute_tracked(client, http, RedirectScope::for_request(same_origin_only)) => match res {
                 Ok(r) => r,
                 Err(e) => {
                     let message = e.to_string();
@@ -1446,6 +1446,9 @@ fn outcome_for_stream_fault(fault: &StreamFault, saw_output: bool) -> AttemptOut
 
 pub(crate) fn map_sse_error(error: SseParseError) -> SamplingError {
     match error {
+        SseParseError::InvalidUtf8 => SamplingError::Transport {
+            message: error.to_string(),
+        },
         SseParseError::EventTooLarge { bytes, limit } => {
             tracing::warn!(bytes, limit, "sse event too large");
             SamplingError::Protocol {

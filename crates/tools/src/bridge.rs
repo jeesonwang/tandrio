@@ -10,7 +10,7 @@ use ignore::gitignore::Gitignore;
 use crate::agents_md::AgentsMdTracker;
 use skills::SkillCatalog;
 
-use crate::backends::{CommandBackend, FileBackend, NativeCommandBackend};
+use crate::backends::{CommandBackend, FileBackend, NativeCommandBackend, NativeFileBackend};
 use crate::deferred::{ReviewedDeclarations, ToolsConfig};
 use crate::dispatch::ToolAdapter;
 use crate::file_op_lock::FileOpLock;
@@ -523,6 +523,7 @@ pub struct ToolBridge {
     file_reads: FileReadState,
     file_read_initialization: tokio::sync::Mutex<FileReadInitialization>,
     files: Option<Arc<dyn FileBackend>>,
+    native_shell_files: Option<Arc<NativeFileBackend>>,
     commands: Arc<dyn CommandBackend>,
     interaction: Arc<Mutex<Option<Arc<dyn InteractionHandle>>>>,
     agents: Option<Arc<dyn AgentControl>>,
@@ -543,6 +544,7 @@ impl ToolBridge {
             file_reads: FileReadState::default(),
             file_read_initialization: tokio::sync::Mutex::new(FileReadInitialization::Ready),
             files: None,
+            native_shell_files: None,
             commands: Arc::new(NativeCommandBackend::new()),
             interaction: Arc::new(Mutex::new(None)),
             agents: None,
@@ -569,6 +571,22 @@ impl ToolBridge {
 
     pub fn files(&self) -> Option<Arc<dyn FileBackend>> {
         self.files.clone()
+    }
+
+    /// Returns the concrete native handle for the selected file backend, when available.
+    pub fn native_shell_files(&self) -> Option<&Arc<NativeFileBackend>> {
+        self.native_shell_files.as_ref()
+    }
+
+    /// Retains a concrete handle only if it is the same allocation as the selected backend.
+    pub fn with_native_shell_files(mut self, native: Option<Arc<NativeFileBackend>>) -> Self {
+        self.native_shell_files = native.filter(|native| {
+            let erased: Arc<dyn FileBackend> = native.clone();
+            self.files
+                .as_ref()
+                .is_some_and(|files| Arc::ptr_eq(files, &erased))
+        });
+        self
     }
 
     pub fn commands(&self) -> Arc<dyn CommandBackend> {

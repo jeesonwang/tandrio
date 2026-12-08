@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::client::{
     apply_auth, apply_headers, endpoint_url, execute_tracked, same_origin, RedirectOutcome,
-    SamplingHttpClient,
+    RedirectScope, SamplingHttpClient,
 };
 use crate::config::SamplerConfig;
 use crate::headers::{resolve_request_headers, HeaderValues};
@@ -123,7 +123,9 @@ async fn fetch_model_capabilities(
             return None;
         }
     };
-    let Ok((response, redirect)) = execute_tracked(client, http, same_origin_only).await else {
+    let Ok((response, redirect)) =
+        execute_tracked(client, http, RedirectScope::for_request(same_origin_only)).await
+    else {
         return None;
     };
     if redirect == RedirectOutcome::Blocked {

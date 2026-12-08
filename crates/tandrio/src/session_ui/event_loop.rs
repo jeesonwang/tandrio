@@ -1,10 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
 use sampler::SamplerConfig;
 use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
 use tokio::sync::mpsc;
@@ -87,6 +89,8 @@ fn maybe_clear_idle_cancelling(rt: &SessionRuntime, view: &mut dyn SessionView) 
     }
 }
 
+/// Runs a session with a caller-provided input channel. Capture permission answers
+/// with [`InteractivePermission::capture_line`] before sending them on the channel.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_loop(
     handle: SessionHandle,
@@ -147,7 +151,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     permission: Arc<InteractivePermission>,
     asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     input_rx: mpsc::UnboundedReceiver<InputEvent>,
-    term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
+    term_rx: Option<mpsc::UnboundedReceiver<CapturedTerminalEvent>>,
     first_prompt: Option<String>,
     sampler: SamplerConfig,
     wiring: SessionWiring,
@@ -184,17 +188,148 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     .await
 }
 
-pub(crate) fn spawn_crossterm_events() -> mpsc::UnboundedReceiver<crossterm::event::Event> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let mut stream = crossterm::event::EventStream::new();
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(ev) => {
-                    if tx.send(ev).is_err() {
-                        break;
+pub(crate) struct CapturedTerminalEvent {
+    pub(crate) event: Event,
+    pub(crate) prompt_id: Option<uuid::Uuid>,
+    blocked_prompt: Option<uuid::Uuid>,
+}
+
+#[derive(Default)]
+pub(crate) struct TerminalEventCapture {
+    keys: HashMap<KeyCode, uuid::Uuid>,
+    blocked: Option<(uuid::Uuid, KeyCode)>,
+}
+
+impl TerminalEventCapture {
+    pub(crate) fn capture(
+        &mut self,
+        event: Event,
+        mut prompt_id: Option<uuid::Uuid>,
+    ) -> CapturedTerminalEvent {
+        let mut blocked_prompt = None;
+        if let Event::Key(key) = &event {
+            let code = match key.code {
+                KeyCode::Char(ch) if ch.is_ascii() => KeyCode::Char(ch.to_ascii_lowercase()),
+                // Permission shortcuts are ASCII. Avoid retaining arbitrary composer text.
+                KeyCode::Char(_) => {
+                    return CapturedTerminalEvent {
+                        event,
+                        prompt_id,
+                        blocked_prompt,
+                    };
+                }
+                code => code,
+            };
+            match key.kind {
+                KeyEventKind::Press if code == KeyCode::Tab && key.modifiers.is_empty() => {
+                    // Legacy terminals cannot distinguish a fresh press from a held
+                    // shortcut. Tab can re-enable the blocked key for this card.
+                    if let Some((blocked_prompt, blocked_key)) = self.blocked {
+                        if prompt_id == Some(blocked_prompt) {
+                            self.keys.remove(&blocked_key);
+                            self.blocked = None;
+                        }
                     }
                 }
+                KeyEventKind::Press => {
+                    // Legacy terminals can report a held key as Press. Keep a key's
+                    // first permission prompt until release. Composer input leaves
+                    // the permission bindings alone.
+                    if let Some(current) = prompt_id {
+                        let bound = *self.keys.entry(code).or_insert(current);
+                        if current != bound {
+                            self.blocked = Some((current, code));
+                            blocked_prompt = Some(current);
+                        }
+                        prompt_id = Some(bound);
+                    }
+                }
+                KeyEventKind::Repeat => {
+                    prompt_id = self.keys.get(&code).copied();
+                }
+                KeyEventKind::Release => {
+                    prompt_id = self.keys.remove(&code);
+                    if self.blocked.is_some_and(|(_, blocked)| blocked == code) {
+                        self.blocked = None;
+                    }
+                }
+            }
+        }
+        CapturedTerminalEvent {
+            event,
+            prompt_id,
+            blocked_prompt,
+        }
+    }
+}
+
+impl CapturedTerminalEvent {
+    pub(crate) fn route<V: SessionView + TerminalEvents>(
+        self,
+        rt: &SessionRuntime,
+        view: &mut V,
+    ) -> Option<InputEvent> {
+        if matches!(
+            self.event,
+            Event::Key(_) | Event::Mouse(_) | Event::Paste(_)
+        ) {
+            let active = rt.active_ask.as_ref().map(|ask| ask.prompt_id);
+            let presented = rt.permission.presented_prompt();
+            if self.prompt_id != active || self.prompt_id != presented {
+                if matches!(
+                    self.event,
+                    Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Up(MouseButton::Left),
+                        ..
+                    })
+                ) {
+                    view.clear_stale_left_release();
+                }
+                if active.is_some() && active == self.blocked_prompt && active == presented {
+                    view.toast(
+                        "Press Tab, then retry the permission shortcut",
+                        Duration::from_secs(4),
+                        ToastKind::Info,
+                    );
+                }
+                return None;
+            }
+        }
+        let input = view.handle_terminal(self.event)?;
+        match (self.prompt_id, input) {
+            (Some(prompt_id), InputEvent::Line(line)) => {
+                Some(InputEvent::PermissionLine { prompt_id, line })
+            }
+            (_, input) => Some(input),
+        }
+    }
+}
+
+pub(crate) fn spawn_crossterm_events(
+    host: Arc<InteractivePermission>,
+) -> mpsc::UnboundedReceiver<CapturedTerminalEvent> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let mut capture = TerminalEventCapture::default();
+        let mut prompt_id = None;
+        while !tx.is_closed() {
+            let presented = host.presented_prompt();
+            let timeout = if presented == prompt_id {
+                Duration::from_millis(25)
+            } else {
+                Duration::ZERO
+            };
+            match event::poll(timeout) {
+                Ok(true) => match event::read() {
+                    Ok(event) => {
+                        if tx.send(capture.capture(event, prompt_id)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                // Drain already-ready input under its previous ID before arming a frame.
+                Ok(false) => prompt_id = presented,
                 Err(_) => break,
             }
         }
@@ -209,7 +344,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     permission: Arc<InteractivePermission>,
     mut asks_rx: mpsc::UnboundedReceiver<PermissionAsk>,
     mut input_rx: Option<mpsc::UnboundedReceiver<InputEvent>>,
-    mut term_rx: Option<mpsc::UnboundedReceiver<crossterm::event::Event>>,
+    mut term_rx: Option<mpsc::UnboundedReceiver<CapturedTerminalEvent>>,
     first_prompt: Option<String>,
     sampler: SamplerConfig,
     branch: Option<String>,
@@ -364,6 +499,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
 
     loop {
         settle_idle_permissions(&mut rt, view);
+        rt.publish_presented_permission(view);
         if view.take_rail_task_refresh_request() {
             rail_tasks.invalidate();
         }
@@ -956,7 +1092,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             }, if term_rx.is_some() => match term {
                 Some(ev) => {
                     publish_running_tasks(view, &rt.handle, &mut rail_tasks);
-                    if let Some(input) = view.handle_terminal(ev) {
+                    if let Some(input) = ev.route(&rt, view) {
                         if let Some(code) = rt.dispatch_input(input, view).await {
                             return finish_session_loop(view, rt.replace_phase, code);
                         }

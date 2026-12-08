@@ -78,6 +78,8 @@ async fn classify_difficulty_inner(
     }
 
     let options = AuxCallOptions {
+        response_contract: super::AuxResponseContract::Text,
+        review_endpoint: None,
         role: AuxModelRole::DifficultyClassify,
         temperature: Some(Temperature::ZERO),
         thinking_level: Some(ThinkingLevel::Off),
@@ -96,7 +98,7 @@ async fn classify_difficulty_inner(
     if cancel.is_cancelled() {
         return None;
     }
-    parse_difficulty_level(&response.text())
+    parse_difficulty_level(&response.response.text())
 }
 
 pub fn parse_difficulty_level(raw: &str) -> Option<DifficultyLevel> {

@@ -81,6 +81,22 @@ impl ChildPermissionHandle {
 
 #[async_trait]
 impl PermissionHandle for ChildPermissionHandle {
+    fn mode_snapshot(&self) -> Option<(tools::permission::AtomicModeState, u64)> {
+        self.inner.mode_snapshot()
+    }
+
+    async fn request_once(&self, request: &tools::OnceApprovalRequest) -> tools::OnceApprovalReply {
+        if !self.wait_child_publication().await {
+            return tools::OnceApprovalReply::Cancelled;
+        }
+        let request = tools::OnceApprovalRequest {
+            preview: self.attributed_preview(&request.preview),
+            ..request.clone()
+        };
+        let _guard = PermissionWaitGuard::new(self.waiting_counter.clone());
+        self.inner.request_once(&request).await
+    }
+
     async fn request(
         &self,
         name: &str,
@@ -268,6 +284,21 @@ mod tests {
 
     #[async_trait]
     impl PermissionHandle for ScriptedSessionDecisionPerm {
+        async fn request_once(
+            &self,
+            request: &tools::OnceApprovalRequest,
+        ) -> tools::OnceApprovalReply {
+            *self.last_preview.lock().unwrap() = Some(request.preview.clone());
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            tools::OnceApprovalReply::Confirmed(tools::OnceApprovalReceipt::for_binding(
+                &request.binding,
+            ))
+        }
+
         async fn request(
             &self,
             name: &str,
@@ -327,6 +358,75 @@ mod tests {
         fn is_granted(&self, grant: &PermissionGrant) -> bool {
             self.grants.lock().unwrap().contains(grant)
         }
+    }
+
+    #[tokio::test]
+    async fn child_once_waits_for_publication_and_forwards_the_original_owner() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let parent = Arc::new(
+            ScriptedSessionDecisionPerm::new(PermissionDecision::AllowSession)
+                .with_gate(entered.clone(), release.clone()),
+        );
+        let counter = Arc::new(AtomicUsize::new(0));
+        let child = ChildPermissionHandle::new(
+            parent.clone(),
+            "/root/child".into(),
+            "agent".into(),
+            Some(counter.clone()),
+        );
+        let owner = protocol::ExecutionOwner {
+            session_id: "native-child".into(),
+            turn_id: Some("1".into()),
+            executor_id: Some("executor".into()),
+        };
+        let binding = tools::OnceApprovalBinding::new(owner.clone(), "shared-call", [23; 32]);
+        let mut preview = PermissionPreview::new("shared-call", "cargo test");
+        preview.execution_owner = Some(owner.clone());
+        let request = tools::OnceApprovalRequest {
+            tool_name: "bash".to_owned(),
+            binding: binding.clone(),
+            preview,
+            reason: tools::OnceApprovalReason::Unverifiable(tools::ShellAnalysisIssue::DynamicPath),
+        };
+        child.hold_child_permissions();
+        let mut pending = Box::pin(child.request_once(&request));
+        assert!(poll_fn(|cx| Poll::Ready(pending.as_mut().poll(cx)))
+            .await
+            .is_pending());
+        assert!(parent.last_preview.lock().unwrap().is_none());
+        child.release_child_permissions();
+        tokio::select! { _ = entered.notified() => {}, _ = &mut pending => panic!("expected host prompt") }
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(parent.last_preview_session_id().as_deref(), Some("agent"));
+        assert_eq!(parent.last_preview_path().as_deref(), Some("/root/child"));
+        assert_eq!(
+            parent
+                .last_preview
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .execution_owner
+                .as_ref(),
+            Some(&owner)
+        );
+        drop(pending);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        release.notify_one();
+        let tools::OnceApprovalReply::Confirmed(receipt) = child.request_once(&request).await
+        else {
+            panic!("expected host receipt")
+        };
+        assert!(receipt.consume(&binding));
+        let grant = PermissionGrant::Command {
+            command: "cargo test".into(),
+        };
+        assert!(!child.is_granted(&grant));
+        assert!(!parent.is_granted(&grant));
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

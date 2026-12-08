@@ -88,6 +88,10 @@ impl CommandBackend for RemoteHelperBackend {
         ReadonlyEnvPolicy::CleanIsolated
     }
 
+    fn checks_shell_dispatch_at_start(&self) -> bool {
+        true
+    }
+
     async fn spawn(
         &self,
         spec: CommandSpec,
@@ -127,8 +131,9 @@ impl CommandBackend for RemoteHelperBackend {
         .map_err(|_| BackendError::io("remote command registration failed"))?;
         let worker = shared.clone();
         let worker_cancel = cancel.clone();
+        let permit = self.permit.clone();
         tokio::spawn(async move {
-            supervise(worker, spec, worker_cancel).await;
+            supervise(worker, spec, worker_cancel, permit).await;
         });
         let mut started = shared.started.subscribe();
         let result = tokio::select! {
@@ -138,7 +143,10 @@ impl CommandBackend for RemoteHelperBackend {
                 result.unwrap_or_else(|_| Err(BackendError::io("remote command start timed out")))
             }
         };
-        result?;
+        if let Err(err) = result {
+            shared.stop.cancel();
+            return Err(err);
+        }
         Ok(Arc::new(RemoteHandle {
             shared,
             lease: Mutex::new(Some(lease)),
@@ -244,8 +252,15 @@ impl Shared {
     }
 }
 
-async fn supervise(shared: Arc<Shared>, spec: CommandSpec, cancel: CancellationToken) {
-    let prepared = match shared.helper.prepare(spec.clone()).await {
+async fn supervise(
+    shared: Arc<Shared>,
+    mut spec: CommandSpec,
+    cancel: CancellationToken,
+    permit: Option<Arc<SessionPermit>>,
+) {
+    let mut helper_spec = spec.clone();
+    helper_spec.shell_dispatch_check = None;
+    let prepared = match shared.helper.prepare(helper_spec).await {
         Ok(prepared) => prepared,
         Err(error) => {
             shared.started.send_replace(Some(Err(error.clone())));
@@ -255,13 +270,21 @@ async fn supervise(shared: Arc<Shared>, spec: CommandSpec, cancel: CancellationT
     };
     let job = prepared.job;
     *shared.job.lock().expect("helper job") = Some(job.clone());
-    if cancel.is_cancelled() || shared.stop.is_cancelled() {
-        shared
-            .started
-            .send_replace(Some(Err(BackendError::cancelled())));
-        shared
-            .exit
-            .send_replace(Some(Err(BackendError::cancelled())));
+    let mut admission = || {
+        if cancel.is_cancelled() || shared.stop.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        spec.check_shell_dispatch()
+    };
+    let admitted = match &permit {
+        Some(permit) => permit
+            .while_live(admission)
+            .unwrap_or_else(|| Err(BackendError::cancelled())),
+        None => admission(),
+    };
+    if let Err(error) = admitted {
+        shared.started.send_replace(Some(Err(error.clone())));
+        shared.exit.send_replace(Some(Err(error)));
         return;
     }
     if let Err(error) = shared.helper.start(&job).await {
@@ -429,6 +452,7 @@ mod tests {
     #[async_trait]
     impl TerminalHelper for HeldHelper {
         async fn prepare(&self, spec: CommandSpec) -> BackendResult<PreparedShellJob> {
+            assert!(spec.shell_dispatch_check.is_none());
             if self.hold_prepare {
                 self.entered.notify_one();
                 self.resume.notified().await;
@@ -575,6 +599,71 @@ mod tests {
             assert_eq!(helper.releases.load(Ordering::SeqCst), 1);
             assert!(helper.kills.load(Ordering::SeqCst) >= 1);
         }
+    }
+
+    #[tokio::test]
+    async fn stale_remote_start_check_releases_prepared_job_without_starting() {
+        let helper = Arc::new(HeldHelper {
+            hold_prepare: true,
+            hold_start: false,
+            entered: Notify::new(),
+            resume: Notify::new(),
+            starts: AtomicUsize::new(0),
+            kills: AtomicUsize::new(0),
+            releases: AtomicUsize::new(0),
+            killed: AtomicBool::new(false),
+        });
+        let registry = ResourceRegistry::new(
+            crate::transport::ConnectionId::fresh(),
+            CancellationToken::new(),
+        );
+        let backend = RemoteHelperBackend::new(
+            helper.clone(),
+            registry.clone(),
+            None,
+            Duration::from_secs(5),
+        );
+        let stale = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let mut spec = spec();
+        spec.shell_dispatch_check = Some(Arc::new({
+            let stale = stale.clone();
+            let checks = checks.clone();
+            move || {
+                checks.fetch_add(1, Ordering::SeqCst);
+                if stale.load(Ordering::SeqCst) {
+                    tools::ShellDispatchCheck::Recheck
+                } else {
+                    tools::ShellDispatchCheck::Proceed
+                }
+            }
+        }));
+        let task = tokio::spawn(async move { backend.spawn(spec, CancellationToken::new()).await });
+        tokio::time::timeout(Duration::from_secs(3), helper.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+        stale.store(true, Ordering::SeqCst);
+        helper.resume.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(ref err) if err.is_shell_dispatch_recheck()));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while registry.live_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        assert_eq!(helper.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(helper.releases.load(Ordering::SeqCst), 1);
+        assert!(
+            !BackendError::conflict("shell approval changed before dispatch")
+                .is_shell_dispatch_recheck()
+        );
     }
 
     #[tokio::test]

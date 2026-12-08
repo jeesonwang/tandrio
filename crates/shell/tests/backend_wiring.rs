@@ -2335,6 +2335,7 @@ async fn workspace_scope_child_outside_is_rejected_before_remote_discovery() {
             discovery_files: files.clone(),
             commands: Arc::new(NativeCommandBackend::new()),
         },
+        native_shell_files: None,
         budget: None,
         discovery: None,
         interaction: None,
@@ -2603,6 +2604,7 @@ async fn workspace_scope_synthetic_never_becomes_authorized_in_descendants() {
             discovery_files: native,
             commands: Arc::new(NativeCommandBackend::new()),
         },
+        native_shell_files: None,
         budget: None,
         discovery: None,
         interaction: None,
@@ -2653,6 +2655,7 @@ async fn workspace_scope_synthetic_cannot_authorize_remote_child_discovery() {
             discovery_files: files.clone(),
             commands: Arc::new(NativeCommandBackend::new()),
         },
+        native_shell_files: None,
         budget: None,
         discovery: None,
         interaction: None,
@@ -2721,7 +2724,8 @@ async fn workspace_scope_native_legacy_writable_roots_are_not_read_roots() {
         &[cwd.clone()],
         "write permission alone must not prove an additional declared read root"
     );
-    let backend = handle.tool_bridge().unwrap().files().unwrap();
+    let bridge = handle.tool_bridge().unwrap();
+    let backend = bridge.files().unwrap();
     let op = BackendOperationContext {
         owner: ExecutionOwner {
             session_id: "native-scope-test".into(),
@@ -2740,6 +2744,71 @@ async fn workspace_scope_native_legacy_writable_roots_are_not_read_roots() {
         .write_text(&identity, "still writable", WritePrecondition::None, &op)
         .await
         .unwrap();
+
+    std::fs::write(cwd.join("local.txt"), "workspace file").unwrap();
+    let environment = tools::ShellEnvironmentEvidence::for_analysis_test(
+        tools::ReadonlyEnvPolicy::CleanIsolated,
+        None,
+    );
+    let shell = tools::BackendShell::Bash {
+        program: "bash".into(),
+    };
+    let analyze = |command: &str| {
+        tools::analyze_shell_command(
+            command,
+            &tools::ShellAnalysisContext {
+                cwd: &cwd,
+                exports: &[],
+                shell: &shell,
+                environment: &environment,
+            },
+        )
+    };
+    let resolve = |analysis: &tools::ShellAnalysis, workspace, native_command| {
+        ToolContext::new(cwd.clone(), CancellationToken::new())
+            .with_workspace(workspace)
+            .with_files(backend.clone())
+            .resolve_shell_accesses(
+                analysis,
+                handle.policy(),
+                bridge.native_shell_files(),
+                native_command,
+            )
+    };
+    let authorized = inherited.authorized_workspace.unwrap();
+    for (command, proven) in [
+        ("cat local.txt", true),
+        ("tee ../write-only-in-policy/allowed.txt", true),
+        ("cat ../write-only-in-policy/allowed.txt", false),
+    ] {
+        let resolution = resolve(&analyze(command), authorized.clone(), true);
+        assert_eq!(resolution.resolved.len(), 1, "{command}");
+        assert_eq!(
+            resolution.resolved[0].local_evidence.is_some(),
+            proven,
+            "{command}"
+        );
+        assert!(!resolution.outside_write_boundary, "{command}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&destination, cwd.join("outside-link")).unwrap();
+        let resolution = resolve(&analyze("cat outside-link"), authorized.clone(), true);
+        assert_eq!(resolution.resolved.len(), 1);
+        assert!(resolution.resolved[0].local_evidence.is_none());
+    }
+    let remote = WorkspaceIdentity::new("remote".into(), cwd.clone(), vec![]).unwrap();
+    let local_read = analyze("cat local.txt");
+    for (scope, native_command) in [
+        (inherited.workspace, true),
+        (remote, true),
+        (authorized, false),
+    ] {
+        let resolution = resolve(&local_read, scope, native_command);
+        assert_eq!(resolution.resolved.len(), 1);
+        assert!(resolution.resolved[0].local_evidence.is_none());
+        assert!(resolution.resolved[0].known_paths.is_empty());
+    }
     handle.shutdown().await.unwrap();
     assert_eq!(scope_seen.unwrap().roots(), &[cwd]);
     assert_eq!(

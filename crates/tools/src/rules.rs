@@ -1,3 +1,6 @@
+#[path = "shell_policy.rs"]
+pub(crate) mod shell_policy;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -491,6 +494,18 @@ impl PermissionPolicy {
             && a.iter().zip(b.iter()).all(|(x, y)| {
                 x.action == y.action && x.tool == y.tool && x.raw_pattern == y.raw_pattern
             })
+    }
+
+    /// Compare the effective ordered rules and the policy's path interpretation.
+    pub fn same_configuration(&self, other: &Self) -> bool {
+        self.remote_paths == other.remote_paths
+            && (Arc::ptr_eq(&self.layers, &other.layers)
+                || (self.layers.len() == other.layers.len()
+                    && self
+                        .layers
+                        .iter()
+                        .zip(other.layers.iter())
+                        .all(|(a, b)| Self::layers_equal(a, b))))
     }
 
     /// Combine two policies using strict lattice meet (`Deny > Ask > None > Allow`).

@@ -311,6 +311,55 @@ fn tool_spec() -> ToolSpec {
     }
 }
 
+fn named_tool_request() -> ConversationRequest {
+    let mut request = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "approval-model"),
+        vec![ConversationItem::user("check this action")],
+        vec![ToolSpec {
+            name: "respond_approval".into(),
+            description: "Return the approval verdict".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }],
+    )
+    .with_parallel_tool_calls(true);
+    request.tool_choice = ToolChoice::Named("respond_approval".into());
+    request
+}
+
+#[test]
+fn named_tool_choice_forces_one_tool_even_when_parallel_is_enabled() {
+    let request = named_tool_request();
+    let body = encode_chat_completions(&request).unwrap();
+    assert_eq!(
+        body["tool_choice"],
+        serde_json::json!({"type":"function", "function":{"name":"respond_approval"}})
+    );
+    assert_eq!(
+        body["tools"],
+        serde_json::json!([{"type":"function", "function":{"name":"respond_approval", "description":"Return the approval verdict", "parameters":{"type":"object"}}}])
+    );
+    assert_eq!(body["parallel_tool_calls"], false);
+}
+
+#[test]
+fn named_tool_choice_requires_exactly_one_matching_declaration() {
+    let mut request = named_tool_request();
+    let matching = request.tools.pop().unwrap();
+    let mut different = matching.clone();
+    different.name = "other_tool".into();
+
+    for tools in [vec![], vec![different], vec![matching.clone(), matching]] {
+        request.tools = tools;
+        let error = encode_chat_completions(&request).unwrap_err();
+        assert!(matches!(
+            error,
+            ProviderStateError::InvalidToolChoice {
+                reason: "named tool must be declared exactly once"
+            }
+        ));
+    }
+}
+
 #[test]
 fn tool_choice_none_encodes_as_string_none_when_tools_present() {
     let mut req = ConversationRequest::new(

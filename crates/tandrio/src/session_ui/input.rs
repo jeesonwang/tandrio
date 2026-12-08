@@ -51,6 +51,14 @@ impl SessionRuntime {
         view: &mut dyn SessionView,
     ) -> Option<i32> {
         match input {
+            InputEvent::PermissionLine { prompt_id, line } => {
+                if self.replace_phase.is_none()
+                    && !delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    self.answer_permission_line(prompt_id, &line, view);
+                }
+                None
+            }
             InputEvent::Line(line) => {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)

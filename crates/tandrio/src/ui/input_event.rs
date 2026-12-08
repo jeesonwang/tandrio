@@ -48,7 +48,14 @@ pub enum QueueEditThen {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputEvent {
+    /// An ordinary input line. To capture a permission answer, use
+    /// [`crate::InteractivePermission::capture_line`] at the input producer.
     Line(String),
+    /// A line captured for a particular presented permission prompt.
+    PermissionLine {
+        prompt_id: uuid::Uuid,
+        line: String,
+    },
     ComposerSubmit(Submission),
     ResumeSession(PathBuf),
     DeleteListedSession(PathBuf),

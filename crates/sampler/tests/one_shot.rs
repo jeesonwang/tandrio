@@ -8,7 +8,7 @@ use protocol::{
 use sampler::{
     complete_once, derive_provider_scope, shared_sampling_client, OneShotSampler,
     OneShotSamplingError, SamplerConfig, SamplingAccess, SamplingAccessError, SamplingAuthority,
-    SamplingError, SamplingOwner, SamplingPermit,
+    SamplingEndpointIdentity, SamplingError, SamplingOwner, SamplingPermit,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -157,7 +157,7 @@ async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
     )
     .await
     .unwrap();
-    assert_eq!(chat_resp.text(), "allow");
+    assert_eq!(chat_resp.response.text(), "allow");
     let chat_body: serde_json::Value =
         serde_json::from_slice(&chat_server.received_requests().await.unwrap()[0].body).unwrap();
     assert_eq!(chat_body["temperature"], serde_json::json!(0.0));
@@ -202,7 +202,7 @@ async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
     )
     .await
     .unwrap();
-    assert_eq!(responses_resp.text(), "deny");
+    assert_eq!(responses_resp.response.text(), "deny");
     let responses_body: serde_json::Value =
         serde_json::from_slice(&responses_server.received_requests().await.unwrap()[0].body)
             .unwrap();
@@ -257,7 +257,7 @@ async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
     )
     .await
     .unwrap();
-    assert_eq!(messages_resp.text(), "ask");
+    assert_eq!(messages_resp.response.text(), "ask");
     let messages_body: serde_json::Value =
         serde_json::from_slice(&messages_server.received_requests().await.unwrap()[0].body)
             .unwrap();
@@ -294,7 +294,7 @@ async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
     )
     .await
     .unwrap();
-    assert_eq!(ollama_resp.text(), "local-ok");
+    assert_eq!(ollama_resp.response.text(), "local-ok");
     let ollama_received = &ollama_server.received_requests().await.unwrap()[0];
     assert!(
         ollama_received.headers.get("authorization").is_none(),
@@ -358,7 +358,8 @@ async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_sc
                 Duration::from_secs(5),
                 &cancel
             )
-            .await,
+            .await
+            .map_err(|failure| failure.error),
         Err(OneShotSamplingError::Access(
             SamplingAccessError::ExecutorMismatch
         ))
@@ -372,7 +373,8 @@ async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_sc
                 Duration::from_secs(5),
                 &cancel
             )
-            .await,
+            .await
+            .map_err(|failure| failure.error),
         Err(OneShotSamplingError::Access(
             SamplingAccessError::OwnerMismatch
         ))
@@ -386,7 +388,8 @@ async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_sc
                 Duration::from_secs(5),
                 &cancel
             )
-            .await,
+            .await
+            .map_err(|failure| failure.error),
         Err(OneShotSamplingError::Access(
             SamplingAccessError::OwnerMismatch
         ))
@@ -402,7 +405,8 @@ async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_sc
             Duration::from_secs(5),
             &cancel
         )
-        .await,
+        .await
+        .map_err(|failure| failure.error),
         Err(OneShotSamplingError::Access(
             SamplingAccessError::ExecutorMismatch
         ))
@@ -425,7 +429,8 @@ async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_sc
             Duration::from_secs(5),
             &cancel
         )
-        .await,
+        .await
+        .map_err(|failure| failure.error),
         Err(OneShotSamplingError::Access(
             SamplingAccessError::ScopeMismatch
         ))
@@ -445,7 +450,8 @@ async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_sc
             Duration::from_secs(5),
             &cancel
         )
-        .await,
+        .await
+        .map_err(|failure| failure.error),
         Err(OneShotSamplingError::Access(
             SamplingAccessError::ScopeMismatch
         ))
@@ -466,10 +472,9 @@ async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_sc
             Duration::from_secs(5),
             &cancel
         )
-        .await,
-        Err(OneShotSamplingError::Access(
-            SamplingAccessError::ContentBudgetExceeded
-        ))
+        .await
+        .map_err(|failure| failure.error),
+        Err(OneShotSamplingError::ContentBudget { bytes: 0 })
     );
     assert_eq!(
         root.complete_once_with_permit(
@@ -479,10 +484,9 @@ async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_sc
             Duration::from_secs(5),
             &cancel
         )
-        .await,
-        Err(OneShotSamplingError::Access(
-            SamplingAccessError::ContentBudgetExceeded
-        ))
+        .await
+        .map_err(|failure| failure.error),
+        Err(OneShotSamplingError::ContentBudget { bytes: 0 })
     );
 
     // All invalid submissions must have issued 0 HTTP requests
@@ -499,14 +503,15 @@ async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_sc
         )
         .await
         .unwrap();
-    assert_eq!(response.text(), "ok");
+    assert_eq!(response.response.text(), "ok");
     server.verify().await;
 
     // (e) stale is_current == false fails pre-HTTP with 0 additional HTTP requests
     source.revoke();
     assert_eq!(
         root.complete_once_with_permit(&permit, valid_payload, 64, Duration::from_secs(5), &cancel)
-            .await,
+            .await
+            .map_err(|failure| failure.error),
         Err(OneShotSamplingError::Access(
             SamplingAccessError::AuthRequired
         ))
@@ -539,7 +544,8 @@ async fn complete_once_enforces_end_to_end_and_connect_timeout_plus_cancellation
     let cancel = CancellationToken::new();
     let err = complete_once(&client, &cfg, &req, 64, Duration::from_millis(60), &cancel)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
     assert_eq!(err, OneShotSamplingError::Timeout);
     assert_eq!(stalled_server.received_requests().await.unwrap().len(), 1);
 
@@ -567,7 +573,8 @@ async fn complete_once_enforces_end_to_end_and_connect_timeout_plus_cancellation
         &cancel,
     )
     .await
-    .unwrap_err();
+    .unwrap_err()
+    .error;
     assert_eq!(err, OneShotSamplingError::Timeout);
     accept_task.abort();
 
@@ -604,7 +611,8 @@ async fn complete_once_enforces_end_to_end_and_connect_timeout_plus_cancellation
         &token,
     )
     .await
-    .unwrap_err();
+    .unwrap_err()
+    .error;
     assert_eq!(err, OneShotSamplingError::Cancelled);
     assert!(
         started.elapsed() < Duration::from_millis(300),
@@ -633,7 +641,8 @@ async fn complete_once_fails_pre_http_on_context_exhaustion_for_all_three_backen
         let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
         let err = complete_once(&client, &cfg, &req, 64, Duration::from_secs(5), &cancel)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .error;
         let rendered = format!("{err} {err:?}");
         assert!(!rendered.contains("isolated-secret-key"), "{rendered}");
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
@@ -667,15 +676,17 @@ async fn complete_once_fails_pre_http_on_context_exhaustion_for_all_three_backen
         &cancel,
     )
     .await
-    .unwrap_err();
+    .unwrap_err()
+    .error;
     assert_eq!(
         err,
-        OneShotSamplingError::BudgetShortfall {
+        OneShotSamplingError::OutputLimit {
             available: 8,
             minimum: 16,
         }
     );
     responses_cfg.max_completion_tokens = 12;
+    responses_cfg.context_window = 1; // The configured output rejection takes precedence.
     let err = complete_once(
         &client,
         &responses_cfg,
@@ -685,10 +696,11 @@ async fn complete_once_fails_pre_http_on_context_exhaustion_for_all_three_backen
         &cancel,
     )
     .await
-    .unwrap_err();
+    .unwrap_err()
+    .error;
     assert_eq!(
         err,
-        OneShotSamplingError::BudgetShortfall {
+        OneShotSamplingError::OutputLimit {
             available: 12,
             minimum: 16,
         }
@@ -715,10 +727,11 @@ async fn complete_once_fails_pre_http_on_context_exhaustion_for_all_three_backen
         );
         let err = complete_once(&client, &cfg, &req, 128, Duration::from_secs(5), &cancel)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .error;
         assert_eq!(
             err,
-            OneShotSamplingError::BudgetShortfall {
+            OneShotSamplingError::ContextHeadroom {
                 available: 0,
                 minimum: sampler::minimum_output_tokens(backend),
             },
@@ -793,7 +806,8 @@ async fn http_401_and_403_with_stalled_body_returns_auth_not_timeout() {
         let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
         let err = complete_once(&client, &cfg, &req, 64, Duration::from_millis(80), &cancel)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .error;
         let _ = hold_tx.send(());
         let _ = server.await;
         match err {
@@ -857,7 +871,8 @@ async fn slow_is_current_respects_call_deadline_and_does_not_issue_http() {
     let err = sampler
         .complete_once_with_permit(&permit, payload, 64, Duration::from_millis(80), &cancel)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
     assert_eq!(err, OneShotSamplingError::Timeout);
     assert!(
         started.elapsed() < Duration::from_millis(250),
@@ -904,9 +919,10 @@ async fn cumulative_sse_events_exceeding_content_budget_abort_stream() {
     let err = sampler
         .complete_once_with_permit(&permit, payload, 128, Duration::from_secs(5), &cancel)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
     match err {
-        OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { .. }) => {}
+        OneShotSamplingError::ContentBudget { .. } => {}
         other => panic!("expected BudgetExceeded, got {other:?}"),
     }
     assert_eq!(budget.snapshot().bytes, 0);
@@ -978,7 +994,8 @@ async fn stalled_4xx_5xx_error_bodies_do_not_turn_into_timeout_and_401_ignores_r
         let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
         let err = complete_once(&client, &cfg, &req, 64, Duration::from_millis(80), &cancel)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .error;
         let _ = hold_tx.send(());
         let _ = server.await;
         assert!(
@@ -1007,7 +1024,8 @@ async fn stalled_4xx_5xx_error_bodies_do_not_turn_into_timeout_and_401_ignores_r
     let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
     let err = complete_once(&client, &cfg, &req, 64, Duration::from_secs(5), &cancel)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
     assert!(
         matches!(
             err,
@@ -1044,11 +1062,9 @@ async fn unterminated_chunk_and_responses_output_item_ids_enforce_content_budget
     let err = sampler
         .complete_once_with_permit(&permit, payload, 64, Duration::from_secs(5), &cancel)
         .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { .. })
-    ));
+        .unwrap_err()
+        .error;
+    assert!(matches!(err, OneShotSamplingError::ContentBudget { .. }));
     assert_eq!(budget.snapshot().bytes, 0);
 
     // 2. Repeated Responses `response.output_item.added` with large IDs charge retained_bytes.
@@ -1093,10 +1109,11 @@ async fn unterminated_chunk_and_responses_output_item_ids_enforce_content_budget
             &cancel,
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
     assert!(matches!(
         resp_err,
-        OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { .. })
+        OneShotSamplingError::ContentBudget { .. }
     ));
     assert_eq!(resp_budget.snapshot().bytes, 0);
 }
@@ -1147,8 +1164,8 @@ async fn sparse_chat_tool_index_and_repeated_messages_tool_use_stay_budgeted() {
         )
         .await
         .expect("sparse tool index must not OOM");
-    assert_eq!(resp.tool_calls().len(), 1);
-    assert_eq!(resp.tool_calls()[0].id, "call_sparse");
+    assert_eq!(resp.response.tool_calls().len(), 1);
+    assert_eq!(resp.response.tool_calls()[0].id, "call_sparse");
 
     // 2. P1-9 + P2-4: Huge SSE event name + repeated Messages `content_block_start` stays within budget.
     let msg_server = MockServer::start().await;
@@ -1189,12 +1206,10 @@ async fn sparse_chat_tool_index_and_repeated_messages_tool_use_stay_budgeted() {
             &CancellationToken::new(),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
     assert!(
-        matches!(
-            msg_err,
-            OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { .. })
-        ),
+        matches!(msg_err, OneShotSamplingError::ContentBudget { .. }),
         "event name + retained bytes must be rejected by tiny ContentBudget: {msg_err:?}"
     );
     assert_eq!(tiny_budget.snapshot().bytes, 0);
@@ -1224,7 +1239,8 @@ async fn keyed_one_shot_redirects_only_to_the_same_origin() {
         &cancel,
     )
     .await
-    .unwrap_err();
+    .unwrap_err()
+    .error;
     assert!(matches!(
         error,
         OneShotSamplingError::Sampling(SamplingError::Config { .. })
@@ -1261,7 +1277,7 @@ async fn keyed_one_shot_redirects_only_to_the_same_origin() {
             )
             .await
         };
-        let error = result.unwrap_err();
+        let error = result.unwrap_err().error;
         assert!(
             matches!(error, OneShotSamplingError::Sampling(SamplingError::Api {status: code, ..}) if code == status)
         );
@@ -1296,6 +1312,7 @@ async fn keyed_one_shot_redirects_only_to_the_same_origin() {
             .complete_once_native(&config, &request, 128, timeout, &cancel)
             .await
             .unwrap()
+            .response
             .text(),
         "ok"
     );
@@ -1363,7 +1380,7 @@ async fn headers_one_shot_sends_default_user_agent() {
     )
     .await
     .unwrap();
-    assert_eq!(resp.text(), "ok");
+    assert_eq!(resp.response.text(), "ok");
 }
 
 #[tokio::test]
@@ -1392,7 +1409,7 @@ async fn headers_one_shot_configured_user_agent_wins() {
     )
     .await
     .unwrap();
-    assert_eq!(resp.text(), "ok");
+    assert_eq!(resp.response.text(), "ok");
 }
 
 #[tokio::test]
@@ -1459,7 +1476,8 @@ async fn headers_one_shot_config_mode_resolves_env_and_redacts_errors() {
         &CancellationToken::new(),
     )
     .await
-    .unwrap_err();
+    .unwrap_err()
+    .error;
     let rendered = format!("{err:?}");
     assert!(!rendered.contains("dyn-secret-value"), "{rendered}");
     assert!(rendered.contains("[REDACTED]"), "{rendered}");
@@ -1492,7 +1510,7 @@ async fn headers_one_shot_literal_mode_does_not_expand_env() {
     )
     .await
     .unwrap();
-    assert_eq!(resp.text(), "ok");
+    assert_eq!(resp.response.text(), "ok");
 }
 
 #[tokio::test]
@@ -1518,7 +1536,8 @@ async fn headers_one_shot_invalid_dynamic_value_is_config_error() {
         &CancellationToken::new(),
     )
     .await
-    .unwrap_err();
+    .unwrap_err()
+    .error;
     assert!(
         matches!(
             err,
@@ -1539,7 +1558,8 @@ async fn headers_one_shot_invalid_dynamic_value_is_config_error() {
             &CancellationToken::new(),
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
         assert!(
             matches!(
                 err,
@@ -1591,7 +1611,7 @@ async fn headers_one_shot_authorization_fallback_and_omission() {
         )
         .await
         .unwrap();
-        assert_eq!(resp.text(), "ok");
+        assert_eq!(resp.response.text(), "ok");
     }
 }
 
@@ -1611,7 +1631,8 @@ async fn headers_one_shot_dynamic_redirect_stays_on_origin() {
     // 1. Bare reqwest::Client must be rejected before issuing any HTTP request.
     let bare_err = complete_once(&reqwest::Client::new(), &cfg, &req, 64, timeout, &cancel)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
     assert!(
         matches!(
             bare_err,
@@ -1636,7 +1657,8 @@ async fn headers_one_shot_dynamic_redirect_stays_on_origin() {
         .await;
     let cross_err = complete_once(shared_sampling_client(), &cfg, &req, 64, timeout, &cancel)
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .error;
     assert!(
         matches!(
             cross_err,
@@ -1666,6 +1688,665 @@ async fn headers_one_shot_dynamic_redirect_stays_on_origin() {
     let resp = complete_once(shared_sampling_client(), &cfg, &req, 64, timeout, &cancel)
         .await
         .unwrap();
-    assert_eq!(resp.text(), "ok");
+    assert_eq!(resp.response.text(), "ok");
     assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+fn named_request(cfg: &SamplerConfig) -> ConversationRequest {
+    let mut request = ConversationRequest::new(
+        cfg.provider_scope.clone(),
+        vec![ConversationItem::user("Review")],
+        vec![protocol::ToolSpec {
+            name: "decision".into(),
+            description: "Return the result".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        }],
+    );
+    request.tool_choice = protocol::ToolChoice::Named("decision".into());
+    request
+}
+
+#[tokio::test]
+async fn named_one_shot_keeps_the_original_request_endpoint() {
+    let server = MockServer::start().await;
+    let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
+    Mock::given(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", "/alternate"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/alternate"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let error = complete_once(
+        reqwest::Client::new(),
+        &cfg,
+        &named_request(&cfg),
+        64,
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error.error,
+        OneShotSamplingError::Sampling(SamplingError::Config { .. })
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let error = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &named_request(&cfg),
+        64,
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error.error,
+        OneShotSamplingError::Sampling(SamplingError::Api {
+            status: 307,
+            should_retry: Some(false),
+            ..
+        })
+    ));
+    let initial_url = format!("{}/chat/completions", server.uri());
+    assert_eq!(
+        error.endpoint,
+        Some(SamplingEndpointIdentity::from_url(&cfg, &initial_url).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn named_one_shot_requires_consistent_protocol_completion() {
+    let messages = sse_events(&[
+        (
+            "content_block_start",
+            r#"{"index":0,"content_block":{"type":"tool_use","id":"c","name":"decision","input":{}}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}"#,
+        ),
+        (
+            "content_block_delta",
+            r#"{"index":0,"delta":{"type":"input_json_delta","partial_json":"}"}}"#,
+        ),
+        ("content_block_stop", r#"{"index":0}"#),
+        ("message_delta", r#"{"delta":{"stop_reason":"tool_use"}}"#),
+        ("message_stop", "{}"),
+    ]);
+    let responses = sse_events(&[
+        (
+            "response.created",
+            r#"{"response":{"id":"r","status":"in_progress"}}"#,
+        ),
+        (
+            "response.output_item.added",
+            r#"{"output_index":0,"item":{"type":"function_call","id":"i","call_id":"c","name":"decision","arguments":""}}"#,
+        ),
+        (
+            "response.function_call_arguments.delta",
+            r#"{"output_index":0,"item_id":"i","delta":"{"}"#,
+        ),
+        (
+            "response.function_call_arguments.delta",
+            r#"{"output_index":0,"item_id":"i","delta":"}"}"#,
+        ),
+        (
+            "response.function_call_arguments.done",
+            r#"{"output_index":0,"item_id":"i","arguments":"{}"}"#,
+        ),
+        (
+            "response.output_item.done",
+            r#"{"output_index":0,"item":{"type":"function_call","id":"i","call_id":"c","name":"decision","arguments":"{}"}}"#,
+        ),
+        (
+            "response.completed",
+            r#"{"response":{"id":"r","status":"completed","end_turn":false}}"#,
+        ),
+    ]);
+    let chat = sse_events(&[
+        (
+            "message",
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"decision","arguments":"{"}}]}}]}"#,
+        ),
+        (
+            "message",
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ),
+        ("message", "[DONE]"),
+    ]);
+    for (backend, stream, changes) in [
+        (
+            ApiBackend::Messages,
+            messages,
+            vec![
+                ("stop_reason\":\"tool_use", "stop_reason\":\"pause_turn"),
+                ("stop_reason\":\"tool_use", "stop_reason\":\"end_turn"),
+                ("content_block_stop", "ping"),
+                ("stop_reason", "missing"),
+                ("\"input\":{}", "\"input\":{\"x\":1,\"x\":2}"),
+                ("event: message_stop", "event: ping"),
+            ],
+        ),
+        (
+            ApiBackend::Responses,
+            responses,
+            vec![
+                ("event: response.completed", "event: response.incomplete"),
+                ("event: response.completed", "event: response.failed"),
+                ("event: response.completed", "event: ping"),
+                ("event: response.output_item.done", "event: ping"),
+                (
+                    "event: response.function_call_arguments.done",
+                    "event: ping",
+                ),
+                ("item_id\":\"i", "item_id\":\"wrong"),
+                (
+                    r#""id":"r","status":"in_progress""#,
+                    r#""id":"other","status":"in_progress""#,
+                ),
+                (
+                    r#""id":"r","status":"in_progress""#,
+                    r#""status":"in_progress""#,
+                ),
+                ("status\":\"completed", "status\":\"incomplete"),
+                (
+                    "item_id\":\"i\",\"arguments\":\"{}",
+                    "item_id\":\"i\",\"arguments\":\"{ }",
+                ),
+            ],
+        ),
+        (
+            ApiBackend::ChatCompletions,
+            chat,
+            vec![
+                ("finish_reason", "missing"),
+                ("finish_reason\":\"tool_calls", "finish_reason\":\"length"),
+                ("finish_reason\":\"tool_calls", "finish_reason\":\"refusal"),
+                ("\"index\":0,\"function\"", "\"index\":1,\"function\""),
+                (
+                    "\"name\":\"decision\"",
+                    "\"name\":\"wrong\",\"name\":\"decision\"",
+                ),
+            ],
+        ),
+    ] {
+        for change in std::iter::once(None).chain(changes.into_iter().map(Some)) {
+            let server = MockServer::start().await;
+            let cfg = config_for(&server, backend, AuthScheme::None);
+            let body = change.map_or_else(
+                || stream.clone(),
+                |(from, to)| {
+                    assert!(stream.contains(from));
+                    stream.replace(from, to)
+                },
+            );
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = complete_once(
+                shared_sampling_client(),
+                &cfg,
+                &named_request(&cfg),
+                64,
+                Duration::from_secs(2),
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(
+                result.is_ok(),
+                change.is_none(),
+                "{backend:?} {change:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn named_budget_failures_use_actual_admission_without_http() {
+    let server = MockServer::start().await;
+    for (configured_max, context_window, occupy_budget, expected) in [
+        (8, 1, false, "output"),
+        (256, 1, true, "memory"),
+        (256, 1, false, "context"),
+    ] {
+        let mut cfg = config_for(&server, ApiBackend::Responses, AuthScheme::None);
+        cfg.max_completion_tokens = configured_max;
+        cfg.context_window = context_window;
+        let budget = ContentBudget::new(128, 1024 * 1024);
+        let sampler = OneShotSampler::guarded(
+            shared_sampling_client(),
+            Source::new(cfg.clone()),
+            Some(budget.clone()),
+        );
+        let permit = sampler.begin_turn(&cfg.provider_scope).unwrap();
+        let paid = RequestBuilder::adopt(named_request(&cfg), Some(&budget))
+            .unwrap()
+            .freeze();
+        let _full = occupy_budget.then(|| {
+            let snapshot = budget.snapshot();
+            budget
+                .try_reserve(0, snapshot.max_bytes - snapshot.bytes)
+                .unwrap()
+        });
+        let failure = sampler
+            .complete_once_with_permit(
+                &permit,
+                paid,
+                256,
+                Duration::from_secs(2),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(failure.endpoint.as_ref().unwrap().origin, server.uri());
+        match expected {
+            "context" => {
+                assert!(matches!(
+                    failure.error,
+                    OneShotSamplingError::ContextHeadroom {
+                        available: 0,
+                        minimum: 16
+                    }
+                ));
+                assert_eq!(
+                    failure.context_headroom,
+                    sampler::ContextHeadroomEvidence::Insufficient
+                );
+            }
+            "memory" => assert!(matches!(
+                failure.error,
+                OneShotSamplingError::ContentBudget { .. }
+            )),
+            "output" => {
+                assert!(matches!(
+                    failure.error,
+                    OneShotSamplingError::OutputLimit {
+                        available: 8,
+                        minimum: 16
+                    }
+                ));
+                assert_eq!(
+                    failure.context_headroom,
+                    sampler::ContextHeadroomEvidence::Unknown
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn named_diagnostics_redact_identifiers_and_reject_model_mismatch() {
+    let server = MockServer::start().await;
+    let mut cfg = config_for(&server, ApiBackend::Responses, AuthScheme::Bearer);
+    cfg.base_url = server.uri().replace("://", "://user-secret:pass-secret@");
+    cfg.query_params.push(("key".into(), "query-secret".into()));
+    cfg.headers
+        .push(("x-credential".into(), "header-secret".into()));
+    cfg.provider_scope.provider_id = "user-secret/query-secret".into();
+    cfg.model = "header-secret/pass-secret/isolated-secret-key".into();
+    cfg.provider_scope.model = cfg.model.clone();
+
+    let mut request = named_request(&cfg);
+    request.model = "different-model".into();
+    let failure = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &request,
+        256,
+        Duration::from_secs(1),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        failure.error,
+        OneShotSamplingError::Access(SamplingAccessError::ScopeMismatch)
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let failure = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &named_request(&cfg),
+        1,
+        Duration::from_secs(1),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        failure.error,
+        OneShotSamplingError::OutputLimit { .. }
+    ));
+    let endpoint = failure.endpoint.as_ref().unwrap();
+    assert_eq!(endpoint.origin, server.uri());
+    for marker in [
+        "isolated-secret-key",
+        "user-secret",
+        "pass-secret",
+        "query-secret",
+        "header-secret",
+    ] {
+        assert!(!format!("{failure:?} {failure}").contains(marker));
+    }
+}
+
+#[tokio::test]
+async fn named_responses_error_events_use_provider_codes() {
+    for (packet, expected) in [
+        (
+            r#"{"type":"error","code":"unsupported_parameter","param":"tool_choice"}"#,
+            "unsupported",
+        ),
+        (
+            r#"{"type":"error","code":"authentication_error","message":"prompt too long"}"#,
+            "auth",
+        ),
+        (
+            r#"{"type":"error","code":"context_window_exceeded"}"#,
+            "overflow",
+        ),
+        (
+            r#"{"type":"error","code":"request_too_large","message":"request too large"}"#,
+            "ordinary",
+        ),
+        (
+            r#"{"type":"error","code":"request_too_large","message":"prompt too long: request body exceeds 32 MiB"}"#,
+            "ordinary",
+        ),
+        (
+            r#"{"type":"error","code":"request_too_large","message":"prompt is too long: 12000 tokens > 8192 maximum"}"#,
+            "overflow",
+        ),
+        (
+            r#"{"type":"error","code":"invalid_request_error","message":"input exceeds the context window of 8192 tokens"}"#,
+            "overflow",
+        ),
+        (
+            r#"{"type":"error","code":"invalid_request_error","message":"the model has a context window of 8192 tokens"}"#,
+            "ordinary",
+        ),
+        (
+            r#"{"type":"error","code":"invalid_request_error","message":"maximum context length is documented"}"#,
+            "ordinary",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let cfg = config_for(&server, ApiBackend::Responses, AuthScheme::None);
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(sse_events(&[("error", packet)])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let err = complete_once(
+            shared_sampling_client(),
+            &cfg,
+            &named_request(&cfg),
+            256,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        match expected {
+            "unsupported" => assert!(matches!(
+                err.error,
+                OneShotSamplingError::StructuredResponse {
+                    failure: sampler::StructuredResponseFailure::ExplicitUnsupported
+                }
+            )),
+            "auth" => assert!(
+                matches!(err.error,OneShotSamplingError::Sampling(SamplingError::Stream{error_code:Some(ref code),..}) if code=="authentication_error")
+            ),
+            "overflow" => assert!(matches!(
+                err.error,
+                OneShotSamplingError::Sampling(SamplingError::ContextOverflow(_))
+            )),
+            "ordinary" => assert!(matches!(
+                err.error,
+                OneShotSamplingError::Sampling(SamplingError::Stream { .. })
+            )),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            err.context_headroom,
+            if expected == "overflow" {
+                sampler::ContextHeadroomEvidence::Insufficient
+            } else {
+                sampler::ContextHeadroomEvidence::Sufficient
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn named_http_context_evidence_requires_an_explicit_model_overflow() {
+    for (status, code, message, exceeded) in [
+        (413, "request_too_large", "request body too large", false),
+        (413, "request_too_large", "prompt too long: request body exceeds 32 MiB", false),
+        (413, "invalid_request_error", "prompt too long", false),
+        (400, "request_too_large", "prompt is too long", false),
+        (400, "invalid_request_error", "prompt is too long: 40 MiB request exceeds the 32 MiB limit", false),
+        (413, "request_too_large", "prompt is too long: 12000 tokens > 8192 maximum", true),
+        (413, "request_too_large", "request body exceeds 32 MiB; requested output: 12000 tokens > 8192 maximum", false),
+        (413, "context_window_exceeded", "request body exceeds 32 MiB", true),
+        (400, "invalid_request_error", "maximum context length is 8192", false),
+        (400, "invalid_request_error", "prompt exceeds the context window", true),
+        (400, "invalid_request_error", "input exceeds the context window of 8192 tokens", true),
+        (400, "invalid_request_error", "Prompt exceeds the context window of 8,192 tokens.", true),
+        (400, "invalid_request_error", "input exceeds the context window of 8192 bytes", false),
+        (400, "invalid_request_error", "input exceeds the context window of 8192 tokens only in the documented example", false),
+        (400, "invalid_request_error", "input exceeds the context window of 8,,192 tokens", false),
+        (400, "prompt_too_long", "invalid request", true),
+        (400, "invalid_request_error", "This model's maximum context length is 8192 tokens. However, your messages resulted in 12000 tokens.", true),
+    ] {
+        let server = MockServer::start().await;
+        let cfg = config_for(&server, ApiBackend::Responses, AuthScheme::None);
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({"error":{"code":code,"message":message}}))).expect(1).mount(&server).await;
+        let err = complete_once(shared_sampling_client(),&cfg,&named_request(&cfg),256,Duration::from_secs(2),&CancellationToken::new()).await.unwrap_err();
+        assert_eq!(err.context_headroom == sampler::ContextHeadroomEvidence::Insufficient, exceeded, "{code}: {message}");
+        let OneShotSamplingError::Sampling(source) = err.error else {panic!("{err:?}")};
+        assert_eq!(source.is_context_overflow_hint(), exceeded);
+        if !exceeded {
+            assert!(matches!(source, SamplingError::Api {status: actual,..} if actual==status));
+            assert_eq!(err.context_headroom, sampler::ContextHeadroomEvidence::Sufficient);
+        }
+    }
+}
+
+#[tokio::test]
+async fn named_completed_response_without_prior_id_must_echo_the_closed_item() {
+    let added = r#"{"output_index":0,"item":{"type":"function_call","id":"i","call_id":"c","name":"decision","arguments":""}}"#;
+    let args = r#"{"output_index":0,"item_id":"i","arguments":"{}"}"#;
+    let item = serde_json::json!({"type":"function_call","id":"i","call_id":"c","name":"decision","arguments":"{}"});
+    let done = serde_json::json!({"output_index":0,"item":item}).to_string();
+    for case in ["match", "missing", "different"] {
+        let mut response = serde_json::json!({"id":"r","status":"completed","end_turn":false});
+        if case != "missing" {
+            response["output"] = serde_json::json!([item]);
+            if case == "different" {
+                response["output"][0]["id"] = "other".into();
+            }
+        }
+        let terminal = serde_json::json!({"response":response}).to_string();
+        let server = MockServer::start().await;
+        let cfg = config_for(&server, ApiBackend::Responses, AuthScheme::None);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_events(&[
+                ("response.output_item.added", added),
+                ("response.function_call_arguments.done", args),
+                ("response.output_item.done", &done),
+                ("response.completed", &terminal),
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = complete_once(
+            shared_sampling_client(),
+            &cfg,
+            &named_request(&cfg),
+            256,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result.is_ok(), case == "match", "{case}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn named_http_auth_codes_precede_context_text() {
+    for (status, code) in [
+        (400, "authentication_error"),
+        (400, "invalid_api_key"),
+        (422, "permission_denied"),
+    ] {
+        let server = MockServer::start().await;
+        let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "error": {"code": code, "message": "prompt too long"}
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let failure = complete_once(
+            shared_sampling_client(),
+            &cfg,
+            &named_request(&cfg),
+            256,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(failure.error, OneShotSamplingError::Sampling(SamplingError::Auth { status: actual, .. }) if actual == status),
+            "{failure:?}"
+        );
+        assert_eq!(
+            failure.context_headroom,
+            sampler::ContextHeadroomEvidence::Sufficient
+        );
+        assert_eq!(failure.endpoint.unwrap().origin, server.uri());
+    }
+}
+
+#[tokio::test]
+async fn named_sse_validates_wire_utf8_before_decoding_json() {
+    let call = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{
+        "name":"decision","arguments":r#"{"thinking":"WIRE_CHAR"}"#}}]},"finish_reason":"tool_calls"}]});
+    let text =
+        serde_json::json!({"choices":[{"delta":{"content":"WIRE_CHAR"},"finish_reason":"stop"}]});
+    for (named, valid, eof) in [
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let server = MockServer::start().await;
+        let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
+        let packet = if named { &call } else { &text };
+        let mut bytes = format!("data: {packet}").into_bytes();
+        let position = bytes
+            .windows(9)
+            .position(|word| word == b"WIRE_CHAR")
+            .unwrap();
+        let replacement: &[u8] = if valid { "�".as_bytes() } else { &[0xff] };
+        bytes.splice(position..position + 9, replacement.iter().copied());
+        if !eof {
+            bytes.extend_from_slice(b"\n\ndata: [DONE]\n\n");
+        }
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(bytes, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let request = if named {
+            named_request(&cfg)
+        } else {
+            request_for(cfg.provider_scope.clone(), "title", Temperature::ZERO)
+        };
+        let result = complete_once(
+            shared_sampling_client(),
+            &cfg,
+            &request,
+            256,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await;
+        if named && !valid {
+            let failure = result.unwrap_err();
+            assert!(
+                matches!(
+                    failure.error,
+                    OneShotSamplingError::StructuredResponse {
+                        failure: sampler::StructuredResponseFailure::ContractViolation
+                    }
+                ),
+                "{failure:?}"
+            );
+            assert_eq!(failure.endpoint.unwrap().origin, server.uri());
+        } else if named {
+            assert_eq!(
+                result.unwrap().response.tool_calls()[0].arguments,
+                r#"{"thinking":"�"}"#
+            );
+        } else {
+            assert_eq!(result.unwrap().response.text(), "�");
+        }
+    }
+}
+
+#[tokio::test]
+async fn named_chat_allows_empty_tool_deltas_around_one_call() {
+    let call = serde_json::json!({"index":0,"id":"c","type":"function","function":{"name":"decision","arguments":"{}"}});
+    for (calls, succeeds) in [
+        (serde_json::json!([call]), true),
+        (serde_json::json!([]), false),
+        (serde_json::json!([call, call]), false),
+    ] {
+        let server = MockServer::start().await;
+        let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
+        let start = serde_json::json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[]},"finish_reason":null}]});
+        let middle = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":null}]});
+        let end = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[]},"finish_reason":"tool_calls"}]});
+        let body = format!("data: {start}\n\ndata: {middle}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = complete_once(
+            shared_sampling_client(),
+            &cfg,
+            &named_request(&cfg),
+            256,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result.is_ok(), succeeds, "{result:?}");
+        if let Ok(completion) = result {
+            assert_eq!(completion.response.tool_calls().len(), 1);
+            assert_eq!(completion.response.tool_calls()[0].arguments, "{}");
+        }
+    }
 }

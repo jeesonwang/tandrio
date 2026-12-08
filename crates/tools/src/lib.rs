@@ -125,8 +125,9 @@ pub use paths::{
 };
 pub use permission::{
     grant_for, grant_for_registered_mode, grant_for_registered_mode_with_home, is_auto_allow,
-    is_edit_tool, AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle,
-    PermissionPreview, AUTO_ALLOW_TOOLS,
+    is_edit_tool, AtomicPermission, OnceApprovalBinding, OnceApprovalReason, OnceApprovalReceipt,
+    OnceApprovalReply, OnceApprovalRequest, PermissionDecision, PermissionGrant, PermissionHandle,
+    PermissionPreview, PermissionRequirement, AUTO_ALLOW_TOOLS,
 };
 pub use presentation::{
     bounded_display_text, clamp_display_text, mcp_display, mcp_display_from_origin,
@@ -155,6 +156,10 @@ pub use registry::{
     RegisteredTool, RegistrationAccess, RegistrationError, ToolLookupError, ToolOrigin,
     ToolSnapshot,
 };
+pub use rules::shell_policy::{
+    materialize_shell_accesses, LocalShellPathEvidence, ResolvedShellAccess,
+    ShellDestinationEvidence, ShellMaterialization, ShellPathResolution, ShellPolicyEvaluation,
+};
 pub use rules::{
     accesses_for, accesses_for_with_home, anchored_workspace_root, default_sensitive_rules,
     path_within_roots, split_shell_commands, within_write_boundary, ApprovalScope,
@@ -163,6 +168,12 @@ pub use rules::{
     RuleTool, SessionPolicy, ToolAccess, WritePathGuard,
 };
 pub use schema::{generate_schema, IntegerSchema};
+pub use shell_ast::access::{
+    analyze_shell_command, DangerousShellKind, DangerousShellOperation, ShellAccessKind,
+    ShellAnalysis, ShellAnalysisContext, ShellAnalysisIssue, ShellDeferredWrite,
+    ShellDestinationMode, ShellEnvironmentEvidence, ShellFileAccess, ShellPathExtent,
+    ShellTransferKind,
+};
 pub use shell_ast::{
     classify_shell_command_safety, classify_shell_command_safety_with_probe,
     is_shell_command_read_only_ast, GitConfigProbe, ShellCommandSafety,
@@ -194,6 +205,6 @@ pub use tasks::{
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ClassifierProjection, ImageStore,
-    MutationIntent, SnapshotObserver, Tool, ToolContext, ToolControl, ToolOutputDelta,
-    ToolOutputObserver, ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
+    MutationIntent, ShellDispatchCheck, SnapshotObserver, Tool, ToolContext, ToolControl,
+    ToolOutputDelta, ToolOutputObserver, ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
 };

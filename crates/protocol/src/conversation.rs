@@ -540,11 +540,13 @@ impl TokenUsage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ToolChoice {
     #[default]
     Auto,
     None,
+    /// Require the declared function and disable parallel tool calls.
+    Named(String),
 }
 
 /// Caller-resolved wire value. Encoders write it and do not choose a level.
@@ -596,7 +598,7 @@ pub struct ConversationRequest {
     /// Provider body controls set by the calling application.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub prompt_cache_options: Option<PromptCacheWireOptions>,
-    /// Live turns keep Auto (omitted on the wire). Compact sets None with tools attached.
+    /// Live turns use Auto, compaction uses None, and named requests require a specific function.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub tool_choice: ToolChoice,
     /// Directory of on-disk image bytes for this session. Not part of the provider body.
@@ -647,6 +649,20 @@ impl ConversationRequest {
     pub fn with_parallel_tool_calls(mut self, parallel: bool) -> Self {
         self.parallel_tool_calls = Some(parallel);
         self
+    }
+
+    /// A named tool must have a nonempty name and exactly one matching declaration.
+    pub fn validate_tool_choice(&self) -> Result<(), ProviderStateError> {
+        let ToolChoice::Named(name) = &self.tool_choice else {
+            return Ok(());
+        };
+        let mut matching = self.tools.iter().filter(|tool| tool.name == *name);
+        if name.trim().is_empty() || matching.next().is_none() || matching.next().is_some() {
+            return Err(ProviderStateError::InvalidToolChoice {
+                reason: "named tool must be declared exactly once",
+            });
+        }
+        Ok(())
     }
 
     pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
@@ -825,6 +841,9 @@ pub enum ProviderStateError {
     InvalidPromptCacheOptions {
         reason: &'static str,
     },
+    InvalidToolChoice {
+        reason: &'static str,
+    },
     UnfinishedToolGroup {
         missing_call_ids: Vec<String>,
     },
@@ -868,6 +887,7 @@ impl fmt::Display for ProviderStateError {
             Self::InvalidPromptCacheOptions { reason } => {
                 write!(f, "invalid prompt cache options: {reason}")
             }
+            Self::InvalidToolChoice { reason } => write!(f, "invalid tool choice: {reason}"),
             Self::UnfinishedToolGroup { missing_call_ids } => {
                 write!(
                     f,

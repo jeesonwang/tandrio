@@ -89,9 +89,11 @@ fn child_ask(name: &str, agent_id: &str) -> (PermissionAsk, oneshot::Receiver<Pe
     let path = canonical_agent_path(agent_id);
     let (reply, rx) = oneshot::channel();
     let ask = PermissionAsk {
+        prompt_id: uuid::Uuid::now_v7(),
         name: name.to_string(),
         summary: format!("allow {name}"),
         preview: Some(PermissionPreview {
+            requirement: Default::default(),
             call_id: format!("call-{name}"),
             summary: format!("allow {name}"),
             display: None,
@@ -102,7 +104,7 @@ fn child_ask(name: &str, agent_id: &str) -> (PermissionAsk, oneshot::Receiver<Pe
             classifier_reason: None,
         }),
         grant: None,
-        reply,
+        reply: crate::permission_ui::PermissionAskReply::Standard(reply),
     };
     (ask, rx)
 }
@@ -558,6 +560,7 @@ fn subagent_view_parent_permission_still_clears_on_turn_end() {
     v.set_permission_preview(
         "bash",
         &PermissionPreview {
+            requirement: Default::default(),
             call_id: "parent-call".into(),
             summary: "parent bash".into(),
             display: None,
@@ -589,6 +592,7 @@ fn child_permission_stays_off_the_parent_transcript() {
     v.set_permission_preview(
         "bash",
         &PermissionPreview {
+            requirement: Default::default(),
             call_id: "call-1".into(),
             summary: "child bash".into(),
             display: None,
@@ -615,6 +619,7 @@ fn child_permission_stays_off_the_parent_transcript() {
     v.set_permission_preview(
         "bash",
         &PermissionPreview {
+            requirement: Default::default(),
             call_id: "child-only".into(),
             summary: "child only".into(),
             display: None,
@@ -3898,6 +3903,7 @@ fn frozen_subagent_view_does_not_pin_dead_mirror_and_blocks_parent_scrollback_or
     v.set_permission_preview(
         "edit_file",
         &PermissionPreview {
+            requirement: Default::default(),
             call_id: "c-edit".into(),
             summary: "src/main.rs".into(),
             display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
@@ -4170,6 +4176,7 @@ fn edit_preview_wheel_and_key_scroll_inside_subagent_view_do_not_scroll_parent()
     v.set_permission_preview(
         "edit_file",
         &PermissionPreview {
+            requirement: Default::default(),
             call_id: "perm-edit-1".into(),
             summary: "edit src/lib.rs".into(),
             display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {

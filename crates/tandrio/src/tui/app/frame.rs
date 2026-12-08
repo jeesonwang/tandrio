@@ -258,6 +258,11 @@ impl TuiView {
         };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
+        let permission_choices = self
+            .permission
+            .as_ref()
+            .map(PermissionCardState::choices)
+            .unwrap_or_default();
         let CardPresentation {
             layout: card_layout,
             title: card_title,
@@ -579,9 +584,9 @@ impl TuiView {
                         render_permission_card(
                             f,
                             layout,
-                            &card_title,
                             &card_header_lines,
                             &card_body_lines,
+                            permission_choices,
                             card_selected.unwrap_or(0),
                             card_hovered,
                         );
@@ -820,7 +825,7 @@ impl TuiView {
             pass.screen.card,
             2,
             pass.request.permission_body_lines,
-            PERMISSION_CHOICES.len() as u16,
+            state.option_count() as u16,
             state.body_scroll,
             state.selected,
         ))
@@ -861,8 +866,8 @@ impl TuiView {
         } else {
             0
         };
-        let permission_footer_lines = if self.permission.is_some() {
-            PERMISSION_CHOICES.len() as u16
+        let permission_footer_lines = if let Some(state) = &self.permission {
+            state.option_count() as u16
         } else {
             1
         };

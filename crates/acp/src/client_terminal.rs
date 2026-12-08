@@ -684,9 +684,13 @@ impl CommandBackend for ClientTerminalBackend {
         ReadonlyEnvPolicy::Untrusted
     }
 
+    fn checks_shell_dispatch_at_start(&self) -> bool {
+        true
+    }
+
     async fn spawn(
         &self,
-        spec: CommandSpec,
+        mut spec: CommandSpec,
         cancel: CancellationToken,
     ) -> BackendResult<Arc<dyn CommandHandle>> {
         // Client terminal capability and ACP confirmation are not a sandbox.
@@ -775,7 +779,8 @@ impl CommandBackend for ClientTerminalBackend {
         .map_err(|error| BackendError::io(error.to_string()))?;
         if let Some(helper) = shared.helper.clone() {
             let worker = Arc::clone(&shared);
-            let helper_spec = spec.clone();
+            let mut helper_spec = spec.clone();
+            helper_spec.shell_dispatch_check = None;
             tokio::spawn(async move {
                 let result = helper.prepare(helper_spec).await.map(Some);
                 if let Ok(Some(job)) = &result {
@@ -809,11 +814,23 @@ impl CommandBackend for ClientTerminalBackend {
         let pending = self.inner.terminals.reserve(resource_owner.clone());
         let params = serde_json::to_value(terminal_request(&session_id, &command, &args, &spec))
             .map_err(|error| BackendError::io(error.to_string()))?;
+        let dispatch_error = |error: crate::gateway::PeerDispatchError| {
+            terminal_rpc_error(ClientMethod::CreateTerminal, &error.into_protocol())
+        };
+        let request = peer
+            .prepare_terminal_create(
+                params,
+                shared.resource_owner.clone(),
+                CancellationToken::new(),
+            )
+            .map_err(dispatch_error)?;
         let commit = || {
             let mut start = shared.start.lock().expect("terminal start");
             if start.stopping || cancel.is_cancelled() {
-                return false;
+                return Err(BackendError::cancelled());
             }
+            spec.check_shell_dispatch()?;
+            let reply = request.enqueue().map_err(dispatch_error)?;
             *shared.deadline.lock().expect("terminal deadline") = if spec.deadline == Duration::MAX
             {
                 None
@@ -828,28 +845,19 @@ impl CommandBackend for ClientTerminalBackend {
                 .expect("sessions")
                 .push(spec.owner.session_id.clone());
             self.inner.creates.fetch_add(1, Ordering::SeqCst);
-            true
+            Ok(reply)
         };
-        let committed = match &self.inner.permit {
-            Some(permit) => permit.while_live(commit).unwrap_or(false),
+        let reply = match &self.inner.permit {
+            Some(permit) => permit
+                .while_live(commit)
+                .unwrap_or_else(|| Err(BackendError::cancelled())),
             None => commit(),
-        };
-        if !committed {
-            return Err(BackendError::cancelled());
-        }
-        let rpc_cancel = CancellationToken::new();
+        }?;
         let (tx, mut rx) = oneshot::channel();
-        let request_peer = peer.clone();
-        let request_owner = shared.resource_owner.clone();
         tokio::spawn(async move {
-            let result = request_peer
-                .request(
-                    ClientMethod::CreateTerminal,
-                    params,
-                    request_owner,
-                    rpc_cancel,
-                )
-                .await;
+            let result = reply
+                .await
+                .map_err(crate::gateway::PeerDispatchError::into_protocol);
             let _ = tx.send(result);
         });
         tokio::select! {

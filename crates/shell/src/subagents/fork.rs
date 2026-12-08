@@ -536,6 +536,7 @@ pub(crate) fn build_child_config_for_spawn_with_source(
 #[derive(Clone)]
 pub(crate) struct ChildBridgeOverrides {
     pub files: Option<Arc<dyn tools::FileBackend>>,
+    pub native_shell_files: Option<Arc<tools::NativeFileBackend>>,
     pub commands: Option<Arc<dyn tools::CommandBackend>>,
     pub remote_workspace: bool,
     pub agents_text: Option<String>,
@@ -574,30 +575,29 @@ pub(crate) fn build_child_tool_bridge_and_prompt_with(
         tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
         config.reload_spec.max_resident_subagents,
     );
-    let (files, commands, remote_workspace, agents_text, agent_paths, interaction) = match overrides
-    {
-        Some(o) => (
-            o.files,
-            o.commands,
-            o.remote_workspace,
-            o.agents_text,
-            o.agent_paths,
-            o.interaction,
-        ),
-        None => (
-            None,
-            None,
-            config.policy.policy.uses_remote_paths(),
-            None,
-            None,
-            None,
-        ),
-    };
+    let ChildBridgeOverrides {
+        files,
+        native_shell_files,
+        commands,
+        remote_workspace,
+        agents_text,
+        agent_paths,
+        interaction,
+    } = overrides.unwrap_or_else(|| ChildBridgeOverrides {
+        files: None,
+        native_shell_files: None,
+        commands: None,
+        remote_workspace: config.policy.policy.uses_remote_paths(),
+        agents_text: None,
+        agent_paths: None,
+        interaction: None,
+    });
     let mut bridge = if files.is_some() || commands.is_some() {
         let commands = commands.unwrap_or_else(|| {
             Arc::new(tools::NativeCommandBackend::new()) as Arc<dyn tools::CommandBackend>
         });
         ToolBridge::mvp_with(files, commands, file_op_lock)
+            .with_native_shell_files(native_shell_files)
     } else {
         ToolBridge::mvp().with_file_op_lock(file_op_lock)
     }

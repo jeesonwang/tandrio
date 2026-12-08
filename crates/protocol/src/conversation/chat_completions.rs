@@ -28,6 +28,7 @@ fn encode_chat_completions_inner(
     max_completion_tokens: Option<u32>,
     include_usage: bool,
 ) -> Result<Value, ProviderStateError> {
+    req.validate_tool_choice()?;
     let mut body = json!({"model": req.model, "stream": true});
     let mark_breakpoints =
         super::apply_openai_prompt_cache(req, ApiBackend::ChatCompletions, &mut body)?;
@@ -50,10 +51,17 @@ fn encode_chat_completions_inner(
                 }
             }))
             .collect::<Vec<_>>());
-        if req.tool_choice == ToolChoice::None {
-            body["tool_choice"] = json!("none");
-        } else if let Some(parallel) = req.parallel_tool_calls {
-            body["parallel_tool_calls"] = json!(parallel);
+        match &req.tool_choice {
+            ToolChoice::None => body["tool_choice"] = json!("none"),
+            ToolChoice::Named(name) => {
+                body["tool_choice"] = json!({"type": "function", "function": {"name": name}});
+                body["parallel_tool_calls"] = json!(false);
+            }
+            ToolChoice::Auto => {
+                if let Some(parallel) = req.parallel_tool_calls {
+                    body["parallel_tool_calls"] = json!(parallel);
+                }
+            }
         }
     }
     if let Some(limit) = max_completion_tokens {

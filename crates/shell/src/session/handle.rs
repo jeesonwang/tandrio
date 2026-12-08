@@ -1271,6 +1271,7 @@ impl SessionHandle {
             workspace,
             authorized_workspace: self.authorized_workspace.clone(),
             backends,
+            native_shell_files: bridge.native_shell_files().cloned(),
             budget: self.budget.clone(),
             discovery: self.extensions.discovery_source(),
             interaction: bridge.interaction(),

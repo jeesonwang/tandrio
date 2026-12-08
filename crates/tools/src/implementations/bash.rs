@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +9,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::unix::pipe::Receiver;
 use tokio::sync::mpsc::Sender;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -25,12 +25,16 @@ use crate::process_group::{
     pgid_has_live_members, poll_leader_unreaped, reap_leader, spawn_pgid_leader_with_pipes,
     terminate_controlled_pgid, wait_leader_unreaped, ChildOwnershipGuard, LeaderExit,
 };
-use crate::shell_state::{private_state_file, ShellState};
+use crate::shell_state::{private_state_file, ShellState, READONLY_STARTUP_ENV_KEYS};
 use crate::tasks::{
     TaskRegistry, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN, SIGTERM_GRACE,
     STOP_POST_KILL_DRAIN,
 };
-use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolOutputDelta, ToolRunResult};
+use crate::tool::{
+    ClassifierProjection, ShellDispatchCheck, Tool, ToolContext, ToolControl, ToolOutputDelta,
+    ToolRunResult,
+};
+use crate::ShellEnvironmentEvidence;
 
 pub const DEFAULT_BACKGROUND_MAX_RUNTIME: Duration = Duration::from_secs(36_000);
 
@@ -96,7 +100,10 @@ impl BashTool {
         }
     }
 
-    fn default_env_for_run(&self) -> Vec<(&'static str, &'static str)> {
+    fn default_env_for_run(
+        &self,
+        evidence: Option<&ShellEnvironmentEvidence>,
+    ) -> Vec<(&'static str, &'static str)> {
         if self.defaults_seeded.load(Ordering::Acquire) {
             return Vec::new();
         }
@@ -106,6 +113,12 @@ impl BashTool {
             ("PAGER", "cat"),
             ("NO_COLOR", "1"),
         ];
+        if let Some(inherited) = evidence.and_then(ShellEnvironmentEvidence::native_inherited) {
+            return ANTI_HANG_DEFAULTS
+                .into_iter()
+                .filter(|(key, _)| !inherited.contains_key(OsStr::new(key)))
+                .collect();
+        }
         match self.backend.readonly_env_policy() {
             ReadonlyEnvPolicy::Untrusted => Vec::new(),
             ReadonlyEnvPolicy::CleanIsolated => ANTI_HANG_DEFAULTS.to_vec(),
@@ -642,15 +655,86 @@ fn foreground_result(
     }
 }
 
-fn snapshot_state(state: &Mutex<ShellState>, ctx: &ToolContext) -> ShellState {
-    let mut guard = state.lock().expect("shell state");
-    if guard.cwd.as_os_str().is_empty() {
-        guard.cwd = ctx.cwd.clone();
+enum ShellLaunchError {
+    StateChanged,
+    Cancelled,
+    Native(std::io::Error),
+    Backend(Box<crate::BackendError>),
+}
+
+impl From<crate::BackendError> for ShellLaunchError {
+    fn from(err: crate::BackendError) -> Self {
+        if err.is_shell_dispatch_recheck() {
+            Self::StateChanged
+        } else {
+            Self::Backend(Box::new(err))
+        }
     }
-    ShellState {
-        cwd: guard.cwd.clone(),
-        exports: guard.exports.clone(),
+}
+
+impl ShellLaunchError {
+    fn check(decision: ShellDispatchCheck) -> Result<(), Self> {
+        match decision {
+            ShellDispatchCheck::Proceed => Ok(()),
+            ShellDispatchCheck::Recheck => Err(Self::StateChanged),
+            ShellDispatchCheck::Cancelled => Err(Self::Cancelled),
+        }
     }
+
+    fn into_result(self, summary: String) -> ToolRunResult {
+        match self {
+            Self::StateChanged => {
+                ToolRunResult::new(false, "", summary).with_control(ToolControl::ShellStateChanged)
+            }
+            Self::Cancelled => ToolRunResult::from_outcome(
+                protocol::InvocationOutcome::Cancelled,
+                "cancelled",
+                summary,
+            ),
+            Self::Native(err) => spawn_failed(summary, err),
+            Self::Backend(err) => backend_spawn_failed(summary, *err),
+        }
+    }
+}
+
+fn check_shell_dispatch(ctx: &ToolContext) -> ShellDispatchCheck {
+    if ctx.cancel.is_cancelled() {
+        return ShellDispatchCheck::Cancelled;
+    }
+    ctx.shell_dispatch_check
+        .as_ref()
+        .map_or(ShellDispatchCheck::Proceed, |check| check())
+}
+
+fn check_approved_shell_state(
+    state: &ShellState,
+    backend: &dyn CommandBackend,
+    ctx: &ToolContext,
+) -> ShellDispatchCheck {
+    if ctx.cancel.is_cancelled() {
+        return ShellDispatchCheck::Cancelled;
+    }
+    if ctx
+        .approved_shell_state
+        .as_ref()
+        .is_some_and(|approved| approved.cwd != state.cwd || approved.exports != state.exports)
+    {
+        return ShellDispatchCheck::Recheck;
+    }
+    if let Some(approved) = &ctx.approved_shell_environment {
+        let current = ShellEnvironmentEvidence::capture_for_exports(
+            backend,
+            &state.exports,
+            ctx.read_only_bash,
+        );
+        if ctx.cancel.is_cancelled() {
+            return ShellDispatchCheck::Cancelled;
+        }
+        if **approved != current {
+            return ShellDispatchCheck::Recheck;
+        }
+    }
+    ShellDispatchCheck::Proceed
 }
 
 fn apply_snapshot(state: &Mutex<ShellState>, snapshot: &crate::ShellStateSnapshot) {
@@ -1056,7 +1140,92 @@ impl BashTool {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // No await may hold this guard. Local launches run synchronously under it.
+    // Other backends receive the checked snapshot as their dispatch input.
+    fn with_launch_state<T>(
+        &self,
+        ctx: &ToolContext,
+        launch: impl FnOnce(&ShellState) -> Result<T, ShellLaunchError>,
+    ) -> Result<T, ShellLaunchError> {
+        let mut state = self.state.lock().expect("shell state");
+        if state.cwd.as_os_str().is_empty() {
+            state.cwd = ctx.cwd.clone();
+        }
+        ShellLaunchError::check(check_approved_shell_state(
+            &state,
+            self.backend.as_ref(),
+            ctx,
+        ))?;
+        launch(&state)
+    }
+
+    fn spawn_native(
+        &self,
+        ctx: &ToolContext,
+        command: &str,
+        state_path: Option<&Path>,
+    ) -> Result<(ChildOwnershipGuard, Receiver, Receiver), ShellLaunchError> {
+        self.with_launch_state(ctx, |state| {
+            let wrapped = match state_path {
+                Some(path) => state.wrap_command(command, path),
+                None => state.wrap_restore_only(command),
+            };
+            let shell = crate::shell_state::resolve_posix_shell();
+            let mut cmd = std::process::Command::new(shell.binary_path());
+            cmd.arg("-c")
+                .arg(wrapped)
+                .current_dir(&ctx.cwd)
+                .stdin(Stdio::null());
+            let evidence = ctx.approved_shell_environment.as_deref();
+            if let Some(inherited) = evidence.and_then(ShellEnvironmentEvidence::native_inherited) {
+                cmd.env_clear().envs(inherited);
+            }
+            cmd.envs(self.default_env_for_run(evidence));
+            if ctx.read_only_bash {
+                for key in READONLY_STARTUP_ENV_KEYS {
+                    cmd.env_remove(key);
+                }
+            }
+            ShellLaunchError::check(check_shell_dispatch(ctx))?;
+            spawn_pgid_leader_with_pipes(cmd).map_err(ShellLaunchError::Native)
+        })
+    }
+
+    async fn spawn_external(
+        &self,
+        ctx: &ToolContext,
+        cancel: CancellationToken,
+        build_spec: impl FnOnce(&ShellState) -> CommandSpec,
+    ) -> Result<Arc<dyn CommandHandle>, ShellLaunchError> {
+        if let Some(native) = self.backend.native_shell_environment_backend() {
+            return self.with_launch_state(ctx, |state| {
+                let spec = build_spec(state);
+                native.spawn_local(spec, cancel, || {
+                    ShellLaunchError::check(check_shell_dispatch(ctx))
+                })
+            });
+        }
+        let mut spec = self.with_launch_state(ctx, |state| Ok(build_spec(state)))?;
+        if self.backend.checks_shell_dispatch_at_start() {
+            let ctx = ctx.clone();
+            let state = self.state.clone();
+            let backend = self.backend.clone();
+            spec.shell_dispatch_check = Some(Arc::new(move || {
+                let state = state.lock().expect("shell state");
+                match check_approved_shell_state(&state, backend.as_ref(), &ctx) {
+                    ShellDispatchCheck::Proceed => check_shell_dispatch(&ctx),
+                    stopped => stopped,
+                }
+            }));
+        } else {
+            ShellLaunchError::check(check_shell_dispatch(ctx))?;
+        }
+        self.backend
+            .spawn(spec, cancel)
+            .await
+            .map_err(ShellLaunchError::from)
+    }
+
     async fn run_external(
         &self,
         ctx: &ToolContext,
@@ -1065,7 +1234,6 @@ impl BashTool {
         immediate_bg: bool,
         has_wait: bool,
         timeout_ms: Option<u64>,
-        snapshot: ShellState,
     ) -> ToolRunResult {
         let block_ms = args.block_until_ms.filter(|&ms| ms > 0);
         let live = if immediate_bg || block_ms.is_some() {
@@ -1087,34 +1255,39 @@ impl BashTool {
         } else {
             None
         };
-        let command = if self.backend.accepts_shell_wrapper() {
-            snapshot.wrap_restore_only(&args.command)
-        } else {
-            args.command.clone()
+        let build_spec = |state: &ShellState| {
+            let command = if self.backend.accepts_shell_wrapper() {
+                state.wrap_restore_only(&args.command)
+            } else {
+                args.command.clone()
+            };
+            let env = self
+                .default_env_for_run(ctx.approved_shell_environment.as_deref())
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect();
+            let mut spec = CommandSpec::new(
+                command,
+                ctx.cwd.clone(),
+                env,
+                timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(Duration::MAX),
+                ctx.execution_owner.clone(),
+                ctx.sandbox,
+            );
+            spec.restored_shell = Some(state.snapshot());
+            spec.approved_shell_environment = ctx.approved_shell_environment.clone();
+            // ACP confirmation must not downgrade RequireSandbox.
+            spec.acp_confirmed = ctx.acp_confirmed;
+            spec.capture_shell_state = !immediate_bg && !ctx.read_only_bash;
+            spec.clean_readonly_env = ctx.read_only_bash;
+            spec.stream = stream_sink(ctx);
+            spec.byte_stream = byte_stream_sink(ctx);
+            spec.output_observer = ctx.output_observer.clone();
+            spec.live_output = live.clone();
+            spec
         };
-        let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
-        for (key, value) in self.default_env_for_run() {
-            env.insert(OsString::from(key), OsString::from(value));
-        }
-        let mut spec = CommandSpec::new(
-            command,
-            ctx.cwd.clone(),
-            env,
-            timeout_ms
-                .map(Duration::from_millis)
-                .unwrap_or(Duration::MAX),
-            ctx.execution_owner.clone(),
-            ctx.sandbox,
-        );
-        spec.restored_shell = Some(snapshot.snapshot());
-        // ACP confirmation must not downgrade RequireSandbox.
-        spec.acp_confirmed = ctx.acp_confirmed;
-        spec.capture_shell_state = !immediate_bg && !ctx.read_only_bash;
-        spec.clean_readonly_env = ctx.read_only_bash;
-        spec.stream = stream_sink(ctx);
-        spec.byte_stream = byte_stream_sink(ctx);
-        spec.output_observer = ctx.output_observer.clone();
-        spec.live_output = live.clone();
 
         if !immediate_bg {
             let (generation, bash_cancel) = self.registry.arm();
@@ -1131,13 +1304,13 @@ impl BashTool {
                 generation,
                 link,
             };
-            let spawned = match self.backend.spawn(spec, bash_cancel).await {
+            let spawned = match self.spawn_external(ctx, bash_cancel, build_spec).await {
                 Ok(handle) => handle,
                 Err(err) => {
                     if let Some(res) = reservation {
                         res.release_start_failed();
                     }
-                    return backend_spawn_failed(summary, err);
+                    return err.into_result(summary);
                 }
             };
             if let Err(err) = announce_terminal(ctx, &spawned) {
@@ -1234,13 +1407,16 @@ impl BashTool {
                 .await;
         }
 
-        let handle = match self.backend.spawn(spec, CancellationToken::new()).await {
+        let handle = match self
+            .spawn_external(ctx, CancellationToken::new(), build_spec)
+            .await
+        {
             Ok(handle) => handle,
             Err(err) => {
                 if let Some(res) = reservation {
                     res.release_start_failed();
                 }
-                return backend_spawn_failed(summary, err);
+                return err.into_result(summary);
             }
         };
         if let Err(err) = announce_terminal(ctx, &handle) {
@@ -1621,29 +1797,18 @@ impl Tool for BashTool {
             _ if !immediate_bg && !has_wait => Some(120_000),
             _ => None,
         };
-        let snapshot = snapshot_state(&self.state, ctx);
         if ctx.cancel.is_cancelled() {
-            return ToolRunResult::from_outcome(
-                protocol::InvocationOutcome::Cancelled,
-                "cancelled",
-                summary,
-            );
+            return ShellLaunchError::Cancelled.into_result(summary);
         }
         if !self.backend.is_native()
+            || (ctx.approved_shell_environment.is_some()
+                && self.backend.native_shell_environment_backend().is_none())
             || ctx.output_observer.is_some()
             || ctx.terminal_observer.is_some()
             || ctx.sandbox == crate::SandboxRequirement::Required
         {
             return self
-                .run_external(
-                    ctx,
-                    &args,
-                    summary,
-                    immediate_bg,
-                    has_wait,
-                    timeout_ms,
-                    snapshot,
-                )
+                .run_external(ctx, &args, summary, immediate_bg, has_wait, timeout_ms)
                 .await;
         }
 
@@ -1664,24 +1829,11 @@ impl Tool for BashTool {
 
         if immediate_bg {
             let reservation = reservation.unwrap();
-            let wrapped = snapshot.wrap_restore_only(&args.command);
-            let shell = crate::shell_state::resolve_posix_shell();
-            let mut cmd = std::process::Command::new(shell.binary_path());
-            cmd.arg("-c")
-                .arg(&wrapped)
-                .current_dir(&ctx.cwd)
-                .stdin(Stdio::null());
-            for (key, value) in self.default_env_for_run() {
-                cmd.env(key, value);
-            }
-            if ctx.read_only_bash {
-                cmd.env_remove("BASH_ENV").env_remove("ENV");
-            }
-            let (guard, rx_stdout, rx_stderr) = match spawn_pgid_leader_with_pipes(cmd) {
+            let (guard, rx_stdout, rx_stderr) = match self.spawn_native(ctx, &args.command, None) {
                 Ok(tuple) => tuple,
                 Err(err) => {
                     reservation.release_start_failed();
-                    return spawn_failed(summary, err);
+                    return err.into_result(summary);
                 }
             };
 
@@ -1763,32 +1915,17 @@ impl Tool for BashTool {
                 }
             }
         };
-        let wrapped = match &state_file {
-            Some(file) => snapshot.wrap_command(&args.command, file.path()),
-            None => snapshot.wrap_restore_only(&args.command),
-        };
-
-        let shell = crate::shell_state::resolve_posix_shell();
-        let mut cmd = std::process::Command::new(shell.binary_path());
-        cmd.arg("-c")
-            .arg(&wrapped)
-            .current_dir(&ctx.cwd)
-            .stdin(Stdio::null());
-        for (key, value) in self.default_env_for_run() {
-            cmd.env(key, value);
-        }
-        if ctx.read_only_bash {
-            cmd.env_remove("BASH_ENV").env_remove("ENV");
-        }
-        let (mut guard, rx_stdout, rx_stderr) = match spawn_pgid_leader_with_pipes(cmd) {
-            Ok(tuple) => tuple,
-            Err(err) => {
-                if let Some(res) = reservation {
-                    res.release_start_failed();
+        let state_path = state_file.as_ref().map(|file| file.path());
+        let (mut guard, rx_stdout, rx_stderr) =
+            match self.spawn_native(ctx, &args.command, state_path) {
+                Ok(tuple) => tuple,
+                Err(err) => {
+                    if let Some(res) = reservation {
+                        res.release_start_failed();
+                    }
+                    return err.into_result(summary);
                 }
-                return spawn_failed(summary, err);
-            }
-        };
+            };
 
         let pgid = guard.pgid();
         let call_id = ctx

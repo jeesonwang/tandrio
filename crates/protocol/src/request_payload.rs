@@ -1,7 +1,7 @@
 //! Actual immutable request allocation. Claims and DTO have one lifetime.
 use crate::{
     BudgetExceeded, ContentBudget, ContentReservation, ConversationItem, ConversationRequest,
-    ProviderScope, ReasoningRequest, ToolSpec,
+    ProviderScope, ReasoningRequest, ToolChoice, ToolSpec,
 };
 use std::{collections::BTreeSet, mem::size_of, ops::Deref, path::Path, sync::Arc};
 
@@ -422,6 +422,17 @@ impl RequestBuilder {
     pub fn set_parallel_tool_calls(&mut self, parallel: Option<bool>) {
         self.allocation.request.parallel_tool_calls = parallel;
     }
+    /// Change tool selection, admitting storage for the new name before copying it.
+    pub fn set_tool_choice(&mut self, choice: &ToolChoice) -> Result<(), BudgetExceeded> {
+        if self.tool_choice == *choice {
+            return Ok(());
+        }
+        let retired = tool_choice_bytes(&self.tool_choice, false);
+        self.admit(0, tool_choice_bytes(choice, true))?;
+        self.allocation.request.tool_choice = choice.clone();
+        self.retire_bytes(retired);
+        Ok(())
+    }
 }
 fn image_text_capacity(image: &crate::ImageRef) -> usize {
     match image {
@@ -473,6 +484,12 @@ fn reasoning_bytes(r: &ReasoningRequest, copy: bool) -> usize {
             text(s, copy)
         }
         _ => 0,
+    }
+}
+fn tool_choice_bytes(choice: &ToolChoice, copy: bool) -> usize {
+    match choice {
+        ToolChoice::Named(name) => text(name, copy),
+        ToolChoice::Auto | ToolChoice::None => 0,
     }
 }
 fn tools_bytes(tools: &[ToolSpec], capacity: usize, copy: bool) -> usize {
@@ -533,6 +550,7 @@ fn request_bytes(r: &ConversationRequest, copy: bool) -> usize {
             }
         }))
         .saturating_add(reasoning_bytes(&r.reasoning, copy))
+        .saturating_add(tool_choice_bytes(&r.tool_choice, copy))
 }
 
 impl std::fmt::Debug for RequestAllocation {
@@ -557,6 +575,105 @@ impl serde::Serialize for RequestPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn named_tool_replacement_is_admitted_before_the_old_name_is_released() {
+        let provider = ProviderScope::new(crate::ApiBackend::ChatCompletions, "aa", "m");
+        let old_choice = crate::ToolChoice::Named("respond_approval".into());
+        let base_budget = ContentBudget::new(4, 1024);
+        let builder = RequestBuilder::copy_model_context(
+            &[],
+            &BTreeSet::new(),
+            provider.clone(),
+            vec![],
+            "",
+            None,
+            Some(&base_budget),
+        )
+        .unwrap();
+        let base_bytes = base_budget.snapshot().bytes;
+        drop(builder);
+
+        let budget = ContentBudget::new(4, base_bytes + 16 + 3);
+        let mut builder = RequestBuilder::copy_model_context(
+            &[],
+            &BTreeSet::new(),
+            provider,
+            vec![],
+            "",
+            None,
+            Some(&budget),
+        )
+        .unwrap();
+        let base = budget.snapshot();
+        builder.set_tool_choice(&old_choice).unwrap();
+        builder.set_tool_choice(&old_choice).unwrap();
+        let with_choice = budget.snapshot();
+        assert_eq!(with_choice.bytes, base.bytes + 16);
+        assert_eq!(with_choice.items, base.items);
+
+        let too_large = crate::ToolChoice::Named("long".into());
+        assert_eq!(
+            builder
+                .set_tool_choice(&too_large)
+                .unwrap_err()
+                .requested_bytes,
+            4
+        );
+        assert_eq!(builder.tool_choice, old_choice);
+        assert_eq!(budget.snapshot(), with_choice);
+
+        builder
+            .set_tool_choice(&crate::ToolChoice::Named("new".into()))
+            .unwrap();
+        assert_eq!(budget.snapshot().bytes, base.bytes + 3);
+        builder.set_tool_choice(&crate::ToolChoice::None).unwrap();
+        assert_eq!(builder.tool_choice, crate::ToolChoice::None);
+        assert_eq!(budget.snapshot(), base);
+        drop(builder);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn independent_named_tool_copy_admits_its_own_storage_and_releases_it_on_drop() {
+        let mut request = ConversationRequest::new(
+            ProviderScope::new(crate::ApiBackend::ChatCompletions, "aa", "m"),
+            vec![],
+            vec![],
+        );
+        let base = request_bytes(&request, false);
+        let mut name = String::with_capacity(64);
+        name.push_str("respond_approval");
+        let capacity = name.capacity();
+        request.tool_choice = crate::ToolChoice::Named(name);
+        let retained = base + capacity;
+        let copied = base + 16;
+        let budget = ContentBudget::new(4, retained + copied);
+        let request = RequestBuilder::adopt(request, Some(&budget))
+            .unwrap()
+            .freeze();
+        assert_eq!(budget.snapshot().bytes, retained);
+
+        let last_byte = budget.try_reserve(0, 1).unwrap();
+        assert!(request.try_to_builder().is_err());
+        assert_eq!(budget.snapshot().bytes, retained + 1);
+        drop(last_byte);
+        let mut copy = request.try_to_builder().unwrap();
+        assert_eq!(budget.snapshot().bytes, retained + copied);
+        drop(request);
+        assert_eq!(budget.snapshot().bytes, copied);
+
+        copy.set_route(&ProviderScope::new(crate::ApiBackend::Responses, "bb", "n"))
+            .unwrap();
+        let request = copy.freeze();
+        assert_eq!(
+            request.tool_choice,
+            crate::ToolChoice::Named("respond_approval".into())
+        );
+        assert_eq!(budget.snapshot().bytes, copied);
+        drop(request);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
     #[test]
     fn native_request_checked_filter_retires_actual_removed_image_storage() {
         let budget = ContentBudget::new(256, 1024 * 1024);

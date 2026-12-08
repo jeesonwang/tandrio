@@ -96,6 +96,8 @@ pub async fn generate_session_title_from_excerpt(
 
     let temperature = Temperature::new(0.2)?;
     let options = AuxCallOptions {
+        response_contract: super::AuxResponseContract::Text,
+        review_endpoint: None,
         role: AuxModelRole::SessionTitle,
         temperature: Some(temperature),
         thinking_level: Some(ThinkingLevel::Off),
@@ -118,7 +120,7 @@ pub async fn generate_session_title_from_excerpt(
         return None;
     }
 
-    let raw_candidate = extract_title_candidate(&response.text())?;
+    let raw_candidate = extract_title_candidate(&response.response.text())?;
     let clean = sanitize_title(&raw_candidate);
     if clean.is_empty() || is_prompt_example_echo(&clean) {
         return None;

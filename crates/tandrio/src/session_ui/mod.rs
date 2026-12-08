@@ -60,6 +60,8 @@ pub use event_loop::run_session_loop;
 pub(crate) use event_loop::run_session_loop_with_factory;
 use event_loop::{run_session_loop_with_max_turns, spawn_crossterm_events};
 #[cfg(test)]
+pub(crate) use event_loop::{CapturedTerminalEvent, TerminalEventCapture};
+#[cfg(test)]
 pub(crate) use overlay_build::{
     cached_skill, copy_overlay_from_items, finish_skills_reload, handle_model_command,
     model_overlay_from, open_mcps_overlay, open_session_picker, open_skills_overlay,
@@ -89,6 +91,8 @@ pub(crate) trait TerminalEvents {
         let _ = event;
         None
     }
+
+    fn clear_stale_left_release(&mut self) {}
 }
 
 impl TerminalEvents for NullView {}
@@ -98,6 +102,10 @@ impl TerminalEvents for TuiView {
         let out = self.handle_crossterm(event);
         self.draw_if_dirty();
         out
+    }
+
+    fn clear_stale_left_release(&mut self) {
+        self.cancel_pointer_capture();
     }
 }
 
@@ -127,6 +135,8 @@ pub async fn run_session_ui_with_options(
     run_session_ui_with_input_options(cwd, sampler, permission, asks_rx, options, None).await
 }
 
+/// With an injected input channel, capture permission answers with
+/// [`InteractivePermission::capture_line`] before sending them.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_ui_with_input(
     cwd: PathBuf,
@@ -163,6 +173,10 @@ pub async fn run_session_ui_with_input(
     .await
 }
 
+/// Runs the terminal UI or an injected input channel. For injected input,
+/// [`InteractivePermission::capture_line`] binds answers to the presented prompt.
+/// On terminals without key release events, press Tab after a shortcut is
+/// blocked to re-enable it on the current permission card.
 pub async fn run_session_ui_with_input_options(
     cwd: PathBuf,
     sampler: SamplerConfig,
@@ -272,7 +286,7 @@ pub async fn run_session_ui_with_input_options(
         view.set_show_timestamps(show_timestamps);
         view.replace_items(&items);
         view.reset_usage();
-        let term_rx = spawn_crossterm_events();
+        let term_rx = spawn_crossterm_events(permission.clone());
         run_session_loop_with_max_turns(
             handle,
             events,

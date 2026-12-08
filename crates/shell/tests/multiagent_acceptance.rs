@@ -6,6 +6,9 @@
 //! inside isolated `tempfile::tempdir()` workspaces with deterministic barriers/`Notify`
 //! and real spawned `bash` OS processes.
 
+#[path = "support/aux_fixture.rs"]
+mod aux_fixture;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -8709,17 +8712,24 @@ struct ComplexDifficultyAuxClient;
 impl shell::AuxLlmClient for ComplexDifficultyAuxClient {
     async fn complete(
         &self,
-        _route: &RouteSnapshot,
+        route: &RouteSnapshot,
         _request: ConversationRequest,
         options: &shell::AuxCallOptions,
         _cancel: &CancellationToken,
-    ) -> Result<ConversationResponse, shell::AuxLlmError> {
+    ) -> Result<sampler::OneShotCompletion, shell::AuxLlmFailure> {
         let text = match options.role {
             shell::AuxModelRole::DifficultyClassify => r#"{"difficulty":"complex"}"#,
             shell::AuxModelRole::SessionTitle => r#"{"title":"auto effort test"}"#,
-            shell::AuxModelRole::ApprovalClassify => r#"{"verdict":"allow"}"#,
+            shell::AuxModelRole::ApprovalClassify => r#"{"verdict":"allow","reason":""}"#,
         };
-        Ok(ConversationResponse::assistant(text, Vec::new()))
+        Ok(sampler::OneShotCompletion {
+            response: if options.role == shell::AuxModelRole::ApprovalClassify {
+                aux_fixture::approval_response(text)
+            } else {
+                ConversationResponse::assistant(text, Vec::new())
+            },
+            endpoint: aux_fixture::endpoint(route, options.response_contract),
+        })
     }
 }
 

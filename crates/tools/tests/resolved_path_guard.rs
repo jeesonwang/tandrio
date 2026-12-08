@@ -656,3 +656,44 @@ async fn remote_reads_in_declared_additional_roots_remain_supported() {
         1
     );
 }
+
+#[test]
+fn opaque_file_backend_is_never_probed_for_shell_target_metadata() {
+    use tools::{
+        analyze_shell_command, BackendShell, ReadonlyEnvPolicy, ShellAnalysisContext,
+        ShellAnalysisIssue, ShellEnvironmentEvidence,
+    };
+    let p = policy(vec![]);
+    let backend = Arc::new(RedirectBackend::new("/workspace/alias"));
+    let ctx = context(backend.clone(), &p);
+    for cwd in [Path::new("/workspace"), Path::new("")] {
+        let cmd = "cp source alias";
+        let a = analyze_shell_command(
+            cmd,
+            &ShellAnalysisContext {
+                cwd,
+                exports: &[],
+                shell: &BackendShell::Bash {
+                    program: "bash".into(),
+                },
+                environment: &ShellEnvironmentEvidence::for_analysis_test(
+                    ReadonlyEnvPolicy::CleanIsolated,
+                    None,
+                ),
+            },
+        );
+        let resolution = ctx.resolve_shell_accesses(&a, &p, None, false);
+        let ev = resolution.evaluate(cmd, &a, &p, &ctx.cwd);
+        assert!(ev
+            .unverifiable
+            .contains(&ShellAnalysisIssue::TargetProofUnavailable));
+        if !cwd.is_absolute() {
+            assert!(ev.unverifiable.contains(&ShellAnalysisIssue::UnknownCwd));
+        }
+    }
+    assert_eq!(
+        backend.resolves.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert!(backend.io.lock().unwrap().is_empty());
+}

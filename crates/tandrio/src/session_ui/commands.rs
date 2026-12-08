@@ -351,6 +351,52 @@ impl SessionRuntime {
         }
     }
 
+    pub(crate) fn answer_permission_line(
+        &mut self,
+        prompt_id: uuid::Uuid,
+        line: &str,
+        view: &mut dyn SessionView,
+    ) {
+        let Some(ask) = self
+            .active_ask
+            .as_ref()
+            .filter(|ask| ask.prompt_id == prompt_id && !ask.reply.is_closed())
+        else {
+            return;
+        };
+        if self.permission.presented_prompt() != Some(prompt_id) || !view.permission_presented() {
+            return;
+        }
+        let once = ask.is_once();
+        let reusable = ask.allows_reusable();
+        let answer = line.trim();
+        let decision = match answer {
+            "1" if !reusable => PermissionDecision::Allow,
+            "2" if !reusable => PermissionDecision::Deny,
+            "y" | "Y" => PermissionDecision::Allow,
+            "a" | "A" if reusable => PermissionDecision::AllowSession,
+            "w" | "W" if reusable => PermissionDecision::Allow,
+            "n" | "N" => PermissionDecision::Deny,
+            _ => return,
+        };
+        let Some(ask) = self.active_ask.take() else {
+            return;
+        };
+        dismiss_delete_overlay(&mut self.pending_delete, view);
+        let allowed = matches!(
+            decision,
+            PermissionDecision::Allow | PermissionDecision::AllowSession
+        );
+        if once {
+            ask.respond_once(allowed);
+        } else if ask.respond_standard(decision).is_ok() && matches!(answer, "w" | "W") {
+            self.permission.set_bypass(true);
+            sync_permission_view(&self.permission, view);
+        }
+        view.permission_resolved(allowed);
+        super::session_ops::promote_permission_ask(self, view);
+    }
+
     pub(crate) async fn handle_line(
         &mut self,
         line: String,
@@ -381,28 +427,8 @@ impl SessionRuntime {
             return None;
         }
 
+        // Queued composer and untagged line events cannot answer a permission prompt.
         if self.active_ask.is_some() {
-            dismiss_delete_overlay(&mut self.pending_delete, view);
-            let decision = match line.trim() {
-                "y" | "Y" => PermissionDecision::Allow,
-                "a" | "A" => PermissionDecision::AllowSession,
-                "w" | "W" => {
-                    self.permission.set_bypass(true);
-                    sync_permission_view(&self.permission, view);
-                    PermissionDecision::Allow
-                }
-                "n" | "N" => PermissionDecision::Deny,
-                _ => return None,
-            };
-            if let Some(ask) = self.active_ask.take() {
-                let allowed = matches!(
-                    decision,
-                    PermissionDecision::Allow | PermissionDecision::AllowSession
-                );
-                let _ = ask.reply.send(decision);
-                view.permission_resolved(allowed);
-                super::session_ops::promote_permission_ask(self, view);
-            }
             return None;
         }
 

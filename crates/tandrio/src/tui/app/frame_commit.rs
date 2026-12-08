@@ -120,6 +120,7 @@ impl TuiView {
             Rect::default()
         };
         self.geometry.card_layout = card_layout;
+        self.permission_frame_drawn = self.permission.is_some();
         if !self.subagent_view_stack.is_empty() {
             self.rebuild_child_hits(page as usize);
         } else {

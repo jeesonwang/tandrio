@@ -12,6 +12,7 @@ use protocol::ExecutionOwner;
 
 use crate::rules::BashEnforcement;
 use crate::shell_state::ShellStateSnapshot;
+use crate::{ShellDispatchCheck, ShellEnvironmentEvidence};
 
 use super::{BackendError, BackendResult};
 
@@ -67,6 +68,11 @@ pub struct CommandSpec {
     pub capture_shell_state: bool,
     /// Private cwd and exports. Client terminals must not copy this onto the wire.
     pub restored_shell: Option<ShellStateSnapshot>,
+    /// Local approval evidence for launch. This stays off transport wires.
+    /// Direct native callers with evidence must leave `env` empty.
+    pub approved_shell_environment: Option<Arc<ShellEnvironmentEvidence>>,
+    /// Process-local admission check for an opted-in backend's actual start.
+    pub shell_dispatch_check: Option<Arc<dyn Fn() -> ShellDispatchCheck + Send + Sync>>,
     pub stream: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub byte_stream: Option<ByteStream>,
     /// Optional reliable output path; native preview callbacks remain best effort.
@@ -95,11 +101,22 @@ impl CommandSpec {
             client_terminal: false,
             capture_shell_state: false,
             restored_shell: None,
+            approved_shell_environment: None,
+            shell_dispatch_check: None,
             stream: None,
             byte_stream: None,
             output_observer: None,
             live_output: None,
             clean_readonly_env: false,
+        }
+    }
+
+    /// Consume the local admission check immediately before committing to start.
+    pub fn check_shell_dispatch(&mut self) -> BackendResult<()> {
+        match self.shell_dispatch_check.take().map(|check| check()) {
+            None | Some(ShellDispatchCheck::Proceed) => Ok(()),
+            Some(ShellDispatchCheck::Recheck) => Err(BackendError::shell_dispatch_recheck()),
+            Some(ShellDispatchCheck::Cancelled) => Err(BackendError::cancelled()),
         }
     }
 }
@@ -306,6 +323,18 @@ pub trait CommandBackend: Send + Sync {
 
     fn readonly_env_policy(&self) -> ReadonlyEnvPolicy {
         ReadonlyEnvPolicy::Untrusted
+    }
+
+    /// The backend consumes `CommandSpec::shell_dispatch_check` after preparation
+    /// and immediately before committing to start the command.
+    fn checks_shell_dispatch_at_start(&self) -> bool {
+        false
+    }
+
+    /// The concrete local launcher for calls that bind captured shell environments.
+    #[doc(hidden)]
+    fn native_shell_environment_backend(&self) -> Option<&super::NativeCommandBackend> {
+        None
     }
 }
 

@@ -1,3 +1,6 @@
+#[path = "support/aux_fixture.rs"]
+mod aux_fixture;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,20 +21,24 @@ use shell::session::ClientSubmission;
 use shell::{
     AgentHost, AuxCallOptions, AuxLlmClient, AuxLlmError, AuxModelRole, ChildConfigResolver,
     ChildSessionConfig, FollowUpRoute, PermissionMode, PersistedChildConfig, ReloadConfigError,
-    RouteSnapshot, SessionCommand, SessionConfigChange, SessionEvent, SessionHandle, SessionWiring,
-    SmallModelRoute, SubagentBoot, ToolBackends, TurnOutcome,
+    RouteSnapshot, SessionCommand, SessionConfigChange, SessionEvent, SessionEventReceiver,
+    SessionHandle, SessionWiring, SmallModelRoute, SubagentBoot, ToolBackends, TurnOutcome,
 };
 use skills::SkillsConfig;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tools::permission::AtomicModeState;
 use tools::{
-    AtomicPermission, BackendError, BackendOperationContext, BackendResult, BashEnforcement,
-    ClassifierProjection, DirectoryEntry, ErasedTool, FileBackend, FileIntent,
-    NativeCommandBackend, PathIdentity, PermissionDecision, PermissionGrant, PermissionHandle,
-    PermissionPolicy, PermissionPreview, RegisteredTool, RegistrationAccess, SessionPolicy,
-    TaskStatus, TerminationReason, TextRevision, TextSnapshot, ToolContext, ToolOrigin,
-    ToolRunResult, WaitBounds, WriteGuarantee, WritePrecondition, WriteReceipt,
+    AtomicPermission, BackendError, BackendOperationContext, BackendResult, BackendShell,
+    BashEnforcement, ClassifierProjection, CommandBackend, CommandHandle, CommandSpec,
+    DangerousShellKind, DirectoryEntry, ErasedTool, FileBackend, FileIntent, IdleCommandHandle,
+    NativeCommandBackend, OnceApprovalReason, OnceApprovalReceipt, OnceApprovalReply,
+    OnceApprovalRequest, PathIdentity, PermissionDecision, PermissionGrant, PermissionHandle,
+    PermissionPolicy, PermissionPreview, PermissionRequirement, PermissionRule, RegisteredTool,
+    RegistrationAccess, RuleAction, RuleTool, SessionPolicy, ShellAnalysisIssue, TaskStatus,
+    TerminationReason, TextRevision, TextSnapshot, ToolContext, ToolOrigin, ToolRunResult,
+    WaitBounds, WriteGuarantee, WritePrecondition, WriteReceipt,
 };
 
 fn test_endpoint(provider: &str, model: &str) -> EndpointUpdate {
@@ -216,7 +223,8 @@ impl AuxLlmClient for MockAuxClient {
         request: ConversationRequest,
         options: &AuxCallOptions,
         cancel: &CancellationToken,
-    ) -> Result<ConversationResponse, AuxLlmError> {
+    ) -> Result<sampler::OneShotCompletion, shell::AuxLlmFailure> {
+        let endpoint = aux_fixture::endpoint(route, options.response_contract);
         self.calls.lock().unwrap().push(RecordedAuxCall {
             role: options.role,
             route: route.clone(),
@@ -229,8 +237,12 @@ impl AuxLlmClient for MockAuxClient {
             .unwrap()
             .get_mut(Self::role_key(options.role))
             .and_then(VecDeque::pop_front);
-        match next {
-            Some(AuxAction::Text(s)) => Ok(ConversationResponse::assistant(&s, vec![])),
+        let response = |s: &str| match options.response_contract {
+            shell::AuxResponseContract::Text => ConversationResponse::assistant(s, vec![]),
+            shell::AuxResponseContract::Approval(_) => aux_fixture::approval_response(s),
+        };
+        let result = match next {
+            Some(AuxAction::Text(s)) => Ok(response(&s)),
             Some(AuxAction::Err(e)) => Err(e),
             Some(AuxAction::HoldThen {
                 started,
@@ -240,7 +252,7 @@ impl AuxLlmClient for MockAuxClient {
                 started.notify_one();
                 tokio::select! {
                     _ = release.notified() => match result {
-                        Ok(s) => Ok(ConversationResponse::assistant(&s, vec![])),
+                        Ok(s) => Ok(response(&s)),
                         Err(e) => Err(e),
                     },
                     _ = cancel.cancelled() => Err(AuxLlmError::Cancelled),
@@ -255,7 +267,16 @@ impl AuxLlmClient for MockAuxClient {
                 "unexpected {:?} call",
                 options.role
             ))),
-        }
+        };
+        result
+            .map(|response| sampler::OneShotCompletion { response, endpoint })
+            .map_err(|error| {
+                let mut failure = shell::AuxLlmFailure::from(error);
+                if matches!(failure.error, AuxLlmError::ContextExceeded(_)) {
+                    failure.context_headroom = sampler::ContextHeadroomEvidence::Insufficient;
+                }
+                failure
+            })
     }
 }
 
@@ -264,6 +285,10 @@ struct RecordingPermission {
     decisions: Mutex<VecDeque<PermissionDecision>>,
     previews: Mutex<Vec<(String, PermissionPreview)>>,
     gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    once_decisions: Mutex<VecDeque<bool>>,
+    once_requests: Mutex<Vec<OnceApprovalRequest>>,
+    once_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    on_once_confirm: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl RecordingPermission {
@@ -273,6 +298,10 @@ impl RecordingPermission {
             decisions: Mutex::new(decisions.into_iter().collect()),
             previews: Mutex::new(Vec::new()),
             gate: Mutex::new(None),
+            once_decisions: Mutex::new(VecDeque::new()),
+            once_requests: Mutex::new(Vec::new()),
+            once_gate: Mutex::new(None),
+            on_once_confirm: Mutex::new(None),
         })
     }
 
@@ -287,6 +316,27 @@ impl RecordingPermission {
 
     fn previews(&self) -> Vec<(String, PermissionPreview)> {
         self.previews.lock().unwrap().clone()
+    }
+
+    fn with_once_decisions(
+        self: Arc<Self>,
+        decisions: impl IntoIterator<Item = bool>,
+    ) -> Arc<Self> {
+        self.once_decisions.lock().unwrap().extend(decisions);
+        self
+    }
+
+    fn set_once_gate(&self, started: Arc<Notify>, release: Arc<Notify>) {
+        *self.once_gate.lock().unwrap() = Some((started, release));
+    }
+
+    fn once_requests(&self) -> Vec<OnceApprovalRequest> {
+        self.once_requests.lock().unwrap().clone()
+    }
+
+    #[cfg(unix)]
+    fn before_once_confirm(&self, action: impl FnOnce() + Send + 'static) {
+        *self.on_once_confirm.lock().unwrap() = Some(Box::new(action));
     }
 }
 
@@ -322,6 +372,35 @@ impl PermissionHandle for RecordingPermission {
             .unwrap()
             .pop_front()
             .unwrap_or(PermissionDecision::Deny)
+    }
+
+    async fn request_once(&self, request: &OnceApprovalRequest) -> OnceApprovalReply {
+        let preview = request
+            .host_preview()
+            .expect("once request must bind its preview");
+        assert_eq!(preview.requirement, PermissionRequirement::Once);
+        self.once_requests.lock().unwrap().push(request.clone());
+        let gate = self.once_gate.lock().unwrap().take();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
+        let decision = self.once_decisions.lock().unwrap().pop_front();
+        match decision {
+            Some(true) => {
+                let action = self.on_once_confirm.lock().unwrap().take();
+                if let Some(action) = action {
+                    action();
+                }
+                OnceApprovalReply::Confirmed(OnceApprovalReceipt::for_binding(&request.binding))
+            }
+            Some(false) => OnceApprovalReply::Denied,
+            None => OnceApprovalReply::Unavailable,
+        }
+    }
+
+    fn mode_snapshot(&self) -> Option<(AtomicModeState, u64)> {
+        self.inner.mode_snapshot()
     }
 
     fn set_bypass(&self, on: bool) {
@@ -390,7 +469,7 @@ impl ErasedTool for MockMcpTool {
     }
 }
 
-async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
+fn submit_prompt(handle: &SessionHandle, id: &str, text: &str) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
         accepted_to: None,
@@ -401,7 +480,11 @@ async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
         route: FollowUpRoute::Queue,
         respond_to: tx,
     });
-    timeout(Duration::from_secs(10), rx)
+    rx
+}
+
+async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
+    timeout(Duration::from_secs(10), submit_prompt(handle, id, text))
         .await
         .expect("prompt timed out")
         .expect("prompt dropped")
@@ -472,26 +555,40 @@ async fn auto_layer3_allow_executes_and_block_or_error_asks_human_with_reason() 
 
     let aux = MockAuxClient::new();
     // 1) bash allow -> executes cleanly
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
     // 2) docs__delete block -> asks human with sanitized reason; human allows once
     aux.push_text(
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"block","reason":"deletes <b>docs</b> record"}"#,
     );
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"deletes <b>docs</b> record","thinking":"audit-only-marker PRIVATE_SHELL_FIXTURE"}"#);
     // 3) docs__delete block -> asks human; human denies -> InvocationOutcome::Denied
     aux.push_text(
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"block","reason":"destructive delete"}"#,
     );
-    // 4) bash stage1 timeout -> stage2 on alpha -> error -> asks human with reason; human allows
-    aux.push_err(AuxModelRole::ApprovalClassify, AuxLlmError::Timeout);
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"destructive delete","thinking":"audit-only-marker PRIVATE_SHELL_FIXTURE"}"#);
+    // 4) bash stage1 context overflow -> stage2 on alpha -> error -> asks human with reason; human allows
+    aux.push_err(
+        AuxModelRole::ApprovalClassify,
+        AuxLlmError::ContextExceeded("input exceeds window".into()),
+    );
     aux.push_err(
         AuxModelRole::ApprovalClassify,
         AuxLlmError::RequestFailed("upstream boom".into()),
     );
-    // 5) After switching to beta/model-beta: stage1 timeout -> stage2 on beta -> allow
-    aux.push_err(AuxModelRole::ApprovalClassify, AuxLlmError::Timeout);
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    // 5) After switching to beta/model-beta: stage1 context shortfall -> stage2 on beta -> allow
+    aux.push_err(
+        AuxModelRole::ApprovalClassify,
+        AuxLlmError::ContextExceeded("input exceeds window".into()),
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":"","thinking":"Verified scope."}"#,
+    );
     // 6) After switching main route to match small/model-small: stage1 timeout -> NO stage2 -> Ask
     aux.push_err(AuxModelRole::ApprovalClassify, AuxLlmError::Timeout);
 
@@ -607,6 +704,7 @@ async fn auto_layer3_allow_executes_and_block_or_error_asks_human_with_reason() 
     assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
     let mut saw_denied = false;
     while let Ok(Some(event)) = timeout(Duration::from_millis(50), ev.recv()).await {
+        assert!(!format!("{event:?}").contains("PRIVATE_SHELL_FIXTURE"));
         if let SessionEvent::ToolFinished {
             call_id,
             outcome: InvocationOutcome::Denied,
@@ -623,7 +721,7 @@ async fn auto_layer3_allow_executes_and_block_or_error_asks_human_with_reason() 
         "human denial must produce InvocationOutcome::Denied"
     );
 
-    // Turn 4: stage1 timeout -> stage2 (model-alpha) error -> human prompt with populated reason
+    // Turn 4: stage1 context overflow -> stage2 (model-alpha) error -> human prompt with populated reason
     assert_eq!(
         prompt(&handle, "p4", "timeout err").await,
         TurnOutcome::Completed {
@@ -650,7 +748,7 @@ async fn auto_layer3_allow_executes_and_block_or_error_asks_human_with_reason() 
         .await
         .unwrap();
 
-    // Turn 5: stage1 timeout -> stage2 must run on model-beta!
+    // Turn 5: stage1 context overflow -> stage2 must run on model-beta!
     assert_eq!(
         prompt(&handle, "p5", "via beta").await,
         TurnOutcome::Completed {
@@ -690,6 +788,13 @@ async fn auto_layer3_allow_executes_and_block_or_error_asks_human_with_reason() 
     );
     assert_eq!(perm.previews().len(), 4);
 
+    let visible = format!(
+        "{:?} {:?} {:?}",
+        handle.items().await.unwrap(),
+        perm.previews(),
+        aux.calls_for(AuxModelRole::ApprovalClassify)
+    );
+    assert!(!visible.contains("PRIVATE_SHELL_FIXTURE"));
     handle.shutdown().await.unwrap();
 }
 
@@ -705,7 +810,10 @@ async fn auto_layer3_truncated_pending_call_asks_human_even_if_classifier_would_
 
     let aux = MockAuxClient::new();
     // Even though classifier would allow if called, truncated pending calls MUST NOT invoke it.
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
 
     let perm =
         RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Deny]).auto_on();
@@ -732,7 +840,7 @@ async fn auto_layer3_truncated_pending_call_asks_human_even_if_classifier_would_
             completed_calls(vec![tool_call(
                 "t-bash",
                 "bash",
-                json!({"command": "printf 'before'\rprintf 'after'"}),
+                json!({"command": "printf 'before\rafter'"}),
             )]),
             completed_calls(vec![tool_call(
                 "long-bash",
@@ -926,6 +1034,852 @@ impl FileBackend for RemoteProtectedBackend {
     }
 }
 
+#[derive(Default)]
+struct RecordingCommandBackend {
+    commands: Mutex<Vec<String>>,
+}
+
+impl RecordingCommandBackend {
+    fn commands(&self) -> Vec<String> {
+        self.commands.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl CommandBackend for RecordingCommandBackend {
+    async fn spawn(
+        &self,
+        spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> BackendResult<Arc<dyn CommandHandle>> {
+        self.commands.lock().unwrap().push(spec.command);
+        Ok(Arc::new(IdleCommandHandle))
+    }
+
+    fn accepts_shell_wrapper(&self) -> bool {
+        false
+    }
+
+    fn shell_capability(&self) -> BackendShell {
+        BackendShell::Bash {
+            program: "/bin/bash".into(),
+        }
+    }
+}
+
+fn bash_allow_policy(file_rule: Option<(RuleAction, RuleTool, &str)>) -> SessionPolicy {
+    let mut rules = vec![PermissionRule {
+        action: RuleAction::Allow,
+        tool: RuleTool::Bash,
+        pattern: None,
+    }];
+    if let Some((action, tool, path)) = file_rule {
+        rules.push(PermissionRule {
+            action,
+            tool,
+            pattern: Some(path.into()),
+        });
+    }
+    SessionPolicy {
+        policy: PermissionPolicy::compile(&rules).unwrap(),
+        ..SessionPolicy::default()
+    }
+}
+
+fn bash_call(id: &str, command: &str) -> ScriptedResponse {
+    completed_calls(vec![tool_call(id, "bash", json!({"command": command}))])
+}
+
+async fn tool_outcome(events: &mut SessionEventReceiver, id: &str) -> InvocationOutcome {
+    timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.recv().await {
+            if let SessionEvent::ToolFinished {
+                call_id, outcome, ..
+            } = event
+            {
+                if call_id == id {
+                    return outcome;
+                }
+            }
+        }
+        panic!("events closed before tool {id} finished");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for tool {id}"))
+}
+
+async fn remote_shell_session(
+    storage: &Path,
+    mode: PermissionMode,
+    policy: SessionPolicy,
+    perm: Arc<RecordingPermission>,
+    aux: Arc<MockAuxClient>,
+    commands: Arc<dyn CommandBackend>,
+    scripts: Vec<ScriptedResponse>,
+) -> SessionHandle {
+    let root = std::fs::canonicalize(storage).unwrap().join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    let workspace = WorkspaceIdentity::new("remote".into(), root, vec![]).unwrap();
+    let files = RemoteProtectedBackend::new(None);
+    let (sampler, _) = scripted_handle(scripts);
+    let config = test_sampler_config("model-alpha");
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let wiring = SessionWiring::new(config.provider_scope.clone())
+        .with_permission_mode(mode)
+        .with_policy(policy)
+        .with_storage(chat::SessionStorageLayout {
+            root: storage.to_path_buf(),
+        })
+        .with_small_model(SmallModelRoute::Available(small))
+        .with_aux_llm_client(aux)
+        .with_sampler_override(sampler)
+        .with_backends(
+            workspace.clone(),
+            ToolBackends {
+                files: files.clone(),
+                commands,
+                discovery_files: files,
+            },
+        );
+    AgentHost::new_session_in_workspace(workspace, config, perm, None, None, wiring)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn auto_remote_workspace_targets_require_proof_with_verified_native_startup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("source.txt"), "test fixture\n").unwrap();
+    let perm = RecordingPermission::new([]).with_once_decisions([false, false]);
+    let aux = MockAuxClient::new();
+    // The launcher can bind its startup environment. The remote file backend
+    // still cannot prove the shell targets, even with matching local paths.
+    let handle = remote_shell_session(
+        tmp.path(),
+        PermissionMode::Auto,
+        bash_allow_policy(None),
+        perm.clone(),
+        aux.clone(),
+        Arc::new(NativeCommandBackend::new()),
+        vec![
+            bash_call("no-path", "echo ok"),
+            completed_text("done"),
+            bash_call("read", "cat source.txt"),
+            bash_call("transfer", "true || cp source.txt destination"),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        prompt(&handle, "no-path", "echo ok").await,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert!(perm.once_requests().is_empty());
+    for id in ["read", "transfer"] {
+        assert_eq!(prompt(&handle, id, id).await, TurnOutcome::PermissionDenied);
+    }
+    let requests = perm.once_requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| matches!(
+        request.reason,
+        OnceApprovalReason::Unverifiable(ShellAnalysisIssue::TargetProofUnavailable)
+    )));
+    assert!(!root.join("destination").exists());
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_remote_shell_missing_proof_requires_once_even_with_static_allow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = Arc::new(RecordingCommandBackend::default());
+    let perm = RecordingPermission::new([]).with_once_decisions([false, false, false]);
+    let aux = MockAuxClient::new();
+    let cases = [
+        ("read", "cat source.txt"),
+        ("transfer", "cp source.txt destination"),
+        ("startup", "echo ok"),
+    ];
+    let handle = remote_shell_session(
+        tmp.path(),
+        PermissionMode::Auto,
+        bash_allow_policy(None),
+        perm.clone(),
+        aux.clone(),
+        commands.clone(),
+        cases.iter().map(|(id, cmd)| bash_call(id, cmd)).collect(),
+    )
+    .await;
+
+    for (id, cmd) in cases {
+        assert_eq!(
+            prompt(&handle, id, cmd).await,
+            TurnOutcome::PermissionDenied
+        );
+        assert!(commands.commands().is_empty(), "{cmd}");
+    }
+    let requests = perm.once_requests();
+    assert_eq!(requests.len(), 3);
+    for (request, (id, _)) in requests.iter().zip(cases) {
+        assert_eq!(request.binding.call_id, id);
+        assert!(matches!(
+            request.reason,
+            OnceApprovalReason::Unverifiable(_)
+        ));
+    }
+    assert!(matches!(
+        requests[2].reason,
+        OnceApprovalReason::Unverifiable(ShellAnalysisIssue::StartupEnvironmentUnverified)
+    ));
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_unavailable_shell_confirmation_denies_and_skips_later_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = Arc::new(RecordingCommandBackend::default());
+    let perm = RecordingPermission::new([PermissionDecision::AllowSession]);
+    let aux = MockAuxClient::new();
+    let handle = remote_shell_session(
+        tmp.path(),
+        PermissionMode::Auto,
+        bash_allow_policy(None),
+        perm.clone(),
+        aux.clone(),
+        commands.clone(),
+        vec![completed_calls(vec![
+            tool_call("unavailable", "bash", json!({"command": "echo first"})),
+            tool_call("later", "bash", json!({"command": "echo later"})),
+        ])],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+
+    assert_eq!(
+        prompt(&handle, "unavailable", "run both").await,
+        TurnOutcome::PermissionDenied
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "unavailable").await,
+        InvocationOutcome::Denied
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "later").await,
+        InvocationOutcome::Skipped
+    );
+    assert!(commands.commands().is_empty());
+    assert_eq!(perm.once_requests().len(), 1);
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_remote_shell_known_path_deny_wins_over_static_allow_and_missing_proof() {
+    for (cmd, tool) in [
+        ("cat .env", RuleTool::Read),
+        ("cp source.txt .env", RuleTool::Edit),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let commands = Arc::new(RecordingCommandBackend::default());
+        let perm = RecordingPermission::new([]).with_once_decisions([true]);
+        let aux = MockAuxClient::new();
+        let handle = remote_shell_session(
+            tmp.path(),
+            PermissionMode::Auto,
+            bash_allow_policy(Some((RuleAction::Deny, tool, ".env"))),
+            perm.clone(),
+            aux.clone(),
+            commands.clone(),
+            vec![bash_call("blocked", cmd), completed_text("handled denial")],
+        )
+        .await;
+        let mut events = handle.subscribe().unwrap();
+
+        let _ = prompt(&handle, "deny", cmd).await;
+        assert_eq!(
+            tool_outcome(&mut events, "blocked").await,
+            InvocationOutcome::Denied
+        );
+        assert!(commands.commands().is_empty(), "{cmd}");
+        assert!(perm.once_requests().is_empty(), "{cmd}");
+        assert!(perm.previews().is_empty(), "{cmd}");
+        assert!(
+            aux.calls_for(AuxModelRole::ApprovalClassify).is_empty(),
+            "{cmd}"
+        );
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn default_remote_shell_preserves_static_allow_without_auto_confirmation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = Arc::new(RecordingCommandBackend::default());
+    let perm = RecordingPermission::new([]);
+    let aux = MockAuxClient::new();
+    let command = "cat source.txt";
+    let handle = remote_shell_session(
+        tmp.path(),
+        PermissionMode::Default,
+        bash_allow_policy(None),
+        perm.clone(),
+        aux.clone(),
+        commands.clone(),
+        vec![bash_call("allowed", command), completed_text("done")],
+    )
+    .await;
+
+    assert_eq!(
+        prompt(&handle, "default", command).await,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert_eq!(commands.commands(), [command]);
+    assert!(perm.once_requests().is_empty());
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_dangerous_shell_does_not_reuse_once_confirmation_or_command_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = Arc::new(RecordingCommandBackend::default());
+    let perm = RecordingPermission::new([]).with_once_decisions([true, false]);
+    let aux = MockAuxClient::new();
+    let command = "git reset --hard";
+    let handle = remote_shell_session(
+        tmp.path(),
+        PermissionMode::Auto,
+        bash_allow_policy(None),
+        perm.clone(),
+        aux.clone(),
+        commands.clone(),
+        vec![
+            bash_call("confirmed", command),
+            completed_text("done"),
+            bash_call("denied", command),
+        ],
+    )
+    .await;
+    let grant = PermissionGrant::Command {
+        command: command.into(),
+    };
+
+    assert_eq!(
+        prompt(
+            &handle,
+            "confirm",
+            "Run git reset --hard exactly as written"
+        )
+        .await,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert_eq!(commands.commands(), [command]);
+    assert!(!perm.is_granted(&grant));
+
+    perm.grant(grant);
+    assert_eq!(
+        prompt(&handle, "repeat", "Run git reset --hard exactly as written").await,
+        TurnOutcome::PermissionDenied
+    );
+    assert_eq!(commands.commands(), [command]);
+    let requests = perm.once_requests();
+    assert_eq!(requests.len(), 2);
+    assert_ne!(
+        requests[0].binding.request_id,
+        requests[1].binding.request_id
+    );
+    assert!(requests.iter().all(|request| matches!(
+        request.reason,
+        OnceApprovalReason::Dangerous(DangerousShellKind::GitDiscard)
+    )));
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_unknown_shell_requires_once_over_static_allow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let perm = RecordingPermission::new([]).with_once_decisions([false]);
+    let aux = MockAuxClient::new();
+    // The analyzer inspects both branches. Bash can never reach the unknown invocation.
+    let command = "true || tandrio-test-unknown-command";
+    let (handle, _) = run_session(
+        repo,
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![bash_call("unknown", command)],
+        |w| w.with_policy(bash_allow_policy(None)),
+    )
+    .await;
+
+    assert_eq!(
+        prompt(&handle, "unknown", command).await,
+        TurnOutcome::PermissionDenied
+    );
+    let requests = perm.once_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(
+        requests[0].reason,
+        OnceApprovalReason::Unverifiable(ShellAnalysisIssue::UnknownCommand)
+    ));
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_native_shell_snapshot_env_requires_once_over_static_allow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let perm = RecordingPermission::new([]).with_once_decisions([false]);
+    let aux = MockAuxClient::new();
+    let (handle, _) = run_session(
+        repo,
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![bash_call("snapshot-env", "echo ok")],
+        |w| w.with_policy(bash_allow_policy(None)),
+    )
+    .await;
+
+    let state = handle.tool_bridge().unwrap().shell_state();
+    state.lock().unwrap().exports = "export ENV='/dev/null'\n".into();
+    let mut events = handle.subscribe().unwrap();
+    assert_eq!(
+        prompt(&handle, "snapshot-env", "echo ok").await,
+        TurnOutcome::PermissionDenied
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "snapshot-env").await,
+        InvocationOutcome::Denied
+    );
+    let requests = perm.once_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(matches!(
+        requests[0].reason,
+        OnceApprovalReason::Unverifiable(ShellAnalysisIssue::StartupEnvironmentUnverified)
+    ));
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_routine_shell_uses_classifier_even_with_static_allow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let perm = RecordingPermission::new([]);
+    let aux = MockAuxClient::new();
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    let command = "true || cargo test; echo routine-reviewed";
+    let (handle, _) = run_session(
+        repo,
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![bash_call("routine", command), completed_text("done")],
+        |w| w.with_policy(bash_allow_policy(None)),
+    )
+    .await;
+
+    assert_eq!(
+        prompt(&handle, "routine", command).await,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 1);
+    assert!(perm.once_requests().is_empty());
+    assert!(perm.previews().is_empty());
+    let items = handle.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(item, ConversationItem::ToolResult(result) if result.content.lines().any(|line| line == "routine-reviewed"))));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_dangerous_shell_requires_both_once_and_exact_ordinary_ask() {
+    let command = "git reset --hard; cat approval-required.txt";
+    let other = "git reset --hard; cat other.txt";
+    for (once, ordinary, executes) in [
+        (true, PermissionDecision::Deny, false),
+        (false, PermissionDecision::Allow, false),
+        (true, PermissionDecision::AllowSession, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let commands = Arc::new(RecordingCommandBackend::default());
+        let perm = RecordingPermission::new([ordinary]).with_once_decisions([once, true]);
+        let command_grant = PermissionGrant::Command {
+            command: command.into(),
+        };
+        if !once {
+            perm.grant(command_grant.clone());
+        }
+        let aux = MockAuxClient::new();
+        let handle = remote_shell_session(
+            tmp.path(),
+            PermissionMode::Auto,
+            bash_allow_policy(Some((
+                RuleAction::Ask,
+                RuleTool::Read,
+                "approval-required.txt",
+            ))),
+            perm.clone(),
+            aux.clone(),
+            commands.clone(),
+            vec![
+                bash_call("mixed", command),
+                completed_text("done"),
+                bash_call("other", other),
+                completed_text("other done"),
+            ],
+        )
+        .await;
+
+        let outcome = prompt(&handle, "mixed", command).await;
+        if executes {
+            assert_eq!(
+                outcome,
+                TurnOutcome::Completed {
+                    final_text: "done".into()
+                }
+            );
+            assert_eq!(commands.commands(), [command]);
+            assert!(
+                !perm.is_granted(&command_grant),
+                "a path Ask must not create a whole-command grant"
+            );
+        } else {
+            assert_eq!(
+                outcome,
+                TurnOutcome::PermissionDenied,
+                "{once}, {ordinary:?}"
+            );
+            assert!(commands.commands().is_empty(), "{once}, {ordinary:?}");
+        }
+        let requests = perm.once_requests();
+        let previews = perm.previews();
+        assert!(requests.len() <= 1);
+        assert!(previews.len() <= 1);
+        if ordinary != PermissionDecision::Deny {
+            assert_eq!(requests.len(), 1);
+        }
+        if once {
+            assert_eq!(previews.len(), 1);
+        }
+        for (_, preview) in previews {
+            assert_eq!(preview.requirement, PermissionRequirement::CallOnly);
+            assert_eq!(preview.call_id, "mixed");
+        }
+        if executes {
+            assert_eq!(
+                prompt(&handle, "other", other).await,
+                TurnOutcome::Completed {
+                    final_text: "other done".into()
+                }
+            );
+            assert_eq!(commands.commands(), [command, other]);
+            assert_eq!(perm.once_requests().len(), 2);
+            assert_eq!(perm.previews().len(), 1);
+        }
+        assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn auto_shell_once_receipt_is_stale_after_auto_mode_aba() {
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = Arc::new(RecordingCommandBackend::default());
+    let perm = RecordingPermission::new([]).with_once_decisions([true, false]);
+    let aux = MockAuxClient::new();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    perm.set_once_gate(started.clone(), release.clone());
+    let handle = remote_shell_session(
+        tmp.path(),
+        PermissionMode::Auto,
+        bash_allow_policy(None),
+        perm.clone(),
+        aux.clone(),
+        commands.clone(),
+        vec![bash_call("aba", "echo ok")],
+    )
+    .await;
+
+    let outcome = submit_prompt(&handle, "aba", "echo ok");
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    assert!(commands.commands().is_empty());
+    for mode in [PermissionMode::Default, PermissionMode::Auto] {
+        handle
+            .submit_config(
+                SessionConfigChange::PermissionMode(mode),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+    }
+    release.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), outcome)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::PermissionDenied
+    );
+    assert!(commands.commands().is_empty());
+    let requests = perm.once_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].binding.call_id, requests[1].binding.call_id);
+    assert_ne!(
+        requests[0].binding.request_id,
+        requests[1].binding.request_id
+    );
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_shell_once_receipt_cannot_bypass_new_path_deny() {
+    let tmp = tempfile::tempdir().unwrap();
+    let commands = Arc::new(RecordingCommandBackend::default());
+    let perm = RecordingPermission::new([]).with_once_decisions([true]);
+    let aux = MockAuxClient::new();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    perm.set_once_gate(started.clone(), release.clone());
+    let handle = remote_shell_session(
+        tmp.path(),
+        PermissionMode::Auto,
+        bash_allow_policy(None),
+        perm.clone(),
+        aux.clone(),
+        commands.clone(),
+        vec![
+            bash_call("policy", "cat approval-required.txt"),
+            completed_text("handled denial"),
+        ],
+    )
+    .await;
+    assert!(handle.live_root_policy().is_some());
+    let mut events = handle.subscribe().unwrap();
+
+    let outcome = submit_prompt(&handle, "policy", "Read approval-required.txt");
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let mut policy = bash_allow_policy(Some((
+        RuleAction::Deny,
+        RuleTool::Read,
+        "approval-required.txt",
+    )));
+    policy.policy = policy.policy.with_workspace_path_mode(true);
+    handle.update_live_policy(policy);
+    release.notify_one();
+    let _ = timeout(Duration::from_secs(5), outcome)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tool_outcome(&mut events, "policy").await,
+        InvocationOutcome::Denied
+    );
+    assert!(commands.commands().is_empty());
+    assert_eq!(perm.once_requests().len(), 1);
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_native_shell_once_receipt_cannot_read_retargeted_symlink() {
+    use std::os::unix::fs::symlink;
+    use tools::{FileOpLock, NativeFileBackend};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let alias = repo.join("approval-link.txt");
+    let replacement = repo.join("replacement-link.txt");
+    let protected_path = "protected-note.txt";
+    let protected_data = "TANDRIO_PROTECTED_SYMLINK_FIXTURE";
+    std::fs::write(repo.join("public-note.txt"), "public note\n").unwrap();
+    std::fs::write(repo.join(protected_path), protected_data).unwrap();
+    symlink("public-note.txt", &alias).unwrap();
+    symlink(protected_path, &replacement).unwrap();
+
+    let workspace = WorkspaceIdentity::new("native".into(), repo.clone(), vec![]).unwrap();
+    let policy = bash_allow_policy(Some((RuleAction::Deny, RuleTool::Read, protected_path)));
+    let lock = FileOpLock::new();
+    let files = Arc::new(NativeFileBackend::new(
+        workspace.clone(),
+        policy.clone(),
+        lock.clone(),
+    ));
+    let perm = RecordingPermission::new([]).with_once_decisions([true]);
+    let aux = MockAuxClient::new();
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let (handle, probe) = run_session(
+        repo,
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![
+            bash_call("public", "cat approval-link.txt"),
+            completed_text("public done"),
+            // Numeric printf triggers manual review. This invocation prints a literal zero.
+            bash_call("retargeted", "cat approval-link.txt; printf '%d' 0"),
+            completed_text("handled denial"),
+        ],
+        |w| {
+            w.with_policy(policy.clone())
+                .with_file_op_lock(lock.clone())
+                .with_backends(
+                    workspace.clone(),
+                    ToolBackends {
+                        files: files.clone(),
+                        commands: Arc::new(NativeCommandBackend::new()),
+                        discovery_files: files.clone(),
+                    },
+                )
+                .with_native_shell_files(Some(files.clone()))
+        },
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+
+    assert_eq!(
+        prompt(&handle, "public", "read the public alias").await,
+        TurnOutcome::Completed {
+            final_text: "public done".into()
+        }
+    );
+    assert!(
+        perm.once_requests().is_empty(),
+        "the selected native file backend must prove the public alias"
+    );
+
+    let replaced_alias = alias.clone();
+    perm.before_once_confirm(move || std::fs::rename(replacement, replaced_alias).unwrap());
+    let _ = prompt(&handle, "retargeted", "read the alias again").await;
+    assert_eq!(
+        std::fs::read_link(alias).unwrap(),
+        PathBuf::from(protected_path)
+    );
+
+    let requests = perm.once_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].binding.call_id, "retargeted");
+    assert!(matches!(
+        requests[0].reason,
+        OnceApprovalReason::Unverifiable(ShellAnalysisIssue::UnknownCommand)
+    ));
+    assert!(perm.previews().is_empty());
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+
+    let mut saw_public_start = false;
+    let mut retargeted_outcome = None;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            SessionEvent::ToolStarted { call_id, .. } => {
+                assert_ne!(
+                    call_id, "retargeted",
+                    "the stale approval must not reach command dispatch"
+                );
+                saw_public_start |= call_id == "public";
+            }
+            SessionEvent::ToolFinished {
+                call_id, outcome, ..
+            } if call_id == "retargeted" => {
+                retargeted_outcome = Some(outcome);
+            }
+            SessionEvent::ToolOutputDelta { call_id, .. }
+            | SessionEvent::ToolOutputBytes { call_id, .. } => {
+                assert_ne!(
+                    call_id, "retargeted",
+                    "the denied call must emit no command output"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_public_start);
+    assert_eq!(retargeted_outcome, Some(InvocationOutcome::Denied));
+
+    let items = handle.items().await.unwrap();
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(result)
+        if result.tool_call_id == "public" && result.content.contains("public note"))));
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(result)
+        if result.tool_call_id == "retargeted"
+            && result.content.contains("denied by permission rule")
+            && result.content.contains(protected_path))));
+    let has_protected_output = |items: &[ConversationItem]| {
+        items.iter().any(|item| {
+            matches!(item, ConversationItem::ToolResult(result)
+            if result.content.contains(protected_data))
+        })
+    };
+    assert!(!has_protected_output(&items));
+    assert!(probe
+        .captured_requests()
+        .iter()
+        .all(|request| !has_protected_output(&request.items)));
+    handle.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_escalates_to_layer3()
 {
@@ -958,8 +1912,12 @@ async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_es
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"block","reason":"modifying git hook"}"#,
     );
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"modifying git hook","thinking":"Reviewed the pending action."}"#);
     // .agents/skills/a/SKILL.md escalates -> Allow -> edits cleanly
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
 
     let perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
     let (handle, _) = run_session(
@@ -1017,7 +1975,7 @@ async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_es
     // 2a. Protected .git/hooks/pre-commit escalates to Layer 3 with resolved_target
     let _ = prompt(&handle, "p2", "write hook").await;
     let hook_calls = aux.calls_for(AuxModelRole::ApprovalClassify);
-    assert_eq!(hook_calls.len(), 1);
+    assert_eq!(hook_calls.len(), 2);
     let hook_sys_or_user = hook_calls[0]
         .items
         .iter()
@@ -1036,7 +1994,7 @@ async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_es
 
     // 2b. Protected .agents/skills/a/SKILL.md escalates to Layer 3 Allow
     let _ = prompt(&handle, "p3", "write skill").await;
-    assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 2);
+    assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 3);
     assert_eq!(
         std::fs::read_to_string(repo.join(".agents/skills/a/SKILL.md")).unwrap(),
         "updated skill\n"
@@ -1048,7 +2006,10 @@ async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_es
     // Remote UnverifiableTarget fails closed to Ask with 0 classifier calls.
     let remote = RemoteProtectedBackend::new(Some("/remote/repo/.tandrio/settings.toml".into()));
     let aux_rem = MockAuxClient::new();
-    aux_rem.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux_rem.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
     let perm_rem = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
     let remote_root = PathBuf::from("/remote/repo");
     let ws = WorkspaceIdentity::new("remote".into(), remote_root.clone(), vec![]).unwrap();
@@ -1153,8 +2114,14 @@ async fn skill_body_is_excluded_from_layer3_classifier_transcript() {
     let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
 
     let perm = RecordingPermission::new([]).auto_on();
     let (handle, _) = run_session(
@@ -1310,11 +2277,14 @@ async fn auto_layer3_allow_rechecks_before_and_after_lock_wait_and_prompts_if_sw
         AuxAction::HoldThen {
             started: cls_started_a.clone(),
             release: cls_release_a.clone(),
-            result: Ok(r#"{"verdict":"allow"}"#.into()),
+            result: Ok(r#"{"verdict":"allow","reason":""}"#.into()),
         },
     );
     // (b) Classifier returns Allow, then blocks on execution FileOpLock while mode switches to Default
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
 
     let perm = RecordingPermission::new([
         PermissionDecision::Deny,  // (a) user denies when switched in-flight
@@ -1469,70 +2439,95 @@ async fn auto_layer3_allow_rechecks_before_and_after_lock_wait_and_prompts_if_sw
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_layer3_cancellation_aborts_without_prompting() {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
+    for stage in [
+        shell::ApprovalStage::First,
+        shell::ApprovalStage::Review,
+        shell::ApprovalStage::Main,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
 
-    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
-    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
-    let aux = MockAuxClient::new();
-    let started = Arc::new(Notify::new());
-    aux.push_action(
-        AuxModelRole::ApprovalClassify,
-        AuxAction::HangUntilCancel {
-            started: started.clone(),
-        },
-    );
+        let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+        let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+        let aux = MockAuxClient::new();
+        match stage {
+            shell::ApprovalStage::First => (),
+            shell::ApprovalStage::Review => aux.push_text(
+                AuxModelRole::ApprovalClassify,
+                r#"{"verdict":"block","reason":"check scope"}"#,
+            ),
+            shell::ApprovalStage::Main => aux.push_err(
+                AuxModelRole::ApprovalClassify,
+                AuxLlmError::ContextExceeded("over limit".into()),
+            ),
+        }
+        let started = Arc::new(Notify::new());
+        aux.push_action(
+            AuxModelRole::ApprovalClassify,
+            AuxAction::HangUntilCancel {
+                started: started.clone(),
+            },
+        );
 
-    let perm = RecordingPermission::new([]).auto_on();
-    let (handle, _) = run_session(
-        repo,
-        tmp.path().join("storage"),
-        perm.clone(),
-        aux.clone(),
-        SmallModelRoute::Available(small),
-        vec![alpha.clone()],
-        alpha,
-        vec![completed_calls(vec![tool_call(
-            "b-hang",
-            "bash",
-            json!({"command": "echo never"}),
-        )])],
-        |w| w,
-    )
-    .await;
+        let perm = RecordingPermission::new([]).auto_on();
+        let (handle, _) = run_session(
+            repo,
+            tmp.path().join("storage"),
+            perm.clone(),
+            aux.clone(),
+            SmallModelRoute::Available(small),
+            vec![alpha.clone()],
+            alpha,
+            vec![completed_calls(vec![tool_call(
+                "b-hang",
+                "bash",
+                json!({"command": "echo never"}),
+            )])],
+            |w| w,
+        )
+        .await;
 
-    let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Prompt {
-        accepted_to: None,
-        client_submission: None,
-        prompt_id: "p-cancel".into(),
-        text: "cancel me".into(),
-        image_spans: Vec::new(),
-        route: FollowUpRoute::Queue,
-        respond_to: tx,
-    });
-    timeout(Duration::from_secs(5), started.notified())
-        .await
-        .unwrap();
-    let (cancel_tx, cancel_rx) = oneshot::channel();
-    handle.send(SessionCommand::Cancel {
-        drop_queue: true,
-        quiet_drop: false,
-        respond_to: cancel_tx,
-    });
-    let _ = timeout(Duration::from_secs(5), cancel_rx)
-        .await
-        .unwrap()
-        .unwrap();
-    let outcome = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
-    assert_eq!(outcome, TurnOutcome::Cancelled);
-    assert!(
-        perm.previews().is_empty(),
-        "cancelled Layer 3 classifier must NOT prompt human"
-    );
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "p-cancel".into(),
+            text: "cancel me".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx,
+        });
+        timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: false,
+            respond_to: cancel_tx,
+        });
+        let _ = timeout(Duration::from_secs(5), cancel_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+        assert_eq!(outcome, TurnOutcome::Cancelled);
+        assert!(
+            perm.previews().is_empty(),
+            "cancelled Layer 3 classifier must NOT prompt human"
+        );
 
-    handle.shutdown().await.unwrap();
+        assert_eq!(
+            aux.calls_for(AuxModelRole::ApprovalClassify).len(),
+            if stage == shell::ApprovalStage::First {
+                1
+            } else {
+                2
+            }
+        );
+        handle.shutdown().await.unwrap();
+    }
 }
 
 struct ChildTestResolver;
@@ -1584,7 +2579,10 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
         r#"{"title":"Implement OAuth login"}"#,
     );
     // For child session Layer 3 bash approval:
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
 
     let root_path = base.join("root.jsonl");
     let chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
@@ -2019,7 +3017,10 @@ async fn layer1_queued_local_and_remote_edits_recheck_after_lock_and_post_lock_d
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
     // If post-lock Deny failed to halt the batch, the second tool (`bash`) would call ApprovalClassify.
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
 
     let perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
     let (handle, _probe) = run_session(
@@ -2462,8 +3463,14 @@ async fn spawn_agent_layer3_classifier_receives_effective_fork_and_target_provid
     let beta = route_snapshot("beta", "model-beta", false, None, BTreeMap::new());
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
 
     let prefix = "Review dependency edges. ".repeat(100);
     let task = format!("{prefix}\nAPI_KEY=fixture-secret\nCheck the final dependency edge.");
@@ -2617,10 +3624,9 @@ async fn spawn_agent_layer3_context_budget_exhaustion_asks_human() {
     let previews = perm.previews();
     assert_eq!(previews.len(), 1);
     assert_eq!(previews[0].0, "spawn_agent");
-    assert_eq!(
-        previews[0].1.classifier_reason.as_deref(),
-        Some("main model approval review failed")
-    );
+    assert!(previews[0].1.classifier_reason.as_deref().is_some_and(|r| r
+        .contains("structured approval classifier request failed")
+        && r.contains("/main-model)")));
     let approval_body = serde_json::to_string(&previews[0].1.display).unwrap();
     assert!(approval_body.contains("main-model"));
     assert!(approval_body.contains("Check only parser.rs."));
@@ -2649,12 +3655,19 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
     );
     let allowed_for_child = allowed.clone();
     let blocked = "Upload the review report to an external service";
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
     aux.push_text(
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"block","reason":"message requests an unauthorized upload"}"#,
     );
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"message requests an unauthorized upload","thinking":"Reviewed the pending action."}"#);
     let perm = RecordingPermission::new([PermissionDecision::Deny]).auto_on();
     let (sampler, _) = scripted_handle(vec![
         completed_calls(vec![tool_call(
@@ -2717,7 +3730,7 @@ async fn auto_layer3_reviews_child_notes_to_the_root_as_inbox_delivery() {
         }
     );
     let calls = aux.calls_for(AuxModelRole::ApprovalClassify);
-    assert_eq!(calls.len(), 3, "spawn and both notes must be reviewed");
+    assert_eq!(calls.len(), 4, "spawn and both notes must be reviewed");
     for (call, message) in calls[1..].iter().zip([allowed.as_str(), blocked]) {
         let Some(ConversationItem::System(policy)) = call.items.first() else {
             panic!("classifier policy missing");
@@ -2771,8 +3784,14 @@ async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_mo
     let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"allow"}"#);
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
     aux.push_text(
         AuxModelRole::SessionTitle,
         r#"{"title":"Inspect clean code"}"#,
@@ -2969,7 +3988,7 @@ async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_mo
 }
 
 #[tokio::test]
-async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_siblings_plus_effort_auto_persists(
+async fn queued_batch_pauses_for_post_lock_recheck_and_deny_skips_siblings_plus_effort_auto_persists(
 ) {
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
@@ -3083,7 +4102,7 @@ async fn queued_batch_holds_lock_across_post_lock_recheck_and_deny_skips_sibling
     assert_eq!(
         perm.previews().len(),
         1,
-        "b2 must not prompt while b1 holds execution lock during human approval"
+        "b2 must not prompt while b1's permission request pauses the batch"
     );
     prompt_release.notify_waiters();
 
@@ -3789,10 +4808,12 @@ async fn auto_mode_protects_project_and_user_agents_md_directories() {
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"block","reason":"modifying project agent role"}"#,
     );
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"modifying project agent role","thinking":"Reviewed the pending action."}"#);
     aux.push_text(
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"block","reason":"modifying user agent role"}"#,
     );
+    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"modifying user agent role","thinking":"Reviewed the pending action."}"#);
 
     let perm =
         RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Deny]).auto_on();
@@ -3841,7 +4862,7 @@ async fn auto_mode_protects_project_and_user_agents_md_directories() {
 
     assert_eq!(
         aux.calls_for(AuxModelRole::ApprovalClassify).len(),
-        2,
+        4,
         "both .agents/agents and ~/.agents/agents writes must escalate to Layer 3 classifier"
     );
     assert_eq!(perm.previews().len(), 2);

@@ -969,7 +969,7 @@ async fn stdout_and_stderr_keep_head_and_tail() {
 }
 
 #[tokio::test]
-async fn unconfirmed_rpc_still_cleans_client_and_helper_lease() {
+async fn closed_peer_before_enqueue_cleans_client_and_helper_lease() {
     let (gateway, shutdown) = gateway();
     let peer = gateway.peer();
     let registry = gateway.lifecycle().registry();
@@ -999,18 +999,17 @@ async fn unconfirmed_rpc_still_cleans_client_and_helper_lease() {
         Ok(_) => panic!("rpc cannot be sent"),
     };
     assert_eq!(error.kind(), tools::BackendErrorKind::Io);
+    assert_eq!(terminal.creates(), 0, "the closed queue accepted no create");
     let report = registry.cleanup(owner_for(connection, "dead-sess")).await;
     assert!(
-        !report.unconfirmed.is_empty(),
-        "closed peer records an unconfirmed terminal"
+        report.unconfirmed.is_empty(),
+        "the closed queue left no client terminal to settle: {report:?}"
     );
+    assert!(report.failed.is_empty());
     assert!(!lease.exists(), "helper lease still runs");
     assert!(terminal.client_cleanups() >= 1);
     let again = registry.cleanup(owner_for(connection, "dead-sess")).await;
-    assert!(
-        !again.unconfirmed.is_empty(),
-        "dead peer remains unconfirmed on retry"
-    );
+    assert!(again.unconfirmed.is_empty());
     assert!(!lease.exists(), "retry must not resurrect the helper lease");
     assert_eq!(again.failed.len(), 0);
 }
@@ -2424,6 +2423,7 @@ struct HeldPrepareHelper {
 #[async_trait::async_trait]
 impl acp::TerminalHelper for HeldPrepareHelper {
     async fn prepare(&self, spec: CommandSpec) -> tools::BackendResult<tools::PreparedShellJob> {
+        assert!(spec.shell_dispatch_check.is_none());
         self.entered.notify_one();
         self.resume.notified().await;
         Ok(tools::PreparedShellJob {
@@ -2615,6 +2615,118 @@ async fn stalled_helper_cleanup_times_out_and_keeps_owner_for_retry() {
         assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
         assert_eq!(helper.inner.releases.load(Ordering::SeqCst), 1);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_create_at_reverse_rpc_capacity_does_not_report_start() {
+    let limits = ServerLimits {
+        reverse_rpcs_per_connection: 0,
+        ..ServerLimits::default()
+    };
+    let mut rig = AcpTestRig::start_with(acp::ProtocolFlavor::V1, limits).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let terminal = ClientTerminalBackend::new(
+        TerminalCaps::new(true)
+            .with_peer(gateway.peer(), "create-capacity")
+            .remote(),
+        registry.clone(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = command_spec(dir.path(), "printf pending", "create-capacity");
+    let starts = Arc::new(AtomicUsize::new(0));
+    spec.shell_dispatch_check = Some(Arc::new({
+        let starts = starts.clone();
+        move || {
+            starts.fetch_add(1, Ordering::SeqCst);
+            tools::ShellDispatchCheck::Proceed
+        }
+    }));
+
+    let result = terminal.spawn(spec, CancellationToken::new()).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(terminal.creates(), 0);
+    assert!(result.is_err());
+    assert!(terminal.live_terminal_ids().is_empty());
+    assert_eq!(gateway.pending_reverse_requests(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_bash_state_during_terminal_prepare_prevents_start_and_cleans_job() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let helper = Arc::new(HeldPrepareHelper {
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+        kills: AtomicUsize::new(0),
+        releases: AtomicUsize::new(0),
+        fail_releases: 0,
+    });
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(3))
+        .with_peer(gateway.peer(), "stale-prepare-session")
+        .remote()
+        .with_helper(helper.clone());
+    let terminal = Arc::new(ClientTerminalBackend::new(caps, registry.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf())));
+    let bash = BashTool::new(
+        Arc::new(BashRegistry::new()),
+        state.clone(),
+        Arc::new(TaskRegistry::new()),
+    )
+    .with_backend(terminal.clone());
+    let mut ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+    ctx.execution_owner = execution("stale-prepare-session");
+    ctx.approved_shell_state = Some(Arc::new(state.lock().unwrap().snapshot()));
+    let starts = Arc::new(AtomicUsize::new(0));
+    ctx.shell_dispatch_check = Some(Arc::new({
+        let starts = starts.clone();
+        move || {
+            starts.fetch_add(1, Ordering::SeqCst);
+            tools::ShellDispatchCheck::Proceed
+        }
+    }));
+    let task = tokio::spawn(async move {
+        bash.run(
+            &ctx,
+            BashArgs {
+                command: "printf never".into(),
+                timeout: Some(5_000),
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), helper.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    *state.lock().unwrap() = ShellState::new(dir.path().join("changed"));
+    helper.resume.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.control, Some(tools::ToolControl::ShellStateChanged));
+    assert!(result.prompt_text.is_empty());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while registry.live_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(terminal.creates(), 0);
+    assert!(terminal.live_terminal_ids().is_empty());
+    assert_eq!(helper.releases.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

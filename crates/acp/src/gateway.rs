@@ -1,6 +1,7 @@
 //! SDK gateway. Invalid connection state is -32600. Bad shapes stay -32602.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -24,7 +25,7 @@ use crate::factory::{FactoryContext, SessionBindings, SessionFactory, SessionSta
 use crate::limits::ServerLimits;
 use crate::mcp::CancelResource;
 use crate::protocol::ProtocolFlavor;
-use crate::resources::ResourceRegistry;
+use crate::resources::{ResourceLease, ResourceRegistry};
 use crate::sdk_transport::WriteTicket;
 use crate::sdk_transport::{GatedWrite, SdkTransportControl};
 use crate::session::{SessionLinks, SessionPermit, TurnSlots};
@@ -696,12 +697,51 @@ pub(crate) enum PeerDispatchError {
 }
 
 impl PeerDispatchError {
-    fn into_protocol(self) -> ProtocolError {
+    pub(crate) fn into_protocol(self) -> ProtocolError {
         match self {
             Self::BeforeSend(error)
             | Self::ReverseRpcCapacity(error)
             | Self::PossiblySent(error) => error,
         }
+    }
+}
+
+pub(crate) struct PreparedPeerRequest<'a> {
+    sender: &'a mpsc::UnboundedSender<PeerCmd>,
+    request: PeerRequest,
+    response: oneshot::Receiver<AcpResult<Value>>,
+    pending: PendingCount,
+    lease: Option<ResourceLease>,
+}
+
+impl PreparedPeerRequest<'_> {
+    pub(crate) fn enqueue(
+        self,
+    ) -> Result<
+        impl Future<Output = Result<Value, PeerDispatchError>> + Send + 'static,
+        PeerDispatchError,
+    > {
+        let Self {
+            sender,
+            request,
+            response,
+            pending,
+            lease,
+        } = self;
+        sender.send(PeerCmd::Request(request)).map_err(|_| {
+            PeerDispatchError::BeforeSend(ProtocolError::internal("peer loop closed"))
+        })?;
+        Ok(async move {
+            let (_pending, _lease) = (pending, lease);
+            response
+                .await
+                .map_err(|_| {
+                    PeerDispatchError::PossiblySent(ProtocolError::internal(
+                        "peer loop dropped the reply",
+                    ))
+                })?
+                .map_err(PeerDispatchError::PossiblySent)
+        })
     }
 }
 
@@ -799,6 +839,16 @@ impl ClientPeer {
             .await
     }
 
+    /// Reserve reverse RPC capacity before the caller commits a terminal launch.
+    pub(crate) fn prepare_terminal_create(
+        &self,
+        params: Value,
+        owner: ResourceOwner,
+        cancel: CancellationToken,
+    ) -> Result<PreparedPeerRequest<'_>, PeerDispatchError> {
+        self.prepare_request(ClientMethod::CreateTerminal, params, owner, cancel, true)
+    }
+
     pub(crate) fn register_write_task(
         &self,
         owner: ResourceOwner,
@@ -815,12 +865,25 @@ impl ClientPeer {
         cancel: CancellationToken,
         register_rpc: bool,
     ) -> Result<Value, PeerDispatchError> {
+        self.prepare_request(method, params, owner, cancel, register_rpc)?
+            .enqueue()?
+            .await
+    }
+
+    fn prepare_request(
+        &self,
+        method: ClientMethod,
+        params: Value,
+        owner: ResourceOwner,
+        cancel: CancellationToken,
+        register_rpc: bool,
+    ) -> Result<PreparedPeerRequest<'_>, PeerDispatchError> {
         let session_limited = matches!(
             method,
             ClientMethod::RequestPermission | ClientMethod::CreateElicitation
         );
         let session_id = owner.execution.session_id.clone();
-        let _pending = {
+        let pending = {
             let mut sessions = self
                 .session_permissions
                 .lock()
@@ -857,22 +920,19 @@ impl ClientPeer {
         } else {
             None
         };
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(PeerCmd::Request(PeerRequest {
+        let (reply, response) = oneshot::channel();
+        Ok(PreparedPeerRequest {
+            sender: &self.tx,
+            request: PeerRequest {
                 method,
                 params,
                 cancel,
                 reply,
-            }))
-            .map_err(|_| {
-                PeerDispatchError::BeforeSend(ProtocolError::internal("peer loop closed"))
-            })?;
-        let result = rx.await.map_err(|_| {
-            PeerDispatchError::PossiblySent(ProtocolError::internal("peer loop dropped the reply"))
-        })?;
-        drop(lease);
-        result.map_err(PeerDispatchError::PossiblySent)
+            },
+            response,
+            pending,
+            lease,
+        })
     }
 
     pub fn connection_id(&self) -> ConnectionId {

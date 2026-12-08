@@ -18,12 +18,14 @@ pub struct ParsedSseEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseParseError {
+    InvalidUtf8,
     EventTooLarge { bytes: usize, limit: usize },
 }
 
 impl std::fmt::Display for SseParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidUtf8 => f.write_str("SSE event contains invalid UTF-8"),
             Self::EventTooLarge { bytes, limit } => {
                 write!(f, "SSE event too large: {bytes} bytes exceeds {limit}")
             }
@@ -223,12 +225,35 @@ pub(crate) fn flush_assistant(
 
 #[derive(Default)]
 pub struct SseParser {
+    strict_utf8: bool,
     buf: Vec<u8>,
     event: String,
     data: String,
 }
 
 impl SseParser {
+    pub(crate) fn with_strict_utf8(strict_utf8: bool) -> Self {
+        Self {
+            strict_utf8,
+            ..Self::default()
+        }
+    }
+
+    fn decode_line<'a>(
+        &mut self,
+        bytes: &'a [u8],
+    ) -> Result<std::borrow::Cow<'a, str>, SseParseError> {
+        if !self.strict_utf8 {
+            return Ok(String::from_utf8_lossy(bytes));
+        }
+        std::str::from_utf8(bytes)
+            .map(std::borrow::Cow::Borrowed)
+            .map_err(|_| {
+                self.reset();
+                SseParseError::InvalidUtf8
+            })
+    }
+
     pub(crate) fn buffered_bytes(&self) -> usize {
         self.buf
             .len()
@@ -278,7 +303,7 @@ impl SseParser {
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            let line = String::from_utf8_lossy(&line);
+            let line = self.decode_line(&line)?;
             if let Some(ev) = self.push_line(&line)? {
                 out.push(ev);
             }
@@ -299,7 +324,7 @@ impl SseParser {
                 return Err(Self::too_large(n));
             }
             let leftover = std::mem::take(&mut self.buf);
-            let line = String::from_utf8_lossy(&leftover);
+            let line = self.decode_line(&leftover)?;
             let line = line.trim_end_matches(['\r', '\n']);
             if let Some(ev) = self.push_line(line)? {
                 return Ok(Some(ev));

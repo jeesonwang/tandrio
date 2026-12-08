@@ -41,6 +41,9 @@ pub fn estimate_request_token_budget(request: &ConversationRequest) -> RequestTo
         estimate.add_text(&tool.description);
         estimate.add_json(&tool.parameters);
     }
+    if let protocol::ToolChoice::Named(name) = &request.tool_choice {
+        estimate.add_text(name);
+    }
     estimate.finish()
 }
 
@@ -296,6 +299,25 @@ mod tests {
         assert_eq!(actual, reference.finish());
         assert_eq!(actual.conservative_input_tokens(), 2);
         assert_eq!(actual.input_tokens(), 1);
+    }
+
+    #[test]
+    fn named_tool_choice_counts_the_declaration_and_selected_name() {
+        let mut request = request(String::new());
+        request.tools.push(protocol::ToolSpec {
+            name: "respond_approval".into(),
+            description: "Reply".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        });
+
+        let auto = estimate_request_token_budget(&request);
+        assert_eq!(auto.input_tokens(), 10);
+        assert_eq!(auto.conservative_input_tokens(), 11);
+
+        request.tool_choice = protocol::ToolChoice::Named("respond_approval".into());
+        let named = estimate_request_token_budget(&request);
+        assert_eq!(named.input_tokens(), 14);
+        assert_eq!(named.conservative_input_tokens(), 15);
     }
 
     #[test]

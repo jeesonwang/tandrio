@@ -3066,6 +3066,7 @@ mod tests {
         model.set_permission_preview(
             "bash",
             &tools::PermissionPreview {
+                requirement: Default::default(),
                 source_agent_id: None,
                 execution_owner: None,
                 source_agent_path: None,

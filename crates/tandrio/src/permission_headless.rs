@@ -26,6 +26,10 @@ impl HeadlessPermission {
 
 #[async_trait]
 impl PermissionHandle for HeadlessPermission {
+    fn mode_snapshot(&self) -> Option<(tools::permission::AtomicModeState, u64)> {
+        Some(self.mode_state.snapshot())
+    }
+
     async fn request(
         &self,
         _name: &str,

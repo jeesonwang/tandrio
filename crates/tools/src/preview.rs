@@ -62,6 +62,7 @@ async fn permission_preview_checked(
         ),
     };
     PermissionPreview {
+        requirement: Default::default(),
         call_id: call_id.to_string(),
         summary,
         display,
@@ -132,6 +133,7 @@ pub async fn permission_preview_for_checked_target(
             _ => unreachable!("mcp_display_from_origin returns Mcp"),
         };
         return PermissionPreview {
+            requirement: Default::default(),
             call_id: call_id.to_string(),
             summary: mcp_header_summary(&server, &tool, MCP_STATUS_RUNNING),
             display: Some(display),
@@ -390,6 +392,7 @@ fn bash_summary(args: &Value) -> String {
 async fn edit_file_summary(ctx: &ToolContext, args: &Value) -> String {
     let (summary, display) = edit_file_preview(ctx, args, None, None).await;
     plain_text_preview(&PermissionPreview {
+        requirement: Default::default(),
         call_id: String::new(),
         summary,
         display,
@@ -577,6 +580,9 @@ mod permission_preview_tests {
             output_pump_slot: None,
             tool_snapshot: None,
             read_only_bash: false,
+            approved_shell_state: None,
+            approved_shell_environment: None,
+            shell_dispatch_check: None,
             home_dir: None,
         }
     }

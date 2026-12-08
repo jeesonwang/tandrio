@@ -1,24 +1,323 @@
 use super::*;
 
+fn once_request(command: &str) -> tools::OnceApprovalRequest {
+    let owner = protocol::ExecutionOwner {
+        session_id: "child".into(),
+        turn_id: Some("turn".into()),
+        executor_id: None,
+    };
+    let mut preview = tools::PermissionPreview::new("same-call", command);
+    preview.execution_owner = Some(owner.clone());
+    preview.display = Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+        command: command.into(),
+        task_id: None,
+        terminal_id: None,
+    }));
+    tools::OnceApprovalRequest {
+        tool_name: "bash".into(),
+        binding: tools::OnceApprovalBinding::new(owner, "same-call", [211; 32]),
+        preview,
+        reason: tools::OnceApprovalReason::Dangerous(tools::DangerousShellKind::GitRewrite),
+    }
+}
+
+#[tokio::test]
+async fn permission_replacement_ignores_buffered_and_held_input_until_a_fresh_action() {
+    use crate::session_ui::{queue_permission_ask, TerminalEventCapture};
+    use tools::{OnceApprovalReply, PermissionDecision, PermissionHandle};
+
+    let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
+    let mut rt = crate::session_ui_tests::test_runtime();
+    rt.permission = host.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+    let before_prompt = host.capture_line("w");
+    let request = once_request("echo first");
+    let mut once = Box::pin(host.request_once(&request));
+    let ask = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut once => panic!("must prompt"),
+    };
+    queue_permission_ask(&mut rt, &mut view, ask);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let first = host.presented_prompt().unwrap();
+
+    let mut standard = Box::pin(host.request("bash", "echo replacement", None));
+    let ask = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut standard => panic!("must prompt"),
+    };
+    let next = ask.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask);
+    let mut terminal = TerminalEventCapture::default();
+    let stale_key = terminal.capture(key('2'), Some(first));
+    let stale_line = host.capture_line("w");
+    let raw_once_line = InputEvent::Line("a".into());
+    let denial = stale_key.route(&rt, &mut view).expect("once option 2");
+    rt.dispatch_input(denial, &mut view).await;
+    assert!(matches!(once.await, OnceApprovalReply::Denied));
+    assert!(buffer_has(&view, "Allow once"));
+    assert_eq!(rt.active_ask.as_ref().unwrap().prompt_id, next);
+
+    let before_paint = terminal.capture(key('w'), Some(first));
+    assert!(before_paint.route(&rt, &mut view).is_none());
+    let buffered_key = terminal.capture(key('2'), Some(first));
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    assert_eq!(host.presented_prompt(), Some(next));
+    assert!(buffered_key.route(&rt, &mut view).is_none());
+    rt.dispatch_input(before_prompt, &mut view).await;
+    rt.dispatch_input(stale_line, &mut view).await;
+    rt.dispatch_input(raw_once_line, &mut view).await;
+
+    assert!(terminal
+        .capture(key('x'), Some(next))
+        .route(&rt, &mut view)
+        .is_none());
+    assert!(terminal
+        .capture(key('2'), Some(next))
+        .route(&rt, &mut view)
+        .is_none());
+    let repeat = Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    let repeat = terminal.capture(repeat, Some(next));
+    assert_eq!(repeat.prompt_id, Some(first));
+    assert!(repeat.route(&rt, &mut view).is_none());
+    assert_eq!(rt.active_ask.as_ref().unwrap().prompt_id, next);
+    assert!(!host.bypass());
+
+    let release = Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    ));
+    let release = terminal.capture(release, Some(next));
+    assert_eq!(release.prompt_id, Some(first));
+    assert!(release.route(&rt, &mut view).is_none());
+    let fresh = terminal
+        .capture(key('2'), Some(next))
+        .route(&rt, &mut view)
+        .expect("standard option 2");
+    rt.dispatch_input(fresh, &mut view).await;
+    assert_eq!(standard.await, PermissionDecision::AllowSession);
+}
+
+#[test]
+fn permission_first_card_accepts_legacy_keys_previously_typed_in_composer() {
+    use crate::session_ui::TerminalEventCapture;
+
+    let prompt = Some(uuid::Uuid::now_v7());
+    let mut terminal = TerminalEventCapture::default();
+    for event in [key('y'), key_enter()] {
+        let buffered = terminal.capture(event.clone(), None);
+        assert_eq!(terminal.capture(event, prompt).prompt_id, prompt);
+        assert_eq!(buffered.prompt_id, None);
+    }
+}
+
+#[test]
+fn permission_legacy_tab_rearms_only_the_blocked_key_on_the_current_card() {
+    use crate::session_ui::TerminalEventCapture;
+
+    let first = Some(uuid::Uuid::now_v7());
+    let second = Some(uuid::Uuid::now_v7());
+    let third = Some(uuid::Uuid::now_v7());
+    let tab = Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    let mut terminal = TerminalEventCapture::default();
+    terminal.capture(key('y'), first);
+    terminal.capture(key('n'), first);
+    assert_eq!(terminal.capture(key('y'), second).prompt_id, first);
+    terminal.capture(tab.clone(), first);
+    assert_eq!(terminal.capture(key('y'), second).prompt_id, first);
+    assert_eq!(terminal.capture(tab.clone(), second).prompt_id, second);
+    assert_eq!(terminal.capture(key('y'), second).prompt_id, second);
+    assert_eq!(terminal.capture(key('n'), second).prompt_id, first);
+    terminal.capture(tab, third);
+    assert_eq!(terminal.capture(key('n'), third).prompt_id, first);
+}
+
+#[test]
+fn permission_legacy_key_stays_bound_after_idle_until_release() {
+    use crate::session_ui::TerminalEventCapture;
+
+    let first = Some(uuid::Uuid::now_v7());
+    let next = Some(uuid::Uuid::now_v7());
+    let mut terminal = TerminalEventCapture::default();
+    assert_eq!(terminal.capture(key('2'), first).prompt_id, first);
+    assert_eq!(terminal.capture(key('1'), first).prompt_id, first);
+    assert_eq!(terminal.capture(key('2'), None).prompt_id, None);
+    assert_eq!(terminal.capture(key('2'), next).prompt_id, first);
+
+    // Outlast the former one-second timeout without sending a release.
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(terminal.capture(key('2'), next).prompt_id, first);
+    assert_eq!(terminal.capture(key('3'), next).prompt_id, next);
+
+    let repeat = Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('1'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert_eq!(terminal.capture(repeat, next).prompt_id, first);
+    let release = Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    ));
+    assert_eq!(terminal.capture(release, next).prompt_id, first);
+    assert_eq!(terminal.capture(key('2'), next).prompt_id, next);
+}
+
+#[tokio::test]
+async fn permission_exact_ask_rejects_reusable_choices_from_every_input_route() {
+    use crate::session_ui::queue_permission_ask;
+    use tools::{PermissionDecision, PermissionHandle, PermissionRequirement};
+
+    let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
+    let mut rt = crate::session_ui_tests::test_runtime();
+    rt.permission = host.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+    let mut preview = tools::PermissionPreview::new("exact", "echo reviewed");
+    preview.requirement = PermissionRequirement::CallOnly;
+    let mut request = Box::pin(host.request_preview("bash", &preview, None));
+    let ask = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut request => panic!("must prompt"),
+    };
+    queue_permission_ask(&mut rt, &mut view, ask);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    assert_eq!(view.permission.as_ref().unwrap().option_count(), 2);
+    assert!(buffer_has(&view, "Allow once"));
+    assert!(!buffer_has(&view, "Allow for this session"));
+    assert!(!buffer_has(&view, "Always allow"));
+
+    for ch in ['a', 'w', '3', '4'] {
+        assert!(view.handle_crossterm(key(ch)).is_none());
+        rt.dispatch_input(host.capture_line(ch.to_string()), &mut view)
+            .await;
+        assert!(rt.active_ask.is_some());
+        assert!(!host.bypass());
+    }
+    rt.dispatch_input(host.capture_line("1"), &mut view).await;
+    assert_eq!(request.await, PermissionDecision::Allow);
+    assert!(!host.bypass());
+}
+
+#[tokio::test]
+async fn once_permission_keys_mouse_and_line_offer_only_the_two_displayed_choices() {
+    use crate::session_ui::TerminalEventCapture;
+    use tools::{OnceApprovalReply, PermissionHandle};
+
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut view = TuiView::headless_for_test(120, 24);
+    let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
+    rt.permission = host.clone();
+    let request = once_request("echo \x1b]unterminated; echo suffix");
+    assert!(matches!(
+        crate::permission_headless::HeadlessPermission::new(true)
+            .request_once(&request)
+            .await,
+        OnceApprovalReply::Unavailable
+    ));
+    view.set_running_tasks(&[tools::RunningTaskSnapshot {
+        id: "rail-task".into(),
+        command: "echo rail fixture".into(),
+    }]);
+    view.draw().unwrap();
+    let rail = view.geometry.rail_area;
+    assert!(!rail.is_empty());
+    let mut terminal = TerminalEventCapture::default();
+    assert!(terminal
+        .capture(mouse_down(rail.x, rail.y), None)
+        .route(&rt, &mut view)
+        .is_none());
+    assert!(view.rail_press);
+    let scoped = host.scoped_for_session();
+    let pending = scoped.request_once(&request);
+    tokio::pin!(pending);
+    let ask = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut pending => panic!("must prompt"),
+    };
+    crate::session_ui::queue_permission_ask(&mut rt, &mut view, ask);
+    assert!(view.handle_crossterm(key_enter()).is_none());
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let prompt = host.presented_prompt();
+    assert!(buffer_has(&view, "Allow once") && buffer_has(&view, "Reject"));
+    assert!(!buffer_has(&view, "Always allow") && !buffer_has(&view, "this session"));
+    assert!(buffer_has(&view, "Git may rewrite a commit."));
+    assert!(buffer_has(&view, "echo suffix"));
+    for ch in ['a', 'A', 'w', 'W', '3', '4'] {
+        assert!(view.handle_crossterm(key(ch)).is_none());
+        rt.dispatch_input(host.capture_line(ch.to_string()), &mut view)
+            .await;
+    }
+    assert!(!rt.permission.bypass());
+    assert!(rt.active_ask.is_some());
+    assert!(matches!(view.handle_crossterm(key('1')), Some(InputEvent::Line(s)) if s == "y"));
+    assert!(matches!(view.handle_crossterm(key('2')), Some(InputEvent::Line(s)) if s == "n"));
+    assert!(matches!(view.handle_crossterm(key_enter()), Some(InputEvent::Line(s)) if s == "n"));
+    let hits = &view.geometry.card_layout.as_ref().unwrap().row_hits;
+    assert_eq!(hits.len(), 2);
+    let pos = hits[0].1;
+    assert!(terminal
+        .capture(mouse_up(pos.x, pos.y), None)
+        .route(&rt, &mut view)
+        .is_none());
+    assert!(!view.rail_press);
+    assert!(view.last_permission_click.is_none());
+    assert!(rt.active_ask.is_some());
+    for _ in 0..2 {
+        assert!(terminal
+            .capture(mouse_down(pos.x, pos.y), prompt)
+            .route(&rt, &mut view)
+            .is_none());
+        if let Some(input) = terminal
+            .capture(mouse_up(pos.x, pos.y), prompt)
+            .route(&rt, &mut view)
+        {
+            rt.dispatch_input(input, &mut view).await;
+        }
+    }
+    assert!(rt.active_ask.is_none());
+    let OnceApprovalReply::Confirmed(receipt) = pending.await else {
+        panic!("expected receipt")
+    };
+    assert!(receipt.consume(&request.binding));
+}
+
 #[test]
 fn permission_keys_and_enter_ignored() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().unwrap();
     assert!(matches!(v.handle_crossterm(key('y')), Some(InputEvent::Line(s)) if s == "y"));
     v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().unwrap();
     assert!(matches!(v.handle_crossterm(key_enter()), Some(InputEvent::Line(s)) if s == "y"));
     v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().unwrap();
     assert!(matches!(v.handle_crossterm(key('Y')), Some(InputEvent::Line(s)) if s == "y"));
     v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().unwrap();
     assert!(matches!(v.handle_crossterm(key('a')), Some(InputEvent::Line(s)) if s == "a"));
     v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().unwrap();
     assert!(matches!(v.handle_crossterm(key('w')), Some(InputEvent::Line(s)) if s == "w"));
     v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().unwrap();
     assert!(matches!(v.handle_crossterm(key('n')), Some(InputEvent::Line(s)) if s == "n"));
     v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key('h')).is_none());
     assert!(v.input_is_empty());
     v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Esc)),
         Some(InputEvent::Line(s)) if s == "n"
@@ -73,6 +372,7 @@ fn permission_arrows_and_digits_select_options() {
         Some(InputEvent::Line(s)) if s == "a"
     ));
     v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(matches!(
         v.handle_crossterm(key_enter()),
@@ -530,6 +830,7 @@ fn permission_copy_does_not_add_newlines_at_soft_wraps() {
 fn permission_edit_preview_is_visible_above_compact_card() {
     let mut v = TuiView::headless_for_test(100, 30);
     let mut preview = tools::PermissionPreview {
+        requirement: Default::default(),
         source_agent_id: None,
         execution_owner: None,
         source_agent_path: None,
@@ -632,6 +933,7 @@ fn permission_transcript_viewport_shrinks_only_for_edit_preview() {
     );
 
     let preview = tools::PermissionPreview {
+        requirement: Default::default(),
         source_agent_id: None,
         execution_owner: None,
         source_agent_path: None,
@@ -675,6 +977,7 @@ fn permission_collapsed_bash_keeps_command_when_description_is_long() {
     v.set_permission_preview(
         "bash",
         &tools::PermissionPreview {
+            requirement: Default::default(),
             source_agent_id: None,
             execution_owner: None,
             source_agent_path: None,
@@ -713,6 +1016,7 @@ fn permission_collapsed_bash_keeps_command_when_description_is_long() {
 #[test]
 fn permission_edit_preview_jk_scroll_transcript_not_options() {
     let mut preview = tools::PermissionPreview {
+        requirement: Default::default(),
         source_agent_id: None,
         execution_owner: None,
         source_agent_path: None,
@@ -1597,9 +1901,11 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
 
     let (reply1, mut rx1) = oneshot::channel();
     let ask1 = PermissionAsk {
+        prompt_id: uuid::Uuid::now_v7(),
         name: "bash".into(),
         summary: "run workspace tests".into(),
         preview: Some(PermissionPreview {
+            requirement: Default::default(),
             call_id: "call-rec-1".into(),
             summary: "run workspace tests".into(),
             display: Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
@@ -1614,7 +1920,7 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
             classifier_reason: None,
         }),
         grant: Some(grant.clone()),
-        reply: reply1,
+        reply: crate::permission_ui::PermissionAskReply::Standard(reply1),
     };
 
     queue_permission_ask(&mut rt, &mut v, ask1);
@@ -1639,7 +1945,9 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
         "source_agent_path must be rendered in card header: {header_text}"
     );
 
-    rt.handle_line("a".into(), &mut v).await;
+    rt.publish_presented_permission(&v);
+    rt.dispatch_input(rt.permission.capture_line("a"), &mut v)
+        .await;
     assert_eq!(
         rx1.try_recv().expect("permission reply"),
         PermissionDecision::AllowSession
@@ -1651,9 +1959,11 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
 
     let (reply_rev, mut rx_rev) = oneshot::channel();
     let ask_rev = PermissionAsk {
+        prompt_id: uuid::Uuid::now_v7(),
         name: "read_file".into(),
         summary: "read Cargo.toml".into(),
         preview: Some(PermissionPreview {
+            requirement: Default::default(),
             call_id: "call-rev-1".into(),
             summary: "read Cargo.toml".into(),
             display: None,
@@ -1664,13 +1974,15 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
             classifier_reason: None,
         }),
         grant: None,
-        reply: reply_rev,
+        reply: crate::permission_ui::PermissionAskReply::Standard(reply_rev),
     };
     let (reply_rec2, mut rx_rec2) = oneshot::channel();
     let ask_rec2 = PermissionAsk {
+        prompt_id: uuid::Uuid::now_v7(),
         name: "bash".into(),
         summary: "retry test".into(),
         preview: Some(PermissionPreview {
+            requirement: Default::default(),
             call_id: "call-rec-2".into(),
             summary: "retry test".into(),
             display: None,
@@ -1681,7 +1993,7 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
             classifier_reason: None,
         }),
         grant: None,
-        reply: reply_rec2,
+        reply: crate::permission_ui::PermissionAskReply::Standard(reply_rec2),
     };
 
     queue_permission_ask(&mut rt, &mut v, ask_rev);
