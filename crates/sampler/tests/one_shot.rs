@@ -17,6 +17,12 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+async fn start_mock_server() -> MockServer {
+    // Use fresh addresses so the shared HTTP client cannot reuse connections
+    // from another test's Tokio runtime when Wiremock recycles a server.
+    MockServer::builder().start().await
+}
+
 struct Source {
     authority: SamplingAuthority,
     state: Mutex<Option<(u64, SamplerConfig)>>,
@@ -127,7 +133,7 @@ async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
     let cancel = CancellationToken::new();
 
     // 1. ChatCompletions with Bearer auth & Temperature::ZERO
-    let chat_server = MockServer::start().await;
+    let chat_server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("authorization", "Bearer isolated-secret-key"))
@@ -164,7 +170,7 @@ async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
     assert_eq!(chat_body["max_completion_tokens"], serde_json::json!(128));
 
     // 2. Responses with Bearer auth & Temperature(0.5)
-    let responses_server = MockServer::start().await;
+    let responses_server = start_mock_server().await;
     let responses_sse = sse_events(&[
         (
             "response.output_text.delta",
@@ -210,7 +216,7 @@ async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
     assert_eq!(responses_body["max_output_tokens"], serde_json::json!(64));
 
     // 3. Messages with XApiKey auth & Temperature::ZERO
-    let messages_server = MockServer::start().await;
+    let messages_server = start_mock_server().await;
     let messages_sse = sse_events(&[
         (
             "message_start",
@@ -265,7 +271,7 @@ async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
     assert_eq!(messages_body["max_tokens"], serde_json::json!(128));
 
     // 4. ChatCompletions with AuthScheme::None (local Ollama shape: no auth headers)
-    let ollama_server = MockServer::start().await;
+    let ollama_server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -308,7 +314,7 @@ async fn complete_once_supports_chat_responses_messages_and_ollama_none_auth() {
 
 #[tokio::test]
 async fn one_shot_sampler_binds_permit_to_executor_handle_and_validates_owner_scope_budget() {
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("authorization", "Bearer isolated-secret-key"))
@@ -524,7 +530,7 @@ async fn complete_once_enforces_end_to_end_and_connect_timeout_plus_cancellation
     let client = shared_sampling_client();
 
     // 1. End-to-end deadline exceeded (stalled SSE server, 0 retries)
-    let stalled_server = MockServer::start().await;
+    let stalled_server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(
@@ -579,7 +585,7 @@ async fn complete_once_enforces_end_to_end_and_connect_timeout_plus_cancellation
     accept_task.abort();
 
     // 3. CancellationToken aborts immediately with Cancelled
-    let cancel_server = MockServer::start().await;
+    let cancel_server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(
@@ -628,7 +634,7 @@ async fn complete_once_fails_pre_http_on_context_exhaustion_for_all_three_backen
 
     // 1. HTTP 401 and HTTP 500 redact secrets and perform 0 retries
     for (status, is_auth) in [(401u16, true), (500u16, false)] {
-        let server = MockServer::start().await;
+        let server = start_mock_server().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(status).set_body_string(
@@ -659,7 +665,7 @@ async fn complete_once_fails_pre_http_on_context_exhaustion_for_all_three_backen
     }
 
     // 2. Responses configured max below minimum_output_tokens(Responses) = 16 fails pre-HTTP
-    let responses_server = MockServer::start().await;
+    let responses_server = start_mock_server().await;
     let mut responses_cfg =
         config_for(&responses_server, ApiBackend::Responses, AuthScheme::Bearer);
     let responses_req = request_for(
@@ -717,7 +723,7 @@ async fn complete_once_fails_pre_http_on_context_exhaustion_for_all_three_backen
         ApiBackend::Responses,
         ApiBackend::Messages,
     ] {
-        let server = MockServer::start().await;
+        let server = start_mock_server().await;
         let mut cfg = config_for(&server, backend, AuthScheme::Bearer);
         cfg.context_window = 4_096;
         let req = request_for(
@@ -845,7 +851,7 @@ impl SamplingAccess for SlowRecheckSource {
 
 #[tokio::test]
 async fn slow_is_current_respects_call_deadline_and_does_not_issue_http() {
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200))
@@ -884,7 +890,7 @@ async fn slow_is_current_respects_call_deadline_and_does_not_issue_http() {
 
 #[tokio::test]
 async fn cumulative_sse_events_exceeding_content_budget_abort_stream() {
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     let mut sse_body = String::new();
     let chunk_text = "a".repeat(80);
     for _ in 0..25 {
@@ -1009,7 +1015,7 @@ async fn stalled_4xx_5xx_error_bodies_do_not_turn_into_timeout_and_401_ignores_r
     }
 
     // 401/403 with x-should-retry: true and insufficient_quota must remain Auth.
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(
@@ -1038,7 +1044,7 @@ async fn stalled_4xx_5xx_error_bodies_do_not_turn_into_timeout_and_401_ignores_r
 #[tokio::test]
 async fn unterminated_chunk_and_responses_output_item_ids_enforce_content_budget() {
     // 1. Unterminated non-SSE line buffer exceeding ContentBudget fails with BudgetExceeded.
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     let oversized_line = "x".repeat(2048);
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -1068,7 +1074,7 @@ async fn unterminated_chunk_and_responses_output_item_ids_enforce_content_budget
     assert_eq!(budget.snapshot().bytes, 0);
 
     // 2. Repeated Responses `response.output_item.added` with large IDs charge retained_bytes.
-    let resp_server = MockServer::start().await;
+    let resp_server = start_mock_server().await;
     let mut sse = String::new();
     let big_id = "id_".to_string() + &"a".repeat(240);
     for idx in 0..8 {
@@ -1121,7 +1127,7 @@ async fn unterminated_chunk_and_responses_output_item_ids_enforce_content_budget
 #[tokio::test]
 async fn sparse_chat_tool_index_and_repeated_messages_tool_use_stay_budgeted() {
     // 1. P1-9: Sparse `tool_calls[].index = 50_000_000` allocates only 1 entry and stays budgeted.
-    let sparse_server = MockServer::start().await;
+    let sparse_server = start_mock_server().await;
     let sparse_sse = concat!(
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":50000000,\"id\":\"call_sparse\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
         "data: [DONE]\n\n"
@@ -1168,7 +1174,7 @@ async fn sparse_chat_tool_index_and_repeated_messages_tool_use_stay_budgeted() {
     assert_eq!(resp.response.tool_calls()[0].id, "call_sparse");
 
     // 2. P1-9 + P2-4: Huge SSE event name + repeated Messages `content_block_start` stays within budget.
-    let msg_server = MockServer::start().await;
+    let msg_server = start_mock_server().await;
     let huge_event = "e".repeat(900);
     let msg_sse = format!(
         "event: {huge_event}\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\"}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
@@ -1217,8 +1223,8 @@ async fn sparse_chat_tool_index_and_repeated_messages_tool_use_stay_budgeted() {
 
 #[tokio::test]
 async fn keyed_one_shot_redirects_only_to_the_same_origin() {
-    let origin = MockServer::start().await;
-    let other = MockServer::start().await;
+    let origin = start_mock_server().await;
+    let other = start_mock_server().await;
     let config = config_for(&origin, ApiBackend::ChatCompletions, AuthScheme::None);
     let mut request = request_for(config.provider_scope.clone(), "classify", Temperature::ZERO);
     request.prompt_cache_key = Some("fixture-key".into());
@@ -1357,7 +1363,7 @@ impl Drop for TestEnvGuard {
 
 #[tokio::test]
 async fn headers_one_shot_sends_default_user_agent() {
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("user-agent", sampler::DEFAULT_USER_AGENT))
@@ -1385,7 +1391,7 @@ async fn headers_one_shot_sends_default_user_agent() {
 
 #[tokio::test]
 async fn headers_one_shot_configured_user_agent_wins() {
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("user-agent", "custom/1"))
@@ -1414,7 +1420,7 @@ async fn headers_one_shot_configured_user_agent_wins() {
 
 #[tokio::test]
 async fn headers_regression_preserves_supplied_client_user_agent() {
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -1451,7 +1457,7 @@ async fn headers_regression_preserves_supplied_client_user_agent() {
 #[tokio::test]
 async fn headers_one_shot_config_mode_resolves_env_and_redacts_errors() {
     let _env = TestEnvGuard::set("TANDRIO_HV_ONESHOT", "dyn-secret-value");
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("x-secret", "dyn-secret-value"))
@@ -1486,7 +1492,7 @@ async fn headers_one_shot_config_mode_resolves_env_and_redacts_errors() {
 #[tokio::test]
 async fn headers_one_shot_literal_mode_does_not_expand_env() {
     let _env = TestEnvGuard::set("TANDRIO_HV_ONESHOT_LITERAL", "dyn-secret-value");
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .and(header("x-secret", "TANDRIO_HV_ONESHOT_LITERAL"))
@@ -1516,7 +1522,7 @@ async fn headers_one_shot_literal_mode_does_not_expand_env() {
 #[tokio::test]
 async fn headers_one_shot_invalid_dynamic_value_is_config_error() {
     let _env = TestEnvGuard::set("TANDRIO_HV_ONESHOT_INVALID", "a\nb");
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
@@ -1586,7 +1592,7 @@ async fn headers_one_shot_authorization_fallback_and_omission() {
     cases.push(("!true", "Bearer isolated-secret-key"));
 
     for (configured_value, expected_auth) in cases {
-        let server = MockServer::start().await;
+        let server = start_mock_server().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .and(header("authorization", expected_auth))
@@ -1618,8 +1624,8 @@ async fn headers_one_shot_authorization_fallback_and_omission() {
 #[tokio::test]
 async fn headers_one_shot_dynamic_redirect_stays_on_origin() {
     let _env = TestEnvGuard::set("TANDRIO_HV_ONESHOT_REDIRECT", "dyn-redirect-secret");
-    let origin = MockServer::start().await;
-    let other = MockServer::start().await;
+    let origin = start_mock_server().await;
+    let other = start_mock_server().await;
 
     let mut cfg = config_for(&origin, ApiBackend::ChatCompletions, AuthScheme::None);
     cfg.header_values = sampler::HeaderValues::Config;
@@ -1708,7 +1714,7 @@ fn named_request(cfg: &SamplerConfig) -> ConversationRequest {
 
 #[tokio::test]
 async fn named_one_shot_keeps_the_original_request_endpoint() {
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
     Mock::given(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(307).insert_header("location", "/alternate"))
@@ -1879,7 +1885,7 @@ async fn named_one_shot_requires_consistent_protocol_completion() {
         ),
     ] {
         for change in std::iter::once(None).chain(changes.into_iter().map(Some)) {
-            let server = MockServer::start().await;
+            let server = start_mock_server().await;
             let cfg = config_for(&server, backend, AuthScheme::None);
             let body = change.map_or_else(
                 || stream.clone(),
@@ -1913,7 +1919,7 @@ async fn named_one_shot_requires_consistent_protocol_completion() {
 
 #[tokio::test]
 async fn named_budget_failures_use_actual_admission_without_http() {
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     for (configured_max, context_window, occupy_budget, expected) in [
         (8, 1, false, "output"),
         (256, 1, true, "memory"),
@@ -1988,7 +1994,7 @@ async fn named_budget_failures_use_actual_admission_without_http() {
 
 #[tokio::test]
 async fn named_diagnostics_redact_identifiers_and_reject_model_mismatch() {
-    let server = MockServer::start().await;
+    let server = start_mock_server().await;
     let mut cfg = config_for(&server, ApiBackend::Responses, AuthScheme::Bearer);
     cfg.base_url = server.uri().replace("://", "://user-secret:pass-secret@");
     cfg.query_params.push(("key".into(), "query-secret".into()));
@@ -2083,7 +2089,7 @@ async fn named_responses_error_events_use_provider_codes() {
             "ordinary",
         ),
     ] {
-        let server = MockServer::start().await;
+        let server = start_mock_server().await;
         let cfg = config_for(&server, ApiBackend::Responses, AuthScheme::None);
         Mock::given(method("POST"))
             .respond_with(
@@ -2154,7 +2160,7 @@ async fn named_http_context_evidence_requires_an_explicit_model_overflow() {
         (400, "prompt_too_long", "invalid request", true),
         (400, "invalid_request_error", "This model's maximum context length is 8192 tokens. However, your messages resulted in 12000 tokens.", true),
     ] {
-        let server = MockServer::start().await;
+        let server = start_mock_server().await;
         let cfg = config_for(&server, ApiBackend::Responses, AuthScheme::None);
         Mock::given(method("POST")).respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({"error":{"code":code,"message":message}}))).expect(1).mount(&server).await;
         let err = complete_once(shared_sampling_client(),&cfg,&named_request(&cfg),256,Duration::from_secs(2),&CancellationToken::new()).await.unwrap_err();
@@ -2183,7 +2189,7 @@ async fn named_completed_response_without_prior_id_must_echo_the_closed_item() {
             }
         }
         let terminal = serde_json::json!({"response":response}).to_string();
-        let server = MockServer::start().await;
+        let server = start_mock_server().await;
         let cfg = config_for(&server, ApiBackend::Responses, AuthScheme::None);
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_string(sse_events(&[
@@ -2215,7 +2221,7 @@ async fn named_http_auth_codes_precede_context_text() {
         (400, "invalid_api_key"),
         (422, "permission_denied"),
     ] {
-        let server = MockServer::start().await;
+        let server = start_mock_server().await;
         let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
         Mock::given(method("POST"))
             .respond_with(
@@ -2260,7 +2266,7 @@ async fn named_sse_validates_wire_utf8_before_decoding_json() {
         (true, true, false),
         (false, false, false),
     ] {
-        let server = MockServer::start().await;
+        let server = start_mock_server().await;
         let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
         let packet = if named { &call } else { &text };
         let mut bytes = format!("data: {packet}").into_bytes();
@@ -2323,7 +2329,7 @@ async fn named_chat_allows_empty_tool_deltas_around_one_call() {
         (serde_json::json!([]), false),
         (serde_json::json!([call, call]), false),
     ] {
-        let server = MockServer::start().await;
+        let server = start_mock_server().await;
         let cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
         let start = serde_json::json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[]},"finish_reason":null}]});
         let middle = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":null}]});

@@ -410,6 +410,10 @@ fn assert_conflicts(bin: &Path) {
 }
 
 fn write_config(state: &Path, base_url: &str, api_key: &str) {
+    write_config_with_context_window(state, base_url, api_key, 8000);
+}
+
+fn write_config_with_context_window(state: &Path, base_url: &str, api_key: &str, context: u32) {
     let encoded_api_key = serde_json::to_string(api_key).unwrap();
     let dir = state.join(".tandrio");
     std::fs::create_dir_all(&dir).unwrap();
@@ -421,7 +425,7 @@ api_key = {encoded_api_key}
 auth_scheme = "bearer"
 model = "stdio-model"
 model_discovery = false
-context_window = 8000
+context_window = {context}
 max_completion_tokens = 512
 include_stream_options = false
 "#
@@ -1642,7 +1646,8 @@ async fn configured_remote_workspace_is_used_by_real_acp_tools() {
         Script::Text("done".into()),
     ])
     .await;
-    write_config(state.path(), &mock.url, "remote-test-secret");
+    // Size the context for all scripted tool turns without auto-compaction.
+    write_config_with_context_window(state.path(), &mock.url, "remote-test-secret", 64_000);
     let args = json!([
         "--namespace",
         "container",

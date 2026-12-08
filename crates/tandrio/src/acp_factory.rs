@@ -1416,10 +1416,19 @@ mod small_model_tests {
         hits: AtomicUsize,
         requests: Mutex<Vec<MockRequest>>,
         replies: Mutex<VecDeque<String>>,
+        auxiliary: bool,
     }
 
     impl MockServer {
         async fn spawn(replies: impl IntoIterator<Item = String>) -> Arc<Self> {
+            Self::start(replies, false).await
+        }
+
+        async fn spawn_auxiliary() -> Arc<Self> {
+            Self::start([], true).await
+        }
+
+        async fn start(replies: impl IntoIterator<Item = String>, auxiliary: bool) -> Arc<Self> {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = Arc::new(Self {
@@ -1427,6 +1436,7 @@ mod small_model_tests {
                 hits: AtomicUsize::new(0),
                 requests: Mutex::new(Vec::new()),
                 replies: Mutex::new(replies.into_iter().collect()),
+                auxiliary,
             });
             let serve = Arc::clone(&server);
             tokio::spawn(async move {
@@ -1478,10 +1488,21 @@ mod small_model_tests {
         }
     }
 
+    fn is_approval_request(body: &str) -> bool {
+        serde_json::from_str::<Value>(body).is_ok_and(|request| {
+            request
+                .pointer("/tool_choice/function/name")
+                .and_then(Value::as_str)
+                == Some("respond_approval")
+        })
+    }
+
     fn is_aux_request(body: &str) -> bool {
-        body.contains(
-            "You are a security classifier for an AI coding agent operating in auto mode.",
-        ) || body.contains("Generate a concise title that captures")
+        is_approval_request(body)
+            || body.contains(
+                "You are a security classifier for an AI coding agent operating in auto mode.",
+            )
+            || body.contains("Generate a concise title that captures")
             || body.contains("Classify the reasoning difficulty of the user's programming task.")
     }
 
@@ -1553,18 +1574,31 @@ mod small_model_tests {
         if content_length > 0 {
             reader.read_exact(&mut body).await?;
         }
-        server.hits.fetch_add(1, Ordering::SeqCst);
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let sse = if server.auxiliary && is_approval_request(&body) {
+            tool_call_sse(
+                "approval",
+                "respond_approval",
+                r#"{"verdict":"allow","reason":""}"#,
+            )
+        } else if server.auxiliary && body.contains("Classify the reasoning difficulty") {
+            text_sse("medium")
+        } else if server.auxiliary {
+            text_sse("Run a shell command")
+        } else {
+            server
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| text_sse("ok"))
+        };
         server.requests.lock().unwrap().push(MockRequest {
             auth_header,
             headers,
-            body: String::from_utf8_lossy(&body).into_owned(),
+            body,
         });
-        let sse = server
-            .replies
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| text_sse("ok"));
+        server.hits.fetch_add(1, Ordering::SeqCst);
         let mut socket = reader.into_inner();
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
@@ -1576,17 +1610,16 @@ mod small_model_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn acp_factory_small_model_authorization_and_provider_disable_isolation() {
-        let alt_mock = MockServer::spawn([
-            // difficulty estimate / title / stage 1 approval all return valid JSON/text
-            text_sse(r#"{"verdict":"allow","reason":""}"#),
-            text_sse(r#"{"verdict":"allow","reason":""}"#),
-            text_sse(r#"{"verdict":"allow","reason":""}"#),
-        ])
-        .await;
+        let alt_mock = MockServer::spawn_auxiliary().await;
         let work_dir = tempfile::tempdir().unwrap();
+        let approved_marker = work_dir.path().join("approved.txt");
         let blocked_marker = work_dir.path().join("blocked-after-disable.txt");
         let main_mock = MockServer::spawn([
-            tool_call_sse("c1", "bash", &json!({"command": "echo ok"}).to_string()),
+            tool_call_sse(
+                "c1",
+                "bash",
+                &json!({"command": "printf ok > approved.txt"}).to_string(),
+            ),
             text_sse("turn-1-done"),
             tool_call_sse(
                 "c2",
@@ -1819,11 +1852,15 @@ model = "alt-small"
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let alt_reqs = alt_mock.requests();
+        assert_eq!(std::fs::read_to_string(&approved_marker).unwrap(), "ok");
         assert!(
-            alt_reqs.iter().any(|r| r
-                .auth_header
-                .as_deref()
-                .is_some_and(|h| h.eq_ignore_ascii_case("Bearer alt-secret"))),
+            alt_reqs
+                .iter()
+                .filter(|r| is_approval_request(&r.body))
+                .any(|r| r
+                    .auth_header
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("Bearer alt-secret"))),
             "distinct small_model provider alt must carry authorized alt-secret header: {:?}",
             alt_reqs.iter().map(|r| &r.auth_header).collect::<Vec<_>>()
         );
@@ -1966,12 +2003,7 @@ model = "alt-small"
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn acp_factory_auth_scheme_none_small_model_unavailable_and_revocation_fail_closed() {
-        let ollama_mock = MockServer::spawn([
-            text_sse(r#"{"verdict":"allow","reason":""}"#),
-            text_sse(r#"{"verdict":"allow","reason":""}"#),
-            text_sse(r#"{"verdict":"allow","reason":""}"#),
-        ])
-        .await;
+        let ollama_mock = MockServer::spawn_auxiliary().await;
 
         let work_pre = tempfile::tempdir().unwrap();
         let pre_marker = work_pre.path().join("pre-unavailable.txt");
@@ -2176,9 +2208,14 @@ model = "qwen3:8b"
         // 2. Enabled AuthScheme::None ("ollama") -> Turn 1 routes aux via ollama with no Authorization header,
         //    then post-session disable_provider("ollama") revokes both ollama and aux fallback to main.
         let work_post = tempfile::tempdir().unwrap();
+        let approved_marker = work_post.path().join("approved.txt");
         let post_marker = work_post.path().join("post-revoked.txt");
         let main_mock_post = MockServer::spawn([
-            tool_call_sse("c_ok", "bash", &json!({"command": "echo ok"}).to_string()),
+            tool_call_sse(
+                "c_ok",
+                "bash",
+                &json!({"command": "printf ok > approved.txt"}).to_string(),
+            ),
             text_sse("turn-1-ok"),
             tool_call_sse(
                 "c_rev",
@@ -2346,6 +2383,11 @@ model = "qwen3:8b"
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(ollama_mock.hit_count() >= 3);
+        assert_eq!(std::fs::read_to_string(&approved_marker).unwrap(), "ok");
+        assert!(ollama_mock
+            .requests()
+            .iter()
+            .any(|r| is_approval_request(&r.body)));
         assert!(
             ollama_mock
                 .requests()

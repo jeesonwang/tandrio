@@ -889,17 +889,15 @@ async fn reliable_tool_output_budget_is_resource_error_not_cancel() {
         completed_with_calls(vec![tool_call(
             "bash-1",
             "bash",
-            r#"{"command":"printf '%4000s' ''"}"#,
+            r#"{"command":"for ((i=0; i<500; i++)); do if [ -f release-output ]; then printf '%4000s' ''; exit; fi; sleep 0.01; done"}"#,
         )]),
         completed_text("after-tool"),
     ];
     let mut scripts = scripts;
     let (first, started, release) = request_gate(scripts.remove(0));
     scripts.insert(0, first);
-    let (handle, probe, _) = spawn_reliable(budget.clone(), scripts).await;
+    let (handle, probe, cwd) = spawn_reliable(budget.clone(), scripts).await;
     let mut events = handle.subscribe().unwrap();
-    let lock = handle.file_op_lock().unwrap();
-    let tool_gate = lock.wait_for_exclusive().await;
     let outcome_rx = send_prompt(&handle, "p-budget", "run it");
     timeout(Duration::from_secs(2), started.notified())
         .await
@@ -907,20 +905,21 @@ async fn reliable_tool_output_budget_is_resource_error_not_cancel() {
     release.notify_one();
     timeout(Duration::from_secs(2), async {
         loop {
-            let event = events.recv().await.expect("real tool preparation");
-            let prepared =
-                matches!(&event, SessionEvent::ToolCallPrepared { name, .. } if name == "bash");
+            let event = events.recv().await.expect("bash start event");
+            let started =
+                matches!(&event, SessionEvent::ToolStarted { name, .. } if name == "bash");
             events.finish_write();
-            if prepared {
+            if started {
                 break;
             }
         }
     })
     .await
-    .expect("native response committed; real bash blocked on file lock");
-    let pressure = event_pressure(&budget, 32, 64);
-    drop(tool_gate);
-    let outcome = timeout(Duration::from_secs(5), outcome_rx)
+    .expect("actual bash must start before its output is released");
+    let pressure = event_pressure(&budget, 32, 1024);
+    std::fs::write(cwd.join("release-output"), "").unwrap();
+    // Reliable output can wait up to 30 seconds for capacity to return.
+    let outcome = timeout(Duration::from_secs(40), outcome_rx)
         .await
         .expect("budget turn")
         .unwrap();
@@ -935,7 +934,6 @@ async fn reliable_tool_output_budget_is_resource_error_not_cancel() {
         "budget failure must cancel the turn before the next sample"
     );
     let mut cause = None;
-    let mut saw_tool_started = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(100), events.recv()).await {
@@ -946,17 +944,10 @@ async fn reliable_tool_output_budget_is_resource_error_not_cancel() {
                 cause = Some(stop);
                 break;
             }
-            Ok(Some(SessionEvent::ToolStarted { name, .. })) if name == "bash" => {
-                saw_tool_started = true
-            }
             Ok(Some(_)) => {}
             _ => break,
         }
     }
-    assert!(
-        saw_tool_started,
-        "actual bash must start before its 4000-byte output is rejected"
-    );
     assert_eq!(cause, Some(StopCause::Error));
     drop(pressure);
     release_turn(&handle, "p-budget");
