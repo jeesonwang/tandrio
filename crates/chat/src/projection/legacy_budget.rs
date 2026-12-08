@@ -5,6 +5,56 @@ const MAX_VALUE_DEPTH: usize = 128;
 // The pinned serde_json version dispatches its private raw value form only
 // when the first object key is this token.
 const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+pub(super) const NUMBER_KEY: &str = "$serde_json::private::Number";
+
+pub(super) enum ValueKey<K> {
+    Object(K),
+    Number,
+}
+
+pub(super) struct ValueKeySeed<S>(pub S);
+
+impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for ValueKeySeed<S> {
+    type Value = ValueKey<S::Value>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
+        decoder.deserialize_newtype_struct("ProjectionValueKey", self)
+    }
+}
+
+impl<'de, S: DeserializeSeed<'de>> Visitor<'de> for ValueKeySeed<S> {
+    type Value = ValueKey<S::Value>;
+
+    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("a JSON object key or a serde_json number token")
+    }
+
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+        self,
+        decoder: D,
+    ) -> Result<Self::Value, D::Error> {
+        self.0.deserialize(decoder).map(ValueKey::Object)
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        // serde_json wraps actual object keys in the requested newtype. Its
+        // synthetic number map forwards the private token as a string directly.
+        if value == NUMBER_KEY {
+            Ok(ValueKey::Number)
+        } else {
+            Err(E::custom("unexpected JSON map key representation"))
+        }
+    }
+}
+
+pub(super) fn read_number<'de, A: MapAccess<'de>>(map: &mut A) -> Result<(), A::Error> {
+    // With arbitrary_precision, deserialize_any presents numeric literals that
+    // don't fit an integer through this map. Keep the journal's old f64 range.
+    let literal: String = map.next_value()?;
+    serde_json::from_str::<f64>(&literal)
+        .map(|_| ())
+        .map_err(serde::de::Error::custom)
+}
 
 #[derive(Debug)]
 pub enum PreflightError {
@@ -196,14 +246,18 @@ impl<'de, F: FnMut(usize) -> bool> Visitor<'de> for ValueScan<'_, F> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let Some(first) = map.next_key_seed(KeyScan(&mut *self.meter))? else {
+        let Some(first) = map.next_key_seed(ValueKeySeed(KeyScan(&mut *self.meter)))? else {
             return Ok(());
         };
-        if first {
-            return map.next_value_seed(RawFragment {
-                meter: self.meter,
-                depth: self.depth + 1,
-            });
+        match first {
+            ValueKey::Object(true) => {
+                return map.next_value_seed(RawFragment {
+                    meter: self.meter,
+                    depth: self.depth + 1,
+                })
+            }
+            ValueKey::Number => return read_number(&mut map),
+            ValueKey::Object(false) => {}
         }
         let mut fields = 0usize;
         loop {
@@ -309,17 +363,27 @@ mod tests {
 
     #[test]
     fn preserves_ordinary_syntax_rejection() {
-        for bytes in [
-            b"{\"a\": [1,]}".as_slice(),
-            b"null true",
-            b"[0, 2e999]",
-            b"\"\\q\"",
-        ] {
+        for bytes in [b"{\"a\": [1,]}".as_slice(), b"null true", b"\"\\q\""] {
             let actual = serde_json::from_slice::<serde_json::Value>(bytes).unwrap_err();
             let Err(PreflightError::Json(observed)) = preflight(bytes, 65_536, |_| true) else {
                 panic!("syntax error expected");
             };
             assert_eq!(actual.to_string(), observed.to_string());
         }
+    }
+
+    #[test]
+    fn keeps_the_historical_numeric_range() {
+        assert!(preflight(b"[0, 2e99]", 65_536, |_| true).is_ok());
+        let Err(PreflightError::Json(err)) = preflight(b"[0, 2e999]", 65_536, |_| true) else {
+            panic!("out-of-range number accepted");
+        };
+        assert!(err.to_string().contains("number out of range"), "{err}");
+    }
+
+    #[test]
+    fn number_probe_keeps_real_keys_in_the_object_scan() {
+        let object = br#"{"$serde_json::private::Number":"2e999","other":[0]}"#;
+        assert!(preflight(object, 65_536, |_| true).is_ok());
     }
 }

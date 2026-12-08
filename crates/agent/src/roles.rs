@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
+use jsonschema::json::JsonText;
 use protocol::ThinkingLevel;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 #[cfg(test)]
 use tools::AGENT_COORDINATION_TOOLS;
 use tools::{ForkTurns, ToolScope, WaitBounds};
@@ -13,123 +16,166 @@ const BUILTIN_DEFAULT_MD: &str = include_str!("builtin-agents/default.md");
 const BUILTIN_EXPLORER_MD: &str = include_str!("builtin-agents/explorer.md");
 const BUILTIN_REVIEWER_MD: &str = include_str!("builtin-agents/reviewer.md");
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The role's JSON Schema and its compiled validator, shared across turns.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct RoleOutputSchema {
+    schema: Value,
+    #[serde(skip)]
+    validator: Arc<jsonschema::Validator<JsonText>>,
+}
+
+impl RoleOutputSchema {
+    /// Compile a role's schema without retrieving external files or URLs.
+    pub fn from_json(mut schema: Value) -> Result<Self, String> {
+        // Keep prompts stable across builds that enable serde_json's preserve_order feature.
+        schema.sort_all_objects();
+        let validator = jsonschema::options_for::<JsonText>()
+            .build(&schema)
+            .map_err(|err| {
+                format!(
+                    "invalid JSON Schema: {}",
+                    bounded_diagnostic(&err.to_string())
+                )
+            })?;
+        if is_flat_output_shorthand(&schema, validator.draft())
+            || LegacyRoleOutputSchema::deserialize(&schema).is_ok()
+        {
+            return Err("output must use JSON Schema instead of the flat schema shorthand".into());
+        }
+        Ok(Self {
+            schema,
+            validator: Arc::new(validator),
+        })
+    }
+
+    /// Render the declared JSON Schema for the child prompt.
+    pub fn render_summary(&self) -> String {
+        self.schema.to_string()
+    }
+}
+
+fn is_flat_output_shorthand(schema: &Value, draft: jsonschema::Draft) -> bool {
+    schema.as_object().is_some_and(|object| {
+        !object.is_empty()
+            && object.iter().all(|(key, value)| {
+                // The library's keyword check excludes standard annotation keywords.
+                if draft.is_known_keyword(key)
+                    || matches!(
+                        key.as_str(),
+                        "$comment"
+                            | "title"
+                            | "description"
+                            | "default"
+                            | "deprecated"
+                            | "readOnly"
+                            | "writeOnly"
+                            | "examples"
+                    )
+                {
+                    return false;
+                }
+                match value {
+                    Value::String(spec) => {
+                        matches!(spec.trim(), "string" | "number" | "boolean") || spec.contains('|')
+                    }
+                    Value::Array(items) => !items.is_empty() && items.iter().all(Value::is_string),
+                    _ => false,
+                }
+            })
+    })
+}
+
+impl PartialEq for RoleOutputSchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema == other.schema
+    }
+}
+
+impl Eq for RoleOutputSchema {}
+
+impl<'de> Deserialize<'de> for RoleOutputSchema {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let schema = Value::deserialize(deserializer)?;
+        // Older session records saved the flat schema as a `fields` wrapper.
+        // Role files go through from_json directly and use JSON Schema as written.
+        let schema = if let Ok(legacy) = LegacyRoleOutputSchema::deserialize(&schema) {
+            legacy.into_json_schema()
+        } else {
+            schema
+        };
+        Self::from_json(schema).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyRoleOutputSchema {
+    fields: BTreeMap<String, LegacyRoleOutputFieldType>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RoleOutputFieldType {
+enum LegacyRoleOutputFieldType {
     String,
     Number,
     Boolean,
     Enum(Vec<String>),
 }
 
-impl RoleOutputFieldType {
-    pub fn describe(&self) -> String {
-        match self {
-            Self::String => "string".to_string(),
-            Self::Number => "number".to_string(),
-            Self::Boolean => "boolean".to_string(),
-            Self::Enum(variants) => variants.join(" | "),
-        }
-    }
-}
+impl LegacyRoleOutputSchema {
+    fn into_json_schema(self) -> Value {
+        use LegacyRoleOutputFieldType as Field;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct RoleOutputSchema {
-    #[serde(default)]
-    pub fields: BTreeMap<String, RoleOutputFieldType>,
-}
-
-impl RoleOutputSchema {
-    pub fn render_summary(&self) -> String {
-        let entries: Vec<String> = self
+        let required: Vec<_> = self.fields.keys().cloned().collect();
+        let properties: serde_json::Map<_, _> = self
             .fields
-            .iter()
-            .map(|(k, v)| format!("\"{k}\": {}", v.describe()))
+            .into_iter()
+            .map(|(name, kind)| {
+                let schema = match kind {
+                    Field::String => json!({"type": "string"}),
+                    Field::Number => json!({"type": "number"}),
+                    Field::Boolean => json!({"type": "boolean"}),
+                    Field::Enum(variants) => json!({"enum": variants}),
+                };
+                (name, schema)
+            })
             .collect();
-        format!("{{ {} }}", entries.join(", "))
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        })
     }
 }
 
-const MAX_DIAGNOSTIC_FRAGMENT_BYTES: usize = 128;
-const MAX_DIAGNOSTIC_DETAIL_BYTES: usize = 256;
-
-fn truncate_diagnostic_fragment(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
+fn bounded_diagnostic(text: &str) -> String {
+    const MAX_BYTES: usize = 256;
+    if text.len() <= MAX_BYTES {
         return text.to_string();
     }
-    let limit = max_bytes.saturating_sub(3);
-    let end = tools::floor_char_boundary(text, limit);
+    let end = tools::floor_char_boundary(text, MAX_BYTES - 3);
     format!("{}...", &text[..end])
 }
 
-/// Validate a child agent's final response against a flat key-value [`RoleOutputSchema`].
+/// Parse a child agent's final response as JSON and validate it against its role's schema.
 pub fn validate_role_output_json(schema: &RoleOutputSchema, raw_text: &str) -> Result<(), String> {
-    if schema.fields.is_empty() {
-        return Err("role output schema declares no fields".to_string());
-    }
-    let trimmed = raw_text.trim();
-    let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+    let parsed = JsonText::parse(raw_text.as_bytes()).map_err(|err| {
         format!(
             "final output is not valid JSON: {}",
-            truncate_diagnostic_fragment(&err.to_string(), MAX_DIAGNOSTIC_DETAIL_BYTES)
+            bounded_diagnostic(&err.to_string())
         )
     })?;
-    let Some(obj) = parsed.as_object() else {
-        return Err("final output must be a JSON object".to_string());
-    };
-    for key in obj.keys() {
-        if !schema.fields.contains_key(key) {
-            return Err(format!(
-                "unexpected output field '{}'",
-                truncate_diagnostic_fragment(key, MAX_DIAGNOSTIC_FRAGMENT_BYTES)
-            ));
+    schema.validator.validate(parsed.root()).map_err(|err| {
+        let path = err.instance_path();
+        let detail = bounded_diagnostic(&err.masked().to_string());
+        if path.as_str().is_empty() {
+            detail
+        } else {
+            format!("at {}: {detail}", bounded_diagnostic(path.as_str()))
         }
-    }
-    for (key, expected) in &schema.fields {
-        let Some(value) = obj.get(key) else {
-            return Err(format!(
-                "missing required output field '{}'",
-                truncate_diagnostic_fragment(key, MAX_DIAGNOSTIC_FRAGMENT_BYTES)
-            ));
-        };
-        let bounded_key = truncate_diagnostic_fragment(key, MAX_DIAGNOSTIC_FRAGMENT_BYTES);
-        match expected {
-            RoleOutputFieldType::String => {
-                if !value.is_string() {
-                    return Err(format!("output field '{bounded_key}' must be a string"));
-                }
-            }
-            RoleOutputFieldType::Number => {
-                if !value.as_f64().is_some_and(f64::is_finite) {
-                    return Err(format!(
-                        "output field '{bounded_key}' must be a finite number"
-                    ));
-                }
-            }
-            RoleOutputFieldType::Boolean => {
-                if !value.is_boolean() {
-                    return Err(format!("output field '{bounded_key}' must be a boolean"));
-                }
-            }
-            RoleOutputFieldType::Enum(variants) => {
-                let bounded_variants =
-                    truncate_diagnostic_fragment(&variants.join(", "), MAX_DIAGNOSTIC_DETAIL_BYTES);
-                let Some(s) = value.as_str() else {
-                    return Err(format!(
-                        "output field '{bounded_key}' must be one of [{bounded_variants}]"
-                    ));
-                };
-                if !variants.iter().any(|v| v == s) {
-                    let bounded_val =
-                        truncate_diagnostic_fragment(s, MAX_DIAGNOSTIC_FRAGMENT_BYTES);
-                    return Err(format!(
-                        "output field '{bounded_key}' has value '{bounded_val}', expected one of [{bounded_variants}]"
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -447,13 +493,13 @@ mod tests {
         assert_eq!(
             explorer.allowed_tools.as_deref(),
             Some(
-                ["read_file", "list_dir", "grep"]
+                ["read_file", "list_dir", "grep", "tool_search", "tool_call"]
                     .map(str::to_string)
                     .as_slice()
             )
         );
         assert_eq!(explorer.default_reasoning_effort, Some(ThinkingLevel::Low));
-        assert_eq!(explorer.fork_turns, Some(ForkTurns::None));
+        assert_eq!(explorer.fork_turns, None);
         assert!(!explorer.can_delegate);
         assert!(!explorer.can_background_bash);
         assert!(explorer.output.is_none());
@@ -463,6 +509,8 @@ mod tests {
                 "read_file".to_string(),
                 "list_dir".to_string(),
                 "grep".to_string(),
+                "tool_search".to_string(),
+                "tool_call".to_string(),
             ]))
         );
 
@@ -470,39 +518,38 @@ mod tests {
         assert_eq!(
             reviewer.allowed_tools.as_deref(),
             Some(
-                ["read_file", "list_dir", "grep", "bash"]
-                    .map(str::to_string)
-                    .as_slice()
+                [
+                    "read_file",
+                    "list_dir",
+                    "grep",
+                    "bash",
+                    "tool_search",
+                    "tool_call",
+                    "spawn_agent",
+                    "wait_agent",
+                    "list_agents",
+                ]
+                .map(str::to_string)
+                .as_slice()
             )
         );
-        assert_eq!(
-            reviewer.default_reasoning_effort,
-            Some(ThinkingLevel::Medium)
-        );
-        assert_eq!(reviewer.fork_turns, Some(ForkTurns::None));
-        assert!(!reviewer.can_delegate);
-        assert!(reviewer.can_background_bash);
+        assert_eq!(reviewer.default_reasoning_effort, Some(ThinkingLevel::High));
+        assert_eq!(reviewer.fork_turns, None);
+        assert!(reviewer.can_delegate);
+        assert!(!reviewer.can_background_bash);
         let schema = reviewer.output.as_ref().expect("reviewer output schema");
+        let schema = serde_json::to_value(schema).unwrap();
         assert_eq!(
-            schema.fields.get("overall_correctness"),
-            Some(&RoleOutputFieldType::Enum(vec![
-                "correct".to_string(),
-                "incorrect".to_string()
-            ]))
+            schema["properties"]["overall_correctness"]["enum"],
+            json!(["correct", "incorrect"])
         );
-        assert_eq!(
-            schema.fields.get("explanation"),
-            Some(&RoleOutputFieldType::String)
-        );
-        assert_eq!(
-            schema.fields.get("confidence"),
-            Some(&RoleOutputFieldType::Number)
-        );
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"]["findings"]["type"], "array");
         let reviewer_scope = reviewer.tool_scope();
         assert!(reviewer_scope.allows("read_file"));
         assert!(reviewer_scope.allows("bash"));
         assert!(!reviewer_scope.allows("write_file"));
-        assert!(!reviewer_scope.allows("spawn_agent"));
+        assert!(reviewer_scope.allows("spawn_agent"));
         assert!(catalog.get("worker").is_none());
     }
 
@@ -664,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_role_output_json_enforces_exact_flat_schema() {
+    fn reviewer_output_checks_declared_schema() {
         let catalog = RoleCatalog::builtin();
         let schema = catalog.get("reviewer").unwrap().output.as_ref().unwrap();
         assert!(validate_role_output_json(
@@ -687,6 +734,19 @@ mod tests {
             r#"{"overall_correctness":"correct","explanation":"x","confidence":0.5,"extra":1}"#
         )
         .is_err());
+        let mut review = json!({
+            "overall_correctness": "incorrect", "explanation": "Found an issue.",
+            "confidence": 0.95,
+            "findings": [{
+                "title": "Check the result", "body": "Errors are ignored.",
+                "priority": 1, "confidence": 0.95, "file_path": "lib.rs",
+                "line_start": 1, "line_end": 30,
+            }]
+        });
+        assert!(validate_role_output_json(schema, &review.to_string()).is_ok());
+        review["findings"][0]["priority"] = json!(4);
+        let err = validate_role_output_json(schema, &review.to_string()).unwrap_err();
+        assert!(err.contains("/findings/0/priority"), "{err}");
 
         let huge_enum = format!(
             r#"{{"overall_correctness":"{}","explanation":"x","confidence":0.5}}"#,
@@ -698,5 +758,47 @@ mod tests {
             "diagnostic must stay bounded: {}",
             err.len()
         );
+    }
+
+    #[test]
+    fn reviewer_output_rejects_values_rounded_into_the_confidence_range() {
+        let catalog = RoleCatalog::builtin();
+        let schema = catalog.get("reviewer").unwrap().output.as_ref().unwrap();
+        let err = validate_role_output_json(
+            schema,
+            r#"{"overall_correctness":"correct","explanation":"OK","confidence":1.0000000000000001}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("/confidence") && err.contains("maximum"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn reviewer_output_treats_objects_as_objects_with_precise_numbers_enabled() {
+        let catalog = RoleCatalog::builtin();
+        let schema = catalog.get("reviewer").unwrap().output.as_ref().unwrap();
+        let err = validate_role_output_json(
+            schema,
+            r#"{"overall_correctness":"correct","explanation":"OK","confidence":{"$serde_json::private::Number":"0.5"}}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("/confidence"), "{err}");
+    }
+
+    #[test]
+    fn saved_flat_role_schema_keeps_its_original_contract() {
+        let saved = json!({"fields": {"verdict": {"enum": ["pass", "fail"]}}});
+        let schema: RoleOutputSchema = serde_json::from_value(saved).unwrap();
+        let serialized = serde_json::to_value(&schema).unwrap();
+        assert_eq!(serialized["required"], json!(["verdict"]));
+        assert_eq!(serialized["additionalProperties"], false);
+        assert_eq!(
+            serde_json::from_value::<RoleOutputSchema>(serialized).unwrap(),
+            schema
+        );
+        assert!(validate_role_output_json(&schema, r#"{"verdict":"pass"}"#).is_ok());
+        assert!(validate_role_output_json(&schema, r#"{"verdict":"pass","extra":1}"#).is_err());
     }
 }

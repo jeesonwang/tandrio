@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 #[cfg(not(unix))]
@@ -11,7 +11,7 @@ use skills::{DiscoveryRoots, DiscoverySource, SkillSourceError};
 use tools::{strip_matching_quotes, strip_mcp_prefix, ForkTurns};
 
 use crate::config::PromptMode;
-use crate::roles::{AgentRole, RoleCatalog, RoleOutputFieldType, RoleOutputSchema};
+use crate::roles::{AgentRole, RoleCatalog, RoleOutputSchema};
 
 pub const KNOWN_BUILTIN_TOOL_NAMES: &[&str] = &[
     "read_file",
@@ -790,107 +790,16 @@ fn parse_output_schema(
     let Some((key, raw_value)) = mapping_get_aliases(mapping, &["output"]) else {
         return Ok(None);
     };
-    if matches!(raw_value, Value::Null) {
-        return Ok(None);
-    }
-    let Value::Mapping(obj) = raw_value else {
-        return Err(format!(
-            "{}: role '{role_name}' field '{key}' must be a flat key-value YAML mapping",
-            path.display()
-        ));
-    };
-    if obj.is_empty() {
-        return Err(format!(
-            "{}: role '{role_name}' field '{key}' must declare at least one property",
-            path.display()
-        ));
-    }
-    let mut fields = BTreeMap::new();
-    for (k, v) in obj {
-        let Some(field_name) = k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(format!(
-                "{}: role '{role_name}' output keys must be non-empty strings",
+    serde_json::to_value(raw_value)
+        .map_err(|err| err.to_string())
+        .and_then(RoleOutputSchema::from_json)
+        .map(Some)
+        .map_err(|err| {
+            format!(
+                "{}: role '{role_name}' field '{key}': {err}",
                 path.display()
-            ));
-        };
-        if !field_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(format!(
-                "{}: role '{role_name}' output field '{field_name}' contains invalid characters",
-                path.display()
-            ));
-        }
-        let field_type = match v {
-            Value::String(spec) => {
-                let trimmed = spec.trim();
-                if trimmed.contains('|') {
-                    let mut variants = Vec::new();
-                    for part in trimmed.split('|') {
-                        let variant = part.trim();
-                        if variant.is_empty() {
-                            return Err(format!(
-                                "{}: role '{role_name}' output enum field '{field_name}' has an empty variant",
-                                path.display()
-                            ));
-                        }
-                        if !variants.iter().any(|existing| existing == variant) {
-                            variants.push(variant.to_string());
-                        }
-                    }
-                    if variants.len() < 2 {
-                        return Err(format!(
-                            "{}: role '{role_name}' output enum field '{field_name}' must have at least 2 distinct variants",
-                            path.display()
-                        ));
-                    }
-                    RoleOutputFieldType::Enum(variants)
-                } else {
-                    match trimmed {
-                        "string" => RoleOutputFieldType::String,
-                        "number" => RoleOutputFieldType::Number,
-                        "boolean" => RoleOutputFieldType::Boolean,
-                        _ => {
-                            return Err(format!(
-                                "{}: role '{role_name}' output field '{field_name}' has unsupported type '{trimmed}' (expected string, number, boolean, or a | b union)",
-                                path.display()
-                            ));
-                        }
-                    }
-                }
-            }
-            Value::Sequence(items) => {
-                let mut variants = Vec::new();
-                for item in items {
-                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                        return Err(format!(
-                            "{}: role '{role_name}' output enum field '{field_name}' variants must be non-empty strings",
-                            path.display()
-                        ));
-                    };
-                    if !variants.iter().any(|existing| existing == s) {
-                        variants.push(s.to_string());
-                    }
-                }
-                if variants.len() < 2 {
-                    return Err(format!(
-                        "{}: role '{role_name}' output enum field '{field_name}' must have at least 2 distinct variants",
-                        path.display()
-                    ));
-                }
-                RoleOutputFieldType::Enum(variants)
-            }
-            _ => {
-                return Err(format!(
-                    "{}: role '{role_name}' output field '{field_name}' must be a primitive type or string enum (nested objects are not supported)",
-                    path.display()
-                ));
-            }
-        };
-        fields.insert(field_name.to_string(), field_type);
-    }
-    Ok(Some(RoleOutputSchema { fields }))
+            )
+        })
 }
 
 fn optional_tool_list(mapping: &Mapping, aliases: &[&str]) -> Result<Option<Vec<String>>, String> {
@@ -977,7 +886,7 @@ mod tests {
             model: inherit\n\
             thinking-level: xhigh\n\
             fork_turns: none\n\
-            output:\n  verdict: pass | fail\n  notes: string\n  score: number\n  verified: boolean\n\
+            output:\n  type: object\n  properties:\n    verdict: {type: string, enum: [pass, fail]}\n\
             max-turns: 7\n\
             prompt-mode: full\n\
             color: electric-octarine\n\
@@ -1001,30 +910,52 @@ mod tests {
         assert_eq!(role.default_model, None);
         assert_eq!(role.default_reasoning_effort, Some(ThinkingLevel::Xhigh));
         assert_eq!(role.fork_turns, Some(ForkTurns::None));
-        let schema = role.output.as_ref().expect("output schema");
+        let schema = serde_json::to_value(role.output.as_ref().expect("output schema")).unwrap();
         assert_eq!(
-            schema.fields.get("verdict"),
-            Some(&RoleOutputFieldType::Enum(vec![
-                "pass".to_string(),
-                "fail".to_string()
-            ]))
-        );
-        assert_eq!(
-            schema.fields.get("notes"),
-            Some(&RoleOutputFieldType::String)
-        );
-        assert_eq!(
-            schema.fields.get("score"),
-            Some(&RoleOutputFieldType::Number)
-        );
-        assert_eq!(
-            schema.fields.get("verified"),
-            Some(&RoleOutputFieldType::Boolean)
+            schema["properties"]["verdict"]["enum"],
+            serde_json::json!(["pass", "fail"])
         );
         assert!(!role.can_delegate);
         assert!(!role.can_background_bash);
         assert_eq!(role.max_turns, Some(7));
         assert_eq!(role.prompt_mode, Some(PromptMode::Full));
+    }
+
+    #[test]
+    fn role_output_applies_standard_schema_to_final_json() {
+        let md = r#"---
+name: custom
+description: Reports findings
+output:
+  type: object
+  required: [findings]
+  additionalProperties: true
+  properties:
+    findings:
+      type: array
+      items:
+        $ref: '#/$defs/finding'
+  $defs:
+    finding:
+      type: object
+      additionalProperties: false
+      required: [priority]
+      properties:
+        priority: {type: integer, minimum: 0, maximum: 3}
+---
+Report findings.
+"#;
+        let role = parse_agent_role_markdown(Path::new("/tmp/custom.md"), md).unwrap();
+        let schema = role.output.as_ref().unwrap();
+        let validate = |text| crate::validate_role_output_json(schema, text);
+        assert!(validate(r#"{"findings":[{"priority":1}],"extra":true}"#).is_ok());
+        assert!(validate(r#"{"findings":[{"priority":4}]}"#).is_err());
+        assert!(validate(r#"{"findings":[{"priority":1,"extra":true}]}"#).is_err());
+        assert!(validate(r#"{"findings":[{}]}"#).is_err());
+        assert!(validate("{}").is_err());
+        assert!(validate("```json\n{}\n```")
+            .unwrap_err()
+            .contains("not valid JSON"));
     }
 
     #[test]
@@ -1049,11 +980,33 @@ mod tests {
             "---\nname: custom\ndescription: bad tool\ntools: [nonexistent_builtin]\n---\nbody"
         )
         .is_err());
-        assert!(parse_agent_role_markdown(
-            Path::new("/tmp/custom.md"),
-            "---\nname: custom\ndescription: bad nested output\noutput:\n  nested:\n    a: string\n---\nbody"
-        )
-        .is_err());
+    }
+
+    #[test]
+    fn role_output_accepts_annotation_only_json_schemas() {
+        let path = Path::new("/tmp/custom.md");
+        for schema in [
+            "{title: string}",
+            "{description: Any JSON value is acceptable}",
+            "{examples: [pass, fail]}",
+            "{deprecated: true}",
+            "{$comment: An annotation}",
+        ] {
+            let md = format!("---\nname: custom\ndescription: Report\noutput: {schema}\n---\n");
+            let role = parse_agent_role_markdown(path, &md).unwrap();
+            let schema = role.output.as_ref().unwrap();
+            assert!(crate::validate_role_output_json(schema, "null").is_ok());
+            assert!(crate::validate_role_output_json(schema, "plain text").is_err());
+        }
+    }
+
+    #[test]
+    fn parse_markdown_rejects_invalid_or_shorthand_output_schemas() {
+        for output in ["{verdict: pass | fail}", "{type: unknown}", "null"] {
+            let md = format!("---\nname: custom\ndescription: Review\noutput: {output}\n---\nbody");
+            let err = parse_agent_role_markdown(Path::new("/tmp/custom.md"), &md).unwrap_err();
+            assert!(err.contains("field 'output'"), "{err}");
+        }
     }
 
     #[test]
@@ -1375,8 +1328,8 @@ mod tests {
             outcome.diagnostics
         );
         assert_eq!(
-            catalog.get("explorer").unwrap().description,
-            "Read-only codebase exploration agent."
+            catalog.get("explorer"),
+            RoleCatalog::builtin().get("explorer")
         );
     }
 
@@ -1410,8 +1363,8 @@ mod tests {
             outcome.user_notices
         );
         assert_eq!(
-            catalog.get("default").unwrap().description,
-            "Full-capability general coding agent."
+            catalog.get("default"),
+            RoleCatalog::builtin().get("default")
         );
     }
 }

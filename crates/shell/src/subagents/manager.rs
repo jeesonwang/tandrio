@@ -278,32 +278,6 @@ fn cap_notice(text: &str) -> (String, bool) {
     (text[..end].to_string(), true)
 }
 
-fn cap_structured_output_notice(role_name: &str, err_msg: &str, raw_text: &str) -> (String, bool) {
-    const MAX_STRUCTURED_PREFIX_BYTES: usize = 1024;
-    let header = format!("Structured output validation failed for role '{role_name}': ");
-    let raw_label = "\nRaw output:\n";
-    let err_budget = MAX_STRUCTURED_PREFIX_BYTES
-        .saturating_sub(header.len() + raw_label.len() + 3)
-        .max(64);
-    let (bounded_err, err_capped) = if err_msg.len() <= err_budget {
-        (std::borrow::Cow::Borrowed(err_msg), false)
-    } else {
-        let end = tools::floor_char_boundary(err_msg, err_budget);
-        (
-            std::borrow::Cow::Owned(format!("{}...", &err_msg[..end])),
-            true,
-        )
-    };
-    let prefix = format!("{header}{bounded_err}{raw_label}");
-    let remaining_raw = MAX_NOTICE_BYTES.saturating_sub(prefix.len());
-    if raw_text.len() <= remaining_raw {
-        (format!("{prefix}{raw_text}"), err_capped)
-    } else {
-        let end = tools::floor_char_boundary(raw_text, remaining_raw);
-        (format!("{prefix}{}", &raw_text[..end]), true)
-    }
-}
-
 const NOTICE_JSON_FIXED_BYTES: usize = b"{\"type\":\"subagent_notice\",\"notice_seq\":18446744073709551615,\"agent_id\":\"\",\"status\":\"cancelled\",\"submission_id\":\"\",\"message\":\"\",\"result_truncated\":false}\n".len();
 
 fn notice_wrapper_bound(outcome: &TurnOutcome) -> usize {
@@ -2208,7 +2182,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                 })
         };
 
-        let resolved_terminal = if let TurnOutcome::Completed { final_text } = outcome {
+        let resolved_terminal = if let Some(final_text) = completed_turn_text(outcome) {
             let schema_and_role = {
                 let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                 state.nodes_by_session.get(&session_id).and_then(|node| {
@@ -2222,7 +2196,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             schema_and_role.map(|(role_name, schema)| {
                 let resolved = resolve_terminal_output(
                     AgentTurnStatus::Completed,
-                    final_text.clone(),
+                    final_text.to_owned(),
                     false,
                     Some((&role_name, &schema)),
                 );
@@ -8028,6 +8002,14 @@ struct ResolvedTerminalOutput {
     full_result: Option<String>,
 }
 
+fn completed_turn_text(outcome: &TurnOutcome) -> Option<&str> {
+    match outcome {
+        TurnOutcome::Completed { final_text } => Some(final_text),
+        TurnOutcome::Empty => Some(""),
+        _ => None,
+    }
+}
+
 fn resolve_terminal_output(
     status: AgentTurnStatus,
     raw_text: String,
@@ -8042,13 +8024,23 @@ fn resolve_terminal_output(
         });
     match output_check {
         Some(Err((role_name, err_msg))) => {
-            let (formatted, err_capped) =
-                cap_structured_output_notice(role_name, &err_msg, &raw_text);
+            let prefix = format!(
+                "Structured output validation failed for role '{role_name}': {err_msg}\nRaw output:\n"
+            );
+            // Allow the same raw output size as for valid JSON. The diagnostic is
+            // already bounded by the validator and the snapshot has its own limit.
+            let raw_end = if raw_text.len() <= MAX_MESSAGE_BYTES {
+                raw_text.len()
+            } else {
+                tools::floor_char_boundary(&raw_text, MAX_NOTICE_BYTES.saturating_sub(prefix.len()))
+            };
+            let body = format!("{prefix}{}", &raw_text[..raw_end]);
+            let (preview, preview_capped) = cap_notice(&body);
             ResolvedTerminalOutput {
                 status: AgentTurnStatus::Errored,
-                preview: formatted,
-                preview_truncated: truncated || err_capped,
-                full_result: None,
+                preview,
+                preview_truncated: truncated || preview_capped || raw_end < raw_text.len(),
+                full_result: preview_capped.then_some(body),
             }
         }
         Some(Ok(())) if raw_text.len() > MAX_MESSAGE_BYTES => ResolvedTerminalOutput {
@@ -8415,7 +8407,7 @@ async fn commit_accepted_spawn_parts(
                     .expect("pre-validated turn start");
                 let mut early_dispatch = None;
                 if let Some((outcome, _allow_chain)) = early {
-                    let resolved_terminal = if let TurnOutcome::Completed { final_text } = &outcome
+                    let resolved_terminal = if let Some(final_text) = completed_turn_text(&outcome)
                     {
                         state
                             .nodes_by_session
@@ -8425,7 +8417,7 @@ async fn commit_accepted_spawn_parts(
                                     cfg.output.as_ref().map(|schema| {
                                         let resolved = resolve_terminal_output(
                                             AgentTurnStatus::Completed,
-                                            final_text.clone(),
+                                            final_text.to_owned(),
                                             false,
                                             Some((&node.role_name, schema)),
                                         );

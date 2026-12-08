@@ -59,9 +59,9 @@ In a full-history fork, use the most recent runtime-provided `<fork_context>` re
 - Can delegate subagents: yes
 - Max active subagents: 4
 - Available roles:
-  - `default`: Full-capability general coding agent.
-  - `explorer`: Read-only codebase exploration agent. (default reasoning: `low`, fork_turns: `none`)
-  - `reviewer`: Diff and codebase reviewer focused on correctness bugs and security issues. (default reasoning: `medium`, fork_turns: `none`, output: structured JSON)
+  - `default`: General-purpose subagent; takes any task
+  - `explorer`: Read-only research: find code and answer codebase questions (default reasoning: `low`)
+  - `reviewer`: Code review; read-only; report in a fixed format when done (default reasoning: `high`, output: structured JSON)
 - Available models:
   - `v1-model` (reasoning efforts: low, high)
 

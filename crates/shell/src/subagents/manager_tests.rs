@@ -11456,6 +11456,15 @@ async fn interrupt_agent_dropped_after_cancel_keeps_fence_until_provisional_effe
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explorer_without_eager_exposes_three_tools_without_bridge() {
+    let mut roles = RoleCatalog::builtin();
+    let mut explorer = roles.get("explorer").unwrap().clone();
+    explorer.allowed_tools = Some(
+        ["read_file", "list_dir", "grep"]
+            .map(str::to_owned)
+            .to_vec(),
+    );
+    explorer.fork_turns = Some(ForkTurns::None);
+    roles.upsert_md_override(explorer, "test explorer").unwrap();
     let f = HostTreeFixture::new(
         vec![
             calls_response(vec![make_tool_call(
@@ -11470,7 +11479,10 @@ async fn explorer_without_eager_exposes_three_tools_without_bridge() {
             completed_text_response("root-done"),
         ],
         vec![("explorer", vec![vec![completed_text_response("ex-ok")]])],
-        |w, _| w.with_tools_config(tools::ToolsConfig::default()),
+        |w, _| {
+            w.with_role_catalog(roles)
+                .with_tools_config(tools::ToolsConfig::default())
+        },
     )
     .await;
 

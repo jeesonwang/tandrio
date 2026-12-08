@@ -733,7 +733,7 @@ fn render_capabilities_section(
     }
     if let Some(schema) = &caps.role_output {
         section.push_str(&format!(
-            "\n\n## Structured Output Format\n\nReturn ONLY a single valid JSON object matching `{}` (all declared keys required, no extra keys or surrounding prose).",
+            "\n\n## Structured Output Format\n\nReturn only a JSON value that matches this JSON Schema, with no surrounding prose or Markdown fences.\n\n{}",
             schema.render_summary()
         ));
     }

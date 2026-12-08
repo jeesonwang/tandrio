@@ -412,7 +412,11 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
     let tmp = tempdir().unwrap();
     let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
     let catalog = agent::RoleCatalog::builtin();
-    let explorer = catalog.get("explorer").expect("builtin explorer role");
+    let mut explorer = catalog
+        .get("explorer")
+        .expect("builtin explorer role")
+        .clone();
+    explorer.fork_turns = Some(tools::ForkTurns::None);
     let reviewer = catalog.get("reviewer").expect("builtin reviewer role");
 
     let explorer_caps = agent::AgentCapabilities {

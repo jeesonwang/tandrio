@@ -7617,9 +7617,16 @@ async fn structured_result_preserves_json_within_the_agent_message_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
     let custom_model = plain_route("custom", "custom-model", 64_000, true);
+    let invalid_json = "NOT VALID JSON {unclosed";
+    let invalid_review =
+        r#"{"overall_correctness":"correct","explanation":"clean","confidence":0.95,"extra":true}"#;
+    let mut roles = RoleCatalog::builtin();
+    let mut reviewer = roles.get("reviewer").unwrap().clone();
+    reviewer.fork_turns = Some(ForkTurns::None);
+    roles.upsert_md_override(reviewer, "test reviewer").unwrap();
     let f = HostFixture::new(
         vec![
-            // 1. Spawn `reviewer` (role fork_turns=none) omitting fork_turns + explicit model -> OK & valid JSON completes.
+            // The reviewer's clean-fork default allows an explicit model.
             calls_response(vec![tool_call(
                 "sp-rev-ok",
                 "spawn_agent",
@@ -7687,6 +7694,20 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
                 "wait_agent",
                 json!({"timeout_ms": 5000}),
             )]),
+            calls_response(vec![tool_call(
+                "sp-rev-bad-schema",
+                "spawn_agent",
+                json!({
+                    "task_name": "rev_bad_schema",
+                    "message": "review with an extra field",
+                    "agent_type": "reviewer"
+                }),
+            )]),
+            calls_response(vec![tool_call(
+                "wt-3",
+                "wait_agent",
+                json!({"timeout_ms": 5000}),
+            )]),
             completed("all-checked"),
         ],
         vec![(
@@ -7695,7 +7716,8 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
                 vec![completed(
                     r#"{"overall_correctness":"correct","explanation":"clean","confidence":0.95}"#,
                 )],
-                vec![completed("NOT VALID JSON {unclosed")],
+                vec![completed(invalid_json)],
+                vec![completed(invalid_review)],
             ],
         )],
         Arc::new(AtomicPermission::allow_all()),
@@ -7703,6 +7725,7 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
             let startup = plain_route("startup", "startup-model", 64_000, true);
             w.with_route_catalog(vec![startup, custom_model.clone()], ThinkingLevel::Medium)
                 .with_subagent_origins(builtin_origins(&["startup", "custom"]))
+                .with_role_catalog(roles)
                 .with_max_resident_subagents(1)
         },
     )
@@ -7720,21 +7743,54 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
     let rev_bad = wait_for_status(ctrl.as_ref(), "/root/rev_bad_json", AgentStatus::Errored).await;
     let err_body = rev_bad.message.as_deref().unwrap_or_default();
     assert!(err_body.len() <= NOTICE_CAP);
-    assert!(err_body.contains("NOT VALID JSON {unclosed"), "{err_body}");
-    assert!(
-        err_body.to_lowercase().contains("json") || err_body.to_lowercase().contains("schema"),
-        "Errored TurnResult must explain JSON/schema failure: {err_body}"
-    );
+    assert!(err_body.contains(invalid_json), "{err_body}");
+    assert!(err_body.contains("not valid JSON"), "{err_body}");
+    wait_for_status(ctrl.as_ref(), "/root/rev_bad_schema", AgentStatus::Errored).await;
     // No retry prompt was issued for invalid structured output.
-    let reviewer_req_count = f.child_probes.lock().unwrap()["reviewer"][1]
-        .captured_requests()
-        .len();
-    assert_eq!(reviewer_req_count, 1);
+    {
+        let probes = f.child_probes.lock().unwrap();
+        for probe in &probes["reviewer"][1..] {
+            assert_eq!(probe.captured_requests().len(), 1);
+        }
+    }
 
     // Pre-reservation rejections must not have created nodes for rev_bad_m1..3 or evicted before step 3.
     let snaps = ctrl.snapshots().await.unwrap();
     assert!(!snaps.iter().any(|s| s.canonical_path.contains("rev_bad_m")));
+    let failed_reviews = [
+        ("/root/rev_bad_json", "not valid JSON", invalid_json),
+        ("/root/rev_bad_schema", "extra", invalid_review),
+    ];
+    wait_until_async("both format error notices in parent history", || async {
+        let items = f.root_chat.items().await.unwrap();
+        failed_reviews.iter().all(|(path, _, _)| {
+            items.iter().any(|item| {
+                matches!(item, ConversationItem::AgentMessage(m)
+                if m.sender_path == *path && m.kind == AgentMessageKind::TurnResult)
+            })
+        })
+    })
+    .await;
     let root_items = f.root_chat.items().await.unwrap();
+    for (path, diagnostic, raw) in failed_reviews {
+        let results: Vec<_> = root_items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::AgentMessage(m)
+                    if m.sender_path == path && m.kind == AgentMessageKind::TurnResult =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 1, "{path}");
+        let result = results[0];
+        assert_eq!(result.status, Some(protocol::AgentTurnStatus::Errored));
+        let (error, output) = result.body.split_once("\nRaw output:\n").unwrap();
+        assert!(error.contains(diagnostic), "{error}");
+        assert_eq!(output, raw);
+    }
     for cid in ["sp-all-explicit", "sp-all-inherit", "sp-all-blank"] {
         assert!(root_items.iter().any(|i| matches!(
             i,
@@ -8249,7 +8305,7 @@ async fn p2_fork_all_effort_override_no_role_instructions_and_bounded_structured
         "cold-reloaded sample must preserve explicit high effort"
     );
 
-    // [P2 #4]: 9000-byte invalid enum value still leaves room for Raw output: + start of JSON within NOTICE_CAP.
+    // The bounded snapshot and the parent notice must both explain the failure.
     root_handle.begin_idle_checkpoint_for_test(3);
     ctrl.spawn_agent(
         "rev",
@@ -8264,7 +8320,11 @@ async fn p2_fork_all_effort_override_no_role_instructions_and_bounded_structured
     )
     .await
     .unwrap();
-    wait_for_status(ctrl.as_ref(), "/root/rev", AgentStatus::Errored).await;
+    let snapshot = wait_for_status(ctrl.as_ref(), "/root/rev", AgentStatus::Errored).await;
+    assert!(snapshot.result_truncated);
+    let preview = snapshot.message.as_deref().unwrap();
+    assert!(preview.len() <= NOTICE_CAP);
+    assert!(preview.contains("Raw output:\n{\"overall_correctness\":\"XXXX"));
 
     wait_until_async("root persisted rev TurnResult", || async {
         root_handle.items().await.unwrap().iter().any(|i| {
@@ -8286,21 +8346,16 @@ async fn p2_fork_all_effort_override_no_role_instructions_and_bounded_structured
             ConversationItem::AgentMessage(m)
                 if m.sender_path == "/root/rev" && m.kind == AgentMessageKind::TurnResult =>
             {
-                Some(m.body.clone())
+                Some(m.clone())
             }
             _ => None,
         })
         .unwrap();
-    assert!(
-        rev_notice.len() <= NOTICE_CAP,
-        "notice exceeded NOTICE_CAP: {}",
-        rev_notice.len()
-    );
-    assert!(rev_notice.contains("Structured output validation failed"));
-    assert!(
-        rev_notice.contains("Raw output:\n{\"overall_correctness\":\"XXXX"),
-        "bounded validation error must preserve Raw output start of JSON: {rev_notice}"
-    );
+    assert_eq!(rev_notice.status, Some(protocol::AgentTurnStatus::Errored));
+    assert!(!rev_notice.truncated);
+    let (diagnostic, raw) = rev_notice.body.split_once("\nRaw output:\n").unwrap();
+    assert!(diagnostic.contains("Structured output validation failed"));
+    assert_eq!(raw, huge_enum_raw);
 
     root_handle.shutdown_tree_with_report().await.unwrap();
 }
@@ -8313,6 +8368,10 @@ async fn p1_in_flight_child_sampling_pins_pre_reload_role_defaults() {
     let route = plain_route("startup", "startup-model", 64_000, true);
     let sampler_cfg = shell::sampler_config_from_route(&route, 75).unwrap();
     let resolver = ConfigurableResolver::ok();
+    let mut roles = RoleCatalog::builtin();
+    let mut explorer = roles.get("explorer").unwrap().clone();
+    explorer.fork_turns = Some(ForkTurns::None);
+    roles.upsert_md_override(explorer, "test explorer").unwrap();
 
     let c1_turn1_started = Arc::new(Notify::new());
     let c1_turn1_release = Arc::new(Notify::new());
@@ -8400,6 +8459,7 @@ async fn p1_in_flight_child_sampling_pins_pre_reload_role_defaults() {
     .with_active_route(route.clone())
     .with_route_catalog(vec![route], ThinkingLevel::Medium)
     .with_subagent_origins(builtin_origins(&["startup"]))
+    .with_role_catalog(roles)
     .with_storage(chat::SessionStorageLayout { root: sessions_dir })
     .with_max_resident_subagents(4)
     .with_sampler_override(root_sampler)
@@ -8664,7 +8724,7 @@ impl shell::AuxLlmClient for ComplexDifficultyAuxClient {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_flat_schema() {
+async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_json_schema() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
     let sessions_dir = cwd.join("sessions");
@@ -8684,7 +8744,7 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_fla
                     "fork_turns": "none"
                 }),
             )]),
-            // Spawn explorer with fork_turns="all" (inherits tool_call decl, denied by role scope).
+            // Explorer inherits tool_call but cannot use it to run Bash.
             calls_response(vec![tool_call(
                 "sp-ex-bridge",
                 "spawn_agent",
@@ -8695,7 +8755,7 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_fla
                     "fork_turns": "all"
                 }),
             )]),
-            // Spawn reviewer with fork_turns="all" to check flat schema in <fork_context>.
+            // Spawn reviewer with fork_turns="all" to check the schema in <fork_context>.
             calls_response(vec![tool_call(
                 "sp-rev-all",
                 "spawn_agent",
@@ -8826,7 +8886,7 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_fla
         bridge_res.content
     );
 
-    // [P2 #5]: reviewer under `all` gets flat JSON schema in <fork_context>, NOT nested `"fields":`.
+    // Reviewer under `all` gets its declared JSON Schema in <fork_context>.
     let rev_history = read_jsonl_items(Path::new(rev_snap.session_path.as_deref().unwrap()));
     let fork_ctx = rev_history
         .iter()
@@ -8838,10 +8898,11 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_fla
         })
         .expect("missing <fork_context> for reviewer");
     assert!(
-        fork_ctx.contains("\"confidence\": number")
-            && fork_ctx.contains("\"explanation\": string")
-            && fork_ctx.contains("\"overall_correctness\": correct | incorrect"),
-        "expected flat JSON fields in <fork_context>: {fork_ctx}"
+        fork_ctx.contains("\"additionalProperties\":false")
+            && fork_ctx
+                .contains("\"required\":[\"overall_correctness\",\"explanation\",\"confidence\"]")
+            && fork_ctx.contains("\"enum\":[\"correct\",\"incorrect\"]"),
+        "expected the declared schema in <fork_context>: {fork_ctx}"
     );
     assert!(
         !fork_ctx.contains("\"fields\""),

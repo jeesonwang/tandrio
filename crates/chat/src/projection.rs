@@ -703,6 +703,11 @@ where
         }
 
         fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<T, E> {
+            // The arbitrary-precision decoder visits the spelling `-0` as i64 zero.
+            // A journal header has always required an unsigned integer spelling.
+            if value == 0 {
+                return Err(E::custom("invalid projection header value"));
+            }
             T::try_from(value).map_err(|_| E::custom("projection header value out of range"))
         }
 
@@ -1052,13 +1057,19 @@ impl<'de> serde::de::Visitor<'de> for HistoricalIdentity {
     where
         A: serde::de::MapAccess<'de>,
     {
+        use legacy_budget::{ValueKey, ValueKeySeed};
+
         let (mut is_record, mut id) = (false, None);
         let mut first = true;
-        while let Some(key) = map.next_key::<String>()? {
+        while let Some(key) = map.next_key_seed(ValueKeySeed(std::marker::PhantomData::<String>))? {
+            let ValueKey::Object(key) = key else {
+                legacy_budget::read_number(&mut map)?;
+                return Ok(None);
+            };
             if first
                 && matches!(
                     key.as_str(),
-                    "$serde_json::private::RawValue" | "$serde_json::private::Number"
+                    "$serde_json::private::RawValue" | legacy_budget::NUMBER_KEY
                 )
             {
                 return Err(serde::de::Error::custom("legacy JSON value representation"));
@@ -3550,7 +3561,6 @@ mod once_tests {
             r#"{"unknown":{"nested":[1,true]},"schema_version":2}"#,
             r#"[1]"#,
             r#"[1,2]"#,
-            r#"{"schema_version":-0}"#,
             r#"{"schema_version":-1}"#,
             r#"{"schema_version":1.0}"#,
             r#"{"schema_version":"small","schema_version":1}"#,
@@ -3569,6 +3579,11 @@ mod once_tests {
                 _ => panic!("header acceptance changed: {row}"),
             }
         }
+
+        for row in [r#"{"schema_version":-0}"#, "[-0]"] {
+            assert!(parse_header::<Header>(row.as_bytes()).is_err(), "{row}");
+        }
+        assert!(parse_header::<PackedHeader>(br#"{"acp_packed_legacy_rows":-0}"#).is_err());
 
         for row in [
             r#"{"acp_packed_legacy_rows":0}"#,
@@ -5584,7 +5599,6 @@ mod once_tests {
             br#"{"type":{},"id":"target"}"#.to_vec(),
             br#"{"type":"record","id":["target"]}"#.to_vec(),
             br#"{"type":"record","id":"target","payload":"line\nquote\""}"#.to_vec(),
-            br#"{"type":"record","id":"target","payload":1e400}"#.to_vec(),
             br#"{"type":"record","id":"target","payload":18446744073709551616}"#.to_vec(),
             br#"{"type":"record","id":"target","payload":-18446744073709551616}"#.to_vec(),
             br#"{"type":"record","id":"target","payload":{"a":[1,]}}"#.to_vec(),
@@ -5660,30 +5674,37 @@ mod once_tests {
             assert_eq!(budget.snapshot().bytes, 0, "case {case}: release budget");
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let journal = ProjectionJournal::open(&dir.path().join("tail.jsonl")).unwrap();
-        let original = b"{\"schema_version\":1}\n{\"type\":\"record\",\"id\":\"target\"}\n{\"payload\":1e400}\n";
-        std::fs::write(&journal.path, original).unwrap();
-        let source = DisplaySource {
-            owner: protocol::ExecutionOwner {
-                session_id: "tail".into(),
-                executor_id: None,
-                turn_id: None,
-            },
-            history_epoch: 0,
-        };
-        let budget = protocol::ContentBudget::new(32, 4 * 1024 * 1024);
-        assert!(journal
-            .append_public_once(
-                "target",
-                DisplayKind::Assistant,
-                &source,
-                &serde_json::json!({"body":"new"}),
-                &budget
-            )
-            .is_err());
-        assert_eq!(std::fs::read(&journal.path).unwrap(), original);
-        assert_eq!(budget.snapshot().bytes, 0);
+        // Projection rows retain their historical numeric range even when
+        // serde_json::Value can represent larger numbers elsewhere.
+        for rows in [
+            "{\"type\":\"record\",\"id\":\"target\",\"payload\":1e400}\n",
+            "{\"type\":\"record\",\"id\":\"target\"}\n{\"payload\":1e400}\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = ProjectionJournal::open(&dir.path().join("tail.jsonl")).unwrap();
+            let original = format!("{{\"schema_version\":1}}\n{rows}");
+            std::fs::write(&journal.path, &original).unwrap();
+            let source = DisplaySource {
+                owner: protocol::ExecutionOwner {
+                    session_id: "tail".into(),
+                    executor_id: None,
+                    turn_id: None,
+                },
+                history_epoch: 0,
+            };
+            let budget = protocol::ContentBudget::new(32, 4 * 1024 * 1024);
+            assert!(journal
+                .append_public_once(
+                    "target",
+                    DisplayKind::Assistant,
+                    &source,
+                    &serde_json::json!({"body":"new"}),
+                    &budget
+                )
+                .is_err());
+            assert_eq!(std::fs::read_to_string(&journal.path).unwrap(), original);
+            assert_eq!(budget.snapshot().bytes, 0);
+        }
     }
 
     #[test]

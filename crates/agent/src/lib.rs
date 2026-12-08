@@ -25,8 +25,8 @@ pub use prompt::{
 };
 pub use roles::{
     sanitize_role_description, validate_role_model, validate_role_name, validate_role_output_json,
-    AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog, RoleOutputFieldType,
-    RoleOutputSchema, MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
+    AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog, RoleOutputSchema,
+    MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
 };
 pub use roles_md::{
     discover_agent_role_dirs, discover_custom_roles_local, discover_custom_roles_with,

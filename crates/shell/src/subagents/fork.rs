@@ -721,7 +721,7 @@ pub(crate) fn build_fork_restrictions_summary(config: &ChildSessionConfig) -> Op
     }
     if let Some(ref output) = config.role.output {
         parts.push(format!(
-            "required JSON output schema (top-level JSON object): {}",
+            "required JSON output schema: {} (return only the JSON value)",
             output.render_summary()
         ));
     }
