@@ -415,9 +415,7 @@ pub(crate) async fn commit_agents_and_roles(
 
     let roles_changed = {
         let mut guard = ctx.role_catalog.write().unwrap_or_else(|p| p.into_inner());
-        let old_roles: Vec<_> = guard.roles().into_iter().cloned().collect();
-        let new_roles_vec: Vec<_> = candidate.new_roles.roles().into_iter().cloned().collect();
-        let changed = old_roles != new_roles_vec;
+        let changed = *guard != candidate.new_roles;
         if changed {
             *guard = candidate.new_roles;
         }

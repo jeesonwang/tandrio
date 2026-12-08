@@ -11,7 +11,9 @@ use skills::{DiscoveryRoots, DiscoverySource, SkillSourceError};
 use tools::{strip_matching_quotes, strip_mcp_prefix, ForkTurns};
 
 use crate::config::PromptMode;
-use crate::roles::{AgentRole, RoleCatalog, RoleOutputFieldType, RoleOutputSchema};
+use crate::roles::{
+    AgentRole, RoleCatalog, RoleOutputFieldType, RoleOutputSchema, RoleSource, RoleSourceKind,
+};
 
 pub const KNOWN_BUILTIN_TOOL_NAMES: &[&str] = &[
     "read_file",
@@ -257,38 +259,137 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
     })
 }
 
-/// Candidate agent-role directories ordered from lowest to highest precedence.
-pub fn discover_agent_role_dirs(roots: &DiscoveryRoots, remote: bool) -> Vec<PathBuf> {
+fn canonicalize_or_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let normalized = protocol::workspace::normalize_lexically(path);
+    let mut prefix = normalized.as_path();
+    let mut suffix_parts = Vec::new();
+    while !prefix.as_os_str().is_empty() {
+        if let Ok(canon) = fs::canonicalize(prefix) {
+            let mut out = canon;
+            for part in suffix_parts.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = prefix.file_name() else {
+            break;
+        };
+        suffix_parts.push(name.to_os_string());
+        prefix = prefix.parent().unwrap_or_else(|| Path::new(""));
+    }
+    normalized
+}
+
+fn strip_prefix_flexible(path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(base) {
+        return Some(rel.to_path_buf());
+    }
+    let path_norm = protocol::workspace::normalize_lexically(path);
+    let base_norm = protocol::workspace::normalize_lexically(base);
+    if let Ok(rel) = path_norm.strip_prefix(&base_norm) {
+        return Some(rel.to_path_buf());
+    }
+    let path_canon = canonicalize_or_ancestor(path);
+    let base_canon = canonicalize_or_ancestor(base);
+    path_canon
+        .strip_prefix(&base_canon)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// Format a role source path into a concise display location based on its [`RoleSourceKind`].
+pub fn format_role_source_location(
+    kind: RoleSourceKind,
+    path: &Path,
+    roots: &DiscoveryRoots,
+) -> String {
+    match kind {
+        RoleSourceKind::BuiltIn => "built-in".to_string(),
+        RoleSourceKind::Config => {
+            if path.as_os_str().is_empty() {
+                "config.toml".to_string()
+            } else {
+                path.display().to_string()
+            }
+        }
+        RoleSourceKind::Project => {
+            if let Some(rel) = strip_prefix_flexible(path, &roots.cwd) {
+                return rel.display().to_string();
+            }
+            if let Some(git_root) = roots.git_root.as_deref() {
+                if let Some(rel) = strip_prefix_flexible(path, git_root) {
+                    return rel.display().to_string();
+                }
+            }
+            path.display().to_string()
+        }
+        RoleSourceKind::User => {
+            if let Some(home) = roots.home.as_deref() {
+                if let Some(rel) = strip_prefix_flexible(path, home) {
+                    let rel_str = rel.display().to_string();
+                    if rel_str.is_empty() {
+                        return "~".to_string();
+                    }
+                    return format!("~/{rel_str}");
+                }
+            }
+            path.display().to_string()
+        }
+        RoleSourceKind::Other => path.display().to_string(),
+    }
+}
+
+/// Candidate agent-role directories with their [`RoleSourceKind`] ordered from lowest to highest precedence.
+pub fn discover_agent_role_dirs_tagged(
+    roots: &DiscoveryRoots,
+    remote: bool,
+) -> Vec<(RoleSourceKind, PathBuf)> {
     let mut dirs = Vec::new();
     if let Some(home) = &roots.home {
-        dirs.push(home.join(".agents").join("agents"));
+        dirs.push((RoleSourceKind::User, home.join(".agents").join("agents")));
     }
     if let Some(user_dir) = &roots.user_dir {
-        dirs.push(user_dir.join("agents"));
+        dirs.push((RoleSourceKind::User, user_dir.join("agents")));
     }
     let mut layers = project_layers(&roots.cwd, roots.git_root.as_deref(), remote);
     layers.reverse();
     for layer in layers {
-        dirs.push(layer.join(".agents").join("agents"));
-        dirs.push(layer.join(".tandrio").join("agents"));
+        dirs.push((
+            RoleSourceKind::Project,
+            layer.join(".agents").join("agents"),
+        ));
+        dirs.push((
+            RoleSourceKind::Project,
+            layer.join(".tandrio").join("agents"),
+        ));
     }
 
     // Deduplicate while keeping the highest-precedence (last) occurrence of each path.
     let mut seen = BTreeSet::new();
     let mut deduped_rev = Vec::with_capacity(dirs.len());
-    for dir in dirs.into_iter().rev() {
+    for (kind, dir) in dirs.into_iter().rev() {
         let key = if remote {
             protocol::workspace::normalize_lexically(&dir)
         } else {
-            fs::canonicalize(&dir)
-                .unwrap_or_else(|_| protocol::workspace::normalize_lexically(&dir))
+            canonicalize_or_ancestor(&dir)
         };
         if seen.insert(key) {
-            deduped_rev.push(dir);
+            deduped_rev.push((kind, dir));
         }
     }
     deduped_rev.reverse();
     deduped_rev
+}
+
+/// Candidate agent-role directories ordered from lowest to highest precedence.
+pub fn discover_agent_role_dirs(roots: &DiscoveryRoots, remote: bool) -> Vec<PathBuf> {
+    discover_agent_role_dirs_tagged(roots, remote)
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .collect()
 }
 
 /// Discover custom `.md` roles on the local filesystem and upsert them into `catalog`.
@@ -297,7 +398,7 @@ pub fn discover_custom_roles_local(
     catalog: &mut RoleCatalog,
 ) -> RoleDiscoveryOutcome {
     let mut outcome = RoleDiscoveryOutcome::default();
-    for dir in discover_agent_role_dirs(roots, false) {
+    for (kind, dir) in discover_agent_role_dirs_tagged(roots, false) {
         let trust_root = match fs::canonicalize(&dir) {
             Ok(root) => root,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -495,7 +596,7 @@ pub fn discover_custom_roles_local(
                 }
                 bytes
             };
-            ingest_role_bytes(&path, &bytes, catalog, &mut outcome);
+            ingest_role_bytes(kind, &path, &bytes, roots, catalog, &mut outcome);
         }
     }
     outcome
@@ -508,7 +609,7 @@ pub async fn discover_custom_roles_with(
     catalog: &mut RoleCatalog,
 ) -> Result<RoleDiscoveryOutcome, SkillSourceError> {
     let mut outcome = RoleDiscoveryOutcome::default();
-    for dir in discover_agent_role_dirs(roots, true) {
+    for (kind, dir) in discover_agent_role_dirs_tagged(roots, true) {
         let dir_norm = protocol::workspace::normalize_lexically(&dir);
         let listed = match source.list(dir.clone()).await {
             Ok(entries) => entries,
@@ -560,7 +661,7 @@ pub async fn discover_custom_roles_with(
                     continue;
                 }
             };
-            ingest_role_bytes(&path, &bytes, catalog, &mut outcome);
+            ingest_role_bytes(kind, &path, &bytes, roots, catalog, &mut outcome);
         }
     }
     Ok(outcome)
@@ -620,8 +721,10 @@ fn warn_role_skip(
 }
 
 fn ingest_role_bytes(
+    kind: RoleSourceKind,
     path: &Path,
     bytes: &[u8],
+    roots: &DiscoveryRoots,
     catalog: &mut RoleCatalog,
     outcome: &mut RoleDiscoveryOutcome,
 ) {
@@ -646,7 +749,11 @@ fn ingest_role_bytes(
     match parse_agent_role_markdown(path, text) {
         Ok(role) => {
             let role_name = role.name.clone();
-            if let Err(err) = catalog.upsert_md_override(role, path.display().to_string()) {
+            let source = RoleSource {
+                kind,
+                location: format_role_source_location(kind, path, roots),
+            };
+            if let Err(err) = catalog.upsert_md_override_with_source(role, source) {
                 warn_role_skip(outcome, catalog, path, &role_name, &err);
             }
         }
@@ -1412,6 +1519,84 @@ mod tests {
         assert_eq!(
             catalog.get("default").unwrap().description,
             "Full-capability general coding agent."
+        );
+    }
+
+    #[test]
+    fn tagged_dirs_keep_highest_precedence_kind_when_home_equals_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_ws = tmp.path().join("same");
+        fs::create_dir_all(home_ws.join(".agents").join("agents")).unwrap();
+        fs::create_dir_all(home_ws.join(".tandrio").join("agents")).unwrap();
+
+        let roots = DiscoveryRoots {
+            cwd: home_ws.clone(),
+            git_root: None,
+            user_dir: Some(home_ws.join(".tandrio")),
+            home: Some(home_ws.clone()),
+            config_dir: None,
+        };
+
+        let tagged = discover_agent_role_dirs_tagged(&roots, false);
+        assert_eq!(
+            tagged.len(),
+            2,
+            "expected deduplicated project dirs: {tagged:?}"
+        );
+        assert!(
+            tagged
+                .iter()
+                .all(|(kind, _)| *kind == RoleSourceKind::Project),
+            "expected all deduplicated dirs to keep Project precedence: {tagged:?}"
+        );
+
+        let canon_agents = fs::canonicalize(home_ws.join(".agents").join("agents")).unwrap();
+        let canon_tandrio = fs::canonicalize(home_ws.join(".tandrio").join("agents")).unwrap();
+        let dir_keys: Vec<PathBuf> = tagged
+            .iter()
+            .map(|(_, d)| fs::canonicalize(d).unwrap())
+            .collect();
+        assert_eq!(dir_keys, vec![canon_agents, canon_tandrio]);
+
+        // Even when directories do not exist yet and paths go through a symlink (e.g. uncanonicalized tempdir on macOS),
+        // home == cwd must still deduplicate to Project.
+        let uncanon_only = tmp.path().join("uncanon_same");
+        fs::create_dir_all(&uncanon_only).unwrap();
+        let uncanon_roots = DiscoveryRoots {
+            cwd: uncanon_only.clone(),
+            git_root: None,
+            user_dir: Some(uncanon_only.join(".tandrio")),
+            home: Some(uncanon_only.clone()),
+            config_dir: None,
+        };
+        let uncanon_tagged = discover_agent_role_dirs_tagged(&uncanon_roots, false);
+        assert_eq!(
+            uncanon_tagged.len(),
+            2,
+            "expected deduplicated dirs even before creation: {uncanon_tagged:?}"
+        );
+        assert!(
+            uncanon_tagged
+                .iter()
+                .all(|(kind, _)| *kind == RoleSourceKind::Project),
+            "expected Project kind when home == cwd: {uncanon_tagged:?}"
+        );
+
+        // Role discovered in home_ws/.agents/agents must be tagged Project with relative location.
+        fs::write(
+            home_ws.join(".agents").join("agents").join("shared.md"),
+            "---\nname: shared\ndescription: shared role\n---\nprompt",
+        )
+        .unwrap();
+        let mut catalog = RoleCatalog::builtin();
+        let outcome = discover_custom_roles_local(&roots, &mut catalog);
+        assert!(!outcome.had_io_error);
+        assert_eq!(
+            catalog.source("shared"),
+            Some(&RoleSource {
+                kind: RoleSourceKind::Project,
+                location: ".agents/agents/shared.md".to_string(),
+            })
         );
     }
 }

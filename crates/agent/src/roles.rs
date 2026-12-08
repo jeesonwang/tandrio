@@ -204,10 +204,26 @@ impl AgentRole {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleSourceKind {
+    Project,
+    User,
+    Config,
+    BuiltIn,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RoleSource {
+    pub kind: RoleSourceKind,
+    pub location: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoleCatalog {
     roles: BTreeMap<String, AgentRole>,
-    sources: BTreeMap<String, String>,
+    sources: BTreeMap<String, RoleSource>,
 }
 
 impl RoleCatalog {
@@ -234,7 +250,13 @@ impl RoleCatalog {
             catalog
                 .register(role)
                 .expect("builtin roles have unique non-empty names");
-            catalog.sources.insert(name, "built-in".to_string());
+            catalog.sources.insert(
+                name,
+                RoleSource {
+                    kind: RoleSourceKind::BuiltIn,
+                    location: "built-in".to_string(),
+                },
+            );
         }
         catalog
     }
@@ -350,9 +372,10 @@ impl RoleCatalog {
         }
         let name = role.name.clone();
         self.roles.insert(name.clone(), role);
-        self.sources
-            .entry(name)
-            .or_insert_with(|| "registered".to_string());
+        self.sources.entry(name).or_insert_with(|| RoleSource {
+            kind: RoleSourceKind::Other,
+            location: "registered".to_string(),
+        });
         Ok(())
     }
 
@@ -364,7 +387,13 @@ impl RoleCatalog {
         }
         let name = role.name.clone();
         self.roles.insert(name.clone(), role);
-        self.sources.insert(name, "config.toml".to_string());
+        self.sources.insert(
+            name,
+            RoleSource {
+                kind: RoleSourceKind::Config,
+                location: "config.toml".to_string(),
+            },
+        );
         Ok(())
     }
 
@@ -374,15 +403,36 @@ impl RoleCatalog {
         role: AgentRole,
         source: impl Into<String>,
     ) -> Result<(), String> {
+        self.upsert_md_override_with_source(
+            role,
+            RoleSource {
+                kind: RoleSourceKind::Other,
+                location: source.into(),
+            },
+        )
+    }
+
+    /// Insert or replace a `.md` role with structured source metadata.
+    pub fn upsert_md_override_with_source(
+        &mut self,
+        role: AgentRole,
+        source: RoleSource,
+    ) -> Result<(), String> {
         let role = self.validate_and_normalize_role(role)?;
         let name = role.name.clone();
         self.roles.insert(name.clone(), role);
-        self.sources.insert(name, source.into());
+        self.sources.insert(name, source);
         Ok(())
     }
 
+    pub fn source(&self, name: &str) -> Option<&RoleSource> {
+        self.sources.get(name)
+    }
+
     pub fn source_label(&self, name: &str) -> Option<&str> {
-        self.sources.get(name).map(String::as_str)
+        self.sources
+            .get(name)
+            .map(|source| source.location.as_str())
     }
 
     pub fn get(&self, name: &str) -> Option<&AgentRole> {
@@ -698,5 +748,74 @@ mod tests {
             "diagnostic must stay bounded: {}",
             err.len()
         );
+    }
+
+    #[test]
+    fn role_catalog_equality_and_source_metadata_track_override_source() {
+        let mut a = RoleCatalog::builtin();
+        assert_eq!(
+            a.source("default"),
+            Some(&RoleSource {
+                kind: RoleSourceKind::BuiltIn,
+                location: "built-in".to_string(),
+            })
+        );
+        assert_eq!(a.source_label("default"), Some("built-in"));
+
+        a.upsert_custom(AgentRole {
+            name: "cfg_role".to_string(),
+            description: "from config".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            a.source("cfg_role"),
+            Some(&RoleSource {
+                kind: RoleSourceKind::Config,
+                location: "config.toml".to_string(),
+            })
+        );
+
+        let helper_role = AgentRole {
+            name: "helper".to_string(),
+            description: "Shared description".to_string(),
+            instructions: "Do work.".to_string(),
+            ..Default::default()
+        };
+
+        let mut b = a.clone();
+        a.upsert_md_override_with_source(
+            helper_role.clone(),
+            RoleSource {
+                kind: RoleSourceKind::User,
+                location: "~/.tandrio/agents/helper.md".to_string(),
+            },
+        )
+        .unwrap();
+        b.upsert_md_override_with_source(
+            helper_role,
+            RoleSource {
+                kind: RoleSourceKind::Project,
+                location: ".tandrio/agents/helper.md".to_string(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            a.source("helper"),
+            Some(&RoleSource {
+                kind: RoleSourceKind::User,
+                location: "~/.tandrio/agents/helper.md".to_string(),
+            })
+        );
+        assert_eq!(
+            b.source("helper"),
+            Some(&RoleSource {
+                kind: RoleSourceKind::Project,
+                location: ".tandrio/agents/helper.md".to_string(),
+            })
+        );
+        assert_eq!(a.roles(), b.roles());
+        assert_ne!(a, b);
     }
 }
