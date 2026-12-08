@@ -639,6 +639,59 @@ struct EventTurnState {
     stream_closed: bool,
 }
 
+impl EventTurnState {
+    fn active_last_assistant_text(&self) -> Option<&str> {
+        if !self.current_assistant_segment.is_empty() {
+            Some(self.current_assistant_segment.as_str())
+        } else {
+            self.last_assistant_text.as_deref()
+        }
+    }
+
+    fn on_prompt_started(&mut self) {
+        self.stream_partial.clear();
+        self.current_assistant_segment.clear();
+        self.last_assistant_text = None;
+    }
+
+    fn on_stream_started(&mut self) {
+        if !self.current_assistant_segment.is_empty() {
+            self.last_assistant_text = Some(std::mem::take(&mut self.current_assistant_segment));
+        }
+    }
+
+    fn on_text_delta(&mut self, text: &str) {
+        self.stream_partial.push_str(text);
+        if !text.is_empty() {
+            self.current_assistant_segment.push_str(text);
+        }
+    }
+
+    fn take_active_on_turn_ended(&mut self) -> (String, Option<String>) {
+        let last = if !self.current_assistant_segment.is_empty() {
+            self.last_assistant_text = None;
+            Some(std::mem::take(&mut self.current_assistant_segment))
+        } else {
+            self.last_assistant_text.take()
+        };
+        (std::mem::take(&mut self.stream_partial), last)
+    }
+
+    fn resolve_turn_capture(&mut self, turn_id: &str, remove: bool) -> (String, Option<String>) {
+        if remove {
+            if let Some(capture) = self.ended_turns.remove(turn_id) {
+                return (capture.partial, capture.last_assistant_text);
+            }
+        } else if let Some(capture) = self.ended_turns.get(turn_id) {
+            return (capture.partial.clone(), capture.last_assistant_text.clone());
+        }
+        (
+            self.stream_partial.clone(),
+            self.active_last_assistant_text().map(str::to_string),
+        )
+    }
+}
+
 struct LiveHandle {
     runtime_gen: u64,
     session_ref: SessionRef,
@@ -2331,13 +2384,10 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                     }
                 }
             }
-            let (partial, streamed_last_assistant_text) = {
-                let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
-                match st.ended_turns.remove(&turn_id) {
-                    Some(capture) => (capture.partial, capture.last_assistant_text),
-                    None => (st.stream_partial.clone(), st.last_assistant_text.clone()),
-                }
-            };
+            let (partial, streamed_last_assistant_text) = partial_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .resolve_turn_capture(&turn_id, true);
             let (turn_status, raw_body) =
                 turn_status_and_body_from_outcome(&outcome_owned, &partial, stopping_or_closed);
             let last_assistant_message = last_assistant_message_from_outcome(
@@ -8540,13 +8590,10 @@ async fn commit_accepted_spawn_parts(
                 .get(&sid)
                 .filter(|live| live.runtime_gen == gen)
                 .map(|live| {
-                    let st = live.partial_text.lock().unwrap_or_else(|p| p.into_inner());
-                    match st.ended_turns.get(&tid) {
-                        Some(capture) => {
-                            (capture.partial.clone(), capture.last_assistant_text.clone())
-                        }
-                        None => (st.stream_partial.clone(), st.last_assistant_text.clone()),
-                    }
+                    live.partial_text
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .resolve_turn_capture(&tid, false)
                 })
                 .unwrap_or_default();
             let (st, body) =
@@ -9188,12 +9235,10 @@ async fn handle_child_event(
     }
     match &event {
         SessionEvent::PromptStarted { .. } => {
-            {
-                let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
-                st.stream_partial.clear();
-                st.current_assistant_segment.clear();
-                st.last_assistant_text = None;
-            }
+            partial_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .on_prompt_started();
             let had_prior = {
                 let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(node) = state.nodes_by_session.get_mut(session_id) {
@@ -9226,8 +9271,7 @@ async fn handle_child_event(
             partial_text
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .current_assistant_segment
-                .clear();
+                .on_stream_started();
             emit_child_transcript(
                 shared,
                 stop,
@@ -9240,14 +9284,10 @@ async fn handle_child_event(
             .await
         }
         SessionEvent::TextDelta { ref text } => {
-            {
-                let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
-                st.stream_partial.push_str(text);
-                if !text.is_empty() {
-                    st.current_assistant_segment.push_str(text);
-                    st.last_assistant_text = Some(st.current_assistant_segment.clone());
-                }
-            }
+            partial_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .on_text_delta(text);
             emit_child_transcript(
                 shared,
                 stop,
@@ -9290,14 +9330,10 @@ async fn handle_child_event(
                 prompt_id: prompt_id.clone(),
                 outcome: outcome.clone(),
             };
-            let (partial, streamed_last_assistant_text) = {
-                let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
-                st.current_assistant_segment.clear();
-                (
-                    std::mem::take(&mut st.stream_partial),
-                    st.last_assistant_text.take(),
-                )
-            };
+            let (partial, streamed_last_assistant_text) = partial_text
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take_active_on_turn_ended();
             let stopping_or_closed = {
                 let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                 state.admission_mode() != AdmissionMode::Open

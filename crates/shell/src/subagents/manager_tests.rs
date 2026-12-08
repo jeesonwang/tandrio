@@ -16181,3 +16181,67 @@ async fn list_agents_returns_turn_id_and_last_assistant_message_only_when_latest
     assert!(restored_node.last_turn_full_truncated);
     let _ = et_sid;
 }
+
+#[test]
+fn list_agents_event_turn_state_isolates_segments_without_per_delta_clones() {
+    let mut st = super::EventTurnState::default();
+
+    // 1. Streaming deltas only append to current_assistant_segment without cloning into last_assistant_text.
+    st.on_prompt_started();
+    st.on_stream_started();
+    for ch in ["he", "", "llo", " ", "world"] {
+        st.on_text_delta(ch);
+    }
+    assert_eq!(st.last_assistant_text, None);
+    assert_eq!(st.current_assistant_segment, "hello world");
+    assert_eq!(
+        st.resolve_turn_capture("t1", false),
+        ("hello world".to_string(), Some("hello world".to_string()))
+    );
+    assert_eq!(
+        st.take_active_on_turn_ended(),
+        ("hello world".to_string(), Some("hello world".to_string()))
+    );
+    assert_eq!(st.current_assistant_segment, "");
+    assert_eq!(st.last_assistant_text, None);
+
+    // 2. Subsequent StreamStarted archives prior non-empty segment, and empty segments do not clobber it.
+    st.on_prompt_started();
+    st.on_stream_started();
+    st.on_text_delta("seg-1");
+    st.on_stream_started();
+    assert_eq!(st.current_assistant_segment, "");
+    assert_eq!(st.last_assistant_text.as_deref(), Some("seg-1"));
+    st.on_text_delta("");
+    st.on_stream_started();
+    assert_eq!(st.last_assistant_text.as_deref(), Some("seg-1"));
+    assert_eq!(
+        st.take_active_on_turn_ended(),
+        ("seg-1".to_string(), Some("seg-1".to_string()))
+    );
+
+    // 3. Non-empty second segment overrides archived first segment and PromptStarted wipes all buffers.
+    st.on_prompt_started();
+    st.on_stream_started();
+    st.on_text_delta("seg-1");
+    st.on_stream_started();
+    st.on_text_delta("seg-2");
+    assert_eq!(
+        st.resolve_turn_capture("t3", false),
+        ("seg-1seg-2".to_string(), Some("seg-2".to_string()))
+    );
+    assert_eq!(
+        st.take_active_on_turn_ended(),
+        ("seg-1seg-2".to_string(), Some("seg-2".to_string()))
+    );
+    assert_eq!(st.last_assistant_text, None);
+
+    st.on_stream_started();
+    st.on_text_delta("stale");
+    st.on_stream_started();
+    assert_eq!(st.last_assistant_text.as_deref(), Some("stale"));
+    st.on_prompt_started();
+    assert_eq!(st.stream_partial, "");
+    assert_eq!(st.current_assistant_segment, "");
+    assert_eq!(st.last_assistant_text, None);
+}
