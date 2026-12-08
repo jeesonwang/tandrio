@@ -51,6 +51,7 @@ impl AgentSnapshot {
             + self.task_name.len()
             + self.role_name.len()
             + bytes(&self.last_turn_id)
+            + bytes(&self.active_turn_id)
             + bytes(&self.message)
             + bytes(&self.session_path)
             + bytes(&self.reload_failure)
@@ -78,6 +79,7 @@ impl AgentSnapshot {
             resident: self.resident,
             resumable: self.resumable,
             last_turn_id: self.last_turn_id.clone(),
+            active_turn_id: self.active_turn_id.clone(),
             message: self.message.clone(),
             result_truncated: self.result_truncated,
             session_path: self.session_path.clone(),
@@ -478,6 +480,22 @@ pub struct AgentWaitResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostCancelOutcome {
+    Confirmed,
+    StaleOrIdle,
+    TimedOut,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubagentUserSubmitOutcome {
+    StartedTurn { turn_id: String },
+    SteeredTurn { turn_id: String },
+    ReloadedAndStarted { session_id: String, turn_id: String },
+    Rejected(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSnapshot {
     pub root_session_id: String,
     pub session_id: String,
@@ -489,6 +507,8 @@ pub struct AgentSnapshot {
     pub resident: bool,
     pub resumable: bool,
     pub last_turn_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub active_turn_id: Option<String>,
     pub message: Option<String>,
     pub result_truncated: bool,
     pub session_path: Option<String>,
@@ -563,6 +583,38 @@ pub trait AgentControl: Send + Sync {
 
     /// Host/UI cancellation bypassing LLM-tool parent checkpoint taint.
     async fn cancel_agent(&self, _target: &str) -> Result<AgentInterruptResult, SubagentError> {
+        Err(SubagentError::Runtime("unsupported".into()))
+    }
+
+    async fn cancel_subagent_turn(
+        &self,
+        _root_session_id: &str,
+        _target_session_id: &str,
+        _expected_turn_id: Option<&str>,
+    ) -> Result<HostCancelOutcome, SubagentError> {
+        Err(SubagentError::Runtime("unsupported".into()))
+    }
+
+    async fn submit_subagent_user_message(
+        &self,
+        _root_session_id: &str,
+        _target_session_id: &str,
+        _text: String,
+        _image_spans: Vec<protocol::ImageSpan>,
+        _expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        Err(SubagentError::Runtime("unsupported".into()))
+    }
+
+    async fn submit_subagent_user_skill(
+        &self,
+        _root_session_id: &str,
+        _target_session_id: &str,
+        _skill_name: &str,
+        _args: String,
+        _original_input: String,
+        _expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
         Err(SubagentError::Runtime("unsupported".into()))
     }
 

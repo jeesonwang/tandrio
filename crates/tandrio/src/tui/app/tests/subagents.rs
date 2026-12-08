@@ -57,6 +57,7 @@ fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshot {
         resident: true,
         resumable: true,
         last_turn_id: Some("turn-1".into()),
+        active_turn_id: None,
         message: None,
         result_truncated: false,
         session_path: None,

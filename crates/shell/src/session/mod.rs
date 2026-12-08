@@ -46,6 +46,7 @@ pub async fn initialize_empty_changes_ledger(
     ChangesLedger::initialize_empty_store(parent_session_id, cwd, session_path).await
 }
 pub use client_prompt::ClientSubmission;
+pub(crate) use commands::HostSubagentSkillMeta;
 #[cfg(feature = "test-local-accepted")]
 pub use commands::LocalAcceptedSnapshot;
 pub use commands::{
@@ -696,6 +697,7 @@ pub struct RunningTurn {
     pub supervisor_join: JoinHandle<()>,
     pub worker_abort: tokio::task::AbortHandle,
     pub cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
+    pub turn_cancel_acks: Vec<oneshot::Sender<tools::HostCancelOutcome>>,
     pub admission_open: bool,
     /// Set once the worker has taken the last inject. A later steer starts its own segment.
     pub injection_closed: bool,

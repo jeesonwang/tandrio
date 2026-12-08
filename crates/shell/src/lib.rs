@@ -66,8 +66,8 @@ pub use subagents::{
 #[cfg(any(test, feature = "test-support"))]
 pub use subagents::{SpawnPause, SpawnTestGate, WaitTestHooks};
 pub use tools::{
-    AgentControl, AgentSnapshot, AgentStatus, ShutdownCleanupReport, SubagentError, ToolScope,
-    TreeCleanupReport, WaitBounds,
+    AgentControl, AgentSnapshot, AgentStatus, HostCancelOutcome, ShutdownCleanupReport,
+    SubagentError, SubagentUserSubmitOutcome, ToolScope, TreeCleanupReport, WaitBounds,
 };
 
 mod fork;

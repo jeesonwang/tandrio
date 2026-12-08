@@ -1843,6 +1843,7 @@ fn seeded_record(
             resident: false,
             resumable,
             last_turn_id: None,
+            active_turn_id: None,
             message: None,
             result_truncated: false,
             session_path: session_path_str,

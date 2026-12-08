@@ -224,7 +224,7 @@ impl TreeNode {
         self.parent_session_id.is_none() || self.canonical_path == AgentPath::ROOT_STR
     }
 
-    pub fn to_snapshot(&self, resident: bool) -> AgentSnapshot {
+    pub fn to_snapshot(&self, resident: bool, active_turn_id: Option<String>) -> AgentSnapshot {
         AgentSnapshot {
             root_session_id: self.root_session_id.clone(),
             session_id: self.session_id.clone(),
@@ -238,6 +238,7 @@ impl TreeNode {
             status: self.status,
             resident,
             resumable: self.resumable,
+            active_turn_id: if resident { active_turn_id } else { None },
             last_turn_id: self.last_turn_id.clone(),
             message: self.last_turn_message.clone(),
             result_truncated: self.last_turn_truncated,
@@ -2186,6 +2187,23 @@ impl TreeState {
             AdmissionMode::Open => Ok(()),
             AdmissionMode::Barrier | AdmissionMode::Closed => Err(SubagentError::ShuttingDown),
         }
+    }
+
+    #[cfg(test)]
+    pub fn active_turn_initiator_for_test(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, Option<String>)> {
+        let turn_id = self
+            .runtimes_by_session
+            .get(session_id)?
+            .active_turn_id
+            .clone()?;
+        let init = self
+            .admitted_turns
+            .get(&(session_id.to_string(), turn_id.clone()))
+            .and_then(|t| t.initiator_session_id.clone());
+        Some((turn_id, init))
     }
 }
 

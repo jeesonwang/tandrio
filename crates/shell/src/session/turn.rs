@@ -401,7 +401,7 @@ fn emit_skill_update(
     });
 }
 
-fn skill_invocation_display(
+pub(crate) fn skill_invocation_display(
     loaded: &LoadedSkill,
     args: &str,
     original_input: &str,
@@ -420,7 +420,7 @@ fn skill_invocation_display(
     }
 }
 
-fn skill_user_content(loaded: &LoadedSkill, args: &str) -> String {
+pub(crate) fn skill_user_content(loaded: &LoadedSkill, args: &str) -> String {
     let name_attr = protocol::escape_xml_attr(&loaded.name);
     let source_attr = protocol::escape_xml_attr(&loaded.model_source);
     let base_dir_attr = protocol::escape_xml_attr(&loaded.model_base_directory);

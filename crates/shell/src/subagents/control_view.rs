@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use protocol::ConversationItem;
+use protocol::{ConversationItem, ImageSpan};
 use tokio_util::sync::CancellationToken;
 use tools::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentPath,
-    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns, KillOutcome,
-    PathError, SubagentError, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
+    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns,
+    HostCancelOutcome, KillOutcome, PathError, SubagentError, SubagentUserSubmitOutcome,
+    TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
 };
 
 use super::AgentTreeManager;
@@ -138,6 +139,72 @@ impl AgentControl for AgentControlView {
     async fn cancel_agent(&self, target: &str) -> Result<AgentInterruptResult, SubagentError> {
         let resolved = self.resolve_view_path(target)?;
         self.manager.cancel_agent(resolved.as_str()).await
+    }
+
+    async fn cancel_subagent_turn(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<HostCancelOutcome, SubagentError> {
+        if !self.caller_path.is_root() {
+            return Err(SubagentError::InvalidArguments(
+                "host subagent action requires root control".into(),
+            ));
+        }
+        self.manager
+            .cancel_agent_turn(root_session_id, target_session_id, expected_turn_id)
+            .await
+    }
+
+    async fn submit_subagent_user_message(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        if !self.caller_path.is_root() {
+            return Err(SubagentError::InvalidArguments(
+                "host subagent action requires root control".into(),
+            ));
+        }
+        self.manager
+            .submit_user_message(
+                root_session_id,
+                target_session_id,
+                text,
+                image_spans,
+                expected_turn_id,
+            )
+            .await
+    }
+
+    async fn submit_subagent_user_skill(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        skill_name: &str,
+        args: String,
+        original_input: String,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        if !self.caller_path.is_root() {
+            return Err(SubagentError::InvalidArguments(
+                "host subagent action requires root control".into(),
+            ));
+        }
+        self.manager
+            .submit_user_skill(
+                root_session_id,
+                target_session_id,
+                skill_name,
+                &args,
+                &original_input,
+                expected_turn_id,
+            )
+            .await
     }
 
     async fn list_agents(

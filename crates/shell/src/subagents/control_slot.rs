@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use protocol::ConversationItem;
+use protocol::{ConversationItem, ImageSpan};
 use tokio_util::sync::CancellationToken;
 use tools::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentSendResult,
-    AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns, KillOutcome, SubagentError,
-    TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
+    AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns, HostCancelOutcome, KillOutcome,
+    SubagentError, SubagentUserSubmitOutcome, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
 };
 
 /// Registered with a tool bridge before the session id / manager binding completes.
@@ -109,6 +109,57 @@ impl AgentControl for AgentControlSlot {
 
     async fn cancel_agent(&self, target: &str) -> Result<AgentInterruptResult, SubagentError> {
         self.bound()?.cancel_agent(target).await
+    }
+
+    async fn cancel_subagent_turn(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<HostCancelOutcome, SubagentError> {
+        self.bound()?
+            .cancel_subagent_turn(root_session_id, target_session_id, expected_turn_id)
+            .await
+    }
+
+    async fn submit_subagent_user_message(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        self.bound()?
+            .submit_subagent_user_message(
+                root_session_id,
+                target_session_id,
+                text,
+                image_spans,
+                expected_turn_id,
+            )
+            .await
+    }
+
+    async fn submit_subagent_user_skill(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        skill_name: &str,
+        args: String,
+        original_input: String,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        self.bound()?
+            .submit_subagent_user_skill(
+                root_session_id,
+                target_session_id,
+                skill_name,
+                args,
+                original_input,
+                expected_turn_id,
+            )
+            .await
     }
 
     async fn list_agents(

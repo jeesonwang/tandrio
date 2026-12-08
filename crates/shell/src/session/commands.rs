@@ -4,12 +4,19 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chat::rewind::{CheckpointTaint, Conflict};
-use protocol::{ConversationItem, ImageRef, ImageSpan, ThinkingLevel};
+use protocol::{ConversationItem, ImageRef, ImageSpan, SkillInvocationDisplay, ThinkingLevel};
 use sampler::EndpointUpdate;
 use tokio::sync::oneshot;
 
 use super::ExtensionServerStatus;
 use crate::subagents::{ChildSessionConfig, ProviderOrigin, SubagentOrigins};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostSubagentSkillMeta {
+    pub name: String,
+    pub original_input: String,
+    pub display: SkillInvocationDisplay,
+}
 
 #[derive(Clone, Debug)]
 pub struct NextAgentTurn {
@@ -118,6 +125,7 @@ pub struct SteerPayload {
     pub prompt_id: String,
     pub text: String,
     pub image_spans: Vec<ImageSpan>,
+    pub skill: Option<HostSubagentSkillMeta>,
 }
 
 pub struct SteerLease {
@@ -496,6 +504,21 @@ pub enum SessionCommand {
         route: FollowUpRoute,
         accept: oneshot::Sender<Result<String, String>>,
         respond_to: oneshot::Sender<TurnOutcome>,
+    },
+    SubmitSubagentUserPrompt {
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        skill: Option<HostSubagentSkillMeta>,
+        expected_running_turn_id: Option<String>,
+        steer_only: bool,
+        execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        accept: oneshot::Sender<Result<String, String>>,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    },
+    CancelTurn {
+        expected_turn_id: Option<String>,
+        respond_to: oneshot::Sender<tools::HostCancelOutcome>,
     },
     /// Waits until cleanup finishes. [`SessionCommand::Shutdown`] stays fire-and-forget.
     ConfirmShutdown {

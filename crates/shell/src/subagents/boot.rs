@@ -647,6 +647,7 @@ mod tests {
                 resident: true,
                 resumable,
                 last_turn_id: Some("turn-1".to_string()),
+                active_turn_id: None,
                 message: None,
                 result_truncated: false,
                 session_path: session_path_str,

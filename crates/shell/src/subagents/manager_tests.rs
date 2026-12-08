@@ -15,8 +15,8 @@ use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedProbe, Scr
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    AgentMessageMode, AgentSpawnResult, AgentStatus, AtomicPermission, FileOpLock, ForkTurns,
-    SubagentError, WaitBounds,
+    AgentControl, AgentMessageMode, AgentSpawnResult, AgentStatus, AtomicPermission, FileOpLock,
+    ForkTurns, SubagentError, WaitBounds,
 };
 
 use super::{
@@ -111,7 +111,9 @@ impl ChildConfigResolver for ScriptedTestResolver {
         let routes = if saved.route.model_id.starts_with("cache-") {
             cache_test_routes(&saved.route.model_id)
         } else {
-            vec![test_route(&saved.route.model_id)]
+            let mut route = test_route(&saved.route.model_id);
+            route.endpoint.accepts_images = saved.route.accepts_images;
+            vec![route]
         };
         let route = routes[0].clone();
         Ok(ChildSessionConfig {
@@ -16244,4 +16246,1136 @@ fn list_agents_event_turn_state_isolates_segments_without_per_delta_clones() {
     assert_eq!(st.stream_partial, "");
     assert_eq!(st.current_assistant_segment, "");
     assert_eq!(st.last_assistant_text, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_agent_turn_distinguishes_confirmed_stale_and_timeout_and_checks_root() {
+    let t1_started = Arc::new(Notify::new());
+    let t2_started = Arc::new(Notify::new());
+    let t2_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&t1_started),
+                    release: Arc::new(Notify::new()),
+                    events: vec![],
+                },
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&t2_started),
+                    release: Arc::clone(&t2_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("turn2-completed", vec![]),
+                        ]),
+                    }],
+                },
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.manager.spawn_agent(
+            &h.root_id,
+            "worker",
+            "initial hang".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-spawn-cancel-1",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn_agent timeout")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), t1_started.notified())
+        .await
+        .expect("turn 1 did not start");
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+
+    // Wait for Turn 1 to expose active_turn_id in snapshot while running.
+    let t1_id = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = h.manager.snapshot(&worker_sid).unwrap();
+            if snap.status == AgentStatus::Running {
+                if let Some(tid) = snap.active_turn_id.clone() {
+                    break tid;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for worker active_turn_id"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+
+    // Wrong root_session_id is rejected explicitly.
+    let bad_root = h
+        .manager
+        .cancel_agent_turn("wrong-root", &worker_sid, Some(&t1_id))
+        .await;
+    assert!(
+        bad_root.is_err(),
+        "mismatched root_session_id must be rejected"
+    );
+    // /root itself is rejected.
+    let root_target = h
+        .manager
+        .cancel_agent_turn(&h.root_id, &h.root_id, None)
+        .await;
+    assert!(root_target.is_err(), "/root target must be rejected");
+
+    // Matching expected_turn_id confirms cancellation.
+    let confirmed = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.manager
+            .cancel_agent_turn(&h.root_id, &worker_sid, Some(&t1_id)),
+    )
+    .await
+    .expect("cancel_agent_turn confirmed timeout")
+    .unwrap();
+    assert_eq!(confirmed, tools::HostCancelOutcome::Confirmed);
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Interrupted,
+    )
+    .await;
+
+    // Cancelled/idle turn returns StaleOrIdle.
+    let stale_idle = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.manager
+            .cancel_agent_turn(&h.root_id, &worker_sid, Some(&t1_id)),
+    )
+    .await
+    .expect("cancel_agent_turn stale_idle timeout")
+    .unwrap();
+    assert_eq!(stale_idle, tools::HostCancelOutcome::StaleOrIdle);
+
+    // Start Turn 2; cancelling with stale Turn 1 id must return StaleOrIdle and keep Turn 2 alive.
+    h.begin_root_checkpoint(2);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.manager.send_agent_message(
+            &h.root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "second turn".into(),
+            Some("u2"),
+            "c-send-cancel-2",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("send_agent_message timeout")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), t2_started.notified())
+        .await
+        .expect("turn 2 did not start");
+
+    let mismatched_t2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.manager
+            .cancel_agent_turn(&h.root_id, &worker_sid, Some(&t1_id)),
+    )
+    .await
+    .expect("cancel_agent_turn mismatched_t2 timeout")
+    .unwrap();
+    assert_eq!(mismatched_t2, tools::HostCancelOutcome::StaleOrIdle);
+    assert_eq!(
+        h.manager.snapshot(&worker_sid).unwrap().status,
+        AgentStatus::Running
+    );
+
+    // Unresponsive actor returns TimedOut instead of faking Confirmed.
+    let hold_started = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    h.manager.set_child_taint_test_hold(
+        &worker_sid,
+        Some(crate::session::SubagentTaintTestHold {
+            started: Arc::clone(&hold_started),
+            release: Arc::clone(&hold_release),
+        }),
+    );
+    let worker_ref = h.child_handles.lock().unwrap()[&worker_sid].clone();
+    let (taint_tx, _taint_rx) = tokio::sync::oneshot::channel();
+    worker_ref
+        .command_sender()
+        .send(SessionCommand::MarkSubagentTaint {
+            reason: "park-actor".into(),
+            rollback: false,
+            target_checkpoint: None,
+            preserve: None,
+            max_epoch: None,
+            epoch_out: None,
+            respond_to: taint_tx,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), hold_started.notified())
+        .await
+        .expect("actor hold did not enter");
+
+    h.manager
+        .set_cancel_turn_timeout_for_test(Some(Duration::from_millis(50)));
+    let timed_out = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.manager.cancel_agent_turn(&h.root_id, &worker_sid, None),
+    )
+    .await
+    .expect("cancel_agent_turn timeout branch hung")
+    .unwrap();
+    assert_eq!(timed_out, tools::HostCancelOutcome::TimedOut);
+
+    hold_release.notify_waiters();
+    h.manager.set_cancel_turn_timeout_for_test(None);
+    t2_release.notify_waiters();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.manager.wait_agent(&h.root_id, Some(500), &cancel),
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_steer_preserves_model_turn_ownership_and_completion_notice() {
+    let t1_started = Arc::new(Notify::new());
+    let t1_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&t1_started),
+                    release: Arc::clone(&t1_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("before-steer", vec![]),
+                        ]),
+                    }],
+                },
+                completed_text_response("steered-turn1-done"),
+                ScriptedResponse::HangUntilCancel,
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let root_ctrl = crate::subagents::root_control(&h.manager);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "worker",
+            "initial model work".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-spawn-steer",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn_agent timeout")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), t1_started.notified())
+        .await
+        .expect("turn 1 did not start");
+
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    let t1_id = h
+        .manager
+        .snapshot(&worker_sid)
+        .unwrap()
+        .active_turn_id
+        .expect("active_turn_id during running turn 1");
+
+    // Steer running model turn from human surface.
+    let steer_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_message(
+            &h.root_id,
+            &worker_sid,
+            "human steer during model turn".into(),
+            vec![],
+            Some(&t1_id),
+        ),
+    )
+    .await
+    .expect("submit_subagent_user_message timeout")
+    .unwrap();
+    assert_eq!(
+        steer_res,
+        tools::SubagentUserSubmitOutcome::SteeredTurn {
+            turn_id: t1_id.clone()
+        }
+    );
+
+    // Ownership must remain parent root_id even after steer.
+    {
+        let tree = h.manager.shared.tree.lock().unwrap();
+        let (admitted_tid, initiator) = tree
+            .active_turn_initiator_for_test(&worker_sid)
+            .expect("admitted turn");
+        assert_eq!(initiator.as_deref(), Some(h.root_id.as_str()));
+        assert_eq!(admitted_tid, t1_id);
+    }
+
+    t1_release.notify_waiters();
+    let wait_res =
+        tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+            .await
+            .expect("wait_agent timed out waiting for steered completion")
+            .unwrap();
+    assert!(!wait_res.timed_out);
+    assert_eq!(
+        h.manager.snapshot(&worker_sid).unwrap().status,
+        AgentStatus::Completed
+    );
+
+    // Turn 2: model starts turn, human steers, then human cancels -> still delivers Interrupted TurnResult to parent.
+    h.begin_root_checkpoint(2);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.send_agent_message(
+            "/root/worker",
+            "model turn 2".into(),
+            AgentMessageMode::Queue,
+            Some("u2"),
+            "c-send-t2",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("send_agent_message timeout")
+    .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Running).await;
+    let t2_id = h
+        .manager
+        .snapshot(&worker_sid)
+        .unwrap()
+        .active_turn_id
+        .expect("active_turn_id for turn 2");
+    let steer_t2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_message(
+            &h.root_id,
+            &worker_sid,
+            "human steer before cancel".into(),
+            vec![],
+            Some(&t2_id),
+        ),
+    )
+    .await
+    .expect("steer turn 2 timeout")
+    .unwrap();
+    assert_eq!(
+        steer_t2,
+        tools::SubagentUserSubmitOutcome::SteeredTurn {
+            turn_id: t2_id.clone()
+        }
+    );
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.cancel_subagent_turn(&h.root_id, &worker_sid, Some(&t2_id)),
+    )
+    .await
+    .expect("cancel turn 2 timeout")
+    .unwrap();
+    assert_eq!(cancelled, tools::HostCancelOutcome::Confirmed);
+    let wait_int =
+        tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+            .await
+            .expect("wait_agent timed out waiting for cancelled steered turn")
+            .unwrap();
+    assert!(!wait_int.timed_out);
+    assert_eq!(
+        h.manager.snapshot(&worker_sid).unwrap().status,
+        AgentStatus::Interrupted
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_started_turn_skips_parent_notice_and_wins_over_unstarted_inbox() {
+    let human_started = Arc::new(Notify::new());
+    let human_release = Arc::new(Notify::new());
+    let inbox_started = Arc::new(Notify::new());
+    let inbox_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds {
+            min_ms: 50,
+            default_ms: 500,
+            max_ms: 5_000,
+        },
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                completed_text_response("initial-done"),
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&human_started),
+                    release: Arc::clone(&human_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("human-turn-reply", vec![]),
+                        ]),
+                    }],
+                },
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&inbox_started),
+                    release: Arc::clone(&inbox_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("chained-inbox-reply", vec![]),
+                        ]),
+                    }],
+                },
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let root_ctrl = crate::subagents::root_control(&h.manager);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "worker",
+            "boot".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-spawn-prio",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn timeout")
+    .unwrap();
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    let w1 = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+        .await
+        .expect("wait initial timeout")
+        .unwrap();
+    assert!(!w1.timed_out);
+    assert_eq!(
+        h.manager.snapshot(&worker_sid).unwrap().status,
+        AgentStatus::Completed
+    );
+
+    // Seed an unstarted Followup directly into NodeInbox while child is idle.
+    h.manager.enqueue_followup_raw_for_test(
+        &worker_sid,
+        protocol::AgentMessageDraft {
+            message_id: "queued-model-followup-1".into(),
+            sender_session_id: h.root_id.clone(),
+            sender_path: "/root".into(),
+            recipient_session_id: worker_sid.clone(),
+            recipient_path: "/root/worker".into(),
+            kind: AgentMessageKind::Followup,
+            turn_id: None,
+            status: None,
+            body: "queued model followup".into(),
+            truncated: false,
+        },
+    );
+    assert_eq!(h.manager.pending_inbox_len(&worker_sid), 1);
+    assert!(h
+        .manager
+        .snapshot(&worker_sid)
+        .unwrap()
+        .active_turn_id
+        .is_none());
+
+    // Human submits message while child is idle and NodeInbox still holds unstarted followup.
+    let submit_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_message(
+            &h.root_id,
+            &worker_sid,
+            "human wins over inbox".into(),
+            vec![],
+            None,
+        ),
+    )
+    .await
+    .expect("submit_subagent_user_message timeout")
+    .unwrap();
+    let human_turn_id = match submit_res {
+        tools::SubagentUserSubmitOutcome::StartedTurn { turn_id } => turn_id,
+        other => panic!("expected StartedTurn, got {other:?}"),
+    };
+    tokio::time::timeout(Duration::from_secs(5), human_started.notified())
+        .await
+        .expect("human turn did not start");
+
+    // Verify human turn started WITHOUT placing human message in NodeInbox and with initiator None.
+    {
+        let tree = h.manager.shared.tree.lock().unwrap();
+        let (admitted_tid, initiator) = tree
+            .active_turn_initiator_for_test(&worker_sid)
+            .expect("admitted human turn");
+        assert_eq!(admitted_tid, human_turn_id);
+        assert_eq!(initiator, None);
+    }
+
+    // While human turn is running, unstarted NodeInbox followup MUST remain pending and NOT start yet.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(h.manager.pending_inbox_len(&worker_sid), 1);
+    assert_eq!(
+        h.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len(),
+        2,
+        "inbox turn must not start while human turn is running"
+    );
+
+    // Finish human turn -> must NOT deliver TurnResult to parent or wake wait_agent,
+    // must update snapshot/list_agents, AND must chain the waiting NodeInbox followup next.
+    human_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), inbox_started.notified())
+        .await
+        .expect("chained inbox turn did not start after human turn");
+
+    // No TurnResult for human turn reached root's inbox (wait_agent timeout = timed_out because inbox turn hasn't finished yet).
+    let wait_during_chained =
+        tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(120, &cancel))
+            .await
+            .expect("wait_agent check timeout")
+            .unwrap();
+    assert!(
+        wait_during_chained.timed_out,
+        "human turn must skip parent TurnResult notice: {wait_during_chained:?}"
+    );
+
+    // Inspect captured requests on worker probe:
+    // req[1] = human turn ("human wins over inbox"), req[2] = chained inbox ("queued model followup").
+    let reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+    assert!(reqs.len() >= 3);
+    let has_human_in_req1 = reqs[1].items.iter().any(|item| match item {
+        ConversationItem::User(u) => u.content == "human wins over inbox",
+        _ => false,
+    });
+    assert!(has_human_in_req1, "req[1] must be the human message");
+    let has_inbox_in_req2 = reqs[2].items.iter().any(|item| match item {
+        ConversationItem::AgentMessage(m) => {
+            m.kind == AgentMessageKind::Followup && m.body == "queued model followup"
+        }
+        _ => false,
+    });
+    assert!(
+        has_inbox_in_req2,
+        "req[2] must be the chained inbox followup"
+    );
+
+    // Release chained inbox turn -> parent DOES get notified now.
+    inbox_release.notify_waiters();
+    let wait_chained =
+        tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+            .await
+            .expect("wait_agent chained timeout")
+            .unwrap();
+    assert!(!wait_chained.timed_out);
+    assert_eq!(
+        h.manager.snapshot(&worker_sid).unwrap().status,
+        AgentStatus::Completed
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox() {
+    let t1_started = Arc::new(Notify::new());
+    let t1_release = Arc::new(Notify::new());
+    let t2_human_started = Arc::new(Notify::new());
+    let t2_human_release = Arc::new(Notify::new());
+    let t3_gated_started = Arc::new(Notify::new());
+    let t3_gated_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds {
+            min_ms: 50,
+            default_ms: 500,
+            max_ms: 5_000,
+        },
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&t1_started),
+                    release: Arc::clone(&t1_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("turn1-ended", vec![]),
+                        ]),
+                    }],
+                },
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&t2_human_started),
+                    release: Arc::clone(&t2_human_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("human-opened-turn", vec![]),
+                        ]),
+                    }],
+                },
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&t3_gated_started),
+                    release: Arc::clone(&t3_gated_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("model-chained-before-steer", vec![]),
+                        ]),
+                    }],
+                },
+                completed_text_response("model-chained-turn"),
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let root_ctrl = crate::subagents::root_control(&h.manager);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "worker",
+            "turn 1".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-spawn-race",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn timeout")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), t1_started.notified())
+        .await
+        .expect("t1 did not start");
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    let stale_t1 = h
+        .manager
+        .snapshot(&worker_sid)
+        .unwrap()
+        .active_turn_id
+        .expect("t1 active_turn_id");
+
+    // Case A: Turn 1 ends -> child becomes idle before steer with expected_turn_id = Some(stale_t1).
+    t1_release.notify_waiters();
+    let w1 = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+        .await
+        .expect("wait t1 timeout")
+        .unwrap();
+    assert!(!w1.timed_out);
+
+    let race_idle = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_message(
+            &h.root_id,
+            &worker_sid,
+            "human after ended turn".into(),
+            vec![],
+            Some(&stale_t1),
+        ),
+    )
+    .await
+    .expect("submit after ended turn timeout")
+    .unwrap();
+    let human_t2 = match race_idle {
+        tools::SubagentUserSubmitOutcome::StartedTurn { turn_id } => turn_id,
+        other => panic!("expected StartedTurn when turn-1 already ended idle, got {other:?}"),
+    };
+    assert_ne!(human_t2, stale_t1);
+    tokio::time::timeout(Duration::from_secs(5), t2_human_started.notified())
+        .await
+        .expect("human turn 2 did not start");
+
+    // Seed NodeInbox followup so when human Turn 2 ends, Turn 3 chains immediately as model-initiated!
+    h.begin_root_checkpoint(2);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.send_agent_message(
+            "/root/worker",
+            "chained model turn 3".into(),
+            AgentMessageMode::Queue,
+            Some("u2"),
+            "c-send-t3",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("send_agent_message timeout")
+    .unwrap();
+
+    // Release human Turn 2 -> no parent notice for human Turn 2; NodeInbox immediately chains Turn 3!
+    t2_human_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), t3_gated_started.notified())
+        .await
+        .expect("chained Turn 3 did not start");
+    let wait_no_human =
+        tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(100, &cancel))
+            .await
+            .expect("wait_agent no-human timeout")
+            .unwrap();
+    assert!(wait_no_human.timed_out);
+
+    let active_t3 = h
+        .manager
+        .snapshot(&worker_sid)
+        .unwrap()
+        .active_turn_id
+        .expect("active Turn 3 id");
+    assert_ne!(active_t3, human_t2);
+
+    // Case B: User thought human_t2 was active, sends expected_turn_id = Some(human_t2),
+    // but NodeInbox already chained active_t3 -> steers into active_t3 and keeps Turn 3 ownership!
+    let race_chained = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_message(
+            &h.root_id,
+            &worker_sid,
+            "human steer landed on chained inbox turn".into(),
+            vec![],
+            Some(&human_t2),
+        ),
+    )
+    .await
+    .expect("submit steer into chained turn timeout")
+    .unwrap();
+    assert_eq!(
+        race_chained,
+        tools::SubagentUserSubmitOutcome::SteeredTurn {
+            turn_id: active_t3.clone()
+        }
+    );
+    {
+        let tree = h.manager.shared.tree.lock().unwrap();
+        let (admitted_tid, initiator) = tree
+            .active_turn_initiator_for_test(&worker_sid)
+            .expect("chained turn 3 admitted");
+        assert_eq!(admitted_tid, active_t3);
+        assert_eq!(
+            initiator.as_deref(),
+            Some(h.root_id.as_str()),
+            "chained Turn 3 must keep original model initiator_session_id"
+        );
+    }
+
+    t3_gated_release.notify_waiters();
+    let w3 = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+        .await
+        .expect("wait_agent Turn 3 timeout")
+        .unwrap();
+    assert!(!w3.timed_out);
+    assert_eq!(
+        h.manager.snapshot(&worker_sid).unwrap().status,
+        AgentStatus::Completed
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unloaded_resumable_child_reloads_on_human_submit_and_validates_images_and_skills() {
+    let mut vision_route = test_route("vision-model");
+    vision_route.route_name = "vision".into();
+    vision_route.endpoint.accepts_images = true;
+    let mut text_route = test_route("text-model");
+    text_route.route_name = "text".into();
+    text_route.endpoint.accepts_images = false;
+
+    let h = TreeHarness::with_routes(
+        1,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![
+                vec![completed_text_response("vision-init")],
+                vec![completed_text_response("evictor-init")],
+                vec![completed_text_response("textonly-init")],
+                vec![completed_text_response("vision-reloaded-msg")],
+                vec![completed_text_response("evictor2-init")],
+                vec![completed_text_response("vision-reloaded-skill")],
+            ],
+        )],
+        vec![vision_route.clone(), text_route.clone()],
+        false,
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let root_ctrl = crate::subagents::root_control(&h.manager);
+
+    // Prepare root SkillCatalog with one valid skill inside root workspace.
+    let root_cwd_canon = std::fs::canonicalize(h.root_handle.cwd()).unwrap();
+    let skill_subdir = root_cwd_canon.join(".tandrio/skills/inspect");
+    std::fs::create_dir_all(&skill_subdir).unwrap();
+    let skill_file = skill_subdir.join("SKILL.md");
+    std::fs::write(
+        &skill_file,
+        "---\nname: inspect\ndescription: Inspect target workspace\n---\nRun inspection on $ARGUMENTS carefully.",
+    )
+    .unwrap();
+    let catalog = Arc::new(
+        skills::discover(
+            &skills::DiscoveryRoots {
+                cwd: root_cwd_canon,
+                git_root: None,
+                user_dir: None,
+                home: None,
+                config_dir: None,
+            },
+            &skills::SkillsConfig::default(),
+        )
+        .unwrap(),
+    );
+    struct LocalTestSkillSource;
+    impl skills::DiscoverySource for LocalTestSkillSource {
+        fn read(
+            &self,
+            path: std::path::PathBuf,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<u8>, skills::SkillSourceError>> + Send>,
+        > {
+            Box::pin(async move {
+                std::fs::read(&path).map_err(|err| skills::SkillSourceError::new(err.to_string()))
+            })
+        }
+
+        fn list(
+            &self,
+            _path: std::path::PathBuf,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<skills::SkillSourceEntry>, skills::SkillSourceError>,
+                    > + Send,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    h.root_handle
+        .extensions()
+        .set_discovery_source(Some(Arc::new(LocalTestSkillSource)));
+    h.root_handle.extensions().replace_skills(catalog);
+
+    // 1. Spawn /root/vision on vision route, complete & consume TurnResult.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "vision",
+            "init vision".into(),
+            None,
+            Some(ForkTurns::None),
+            Some("vision"),
+            None,
+            Some("u1"),
+            "c-spawn-vis",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn vision timeout")
+    .unwrap();
+    let vis_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/vision")
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+        .await
+        .unwrap();
+
+    // Validate in-workspace image file and out-of-workspace file.
+    let valid_img = h.root_handle.cwd().join("ok.png");
+    std::fs::write(&valid_img, b"fake-png").unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside_img = outside_dir.path().join("secret.png");
+    std::fs::write(&outside_img, b"secret").unwrap();
+
+    // 2. Evict /root/vision by spawning /root/evictor (max_resident=1).
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "evictor",
+            "evict vision".into(),
+            None,
+            Some(ForkTurns::None),
+            Some("vision"),
+            None,
+            Some("u1"),
+            "c-spawn-ev1",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn evictor timeout")
+    .unwrap();
+    let _ev1_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/evictor")
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+        .await
+        .unwrap();
+    assert!(!h.manager.snapshot(&vis_sid).unwrap().resident);
+    assert!(h.manager.snapshot(&vis_sid).unwrap().resumable);
+
+    // Reject out-of-bounds image BEFORE reloading unloaded child.
+    let bad_path_placeholder = "[img #1]";
+    let bad_span = protocol::ImageSpan {
+        id: "img1".into(),
+        start: 0,
+        end: bad_path_placeholder.len(),
+        placeholder: bad_path_placeholder.into(),
+        image: protocol::ImageRef::Path {
+            path: outside_img.display().to_string(),
+        },
+    };
+    let rej_oob = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_message(
+            &h.root_id,
+            &vis_sid,
+            format!("{bad_path_placeholder} check"),
+            vec![bad_span],
+            None,
+        ),
+    )
+    .await
+    .expect("oob image timeout")
+    .unwrap();
+    assert!(matches!(
+        rej_oob,
+        tools::SubagentUserSubmitOutcome::Rejected(_)
+    ));
+    assert!(
+        !h.manager.snapshot(&vis_sid).unwrap().resident,
+        "rejected image path must not reload evicted child"
+    );
+
+    // Spawn text-only child and reject valid image when accepts_images == false.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "textonly",
+            "init text".into(),
+            None,
+            Some(ForkTurns::None),
+            Some("text"),
+            None,
+            Some("u1"),
+            "c-spawn-txt",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn textonly timeout")
+    .unwrap();
+    let txt_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/textonly")
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+        .await
+        .unwrap();
+    let ok_span = protocol::ImageSpan {
+        id: "img2".into(),
+        start: 0,
+        end: bad_path_placeholder.len(),
+        placeholder: bad_path_placeholder.into(),
+        image: protocol::ImageRef::Path {
+            path: valid_img.display().to_string(),
+        },
+    };
+    let rej_cap = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_message(
+            &h.root_id,
+            &txt_sid,
+            format!("{bad_path_placeholder} describe"),
+            vec![ok_span.clone()],
+            None,
+        ),
+    )
+    .await
+    .expect("textonly image timeout")
+    .unwrap();
+    assert!(matches!(
+        rej_cap,
+        tools::SubagentUserSubmitOutcome::Rejected(_)
+    ));
+
+    // Submit valid image to unloaded /root/vision -> reloads and starts turn!
+    let reloaded_msg = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_message(
+            &h.root_id,
+            &vis_sid,
+            format!("{bad_path_placeholder} look"),
+            vec![ok_span],
+            None,
+        ),
+    )
+    .await
+    .expect("reloaded valid image timeout")
+    .unwrap();
+    assert!(matches!(
+        reloaded_msg,
+        tools::SubagentUserSubmitOutcome::ReloadedAndStarted { ref session_id, .. }
+            if session_id == &vis_sid
+    ));
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/vision",
+        AgentStatus::Completed,
+    )
+    .await;
+
+    // Missing skill must return Rejected.
+    let missing_skill = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_skill(
+            &h.root_id,
+            &vis_sid,
+            "does-not-exist",
+            "".into(),
+            "/does-not-exist".into(),
+            None,
+        ),
+    )
+    .await
+    .expect("missing skill timeout")
+    .unwrap();
+    assert!(matches!(
+        missing_skill,
+        tools::SubagentUserSubmitOutcome::Rejected(_)
+    ));
+
+    // Evict /root/vision again, then submit valid skill on unloaded child -> ReloadedAndStarted!
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "evictor2",
+            "evict again".into(),
+            None,
+            Some(ForkTurns::None),
+            Some("vision"),
+            None,
+            Some("u1"),
+            "c-spawn-ev2",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn evictor2 timeout")
+    .unwrap();
+    let _ev2_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/evictor2")
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+        .await
+        .unwrap();
+    assert!(!h.manager.snapshot(&vis_sid).unwrap().resident);
+
+    let reloaded_skill = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_skill(
+            &h.root_id,
+            &vis_sid,
+            "inspect",
+            "crates/shell".into(),
+            "/inspect crates/shell".into(),
+            None,
+        ),
+    )
+    .await
+    .expect("reloaded valid skill timeout")
+    .unwrap();
+    assert!(
+        matches!(
+            reloaded_skill,
+            tools::SubagentUserSubmitOutcome::ReloadedAndStarted { ref session_id, .. }
+                if session_id == &vis_sid
+        ),
+        "unexpected reloaded_skill outcome: {reloaded_skill:?}"
+    );
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/vision",
+        AgentStatus::Completed,
+    )
+    .await;
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
 }

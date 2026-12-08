@@ -167,9 +167,16 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
             guard.resolve(SteerResolveReason::Cancelled);
             return Err(TurnOutcome::Cancelled);
         }
-        let attached = attach_for_turn(ctx, cancel, &item.text).await;
+        let attach_text = item
+            .skill
+            .as_ref()
+            .map_or(item.text.as_str(), |skill| skill.original_input.as_str());
+        let attached = attach_for_turn(ctx, cancel, attach_text).await;
         emit_attach_skip_notices(&ctx.events, &attached.skips);
-        let user_authored_text = Some(item.text.clone());
+        let (user_authored_text, skill_invocation) = match item.skill {
+            Some(skill) => (Some(skill.original_input), Some(skill.display)),
+            None => (Some(item.text.clone()), None),
+        };
         let mut content = item.text;
         if !attached.blocks.is_empty() {
             content.push_str("\n\n");
@@ -182,7 +189,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
                 content,
                 images: super::commands::image_refs_in_span_order(&item.image_spans),
                 prompt_index: None,
-                skill_invocation: None,
+                skill_invocation,
                 created_at: None,
                 interjection: true,
                 user_authored_text,

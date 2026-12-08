@@ -899,9 +899,15 @@ fn spawn_idle_handle_with_command_results(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -1072,9 +1078,15 @@ fn spawn_latched_handle_at(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -2567,9 +2579,15 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -2742,9 +2760,15 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -2944,9 +2968,15 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -5327,9 +5357,15 @@ fn spawn_latched_compact_handle(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -5710,9 +5746,15 @@ fn spawn_latched_rewind_handle_at(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -6559,9 +6601,15 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -6722,9 +6770,15 @@ fn spawn_latched_counted_handle(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -6889,9 +6943,15 @@ fn spawn_gated_delete_handle(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -7054,9 +7114,15 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -7212,9 +7278,15 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -7694,9 +7766,15 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -7948,9 +8026,15 @@ fn spawn_hanging_reconnect_handle() -> (
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -8411,9 +8495,15 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
