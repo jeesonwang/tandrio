@@ -16923,27 +16923,55 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
         .active_turn_id
         .expect("t1 active_turn_id");
 
-    // Case A: Turn 1 ends -> child becomes idle before steer with expected_turn_id = Some(stale_t1).
+    // Case A: Turn 1 has closed injection (`after_empty_lease` pauses turn-1 worker before
+    // TreeState settles). `StepPlan::Steer` sees stale_t1, actor rejects `"steer target is not active"`,
+    // manager releases pin and waits on `turn_settled`, then opens human Turn 2!
+    let t1_empty_hit = Arc::new(Notify::new());
+    let t1_empty_resume = Arc::new(Notify::new());
+    h.manager.set_child_inject_test_pause(
+        &worker_sid,
+        Some(crate::session::InjectTestPause {
+            after_lease: None,
+            after_persist: None,
+            after_empty_lease: Some(Arc::clone(&t1_empty_hit)),
+            after_usage: None,
+            resume: Arc::clone(&t1_empty_resume),
+        }),
+    );
     t1_release.notify_waiters();
-    let w1 = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+    tokio::time::timeout(Duration::from_secs(5), t1_empty_hit.notified())
         .await
-        .expect("wait t1 timeout")
-        .unwrap();
-    assert!(!w1.timed_out);
+        .expect("t1 did not pause at after_empty_lease");
+    h.manager.set_child_inject_test_pause(&worker_sid, None);
 
-    let race_idle = tokio::time::timeout(
-        Duration::from_secs(5),
-        root_ctrl.submit_subagent_user_message(
-            &h.root_id,
-            &worker_sid,
-            "human after ended turn".into(),
-            vec![],
-            Some(&stale_t1),
-        ),
-    )
-    .await
-    .expect("submit after ended turn timeout")
-    .unwrap();
+    let race_idle_task = tokio::spawn({
+        let mgr = h.manager.clone();
+        let root_id = h.root_id.clone();
+        let worker_sid = worker_sid.clone();
+        let stale_t1 = stale_t1.clone();
+        async move {
+            mgr.submit_user_message(
+                &root_id,
+                &worker_sid,
+                "human after ended turn".into(),
+                vec![],
+                Some(&stale_t1),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !race_idle_task.is_finished(),
+        "steer rejected by actor must wait for turn_settled in TreeState before retrying"
+    );
+    t1_empty_resume.notify_waiters();
+
+    let race_idle = tokio::time::timeout(Duration::from_secs(5), race_idle_task)
+        .await
+        .expect("submit after ended turn timeout")
+        .unwrap()
+        .unwrap();
     let human_t2 = match race_idle {
         tools::SubagentUserSubmitOutcome::StartedTurn { turn_id } => turn_id,
         other => panic!("expected StartedTurn when turn-1 already ended idle, got {other:?}"),
@@ -16952,6 +16980,13 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
     tokio::time::timeout(Duration::from_secs(5), t2_human_started.notified())
         .await
         .expect("human turn 2 did not start");
+
+    // Consume Turn 1's checkpoint-1 completion notice while human Turn 2 is gated.
+    let w1 = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+        .await
+        .expect("wait t1 timeout")
+        .unwrap();
+    assert!(!w1.timed_out);
 
     // Seed NodeInbox followup so when human Turn 2 ends, Turn 3 chains immediately as model-initiated!
     h.begin_root_checkpoint(2);
@@ -16970,17 +17005,53 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
     .expect("send_agent_message timeout")
     .unwrap();
 
-    // Release human Turn 2 -> no parent notice for human Turn 2; NodeInbox immediately chains Turn 3!
+    // Case B: Pause human Turn 2 at `after_empty_lease` so `StepPlan::Steer` reads `human_t2`,
+    // actor rejects `"steer target is not active"`, manager waits on `turn_settled`, and when Turn 2
+    // finishes and chains Turn 3 (`active_t3`), retry steers into `active_t3` and keeps Turn 3 ownership!
+    let t2_empty_hit = Arc::new(Notify::new());
+    let t2_empty_resume = Arc::new(Notify::new());
+    h.manager.set_child_inject_test_pause(
+        &worker_sid,
+        Some(crate::session::InjectTestPause {
+            after_lease: None,
+            after_persist: None,
+            after_empty_lease: Some(Arc::clone(&t2_empty_hit)),
+            after_usage: None,
+            resume: Arc::clone(&t2_empty_resume),
+        }),
+    );
     t2_human_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), t2_empty_hit.notified())
+        .await
+        .expect("t2 did not pause at after_empty_lease");
+    h.manager.set_child_inject_test_pause(&worker_sid, None);
+
+    let race_chained_task = tokio::spawn({
+        let mgr = h.manager.clone();
+        let root_id = h.root_id.clone();
+        let worker_sid = worker_sid.clone();
+        let stale_t2 = human_t2.clone();
+        async move {
+            mgr.submit_user_message(
+                &root_id,
+                &worker_sid,
+                "human steer landed on chained inbox turn".into(),
+                vec![],
+                Some(&stale_t2),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !race_chained_task.is_finished(),
+        "steer rejected on closing human Turn 2 must wait on turn_settled"
+    );
+
+    t2_empty_resume.notify_waiters();
     tokio::time::timeout(Duration::from_secs(5), t3_gated_started.notified())
         .await
         .expect("chained Turn 3 did not start");
-    let wait_no_human =
-        tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(100, &cancel))
-            .await
-            .expect("wait_agent no-human timeout")
-            .unwrap();
-    assert!(wait_no_human.timed_out);
 
     let active_t3 = h
         .manager
@@ -16990,21 +17061,11 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
         .expect("active Turn 3 id");
     assert_ne!(active_t3, human_t2);
 
-    // Case B: User thought human_t2 was active, sends expected_turn_id = Some(human_t2),
-    // but NodeInbox already chained active_t3 -> steers into active_t3 and keeps Turn 3 ownership!
-    let race_chained = tokio::time::timeout(
-        Duration::from_secs(5),
-        root_ctrl.submit_subagent_user_message(
-            &h.root_id,
-            &worker_sid,
-            "human steer landed on chained inbox turn".into(),
-            vec![],
-            Some(&human_t2),
-        ),
-    )
-    .await
-    .expect("submit steer into chained turn timeout")
-    .unwrap();
+    let race_chained = tokio::time::timeout(Duration::from_secs(5), race_chained_task)
+        .await
+        .expect("submit steer into chained turn timeout")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         race_chained,
         tools::SubagentUserSubmitOutcome::SteeredTurn {
@@ -17033,6 +17094,128 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
     assert_eq!(
         h.manager.snapshot(&worker_sid).unwrap().status,
         AgentStatus::Completed
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_terminate_agent_does_not_deadlock_while_human_steer_waits_on_turn_settled() {
+    let t1_started = Arc::new(Notify::new());
+    let t1_release = Arc::new(Notify::new());
+    let t1_empty_hit = Arc::new(Notify::new());
+    let t1_empty_resume = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![ScriptedResponse::Gated {
+                started: Arc::clone(&t1_started),
+                release: Arc::clone(&t1_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "t1 done",
+                        vec![],
+                    )]),
+                }],
+            }]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let root_ctrl = crate::subagents::root_control(&h.manager);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "worker",
+            "turn 1".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-spawn-term-race",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn timeout")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), t1_started.notified())
+        .await
+        .expect("t1 did not start");
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+
+    // Pause turn 1 after `close_if_empty` so actor rejects StrictSteer immediately while
+    // TreeState still keeps `active_turn_id`, parking submit_user_message in the `turn_settled` loop.
+    h.manager.set_child_inject_test_pause(
+        &worker_sid,
+        Some(crate::session::InjectTestPause {
+            after_lease: None,
+            after_persist: None,
+            after_empty_lease: Some(Arc::clone(&t1_empty_hit)),
+            after_usage: None,
+            resume: Arc::clone(&t1_empty_resume),
+        }),
+    );
+    t1_release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), t1_empty_hit.notified())
+        .await
+        .expect("t1 did not reach after_empty_lease");
+
+    let submit_task = tokio::spawn({
+        let mgr = h.manager.clone();
+        let root_id = h.root_id.clone();
+        let worker_sid = worker_sid.clone();
+        async move {
+            mgr.submit_user_message(
+                &root_id,
+                &worker_sid,
+                "race with terminate".into(),
+                vec![],
+                None,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !submit_task.is_finished(),
+        "submit_user_message must be parked on turn_settled while Turn 1 has not settled"
+    );
+
+    // Concurrent terminate_agent MUST NOT deadlock on residency_gate while submit_user_message waits.
+    // Timeout < 5s (ACCEPT_RECEIPT_TIMEOUT) ensures any pin lock-order inversion fails deterministically.
+    tokio::time::timeout(
+        Duration::from_millis(1_000),
+        root_ctrl.terminate_agent("/root/worker"),
+    )
+    .await
+    .expect("terminate_agent deadlocked on residency_gate against turn_settled wait!")
+    .unwrap();
+
+    // Unblock empty-lease pause in case shutdown awaits worker exit cleanly, then ensure submit exits cleanly.
+    t1_empty_resume.notify_waiters();
+    let submit_res = tokio::time::timeout(Duration::from_secs(2), submit_task)
+        .await
+        .expect("parked submit_user_message did not unwind after terminate_agent")
+        .unwrap();
+    assert!(
+        submit_res.is_err(),
+        "submit_user_message against terminated child must return Err, got {submit_res:?}"
+    );
+    assert_eq!(
+        h.manager.snapshot(&worker_sid).unwrap().status,
+        AgentStatus::Shutdown
     );
 
     let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;

@@ -2581,12 +2581,13 @@ impl SessionActor {
         respond_to: oneshot::Sender<TurnOutcome>,
         report_idle: bool,
         immediate: Option<super::ImmediateTurnOwner>,
-        opts: SubagentTurnOpts,
+        mut opts: SubagentTurnOpts,
     ) -> bool {
         let has_host_permit = opts.execution_permit.is_some();
         let immediate = immediate.unwrap_or_else(|| self.hub.register_immediate_turn_cancel(None));
         if immediate.token.is_cancelled() {
             let outcome = TurnOutcome::Cancelled;
+            drop(opts.execution_permit.take());
             self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
             self.notify_unspawned_admitted_turn_end(
                 &start_input.request,
@@ -2617,6 +2618,7 @@ impl SessionActor {
             let outcome = TurnOutcome::Error {
                 message: message.into(),
             };
+            drop(opts.execution_permit.take());
             self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
             self.notify_unspawned_admitted_turn_end(request, has_host_permit, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
@@ -2660,8 +2662,14 @@ impl SessionActor {
                     let outcome = TurnOutcome::Error {
                         message: "content budget exceeded".into(),
                     };
+                    drop(opts.execution_permit.take());
                     self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
-                    self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+                    self.notify_unspawned_admitted_turn_end(
+                        request,
+                        has_host_permit,
+                        &prompt_id,
+                        &outcome,
+                    );
                     let _ = respond_to.send(outcome);
                     return false;
                 }
@@ -2671,8 +2679,9 @@ impl SessionActor {
             let outcome = TurnOutcome::Error {
                 message: "completion source unavailable".into(),
             };
+            drop(opts.execution_permit.take());
             self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
-            self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+            self.notify_unspawned_admitted_turn_end(request, has_host_permit, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             return false;
         }
@@ -2687,8 +2696,14 @@ impl SessionActor {
                 let outcome = TurnOutcome::Error {
                     message: "content budget exceeded".into(),
                 };
+                drop(opts.execution_permit.take());
                 self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
-                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+                self.notify_unspawned_admitted_turn_end(
+                    request,
+                    has_host_permit,
+                    &prompt_id,
+                    &outcome,
+                );
                 let _ = respond_to.send(outcome);
                 return false;
             }
@@ -2706,8 +2721,14 @@ impl SessionActor {
             }
             if let Err(message) = check(&scope) {
                 let outcome = TurnOutcome::Error { message };
+                drop(opts.execution_permit.take());
                 self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
-                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+                self.notify_unspawned_admitted_turn_end(
+                    request,
+                    has_host_permit,
+                    &prompt_id,
+                    &outcome,
+                );
                 let _ = respond_to.send(outcome.clone());
                 self.fail_queue(outcome);
                 self.publish_queue_state();
@@ -2727,8 +2748,14 @@ impl SessionActor {
                         message: waiting_question_error(&error).into(),
                     }
                 };
+                drop(opts.execution_permit.take());
                 self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
-                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+                self.notify_unspawned_admitted_turn_end(
+                    request,
+                    has_host_permit,
+                    &prompt_id,
+                    &outcome,
+                );
                 let _ = respond_to.send(outcome);
                 return false;
             }
@@ -2745,8 +2772,14 @@ impl SessionActor {
                 let outcome = TurnOutcome::Error {
                     message: "completion source unavailable".into(),
                 };
+                drop(opts.execution_permit.take());
                 self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
-                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+                self.notify_unspawned_admitted_turn_end(
+                    request,
+                    has_host_permit,
+                    &prompt_id,
+                    &outcome,
+                );
                 let _ = respond_to.send(outcome);
                 return false;
             }
@@ -2757,7 +2790,13 @@ impl SessionActor {
                 let outcome = TurnOutcome::Error {
                     message: "completion source unavailable".into(),
                 };
-                self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+                drop(opts.execution_permit.take());
+                self.notify_unspawned_admitted_turn_end(
+                    request,
+                    has_host_permit,
+                    &prompt_id,
+                    &outcome,
+                );
                 let _ = respond_to.send(outcome);
                 return false;
             }
@@ -2773,7 +2812,8 @@ impl SessionActor {
             let outcome = TurnOutcome::Error {
                 message: "session event delivery unavailable".into(),
             };
-            self.notify_unspawned_agent_wake_end(request, &prompt_id, &outcome);
+            drop(opts.execution_permit.take());
+            self.notify_unspawned_admitted_turn_end(request, has_host_permit, &prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             return false;
         }
@@ -2975,6 +3015,7 @@ impl SessionActor {
                     .turn_ctx
                     .events
                     .send_turn_ended(&prompt_id.clone(), &outcome);
+                drop(execution_permit);
                 self.notify_unspawned_admitted_turn_end(
                     request,
                     has_host_permit,
@@ -2997,6 +3038,7 @@ impl SessionActor {
                     message: "content budget exceeded".into(),
                 };
                 let _ = self.turn_ctx.events.send_turn_ended(&prompt_id, &outcome);
+                drop(execution_permit);
                 self.notify_unspawned_admitted_turn_end(
                     request,
                     has_host_permit,
@@ -3035,6 +3077,7 @@ impl SessionActor {
                     .turn_ctx
                     .events
                     .send_turn_ended(&prompt_id.clone(), &outcome);
+                drop(execution_permit);
                 self.notify_unspawned_admitted_turn_end(
                     request,
                     has_host_permit,
@@ -3515,6 +3558,27 @@ impl SessionActor {
         }
     }
 
+    fn prepare_queued_notice(
+        &mut self,
+        prompt_id: &str,
+        request: &TurnRequest,
+        prepared_funding: &mut Option<super::events::PreparedQueueFunding>,
+    ) -> Result<super::events::PreparedQueuedNotice, ()> {
+        let text = queue_request_parts(request).0;
+        let source_bytes =
+            std::mem::size_of::<SessionEvent>() + prompt_id.len() + preview_line(text, 80).len();
+        let event = SessionEvent::PromptQueued {
+            prompt_id: prompt_id.to_owned(),
+            preview: first_line_truncated(text, 80),
+        };
+        self.turn_ctx.events.prepare_queued_notice(
+            event,
+            source_bytes,
+            &mut self.queue_funding,
+            prepared_funding,
+        )
+    }
+
     fn publish_queued_notice(&mut self, prompt_id: &str, request: &TurnRequest) -> bool {
         let text = queue_request_parts(request).0;
         let bytes =
@@ -3575,19 +3639,71 @@ impl SessionActor {
         strict_steer: bool,
         opts: SubagentTurnOpts,
     ) -> bool {
+        self.enqueue_prompt_with_opts_and_notice(
+            prompt_id,
+            request,
+            respond_to,
+            inject_target,
+            strict_steer,
+            opts,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_prompt_with_opts_and_notice(
+        &mut self,
+        prompt_id: String,
+        request: TurnRequest,
+        respond_to: oneshot::Sender<TurnOutcome>,
+        inject_target: Option<TurnKey>,
+        strict_steer: bool,
+        mut opts: SubagentTurnOpts,
+        prepared_notice: Option<super::events::PreparedQueuedNotice>,
+    ) -> bool {
+        let has_host_permit = opts.execution_permit.is_some();
         if !turn_request_spans_ok(&request) {
-            let _ = respond_to.send(TurnOutcome::Error {
-                message: "image attachment state invalid".into(),
-            });
-            return false;
-        }
-        if is_user_queued_request(&request) && !self.publish_queued_notice(&prompt_id, &request) {
+            if let Some(notice) = prepared_notice {
+                notice.rollback(self.queue_funding.as_mut());
+            }
             let outcome = TurnOutcome::Error {
-                message: "content budget exceeded".into(),
+                message: "image attachment state invalid".into(),
             };
-            self.complete_before_start(&prompt_id, &outcome);
+            drop(opts.execution_permit.take());
+            self.notify_unspawned_admitted_turn_end(
+                &request,
+                has_host_permit,
+                &prompt_id,
+                &outcome,
+            );
             let _ = respond_to.send(outcome);
             return false;
+        }
+        if !strict_steer {
+            let notice_ok = if let Some(notice) = prepared_notice {
+                notice.send(&self.turn_ctx.events)
+            } else if is_user_queued_request(&request) {
+                self.publish_queued_notice(&prompt_id, &request)
+            } else {
+                true
+            };
+            if !notice_ok {
+                let outcome = TurnOutcome::Error {
+                    message: "content budget exceeded".into(),
+                };
+                drop(opts.execution_permit.take());
+                self.complete_before_start(&prompt_id, &outcome);
+                self.notify_unspawned_admitted_turn_end(
+                    &request,
+                    has_host_permit,
+                    &prompt_id,
+                    &outcome,
+                );
+                let _ = respond_to.send(outcome);
+                return false;
+            }
+        } else if let Some(notice) = prepared_notice {
+            notice.rollback(self.queue_funding.as_mut());
         }
         let is_agent_wake = matches!(request, TurnRequest::AgentWake { .. });
         let prompt = QueuedPrompt {
@@ -5014,7 +5130,7 @@ impl SessionActor {
             Self::finish_cancelled_subagent_submit(accept, respond_to);
             return;
         }
-        let queue_prepared =
+        let mut queue_prepared =
             match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
                 Ok(prepared) => prepared,
                 Err(()) => {
@@ -5085,10 +5201,36 @@ impl SessionActor {
         } else {
             None
         };
+        let will_enqueue = self.sampler_gate_closed() || !start_if_idle;
+        let prepared_notice = if will_enqueue && !strict_steer && is_user_queued_request(&request) {
+            match self.prepare_queued_notice(&prompt_id, &request, &mut queue_prepared) {
+                Ok(notice) => Some(notice),
+                Err(()) => {
+                    if let Some((index, items, ledger)) = registered {
+                        let _ = self
+                            .turn_ctx
+                            .chat
+                            .discard_unaccepted_prompt(index, items, ledger)
+                            .await;
+                        self.refresh_live_epoch().await;
+                    }
+                    let _ = accept.send(Err("content budget exceeded".into()));
+                    let _ = respond_to.send(TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if !self
             .deliver_subagent_accept(accept, accepted_id.clone(), hold)
             .await
         {
+            if let Some(notice) = prepared_notice {
+                notice.rollback(self.queue_funding.as_mut());
+            }
             let outcome = if let Some((index, items, ledger)) = registered {
                 match self
                     .turn_ctx
@@ -5119,16 +5261,20 @@ impl SessionActor {
             .last_accepted
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(accepted_id);
-        if self.sampler_gate_closed() || !start_if_idle {
-            let _ = self.enqueue_prompt_with_opts(
+        if will_enqueue {
+            let _ = self.enqueue_prompt_with_opts_and_notice(
                 prompt_id,
                 request,
                 respond_to,
                 inject_target,
                 strict_steer,
                 opts,
+                prepared_notice,
             );
             return;
+        }
+        if let Some(notice) = prepared_notice {
+            notice.rollback(self.queue_funding.as_mut());
         }
         let persisted_prompt_index = registered.map(|(index, _, _)| index);
         let start = TurnStart {
@@ -11819,5 +11965,405 @@ mod tests {
 
         let _ = tokio::time::timeout(Duration::from_secs(5), handle.shutdown()).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), handle.shutdown_history()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admit_subagent_user_prompt_budget_failure_in_queued_notice_rejects_before_accept_and_cleans_up(
+    ) {
+        struct CountingDrainer(Arc<Mutex<Vec<String>>>);
+
+        #[async_trait::async_trait]
+        impl super::super::AgentInboxDrainer for CountingDrainer {
+            async fn drain_ready(
+                &self,
+                _for_running_turn: bool,
+                _close_if_empty: bool,
+                _turn_id: &str,
+            ) -> Result<usize, String> {
+                Ok(0)
+            }
+
+            fn on_sampling_submitted(&self, _message_ids: &[String]) {}
+
+            fn on_turn_finished_and_claim_next(
+                &self,
+                finished_turn_id: &str,
+                _outcome: &super::TurnOutcome,
+                _allow_chain: bool,
+            ) -> Option<super::super::NextAgentTurn> {
+                self.0.lock().unwrap().push(finished_turn_id.to_string());
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("queued-budget-fail.jsonl");
+        let t1_started = Arc::new(tokio::sync::Notify::new());
+        let t1_release = Arc::new(tokio::sync::Notify::new());
+        let (mut actor, _cmd_tx, _rewind, _probe, mut ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![sampler::ScriptedResponse::Gated {
+                started: Arc::clone(&t1_started),
+                release: Arc::clone(&t1_release),
+                events: vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("t1 done", vec![]),
+                }],
+            }],
+        );
+        let budget = protocol::ContentBudget::new(128, 512 * 1024);
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |event, _| {
+            super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: if matches!(event, SessionEvent::PromptQueued { .. }) {
+                    2 * 1024 * 1024
+                } else {
+                    0
+                },
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (tx, rx) = super::super::session_event_channel();
+        actor.turn_ctx.events = tx.with_policy(
+            super::super::EventDeliveryPolicy::ReliablePrepared(budget, admission),
+        );
+        drop(ev_rx);
+        ev_rx = rx;
+        let saw_prompt_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_queued_flag = Arc::clone(&saw_prompt_queued);
+        let drain_task = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                if matches!(ev, SessionEvent::PromptQueued { .. }) {
+                    saw_queued_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                ev_rx.finish_write();
+            }
+        });
+
+        let finished_calls = Arc::new(Mutex::new(Vec::new()));
+        actor.turn_ctx.inbox_drainer = Some(Arc::new(CountingDrainer(Arc::clone(&finished_calls))));
+
+        // Start a running turn so sampler_gate_closed() == true (StartIdle enters enqueue path)
+        // and admit_steer_target() is active for StrictSteer.
+        let (acc1_tx, acc1_rx) = oneshot::channel();
+        let (res1_tx, _res1_rx) = oneshot::channel();
+        actor
+            .admit_subagent_user_prompt(
+                "t1".into(),
+                "turn 1".into(),
+                vec![],
+                None,
+                None,
+                false,
+                Some(Arc::new(())),
+                acc1_tx,
+                res1_tx,
+                true,
+            )
+            .await;
+        assert_eq!(acc1_rx.await.unwrap().as_deref(), Ok("t1"));
+        assert!(actor.running.is_some());
+
+        // 1. StrictSteer must skip publish_queued_notice and succeed without emitting PromptQueued.
+        let (acc_steer_tx, acc_steer_rx) = oneshot::channel();
+        let (res_steer_tx, _res_steer_rx) = oneshot::channel();
+        actor
+            .admit_subagent_user_prompt(
+                "steer-ok".into(),
+                "steer while running".into(),
+                vec![],
+                None,
+                Some("t1".into()),
+                true,
+                None,
+                acc_steer_tx,
+                res_steer_tx,
+                false,
+            )
+            .await;
+        assert_eq!(
+            acc_steer_rx.await.unwrap().as_deref(),
+            Ok("t1"),
+            "StrictSteer must bypass PromptQueued budget reservation and succeed"
+        );
+        assert!(
+            actor.queued.iter().any(|row| row.prompt_id == "steer-ok"),
+            "StrictSteer payload must be retained in actor.queued instead of dropped on PromptQueued budget"
+        );
+        assert!(
+            !saw_prompt_queued.load(std::sync::atomic::Ordering::SeqCst),
+            "StrictSteer must not emit PromptQueued"
+        );
+
+        // 2. Non-strict submit entering enqueue path while sampler_gate_closed() must reserve
+        // PromptQueued budget BEFORE sending Ok on accept_tx (must reject here instead of swallowing).
+        let (acc_fail_tx, acc_fail_rx) = oneshot::channel();
+        let (res_fail_tx, res_fail_rx) = oneshot::channel();
+        actor
+            .admit_subagent_user_prompt(
+                "u-queued-budget".into(),
+                "queued prompt fails budget".into(),
+                vec![],
+                None,
+                None,
+                false,
+                Some(Arc::new(())),
+                acc_fail_tx,
+                res_fail_tx,
+                true,
+            )
+            .await;
+        assert_eq!(
+            acc_fail_rx.await.unwrap().unwrap_err(),
+            "content budget exceeded",
+            "queued budget exceedance must reject accept before Ok instead of silently dropping"
+        );
+        assert_eq!(
+            res_fail_rx.await.unwrap(),
+            TurnOutcome::Error {
+                message: "content budget exceeded".into()
+            }
+        );
+
+        // 3. Direct enqueue_prompt_with_opts failure with host execution_permit must notify
+        // unspawned admitted turn end so TreeState never leaks Running.
+        let q_prep = actor
+            .prepare_queue_change(
+                Some((
+                    "u-direct-fail",
+                    &TurnRequest::Prompt {
+                        text: "direct".into(),
+                        image_spans: Vec::new(),
+                    },
+                    false,
+                    false,
+                )),
+                false,
+            )
+            .unwrap();
+        let q_comp = actor
+            .turn_ctx
+            .events
+            .prepare_completion("u-direct-fail")
+            .unwrap();
+        actor.commit_queue_change(q_prep);
+        q_comp.commit();
+        let (direct_tx, direct_rx) = oneshot::channel();
+        let enqueued = actor.enqueue_prompt_with_opts(
+            "u-direct-fail".into(),
+            TurnRequest::Prompt {
+                text: "direct".into(),
+                image_spans: Vec::new(),
+            },
+            direct_tx,
+            None,
+            false,
+            super::SubagentTurnOpts {
+                execution_permit: Some(Arc::new(())),
+                skill: None,
+            },
+        );
+        assert!(!enqueued);
+        assert_eq!(
+            direct_rx.await.unwrap(),
+            TurnOutcome::Error {
+                message: "content budget exceeded".into()
+            }
+        );
+        assert!(
+            finished_calls.lock().unwrap().iter().any(|id| id == "u-direct-fail"),
+            "enqueue_prompt_with_opts failure with execution_permit must call notify_unspawned_admitted_turn_end"
+        );
+
+        actor.shutdown_session().await;
+        drop(drain_task);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strict_steer_payload_dropped_by_clear_target_without_starting_or_spilling_into_next_turn(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("strict-steer-clear-target.jsonl");
+        let t1_started = Arc::new(tokio::sync::Notify::new());
+        let t1_release = Arc::new(tokio::sync::Notify::new());
+        let (actor, cmd_tx, _rewind, probe, mut ev_rx) = build_actor_for_test(
+            jsonl.clone(),
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![
+                sampler::ScriptedResponse::Gated {
+                    started: Arc::clone(&t1_started),
+                    release: Arc::clone(&t1_release),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("t1 done", vec![]),
+                    }],
+                },
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("t2 done", vec![]),
+                }]),
+            ],
+        );
+        let chat = actor.turn_ctx.chat.clone();
+        let actor_task = tokio::spawn(actor.run());
+
+        let emitted_queued_steer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queued_flag = Arc::clone(&emitted_queued_steer);
+        let drain_task = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                if let SessionEvent::PromptQueued { prompt_id, .. } = &ev {
+                    if prompt_id == "steer-drop" {
+                        queued_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                ev_rx.finish_write();
+            }
+        });
+
+        let (acc1_tx, acc1_rx) = oneshot::channel();
+        let (res1_tx, res1_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SubmitSubagentUserPrompt {
+                prompt_id: "t1".into(),
+                text: "first turn".into(),
+                image_spans: vec![],
+                skill: None,
+                expected_running_turn_id: None,
+                steer_only: false,
+                execution_permit: None,
+                accept: acc1_tx,
+                respond_to: res1_tx,
+            })
+            .unwrap();
+        assert_eq!(acc1_rx.await.unwrap().as_deref(), Ok("t1"));
+        tokio::time::timeout(std::time::Duration::from_secs(5), t1_started.notified())
+            .await
+            .expect("t1 did not start");
+
+        // Enqueue a StrictSteer payload bound to running turn t1.
+        let (acc_steer_tx, acc_steer_rx) = oneshot::channel();
+        let (res_steer_tx, res_steer_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SubmitSubagentUserPrompt {
+                prompt_id: "steer-drop".into(),
+                text: "MUST_DROP_ON_EARLY_END".into(),
+                image_spans: vec![],
+                skill: None,
+                expected_running_turn_id: Some("t1".into()),
+                steer_only: true,
+                execution_permit: None,
+                accept: acc_steer_tx,
+                respond_to: res_steer_tx,
+            })
+            .unwrap();
+        assert_eq!(acc_steer_rx.await.unwrap().as_deref(), Ok("t1"));
+        assert!(!emitted_queued_steer.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Cancel Turn 1 while gated so t1 never leases the steer and `complete_running_turn`
+        // runs `clear_target(&run.key)` with `drop_queue: false`.
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::CancelTurn {
+                expected_turn_id: Some("t1".into()),
+                respond_to: cancel_tx,
+            })
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), cancel_rx)
+                .await
+                .expect("cancel_turn timeout")
+                .unwrap(),
+            tools::HostCancelOutcome::Confirmed
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), res1_rx)
+                .await
+                .expect("t1 cancel outcome timeout")
+                .unwrap(),
+            TurnOutcome::Cancelled
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), res_steer_rx)
+                .await
+                .expect("steer outcome timeout")
+                .unwrap(),
+            TurnOutcome::Cancelled,
+            "clear_target must cancel uninjected StrictSteer payload"
+        );
+
+        // Give the actor loop a brief window to confirm no follow-up turn was automatically started.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            probe.submits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "dropped StrictSteer must not automatically start a new turn"
+        );
+
+        // Start a subsequent Turn 2 and confirm the dropped StrictSteer never spills into Turn 2.
+        let (acc2_tx, acc2_rx) = oneshot::channel();
+        let (res2_tx, res2_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SubmitSubagentUserPrompt {
+                prompt_id: "t2".into(),
+                text: "clean turn 2".into(),
+                image_spans: vec![],
+                skill: None,
+                expected_running_turn_id: None,
+                steer_only: false,
+                execution_permit: None,
+                accept: acc2_tx,
+                respond_to: res2_tx,
+            })
+            .unwrap();
+        assert_eq!(acc2_rx.await.unwrap().as_deref(), Ok("t2"));
+        let t2_outcome = tokio::time::timeout(std::time::Duration::from_secs(5), res2_rx)
+            .await
+            .expect("t2 outcome timeout")
+            .unwrap();
+        assert!(matches!(t2_outcome, TurnOutcome::Completed { .. }));
+
+        let items = chat.items().await.unwrap();
+        assert!(
+            !items.iter().any(|item| matches!(
+                item,
+                protocol::ConversationItem::User(u) if u.content.contains("MUST_DROP_ON_EARLY_END")
+            )),
+            "dropped StrictSteer must never spill into Turn 2 history: {items:?}"
+        );
+        let requests = probe.requests.lock().unwrap();
+        let spilled_in_requests = requests.iter().any(|req| {
+            req.items.iter().any(|item| {
+                matches!(
+                    item,
+                    protocol::ConversationItem::User(u) if u.content.contains("MUST_DROP_ON_EARLY_END")
+                )
+            })
+        });
+        assert!(
+            !spilled_in_requests,
+            "dropped StrictSteer must never spill into Turn 2 model requests"
+        );
+
+        let _ = cmd_tx.send(SessionCommand::Shutdown);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), actor_task).await;
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), chat.shutdown_history()).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), drain_task).await;
+        assert!(
+            !emitted_queued_steer.load(std::sync::atomic::Ordering::SeqCst),
+            "StrictSteer must never emit PromptQueued"
+        );
     }
 }

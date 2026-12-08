@@ -6385,11 +6385,7 @@ impl AgentTreeManager {
                 root_session_id,
                 target_session_id,
             )?;
-            let cwd = node
-                .creation_config
-                .as_ref()
-                .map(|cfg| cfg.cwd.clone())
-                .unwrap_or_else(|| self.shared.root_ref.session_path().to_path_buf());
+            let cwd = node.creation_config.as_ref().map(|cfg| cfg.cwd.clone());
             let child_path = node.session_path.as_ref().map(PathBuf::from);
             let accepts_images = node
                 .creation_config
@@ -6406,7 +6402,7 @@ impl AgentTreeManager {
             &text,
             &mut image_spans,
             accepts_images,
-            &target_cwd,
+            target_cwd.as_deref(),
             child_session_path.as_deref(),
             self.shared.root_ref.session_path(),
         ) {
@@ -6532,7 +6528,7 @@ impl AgentTreeManager {
                 .get(target_session_id)
                 .map(|rt| rt.runtime_gen)
         };
-        let (mut pin, mut runtime_gen) = self
+        let (initial_pin, mut runtime_gen) = self
             .ensure_resident_and_pinned(
                 None,
                 target_session_id,
@@ -6542,6 +6538,7 @@ impl AgentTreeManager {
                 &barrier_cancel,
             )
             .await?;
+        let mut pin = Some(initial_pin);
         let mut reloaded = before_gen.is_none() || before_gen != Some(runtime_gen);
         let display_source = skill
             .as_ref()
@@ -6572,12 +6569,20 @@ impl AgentTreeManager {
                     root_session_id,
                     target_session_id,
                 )?;
-                let live_gen = state
+                let live_turn = state
                     .runtimes_by_session
                     .get(target_session_id)
                     .filter(|rt| !rt.stopping && rt.runtime_gen == runtime_gen)
-                    .map(|rt| (rt.runtime_gen, rt.active_turn_id.clone()));
-                match live_gen {
+                    .and_then(|rt| {
+                        if pin.is_none() {
+                            pin = rt.try_pin_residency();
+                            pin.as_ref()
+                                .map(|_| (rt.runtime_gen, rt.active_turn_id.clone()))
+                        } else {
+                            Some((rt.runtime_gen, rt.active_turn_id.clone()))
+                        }
+                    });
+                match live_turn {
                     None => StepPlan::Reload,
                     Some((_, Some(running_turn_id))) => {
                         let session_ref = {
@@ -6592,6 +6597,7 @@ impl AgentTreeManager {
                                 .map(|live| live.session_ref.clone())
                         };
                         let Some(session_ref) = session_ref else {
+                            drop(pin.take());
                             return Err(SubagentError::Runtime("session actor closed".into()));
                         };
                         StepPlan::Steer {
@@ -6612,6 +6618,7 @@ impl AgentTreeManager {
                                 .map(|live| live.session_ref.clone())
                         };
                         let Some(session_ref) = session_ref else {
+                            drop(pin.take());
                             return Err(SubagentError::Runtime("session actor closed".into()));
                         };
                         let exec_permit = Arc::new(state.acquire_execution_permit()?);
@@ -6642,6 +6649,7 @@ impl AgentTreeManager {
                                     node.task_line = prev_task_line;
                                 }
                             }
+                            drop(pin.take());
                             return Err(err);
                         }
                         StepPlan::StartIdle {
@@ -6657,7 +6665,7 @@ impl AgentTreeManager {
 
             match plan {
                 StepPlan::Reload => {
-                    drop(pin);
+                    drop(pin.take());
                     let (new_pin, new_gen) = self
                         .ensure_resident_and_pinned(
                             None,
@@ -6668,7 +6676,7 @@ impl AgentTreeManager {
                             &barrier_cancel,
                         )
                         .await?;
-                    pin = new_pin;
+                    pin = Some(new_pin);
                     runtime_gen = new_gen;
                     reloaded = true;
                 }
@@ -6693,8 +6701,12 @@ impl AgentTreeManager {
                         })
                         .is_err()
                     {
+                        drop(pin.take());
                         return Err(SubagentError::Runtime("session actor closed".into()));
                     }
+                    // Release residency pin immediately after dispatch so waiting on accept_rx
+                    // or turn_settled cannot deadlock with concurrent terminate_agent.
+                    drop(pin.take());
                     let accept_res = tokio::select! {
                         biased;
                         _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
@@ -6703,7 +6715,6 @@ impl AgentTreeManager {
                     };
                     match accept_res {
                         Ok(Ok(Ok(turn_id))) => {
-                            drop(pin);
                             return Ok(SubagentUserSubmitOutcome::SteeredTurn { turn_id });
                         }
                         Ok(Ok(Err(err)))
@@ -6799,23 +6810,24 @@ impl AgentTreeManager {
                             );
                         }
                         drop(exec_permit);
-                        drop(pin);
+                        drop(pin.take());
                         return Err(SubagentError::Runtime("session actor closed".into()));
                     }
+                    // Release residency pin immediately after dispatch so waiting on accept_rx
+                    // cannot deadlock with concurrent terminate_agent.
+                    drop(pin.take());
                     let accept_res = tokio::select! {
                         biased;
                         _ = barrier_cancel.cancelled() => {
                             let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                             state.rollback_unstarted_turn(target_session_id, runtime_gen, &turn_id, prev_status, prev_task_line);
                             drop(exec_permit);
-                            drop(pin);
                             return Err(SubagentError::ShuttingDown);
                         }
                         _ = self.shared.shutdown_cancel.cancelled() => {
                             let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                             state.rollback_unstarted_turn(target_session_id, runtime_gen, &turn_id, prev_status, prev_task_line);
                             drop(exec_permit);
-                            drop(pin);
                             return Err(SubagentError::ShuttingDown);
                         }
                         res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, accept_rx) => res,
@@ -6824,7 +6836,6 @@ impl AgentTreeManager {
                         Ok(Ok(Ok(accepted_turn_id))) => {
                             emit_subagent_updated(&self.shared, target_session_id);
                             drop(exec_permit);
-                            drop(pin);
                             return Ok(if reloaded {
                                 SubagentUserSubmitOutcome::ReloadedAndStarted {
                                     session_id: target_session_id.to_string(),
@@ -6850,7 +6861,6 @@ impl AgentTreeManager {
                             }
                             emit_subagent_updated(&self.shared, target_session_id);
                             drop(exec_permit);
-                            drop(pin);
                             if err == "content budget exceeded"
                                 || err == "image attachment state invalid"
                             {
@@ -6872,7 +6882,6 @@ impl AgentTreeManager {
                             }
                             emit_subagent_updated(&self.shared, target_session_id);
                             drop(exec_permit);
-                            drop(pin);
                             return Err(SubagentError::Runtime(if accept_res.is_err() {
                                 "timed out waiting for subagent user prompt acceptance".into()
                             } else {
@@ -10724,7 +10733,7 @@ fn validate_and_normalize_user_images(
     text: &str,
     image_spans: &mut [ImageSpan],
     accepts_images: bool,
-    target_cwd: &Path,
+    target_cwd: Option<&Path>,
     child_session_path: Option<&Path>,
     root_session_path: &Path,
 ) -> Result<(), String> {
@@ -10738,6 +10747,9 @@ fn validate_and_normalize_user_images(
     if !accepts_images {
         return Err("target agent model does not accept images".into());
     }
+    let Some(target_cwd) = target_cwd else {
+        return Err("target working directory unavailable".into());
+    };
     let canon_cwd = std::fs::canonicalize(target_cwd)
         .map_err(|err| format!("target working directory unavailable: {err}"))?;
     let mut allowed_roots = vec![canon_cwd];
