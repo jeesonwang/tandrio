@@ -678,7 +678,7 @@ impl SessionRuntime {
                     server,
                 );
             }
-            ParsedInput::Slash(SlashCommand::Agents) => {
+            ParsedInput::Slash(SlashCommand::Subagents | SlashCommand::Agents) => {
                 let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Agents));
             }
             ParsedInput::Slash(SlashCommand::SkillsList) => {

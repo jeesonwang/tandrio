@@ -1380,3 +1380,164 @@ async fn v1_compact_cancel_returns_stop_reason_cancelled() {
         "{cancelled}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_subagents_lists_instances_and_agents_summarizes_roles() {
+    let home = tempfile::tempdir().expect("home");
+    let root = home.path().to_path_buf();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let started_factory = Arc::clone(&started);
+    let release_factory = Arc::clone(&release);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let factory: Arc<dyn acp::SessionFactory> = Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout { root })
+            .with_subagents()
+            .with_sampler_factory(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return sampler::scripted_handle(vec![ScriptedResponse::Gated {
+                        started: Arc::clone(&started_factory),
+                        release: Arc::clone(&release_factory),
+                        events: vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::assistant("root done", vec![]),
+                        }],
+                    }])
+                    .0;
+                }
+                sampler::scripted_handle(vec![ScriptedResponse::Events(vec![
+                    SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant("child done", vec![]),
+                    },
+                ])])
+                .0
+            }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(json!({"subagents": {}}));
+    let init = rig.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let role_dir = rig.cwd().join(".tandrio/agents");
+    std::fs::create_dir_all(&role_dir).unwrap();
+    std::fs::write(
+        role_dir.join("custom_analyst.md"),
+        "---\nname: custom_analyst\ndescription: Inspect project metrics\n---\nAnalyze metrics.\n",
+    )
+    .unwrap();
+
+    let opened = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await;
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{opened}"))
+        .to_string();
+    let available: Vec<_> = opened["result"]["availableCommands"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{opened}"))
+        .iter()
+        .filter_map(|command| command["name"].as_str())
+        .collect();
+    assert!(
+        available.contains(&"subagents") && available.contains(&"agents"),
+        "availableCommands must expose both subagents and agents: {opened}"
+    );
+
+    let empty_subagents = rig
+        .call("session/prompt", prompt(&session, "/subagents"))
+        .await;
+    assert!(empty_subagents.get("error").is_none(), "{empty_subagents}");
+    let empty_text = wait_text(&mut rig, "no subagents").await;
+    wait_idle_after_user(&mut rig, &session, "/subagents").await;
+    assert!(
+        message_text(&empty_text).contains("no subagents"),
+        "{empty_text}"
+    );
+
+    rig.begin_call_id("root-turn", "session/prompt", prompt(&session, "root task"))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("root turn did not reach sampler");
+
+    let cell = rig
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .expect("session cell");
+    let control = cell.handle().subagent_control().expect("subagent control");
+    let spawned = control
+        .spawn_agent(
+            "worker_one",
+            "summarize status".into(),
+            None,
+            Some(tools::ForkTurns::None),
+            None,
+            None,
+            None,
+            "call-subagents-test",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("spawn_agent");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snaps = control.snapshots().await.expect("snapshots");
+            if snaps.iter().any(|s| {
+                s.canonical_path == spawned.task_name && s.status == tools::AgentStatus::Completed
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("spawned child should complete");
+
+    release.notify_one();
+    let root_resp = rig.wait_id("root-turn").await;
+    assert!(root_resp.get("error").is_none(), "{root_resp}");
+    wait_idle_after_user(&mut rig, &session, "root task").await;
+
+    let list_subagents = rig
+        .call("session/prompt", prompt(&session, "/subagents"))
+        .await;
+    assert!(list_subagents.get("error").is_none(), "{list_subagents}");
+    let listed_text = wait_text(&mut rig, &spawned.task_name).await;
+    wait_idle_after_user(&mut rig, &session, "/subagents").await;
+    let listed = message_text(&listed_text);
+    assert!(listed.contains(&spawned.task_name), "{listed}");
+    assert!(listed.contains("Completed"), "{listed}");
+
+    let agents_reply = rig
+        .call("session/prompt", prompt(&session, "/agents"))
+        .await;
+    assert!(agents_reply.get("error").is_none(), "{agents_reply}");
+    let roles_msg = wait_text(&mut rig, "custom_analyst").await;
+    wait_idle_after_user(&mut rig, &session, "/agents").await;
+    let roles_summary = message_text(&roles_msg);
+    assert!(roles_summary.contains("custom_analyst"), "{roles_summary}");
+    assert!(roles_summary.contains("project"), "{roles_summary}");
+    assert!(
+        roles_summary.contains(".tandrio/agents/custom_analyst.md"),
+        "{roles_summary}"
+    );
+    assert!(
+        roles_summary.contains("Inspect project metrics"),
+        "{roles_summary}"
+    );
+    assert!(roles_summary.contains("default"), "{roles_summary}");
+    assert!(roles_summary.contains("built-in"), "{roles_summary}");
+    cell.handle().shutdown_subagents().await.unwrap();
+}

@@ -150,8 +150,14 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: "",
     },
     SlashEntry {
-        command: "/agents",
+        command: "/subagents",
         help: "List subagents",
+        tab: "/subagents ",
+        ghost: "",
+    },
+    SlashEntry {
+        command: "/agents",
+        help: "Browse agent roles",
         tab: "/agents ",
         ghost: "",
     },
@@ -290,24 +296,44 @@ pub fn slash_matches(buffer: &str) -> Vec<&'static SlashEntry> {
     ranked.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
-pub fn slash_matches_with(buffer: &str, skills: &[SkillSlashEntry]) -> Vec<SlashEntryView> {
-    if !is_slash_prefix(buffer) {
+fn is_builtin_allowed_in_scope(command: &str, subagent_active: bool) -> bool {
+    if !subagent_active {
+        return true;
+    }
+    matches!(
+        crate::input::parse_input(command),
+        crate::input::ParsedInput::Slash(ref cmd)
+            if crate::input::is_subagent_allowed_command(cmd)
+    )
+}
+
+pub fn slash_matches_for_scope(
+    query: &str,
+    skills: &[SkillSlashEntry],
+    subagent_active: bool,
+) -> Vec<SlashEntryView> {
+    if !is_slash_prefix(query) {
         return Vec::new();
     }
     let mut ranked: Vec<(u8, u8, usize, SlashEntryView)> = slash_commands()
         .iter()
         .enumerate()
+        .filter(|(_, entry)| is_builtin_allowed_in_scope(entry.command, subagent_active))
         .filter_map(|(index, entry)| {
-            slash_match_rank(buffer, entry.command)
+            slash_match_rank(query, entry.command)
                 .map(|rank| (0, rank, index, SlashEntryView::from_static(entry)))
         })
         .collect();
     ranked.extend(skills.iter().enumerate().filter_map(|(index, entry)| {
-        slash_match_rank(buffer, &entry.command)
+        slash_match_rank(query, &entry.command)
             .map(|rank| (1, rank, index, SlashEntryView::from_skill(entry)))
     }));
     ranked.sort_by_key(|(group, rank, index, _)| (*group, *rank, *index));
     ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
+}
+
+pub fn slash_matches_with(buffer: &str, skills: &[SkillSlashEntry]) -> Vec<SlashEntryView> {
+    slash_matches_for_scope(buffer, skills, false)
 }
 
 #[cfg(test)]
@@ -463,7 +489,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 24);
+        assert_eq!(slash_matches("/").len(), 25);
     }
 
     #[test]
@@ -513,7 +539,7 @@ mod tests {
                 && tasks < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 24);
+        assert_eq!(names.len(), 25);
     }
 
     #[test]
@@ -533,7 +559,13 @@ mod tests {
         let names: Vec<_> = slash_matches("/ae").iter().map(|e| e.command).collect();
         assert_eq!(
             names,
-            vec!["/always-approve", "/accept-edits", "/agents", "/rename"]
+            vec![
+                "/always-approve",
+                "/accept-edits",
+                "/subagents",
+                "/agents",
+                "/rename"
+            ]
         );
         assert!(
             slash_matches("/skip").is_empty(),
@@ -707,7 +739,8 @@ mod tests {
                     "/reload ",
                     ""
                 ),
-                ("/agents", "List subagents", "/agents ", ""),
+                ("/subagents", "List subagents", "/subagents ", ""),
+                ("/agents", "Browse agent roles", "/agents ", ""),
                 ("/copy", "Copy an assistant reply", "/copy ", " [last]"),
                 (
                     "/status",
@@ -1033,5 +1066,51 @@ mod tests {
             slash_argument_ghost("/fork ", "/fork ".len()),
             "[--worktree | --no-worktree] [title]"
         );
+    }
+
+    #[test]
+    fn slash_matches_for_subagent_hides_root_only_commands() {
+        let skills = vec![SkillSlashEntry {
+            command: "/review".into(),
+            help: "Review the diff.".into(),
+            tab: "/review ".into(),
+        }];
+        let entries = slash_matches_for_scope("/", &skills, true);
+        let find_help = |cmd: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.command == cmd)
+                .map(|entry| entry.help.as_str())
+        };
+        assert_eq!(find_help("/subagents"), Some("List subagents"));
+        assert_eq!(find_help("/agents"), Some("Browse agent roles"));
+        for required in [
+            "/subagents",
+            "/agents",
+            "/copy",
+            "/help",
+            "/tasks",
+            "/mcps",
+            "/skills",
+            "/review",
+        ] {
+            assert!(
+                entries.iter().any(|entry| entry.command == required),
+                "subagent slash completion must include {required}: {entries:?}"
+            );
+        }
+        for forbidden in [
+            "/queue",
+            "/steer",
+            "/compact",
+            "/new",
+            "/rewind",
+            "/always-approve",
+        ] {
+            assert!(
+                !entries.iter().any(|entry| entry.command == forbidden),
+                "subagent slash completion must hide {forbidden}: {entries:?}"
+            );
+        }
     }
 }

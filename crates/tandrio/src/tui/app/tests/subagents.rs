@@ -898,6 +898,17 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
 #[test]
 fn subagent_view_agents_command_is_read_only() {
     assert!(matches!(
+        parse_input("/subagents"),
+        ParsedInput::Slash(SlashCommand::Subagents)
+    ));
+    match parse_input("/subagents close") {
+        ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
+            assert_eq!(command, "/subagents");
+            assert_eq!(usage, "/subagents");
+        }
+        other => panic!("close became a command: {other:?}"),
+    }
+    assert!(matches!(
         parse_input("/agents"),
         ParsedInput::Slash(SlashCommand::Agents)
     ));
@@ -908,12 +919,18 @@ fn subagent_view_agents_command_is_read_only() {
         }
         other => panic!("close became a command: {other:?}"),
     }
-    let entry = crate::tui::slash_commands()
+    let subagents_entry = crate::tui::slash_commands()
+        .iter()
+        .find(|entry| entry.command == "/subagents")
+        .expect("/subagents");
+    assert_eq!(subagents_entry.help, "List subagents");
+    assert!(!subagents_entry.help.to_lowercase().contains("close"));
+    let agents_entry = crate::tui::slash_commands()
         .iter()
         .find(|entry| entry.command == "/agents")
         .expect("/agents");
-    assert_eq!(entry.help, "List subagents");
-    assert!(!entry.help.to_lowercase().contains("close"));
+    assert_eq!(agents_entry.help, "Browse agent roles");
+    assert!(!agents_entry.help.to_lowercase().contains("close"));
 }
 
 #[test]

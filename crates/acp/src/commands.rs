@@ -228,7 +228,8 @@ impl CommandExecutor {
                     .into(),
             )),
             SlashCommand::Settings => Ok(done(settings_text(cell).await?)),
-            SlashCommand::Agents => Ok(done(agents_text(cell).await)),
+            SlashCommand::Subagents => Ok(done(subagents_text(cell).await)),
+            SlashCommand::Agents => Ok(done(roles_text(cell))),
             SlashCommand::Tasks => Ok(done(tasks_text(cell).await)),
             SlashCommand::InvalidUsage { command, usage } => {
                 Ok(done(format!("invalid usage for {command}; usage: {usage}")))
@@ -718,7 +719,7 @@ async fn settings_text(cell: &SessionCell) -> AcpResult<String> {
     ))
 }
 
-async fn agents_text(cell: &SessionCell) -> String {
+async fn subagents_text(cell: &SessionCell) -> String {
     match cell.handle().agent_snapshots().await {
         Ok(agents) => {
             let children: Vec<_> = agents
@@ -742,6 +743,45 @@ async fn agents_text(cell: &SessionCell) -> String {
         }
         Err(error) => format!("subagents unavailable: {error}"),
     }
+}
+
+fn role_source_kind_label(kind: agent::RoleSourceKind) -> &'static str {
+    match kind {
+        agent::RoleSourceKind::Project => "project",
+        agent::RoleSourceKind::User => "user",
+        agent::RoleSourceKind::Config => "config",
+        agent::RoleSourceKind::BuiltIn => "built-in",
+        agent::RoleSourceKind::Other => "other",
+    }
+}
+
+fn roles_text(cell: &SessionCell) -> String {
+    let catalog_lock = cell.handle().role_catalog();
+    let catalog = catalog_lock.read().unwrap_or_else(|p| p.into_inner());
+    let mut roles = catalog.roles();
+    roles.sort_by(|a, b| a.name.cmp(&b.name));
+    if roles.is_empty() {
+        return "no agent roles".into();
+    }
+    roles
+        .into_iter()
+        .map(|role| {
+            let (kind, location) = match catalog.source(&role.name) {
+                Some(source) => (
+                    role_source_kind_label(source.kind),
+                    source.location.as_str(),
+                ),
+                None => ("other", "unknown"),
+            };
+            let desc = role.description.trim();
+            if desc.is_empty() {
+                format!("{} [{kind}: {location}]", role.name)
+            } else {
+                format!("{} [{kind}: {location}] — {desc}", role.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 async fn tasks_text(cell: &SessionCell) -> String {
