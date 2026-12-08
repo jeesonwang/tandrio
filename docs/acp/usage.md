@@ -1,8 +1,8 @@
-# 用 nanobuild 作为 ACP agent
+# 用 tandrio 作为 ACP agent
 
-`nanobuild --acp` 在 stdio 上提供 ACP agent。stdout 只写 ACP 消息，诊断写 stderr。它不启动 TUI，也不读取 `-p` 的合并提示。
+`tandrio --acp` 在 stdio 上提供 ACP agent。stdout 只写 ACP 消息，诊断写 stderr。它不启动 TUI，也不读取 `-p` 的合并提示。
 
-协议版本和包版本不是一回事。`initialize` 里的 `agentInfo` 是 nanobuild `0.1.0`。客户端请求协议版本 1 时保持 v1；只有明确请求版本 2 时才进入 v2。不支持的版本按协商结果返回，不会把 v1 客户端自动送进 draft。
+协议版本和包版本不是一回事。`initialize` 里的 `agentInfo` 是 tandrio `0.1.0`。客户端请求协议版本 1 时保持 v1；只有明确请求版本 2 时才进入 v2。不支持的版本按协商结果返回，不会把 v1 客户端自动送进 draft。
 
 ## Zed
 
@@ -11,27 +11,27 @@
 ```json
 {
   "agent_servers": {
-    "Nanobuild": {
+    "Tandrio": {
       "type": "custom",
-      "command": "nanobuild",
-      "args": ["--acp", "--acp-state-dir", "/absolute/path/to/nanobuild-state"]
+      "command": "tandrio",
+      "args": ["--acp", "--acp-state-dir", "/absolute/path/to/tandrio-state"]
     }
   }
 }
 ```
 
-`nanobuild` 必须在 `PATH` 上，或者把 `command` 写成二进制的绝对路径。然后用 Agent 面板的 `+` 打开 Nanobuild 线程。
+`tandrio` 必须在 `PATH` 上，或者把 `command` 写成二进制的绝对路径。然后用 Agent 面板的 `+` 打开 Tandrio 线程。
 
-`--acp` 不能和 `-p`、位置提示、`--resume`、`--acp-login` 一起用。`--acp-state-dir` 只属于 `--acp`。没写这个目录时，会话和配置仍放在当前用户的 `~/.nanobuild`。
+`--acp` 不能和 `-p`、位置提示、`--resume`、`--acp-login` 一起用。`--acp-state-dir` 只属于 `--acp`。没写这个目录时，会话和配置仍放在当前用户的 `~/.tandrio`。
 
 状态目录就是存储根，和目录、租约用的是同一份：
 
 ```text
-$STATE/.nanobuild/config.toml
-$STATE/.nanobuild/sessions/<workspace-hash>/<session-id>.jsonl
+$STATE/.tandrio/config.toml
+$STATE/.tandrio/sessions/<workspace-hash>/<session-id>.jsonl
 ```
 
-模型、供应商和 API key 仍走原来的优先级：CLI > `NANOBUILD_*` > 这份 `config.toml` > 默认值。key 不是 CLI 参数。`auth_scheme = "none"` 的本地端点可以不写 key。
+模型、供应商和 API key 仍走原来的优先级：CLI > `TANDRIO_*` > 这份 `config.toml` > 默认值。key 不是 CLI 参数。`auth_scheme = "none"` 的本地端点可以不写 key。
 
 `--model`、`--base-url`、`--api`、`--accept-edits`、`--bypass` 和 `--max-turns` 是会话默认值。`--accept-edits` 自动允许写文件和替换，bash 仍要确认。`--bypass` 跳过普通确认，硬拒绝和写边界仍然有效。
 
@@ -73,12 +73,12 @@ namespace = "native"
 # writable_roots = ["/absolute/extra"]
 
 [acp.helper]
-program = "nanobuild-acp-helper"
+program = "tandrio-acp-helper"
 # args = []
 # shared_root = "/absolute/helper-root"
 ```
 
-`native` 和 `local` 使用共享本机文件系统。其他命名空间需要部署者配置私有工作区服务和可信根；服务必须在目标工作区所在的命名空间中运行。下面的 launcher 是部署者提供的程序，它负责进入该命名空间并启动 `nanobuild-acp-workspace`，参数不会从会话请求或客户端 `_meta` 取得：
+`native` 和 `local` 使用共享本机文件系统。其他命名空间需要部署者配置私有工作区服务和可信根；服务必须在目标工作区所在的命名空间中运行。下面的 launcher 是部署者提供的程序，它负责进入该命名空间并启动 `tandrio-acp-workspace`，参数不会从会话请求或客户端 `_meta` 取得：
 
 ```toml
 [acp]
@@ -110,7 +110,7 @@ program = "/absolute/path/to/helper-launcher"
 helper 是私有 shell 状态通道，不是模型工具。先构建：
 
 ```bash
-cargo build -p nanobuild --bin nanobuild-acp-helper --bin nanobuild-acp-workspace
+cargo build -p tandrio --bin tandrio-acp-helper --bin tandrio-acp-workspace
 ```
 
 `program` 可以是绝对路径，也可以相对 `config.toml` 所在目录。配了 `shared_root` 时，同一台机器上的终端状态放在那个目录；它不能落在工作区里面。没有 helper 时，共享本机文件系统仍用工作区私有终端根。只有终端、没有 helper 的远端没有私有 cwd / exports，也不要把它说成有分流日志。细节见 [helper.md](helper.md)。
