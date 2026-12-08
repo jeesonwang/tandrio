@@ -21,10 +21,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::TaskTracker;
 use tools::{
-    task_dir_for, AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentPath,
-    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
-    KillOutcome, PathError, SessionPolicy, SubagentError, TaskLogConfig, TaskLogPage, TaskLogStore,
-    TaskPhase, TaskRecordSnapshot, TreeCleanupReport, WaitBounds, MAX_DISPLAY_BYTES,
+    cap_list_agent_message_tail, task_dir_for, AgentControl, AgentInterruptResult, AgentListResult,
+    AgentMessageMode, AgentPath, AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus,
+    AgentWaitResult, ForkTurns, KillOutcome, PathError, SessionPolicy, SubagentError,
+    TaskLogConfig, TaskLogPage, TaskLogStore, TaskPhase, TaskRecordSnapshot, TreeCleanupReport,
+    WaitBounds, LIST_AGENTS_MAX_RESPONSE_BYTES,
 };
 
 use super::boot::SubagentBoot;
@@ -624,9 +625,17 @@ impl Default for AgentTreeManagerConfig {
 }
 
 #[derive(Default)]
+struct EndedTurnCapture {
+    partial: String,
+    last_assistant_text: Option<String>,
+}
+
+#[derive(Default)]
 struct EventTurnState {
     stream_partial: String,
-    ended_turns: HashMap<String, String>,
+    current_assistant_segment: String,
+    last_assistant_text: Option<String>,
+    ended_turns: HashMap<String, EndedTurnCapture>,
     stream_closed: bool,
 }
 
@@ -2163,8 +2172,11 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                     .nodes_by_session
                     .get_mut(&session_id)
                     .map(|node| {
+                        let (full_msg, full_trunc) = root_full_message_from_outcome(outcome);
                         node.status = root_status;
                         node.last_turn_id = Some(finished_turn_id.to_string());
+                        node.last_turn_full_message = full_msg;
+                        node.last_turn_full_truncated = full_trunc;
                         node.inbox.has_any_pending()
                     })
                     .unwrap_or(false);
@@ -2236,6 +2248,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             None
         };
 
+        let resolved_full = resolved_full_from_outcome(outcome);
         let (next, stopping_or_closed, claimed_record, should_emit_claim) = {
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(entry) = state.pending_initial_turns.get_mut(&session_id) {
@@ -2249,6 +2262,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                 finished_turn_id,
                 outcome,
                 resolved_terminal,
+                resolved_full,
                 allow_chain,
             );
             let mut should_emit_claim = false;
@@ -2296,7 +2310,10 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         let turn_id = finished_turn_id.to_string();
         let outcome_owned = outcome.clone();
         shared.terminal_tasks.spawn(async move {
-            if matches!(outcome_owned, TurnOutcome::Cancelled) {
+            if !matches!(
+                outcome_owned,
+                TurnOutcome::Completed { .. } | TurnOutcome::Empty
+            ) {
                 let deadline = tokio::time::Instant::now() + CANCELLED_EVENT_FLUSH_WAIT;
                 loop {
                     let notified = event_done.notified();
@@ -2314,14 +2331,19 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                     }
                 }
             }
-            let partial = {
+            let (partial, streamed_last_assistant_text) = {
                 let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
-                st.ended_turns
-                    .remove(&turn_id)
-                    .unwrap_or_else(|| st.stream_partial.clone())
+                match st.ended_turns.remove(&turn_id) {
+                    Some(capture) => (capture.partial, capture.last_assistant_text),
+                    None => (st.stream_partial.clone(), st.last_assistant_text.clone()),
+                }
             };
             let (turn_status, raw_body) =
                 turn_status_and_body_from_outcome(&outcome_owned, &partial, stopping_or_closed);
+            let last_assistant_message = last_assistant_message_from_outcome(
+                &outcome_owned,
+                streamed_last_assistant_text.as_deref(),
+            );
             route_turn_terminal_shared(
                 &shared_term,
                 &sid,
@@ -2330,6 +2352,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                 turn_status,
                 raw_body,
                 false,
+                last_assistant_message,
             )
             .await;
         });
@@ -2438,6 +2461,8 @@ impl AgentTreeManager {
                 let root_id = state.root_session_id().to_string();
                 if let Some(node) = state.nodes_by_session.get_mut(&root_id) {
                     node.status = AgentStatus::Running;
+                    node.last_turn_full_message = None;
+                    node.last_turn_full_truncated = false;
                 }
                 if let Some(rt) = state.runtimes_by_session.get_mut(&root_id) {
                     rt.active_turn_id = Some(prompt_id.to_string());
@@ -6142,9 +6167,9 @@ impl AgentTreeManager {
         let result = AgentListResult { agents };
         let encoded =
             serde_json::to_vec(&result).map_err(|err| SubagentError::Runtime(err.to_string()))?;
-        if encoded.len() > MAX_DISPLAY_BYTES {
+        if encoded.len() > LIST_AGENTS_MAX_RESPONSE_BYTES {
             return Err(SubagentError::ResultTooLarge(
-                "Agent list exceeds 16 KiB; retry with a narrower path_prefix.".to_string(),
+                "Agent list exceeds 64 KiB; retry with a narrower path_prefix.".to_string(),
             ));
         }
         Ok(result)
@@ -6818,6 +6843,7 @@ impl AgentTreeManager {
         status: AgentTurnStatus,
         message: Option<String>,
         truncated: bool,
+        last_assistant_message: Option<String>,
     ) {
         route_turn_terminal_shared(
             &self.shared,
@@ -6827,6 +6853,7 @@ impl AgentTreeManager {
             status,
             message,
             truncated,
+            last_assistant_message,
         )
         .await;
     }
@@ -7298,8 +7325,11 @@ fn update_root_status_on_turn_end(shared: &Arc<SharedTree>, turn_id: &str, outco
         }
     }
     if let Some(node) = state.nodes_by_session.get_mut(&root_id) {
+        let (full_msg, full_trunc) = root_full_message_from_outcome(outcome);
         node.status = root_status;
         node.last_turn_id = Some(turn_id.to_string());
+        node.last_turn_full_message = full_msg;
+        node.last_turn_full_truncated = full_trunc;
     }
 }
 
@@ -8081,6 +8111,7 @@ async fn route_turn_terminal_shared(
     status: AgentTurnStatus,
     message: Option<String>,
     truncated: bool,
+    last_assistant_message: Option<String>,
 ) {
     park_terminal_route_gate(shared).await;
     let raw_text = message.unwrap_or_default();
@@ -8119,6 +8150,7 @@ async fn route_turn_terminal_shared(
             status,
             Some(preview.clone()),
             preview_truncated,
+            last_assistant_message,
         );
         let TerminalDisposition::Deliver {
             parent_session_id,
@@ -8440,11 +8472,13 @@ async fn commit_accepted_spawn_parts(
                     } else {
                         None
                     };
+                    let resolved_full = resolved_full_from_outcome(&outcome);
                     let _ = state.finish_turn_and_claim_next_with_terminal(
                         &ctx.child_session_id,
                         &ctx.turn_id,
                         &outcome,
                         resolved_terminal,
+                        resolved_full,
                         false,
                     );
                     if let Some(node) = state.nodes_by_session.get_mut(&ctx.child_session_id) {
@@ -8499,7 +8533,7 @@ async fn commit_accepted_spawn_parts(
         let tid = ctx.turn_id;
         let gen = ctx.runtime_gen;
         shared.terminal_tasks.spawn(async move {
-            let partial = shared_term
+            let (partial, streamed_last_assistant_text) = shared_term
                 .live_handles
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -8507,15 +8541,31 @@ async fn commit_accepted_spawn_parts(
                 .filter(|live| live.runtime_gen == gen)
                 .map(|live| {
                     let st = live.partial_text.lock().unwrap_or_else(|p| p.into_inner());
-                    st.ended_turns
-                        .get(&tid)
-                        .cloned()
-                        .unwrap_or_else(|| st.stream_partial.clone())
+                    match st.ended_turns.get(&tid) {
+                        Some(capture) => {
+                            (capture.partial.clone(), capture.last_assistant_text.clone())
+                        }
+                        None => (st.stream_partial.clone(), st.last_assistant_text.clone()),
+                    }
                 })
                 .unwrap_or_default();
             let (st, body) =
                 turn_status_and_body_from_outcome(&outcome, &partial, stopping_or_closed);
-            route_turn_terminal_shared(&shared_term, &sid, gen, &tid, st, body, false).await;
+            let last_assistant_message = last_assistant_message_from_outcome(
+                &outcome,
+                streamed_last_assistant_text.as_deref(),
+            );
+            route_turn_terminal_shared(
+                &shared_term,
+                &sid,
+                gen,
+                &tid,
+                st,
+                body,
+                false,
+                last_assistant_message,
+            )
+            .await;
         });
     }
     if let Some(fence_guard) = parts.fence_guard.take() {
@@ -9138,11 +9188,12 @@ async fn handle_child_event(
     }
     match &event {
         SessionEvent::PromptStarted { .. } => {
-            partial_text
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .stream_partial
-                .clear();
+            {
+                let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
+                st.stream_partial.clear();
+                st.current_assistant_segment.clear();
+                st.last_assistant_text = None;
+            }
             let had_prior = {
                 let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(node) = state.nodes_by_session.get_mut(session_id) {
@@ -9171,12 +9222,32 @@ async fn handle_child_event(
             )
             .await
         }
-        SessionEvent::TextDelta { ref text } => {
+        SessionEvent::StreamStarted => {
             partial_text
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .stream_partial
-                .push_str(text);
+                .current_assistant_segment
+                .clear();
+            emit_child_transcript(
+                shared,
+                stop,
+                session_id,
+                event,
+                source.as_ref(),
+                workspace,
+                presentation,
+            )
+            .await
+        }
+        SessionEvent::TextDelta { ref text } => {
+            {
+                let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
+                st.stream_partial.push_str(text);
+                if !text.is_empty() {
+                    st.current_assistant_segment.push_str(text);
+                    st.last_assistant_text = Some(st.current_assistant_segment.clone());
+                }
+            }
             emit_child_transcript(
                 shared,
                 stop,
@@ -9219,33 +9290,40 @@ async fn handle_child_event(
                 prompt_id: prompt_id.clone(),
                 outcome: outcome.clone(),
             };
-            let partial = {
+            let (partial, streamed_last_assistant_text) = {
                 let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
-                std::mem::take(&mut st.stream_partial)
+                st.current_assistant_segment.clear();
+                (
+                    std::mem::take(&mut st.stream_partial),
+                    st.last_assistant_text.take(),
+                )
             };
-            let (stopping_or_closed, has_output_schema) = {
+            let stopping_or_closed = {
                 let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let stopping_or_closed = state.admission_mode() != AdmissionMode::Open
+                state.admission_mode() != AdmissionMode::Open
                     || shared.fence.is_closed()
                     || state
                         .runtimes_by_session
                         .get(session_id)
-                        .is_some_and(|rt| rt.stopping);
-                let has_output_schema = state
-                    .nodes_by_session
-                    .get(session_id)
-                    .and_then(|node| node.creation_config.as_ref())
-                    .is_some_and(|config| config.output.is_some());
-                (stopping_or_closed, has_output_schema)
+                        .is_some_and(|rt| rt.stopping)
             };
-            // Prepared terminal events only carry a display prefix. The actor's
-            // inbox callback routes the full outcome for structured validation.
-            let clipped_structured_output = workspace.is_some()
-                && has_output_schema
-                && matches!(&outcome, TurnOutcome::Completed { final_text } if final_text.len() > MAX_NOTICE_BYTES);
-            if !clipped_structured_output {
+            // Under reliable delivery (workspace.is_some()), TurnEnded clips
+            // Completed final_text to COMPLETION_NOTICE_BYTES (+1 scalar).
+            // Defer terminal routing to on_turn_finished_and_claim_next so the
+            // full unclipped final_text drives schema validation and 32 KiB
+            // tail capture without being preempted by result_delivered = true.
+            let clipped_completed_output = workspace.is_some()
+                && matches!(
+                    &outcome,
+                    TurnOutcome::Completed { final_text } if final_text.len() > MAX_NOTICE_BYTES
+                );
+            if !clipped_completed_output {
                 let (turn_status, raw_body) =
                     turn_status_and_body_from_outcome(&outcome, &partial, stopping_or_closed);
+                let last_assistant_message = last_assistant_message_from_outcome(
+                    &outcome,
+                    streamed_last_assistant_text.as_deref(),
+                );
                 route_turn_terminal_shared(
                     shared,
                     session_id,
@@ -9254,6 +9332,7 @@ async fn handle_child_event(
                     turn_status,
                     raw_body,
                     false,
+                    last_assistant_message,
                 )
                 .await;
             }
@@ -9262,7 +9341,13 @@ async fn handle_child_event(
                 if st.ended_turns.len() >= 128 {
                     st.ended_turns.clear();
                 }
-                st.ended_turns.insert(prompt_id.clone(), partial);
+                st.ended_turns.insert(
+                    prompt_id.clone(),
+                    EndedTurnCapture {
+                        partial,
+                        last_assistant_text: streamed_last_assistant_text,
+                    },
+                );
             }
             event_done.notify_waiters();
             if !emit_child_transcript(
@@ -10005,6 +10090,53 @@ fn resolve_caller_origin(
     }
 }
 
+fn last_assistant_message_from_outcome(
+    outcome: &TurnOutcome,
+    streamed_last_assistant_text: Option<&str>,
+) -> Option<String> {
+    match outcome {
+        TurnOutcome::Completed { final_text } => {
+            (!final_text.is_empty()).then(|| final_text.clone())
+        }
+        TurnOutcome::Empty => None,
+        TurnOutcome::Cancelled
+        | TurnOutcome::Error { .. }
+        | TurnOutcome::MaxTurnsReached { .. }
+        | TurnOutcome::StationarityEnded
+        | TurnOutcome::Steered { .. }
+        | TurnOutcome::PermissionDenied
+        | TurnOutcome::WaitingUser { .. }
+        | TurnOutcome::RejectedInteraction { .. } => streamed_last_assistant_text
+            .filter(|text| !text.is_empty())
+            .map(str::to_string),
+    }
+}
+
+fn resolved_full_from_outcome(outcome: &TurnOutcome) -> Option<(Option<String>, bool)> {
+    match outcome {
+        TurnOutcome::Completed { final_text } => {
+            if final_text.is_empty() {
+                Some((None, false))
+            } else {
+                let (capped, truncated) = cap_list_agent_message_tail(final_text);
+                Some((Some(capped), truncated))
+            }
+        }
+        TurnOutcome::Empty => Some((None, false)),
+        _ => None,
+    }
+}
+
+fn root_full_message_from_outcome(outcome: &TurnOutcome) -> (Option<String>, bool) {
+    match outcome {
+        TurnOutcome::Completed { final_text } if !final_text.is_empty() => {
+            let (capped, truncated) = cap_list_agent_message_tail(final_text);
+            (Some(capped), truncated)
+        }
+        _ => (None, false),
+    }
+}
+
 fn turn_status_and_body_from_outcome(
     outcome: &TurnOutcome,
     partial: &str,
@@ -10118,6 +10250,8 @@ fn node_to_record(node: &mut TreeNode, resident: bool) -> Result<AgentRecord, Su
         last_used_seq: node.last_used_seq,
         persist_seq: node.persist_seq,
         uninitialized_tombstone: node.uninitialized_tombstone,
+        last_turn_full_message: node.last_turn_full_message.clone(),
+        last_turn_full_truncated: node.last_turn_full_truncated,
     })
 }
 
@@ -10151,6 +10285,8 @@ fn node_to_record_readonly(node: &TreeNode, resident: bool) -> Result<AgentRecor
         last_used_seq: node.last_used_seq,
         persist_seq: node.persist_seq,
         uninitialized_tombstone: node.uninitialized_tombstone,
+        last_turn_full_message: node.last_turn_full_message.clone(),
+        last_turn_full_truncated: node.last_turn_full_truncated,
     })
 }
 

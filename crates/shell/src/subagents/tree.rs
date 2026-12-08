@@ -64,6 +64,8 @@ pub struct TreeNode {
     pub last_turn_id: Option<String>,
     pub last_turn_message: Option<String>,
     pub last_turn_truncated: bool,
+    pub last_turn_full_message: Option<String>,
+    pub last_turn_full_truncated: bool,
     pub created_at: String,
     pub updated_at: String,
     pub last_used_seq: u64,
@@ -104,6 +106,8 @@ impl TreeNode {
             last_turn_id: None,
             last_turn_message: None,
             last_turn_truncated: false,
+            last_turn_full_message: None,
+            last_turn_full_truncated: false,
             created_at: String::new(),
             updated_at: String::new(),
             last_used_seq: 0,
@@ -152,6 +156,8 @@ impl TreeNode {
             last_turn_id: None,
             last_turn_message: None,
             last_turn_truncated: false,
+            last_turn_full_message: None,
+            last_turn_full_truncated: false,
             created_at: String::new(),
             updated_at: String::new(),
             last_used_seq: 0,
@@ -191,6 +197,8 @@ impl TreeNode {
             last_turn_id: record.last_turn_id.clone(),
             last_turn_message: record.snapshot.message.clone(),
             last_turn_truncated: record.snapshot.result_truncated,
+            last_turn_full_message: record.last_turn_full_message.clone(),
+            last_turn_full_truncated: record.last_turn_full_truncated,
             created_at: record.created_at.clone(),
             updated_at: record.updated_at.clone(),
             last_used_seq: record.last_used_seq,
@@ -1448,9 +1456,30 @@ impl TreeState {
                     continue;
                 }
             }
+            let (last_turn_id, last_message, truncated) = match node.status {
+                AgentStatus::PendingInit | AgentStatus::Running => (None, None, None),
+                AgentStatus::Completed
+                | AgentStatus::Errored
+                | AgentStatus::Interrupted
+                | AgentStatus::Shutdown => match node.last_turn_id.as_ref() {
+                    Some(turn_id) => {
+                        let full_msg = node
+                            .last_turn_full_message
+                            .as_ref()
+                            .filter(|msg| !msg.is_empty())
+                            .cloned();
+                        let truncated = full_msg.as_ref().map(|_| node.last_turn_full_truncated);
+                        (Some(turn_id.clone()), full_msg, truncated)
+                    }
+                    None => (None, None, None),
+                },
+            };
             rows.push(AgentListRow {
                 agent_name: node.canonical_path.clone(),
                 agent_status: node.status,
+                last_turn_id,
+                last_message,
+                truncated,
             });
         }
         rows.sort_by(|a, b| a.agent_name.cmp(&b.agent_name));
@@ -1508,6 +1537,7 @@ impl TreeState {
         status: AgentTurnStatus,
         message: Option<String>,
         truncated: bool,
+        last_assistant_message: Option<String>,
     ) -> TerminalDisposition {
         let key = (session_id.to_string(), turn_id.to_string());
         let Some(admitted) = self.admitted_turns.get_mut(&key) else {
@@ -1522,6 +1552,13 @@ impl TreeState {
         admitted.result_delivered = true;
         let initiator_session_id = admitted.initiator_session_id.clone();
         let agent_status = agent_status_from_turn_status(status);
+        let (full_message, full_truncated) = match last_assistant_message.as_deref() {
+            Some(text) if !text.is_empty() => {
+                let (capped, capped_truncated) = tools::cap_list_agent_message_tail(text);
+                (Some(capped), capped_truncated)
+            }
+            _ => (None, false),
+        };
 
         let is_active_on_current_runtime =
             self.runtimes_by_session.get(session_id).is_some_and(|rt| {
@@ -1557,6 +1594,8 @@ impl TreeState {
                 node.last_turn_id = Some(turn_id.to_string());
                 node.last_turn_message = message;
                 node.last_turn_truncated = truncated;
+                node.last_turn_full_message = full_message;
+                node.last_turn_full_truncated = full_truncated;
             }
             self.touch_lru(session_id);
         } else if is_finished_latest_on_same_runtime {
@@ -1566,6 +1605,8 @@ impl TreeState {
                 }
                 node.last_turn_message = message;
                 node.last_turn_truncated = truncated;
+                node.last_turn_full_message = full_message;
+                node.last_turn_full_truncated = full_truncated;
             }
         }
 
@@ -1595,6 +1636,7 @@ impl TreeState {
             finished_turn_id,
             outcome,
             None,
+            None,
             allow_chain,
         )
     }
@@ -1605,6 +1647,7 @@ impl TreeState {
         finished_turn_id: &str,
         outcome: &TurnOutcome,
         resolved_terminal: Option<(AgentTurnStatus, Option<String>, bool)>,
+        resolved_full: Option<(Option<String>, bool)>,
         allow_chain: bool,
     ) -> Option<NextAgentTurn> {
         let (runtime_gen, stopping, active_turn_id) = {
@@ -1682,6 +1725,8 @@ impl TreeState {
                     {
                         node.last_turn_message = None;
                         node.last_turn_truncated = false;
+                        node.last_turn_full_message = None;
+                        node.last_turn_full_truncated = false;
                     }
                     node.last_turn_id = Some(finished_turn_id.to_string());
                     if !node.is_root() {
@@ -1729,6 +1774,13 @@ impl TreeState {
                         node.last_turn_message = None;
                         node.last_turn_truncated = false;
                     }
+                }
+                if let Some((full_message, full_truncated)) = resolved_full {
+                    node.last_turn_full_message = full_message;
+                    node.last_turn_full_truncated = full_truncated;
+                } else if node.last_turn_id.as_deref() != Some(finished_turn_id) {
+                    node.last_turn_full_message = None;
+                    node.last_turn_full_truncated = false;
                 }
             }
             node.last_turn_id = Some(finished_turn_id.to_string());
@@ -2397,6 +2449,7 @@ mod tests {
             AgentTurnStatus::Completed,
             Some("result A".to_string()),
             false,
+            Some("result A".to_string()),
         );
         assert!(matches!(
             disp1,
@@ -2412,6 +2465,7 @@ mod tests {
             AgentTurnStatus::Completed,
             Some("result A".to_string()),
             false,
+            Some("result A".to_string()),
         );
         assert_eq!(disp2, TerminalDisposition::Duplicate);
 
@@ -2450,6 +2504,7 @@ mod tests {
                 AgentTurnStatus::Completed,
                 Some("result B".to_string()),
                 false,
+                Some("result B".to_string()),
             ),
             TerminalDisposition::Deliver {
                 superseded_or_retired: false,
@@ -2484,6 +2539,7 @@ mod tests {
                 AgentTurnStatus::Completed,
                 Some("result A".to_string()),
                 false,
+                Some("result A".to_string()),
             ),
             TerminalDisposition::Duplicate
         );
@@ -2496,6 +2552,7 @@ mod tests {
                 AgentTurnStatus::Completed,
                 Some("bogus".to_string()),
                 false,
+                Some("bogus".to_string()),
             ),
             TerminalDisposition::StaleGeneration
         );
@@ -2841,6 +2898,7 @@ mod tests {
             AgentTurnStatus::Completed,
             Some("result A".to_string()),
             false,
+            Some("result A".to_string()),
         );
         assert!(matches!(
             disp,

@@ -201,6 +201,8 @@ fn seed_completed_record(
         persist_seq: 0,
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
+        last_turn_full_message: None,
+        last_turn_full_truncated: false,
     };
     let meta_path = store.directory().join(format!("{session_id}.meta.json"));
     std::fs::write(&meta_path, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -2145,6 +2147,8 @@ fork_turns = "all"
                 persist_seq: 0,
                 uninitialized_tombstone: false,
                 undelivered_result_reason: None,
+                last_turn_full_message: None,
+                last_turn_full_truncated: false,
             };
 
             let meta_path = store.directory().join(format!("{sid}.meta.json"));

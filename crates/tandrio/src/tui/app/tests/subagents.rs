@@ -2350,6 +2350,8 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         persist_seq: 0,
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
+        last_turn_full_message: None,
+        last_turn_full_truncated: false,
     };
     store.write_record(&record).unwrap();
 
@@ -2712,6 +2714,8 @@ async fn subagent_transcript_replays_file() {
         persist_seq: 0,
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
+        last_turn_full_message: None,
+        last_turn_full_truncated: false,
     };
     store.write_record(&record).unwrap();
 

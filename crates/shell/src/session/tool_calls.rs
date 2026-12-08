@@ -503,6 +503,8 @@ impl ExecutedCall {
         let max_prompt_bytes = if matches!(origin, ToolOrigin::SkillLoader) && name == "load_skill"
         {
             MAX_SKILL_PROMPT_BYTES
+        } else if matches!(origin, ToolOrigin::Builtin) && name == "list_agents" {
+            tools::LIST_AGENTS_MAX_RESPONSE_BYTES
         } else {
             MAX_DISPLAY_BYTES
         };

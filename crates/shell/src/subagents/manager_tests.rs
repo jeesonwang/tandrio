@@ -4186,8 +4186,8 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
     // Clear shutdown failure hold before final cleanup so teardown succeeds.
     h.manager.set_child_shutdown_test_hold(&rec_sid, None);
 
-    // 7. list_agents exceeding 16 KiB returns ResultTooLarge.
-    for i in 0..220 {
+    // 7. list_agents exceeding 64 KiB returns ResultTooLarge.
+    for i in 0..800 {
         let sid = format!("fake-sid-{i:03}");
         let path = format!("/root/long_segment_for_list_cap_check_{i:03}");
         let name = format!("long_segment_for_list_cap_check_{i:03}");
@@ -4198,7 +4198,7 @@ async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
         root_ctrl.list_agents(None).await,
         Err(SubagentError::ResultTooLarge(_))
     ));
-    for i in 0..220 {
+    for i in 0..800 {
         let sid = format!("fake-sid-{i:03}");
         let path = format!("/root/long_segment_for_list_cap_check_{i:03}");
         h.manager.remove_fake_resident_for_list_test(&sid, &path);
@@ -15339,4 +15339,845 @@ async fn structured_output_terminal_state_resolved_before_terminal_route_settles
     }
 
     h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_agents_returns_turn_id_and_last_assistant_message_only_when_latest_turn_ended() {
+    use protocol::ToolCall;
+    use tools::{AgentControl, LIST_AGENTS_TRUNCATION_PREFIX};
+
+    fn streamed_tool_step(text: Option<&str>, call: ToolCall) -> ScriptedResponse {
+        let mut events = vec![SamplingEvent::StreamStarted {
+            request_id: String::new(),
+        }];
+        if let Some(t) = text {
+            events.push(SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: t.to_string(),
+            });
+        }
+        events.push(SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                text.unwrap_or(""),
+                vec![call],
+            )]),
+        });
+        ScriptedResponse::Events(events)
+    }
+
+    // 1. Reliable (workspace.is_some()) HostTreeFixture test covering:
+    //    - >8 KiB (12 KiB) unclipped by notice budget (truncated: false)
+    //    - >32 KiB (40 KiB UTF-8) tail-capped with prefix (truncated: true) while 8 KiB snapshot keeps head
+    //    - multi-step tool turn cancelled (keeps ONLY last segment, not concatenated)
+    //    - tool-only cancelled & tool-only errored (last_turn_id present, last_message & truncated omitted)
+    //    - errored with streamed text (returns streamed text, not error message)
+    //    - interrupted can continue via send_agent_message, running hides prior turn, completed replaces
+    //    - empty turn (last_turn_id present, last_message & truncated omitted)
+    //    - unread inbox preservation & no LRU bump
+    //    - eviction hides from list_agents, reload & boot preserve last_turn_full_message
+    let msg_12k = format!("HEAD12K_{}_TAIL12K", "m".repeat(12 * 1024));
+    let msg_40k = format!("HEAD40K_{}_TAIL40K_中文🦀", "🦀中".repeat(7_500));
+    assert!(msg_40k.len() > 32 * 1024);
+
+    let step_running_started = Arc::new(Notify::new());
+    let step_running_release = Arc::new(Notify::new());
+    let cancel_multi_started = Arc::new(Notify::new());
+    let cancel_multi_release = Arc::new(Notify::new());
+    let cancel_tool_only_started = Arc::new(Notify::new());
+    let cancel_tool_only_release = Arc::new(Notify::new());
+    let step_after_int_started = Arc::new(Notify::new());
+    let step_after_int_release = Arc::new(Notify::new());
+
+    let f = tokio::time::timeout(
+        Duration::from_secs(5),
+        HostTreeFixture::new(
+            vec![],
+            vec![(
+                "default",
+                vec![
+                    // worker 0 (/root/long12): Turn 1 = 12 KiB completed; Turn 2 = gated running -> completes "done-12k-turn2"
+                    vec![
+                        completed_text_response(&msg_12k),
+                        ScriptedResponse::Gated {
+                            started: Arc::clone(&step_running_started),
+                            release: Arc::clone(&step_running_release),
+                            events: vec![SamplingEvent::Completed {
+                                request_id: String::new(),
+                                response: ConversationResponse::with_items(vec![
+                                    ConversationItem::assistant("done-12k-turn2", vec![]),
+                                ]),
+                            }],
+                        },
+                    ],
+                    // worker 1 (/root/long40): Turn 1 = 40 KiB UTF-8 completed
+                    vec![completed_text_response(&msg_40k)],
+                    // worker 2 (/root/multi): Turn 1 = multi-step tool turn with 2 text segments, cancelled in step 2;
+                    //   Turn 2 (after interrupt) = "recovered-after-interrupt"
+                    vec![
+                        streamed_tool_step(
+                            Some("step-1-preamble"),
+                            make_tool_call(
+                                "tc-m1",
+                                "list_dir",
+                                serde_json::json!({"target_directory": "."}),
+                            ),
+                        ),
+                        ScriptedResponse::PrefixGated {
+                            prefix: vec![
+                                SamplingEvent::StreamStarted {
+                                    request_id: String::new(),
+                                },
+                                SamplingEvent::TextDelta {
+                                    request_id: String::new(),
+                                    text: "step-2-latest".to_string(),
+                                },
+                            ],
+                            started: Arc::clone(&cancel_multi_started),
+                            release: Arc::clone(&cancel_multi_release),
+                            suffix: vec![],
+                        },
+                        ScriptedResponse::Gated {
+                            started: Arc::clone(&step_after_int_started),
+                            release: Arc::clone(&step_after_int_release),
+                            events: vec![SamplingEvent::Completed {
+                                request_id: String::new(),
+                                response: ConversationResponse::with_items(vec![
+                                    ConversationItem::assistant(
+                                        "recovered-after-interrupt",
+                                        vec![],
+                                    ),
+                                ]),
+                            }],
+                        },
+                    ],
+                    // worker 3 (/root/tool_cancel): Turn 1 = tool-only (no text), cancelled in step 2
+                    vec![
+                        streamed_tool_step(
+                            None,
+                            make_tool_call(
+                                "tc-tc1",
+                                "list_dir",
+                                serde_json::json!({"target_directory": "."}),
+                            ),
+                        ),
+                        ScriptedResponse::PrefixGated {
+                            prefix: vec![SamplingEvent::StreamStarted {
+                                request_id: String::new(),
+                            }],
+                            started: Arc::clone(&cancel_tool_only_started),
+                            release: Arc::clone(&cancel_tool_only_release),
+                            suffix: vec![],
+                        },
+                    ],
+                    // worker 4 (/root/err_text): Turn 1 = StreamStarted + TextDelta + SamplingEvent::Error
+                    vec![ScriptedResponse::Events(vec![
+                        SamplingEvent::StreamStarted {
+                            request_id: String::new(),
+                        },
+                        SamplingEvent::TextDelta {
+                            request_id: String::new(),
+                            text: "partial-before-error".to_string(),
+                        },
+                        SamplingEvent::Error {
+                            request_id: String::new(),
+                            error: sampler::SamplingError::Transport {
+                                message: "synthetic transport boom".into(),
+                            },
+                        },
+                    ])],
+                    // worker 5 (/root/err_notext): Turn 1 = tool-only then SamplingEvent::Error (no assistant text)
+                    vec![
+                        streamed_tool_step(
+                            None,
+                            make_tool_call(
+                                "tc-en1",
+                                "list_dir",
+                                serde_json::json!({"target_directory": "."}),
+                            ),
+                        ),
+                        ScriptedResponse::Events(vec![
+                            SamplingEvent::StreamStarted {
+                                request_id: String::new(),
+                            },
+                            SamplingEvent::Error {
+                                request_id: String::new(),
+                                error: sampler::SamplingError::Transport {
+                                    message: "boom after tool".into(),
+                                },
+                            },
+                        ]),
+                    ],
+                    // worker 6 (/root/empty_turn): Turn 1 = empty assistant response
+                    vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![]),
+                    }])],
+                ],
+            )],
+            |wiring, _| {
+                let budget = protocol::ContentBudget::new(1024, 64 * 1024 * 1024);
+                let admission =
+                    crate::session::EventProcessingAdmission::new(Arc::clone(&budget), |ev, _| {
+                        crate::session::EventProcessingEstimate {
+                            workspace_items: 0,
+                            workspace_bytes: if matches!(
+                                ev,
+                                crate::SessionEvent::HistoryPosition { .. }
+                            ) {
+                                0
+                            } else {
+                                2048
+                            },
+                            retained_growth: 0,
+                        }
+                    })
+                    .unwrap();
+                wiring
+                    .with_wait_bounds(WaitBounds {
+                        min_ms: 10,
+                        default_ms: 100,
+                        max_ms: 5_000,
+                    })
+                    .with_delivery_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+                        budget, admission,
+                    ))
+            },
+        ),
+    )
+    .await
+    .expect("HostTreeFixture::new timed out");
+
+    // Drain root's reliable event stream (so child TurnEnded/StreamStarted/TextDelta are processed with workspace.is_some()).
+    let mut root_rx = f.root_handle.subscribe().unwrap();
+    let root_cmd = f.root_handle.command_sender();
+    let drain_task = tokio::spawn(async move {
+        while let Some(ev) = root_rx.recv().await {
+            let release_id = match &ev {
+                crate::SessionEvent::TurnEnded { prompt_id, .. }
+                | crate::SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } => {
+                    Some(prompt_id.clone())
+                }
+                _ => None,
+            };
+            match &ev {
+                crate::SessionEvent::OutputBarrier { receipt } => receipt.confirm(),
+                crate::SessionEvent::SubagentTranscript {
+                    written: Some(receipt),
+                    ..
+                } => receipt.confirm(crate::SubagentWriteStatus::Written),
+                _ => {}
+            }
+            if let Some(tok) = root_rx.last_write_token() {
+                root_rx.finish_write_token(tok);
+            } else {
+                root_rx.finish_write();
+            }
+            if let Some(prompt_id) = release_id {
+                let _ = root_cmd.send(SessionCommand::ReleaseTurn { prompt_id });
+            }
+        }
+    });
+
+    let root_id = f.root_handle.session_id();
+    f.root_handle.rewind_state().unwrap().begin_prompt(1);
+    let cancel = CancellationToken::new();
+    let root_ctrl = crate::subagents::root_control(&f.manager);
+
+    // PendingInit guard on TreeState::list_resident_agents.
+    {
+        let mut tree = TreeState::new("root-check", 4);
+        let slot = tree.try_reserve_residency_slot().unwrap();
+        let gen1 = tree.allocate_runtime_gen();
+        let mut node = TreeNode::new_child(
+            "root-check".into(),
+            "pending-1".into(),
+            "root-check".into(),
+            "/root/pending".into(),
+            "pending".into(),
+            "default".into(),
+            ForkTurns::None,
+        );
+        node.status = AgentStatus::PendingInit;
+        node.last_turn_id = Some("stale-turn".into());
+        node.last_turn_full_message = Some("stale-msg".into());
+        node.last_turn_full_truncated = true;
+        tree.path_to_session.insert(
+            "/root/pending".into(),
+            PathEntry::Committed("pending-1".into()),
+        );
+        tree.nodes_by_session.insert("pending-1".into(), node);
+        slot.commit(
+            &mut tree,
+            "pending-1".into(),
+            crate::subagents::tree::ResidentRuntime::new(gen1),
+        )
+        .unwrap();
+        let rows = tree.list_resident_agents("root-check", None).unwrap();
+        let pending_row = rows
+            .iter()
+            .find(|r| r.agent_name == "/root/pending")
+            .unwrap();
+        assert_eq!(pending_row.agent_status, AgentStatus::PendingInit);
+        assert_eq!(pending_row.last_turn_id, None);
+        assert_eq!(pending_row.last_message, None);
+        assert_eq!(pending_row.truncated, None);
+    }
+
+    // Helper to wait for TurnResult delivery so route_turn_terminal_shared has committed too.
+    let wait_settled_msg = |sid: &str| {
+        let mgr = f.manager.clone();
+        let sid = sid.to_string();
+        let root_id = root_id.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let snap = mgr.snapshot(&sid).unwrap();
+                if snap.status != AgentStatus::Running
+                    && snap.status != AgentStatus::PendingInit
+                    && snap.last_turn_id.is_some()
+                {
+                    if let Ok(list) = mgr.list_agents(&root_id, Some(&snap.canonical_path)).await {
+                        if let Some(row) = list.agents.first() {
+                            if row.last_turn_id.is_some() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out settling {sid}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+
+    // Spawn /root/long12 & /root/long40 (both through reliable workspace.is_some()).
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "long12",
+            "task 12k".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-l12",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn_agent long12 timed out")
+    .unwrap();
+    wait_for_status(&f.manager, &root_id, "/root/long12", AgentStatus::Completed).await;
+    let long12_sid = f.manager.resolve_target(&root_id, "/root/long12").unwrap();
+    wait_settled_msg(&long12_sid).await;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "long40",
+            "task 40k".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-l40",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn_agent long40 timed out")
+    .unwrap();
+    wait_for_status(&f.manager, &root_id, "/root/long40", AgentStatus::Completed).await;
+    let long40_sid = f.manager.resolve_target(&root_id, "/root/long40").unwrap();
+    wait_settled_msg(&long40_sid).await;
+
+    // Wait for TurnResult delivery into /root's inbox, then inspect WITHOUT consuming inbox or bumping LRU.
+    let lru_before = (
+        f.manager.last_used_seq_for_test(&long12_sid),
+        f.manager.last_used_seq_for_test(&long40_sid),
+    );
+    let list_res = tokio::time::timeout(Duration::from_secs(5), root_ctrl.list_agents(None))
+        .await
+        .expect("list_agents 1 timed out")
+        .unwrap();
+    let list_res_2 = tokio::time::timeout(Duration::from_secs(5), root_ctrl.list_agents(None))
+        .await
+        .expect("list_agents 2 timed out")
+        .unwrap();
+    assert_eq!(list_res, list_res_2);
+    assert_eq!(
+        lru_before,
+        (
+            f.manager.last_used_seq_for_test(&long12_sid),
+            f.manager.last_used_seq_for_test(&long40_sid),
+        ),
+        "repeated list_agents must not bump LRU"
+    );
+
+    let row_12k = list_res
+        .agents
+        .iter()
+        .find(|r| r.agent_name == "/root/long12")
+        .unwrap();
+    let turn1_12k = row_12k.last_turn_id.clone().expect("last_turn_id for 12k");
+    assert_eq!(row_12k.agent_status, AgentStatus::Completed);
+    assert_eq!(row_12k.last_message.as_deref(), Some(msg_12k.as_str()));
+    assert_eq!(row_12k.truncated, Some(false));
+    let snap_12k = f.manager.snapshot(&long12_sid).unwrap();
+    assert!(snap_12k.result_truncated);
+    assert!(snap_12k.message.as_ref().unwrap().len() <= 8192);
+
+    let row_40k = list_res
+        .agents
+        .iter()
+        .find(|r| r.agent_name == "/root/long40")
+        .unwrap();
+    assert_eq!(row_40k.agent_status, AgentStatus::Completed);
+    assert!(row_40k.last_turn_id.is_some());
+    assert_eq!(row_40k.truncated, Some(true));
+    let capped_40k = row_40k.last_message.as_ref().expect("capped 40k");
+    assert!(capped_40k.len() <= 32 * 1024);
+    assert!(capped_40k.starts_with(LIST_AGENTS_TRUNCATION_PREFIX));
+    assert!(capped_40k.ends_with("_TAIL40K_中文🦀"));
+    let snap_40k = f.manager.snapshot(&long40_sid).unwrap();
+    assert!(snap_40k.result_truncated);
+    assert!(snap_40k.message.as_ref().unwrap().starts_with("HEAD40K_"));
+
+    // Inbox was NOT consumed by repeated list_agents calls -> wait_agent still sees unread TurnResult!
+    let wait_unread =
+        tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(50, &cancel))
+            .await
+            .expect("wait_agent unread timed out")
+            .unwrap();
+    assert!(!wait_unread.timed_out);
+    assert!(
+        wait_unread.message.contains("/root/long12")
+            || wait_unread.message.contains("/root/long40"),
+        "list_agents must not consume NodeInbox: {wait_unread:?}"
+    );
+
+    // Start Turn 2 on /root/long12 -> while Running, last_turn_id / last_message / truncated MUST be omitted!
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.send_agent_message(
+            "/root/long12",
+            "turn 2".into(),
+            AgentMessageMode::Queue,
+            Some("u1"),
+            "c-l12-t2",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("send_agent_message long12 turn2 timed out")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), step_running_started.notified())
+        .await
+        .expect("step_running_started.notified() timed out");
+    wait_for_status(&f.manager, &root_id, "/root/long12", AgentStatus::Running).await;
+    let running_list = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.list_agents(Some("long12")),
+    )
+    .await
+    .expect("list_agents long12 running timed out")
+    .unwrap();
+    assert_eq!(running_list.agents.len(), 1);
+    let running_row = &running_list.agents[0];
+    assert_eq!(running_row.agent_status, AgentStatus::Running);
+    assert_eq!(running_row.last_turn_id, None);
+    assert_eq!(running_row.last_message, None);
+    assert_eq!(running_row.truncated, None);
+    step_running_release.notify_waiters();
+    wait_for_status(&f.manager, &root_id, "/root/long12", AgentStatus::Completed).await;
+    let settled_t2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let l = root_ctrl.list_agents(Some("long12")).await.unwrap();
+        if l.agents[0].last_message.as_deref() == Some("done-12k-turn2") {
+            assert_ne!(
+                l.agents[0].last_turn_id.as_deref(),
+                Some(turn1_12k.as_str())
+            );
+            assert_eq!(l.agents[0].truncated, Some(false));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < settled_t2);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Spawn /root/multi -> multi-step tool turn, interrupt in step 2 -> keeps ONLY "step-2-latest".
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "multi",
+            "multi step".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-multi",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn_agent multi timed out")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), cancel_multi_started.notified())
+        .await
+        .expect("cancel_multi_started.notified() timed out");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.interrupt_agent("/root/multi", Some("u1"), "c-int-multi", &cancel),
+    )
+    .await
+    .expect("interrupt_agent multi timed out")
+    .unwrap();
+    wait_for_status(
+        &f.manager,
+        &root_id,
+        "/root/multi",
+        AgentStatus::Interrupted,
+    )
+    .await;
+    let multi_sid = f.manager.resolve_target(&root_id, "/root/multi").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let rows = root_ctrl.list_agents(Some("multi")).await.unwrap();
+        if rows.agents[0].last_message.is_some() {
+            assert_eq!(rows.agents[0].agent_status, AgentStatus::Interrupted);
+            assert!(rows.agents[0].last_turn_id.is_some());
+            assert_eq!(
+                rows.agents[0].last_message.as_deref(),
+                Some("step-2-latest")
+            );
+            assert_eq!(rows.agents[0].truncated, Some(false));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Interrupted agent can STILL receive send_agent_message to run a new turn!
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.send_agent_message(
+            "/root/multi",
+            "resume after interrupt".into(),
+            AgentMessageMode::Queue,
+            Some("u1"),
+            "c-multi-resume",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("send_agent_message multi resume timed out")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), step_after_int_started.notified())
+        .await
+        .expect("step_after_int_started.notified() timed out");
+    wait_for_status(&f.manager, &root_id, "/root/multi", AgentStatus::Running).await;
+    let multi_running =
+        tokio::time::timeout(Duration::from_secs(5), root_ctrl.list_agents(Some("multi")))
+            .await
+            .expect("list_agents multi running timed out")
+            .unwrap();
+    assert_eq!(multi_running.agents[0].last_turn_id, None);
+    assert_eq!(multi_running.agents[0].last_message, None);
+    assert_eq!(multi_running.agents[0].truncated, None);
+    step_after_int_release.notify_waiters();
+    wait_for_status(&f.manager, &root_id, "/root/multi", AgentStatus::Completed).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let rows = root_ctrl.list_agents(Some("multi")).await.unwrap();
+        if rows.agents[0].last_message.as_deref() == Some("recovered-after-interrupt") {
+            assert_eq!(rows.agents[0].truncated, Some(false));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Spawn /root/tool_cancel -> tool-only turn cancelled -> last_turn_id present, last_message & truncated omitted!
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "tool_cancel",
+            "tools only".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-tc",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn_agent tool_cancel timed out")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), cancel_tool_only_started.notified())
+        .await
+        .expect("cancel_tool_only_started.notified() timed out");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.interrupt_agent("/root/tool_cancel", Some("u1"), "c-int-tc", &cancel),
+    )
+    .await
+    .expect("interrupt_agent tool_cancel timed out")
+    .unwrap();
+    wait_for_status(
+        &f.manager,
+        &root_id,
+        "/root/tool_cancel",
+        AgentStatus::Interrupted,
+    )
+    .await;
+    let tc_sid = f
+        .manager
+        .resolve_target(&root_id, "/root/tool_cancel")
+        .unwrap();
+    wait_settled_msg(&tc_sid).await;
+    let tc_rows = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.list_agents(Some("tool_cancel")),
+    )
+    .await
+    .expect("list_agents tool_cancel timed out")
+    .unwrap();
+    assert_eq!(tc_rows.agents[0].agent_status, AgentStatus::Interrupted);
+    assert!(tc_rows.agents[0].last_turn_id.is_some());
+    assert_eq!(tc_rows.agents[0].last_message, None);
+    assert_eq!(tc_rows.agents[0].truncated, None);
+    let tc_json = serde_json::to_string(&tc_rows.agents[0]).unwrap();
+    assert!(!tc_json.contains("last_message"), "{tc_json}");
+    assert!(!tc_json.contains("truncated"), "{tc_json}");
+    assert!(!tc_json.contains("The turn was cancelled"), "{tc_json}");
+
+    // Spawn /root/err_text -> errored after streamed text -> returns streamed text (not error string).
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "err_text",
+            "err with text".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-et",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn_agent err_text timed out")
+    .unwrap();
+    wait_for_status(&f.manager, &root_id, "/root/err_text", AgentStatus::Errored).await;
+    let et_sid = f
+        .manager
+        .resolve_target(&root_id, "/root/err_text")
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let rows = root_ctrl.list_agents(Some("err_text")).await.unwrap();
+        if rows.agents[0].last_message.is_some() {
+            assert_eq!(rows.agents[0].agent_status, AgentStatus::Errored);
+            assert!(rows.agents[0].last_turn_id.is_some());
+            assert_eq!(
+                rows.agents[0].last_message.as_deref(),
+                Some("partial-before-error")
+            );
+            assert_eq!(rows.agents[0].truncated, Some(false));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Spawn /root/err_notext -> tool-only errored -> omits last_message & truncated.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "err_notext",
+            "err no text".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-ent",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn_agent err_notext timed out")
+    .unwrap();
+    wait_for_status(
+        &f.manager,
+        &root_id,
+        "/root/err_notext",
+        AgentStatus::Errored,
+    )
+    .await;
+    let ent_sid = f
+        .manager
+        .resolve_target(&root_id, "/root/err_notext")
+        .unwrap();
+    wait_settled_msg(&ent_sid).await;
+    let ent_rows = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.list_agents(Some("err_notext")),
+    )
+    .await
+    .expect("list_agents err_notext timed out")
+    .unwrap();
+    assert_eq!(ent_rows.agents[0].agent_status, AgentStatus::Errored);
+    assert!(ent_rows.agents[0].last_turn_id.is_some());
+    assert_eq!(ent_rows.agents[0].last_message, None);
+    assert_eq!(ent_rows.agents[0].truncated, None);
+
+    // Spawn /root/empty_turn -> TurnOutcome::Empty -> omits last_message & truncated.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.spawn_agent(
+            "empty_turn",
+            "empty".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-empty",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("spawn_agent empty_turn timed out")
+    .unwrap();
+    wait_for_status(
+        &f.manager,
+        &root_id,
+        "/root/empty_turn",
+        AgentStatus::Completed,
+    )
+    .await;
+    let emp_sid = f
+        .manager
+        .resolve_target(&root_id, "/root/empty_turn")
+        .unwrap();
+    wait_settled_msg(&emp_sid).await;
+    let emp_rows = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.list_agents(Some("empty_turn")),
+    )
+    .await
+    .expect("list_agents empty_turn timed out")
+    .unwrap();
+    assert_eq!(emp_rows.agents[0].agent_status, AgentStatus::Completed);
+    assert!(emp_rows.agents[0].last_turn_id.is_some());
+    assert_eq!(emp_rows.agents[0].last_message, None);
+    assert_eq!(emp_rows.agents[0].truncated, None);
+
+    // Evict /root/long40 -> omitted from list_agents while unloaded; reload -> restored with 32 KiB tail!
+    let mut excl = std::collections::HashSet::new();
+    for sid in [
+        &long12_sid,
+        &multi_sid,
+        &tc_sid,
+        &et_sid,
+        &ent_sid,
+        &emp_sid,
+    ] {
+        excl.insert(sid.clone());
+    }
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        f.manager.evict_lru_victim(&excl, &cancel),
+    )
+    .await
+    .expect("evict_lru_victim timed out")
+    .unwrap());
+    let after_evict = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.list_agents(Some("long40")),
+    )
+    .await
+    .expect("list_agents after_evict timed out")
+    .unwrap();
+    assert!(
+        after_evict.agents.is_empty(),
+        "evicted agent must not be listed"
+    );
+    let (reload_pin, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.manager
+            .ensure_resident_and_pinned_for_test(&long40_sid, &cancel),
+    )
+    .await
+    .expect("ensure_resident_and_pinned_for_test long40 timed out")
+    .unwrap();
+    drop(reload_pin);
+    let after_reload = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.list_agents(Some("long40")),
+    )
+    .await
+    .expect("list_agents after_reload timed out")
+    .unwrap();
+    assert_eq!(after_reload.agents.len(), 1);
+    assert_eq!(after_reload.agents[0].agent_status, AgentStatus::Completed);
+    assert_eq!(after_reload.agents[0].truncated, Some(true));
+    assert_eq!(
+        after_reload.agents[0].last_message.as_deref(),
+        Some(capped_40k.as_str())
+    );
+
+    // Verify persistence across disk boot (AgentRecord -> SubagentBoot::load -> TreeNode::from_record).
+    let root_jsonl_path = f.root_handle.session_path();
+    tokio::time::timeout(Duration::from_secs(5), f.manager.on_host_shutdown_flush())
+        .await
+        .expect("on_host_shutdown_flush timed out")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), f.root_handle.shutdown())
+        .await
+        .expect("root_handle.shutdown timed out")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), f.root_handle.shutdown_history())
+        .await
+        .expect("root_handle.shutdown_history timed out")
+        .unwrap();
+    drain_task.abort();
+
+    let boot = tokio::time::timeout(
+        Duration::from_secs(5),
+        SubagentBoot::load(root_jsonl_path, &*ScriptedTestResolver::ok()),
+    )
+    .await
+    .expect("SubagentBoot::load timed out")
+    .unwrap();
+    let rec_40k = boot
+        .records
+        .iter()
+        .find(|r| r.canonical_path == "/root/long40")
+        .expect("persisted long40 record");
+    assert_eq!(
+        rec_40k.last_turn_full_message.as_deref(),
+        Some(capped_40k.as_str())
+    );
+    assert!(rec_40k.last_turn_full_truncated);
+    let restored_node = TreeNode::from_record(rec_40k);
+    assert_eq!(
+        restored_node.last_turn_full_message.as_deref(),
+        Some(capped_40k.as_str())
+    );
+    assert!(restored_node.last_turn_full_truncated);
+    let _ = et_sid;
 }
