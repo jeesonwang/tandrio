@@ -5,6 +5,7 @@ use sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT;
 use crate::cli::Cli;
 
 mod acp;
+mod document;
 mod env;
 mod mcp_servers;
 mod models;
@@ -37,6 +38,8 @@ pub use write::{
     SkillsDisabledError,
 };
 
+pub(crate) use acp::load_acp_document;
+pub(crate) use document::ConfigDocument;
 pub(crate) use mcp_servers::parse_one_mcp_server;
 pub(crate) use models::{
     parse_provider_models, resolved_model_windows, ModelFileEntry, DEFAULT_MODEL,
@@ -47,7 +50,7 @@ pub(crate) use prompt_cache::{
 };
 pub(crate) use providers::{
     available_provider_count, cache_source, catalog_is_implicit_only, headers_from_map,
-    load_process_catalog_with_policy, merge_headers, CatalogFile, CredentialPolicy, ProviderFile,
+    load_process_catalog_document, merge_headers, CatalogFile, CredentialPolicy, ProviderFile,
     CONNECTION_KEYS, DEFAULT_BASE_URL,
 };
 
@@ -103,21 +106,23 @@ pub(crate) fn load_config_with_dir_with_policy(
     config_dir: Option<&Path>,
     policy: CredentialPolicy,
 ) -> Result<AppConfig, ConfigError> {
-    let file_text = file;
-    let file = parse_file(file_text)?;
-    let doc = match file_text {
-        Some(text) => text.parse::<toml_edit::DocumentMut>().ok(),
-        None => None,
-    };
-    let has_providers = doc.as_ref().and_then(|doc| doc.get("providers")).is_some();
-    let configured_ids = match doc.as_ref() {
-        Some(doc) => configured_provider_ids(doc),
-        None => Vec::new(),
-    };
-    let file_synthesizes_default = match doc.as_ref() {
-        None => true,
-        Some(doc) => doc.get("providers").is_none() || has_connection_key(doc),
-    };
+    let doc = ConfigDocument::parse(file)?;
+    load_app_document(cli, env, &doc, config_dir, policy)
+}
+
+/// Load application settings from an existing configuration snapshot.
+pub(crate) fn load_app_document(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    doc: &ConfigDocument,
+    config_dir: Option<&Path>,
+    policy: CredentialPolicy,
+) -> Result<AppConfig, ConfigError> {
+    let file = parse_file(doc)?;
+    let source = doc.source();
+    let has_providers = source.get("providers").is_some();
+    let configured_ids = configured_provider_ids(source);
+    let file_synthesizes_default = !has_providers || has_connection_key(source);
     let endpoint_override_requested = nonempty(cli.api.as_deref()).is_some()
         || nonempty(cli.base_url.as_deref()).is_some()
         || nonempty(env.base_url.as_deref()).is_some();
@@ -129,7 +134,7 @@ pub(crate) fn load_config_with_dir_with_policy(
     let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
 
     let mut catalog =
-        load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone(), policy)?;
+        load_provider_catalog_with_key(doc, &implicit_model_id, env.api_key.as_deref(), policy)?;
     let applied = apply_process_endpoint(
         &mut catalog,
         &file,
@@ -242,14 +247,13 @@ pub(crate) fn load_config_with_dir_with_policy(
     let run_edit_cards = parse_run_edit_cards(file.run_edit_cards.as_ref());
     let show_timestamps = parse_show_timestamps(file.show_timestamps.as_ref());
     let (mcp_servers, mcp_diagnostics) = parse_mcp_servers(file.mcp_servers, config_dir);
-    let role_source = doc
-        .as_ref()
-        .and_then(|doc| doc.get("subagents"))
+    let role_source = source
+        .get("subagents")
         .and_then(toml_edit::Item::as_table_like)
         .and_then(|table| table.get("roles"))
         .and_then(toml_edit::Item::as_table_like);
     let (max_resident_subagents, wait_bounds, role_catalog) =
-        parse_subagents_config(file.subagents, role_source)?;
+        parse_subagents_config(file.subagents, role_source, source.raw())?;
     let tools = parse_tools_config(file.tools)?;
     let small_model = resolve_small_model(file.small_model, &mut catalog);
     let subagent_origins = ephemeral_origins(&catalog, &mcp_servers);

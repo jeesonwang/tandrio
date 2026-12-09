@@ -1,4 +1,7 @@
 //! Read-only credential loading through the existing application configuration.
+use crate::config::{
+    load_app_document, load_process_catalog_document, ConfigDocument, ConfigError, CredentialPolicy,
+};
 use crate::{Cli, EnvSnapshot};
 use acp::{AuthError, CredentialSource, CredentialState, ProviderEndpointOverride};
 use std::{collections::BTreeSet, fmt, path::PathBuf, sync::Arc};
@@ -34,14 +37,14 @@ impl CredentialSource for AppCredentialSource {
         provider: &str,
         mut state: CredentialState,
     ) -> Result<CredentialState, AuthError> {
-        let text = read_source(self.path.as_deref())?;
+        let doc = read_document(self.path.as_deref())?;
         // Discovery can introduce a new provider. If a definition exists,
         // validate its original fields before the lenient catalog drops it.
-        match SelectedSource::parse(text.as_deref(), provider, false) {
+        match SelectedSource::select(doc.values(), provider, false) {
             Ok(_) | Err(AuthError::AuthRequired | AuthError::InvalidProvider) => {}
             Err(err) => return Err(err),
         }
-        let source = crate::config::cache_source(text.as_deref()).map_err(config_error)?;
+        let source = &doc.catalog_projection().map_err(config_error)?.file;
         let mut warnings = Vec::new();
         state.update_discovered_cache_with_diagnostics(|scope, url, redactor| {
             let local = source.local(provider, &scope.model);
@@ -59,14 +62,14 @@ impl CredentialSource for AppCredentialSource {
     }
 
     fn known_providers(&self) -> Result<Vec<String>, AuthError> {
-        let text = read_source(self.path.as_deref())?;
+        let doc = read_document(self.path.as_deref())?;
         let env = (self.env)();
-        let mut invalid = invalid_cache_provider_ids(text.as_deref())?;
-        let catalog = crate::config::load_process_catalog_with_policy(
-            text.as_deref(),
+        let mut invalid = invalid_cache_provider_ids(doc.values());
+        let catalog = load_process_catalog_document(
+            &doc,
             &self.cli,
             &env,
-            crate::config::CredentialPolicy::AllowMissingCredentials,
+            CredentialPolicy::AllowMissingCredentials,
             None,
         );
         let mut ids: Vec<String> = match catalog {
@@ -77,10 +80,8 @@ impl CredentialSource for AppCredentialSource {
                 .collect(),
             // A typed error in the implicit root prevents the lenient catalog
             // from loading at all. An invalid sole named provider leaves it empty.
-            Err(crate::config::ConfigError::InvalidToml) if invalid.contains("default") => {
-                Vec::new()
-            }
-            Err(crate::config::ConfigError::StartupFailed(_)) if !invalid.is_empty() => Vec::new(),
+            Err(ConfigError::InvalidToml) if invalid.contains("default") => Vec::new(),
+            Err(ConfigError::StartupFailed(_)) if !invalid.is_empty() => Vec::new(),
             Err(err) => return Err(config_error(err)),
         };
         invalid.retain(|id| !ids.contains(id));
@@ -99,7 +100,7 @@ impl CredentialSource for AppCredentialSource {
             return Err(AuthError::InvalidProvider);
         }
         // Only sanitized cache diagnostics cross this secret-bearing boundary.
-        let mut text = read_source(self.path.as_deref())?;
+        let mut doc = read_document(self.path.as_deref())?;
         let mut env = (self.env)();
         let mut startup = self.cli.clone();
         // Inspect the selected raw identity before the CLI's lenient catalog
@@ -112,12 +113,12 @@ impl CredentialSource for AppCredentialSource {
         .into_iter()
         .flatten()
         .any(|value| !value.trim().is_empty());
-        let mut selected = SelectedSource::parse(text.as_deref(), provider, process_default)?;
+        let selected = SelectedSource::select(doc.values(), provider, process_default)?;
         if let Some(overlay) = overlay {
-            selected.replace(overlay)?;
-            text = Some(
-                toml::to_string(&selected.document).map_err(|_| AuthError::InvalidConfiguration)?,
-            );
+            let mut values = doc.values().clone();
+            selected.replace(&mut values, overlay)?;
+            let text = toml::to_string(&values).map_err(|_| AuthError::InvalidConfiguration)?;
+            doc = ConfigDocument::parse(Some(&text)).map_err(config_error)?;
             if provider == "default" {
                 env.api_key = None;
                 env.base_url = None;
@@ -125,11 +126,11 @@ impl CredentialSource for AppCredentialSource {
                 startup.base_url = None;
             }
         }
-        let catalog = crate::config::load_process_catalog_with_policy(
-            text.as_deref(),
+        let catalog = load_process_catalog_document(
+            &doc,
             &startup,
             &env,
-            crate::config::CredentialPolicy::RequireCredentials,
+            CredentialPolicy::RequireCredentials,
             Some(provider),
         )
         .map_err(config_error)?;
@@ -153,11 +154,12 @@ impl CredentialSource for AppCredentialSource {
         for model in &definition.models {
             let mut cli = startup.clone();
             cli.model = Some(format!("{provider}/{}", model.id));
-            let cfg = crate::config::load_config_with_dir(
+            let cfg = load_app_document(
                 &cli,
                 &env,
-                text.as_deref(),
+                &doc,
                 self.path.as_deref().and_then(std::path::Path::parent),
+                CredentialPolicy::RequireCredentials,
             )
             .map_err(config_error)?;
             if cfg.route_name != provider || cfg.model != model.id {
@@ -258,9 +260,7 @@ fn acp_cache_policy(
 
 // A TOML Value represents both inline provider arrays and [[providers]] without
 // imposing a syntax-shape restriction beyond the existing application parser.
-fn invalid_cache_provider_ids(text: Option<&str>) -> Result<BTreeSet<String>, AuthError> {
-    let root: toml::Table =
-        toml::from_str(text.unwrap_or("")).map_err(|_| AuthError::InvalidConfiguration)?;
+fn invalid_cache_provider_ids(root: &toml::Table) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     let invalid = |table: &toml::Table| {
         check_cache_fields(table).is_err()
@@ -272,7 +272,7 @@ fn invalid_cache_provider_ids(text: Option<&str>) -> Result<BTreeSet<String>, Au
                 .filter_map(toml::Value::as_table)
                 .any(|m| check_cache_fields(m).is_err())
     };
-    if invalid(&root)
+    if invalid(root)
         && (root.get("providers").is_none()
             || crate::config::CONNECTION_KEYS
                 .iter()
@@ -296,7 +296,7 @@ fn invalid_cache_provider_ids(text: Option<&str>) -> Result<BTreeSet<String>, Au
             }
         }
     }
-    Ok(ids)
+    ids
 }
 
 fn check_cache_fields(table: &toml::Table) -> Result<(), AuthError> {
@@ -312,15 +312,15 @@ fn check_cache_fields(table: &toml::Table) -> Result<(), AuthError> {
 }
 
 struct SelectedSource {
-    document: toml::Value,
     provider_index: Option<usize>,
     explicit_models: Option<BTreeSet<String>>,
 }
 impl SelectedSource {
-    fn parse(text: Option<&str>, provider: &str, process_default: bool) -> Result<Self, AuthError> {
-        let document: toml::Value =
-            toml::from_str(text.unwrap_or("")).map_err(|_| AuthError::InvalidConfiguration)?;
-        let root = document.as_table().ok_or(AuthError::InvalidConfiguration)?;
+    fn select(
+        root: &toml::Table,
+        provider: &str,
+        process_default: bool,
+    ) -> Result<Self, AuthError> {
         let provider_index = if provider == "default" {
             // Match config::has_connection_key and process endpoint synthesis.
             // Named providers may coexist with the implicit top-level default.
@@ -388,24 +388,23 @@ impl SelectedSource {
             }
         };
         Ok(Self {
-            document,
             provider_index,
             explicit_models,
         })
     }
-    fn replace(&mut self, overlay: &ProviderEndpointOverride) -> Result<(), AuthError> {
+    fn replace(
+        &self,
+        root: &mut toml::Table,
+        overlay: &ProviderEndpointOverride,
+    ) -> Result<(), AuthError> {
         let table = match self.provider_index {
-            Some(index) => self
-                .document
+            Some(index) => root
                 .get_mut("providers")
                 .and_then(toml::Value::as_array_mut)
                 .and_then(|entries| entries.get_mut(index))
                 .and_then(toml::Value::as_table_mut)
                 .ok_or(AuthError::InvalidProvider)?,
-            None => self
-                .document
-                .as_table_mut()
-                .ok_or(AuthError::InvalidConfiguration)?,
+            None => root,
         };
         // In-memory full replacement, before final credential validation. No
         // dummy key, user-file write, or inherited source credentials/headers.
@@ -438,18 +437,19 @@ impl SelectedSource {
     }
 }
 
-fn config_error(error: crate::config::ConfigError) -> AuthError {
+fn config_error(error: ConfigError) -> AuthError {
     match error {
-        crate::config::ConfigError::MissingApiKey => AuthError::AuthRequired,
+        ConfigError::MissingApiKey => AuthError::AuthRequired,
         _ => AuthError::InvalidConfiguration,
     }
 }
 
-fn read_source(path: Option<&std::path::Path>) -> Result<Option<String>, AuthError> {
-    match path.map(std::fs::read_to_string) {
-        None => Ok(None),
-        Some(Ok(text)) => Ok(Some(text)),
-        Some(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Some(Err(_)) => Err(AuthError::Unavailable),
-    }
+fn read_document(path: Option<&std::path::Path>) -> Result<ConfigDocument, AuthError> {
+    let text = match path.map(std::fs::read_to_string) {
+        None => None,
+        Some(Ok(text)) => Some(text),
+        Some(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Some(Err(_)) => return Err(AuthError::Unavailable),
+    };
+    ConfigDocument::parse(text.as_deref()).map_err(config_error)
 }

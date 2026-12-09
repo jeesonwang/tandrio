@@ -11,8 +11,8 @@ use super::models::{model_entries, parse_default_thinking_level, synthesis_model
 use super::prompt_cache::merge_cache_overrides;
 use super::schema::FileConfig;
 use super::{
-    parse_provider_models, resolve_catalog_cache, ConfigError, EnvSnapshot, ModelCapabilities,
-    ModelFileEntry,
+    parse_provider_models, resolve_catalog_cache, ConfigDocument, ConfigError, EnvSnapshot,
+    ModelCapabilities, ModelFileEntry,
 };
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -46,7 +46,7 @@ pub struct ProviderCatalog {
     pub implicit_max_completion_tokens: Option<u32>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(crate) struct ProviderFile {
     #[serde(skip)]
     source_index: usize,
@@ -71,7 +71,7 @@ pub(crate) struct ProviderFile {
     pub(crate) models: Vec<ModelFileEntry>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(crate) struct CatalogFile {
     #[serde(flatten)]
     cache: PromptCacheOverrides,
@@ -94,6 +94,11 @@ pub(crate) struct CatalogFile {
     default_thinking_level: Option<toml::Value>,
     #[serde(default)]
     pub(crate) providers: Vec<super::ProviderFile>,
+}
+
+pub(crate) struct CatalogProjection {
+    pub(crate) file: CatalogFile,
+    pub(super) warnings: Vec<String>,
 }
 
 pub(crate) const CONNECTION_KEYS: &[&str] = &[
@@ -130,10 +135,11 @@ pub fn load_provider_catalog(
     file_text: Option<&str>,
     implicit_model_id: &str,
 ) -> Result<ProviderCatalog, ConfigError> {
+    let doc = ConfigDocument::parse(file_text)?;
     let mut catalog = load_provider_catalog_with_key(
-        file_text,
+        &doc,
         implicit_model_id,
-        env_nonempty("TANDRIO_API_KEY"),
+        env_nonempty("TANDRIO_API_KEY").as_deref(),
         CredentialPolicy::RequireCredentials,
     )?;
     resolve_catalog_cache(&mut catalog);
@@ -163,22 +169,22 @@ pub(crate) fn load_process_catalog_with_policy(
     policy: CredentialPolicy,
     selected_provider: Option<&str>,
 ) -> Result<ProviderCatalog, ConfigError> {
-    let doc = match file_text {
-        Some(text) => Some(
-            text.parse::<toml_edit::DocumentMut>()
-                .map_err(|_| ConfigError::InvalidToml)?,
-        ),
-        None => None,
-    };
-    let has_providers = doc.as_ref().and_then(|doc| doc.get("providers")).is_some();
-    let configured_ids = match doc.as_ref() {
-        Some(doc) => configured_provider_ids(doc),
-        None => Vec::new(),
-    };
-    let file_synthesizes_default = match doc.as_ref() {
-        None => true,
-        Some(doc) => doc.get("providers").is_none() || has_connection_key(doc),
-    };
+    let doc = ConfigDocument::parse(file_text)?;
+    load_process_catalog_document(&doc, cli, env, policy, selected_provider)
+}
+
+/// Build the process catalog using an already parsed document.
+pub(crate) fn load_process_catalog_document(
+    doc: &ConfigDocument,
+    cli: &Cli,
+    env: &EnvSnapshot,
+    policy: CredentialPolicy,
+    selected_provider: Option<&str>,
+) -> Result<ProviderCatalog, ConfigError> {
+    let source = doc.source();
+    let has_providers = source.get("providers").is_some();
+    let configured_ids = configured_provider_ids(source);
+    let file_synthesizes_default = !has_providers || has_connection_key(source);
     let endpoint_override_requested = nonempty(cli.api.as_deref()).is_some()
         || nonempty(cli.base_url.as_deref()).is_some()
         || nonempty(env.base_url.as_deref()).is_some();
@@ -187,18 +193,12 @@ pub(crate) fn load_process_catalog_with_policy(
         route_names.push("default".to_string());
     }
     route_names.extend(configured_ids);
-    let (catalog_file, _warnings) = match file_text {
-        Some(text) => catalog_file_lenient(text)?,
-        None => (CatalogFile::default(), Vec::new()),
-    };
-    let mut file = file_config_from_catalog(&catalog_file);
-    if let Some(doc) = doc.as_ref() {
-        file.provider = top_level_text(doc, "provider");
-        file.model = top_level_text(doc, "model");
-    }
+    let mut file = file_config_from_catalog(&doc.catalog_projection()?.file);
+    file.provider = top_level_text(source, "provider");
+    file.model = top_level_text(source, "model");
     let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
     let mut catalog =
-        load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone(), policy)?;
+        load_provider_catalog_with_key(doc, &implicit_model_id, env.api_key.as_deref(), policy)?;
     apply_process_endpoint(
         &mut catalog,
         &file,
@@ -224,39 +224,29 @@ pub(crate) fn load_process_catalog_with_policy(
 }
 
 pub(super) fn load_provider_catalog_with_key(
-    file_text: Option<&str>,
+    doc: &ConfigDocument,
     implicit_model_id: &str,
-    implicit_env_key: Option<String>,
+    implicit_env_key: Option<&str>,
     policy: CredentialPolicy,
 ) -> Result<ProviderCatalog, ConfigError> {
-    let (file, synthesize_default, mut parse_warnings) = match file_text {
-        None => (CatalogFile::default(), true, Vec::new()),
-        Some(text) => {
-            let doc: toml_edit::DocumentMut = text.parse().map_err(|_| ConfigError::InvalidToml)?;
-            let synthesize_default = doc.get("providers").is_none() || has_connection_key(&doc);
-            let (file, warnings) = catalog_file_lenient(text)?;
-            (file, synthesize_default, warnings)
-        }
-    };
+    let source = doc.source();
+    let synthesize_default = source.get("providers").is_none() || has_connection_key(source);
+    let projection = doc.catalog_projection()?;
     let mut catalog = assemble_catalog(
-        file,
+        projection.file.clone(),
         synthesize_default,
         implicit_model_id,
-        implicit_env_key.as_deref(),
+        implicit_env_key,
         policy,
     );
-    catalog.warnings.append(&mut parse_warnings);
+    catalog.warnings.extend_from_slice(&projection.warnings);
     Ok(catalog)
 }
 
-/// Syntax errors fail the file. A bad typed field drops that provider or model.
-fn catalog_file_lenient(text: &str) -> Result<(CatalogFile, Vec<String>), ConfigError> {
+/// A bad typed field drops that provider or model.
+pub(super) fn catalog_source(values: &toml::Table) -> Result<CatalogProjection, ConfigError> {
     let mut warnings = Vec::new();
-    let root: toml::Value = toml::from_str(text).map_err(|_| ConfigError::InvalidToml)?;
-    let mut table = match root {
-        toml::Value::Table(table) => table,
-        _ => return Err(ConfigError::InvalidToml),
-    };
+    let mut table = values.clone();
     collect_legacy_header_warnings(&mut table, "default", &mut warnings);
     let providers = table.remove("providers");
     let models = table.remove("models");
@@ -267,7 +257,7 @@ fn catalog_file_lenient(text: &str) -> Result<(CatalogFile, Vec<String>), Config
         .map_err(|_| ConfigError::InvalidToml)?;
     file.models = model_entries(models, "", &mut warnings);
     file.providers = provider_entries(providers, &mut warnings);
-    Ok((file, warnings))
+    Ok(CatalogProjection { file, warnings })
 }
 
 fn collect_legacy_header_warnings(
@@ -289,10 +279,8 @@ fn collect_legacy_header_warnings(
 
 /// Local source values for verified child recovery and ACP-discovered models.
 pub(crate) fn cache_source(text: Option<&str>) -> Result<CatalogFile, ConfigError> {
-    match text {
-        Some(text) => catalog_file_lenient(text).map(|(source, _)| source),
-        None => Ok(CatalogFile::default()),
-    }
+    let doc = ConfigDocument::parse(text)?;
+    Ok(doc.catalog_projection()?.file.clone())
 }
 
 impl CatalogFile {
@@ -421,7 +409,7 @@ fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> V
     providers
 }
 
-pub(super) fn has_connection_key(doc: &toml_edit::DocumentMut) -> bool {
+pub(super) fn has_connection_key(doc: &toml_edit::ImDocument<String>) -> bool {
     CONNECTION_KEYS.iter().any(|key| doc.get(key).is_some())
 }
 
@@ -699,7 +687,7 @@ struct LegacyEndpoint {
     api_key: Option<String>,
 }
 
-pub(super) fn configured_provider_ids(doc: &toml_edit::DocumentMut) -> Vec<String> {
+pub(super) fn configured_provider_ids(doc: &toml_edit::ImDocument<String>) -> Vec<String> {
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
     let Some(item) = doc.get("providers") else {
@@ -780,7 +768,7 @@ pub(super) fn empty_catalog_error(warnings: &[String]) -> ConfigError {
     ConfigError::StartupFailed(message)
 }
 
-fn top_level_text(doc: &toml_edit::DocumentMut, key: &str) -> Option<String> {
+fn top_level_text(doc: &toml_edit::ImDocument<String>, key: &str) -> Option<String> {
     let raw = doc.get(key).and_then(toml_edit::Item::as_str)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1105,7 +1093,7 @@ fn upsert_header(headers: &mut Vec<(String, String)>, name: String, value: Strin
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{settings_cli, settings_env};
-    use super::super::{load_config, ConfigError, EnvSnapshot};
+    use super::super::{load_config, ConfigDocument, ConfigError, EnvSnapshot};
     use super::{
         load_process_catalog, load_provider_catalog, load_provider_catalog_with_key,
         CredentialPolicy, ProviderCatalog,
@@ -1302,9 +1290,8 @@ id = "gpt-5"
 
     #[test]
     fn provider_catalog_tandrio_api_key_is_not_copied_to_named_provider() {
-        let catalog = load_provider_catalog_with_key(
-            Some(
-                r#"
+        let doc = ConfigDocument::parse(Some(
+            r#"
 [[providers]]
 id = "openai"
 base_url = "https://api.openai.com/v1"
@@ -1312,9 +1299,12 @@ base_url = "https://api.openai.com/v1"
 [[providers.models]]
 id = "gpt-5"
 "#,
-            ),
+        ))
+        .unwrap();
+        let catalog = load_provider_catalog_with_key(
+            &doc,
             "gpt-5",
-            Some("env-secret".into()),
+            Some("env-secret"),
             CredentialPolicy::RequireCredentials,
         )
         .unwrap();
@@ -1330,10 +1320,11 @@ id = "gpt-5"
 
     #[test]
     fn provider_catalog_tandrio_api_key_fills_implicit_default() {
+        let doc = ConfigDocument::parse(None).unwrap();
         let catalog = load_provider_catalog_with_key(
-            None,
+            &doc,
             "gpt-5",
-            Some("env-secret".into()),
+            Some("env-secret"),
             CredentialPolicy::RequireCredentials,
         )
         .unwrap();
@@ -2073,5 +2064,33 @@ id = "m"
                 catalog.warnings
             );
         }
+    }
+
+    #[test]
+    fn resolve_model_token_empty_catalog_keeps_named_failure() {
+        let err = super::empty_catalog_error(&[
+            "missing api key for provider a".to_string(),
+            "invalid base_url: ftp://x".to_string(),
+        ]);
+        assert_eq!(err, ConfigError::BadBaseUrl("ftp://x".to_string()));
+
+        let err = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "openai"
+base_url = "https://named.example/v1"
+api_key = "k"
+headers = { "bad name" = "v" }
+
+[[providers.models]]
+id = "m"
+"#,
+            ),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::BadHeader(_)), "{err:?}");
     }
 }

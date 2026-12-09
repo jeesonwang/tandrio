@@ -14,8 +14,9 @@ use skills::{SkillDiagnostic, SkillInfo};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    available_provider_count, catalog_is_implicit_only, load_process_catalog, resolve_model_token,
-    write_model_thinking_level, write_skills_disabled, ConfigWriteError, FollowUpBehavior,
+    available_provider_count, catalog_is_implicit_only, load_process_catalog,
+    load_process_catalog_document, resolve_model_token, write_model_thinking_level,
+    write_skills_disabled, ConfigDocument, ConfigWriteError, CredentialPolicy, FollowUpBehavior,
     ModelCapabilities, ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition,
     DEFAULT_BASE_URL,
 };
@@ -613,7 +614,16 @@ fn reload_model_catalog_with_origins(
         Some(path) => match std::fs::read_to_string(path) {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(current_only()),
             Err(err) => Err(err.to_string()),
-            Ok(text) => load_process_catalog(Some(&text), &cli, &env)
+            Ok(text) => ConfigDocument::parse(Some(&text))
+                .and_then(|doc| {
+                    load_process_catalog_document(
+                        &doc,
+                        &cli,
+                        &env,
+                        CredentialPolicy::RequireCredentials,
+                        None,
+                    )
+                })
                 .map(|catalog| {
                     let origins = provider_origins_from_catalog(
                         Some(&text),

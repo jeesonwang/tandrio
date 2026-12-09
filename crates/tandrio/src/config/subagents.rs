@@ -55,6 +55,7 @@ struct SubagentRoleFileConfig {
 pub(super) fn parse_subagents_config(
     raw: Option<toml::Value>,
     role_source: Option<&dyn toml_edit::TableLike>,
+    source_text: &str,
 ) -> Result<(usize, WaitBounds, RoleCatalog), ConfigError> {
     let raw = match raw {
         None => SubagentsFileConfig::default(),
@@ -169,7 +170,7 @@ pub(super) fn parse_subagents_config(
                     .and_then(|table| table.get(&key))
                     .and_then(toml_edit::Item::as_table_like)
                     .and_then(|table| table.get("output"));
-                parse_toml_output_schema(schema, source).map_err(|err| {
+                parse_toml_output_schema(schema, source, source_text).map_err(|err| {
                     ConfigError::BadSubagentConfig(format!("role '{key}' output: {err}"))
                 })
             })
@@ -199,24 +200,26 @@ pub(super) fn parse_subagents_config(
 fn parse_toml_output_schema(
     schema: toml::Value,
     source: Option<&toml_edit::Item>,
+    raw: &str,
 ) -> Result<RoleOutputSchema, String> {
     let mut schema = serde_json::to_value(schema).map_err(|err| err.to_string())?;
     let source = source.ok_or("missing TOML source for output schema")?;
-    restore_toml_schema_numbers(source, &mut schema)?;
+    restore_toml_schema_numbers(source, &mut schema, raw)?;
     RoleOutputSchema::from_json(schema)
 }
 
 fn restore_toml_schema_numbers(
     source: &toml_edit::Item,
     schema: &mut serde_json::Value,
+    raw: &str,
 ) -> Result<(), String> {
     match source {
-        toml_edit::Item::Table(table) => restore_toml_table_numbers(table, schema),
-        toml_edit::Item::Value(value) => restore_toml_value_numbers(value, schema),
+        toml_edit::Item::Table(table) => restore_toml_table_numbers(table, schema, raw),
+        toml_edit::Item::Value(value) => restore_toml_value_numbers(value, schema, raw),
         toml_edit::Item::ArrayOfTables(tables) => {
             let values = schema.as_array_mut().ok_or("invalid output schema array")?;
             for (table, value) in tables.iter().zip(values) {
-                restore_toml_table_numbers(table, value)?;
+                restore_toml_table_numbers(table, value, raw)?;
             }
             Ok(())
         }
@@ -227,10 +230,11 @@ fn restore_toml_schema_numbers(
 fn restore_toml_table_numbers(
     source: &dyn toml_edit::TableLike,
     schema: &mut serde_json::Value,
+    raw: &str,
 ) -> Result<(), String> {
     for (key, item) in source.iter() {
         let value = schema.get_mut(key).ok_or("invalid output schema mapping")?;
-        restore_toml_schema_numbers(item, value)?;
+        restore_toml_schema_numbers(item, value, raw)?;
     }
     Ok(())
 }
@@ -238,18 +242,23 @@ fn restore_toml_table_numbers(
 fn restore_toml_value_numbers(
     source: &toml_edit::Value,
     schema: &mut serde_json::Value,
+    raw: &str,
 ) -> Result<(), String> {
     match source {
         toml_edit::Value::Float(value) => {
-            let number = agent::schema_decimal(&value.display_repr())
-                .map_err(|_| "invalid JSON Schema number")?;
+            let literal = value
+                .span()
+                .and_then(|span| raw.get(span))
+                .ok_or("invalid JSON Schema number")?;
+            let number =
+                agent::schema_decimal(literal).map_err(|_| "invalid JSON Schema number")?;
             *schema = serde_json::Value::Number(number);
         }
-        toml_edit::Value::InlineTable(table) => restore_toml_table_numbers(table, schema)?,
+        toml_edit::Value::InlineTable(table) => restore_toml_table_numbers(table, schema, raw)?,
         toml_edit::Value::Array(array) => {
             let values = schema.as_array_mut().ok_or("invalid output schema array")?;
             for (item, value) in array.iter().zip(values) {
-                restore_toml_value_numbers(item, value)?;
+                restore_toml_value_numbers(item, value, raw)?;
             }
         }
         _ => {}

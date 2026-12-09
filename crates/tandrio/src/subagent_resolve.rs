@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,7 +15,8 @@ use tools::SessionPolicy;
 
 use crate::cli::Cli;
 use crate::config::{
-    config_path, headers_from_map, merge_headers, AppConfig, CatalogFile, ConfigError, EnvSnapshot,
+    config_path, headers_from_map, load_acp_document, load_app_document, merge_headers, AcpConfig,
+    AppConfig, CatalogFile, ConfigDocument, ConfigError, CredentialPolicy, EnvSnapshot,
     ProviderCatalog,
 };
 
@@ -26,29 +27,51 @@ pub fn load_startup_config(
     env: &EnvSnapshot,
     home: Option<&Path>,
 ) -> Result<AppConfig, ConfigError> {
-    let (text, config_dir, source_path) = match home {
-        Some(home) => {
-            let path = config_path(home);
-            let parent = path.parent().map(PathBuf::from);
-            match std::fs::read_to_string(&path) {
-                Ok(text) => (Some(text), parent, Some(path)),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, parent, None),
-                Err(_) => {
-                    return Err(ConfigError::StartupFailed(
-                        "configuration file is unavailable".into(),
-                    ))
-                }
-            }
-        }
-        None => (None, None, None),
+    let Some(home) = home else {
+        let doc = ConfigDocument::parse(None)?;
+        return load_with_source(cli, env, &doc, None, None);
     };
-    load_with_source(
-        cli,
-        env,
-        text.as_deref(),
-        config_dir.as_deref(),
-        source_path.as_deref(),
-    )
+    let path = config_path(home);
+    let (doc, source_path) = read_startup_document(&path, |path| std::fs::read_to_string(path))?;
+    load_with_source(cli, env, &doc, path.parent(), source_path)
+}
+
+/// Load application and ACP settings from a single read of the startup file.
+pub(crate) fn load_startup_config_with_acp(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    state_dir: &Path,
+) -> Result<(AppConfig, AcpConfig), ConfigError> {
+    load_startup_config_with_acp_using(cli, env, state_dir, |path| std::fs::read_to_string(path))
+}
+
+fn load_startup_config_with_acp_using(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    state_dir: &Path,
+    read: impl FnMut(&Path) -> std::io::Result<String>,
+) -> Result<(AppConfig, AcpConfig), ConfigError> {
+    let path = config_path(state_dir);
+    let config_dir = path.parent();
+    let (doc, source_path) = read_startup_document(&path, read)?;
+    let app = load_with_source(cli, env, &doc, config_dir, source_path)?;
+    let acp = load_acp_document(&doc, state_dir, config_dir)?;
+    Ok((app, acp))
+}
+
+fn read_startup_document(
+    path: &Path,
+    read: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> Result<(ConfigDocument, Option<&Path>), ConfigError> {
+    match read(path) {
+        Ok(text) => Ok((ConfigDocument::parse(Some(&text))?, Some(path))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok((ConfigDocument::parse(None)?, None))
+        }
+        Err(_) => Err(ConfigError::StartupFailed(
+            "configuration file is unavailable".into(),
+        )),
+    }
 }
 
 pub fn load_config_from_path(
@@ -58,27 +81,25 @@ pub fn load_config_from_path(
 ) -> Result<AppConfig, ConfigError> {
     let text =
         std::fs::read_to_string(path).map_err(|err| ConfigError::StartupFailed(err.to_string()))?;
-    load_with_source(cli, env, Some(&text), path.parent(), Some(path))
+    let doc = ConfigDocument::parse(Some(&text))?;
+    load_with_source(cli, env, &doc, path.parent(), Some(path))
 }
 
 fn load_with_source(
     cli: &Cli,
     env: &EnvSnapshot,
-    text: Option<&str>,
+    doc: &ConfigDocument,
     config_dir: Option<&Path>,
     source_path: Option<&Path>,
 ) -> Result<AppConfig, ConfigError> {
     let policy = if cli.acp {
-        crate::config::CredentialPolicy::AllowMissingCredentials
+        CredentialPolicy::AllowMissingCredentials
     } else {
-        crate::config::CredentialPolicy::RequireCredentials
+        CredentialPolicy::RequireCredentials
     };
-    let mut cfg =
-        crate::config::load_config_with_dir_with_policy(cli, env, text, config_dir, policy)?;
-    if let Some(text) = text {
-        if let Some(path) = source_path {
-            cfg.subagent_origins = file_origins(text, path, &cfg, env, cli);
-        }
+    let mut cfg = load_app_document(cli, env, doc, config_dir, policy)?;
+    if let Some(path) = source_path {
+        cfg.subagent_origins = file_origins(doc.source().raw(), path, &cfg, env, cli);
     }
     Ok(cfg)
 }
@@ -1025,6 +1046,53 @@ fn route_from_parts(
 mod tests {
     use super::*;
     use protocol::{ApiBackend, AuthScheme};
+
+    #[test]
+    fn acp_startup_reads_config_once() {
+        use clap::Parser;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let path = config_path(state_dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"
+                auth_scheme = "none"
+                model = "first"
+
+                [acp.limits]
+                frame_bytes = 201326592
+            "#,
+        )
+        .unwrap();
+        let cli = Cli::parse_from(["tandrio", "--acp"]);
+        let mut reads = 0;
+        let (app, acp) = load_startup_config_with_acp_using(
+            &cli,
+            &EnvSnapshot::default(),
+            state_dir.path(),
+            |path| {
+                reads += 1;
+                let text = std::fs::read_to_string(path)?;
+                std::fs::write(
+                    path,
+                    r#"
+                        auth_scheme = "none"
+                        model = "second"
+
+                        [acp.limits]
+                        frame_bytes = 268435456
+                    "#,
+                )?;
+                Ok(text)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reads, 1);
+        assert_eq!(app.model, "first");
+        assert_eq!(acp.limits.frame_bytes, 201_326_592);
+    }
 
     #[test]
     fn route_from_parts_inherits_parallel_tool_calls() {

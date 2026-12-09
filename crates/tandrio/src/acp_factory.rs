@@ -37,10 +37,11 @@ use tracing::{Id, Metadata, Subscriber};
 use crate::acp_auth::AppCredentialSource;
 use crate::cli::{acp_conflict, permission_conflict, permission_mode_from_cli, Cli};
 use crate::config::{
-    load_acp_config, session_policy_for_workspace, AppConfig, EnvSnapshot, HelperBinding,
-    WorkspaceProfileConfig,
+    session_policy_for_workspace, AppConfig, EnvSnapshot, HelperBinding, WorkspaceProfileConfig,
 };
+#[cfg(test)]
 use crate::load_startup_config;
+use crate::subagent_resolve::load_startup_config_with_acp;
 
 pub struct TandrioSessionFactory {
     cfg: AppConfig,
@@ -867,29 +868,14 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         eprintln!("invalid ACP configuration: {error}");
         return 2;
     }
-    let cfg = match load_startup_config(&cli, &env, Some(&state_dir)) {
-        Ok(cfg) => cfg,
+    let (cfg, acp_cfg) = match load_startup_config_with_acp(&cli, &env, &state_dir) {
+        Ok(config) => config,
         Err(error) => {
             print_acp_config_error(&error);
             return 2;
         }
     };
     let config_file = crate::config::config_path(&state_dir);
-    let text = match std::fs::read_to_string(&config_file) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            eprintln!("invalid ACP configuration: {error}");
-            return 2;
-        }
-    };
-    let acp_cfg = match load_acp_config(text.as_deref(), &state_dir, config_file.parent()) {
-        Ok(cfg) => cfg,
-        Err(error) => {
-            print_acp_config_error(&error);
-            return 2;
-        }
-    };
     let profile = match acp_cfg.active() {
         Ok(profile) => profile.clone(),
         Err(error) => {

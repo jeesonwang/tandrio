@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::ConfigError;
+use super::{ConfigDocument, ConfigError};
 
 /// Trusted ACP deployment. Session requests cannot replace these values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,18 +67,24 @@ pub fn load_acp_config(
     state_dir: &Path,
     config_dir: Option<&Path>,
 ) -> Result<AcpConfig, ConfigError> {
-    if !state_dir.is_absolute() {
-        return Err(ConfigError::BadAcp(
-            "state directory must be an absolute path".into(),
-        ));
-    }
-    let parsed: AcpFileRoot = match text {
-        Some(text) => {
-            toml::from_str(text).map_err(|_| ConfigError::BadAcp("invalid [acp]".into()))?
+    validate_state_dir(state_dir)?;
+    let doc = ConfigDocument::parse(text).map_err(|_| invalid_acp_section())?;
+    load_acp_document(&doc, state_dir, config_dir)
+}
+
+/// Validate the ACP settings from the same snapshot as the application settings.
+pub(crate) fn load_acp_document(
+    doc: &ConfigDocument,
+    state_dir: &Path,
+    config_dir: Option<&Path>,
+) -> Result<AcpConfig, ConfigError> {
+    validate_state_dir(state_dir)?;
+    let section = match doc.values().get("acp") {
+        Some(value) => {
+            AcpFileSection::deserialize(value.clone()).map_err(|_| invalid_acp_section())?
         }
-        None => AcpFileRoot::default(),
+        None => AcpFileSection::default(),
     };
-    let section = parsed.acp.unwrap_or_default();
     let mut limits = acp::ServerLimits::default();
     apply_limit(
         &mut limits.frame_bytes,
@@ -365,10 +371,17 @@ fn apply_duration(
     Ok(())
 }
 
-#[derive(Default, Deserialize)]
-struct AcpFileRoot {
-    #[serde(default)]
-    acp: Option<AcpFileSection>,
+fn validate_state_dir(state_dir: &Path) -> Result<(), ConfigError> {
+    if !state_dir.is_absolute() {
+        return Err(ConfigError::BadAcp(
+            "state directory must be an absolute path".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn invalid_acp_section() -> ConfigError {
+    ConfigError::BadAcp("invalid [acp]".into())
 }
 
 #[derive(Default, Deserialize)]

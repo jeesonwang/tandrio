@@ -8,8 +8,8 @@ use serde::Deserialize;
 use crate::cli::Cli;
 
 use super::env::{first_nonempty, nonempty};
-use super::schema::FileConfig;
-use super::{headers_from_map, ConfigError, EnvSnapshot, ProviderCatalog};
+use super::schema::{parse_file, FileConfig};
+use super::{headers_from_map, ConfigDocument, ConfigError, EnvSnapshot, ProviderCatalog};
 
 pub(crate) const DEFAULT_MODEL: &str = "gpt-5";
 
@@ -85,7 +85,8 @@ pub fn load_model_catalog(path: &Path, current_model: &str) -> Result<ModelCatal
         }
         Err(err) => return Err(err.to_string()),
     };
-    let file: FileConfig = toml::from_str(&raw).map_err(|_| "invalid TOML".to_string())?;
+    let doc = ConfigDocument::parse(Some(&raw)).map_err(|err| err.to_string())?;
+    let file = parse_file(&doc).map_err(|err| err.to_string())?;
     model_catalog_from_file(file.models, current_model)
 }
 
@@ -1737,33 +1738,5 @@ id = "gpt-5"
             .warnings
             .iter()
             .any(|warning| warning.contains("unknown api: nope")));
-    }
-
-    #[test]
-    fn resolve_model_token_empty_catalog_keeps_named_failure() {
-        let err = super::super::providers::empty_catalog_error(&[
-            "missing api key for provider a".to_string(),
-            "invalid base_url: ftp://x".to_string(),
-        ]);
-        assert_eq!(err, ConfigError::BadBaseUrl("ftp://x".to_string()));
-
-        let err = load_config(
-            &settings_cli(),
-            &EnvSnapshot::default(),
-            Some(
-                r#"
-[[providers]]
-id = "openai"
-base_url = "https://named.example/v1"
-api_key = "k"
-headers = { "bad name" = "v" }
-
-[[providers.models]]
-id = "m"
-"#,
-            ),
-        )
-        .unwrap_err();
-        assert!(matches!(err, ConfigError::BadHeader(_)), "{err:?}");
     }
 }

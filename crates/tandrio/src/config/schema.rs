@@ -242,7 +242,7 @@ pub struct ConfigDiagnostic {
     pub error: String,
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("missing API key")]
     MissingApiKey,
@@ -455,11 +455,11 @@ pub(super) fn parse_show_timestamps(value: Option<&toml::Value>) -> ShowTimestam
     }
 }
 
-pub(super) fn parse_file(file: Option<&str>) -> Result<FileConfig, ConfigError> {
-    match file {
-        None => Ok(FileConfig::default()),
-        Some(raw) => toml::from_str(raw).map_err(|_| ConfigError::InvalidToml),
-    }
+pub(super) fn parse_file(doc: &super::ConfigDocument) -> Result<FileConfig, ConfigError> {
+    doc.values()
+        .clone()
+        .try_into()
+        .map_err(|_| ConfigError::InvalidToml)
 }
 
 #[cfg(test)]
