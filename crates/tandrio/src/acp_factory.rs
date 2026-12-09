@@ -1514,13 +1514,12 @@ mod small_model_tests {
 [[providers]]
 id = "main"
 api = "chat_completions"
-base_url = "{}"
+base_url = "{base_url}"
 auth_scheme = "none"
 model_discovery = false
 [[providers.models]]
 id = "test-model"
-"#,
-            base_url
+"#
         )
     }
 
