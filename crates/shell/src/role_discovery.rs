@@ -447,11 +447,12 @@ mod tests {
             config_dir: None,
         };
         let toml_custom = AgentRole {
-            name: "toml_only".into(),
+            name: "custom".into(),
             description: "from toml".into(),
             ..Default::default()
         };
-        let (catalog, outcome) = discover_roles_with_precedence(&[toml_custom], &roots).unwrap();
+        let roles = [toml_custom];
+        let (catalog, outcome) = discover_roles_with_precedence(&roles, &roots).unwrap();
         assert!(!outcome.had_io_error);
         assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
         assert!(outcome.diagnostics[0].contains("default.md"));
@@ -464,7 +465,22 @@ mod tests {
             catalog.get("explorer").unwrap().description,
             "project explorer override"
         );
-        assert!(catalog.get("toml_only").is_some());
+        for (directory, expected) in [
+            (roots.cwd.join(".tandrio/agents"), "from repo"),
+            (
+                roots.git_root.as_ref().unwrap().join(".agents/agents"),
+                "from user",
+            ),
+            (roots.user_dir.as_ref().unwrap().join("agents"), "from home"),
+            (
+                roots.home.as_ref().unwrap().join(".agents/agents"),
+                "from toml",
+            ),
+        ] {
+            fs::remove_file(directory.join("custom.md")).unwrap();
+            let (catalog, _) = discover_roles_with_precedence(&roles, &roots).unwrap();
+            assert_eq!(catalog.get("custom").unwrap().description, expected);
+        }
     }
 
     #[tokio::test]
