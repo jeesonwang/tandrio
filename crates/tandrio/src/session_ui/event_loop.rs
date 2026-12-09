@@ -642,7 +642,14 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             &format!("skill {prompt_id}: {error}"),
                         );
                     }
-                    if let SessionEvent::TurnEnded { .. } = &event {
+                    if let SessionEvent::TurnEnded { outcome, .. } = &event {
+                        let status = if matches!(outcome, shell::TurnOutcome::Completed { .. }) {
+                            "completed"
+                        } else {
+                            "failed"
+                        };
+                        tracing::info!(target: "tandrio::prompt_cache", kind = "prompt_finished",
+                            session_id = rt.handle.session_id().as_str(), status);
                         // The actor sends TurnEnded before the restore oneshot.
                         // An empty receiver must stay so this arm does not splice.
                         match take_turn_ended_restore(&mut rt.cancel_wait) {
@@ -730,6 +737,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             }, if rt.compact_rx.is_some() => {
                 rt.compact_rx = None;
+                let status = match &compact {
+                    Some(Ok(Ok(true))) => "completed",
+                    Some(Ok(Ok(false))) => "empty",
+                    _ => "failed",
+                };
+                tracing::info!(target: "tandrio::prompt_cache", kind = "manual_compaction",
+                    session_id = rt.handle.session_id().as_str(), status);
                 match compact {
                     Some(Ok(Ok(true))) => {}
                     Some(Ok(Ok(false))) => ephemeral_info(view, "nothing to compact", ToastKind::Info),

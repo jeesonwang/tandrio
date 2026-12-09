@@ -983,6 +983,7 @@ async fn run_request(
     let mut format = RequestCacheFormat {
         initial,
         current: initial,
+        sent: MessagesCacheFormat::Disabled,
         accepted_directly: false,
     };
     for attempt in 0..=MAX_RETRIES {
@@ -1002,6 +1003,24 @@ async fn run_request(
             AttemptOutcome::Success(response) => {
                 if format.accepted_directly && format.current != format.initial {
                     cache_limit.confirm(format.current);
+                }
+                if let Some(wire) = request.prompt_cache_options {
+                    let cache_mode = if !wire.enabled {
+                        "disabled"
+                    } else if config.api_backend == ApiBackend::Messages {
+                        match format.sent {
+                            MessagesCacheFormat::Disabled => "disabled",
+                            MessagesCacheFormat::Full | MessagesCacheFormat::Basic => "explicit",
+                        }
+                    } else {
+                        match wire.openai_breakpoints.map(|options| options.mode) {
+                            Some(protocol::PromptCacheMode::Explicit) => "explicit",
+                            _ => "implicit",
+                        }
+                    };
+                    tracing::info!(target: "tandrio::prompt_cache", kind = "request_policy",
+                        request_id = request_id.as_str(), cache_mode,
+                        cache_key_expected = wire.enabled && wire.send_prompt_cache_key);
                 }
                 terminal.complete(response);
                 return;
@@ -1049,6 +1068,7 @@ async fn run_request(
 struct RequestCacheFormat {
     initial: MessagesCacheFormat,
     current: MessagesCacheFormat,
+    sent: MessagesCacheFormat,
     accepted_directly: bool,
 }
 
@@ -1102,7 +1122,7 @@ async fn do_attempt(
             Err(error) => return AttemptOutcome::Fatal(error),
         }
     };
-    let (response, redirected) = match send_encoded(
+    let (response, redirected, sent) = match send_encoded(
         config,
         client,
         &url,
@@ -1119,6 +1139,7 @@ async fn do_attempt(
     };
 
     format.accepted_directly = !redirected;
+    format.sent = sent;
     let _ = event_tx.send(SamplingEvent::StreamStarted {
         request_id: request_id.to_string(),
     });
@@ -1197,7 +1218,7 @@ async fn send_encoded(
     cancel: &CancellationToken,
     format: &mut MessagesCacheFormat,
     mut body: serde_json::Value,
-) -> Result<(reqwest::Response, bool), AttemptOutcome> {
+) -> Result<(reqwest::Response, bool, MessagesCacheFormat), AttemptOutcome> {
     loop {
         let sent = if config.api_backend == ApiBackend::Messages {
             format.apply(&mut body)
@@ -1292,7 +1313,7 @@ async fn send_encoded(
         }
         let redirected = redirect == RedirectOutcome::Followed;
         if status == 200 {
-            return Ok((response, redirected));
+            return Ok((response, redirected, sent));
         }
         let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
         let retry_after = header_text(response.headers(), reqwest::header::RETRY_AFTER.as_str());
