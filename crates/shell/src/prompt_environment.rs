@@ -168,14 +168,22 @@ mod tests {
             .current_dir(&root)
             .output()
             .expect("git init");
-        if !init.status.success() {
-            return;
-        }
+        assert!(
+            init.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init.stderr)
+        );
         fs::write(root.join("tracked.txt"), "hello\n").unwrap();
-        let _ = std::process::Command::new("git")
+        let add = std::process::Command::new("git")
             .args(["add", "tracked.txt"])
             .current_dir(&root)
-            .status();
+            .output()
+            .expect("git add");
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
 
         let env = resolve_prompt_environment(&root, date(), &BackendShell::Unknown, true, false);
         assert!(env.contains("<git_branch>main</git_branch>"), "{env}");
