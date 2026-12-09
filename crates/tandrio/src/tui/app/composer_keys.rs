@@ -30,6 +30,22 @@ impl TuiView {
         let is_exact_ctrl_b = (key.code == KeyCode::Char('\u{0002}') && key.modifiers.is_empty())
             || (matches!(key.code, KeyCode::Char('b' | 'B'))
                 && key.modifiers == KeyModifiers::CONTROL);
+        if is_exact_ctrl_b
+            && !self.subagent_view_stack.is_empty()
+            && !self.modal_overlay_open()
+            && self.permission.is_none()
+            && self.focus == Focus::Input
+            && !self.slash_card_open()
+            && !self.mention_card_open()
+            && self.input.is_empty()
+        {
+            self.toast(
+                "Only available in root session",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
         if is_exact_ctrl_b && self.can_ctrl_b_background() {
             return Some(InputEvent::BackgroundActiveBash);
         }
@@ -121,6 +137,9 @@ impl TuiView {
     pub(super) fn steer_submit_from_composer(&mut self) -> Option<InputEvent> {
         if self.slash_card_open() || self.mention_card_open() {
             return None;
+        }
+        if !self.subagent_view_stack.is_empty() {
+            return self.submit_subagent_composer();
         }
         if self.replace_pending {
             self.toast(

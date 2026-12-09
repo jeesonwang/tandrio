@@ -137,6 +137,32 @@ impl SessionView for NullView {
         let _ = entries;
     }
 
+    fn subagent_submit_settled(
+        &mut self,
+        _session_id: &str,
+        _draft_generation: u64,
+        outcome: Result<(), String>,
+    ) {
+        if let Err(err) = outcome {
+            self.system(&err, SystemKind::Error);
+        }
+    }
+
+    fn subagent_cancel_settled(&mut self, _session_id: &str, outcome: shell::HostCancelOutcome) {
+        match outcome {
+            shell::HostCancelOutcome::Confirmed => {}
+            shell::HostCancelOutcome::StaleOrIdle => {
+                self.system("subagent turn already finished", SystemKind::Info);
+            }
+            shell::HostCancelOutcome::TimedOut => {
+                self.system("subagent stop timed out", SystemKind::Error);
+            }
+            shell::HostCancelOutcome::Failed(err) => {
+                self.system(&format!("subagent stop failed: {err}"), SystemKind::Error);
+            }
+        }
+    }
+
     fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
         match cmd {
             OverlayCommand::Open(_) => OverlayAck::Unhosted,

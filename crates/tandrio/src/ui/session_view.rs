@@ -112,6 +112,20 @@ pub trait SessionView: Send {
     fn bind_subagent_reader(&mut self, reader: Option<std::sync::Arc<dyn tools::AgentControl>>) {
         let _ = reader;
     }
+    fn subagent_submit_settled(
+        &mut self,
+        session_id: &str,
+        draft_generation: u64,
+        outcome: Result<(), String>,
+    ) {
+        let _ = (session_id, draft_generation, outcome);
+    }
+    fn subagent_cancel_settled(&mut self, session_id: &str, outcome: shell::HostCancelOutcome) {
+        let _ = (session_id, outcome);
+    }
+    fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {
+        let _ = (session_id, agent_path);
+    }
     fn clear_todos(&mut self) {}
     fn foreground_bash_spawned(&mut self, call_id: &str) {
         let _ = call_id;

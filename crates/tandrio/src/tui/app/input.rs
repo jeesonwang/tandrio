@@ -306,6 +306,14 @@ impl TuiView {
             if self.slash_card_open() || self.mention_card_open() {
                 return None;
             }
+            if !self.subagent_view_stack.is_empty() {
+                self.toast(
+                    "Only available in root session",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+                return None;
+            }
             return Some(InputEvent::CyclePermission);
         }
         if self.slash_card_open() {

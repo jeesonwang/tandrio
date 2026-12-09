@@ -215,8 +215,12 @@ impl TuiView {
         if matches!(event, SessionEvent::TurnEnded { .. }) {
             if !correlation.session_id.is_empty() {
                 self.subagent_cancelling.remove(&correlation.session_id);
+                self.subagent_cancelling_turns
+                    .remove(&correlation.session_id);
             }
             self.subagent_cancelling.remove(&correlation.agent_path);
+            self.subagent_cancelling_turns
+                .remove(&correlation.agent_path);
         }
         let key = correlation_mirror_key(correlation);
         if !self.accepts_subagent_mirror(key, &correlation.agent_path) {
@@ -280,6 +284,7 @@ impl TuiView {
             for view in removed {
                 self.subagent_mirrors.remove(view.mirror_key());
             }
+            self.sync_subagent_scope();
             if self.active_draft_key() != before_key {
                 self.restore_active_session_draft();
                 if self.subagent_view_stack.is_empty() {
@@ -348,11 +353,37 @@ impl TuiView {
         }
     }
 
+    pub(super) fn subagent_cwd(&self, agent_path: &str) -> PathBuf {
+        self.subagent_reader
+            .as_ref()
+            .and_then(|reader| reader.agent_cwd(agent_path))
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+
+    pub(super) fn active_composer_cwd(&self) -> PathBuf {
+        match self.active_subagent_view() {
+            Some(view) => self.subagent_cwd(&view.agent_path),
+            None => self.cwd.clone(),
+        }
+    }
+
+    pub(super) fn sync_subagent_scope(&mut self) {
+        self.input
+            .set_subagent_scope(!self.subagent_view_stack.is_empty());
+        self.mention_list = None;
+        self.mention_truncation_toasted = false;
+    }
+
     pub(super) fn sync_open_child_settings(&mut self) {
         let show = self.transcript.show_timestamps();
-        let cwd = self.cwd.clone();
         let cards = self.run_edit;
-        for view in &mut self.subagent_view_stack {
+        let child_cwds: Vec<PathBuf> = self
+            .subagent_view_stack
+            .iter()
+            .map(|view| self.subagent_cwd(&view.agent_path))
+            .collect();
+        for (view, cwd) in self.subagent_view_stack.iter_mut().zip(child_cwds) {
             view.transcript.set_cwd(&cwd);
             view.transcript.set_show_timestamps(show);
             view.transcript.set_run_edit_cards(cards);
@@ -1077,6 +1108,7 @@ impl TuiView {
             self.subagent_cancelling.insert(session_id.to_string());
         } else {
             self.subagent_cancelling.remove(session_id);
+            self.subagent_cancelling_turns.remove(session_id);
         }
         self.dirty = true;
     }
@@ -1088,8 +1120,30 @@ impl TuiView {
         if snapshot.status != tools::AgentStatus::Running {
             if !snapshot.session_id.is_empty() {
                 self.subagent_cancelling.remove(&snapshot.session_id);
+                self.subagent_cancelling_turns.remove(&snapshot.session_id);
             }
             self.subagent_cancelling.remove(&snapshot.canonical_path);
+            self.subagent_cancelling_turns
+                .remove(&snapshot.canonical_path);
+        } else {
+            let sid_stale = !snapshot.session_id.is_empty()
+                && self
+                    .subagent_cancelling_turns
+                    .get(&snapshot.session_id)
+                    .is_some_and(|turn| *turn != snapshot.active_turn_id);
+            let path_stale = self
+                .subagent_cancelling_turns
+                .get(&snapshot.canonical_path)
+                .is_some_and(|turn| *turn != snapshot.active_turn_id);
+            if sid_stale || path_stale {
+                if !snapshot.session_id.is_empty() {
+                    self.subagent_cancelling.remove(&snapshot.session_id);
+                    self.subagent_cancelling_turns.remove(&snapshot.session_id);
+                }
+                self.subagent_cancelling.remove(&snapshot.canonical_path);
+                self.subagent_cancelling_turns
+                    .remove(&snapshot.canonical_path);
+            }
         }
     }
 
@@ -1109,7 +1163,6 @@ impl TuiView {
         .then_some("Ctrl+C stop turn")
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn upgrade_replayed_subagent_view_to_live(
         &mut self,
         session_id: &str,
@@ -1118,7 +1171,12 @@ impl TuiView {
         let mut upgraded = false;
         let mut migrated_from: Option<String> = None;
         let mut upgraded_targets: Vec<(String, String)> = Vec::new();
-        for view in &mut self.subagent_view_stack {
+        let child_cwds: Vec<PathBuf> = self
+            .subagent_view_stack
+            .iter()
+            .map(|view| self.subagent_cwd(&view.agent_path))
+            .collect();
+        for (view, child_cwd) in self.subagent_view_stack.iter_mut().zip(child_cwds) {
             if !view.matches_key_or_path(session_id, agent_path) {
                 continue;
             }
@@ -1172,7 +1230,7 @@ impl TuiView {
                 _ => {
                     if view.missing {
                         let mut transcript = TranscriptModel::default();
-                        transcript.set_cwd(&self.cwd);
+                        transcript.set_cwd(&child_cwd);
                         transcript.set_show_timestamps(self.transcript.show_timestamps());
                         transcript.set_run_edit_cards(self.run_edit);
                         transcript.set_owner_agent_path(&view.agent_path);
@@ -1201,6 +1259,10 @@ impl TuiView {
             }
             if self.subagent_cancelling.remove(&old_path) {
                 self.subagent_cancelling.insert(session_id.to_string());
+            }
+            if let Some(turn) = self.subagent_cancelling_turns.remove(&old_path) {
+                self.subagent_cancelling_turns
+                    .insert(session_id.to_string(), turn);
             }
             if self.overlays.last_opened_subagent_session_id.as_deref() == Some(old_path.as_str()) {
                 self.overlays.last_opened_subagent_session_id = Some(session_id.to_string());
@@ -1308,13 +1370,14 @@ impl TuiView {
             activity_units: Vec::new(),
             activity_state: ActivityState::default(),
         });
+        self.sync_subagent_scope();
         self.restore_active_session_draft();
         self.dirty = true;
     }
 
     fn fresh_child_transcript(&self, owner_path: &str) -> TranscriptModel {
         let mut transcript = TranscriptModel::default();
-        transcript.set_cwd(&self.cwd);
+        transcript.set_cwd(&self.subagent_cwd(owner_path));
         transcript.set_show_timestamps(self.transcript.show_timestamps());
         transcript.set_run_edit_cards(self.run_edit);
         transcript.set_owner_agent_path(owner_path);
@@ -1333,6 +1396,7 @@ impl TuiView {
         let agent_path = view.agent_path.clone();
         self.drop_mirror_if_unresident(&view);
         self.text_selection = None;
+        self.sync_subagent_scope();
         self.restore_active_session_draft();
         if self.subagent_view_stack.is_empty() {
             self.sync_queue_card_slot();
@@ -1432,7 +1496,7 @@ impl TuiView {
     }
 
     fn sync_child_scrollback(&mut self, width: usize) {
-        let cwd = self.cwd.clone();
+        let cwd = self.active_composer_cwd();
         let Some(view) = self.subagent_view_stack.last_mut() else {
             return;
         };
@@ -1519,6 +1583,419 @@ impl TuiView {
             width,
             palette(self.theme).dim,
         )
+    }
+
+    fn active_subagent_target(&self) -> Option<(String, String, String, Option<String>)> {
+        let view = self.active_subagent_view()?;
+        let snap = self.subagents.iter().find(|row| view.matches_snapshot(row));
+        let root_session_id = if !self.root_session_id.is_empty() {
+            self.root_session_id.clone()
+        } else {
+            snap.map(|row| row.root_session_id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| self.bound_changes_session.clone())
+        };
+        let session_id = if !view.session_id.is_empty() {
+            view.session_id.clone()
+        } else {
+            snap.map(|row| row.session_id.clone()).unwrap_or_default()
+        };
+        let expected_turn_id = snap.and_then(|row| row.active_turn_id.clone());
+        Some((
+            root_session_id,
+            session_id,
+            view.agent_path.clone(),
+            expected_turn_id,
+        ))
+    }
+
+    fn matching_skill_slash_name(&self, name: &str) -> Option<String> {
+        let normalized = skills::normalize_skill_name(name);
+        self.skill_slash.iter().find_map(|entry| {
+            let raw_name = entry.command.strip_prefix('/')?;
+            if raw_name == name || (!normalized.is_empty() && raw_name == normalized) {
+                Some(raw_name.to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn ensure_subagent_submit_ready(&mut self) -> Option<(String, String, String, Option<String>)> {
+        let view = self.active_subagent_view()?;
+        if view.missing {
+            self.toast(
+                "Subagent is unavailable",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        let Some(snap) = self.subagents.iter().find(|row| view.matches_snapshot(row)) else {
+            self.toast(
+                "Subagent is unavailable",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        };
+        if snap.status == tools::AgentStatus::PendingInit {
+            self.toast(
+                "Subagent is starting; wait until ready",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        if !snap.resident && !snap.resumable {
+            self.toast(
+                "Subagent is unavailable",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        if snap.status == tools::AgentStatus::Shutdown && !snap.resumable {
+            self.toast(
+                "Subagent has stopped",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        let target = self.active_subagent_target()?;
+        if target.1.is_empty() {
+            self.toast(
+                "Subagent session unavailable",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        Some(target)
+    }
+
+    fn build_subagent_skill_invoke(
+        &mut self,
+        name: String,
+        args: String,
+        original_input: String,
+    ) -> Option<InputEvent> {
+        let (root_session_id, session_id, agent_path, expected_turn_id) =
+            self.ensure_subagent_submit_ready()?;
+        self.sync_active_draft_version();
+        let draft_generation = self.active_draft_generation;
+        Some(InputEvent::SubagentSkillInvoke {
+            root_session_id,
+            session_id,
+            agent_path,
+            expected_turn_id,
+            draft_generation,
+            name,
+            args,
+            original_input,
+        })
+    }
+
+    pub(super) fn submit_subagent_composer(&mut self) -> Option<InputEvent> {
+        if self.active_subagent_view().is_none() {
+            return None;
+        }
+        if self.input.buffer().trim().is_empty()
+            && self.input.image_spans().is_empty()
+            && !self.input.has_pending_continuation()
+        {
+            return None;
+        }
+        if self.input.has_line_continuation() {
+            let _ = self.input.take_submission();
+            self.note_composer_replaced();
+            self.sync_active_draft_version();
+            return None;
+        }
+        if self.replace_pending {
+            self.toast(
+                "session operation in progress",
+                Duration::from_secs(2),
+                ToastKind::Danger,
+            );
+            return None;
+        }
+        let submission = self.input.preview_submission()?;
+        if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
+            return None;
+        }
+        if submission.image_spans.is_empty() {
+            match crate::input::parse_input(&submission.command_text) {
+                crate::input::ParsedInput::Empty => return None,
+                crate::input::ParsedInput::Prompt(_) => {}
+                crate::input::ParsedInput::Slash(cmd) => {
+                    if let crate::input::SlashCommand::Unknown(ref raw) = cmd {
+                        if !crate::session_ui::is_removed_skill_slash(raw) {
+                            if let Some((name, args)) = crate::session_ui::unknown_skill_parts(raw)
+                            {
+                                if let Some(canonical_name) = self.matching_skill_slash_name(&name)
+                                {
+                                    return self.build_subagent_skill_invoke(
+                                        canonical_name,
+                                        args,
+                                        submission.text,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if !crate::input::is_subagent_allowed_command(&cmd) {
+                        self.toast(
+                            "Only available in root session",
+                            Duration::from_secs(2),
+                            ToastKind::Info,
+                        );
+                        return None;
+                    }
+                    match cmd {
+                        crate::input::SlashCommand::SkillInvoke { name, args } => {
+                            let canonical_name =
+                                self.matching_skill_slash_name(&name).unwrap_or(name);
+                            return self.build_subagent_skill_invoke(
+                                canonical_name,
+                                args,
+                                submission.text,
+                            );
+                        }
+                        crate::input::SlashCommand::Copy => {
+                            let last_only =
+                                submission.command_text.split_whitespace().nth(1) == Some("last");
+                            let _ = self.input.take_submission();
+                            self.note_composer_replaced();
+                            self.sync_active_draft_version();
+                            let (_, session_id, agent_path, _) = self.active_subagent_target()?;
+                            return Some(InputEvent::SubagentCopy {
+                                session_id,
+                                agent_path,
+                                last_only,
+                            });
+                        }
+                        crate::input::SlashCommand::Help
+                        | crate::input::SlashCommand::Subagents
+                        | crate::input::SlashCommand::Agents
+                        | crate::input::SlashCommand::Tasks
+                        | crate::input::SlashCommand::McpList
+                        | crate::input::SlashCommand::SkillsList => {
+                            let _ = self.input.take_submission();
+                            self.note_composer_replaced();
+                            self.sync_active_draft_version();
+                            return Some(InputEvent::Line(submission.text));
+                        }
+                        _ => {
+                            self.toast(
+                                "Only available in root session",
+                                Duration::from_secs(2),
+                                ToastKind::Info,
+                            );
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        let (root_session_id, session_id, agent_path, expected_turn_id) =
+            self.ensure_subagent_submit_ready()?;
+        self.sync_active_draft_version();
+        let draft_generation = self.active_draft_generation;
+        Some(InputEvent::SubagentSubmit {
+            root_session_id,
+            session_id,
+            agent_path,
+            expected_turn_id,
+            draft_generation,
+            submission,
+        })
+    }
+
+    pub(super) fn handle_subagent_ctrl_c(&mut self) -> Option<InputEvent> {
+        let view = self.active_subagent_view()?;
+        if view.missing {
+            self.toast(
+                "Subagent is unavailable",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        let Some(snap) = self
+            .subagents
+            .iter()
+            .find(|row| view.matches_snapshot(row))
+            .cloned()
+        else {
+            self.toast(
+                "Subagent is unavailable",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        };
+        if snap.status == tools::AgentStatus::PendingInit {
+            self.toast(
+                "Subagent is starting; wait until ready",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        if !snap.resident {
+            self.toast(
+                "Subagent is not loaded",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        if snap.status != tools::AgentStatus::Running && snap.active_turn_id.is_none() {
+            self.toast(
+                "Subagent is not running",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        let (root_session_id, session_id, agent_path, expected_turn_id) =
+            self.active_subagent_target()?;
+        if session_id.is_empty() {
+            self.toast(
+                "Subagent session unavailable",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
+        let cancelling_same = (self.subagent_cancelling.contains(&session_id)
+            || self.subagent_cancelling.contains(&agent_path))
+            && self
+                .subagent_cancelling_turns
+                .get(&session_id)
+                .or_else(|| self.subagent_cancelling_turns.get(&agent_path))
+                .is_none_or(|turn| *turn == expected_turn_id);
+        if cancelling_same {
+            return None;
+        }
+        self.subagent_cancelling.insert(session_id.clone());
+        self.subagent_cancelling_turns
+            .insert(session_id.clone(), expected_turn_id.clone());
+        self.dirty = true;
+        Some(InputEvent::SubagentCancel {
+            root_session_id,
+            session_id,
+            agent_path,
+            expected_turn_id,
+        })
+    }
+
+    pub(crate) fn subagent_submit_settled(
+        &mut self,
+        session_id: &str,
+        draft_generation: u64,
+        outcome: Result<(), String>,
+    ) {
+        if session_id.is_empty() {
+            return;
+        }
+        self.sync_active_draft_version();
+        let active_matches = self
+            .active_subagent_view()
+            .is_some_and(|view| !view.session_id.is_empty() && view.session_id == session_id);
+        match outcome {
+            Ok(()) => {
+                if active_matches {
+                    if self.active_draft_generation == draft_generation {
+                        self.input.clear();
+                        self.note_composer_replaced();
+                        let next_gen = draft_generation.saturating_add(1);
+                        self.active_draft_generation = next_gen;
+                        self.session_drafts.insert(
+                            session_id.to_string(),
+                            VersionedDraft {
+                                generation: next_gen,
+                                draft: ComposerDraft::default(),
+                            },
+                        );
+                        self.sync_mention_list();
+                        self.dirty = true;
+                    }
+                } else if let Some(entry) = self.session_drafts.get_mut(session_id) {
+                    if entry.generation == draft_generation {
+                        entry.generation = draft_generation.saturating_add(1);
+                        entry.draft = ComposerDraft::default();
+                    }
+                }
+            }
+            Err(err) => {
+                if active_matches {
+                    self.toast(&err, Duration::from_secs(3), ToastKind::Danger);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn subagent_cancel_settled(
+        &mut self,
+        session_id: &str,
+        outcome: shell::HostCancelOutcome,
+    ) {
+        if session_id.is_empty() {
+            return;
+        }
+        let matching_paths: Vec<String> = self
+            .subagents
+            .iter()
+            .filter(|row| row.session_id == session_id)
+            .map(|row| row.canonical_path.clone())
+            .chain(
+                self.subagent_view_stack
+                    .iter()
+                    .filter(|view| view.session_id == session_id)
+                    .map(|view| view.agent_path.clone()),
+            )
+            .collect();
+        self.subagent_cancelling.remove(session_id);
+        self.subagent_cancelling_turns.remove(session_id);
+        for path in matching_paths {
+            self.subagent_cancelling.remove(&path);
+            self.subagent_cancelling_turns.remove(&path);
+        }
+        let active_matches = self
+            .active_subagent_view()
+            .is_some_and(|view| !view.session_id.is_empty() && view.session_id == session_id);
+        if !active_matches {
+            return;
+        }
+        match outcome {
+            shell::HostCancelOutcome::Confirmed => {}
+            shell::HostCancelOutcome::StaleOrIdle => {
+                self.toast(
+                    "Subagent already idle",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+            }
+            shell::HostCancelOutcome::TimedOut => {
+                self.toast(
+                    "Cancel timed out; subagent still stopping",
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
+            }
+            shell::HostCancelOutcome::Failed(reason) => {
+                self.toast(
+                    &format!("Cancel failed: {reason}"),
+                    Duration::from_secs(3),
+                    ToastKind::Danger,
+                );
+            }
+        }
+        self.dirty = true;
     }
 }
 

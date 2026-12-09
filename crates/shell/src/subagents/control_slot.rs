@@ -201,6 +201,14 @@ impl AgentControl for AgentControlSlot {
         self.bound()?.read_transcript(target_path)
     }
 
+    fn agent_cwd(&self, target_path: &str) -> Option<std::path::PathBuf> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|control| control.agent_cwd(target_path))
+    }
+
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
         self.bound()?.list_tree_tasks().await
     }

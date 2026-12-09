@@ -11,8 +11,8 @@ use super::text_element::{
     snap_cursor_left, snap_cursor_right, InputElement, InputElementKind,
 };
 use super::{
-    is_slash_prefix, slash_commands, slash_completed_command_range, slash_matches_with,
-    SkillSlashEntry, SlashEntryView,
+    is_builtin_allowed_in_scope, is_slash_prefix, slash_commands, slash_completed_command_range,
+    slash_matches_for_scope, SkillSlashEntry, SlashEntryView,
 };
 use crate::input::split_continuation;
 use crate::ui::{image_chip_text, image_display_high_water};
@@ -103,6 +103,7 @@ pub struct InputBox {
     preferred_col: Option<usize>,
     undo: UndoState,
     skill_slash: Vec<SkillSlashEntry>,
+    subagent_scope: bool,
     #[cfg(test)]
     edit_refreshes: usize,
 }
@@ -591,6 +592,51 @@ impl InputBox {
         true
     }
 
+    pub fn has_line_continuation(&self) -> bool {
+        let replace_slash = self.image_spans.is_empty()
+            && !self.slash_dismissed
+            && !self.slash_hits_for(&self.buffer).is_empty();
+        let line = if replace_slash {
+            match self.entry_for(&self.buffer) {
+                Some(entry) => entry.command,
+                None => self.buffer.clone(),
+            }
+        } else {
+            self.buffer.clone()
+        };
+        split_continuation(&line).is_some()
+    }
+
+    pub fn preview_submission(&self) -> Option<crate::ui::Submission> {
+        let replace_slash = self.image_spans.is_empty()
+            && !self.slash_dismissed
+            && !self.slash_hits_for(&self.buffer).is_empty();
+        let line = if replace_slash {
+            match self.entry_for(&self.buffer) {
+                Some(entry) => entry.command,
+                None => self.buffer.clone(),
+            }
+        } else {
+            self.buffer.clone()
+        };
+        if split_continuation(&line).is_some() {
+            return None;
+        }
+        let (text, spans) = match &self.pending_cont {
+            Some(prev) => {
+                let joined = join_pending_line(prev.clone(), line, self.image_spans.clone());
+                (joined.text, joined.image_spans)
+            }
+            None => (line, self.image_spans.clone()),
+        };
+        let command_text = command_text_for(&text, &spans);
+        Some(crate::ui::Submission {
+            text,
+            image_spans: spans,
+            command_text,
+        })
+    }
+
     pub fn take_submission(&mut self) -> Option<crate::ui::Submission> {
         let raw = std::mem::take(&mut self.buffer);
         let spans = std::mem::take(&mut self.image_spans);
@@ -867,9 +913,17 @@ impl InputBox {
 
     pub(crate) fn slash_paint_range(&self) -> Option<(usize, usize)> {
         slash_completed_command_range(&self.buffer, self.cursor, |cmd| {
-            slash_commands().iter().any(|entry| entry.command == cmd)
-                || self.skill_slash.iter().any(|entry| entry.command == cmd)
+            slash_commands().iter().any(|entry| {
+                entry.command == cmd && is_builtin_allowed_in_scope(cmd, self.subagent_scope)
+            }) || self.skill_slash.iter().any(|entry| entry.command == cmd)
         })
+    }
+
+    pub fn set_subagent_scope(&mut self, active: bool) {
+        if self.subagent_scope != active {
+            self.subagent_scope = active;
+            self.clamp_slash_idx();
+        }
     }
 
     pub fn selected_slash(&self) -> Option<SlashEntryView> {
@@ -908,7 +962,7 @@ impl InputBox {
     }
 
     fn slash_hits_for(&self, buffer: &str) -> Vec<SlashEntryView> {
-        slash_matches_with(buffer, &self.skill_slash)
+        slash_matches_for_scope(buffer, &self.skill_slash, self.subagent_scope)
     }
 
     fn clamp_slash_idx(&mut self) {

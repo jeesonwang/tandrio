@@ -234,6 +234,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         Some(path) => read_startup_model(path).unwrap_or_else(|_| DEFAULT_MODEL.into()),
         None => DEFAULT_MODEL.into(),
     };
+    let (subagent_submit_tx, subagent_submit_rx) = mpsc::unbounded_channel();
+    let (subagent_cancel_tx, subagent_cancel_rx) = mpsc::unbounded_channel();
     let mut rt = SessionRuntime {
         handle,
         permission,
@@ -291,6 +293,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         show_timestamps,
         live_auto_compact_threshold,
         route_memory,
+        in_flight_subagent_cancels: HashSet::new(),
+        subagent_submit_tx,
+        subagent_submit_rx,
+        subagent_cancel_tx,
+        subagent_cancel_rx,
     };
     if let Ok(items) = rt.handle.items().await {
         rt.seed_completed_tasks(&items);
@@ -823,6 +830,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             None
                         };
                         rt.queued_asks.clear();
+                        rt.in_flight_subagent_cancels.clear();
+                        while rt.subagent_submit_rx.try_recv().is_ok() {}
+                        while rt.subagent_cancel_rx.try_recv().is_ok() {}
                         rail_tasks.cancel();
                         install_prepared_session(
                             &mut rt.handle,
@@ -991,6 +1001,54 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 match update {
                     Ok(()) => view.set_changes(&changes_rx.borrow_and_update()),
                     Err(_) => changes_open = false,
+                }
+            },
+            Some(settled) = rt.subagent_submit_rx.recv() => {
+                if settled.root_session_id == rt.handle.session_id() {
+                    match settled.outcome {
+                        Ok(
+                            tools::SubagentUserSubmitOutcome::StartedTurn { .. }
+                            | tools::SubagentUserSubmitOutcome::SteeredTurn { .. },
+                        ) => {
+                            view.subagent_submit_settled(
+                                &settled.session_id,
+                                settled.draft_generation,
+                                Ok(()),
+                            );
+                        }
+                        Ok(tools::SubagentUserSubmitOutcome::ReloadedAndStarted {
+                            session_id,
+                            ..
+                        }) => {
+                            view.upgrade_subagent_to_live(&session_id, &settled.agent_path);
+                            view.subagent_submit_settled(
+                                &session_id,
+                                settled.draft_generation,
+                                Ok(()),
+                            );
+                        }
+                        Ok(tools::SubagentUserSubmitOutcome::Rejected(reason)) => {
+                            view.subagent_submit_settled(
+                                &settled.session_id,
+                                settled.draft_generation,
+                                Err(reason),
+                            );
+                        }
+                        Err(err) => {
+                            view.subagent_submit_settled(
+                                &settled.session_id,
+                                settled.draft_generation,
+                                Err(err),
+                            );
+                        }
+                    }
+                }
+            },
+            Some(cancel) = rt.subagent_cancel_rx.recv() => {
+                rt.in_flight_subagent_cancels
+                    .remove(&(cancel.session_id.clone(), cancel.expected_turn_id.clone()));
+                if cancel.root_session_id == rt.handle.session_id() {
+                    view.subagent_cancel_settled(&cancel.session_id, cancel.outcome);
                 }
             },
             _ = ticks.tick(), if view.needs_frame() || view.needs_running_task_poll() => {

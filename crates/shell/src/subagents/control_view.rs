@@ -248,6 +248,13 @@ impl AgentControl for AgentControlView {
         self.manager.read_transcript(resolved.as_str())
     }
 
+    fn agent_cwd(&self, target_path: &str) -> Option<std::path::PathBuf> {
+        match self.resolve_view_path(target_path) {
+            Ok(resolved) => self.manager.agent_cwd(resolved.as_str()),
+            Err(_) => self.manager.agent_cwd(target_path),
+        }
+    }
+
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
         self.manager.list_tree_tasks().await
     }

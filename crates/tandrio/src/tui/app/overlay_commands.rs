@@ -25,7 +25,11 @@ impl TuiView {
                 }
                 OverlayOpen::Mcps { servers } => {
                     self.cancel_esc_arm();
+                    let read_only = !self.subagent_view_stack.is_empty();
                     let ack = self.overlays.open(OverlayOpen::Mcps { servers });
+                    if let Some(state) = self.overlays.mcps.as_mut() {
+                        state.read_only = read_only;
+                    }
                     self.dismiss_peer_modals(OverlayKind::Mcps);
                     self.focus = Focus::Input;
                     self.dirty = true;
@@ -33,7 +37,11 @@ impl TuiView {
                 }
                 OverlayOpen::Skills { items } => {
                     self.cancel_esc_arm();
+                    let read_only = !self.subagent_view_stack.is_empty();
                     let ack = self.overlays.open(OverlayOpen::Skills { items });
+                    if let Some(state) = self.overlays.skills.as_mut() {
+                        state.read_only = read_only;
+                    }
                     self.dismiss_peer_modals(OverlayKind::Skills);
                     self.focus = Focus::Input;
                     self.dirty = true;

@@ -44,6 +44,31 @@ impl SlashEntryView {
         }
     }
 
+    fn from_static_for_scope(entry: &SlashEntry, subagent_active: bool) -> Self {
+        if subagent_active {
+            match entry.command {
+                "/mcps" => {
+                    return Self {
+                        command: entry.command.to_string(),
+                        help: "List MCP servers (read-only)".to_string(),
+                        tab: entry.tab.to_string(),
+                        ghost: String::new(),
+                    };
+                }
+                "/skills" => {
+                    return Self {
+                        command: entry.command.to_string(),
+                        help: "List skills or invoke one".to_string(),
+                        tab: entry.tab.to_string(),
+                        ghost: " [<name>]".to_string(),
+                    };
+                }
+                _ => {}
+            }
+        }
+        Self::from_static(entry)
+    }
+
     fn from_skill(entry: &SkillSlashEntry) -> Self {
         Self {
             command: entry.command.clone(),
@@ -296,7 +321,7 @@ pub fn slash_matches(buffer: &str) -> Vec<&'static SlashEntry> {
     ranked.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
-fn is_builtin_allowed_in_scope(command: &str, subagent_active: bool) -> bool {
+pub(crate) fn is_builtin_allowed_in_scope(command: &str, subagent_active: bool) -> bool {
     if !subagent_active {
         return true;
     }
@@ -320,8 +345,14 @@ pub fn slash_matches_for_scope(
         .enumerate()
         .filter(|(_, entry)| is_builtin_allowed_in_scope(entry.command, subagent_active))
         .filter_map(|(index, entry)| {
-            slash_match_rank(query, entry.command)
-                .map(|rank| (0, rank, index, SlashEntryView::from_static(entry)))
+            slash_match_rank(query, entry.command).map(|rank| {
+                (
+                    0,
+                    rank,
+                    index,
+                    SlashEntryView::from_static_for_scope(entry, subagent_active),
+                )
+            })
         })
         .collect();
     ranked.extend(skills.iter().enumerate().filter_map(|(index, entry)| {
@@ -332,6 +363,7 @@ pub fn slash_matches_for_scope(
     ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
+#[cfg(test)]
 pub fn slash_matches_with(buffer: &str, skills: &[SkillSlashEntry]) -> Vec<SlashEntryView> {
     slash_matches_for_scope(buffer, skills, false)
 }
@@ -352,8 +384,16 @@ pub fn slash_ghost(buffer: &str, command: &str, ghost: &str) -> String {
 
 /// Argument hint after a completed `/command ` while the user has not typed args.
 /// The leading space lives in the buffer, so the returned hint has none.
-pub fn slash_argument_ghost(buffer: &str, cursor: usize) -> String {
-    let known = |cmd: &str| slash_commands().iter().any(|entry| entry.command == cmd);
+pub fn slash_argument_ghost_for_scope(
+    buffer: &str,
+    cursor: usize,
+    subagent_active: bool,
+) -> String {
+    let known = |cmd: &str| {
+        slash_commands()
+            .iter()
+            .any(|entry| entry.command == cmd && is_builtin_allowed_in_scope(cmd, subagent_active))
+    };
     let Some((start, end)) = slash_completed_command_range(buffer, cursor, known) else {
         return String::new();
     };
@@ -365,12 +405,26 @@ pub fn slash_argument_ghost(buffer: &str, cursor: usize) -> String {
         return String::new();
     }
     let command = &buffer[start..end];
+    if subagent_active {
+        match command {
+            "/mcps" => return String::new(),
+            "/skills" => return "[<name>]".to_string(),
+            _ => {}
+        }
+    }
     slash_commands()
         .iter()
         .find(|entry| entry.command == command)
         .map(|entry| entry.ghost.trim_start().to_string())
         .filter(|hint| !hint.is_empty())
         .unwrap_or_default()
+}
+
+/// Argument hint after a completed `/command ` while the user has not typed args.
+/// The leading space lives in the buffer, so the returned hint has none.
+#[cfg(test)]
+pub fn slash_argument_ghost(buffer: &str, cursor: usize) -> String {
+    slash_argument_ghost_for_scope(buffer, cursor, false)
 }
 
 pub struct HelpRow {

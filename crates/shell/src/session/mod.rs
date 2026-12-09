@@ -81,8 +81,8 @@ pub use events::{
 pub use handle::DeleteError;
 pub(crate) use handle::SessionRef;
 pub use handle::{
-    ActorExitProbe, ClientPromptReceipts, SessionHandle, SubmittedOperation, SubmittedPrompt,
-    SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
+    ActorExitProbe, ClientPromptReceipts, SessionHandle, SubagentHostHandle, SubmittedOperation,
+    SubmittedPrompt, SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
 };
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{

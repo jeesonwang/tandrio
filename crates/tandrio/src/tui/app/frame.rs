@@ -47,8 +47,9 @@ impl TuiView {
         };
         let slash_open = self.slash_card_open();
         let mention_open = self.mention_card_open();
+        let subagent_active = self.active_subagent_view().is_some();
         let slash_entries = if slash_open {
-            slash_matches_with(self.input.buffer(), &self.skill_slash)
+            slash_matches_for_scope(self.input.buffer(), &self.skill_slash, subagent_active)
         } else {
             Vec::new()
         };
@@ -88,7 +89,7 @@ impl TuiView {
                 .map(|entry| slash_ghost(&buffer, entry.command(), entry.ghost()))
                 .unwrap_or_default()
         } else {
-            slash_argument_ghost(&buffer, cursor)
+            slash_argument_ghost_for_scope(&buffer, cursor, subagent_active)
         };
         let modal_toast = self.modal_toast_reserved();
         let footer_width = self.content_cols();
@@ -857,7 +858,8 @@ impl TuiView {
         let state = self.permission.as_ref()?;
         let buffer = self.input.buffer();
         let cursor = self.input.cursor().min(buffer.len());
-        let ghost = slash_argument_ghost(buffer, cursor);
+        let ghost =
+            slash_argument_ghost_for_scope(buffer, cursor, self.active_subagent_view().is_some());
         let pass = self.open_rail_or_full(FrameMeasure {
             now: Instant::now(),
             footer_width: self.content_cols(),

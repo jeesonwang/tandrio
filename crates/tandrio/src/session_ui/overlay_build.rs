@@ -309,6 +309,131 @@ pub(crate) async fn handle_copy_command(handle: &SessionHandle, view: &mut dyn S
     }
 }
 
+pub(crate) async fn handle_subagent_copy_command(
+    handle: &SessionHandle,
+    session_id: &str,
+    agent_path: &str,
+    last_only: bool,
+    view: &mut dyn SessionView,
+) {
+    let mut copied = handle
+        .agent_control()
+        .and_then(|ctl| ctl.read_transcript(agent_path).ok())
+        .and_then(|items| copy_overlay_from_items(&items));
+    if copied.is_none() {
+        if let Ok(snapshots) = handle.agent_snapshots().await {
+            copied = snapshots
+                .into_iter()
+                .find(|snap| {
+                    (!session_id.is_empty() && snap.session_id == session_id)
+                        || (!agent_path.is_empty() && snap.canonical_path == agent_path)
+                })
+                .and_then(|snap| snap.message)
+                .filter(|msg| !msg.trim().is_empty())
+                .map(|msg| vec![msg]);
+        }
+    }
+    match copied {
+        None => {
+            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy {
+                items: Vec::new(),
+            })) == OverlayAck::Unhosted
+            {
+                view.system("no assistant reply to copy", SystemKind::Info);
+            }
+        }
+        Some(mut items) => {
+            if last_only {
+                items.truncate(1);
+            }
+            let newest = items[0].clone();
+            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy { items }))
+                == OverlayAck::Unhosted
+            {
+                crate::tui::copy_text_best_effort(newest);
+            }
+        }
+    }
+}
+
+pub(crate) async fn open_subagents_overlay_or_text(
+    handle: &SessionHandle,
+    view: &mut dyn SessionView,
+) {
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Subagents)) == OverlayAck::Unhosted {
+        match handle.agent_snapshots().await {
+            Ok(agents) => {
+                let children: Vec<_> = agents
+                    .into_iter()
+                    .filter(|agent| agent.canonical_path != "/root")
+                    .collect();
+                if children.is_empty() {
+                    view.system("no subagents", SystemKind::Info);
+                } else {
+                    let summary = children
+                        .into_iter()
+                        .map(|agent| {
+                            format!(
+                                "{} {:?} resident={} resumable={}",
+                                agent.canonical_path, agent.status, agent.resident, agent.resumable
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    view.system(&summary, SystemKind::Info);
+                }
+            }
+            Err(error) => view.system(
+                &format!("subagents unavailable: {error}"),
+                SystemKind::Error,
+            ),
+        }
+    }
+}
+
+fn role_source_kind_label(kind: agent::RoleSourceKind) -> &'static str {
+    match kind {
+        agent::RoleSourceKind::Project => "project",
+        agent::RoleSourceKind::User => "user",
+        agent::RoleSourceKind::Config => "config",
+        agent::RoleSourceKind::BuiltIn => "built-in",
+        agent::RoleSourceKind::Other => "other",
+    }
+}
+
+pub(crate) fn open_agents_overlay_or_text(handle: &SessionHandle, view: &mut dyn SessionView) {
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Agents)) == OverlayAck::Unhosted {
+        let catalog_lock = handle.role_catalog();
+        let catalog = catalog_lock.read().unwrap_or_else(|p| p.into_inner());
+        let mut roles = catalog.roles();
+        roles.sort_by(|a, b| a.name.cmp(&b.name));
+        if roles.is_empty() {
+            view.system("no agent roles", SystemKind::Info);
+            return;
+        }
+        let summary = roles
+            .into_iter()
+            .map(|role| {
+                let (kind, location) = match catalog.source(&role.name) {
+                    Some(source) => (
+                        role_source_kind_label(source.kind),
+                        source.location.as_str(),
+                    ),
+                    None => ("other", "unknown"),
+                };
+                let desc = role.description.trim();
+                if desc.is_empty() {
+                    format!("{} [{kind}: {location}]", role.name)
+                } else {
+                    format!("{} [{kind}: {location}] — {desc}", role.name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        view.system(&summary, SystemKind::Info);
+    }
+}
+
 pub(crate) fn handle_status_command(
     handle: &SessionHandle,
     permission: &InteractivePermission,

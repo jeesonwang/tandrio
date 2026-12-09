@@ -642,6 +642,10 @@ pub trait AgentControl: Send + Sync {
     /// or file bytes.
     fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError>;
 
+    fn agent_cwd(&self, _target_path: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError>;
 
     async fn read_tree_task_log_page(

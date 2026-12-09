@@ -12,7 +12,7 @@ use shell::{
     SessionEvent, SessionHandle, SessionWiring, SmallModelRoute, SubagentOrigins, TurnKey,
 };
 use skills::SkillInfo;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{
     available_provider_count, FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog,
@@ -61,6 +61,21 @@ pub(crate) enum AfterCancel {
     None,
     Exit(i32),
     Delete,
+}
+
+pub(crate) struct SubagentSubmitResult {
+    pub root_session_id: String,
+    pub session_id: String,
+    pub agent_path: String,
+    pub draft_generation: u64,
+    pub outcome: Result<tools::SubagentUserSubmitOutcome, String>,
+}
+
+pub(crate) struct SubagentCancelResult {
+    pub root_session_id: String,
+    pub session_id: String,
+    pub expected_turn_id: Option<String>,
+    pub outcome: shell::HostCancelOutcome,
 }
 
 /// Route list and default thinking shared with the session factory.
@@ -343,6 +358,11 @@ pub(crate) struct SessionRuntime {
     pub show_timestamps: ShowTimestamps,
     pub live_auto_compact_threshold: Arc<AtomicU8>,
     pub route_memory: RouteMemory,
+    pub in_flight_subagent_cancels: HashSet<(String, Option<String>)>,
+    pub subagent_submit_tx: mpsc::UnboundedSender<SubagentSubmitResult>,
+    pub subagent_submit_rx: mpsc::UnboundedReceiver<SubagentSubmitResult>,
+    pub subagent_cancel_tx: mpsc::UnboundedSender<SubagentCancelResult>,
+    pub subagent_cancel_rx: mpsc::UnboundedReceiver<SubagentCancelResult>,
 }
 
 impl SessionRuntime {

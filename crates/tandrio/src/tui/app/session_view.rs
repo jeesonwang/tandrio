@@ -544,6 +544,9 @@ impl SessionView for TuiView {
     }
 
     fn bind_rail_tasks(&mut self, session_id: &str, binding_generation: u64) {
+        if !session_id.is_empty() {
+            self.root_session_id = session_id.to_string();
+        }
         self.invalidate_rail_frame();
         self.rail_task_snapshot = Some(crate::ui::RailTaskSnapshot {
             session_id: session_id.into(),
@@ -612,6 +615,9 @@ impl SessionView for TuiView {
     }
 
     fn bind_changes(&mut self, session_id: &str) {
+        if !session_id.is_empty() {
+            self.root_session_id = session_id.to_string();
+        }
         TuiView::bind_changes(self, session_id);
     }
 
@@ -625,6 +631,9 @@ impl SessionView for TuiView {
 
     fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::AgentControl>>) {
         self.subagent_reader = reader;
+        self.mention_list = None;
+        self.mention_truncation_toasted = false;
+        self.sync_open_child_settings();
     }
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
@@ -657,6 +666,7 @@ impl SessionView for TuiView {
 
     fn reset_for_session(&mut self) {
         self.cancel_rail_control_arm();
+        self.root_session_id.clear();
         self.active_spawned_foreground_bashes.clear();
         self.subagent_view_stack.clear();
         self.subagent_mirrors.clear();
@@ -667,6 +677,8 @@ impl SessionView for TuiView {
         self.session_drafts.clear();
         self.active_draft_generation = 0;
         self.subagent_cancelling.clear();
+        self.subagent_cancelling_turns.clear();
+        self.sync_subagent_scope();
         self.overlays.last_opened_subagent_session_id = None;
         self.rail_task_snapshot = None;
         self.rail_task_group = Default::default();
@@ -849,6 +861,25 @@ impl SessionView for TuiView {
 
     fn add_exit_warnings(&mut self, warnings: Vec<String>) {
         self.exit_warnings.extend(warnings);
+    }
+
+    fn subagent_submit_settled(
+        &mut self,
+        session_id: &str,
+        draft_generation: u64,
+        outcome: Result<(), String>,
+    ) {
+        TuiView::subagent_submit_settled(self, session_id, draft_generation, outcome);
+    }
+
+    fn subagent_cancel_settled(&mut self, session_id: &str, outcome: shell::HostCancelOutcome) {
+        TuiView::subagent_cancel_settled(self, session_id, outcome);
+    }
+
+    fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {
+        self.upgrade_replayed_subagent_view_to_live(session_id, agent_path);
+        self.sync_open_child_settings();
+        self.sync_subagent_scope();
     }
 }
 

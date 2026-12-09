@@ -152,13 +152,17 @@ impl OverlayHost {
                 self.mcps = Some(McpsState {
                     servers,
                     expanded: BTreeSet::new(),
+                    read_only: false,
                 });
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
             }
             OverlayOpen::Skills { items } => {
-                self.skills = Some(SkillsState { items });
+                self.skills = Some(SkillsState {
+                    items,
+                    read_only: false,
+                });
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
@@ -789,10 +793,11 @@ impl OverlayHost {
             help::list_view_rows(width, height, search)
         } else if self.settings.is_some() {
             settings::list_view_rows(width, height, search)
-        } else if self.skills.is_some() {
-            skills::list_view_rows(width, height, search)
+        } else if let Some(state) = self.skills.as_ref() {
+            skills::list_view_rows(width, height, search, state.read_only)
         } else {
-            mcps::list_view_rows(width, height, search)
+            let read_only = self.mcps.as_ref().is_some_and(|state| state.read_only);
+            mcps::list_view_rows(width, height, search, read_only)
         }
     }
 

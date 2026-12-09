@@ -83,6 +83,9 @@ impl TuiView {
     }
 
     pub(super) fn composer_submit_event(&mut self) -> Option<InputEvent> {
+        if !self.subagent_view_stack.is_empty() {
+            return self.submit_subagent_composer();
+        }
         let head =
             if self.editing_queue.is_none() && !self.slash_card_open() && !self.mention_card_open()
             {

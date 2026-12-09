@@ -7217,6 +7217,22 @@ impl AgentTreeManager {
         read_transcript_file(self.shared.store.directory(), Path::new(&path))
     }
 
+    pub fn agent_cwd(&self, target_path: &str) -> Option<PathBuf> {
+        let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let sid = if let Some(node) = state.nodes_by_session.get(target_path) {
+            Some(node.session_id.as_str())
+        } else if let Ok(resolved) = AgentPath::root().resolve(target_path) {
+            match state.path_to_session.get(resolved.as_str()) {
+                Some(PathEntry::Committed(sid)) => Some(sid.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        }?;
+        let node = state.nodes_by_session.get(sid)?;
+        node.creation_config.as_ref().map(|cfg| cfg.cwd.clone())
+    }
+
     pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
         type TreeTaskMeta = (
             String,

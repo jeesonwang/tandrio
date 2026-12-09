@@ -39,6 +39,8 @@ const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
     "Esc close",
 ];
 
+const SKILLS_READ_ONLY_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ expand", "Esc close"];
+
 const SKILL_GROUP_ORDER: [SkillModalGroup; 4] = [
     SkillModalGroup::Project,
     SkillModalGroup::User,
@@ -49,6 +51,7 @@ const SKILL_GROUP_ORDER: [SkillModalGroup; 4] = [
 #[derive(Clone)]
 pub struct SkillsState {
     pub items: Vec<SkillsOverlayItem>,
+    pub read_only: bool,
 }
 
 fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
@@ -226,12 +229,14 @@ fn skills_diagnostic_columns(
     )
 }
 
-fn list_metrics(width: u16, height: u16, search_active: bool) -> (usize, usize) {
+fn list_metrics(width: u16, height: u16, search_active: bool, read_only: bool) -> (usize, usize) {
     let (_, content, _) = modal_regions(
         Rect::new(0, 0, width, height),
         &ModalSizing::large(),
         if search_active {
             SEARCH_MODAL_SHORTCUTS
+        } else if read_only {
+            SKILLS_READ_ONLY_MODAL_SHORTCUTS
         } else {
             SKILLS_MODAL_SHORTCUTS
         },
@@ -241,8 +246,13 @@ fn list_metrics(width: u16, height: u16, search_active: bool) -> (usize, usize) 
         .unwrap_or((1, 1))
 }
 
-pub(crate) fn list_view_rows(width: u16, height: u16, search_active: bool) -> usize {
-    list_metrics(width, height, search_active).1
+pub(crate) fn list_view_rows(
+    width: u16,
+    height: u16,
+    search_active: bool,
+    read_only: bool,
+) -> usize {
+    list_metrics(width, height, search_active, read_only).1
 }
 
 fn selected_leaf_id(rows: &[VisibleRow], list: &ModalListState) -> Option<String> {
@@ -345,7 +355,7 @@ pub(crate) fn scroll_details(
     let prep = prepare_skills_modal(overlay);
     let groups = skills_modal_groups(&prep);
     let rows = visible_rows(&groups, modal_list);
-    let (list_w, view_rows) = list_metrics(ctx.width, ctx.height, false);
+    let (list_w, view_rows) = list_metrics(ctx.width, ctx.height, false, overlay.read_only);
     let (inner_w, _) = layout_widths(list_w, view_rows, overlay, &rows, modal_list);
     let extra = selected_row(&rows, modal_list)
         .map(|row| row_detail_lines(overlay, modal_list, row, inner_w).len())
@@ -360,7 +370,8 @@ fn pin_skills(
     term_w: u16,
     term_h: u16,
 ) {
-    let (list_w, view_rows) = list_metrics(term_w, term_h, modal_list.search_active);
+    let (list_w, view_rows) =
+        list_metrics(term_w, term_h, modal_list.search_active, overlay.read_only);
     let (_, heights) = layout_widths(list_w, view_rows, overlay, rows, modal_list);
     ensure_heights_visible(modal_list, &heights, view_rows);
 }
@@ -504,14 +515,20 @@ pub(crate) fn handle_key(
         return None;
     }
     if state.items.is_empty() {
-        return matches!(key.code, KeyCode::Char('r' | 'R')).then_some(InputEvent::SkillsReload);
+        return (!state.read_only && matches!(key.code, KeyCode::Char('r' | 'R')))
+            .then_some(InputEvent::SkillsReload);
     }
     modal_list.detail_scroll = 0;
     let prep = prepare_skills_modal(state);
     let groups = skills_modal_groups(&prep);
     let old = visible_rows(&groups, modal_list);
     sync_selection(modal_list, &old);
-    let list_view_rows = list_view_rows(ctx.width, ctx.height, modal_list.search_active);
+    let list_view_rows = list_view_rows(
+        ctx.width,
+        ctx.height,
+        modal_list.search_active,
+        state.read_only,
+    );
     let mut query_changed = false;
     let mut fold_changed = false;
     let event = match key.code {
@@ -592,11 +609,19 @@ pub(crate) fn handle_key(
                 push_query_char(modal_list, ' ');
                 query_changed = true;
                 None
+            } else if state.read_only {
+                None
             } else {
                 toggle_selected(state, modal_list)
             }
         }
-        KeyCode::Char('r' | 'R') if !modal_list.search_active => Some(InputEvent::SkillsReload),
+        KeyCode::Char('r' | 'R') if !modal_list.search_active => {
+            if state.read_only {
+                None
+            } else {
+                Some(InputEvent::SkillsReload)
+            }
+        }
         KeyCode::Backspace => {
             backspace_query(modal_list);
             query_changed = true;
@@ -719,7 +744,11 @@ pub(crate) fn render(
                 "No skills found",
                 "Place SKILL.md under .tandrio/skills, .agents/skills, or ~/.tandrio/skills",
             ],
-            &["r reload", "Esc close"],
+            if overlay.read_only {
+                &["Esc close"]
+            } else {
+                &["r reload", "Esc close"]
+            },
         );
         return;
     }
@@ -727,6 +756,8 @@ pub(crate) fn render(
         title: "Skills",
         shortcuts: if list.search_active {
             SEARCH_MODAL_SHORTCUTS
+        } else if overlay.read_only {
+            SKILLS_READ_ONLY_MODAL_SHORTCUTS
         } else {
             SKILLS_MODAL_SHORTCUTS
         },
