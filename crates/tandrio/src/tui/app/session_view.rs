@@ -86,11 +86,24 @@ impl TuiView {
         for view in &mut self.subagent_view_stack {
             view.transcript.sync_subagent_rows(&self.subagents);
         }
+        self.backfill_subagent_session_ids();
         self.reconcile_subagent_mirrors();
         self.subagent_cancelling.retain(|id| {
+            let Some(row) = self.subagents.iter().find(|row| {
+                row.status == tools::AgentStatus::Running
+                    && (row.session_id == *id || row.canonical_path == *id)
+            }) else {
+                return false;
+            };
+            self.subagent_cancelling_turns
+                .get(id)
+                .is_none_or(|turn| *turn == row.active_turn_id)
+        });
+        self.subagent_cancelling_turns.retain(|id, turn| {
             self.subagents.iter().any(|row| {
                 row.status == tools::AgentStatus::Running
                     && (row.session_id == *id || row.canonical_path == *id)
+                    && *turn == row.active_turn_id
             })
         });
         self.sync_subagents_overlay();
@@ -221,6 +234,7 @@ impl SessionView for TuiView {
         if let SessionEvent::SubagentUpdated { snapshot } = event {
             if snapshot.canonical_path != "/root" {
                 upsert_subagent(&mut self.subagents, snapshot.clone());
+                self.backfill_subagent_session_ids();
                 self.note_subagent_unloaded(snapshot);
                 self.clear_subagent_cancelling_for_snapshot(snapshot);
                 let now_local = Local::now();

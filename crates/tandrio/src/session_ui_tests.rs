@@ -15803,3 +15803,261 @@ async fn subagent_ctrl_c_dedupes_in_flight_and_keeps_unconfirmed_not_interrupted
     );
     actor.await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
+    struct LocalSkillSource;
+    impl skills::DiscoverySource for LocalSkillSource {
+        fn read(
+            &self,
+            path: PathBuf,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<u8>, skills::SkillSourceError>> + Send>,
+        > {
+            Box::pin(async move {
+                match std::fs::read(&path) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        Err(skills::SkillSourceError::not_found())
+                    }
+                    Err(err) => Err(skills::SkillSourceError::new(err.to_string())),
+                }
+            })
+        }
+
+        fn list(
+            &self,
+            path: PathBuf,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<skills::SkillSourceEntry>, skills::SkillSourceError>,
+                    > + Send,
+            >,
+        > {
+            Box::pin(async move {
+                let entries = match std::fs::read_dir(&path) {
+                    Ok(rd) => rd,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Vec::new());
+                    }
+                    Err(err) => return Err(skills::SkillSourceError::new(err.to_string())),
+                };
+                let mut out = Vec::new();
+                for entry in entries {
+                    let entry =
+                        entry.map_err(|err| skills::SkillSourceError::new(err.to_string()))?;
+                    let is_dir = entry
+                        .file_type()
+                        .map_err(|err| skills::SkillSourceError::new(err.to_string()))?
+                        .is_dir();
+                    out.push(skills::SkillSourceEntry {
+                        is_dir,
+                        path: entry.path(),
+                    });
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    struct NoopChildResolver;
+
+    #[async_trait::async_trait]
+    impl shell::ChildConfigResolver for NoopChildResolver {
+        async fn resolve(
+            &self,
+            _: &shell::PersistedChildConfig,
+        ) -> Result<shell::ChildSessionConfig, shell::ReloadConfigError> {
+            Err(shell::ReloadConfigError::SourceMissing)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let child_probes: Arc<Mutex<Vec<sampler::ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
+    let child_probes_factory = Arc::clone(&child_probes);
+    let (sampler, _) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![ToolCall {
+                id: "spawn-worker".into(),
+                name: "spawn_agent".into(),
+                arguments: serde_json::json!({
+                    "task_name": "worker",
+                    "message": "init child",
+                    "fork_turns": "none",
+                })
+                .to_string(),
+            }],
+        ),
+        completed_text("root ok"),
+    ]);
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: root.join("storage"),
+        })
+        .with_skill_roots(None, None, None)
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildResolver))
+        .with_child_sampler_factory(move |_cfg| {
+            let (child_sampler, child_probe) = scripted_handle(vec![
+                completed_text("worker init ok"),
+                completed_text("worker skill ok"),
+            ]);
+            child_probes_factory.lock().unwrap().push(child_probe);
+            child_sampler
+        })
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .expect("session");
+
+    handle
+        .extensions()
+        .set_discovery_source(Some(Arc::new(LocalSkillSource)));
+    handle.extensions().configure_skills(
+        skills::SkillsConfig::default(),
+        skills::DiscoveryRoots {
+            cwd: ws.clone(),
+            git_root: None,
+            user_dir: None,
+            home: None,
+            config_dir: None,
+        },
+        Arc::new(skills::SkillCatalog::default()),
+    );
+
+    // Spawn a real subagent /root/worker via root prompt before writing the new skill.
+    let ctl = handle.agent_control().expect("manager control");
+    let spawn_prompt = handle
+        .submit_prompt("spawn worker".into())
+        .expect("submit root spawn prompt");
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_prompt.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    timeout(Duration::from_secs(3), async {
+        while ctl
+            .snapshots()
+            .await
+            .unwrap()
+            .iter()
+            .find(|s| s.canonical_path == "/root/worker")
+            .is_none_or(|s| s.status == tools::AgentStatus::Running)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let ext = handle.extensions().clone();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui = {
+        let tui = Arc::clone(&tui);
+        tokio::spawn(async move {
+            let mut view = SharedTuiView(tui);
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                Some(term_rx),
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut view,
+            )
+            .await
+        })
+    };
+
+    // Enter /root/worker view while TuiView::skill_slash is empty.
+    timeout(Duration::from_secs(2), async {
+        while tui.lock().unwrap().subagent_rows().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut guard = tui.lock().unwrap();
+        guard.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        let _ = guard.handle_crossterm(enter_key());
+        let _ = guard.draw();
+        assert_eq!(guard.active_subagent_path(), Some("/root/worker"));
+    }
+
+    // Write fresh skill on disk and mark skills_dirty on the root host (no /reload).
+    let skill_dir = ws.join(".tandrio/skills/fresh-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: fresh-skill\ndescription: Fresh\n---\nFRESH-SKILL-BODY $ARGUMENTS\n",
+    )
+    .unwrap();
+    ext.mark_skills_dirty();
+
+    // Type `/fresh-skill hello` directly in TuiView while skill_slash has NOT refreshed yet, then Enter.
+    for ch in "/fresh-skill hello".chars() {
+        term_tx
+            .send(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::from(KeyCode::Char(ch)),
+            ))
+            .unwrap();
+    }
+    term_tx.send(enter_key()).unwrap();
+
+    // Child probe must receive expanded skill turn, live ExtensionOps catalog must refresh, and draft clears.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let sent = {
+                let probes = child_probes.lock().unwrap();
+                probes.first().is_some_and(|probe| {
+                    probe.requests.lock().unwrap().iter().any(|req| {
+                        req.items.iter().any(|item| {
+                            matches!(item, ConversationItem::User(u) if u.content.contains("FRESH-SKILL-BODY hello"))
+                        })
+                    })
+                })
+            };
+            if sent && tui.lock().unwrap().input.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dirty skill must refresh live catalog and invoke child turn");
+    assert!(!ext.skills_dirty());
+    assert!(ext.skills_status().iter().any(|s| s.name == "fresh-skill"));
+    assert!(
+        tui.lock().unwrap().toast.is_none(),
+        "dirty skill invocation must not show Only available in root session toast"
+    );
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), ui).await.unwrap().unwrap(),
+        0
+    );
+}

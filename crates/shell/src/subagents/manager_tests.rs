@@ -17562,3 +17562,240 @@ async fn unloaded_resumable_child_reloads_on_human_submit_and_validates_images_a
     let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_view_agent_cwd_is_fail_closed() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let root_ctrl = crate::subagents::root_control(&h.manager);
+
+    let alpha_dir = h._dir.path().join("alpha-ws");
+    let beta_dir = h._dir.path().join("beta-ws");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+
+    // Update manager creation configs or spawn children via ChildConfig:
+    // Spawn /root/alpha and /root/beta using standard spawns, then verify committed vs reserved/sibling/sid.
+    root_ctrl
+        .spawn_agent(
+            "alpha",
+            "alpha".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-alpha",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    root_ctrl
+        .spawn_agent(
+            "beta",
+            "beta".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-beta",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let alpha_sid = h.manager.resolve_target(&h.root_id, "/root/alpha").unwrap();
+    let beta_sid = h.manager.resolve_target(&h.root_id, "/root/beta").unwrap();
+
+    let expected_cwd = {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        if let Some(cfg) = state
+            .nodes_by_session
+            .get_mut(&alpha_sid)
+            .and_then(|n| n.creation_config.as_mut())
+        {
+            cfg.cwd = alpha_dir.clone();
+        }
+        if let Some(cfg) = state
+            .nodes_by_session
+            .get_mut(&beta_sid)
+            .and_then(|n| n.creation_config.as_mut())
+        {
+            cfg.cwd = beta_dir.clone();
+        }
+        state
+            .path_to_session
+            .insert("/root/reserved".into(), PathEntry::ReservedPlaceholder);
+        (alpha_dir.clone(), beta_dir.clone())
+    };
+
+    // Root control accepts canonical child path and relative child path, rejects NonPathId, /root, and Reserved.
+    assert_eq!(
+        root_ctrl.agent_cwd("/root/alpha"),
+        Some(expected_cwd.0.clone())
+    );
+    assert_eq!(root_ctrl.agent_cwd("alpha"), Some(expected_cwd.0.clone()));
+    assert_eq!(root_ctrl.agent_cwd(&alpha_sid), None);
+    assert_eq!(root_ctrl.agent_cwd("/root"), None);
+    assert_eq!(root_ctrl.agent_cwd("/root/reserved"), None);
+    assert_eq!(h.manager.agent_cwd(&alpha_sid), None);
+    assert_eq!(h.manager.agent_cwd("/root/reserved"), None);
+
+    // Child control view for /root/alpha rejects sibling /root/beta, /root, and raw session_id.
+    let alpha_ctrl = crate::subagents::child_control_for(
+        &h.manager,
+        &alpha_sid,
+        tools::AgentPath::root().child("alpha").unwrap(),
+    );
+    assert_eq!(alpha_ctrl.agent_cwd("/root/alpha"), Some(expected_cwd.0));
+    assert_eq!(alpha_ctrl.agent_cwd("/root/beta"), None);
+    assert_eq!(alpha_ctrl.agent_cwd("/root"), None);
+    assert_eq!(alpha_ctrl.agent_cwd(&beta_sid), None);
+    assert_eq!(alpha_ctrl.agent_cwd(&alpha_sid), None);
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_user_skill_refreshes_dirty_catalog_without_prior_reload() {
+    let h = TreeHarness::new(1, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let root_ctrl = crate::subagents::root_control(&h.manager);
+
+    struct LocalDirtySkillSource;
+    impl skills::DiscoverySource for LocalDirtySkillSource {
+        fn read(
+            &self,
+            path: std::path::PathBuf,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<u8>, skills::SkillSourceError>> + Send>,
+        > {
+            Box::pin(async move {
+                match std::fs::read(&path) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        Err(skills::SkillSourceError::not_found())
+                    }
+                    Err(err) => Err(skills::SkillSourceError::new(err.to_string())),
+                }
+            })
+        }
+
+        fn list(
+            &self,
+            path: std::path::PathBuf,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<skills::SkillSourceEntry>, skills::SkillSourceError>,
+                    > + Send,
+            >,
+        > {
+            Box::pin(async move {
+                let entries = match std::fs::read_dir(&path) {
+                    Ok(rd) => rd,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Vec::new());
+                    }
+                    Err(err) => return Err(skills::SkillSourceError::new(err.to_string())),
+                };
+                let mut out = Vec::new();
+                for entry in entries {
+                    let entry =
+                        entry.map_err(|err| skills::SkillSourceError::new(err.to_string()))?;
+                    let is_dir = entry
+                        .file_type()
+                        .map_err(|err| skills::SkillSourceError::new(err.to_string()))?
+                        .is_dir();
+                    out.push(skills::SkillSourceEntry {
+                        is_dir,
+                        path: entry.path(),
+                    });
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    let root_cwd_canon = std::fs::canonicalize(h.root_handle.cwd()).unwrap();
+    h.root_handle
+        .extensions()
+        .set_discovery_source(Some(Arc::new(LocalDirtySkillSource)));
+    h.root_handle.extensions().configure_skills(
+        skills::SkillsConfig::default(),
+        skills::DiscoveryRoots {
+            cwd: root_cwd_canon.clone(),
+            git_root: None,
+            user_dir: None,
+            home: None,
+            config_dir: None,
+        },
+        Arc::new(skills::SkillCatalog::default()),
+    );
+
+    root_ctrl
+        .spawn_agent(
+            "worker",
+            "init".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-worker",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let worker_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
+        .await
+        .unwrap();
+
+    // Write a new skill on disk and only mark skills dirty (no prior /reload).
+    let skill_dir = root_cwd_canon.join(".tandrio/skills/fresh");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: fresh\ndescription: Fresh skill\n---\nFRESH-BODY $ARGUMENTS",
+    )
+    .unwrap();
+    h.root_handle.extensions().mark_skills_dirty();
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        root_ctrl.submit_subagent_user_skill(
+            &h.root_id,
+            &worker_sid,
+            "fresh",
+            "arg1".into(),
+            "/fresh arg1".into(),
+            None,
+        ),
+    )
+    .await
+    .expect("dirty skill submit timeout")
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            tools::SubagentUserSubmitOutcome::StartedTurn { .. }
+        ),
+        "expected StartedTurn after dirty catalog refresh, got {outcome:?}"
+    );
+    assert!(!h.root_handle.skills_dirty());
+    assert!(h
+        .root_handle
+        .skills_status()
+        .iter()
+        .any(|s| s.name == "fresh"));
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
+}

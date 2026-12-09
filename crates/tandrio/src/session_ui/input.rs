@@ -172,7 +172,7 @@ impl SessionRuntime {
                 if self.handle.skills_dirty() {
                     match self
                         .handle
-                        .preview_fresh_skills(&tokio_util::sync::CancellationToken::new())
+                        .refresh_dirty_skills(&tokio_util::sync::CancellationToken::new())
                         .await
                     {
                         Ok(fresh) => {

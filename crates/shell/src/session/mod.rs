@@ -1595,6 +1595,24 @@ impl ExtensionOps {
         let validated = validate_strict_skill_catalog(catalog)?;
         Ok((scanned_epoch, self.apply_disabled_config(&validated)))
     }
+
+    pub(crate) async fn refresh_dirty_for_bridge(
+        &self,
+        bridge: Option<&ToolBridge>,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<SkillCatalog>, String> {
+        if !self.skills_dirty() {
+            return Ok(self.skills());
+        }
+        let (scanned_epoch, catalog) = self.scan_skills_strict(cancel).await?;
+        let applied = self.apply_disabled_config(&catalog);
+        self.replace_skills(applied.clone());
+        if let Some(bridge) = bridge {
+            self.publish_skills(bridge);
+        }
+        let _ = self.clear_skills_dirty_if_epoch(scanned_epoch);
+        Ok(applied)
+    }
 }
 
 fn validate_strict_skill_catalog(catalog: SkillCatalog) -> Result<Arc<SkillCatalog>, String> {

@@ -359,7 +359,7 @@ impl TuiView {
                 self.input.insert('\n');
                 None
             }
-            KeyCode::Enter if self.replace_pending => {
+            KeyCode::Enter if self.replace_pending && !self.is_empty_subagent_composer() => {
                 self.toast(
                     "session operation in progress",
                     Duration::from_secs(2),
@@ -413,7 +413,7 @@ impl TuiView {
                 self.input.insert('\n');
                 None
             }
-            KeyCode::Enter if self.replace_pending => {
+            KeyCode::Enter if self.replace_pending && !self.is_empty_subagent_composer() => {
                 self.toast(
                     "session operation in progress",
                     Duration::from_secs(2),

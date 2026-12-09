@@ -1168,6 +1168,14 @@ impl TuiView {
         session_id: &str,
         agent_path: &str,
     ) {
+        let touches_top = self.subagent_view_stack.last().is_some_and(|view| {
+            !session_id.is_empty()
+                && view.session_id.is_empty()
+                && view.matches_key_or_path(session_id, agent_path)
+        });
+        if touches_top {
+            self.save_active_session_draft();
+        }
         let mut upgraded = false;
         let mut migrated_from: Option<String> = None;
         let mut upgraded_targets: Vec<(String, String)> = Vec::new();
@@ -1248,24 +1256,18 @@ impl TuiView {
             upgraded = true;
         }
         if let Some(old_path) = migrated_from {
-            if let Some(migrated) = self.session_drafts.remove(&old_path) {
-                let keep_migrated = match self.session_drafts.get(session_id) {
-                    Some(existing) => migrated.generation >= existing.generation,
-                    None => true,
-                };
-                if keep_migrated {
-                    self.session_drafts.insert(session_id.to_string(), migrated);
-                }
-            }
-            if self.subagent_cancelling.remove(&old_path) {
-                self.subagent_cancelling.insert(session_id.to_string());
-            }
-            if let Some(turn) = self.subagent_cancelling_turns.remove(&old_path) {
-                self.subagent_cancelling_turns
-                    .insert(session_id.to_string(), turn);
-            }
-            if self.overlays.last_opened_subagent_session_id.as_deref() == Some(old_path.as_str()) {
-                self.overlays.last_opened_subagent_session_id = Some(session_id.to_string());
+            self.migrate_subagent_identity(&old_path, session_id);
+        }
+        if !session_id.is_empty() && !agent_path.is_empty() {
+            self.migrate_subagent_identity(agent_path, session_id);
+        }
+        if !session_id.is_empty()
+            && self
+                .active_subagent_view()
+                .is_some_and(|view| view.session_id == session_id)
+        {
+            if let Some(entry) = self.session_drafts.get(session_id) {
+                self.active_draft_generation = entry.generation;
             }
         }
         if upgraded {
@@ -1585,6 +1587,81 @@ impl TuiView {
         )
     }
 
+    fn migrate_subagent_identity(&mut self, old_path: &str, session_id: &str) {
+        if old_path.is_empty() || session_id.is_empty() || old_path == session_id {
+            return;
+        }
+        if let Some(migrated) = self.session_drafts.remove(old_path) {
+            let keep_migrated = match self.session_drafts.get(session_id) {
+                Some(existing) => migrated.generation >= existing.generation,
+                None => true,
+            };
+            if keep_migrated {
+                self.session_drafts.insert(session_id.to_string(), migrated);
+            }
+        }
+        if self.subagent_cancelling.remove(old_path) {
+            self.subagent_cancelling.insert(session_id.to_string());
+        }
+        if let Some(turn) = self.subagent_cancelling_turns.remove(old_path) {
+            self.subagent_cancelling_turns
+                .insert(session_id.to_string(), turn);
+        }
+        if self.subagent_reloaded_needs_disk.remove(old_path) {
+            self.subagent_reloaded_needs_disk
+                .insert(session_id.to_string());
+        }
+        if self.overlays.last_opened_subagent_session_id.as_deref() == Some(old_path) {
+            self.overlays.last_opened_subagent_session_id = Some(session_id.to_string());
+        }
+        if let Some(old_events) = self.subagent_mirrors.remove(old_path) {
+            self.subagent_mirrors
+                .entry(session_id.to_string())
+                .or_insert(old_events);
+        }
+    }
+
+    pub(super) fn backfill_subagent_session_ids(&mut self) {
+        let pending: Vec<(usize, String, String)> = self
+            .subagent_view_stack
+            .iter()
+            .enumerate()
+            .filter(|(_, view)| view.session_id.is_empty())
+            .filter_map(|(idx, view)| {
+                self.subagents
+                    .iter()
+                    .find(|row| row.canonical_path == view.agent_path && !row.session_id.is_empty())
+                    .map(|row| (idx, view.agent_path.clone(), row.session_id.clone()))
+            })
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let top_idx = self.subagent_view_stack.len().saturating_sub(1);
+        if pending.iter().any(|(idx, _, _)| *idx == top_idx) {
+            self.save_active_session_draft();
+        }
+        for (idx, old_path, new_sid) in pending {
+            if let Some(view) = self.subagent_view_stack.get_mut(idx) {
+                view.session_id = new_sid.clone();
+            }
+            self.migrate_subagent_identity(&old_path, &new_sid);
+            if idx == top_idx {
+                if let Some(entry) = self.session_drafts.get(&new_sid) {
+                    self.active_draft_generation = entry.generation;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn is_empty_subagent_composer(&self) -> bool {
+        !self.subagent_view_stack.is_empty()
+            && self.input.buffer().trim().is_empty()
+            && self.input.image_spans().is_empty()
+            && !self.input.has_pending_continuation()
+    }
+
     fn active_subagent_target(&self) -> Option<(String, String, String, Option<String>)> {
         let view = self.active_subagent_view()?;
         let snap = self.subagents.iter().find(|row| view.matches_snapshot(row));
@@ -1622,6 +1699,7 @@ impl TuiView {
     }
 
     fn ensure_subagent_submit_ready(&mut self) -> Option<(String, String, String, Option<String>)> {
+        self.backfill_subagent_session_ids();
         let view = self.active_subagent_view()?;
         if view.missing {
             self.toast(
@@ -1734,14 +1812,13 @@ impl TuiView {
                         if !crate::session_ui::is_removed_skill_slash(raw) {
                             if let Some((name, args)) = crate::session_ui::unknown_skill_parts(raw)
                             {
-                                if let Some(canonical_name) = self.matching_skill_slash_name(&name)
-                                {
-                                    return self.build_subagent_skill_invoke(
-                                        canonical_name,
-                                        args,
-                                        submission.text,
-                                    );
-                                }
+                                let canonical_name =
+                                    self.matching_skill_slash_name(&name).unwrap_or(name);
+                                return self.build_subagent_skill_invoke(
+                                    canonical_name,
+                                    args,
+                                    submission.text,
+                                );
                             }
                         }
                     }

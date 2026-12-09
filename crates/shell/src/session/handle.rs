@@ -829,6 +829,10 @@ impl SessionRef {
         &self.extensions
     }
 
+    pub(crate) fn bridge(&self) -> Option<&Arc<ToolBridge>> {
+        self.bridge.as_ref()
+    }
+
     pub(crate) fn command_sender(&self) -> mpsc::UnboundedSender<SessionCommand> {
         self.cmd_tx.clone()
     }
@@ -2597,6 +2601,17 @@ impl SessionHandle {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Vec<SkillInfo>, String> {
         let (_epoch, catalog) = self.extensions.scan_skills_strict(cancel).await?;
+        Ok(catalog.skills().cloned().collect())
+    }
+
+    pub async fn refresh_dirty_skills(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<SkillInfo>, String> {
+        let catalog = self
+            .extensions
+            .refresh_dirty_for_bridge(self.bridge.as_deref(), cancel)
+            .await?;
         Ok(catalog.skills().cloned().collect())
     }
 

@@ -5968,8 +5968,15 @@ fn subagent_composer_ignores_empty_enter_ctrl_o_and_up_and_blocks_root_shortcuts
     v.draw().expect("draw subagent");
     assert_eq!(v.active_subagent_path(), Some("/root/a"));
 
-    // Empty composer: Enter / Ctrl+Enter / Ctrl+O / Up must all be no-ops.
+    // Empty composer: Enter / Ctrl+Enter / Ctrl+O / Up must all be no-ops (even under replace_pending).
     assert!(v.input.is_empty());
+    v.set_session_replace_pending(true);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+    assert!(
+        v.toast.is_none(),
+        "empty subagent Enter during replace_pending must be a silent no-op"
+    );
+    v.set_session_replace_pending(false);
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
@@ -6326,4 +6333,75 @@ fn subagent_mcps_and_skills_overlays_are_read_only_in_subsession() {
     }));
     assert!(v.overlays.skills.as_ref().is_some_and(|s| s.read_only));
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Char('r'))), None);
+}
+
+#[test]
+fn subagent_empty_session_id_backfill_and_closed_reload_migrate_draft() {
+    // Case A: active view opens with empty session_id -> SubagentUpdated backfills session_id & migrates draft.
+    let mut v = TuiView::headless_for_test(100, 24);
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.session_id.clear();
+    v.set_subagents(&[snap_a.clone()]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw /root/a");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    assert_eq!(v.active_subagent_view().unwrap().session_id, "");
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('a'))).is_none());
+    assert_eq!(v.input.buffer(), "a");
+    assert!(v.session_drafts.contains_key("/root/a"));
+    let draft_gen = v.session_drafts["/root/a"].generation;
+
+    let mut backfilled = snap_a;
+    backfilled.session_id = "sid-a".into();
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: backfilled,
+    });
+    assert_eq!(v.active_subagent_view().unwrap().session_id, "sid-a");
+    assert!(!v.session_drafts.contains_key("/root/a"));
+    assert_eq!(
+        v.session_drafts
+            .get("sid-a")
+            .map(|d| (d.generation, d.draft.text.as_str())),
+        Some((draft_gen, "a"))
+    );
+    v.subagent_submit_settled("sid-a", draft_gen, Ok(()));
+    assert!(v.input.is_empty());
+
+    // Case B: user leaves unloaded view with empty session_id before ReloadedAndStarted returns -> still migrates & clears!
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    let mut snap_b = snapshot("/root/b", AgentStatus::Completed);
+    snap_b.session_id.clear();
+    snap_b.resident = false;
+    snap_b.resumable = true;
+    v.set_subagents(&[snap_b.clone()]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw /root/b");
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('b'))).is_none());
+    let draft_b_gen = v.session_drafts["/root/b"].generation;
+
+    // Return to root before reload settles.
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert_eq!(v.active_subagent_path(), None);
+
+    v.upgrade_subagent_to_live("sid-b", "/root/b");
+    v.subagent_submit_settled("sid-b", draft_b_gen, Ok(()));
+    assert!(!v.session_drafts.contains_key("/root/b"));
+    assert_eq!(v.session_drafts["sid-b"].draft.text, "");
+
+    // Reopening /root/b with backfilled session_id must have cleared draft, not leaked "b".
+    let mut snap_b_live = snap_b;
+    snap_b_live.session_id = "sid-b".into();
+    snap_b_live.resident = true;
+    v.set_subagents(&[snap_b_live]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("reopen /root/b");
+    assert!(
+        v.input.is_empty(),
+        "reopened draft leaked: {}",
+        v.input.buffer()
+    );
 }

@@ -6445,7 +6445,23 @@ impl AgentTreeManager {
         };
 
         let ext = self.shared.root_ref.extensions();
-        let catalog = ext.skills();
+        let catalog = if ext.skills_dirty() {
+            let scan_cancel = barrier_cancel.child_token();
+            let refreshed = tokio::select! {
+                biased;
+                _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                res = ext.refresh_dirty_for_bridge(
+                    self.shared.root_ref.bridge().map(Arc::as_ref),
+                    &scan_cancel,
+                ) => res,
+            };
+            match refreshed {
+                Ok(catalog) => catalog,
+                Err(err) => return Ok(SubagentUserSubmitOutcome::Rejected(err)),
+            }
+        } else {
+            ext.skills()
+        };
         let prepared = match skills::prepare_skill_call(
             catalog,
             skill_name,
@@ -7218,17 +7234,14 @@ impl AgentTreeManager {
     }
 
     pub fn agent_cwd(&self, target_path: &str) -> Option<PathBuf> {
+        let resolved = AgentPath::root().resolve(target_path).ok()?;
+        if resolved.is_root() {
+            return None;
+        }
         let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        let sid = if let Some(node) = state.nodes_by_session.get(target_path) {
-            Some(node.session_id.as_str())
-        } else if let Ok(resolved) = AgentPath::root().resolve(target_path) {
-            match state.path_to_session.get(resolved.as_str()) {
-                Some(PathEntry::Committed(sid)) => Some(sid.as_str()),
-                _ => None,
-            }
-        } else {
-            None
-        }?;
+        let PathEntry::Committed(sid) = state.path_to_session.get(resolved.as_str())? else {
+            return None;
+        };
         let node = state.nodes_by_session.get(sid)?;
         node.creation_config.as_ref().map(|cfg| cfg.cwd.clone())
     }

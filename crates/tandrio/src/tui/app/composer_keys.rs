@@ -71,7 +71,7 @@ impl TuiView {
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.steer_submit_from_composer()
             }
-            KeyCode::Enter if self.replace_pending => {
+            KeyCode::Enter if self.replace_pending && !self.is_empty_subagent_composer() => {
                 self.toast(
                     "session operation in progress",
                     Duration::from_secs(2),
