@@ -49,14 +49,14 @@ pub use cli::{
     ResumeError,
 };
 pub use config::{
-    config_path, load_acp_config, load_config, load_config_with_dir, load_model_catalog,
-    load_provider_catalog, print_config_error, read_startup_model, resolve_model_token,
-    session_policy_from_app_config, write_config_atomic, write_follow_up_behavior,
-    write_skills_disabled, write_top_level_string, write_top_level_u8, AcpConfig, AppConfig,
-    ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot, FollowUpBehavior, HelperBinding,
-    ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad, ModelTokenError, ProcessEndpointInputs,
-    ProviderCatalog, ProviderDefinition, ResolvedModel, RunEditCards, ShowTimestamps,
-    SkillsDisabledError, ThemePreference, WorkspaceProfileConfig,
+    config_path, load_acp_config, load_config, load_config_from_path, load_config_with_dir,
+    load_model_catalog, load_provider_catalog, load_startup_config, print_config_error,
+    read_startup_model, resolve_model_token, session_policy_from_app_config, write_config_atomic,
+    write_follow_up_behavior, write_skills_disabled, write_top_level_string, write_top_level_u8,
+    AcpConfig, AppConfig, ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot,
+    FollowUpBehavior, HelperBinding, ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad,
+    ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition, ResolvedModel,
+    RunEditCards, ShowTimestamps, SkillsDisabledError, ThemePreference, WorkspaceProfileConfig,
 };
 pub use headless::{merge_stdin_prompt, run_headless, run_headless_with_event_observer};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
@@ -70,10 +70,7 @@ pub use session_ui::{
     Submission,
 };
 pub use skills::SkillsConfig;
-pub use subagent_resolve::{
-    load_config_from_path, load_startup_config, resolve_child_config_with_live_policy,
-    tighten_session_policy,
-};
+pub use subagent_resolve::{resolve_child_config_with_live_policy, tighten_session_policy};
 
 pub fn session_wiring_from_app_config(
     cfg: &AppConfig,

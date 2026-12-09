@@ -14,6 +14,7 @@ mod prompt_cache;
 mod providers;
 mod schema;
 mod small_model;
+mod source;
 mod subagents;
 mod write;
 
@@ -38,7 +39,7 @@ pub use write::{
     SkillsDisabledError,
 };
 
-pub(crate) use acp::load_acp_document;
+use acp::load_acp_document;
 pub(crate) use document::ConfigDocument;
 pub(crate) use mcp_servers::parse_one_mcp_server;
 pub(crate) use models::{
@@ -49,10 +50,14 @@ pub(crate) use prompt_cache::{
     resolve_catalog_cache, resolve_prompt_cache, route_cache_diagnostic,
 };
 pub(crate) use providers::{
-    available_provider_count, cache_source, catalog_is_implicit_only, headers_from_map,
-    load_process_catalog_document, merge_headers, CatalogFile, CredentialPolicy, ProviderFile,
-    CONNECTION_KEYS, DEFAULT_BASE_URL,
+    available_provider_count, catalog_is_implicit_only, headers_from_map,
+    load_process_catalog_document, merge_headers, CredentialPolicy, CONNECTION_KEYS,
+    DEFAULT_BASE_URL,
 };
+
+#[cfg(test)]
+pub(crate) use source::ConfigReader;
+pub(crate) use source::{ConfigSources, ProviderRequest, RecoveryConfigFiles};
 
 use env::nonempty;
 use mcp_servers::parse_mcp_servers;
@@ -72,6 +77,103 @@ const ENDPOINT_OVERRIDE_NOTICE: &str = "endpoint override applies to provider de
 
 pub fn config_path(home: &Path) -> PathBuf {
     home.join(".tandrio").join("config.toml")
+}
+
+/// Load config the way `run` does. A file that was actually read keeps its path
+/// on provider and MCP origins. A missing file or a path-less load stays ephemeral.
+pub fn load_startup_config(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    home: Option<&Path>,
+) -> Result<AppConfig, ConfigError> {
+    let Some(home) = home else {
+        let doc = ConfigDocument::parse(None)?;
+        return load_with_source(cli, env, &doc, None, None);
+    };
+    let path = config_path(home);
+    let (doc, source_path) = read_startup_document(&path, |path| std::fs::read_to_string(path))?;
+    load_with_source(cli, env, &doc, path.parent(), source_path)
+}
+
+/// Load application and ACP settings from a single read of the startup file.
+pub(crate) fn load_startup_config_with_acp(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    state_dir: &Path,
+) -> Result<(AppConfig, AcpConfig), ConfigError> {
+    load_startup_config_with_acp_using(cli, env, state_dir, |path| std::fs::read_to_string(path))
+}
+
+fn load_startup_config_with_acp_using(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    state_dir: &Path,
+    read: impl FnMut(&Path) -> std::io::Result<String>,
+) -> Result<(AppConfig, AcpConfig), ConfigError> {
+    let path = config_path(state_dir);
+    let config_dir = path.parent();
+    let (doc, source_path) = read_startup_document(&path, read)?;
+    let app = load_with_source(cli, env, &doc, config_dir, source_path)?;
+    let acp = load_acp_document(&doc, state_dir, config_dir)?;
+    Ok((app, acp))
+}
+
+fn read_startup_document(
+    path: &Path,
+    read: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> Result<(ConfigDocument, Option<&Path>), ConfigError> {
+    match read(path) {
+        Ok(text) => Ok((ConfigDocument::parse(Some(&text))?, Some(path))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok((ConfigDocument::parse(None)?, None))
+        }
+        Err(_) => Err(ConfigError::StartupFailed(
+            "configuration file is unavailable".into(),
+        )),
+    }
+}
+
+/// Load application settings with origins tied to an explicit configuration file.
+pub fn load_config_from_path(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    path: &Path,
+) -> Result<AppConfig, ConfigError> {
+    let text =
+        std::fs::read_to_string(path).map_err(|err| ConfigError::StartupFailed(err.to_string()))?;
+    let doc = ConfigDocument::parse(Some(&text))?;
+    load_with_source(cli, env, &doc, path.parent(), Some(path))
+}
+
+fn load_with_source(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    doc: &ConfigDocument,
+    config_dir: Option<&Path>,
+    source_path: Option<&Path>,
+) -> Result<AppConfig, ConfigError> {
+    let policy = if cli.acp {
+        CredentialPolicy::AllowMissingCredentials
+    } else {
+        CredentialPolicy::RequireCredentials
+    };
+    let mut cfg = load_app_document(cli, env, doc, config_dir, policy)?;
+    if let Some(path) = source_path {
+        let sources = ConfigSources::new(doc);
+        cfg.subagent_origins = shell::SubagentOrigins {
+            providers: sources.provider_origins(Some(path), &cfg.catalog, env, cli),
+            mcp: cfg
+                .mcp_servers
+                .keys()
+                .filter_map(|name| {
+                    sources
+                        .mcp_origin(path, name)
+                        .map(|origin| (name.clone(), origin))
+                })
+                .collect(),
+        };
+    }
+    Ok(cfg)
 }
 
 /// Priority: CLI flags > `TANDRIO_*` env > toml > built-in defaults.
@@ -324,5 +426,57 @@ mod test_support {
             api_key: Some("test-key".into()),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_startup_reads_config_once() {
+        use clap::Parser;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let path = config_path(state_dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"
+                auth_scheme = "none"
+                model = "first"
+
+                [acp.limits]
+                frame_bytes = 201326592
+            "#,
+        )
+        .unwrap();
+        let cli = Cli::parse_from(["tandrio", "--acp"]);
+        let mut reads = 0;
+        let (app, acp) = load_startup_config_with_acp_using(
+            &cli,
+            &EnvSnapshot::default(),
+            state_dir.path(),
+            |path| {
+                reads += 1;
+                let text = std::fs::read_to_string(path)?;
+                std::fs::write(
+                    path,
+                    r#"
+                        auth_scheme = "none"
+                        model = "second"
+
+                        [acp.limits]
+                        frame_bytes = 268435456
+                    "#,
+                )?;
+                Ok(text)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reads, 1);
+        assert_eq!(app.model, "first");
+        assert_eq!(acp.limits.frame_bytes, 201_326_592);
     }
 }

@@ -5,7 +5,9 @@ use mcp::{
     resolve_http_config, McpServerConfig, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TIMEOUT_SEC, MIN_TIMEOUT_SEC,
 };
-use serde::Deserialize;
+use serde::{de::IntoDeserializer, Deserialize};
+use shell::ReloadConfigError;
+use toml_edit::{Item, Table};
 
 use super::ConfigDiagnostic;
 
@@ -67,6 +69,30 @@ pub(super) fn parse_mcp_servers(
         }
     }
     (servers, diagnostics)
+}
+
+/// Decode the selected server with the same table body used by cold recovery.
+pub(super) fn recovery_value(item: &Item) -> Result<toml::Value, ReloadConfigError> {
+    let item = if let Item::Table(table) = item {
+        // The old table display included dotted keys and omitted separately
+        // declared subtables. Rebuild that body directly from its AST paths.
+        let mut body = Item::Table(Table::new());
+        for (path, value) in table.get_values() {
+            let mut entry = &mut body;
+            for key in path {
+                entry = &mut entry[key.get()];
+            }
+            *entry = Item::Value(value.clone());
+        }
+        body
+    } else {
+        item.clone()
+    };
+    let value = item
+        .into_value()
+        .map_err(|_| ReloadConfigError::ConfigChanged)?;
+    toml::Value::deserialize(value.into_deserializer())
+        .map_err(|_| ReloadConfigError::ConfigChanged)
 }
 
 pub(crate) fn parse_one_mcp_server(

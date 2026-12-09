@@ -93,7 +93,7 @@ pub(crate) struct CatalogFile {
     max_completion_tokens: Option<u32>,
     default_thinking_level: Option<toml::Value>,
     #[serde(default)]
-    pub(crate) providers: Vec<super::ProviderFile>,
+    pub(crate) providers: Vec<ProviderFile>,
 }
 
 pub(crate) struct CatalogProjection {
@@ -275,12 +275,6 @@ fn collect_legacy_header_warnings(
             "provider {route_name}: env_http_headers is no longer supported; use headers with an environment variable name as the value"
         ));
     }
-}
-
-/// Local source values for verified child recovery and ACP-discovered models.
-pub(crate) fn cache_source(text: Option<&str>) -> Result<CatalogFile, ConfigError> {
-    let doc = ConfigDocument::parse(text)?;
-    Ok(doc.catalog_projection()?.file.clone())
 }
 
 impl CatalogFile {

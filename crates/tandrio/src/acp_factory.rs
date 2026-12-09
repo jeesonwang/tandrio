@@ -37,11 +37,11 @@ use tracing::{Id, Metadata, Subscriber};
 use crate::acp_auth::AppCredentialSource;
 use crate::cli::{acp_conflict, permission_conflict, permission_mode_from_cli, Cli};
 use crate::config::{
-    session_policy_for_workspace, AppConfig, EnvSnapshot, HelperBinding, WorkspaceProfileConfig,
+    load_startup_config_with_acp, session_policy_for_workspace, AppConfig, EnvSnapshot,
+    HelperBinding, WorkspaceProfileConfig,
 };
 #[cfg(test)]
 use crate::load_startup_config;
-use crate::subagent_resolve::load_startup_config_with_acp;
 
 pub struct TandrioSessionFactory {
     cfg: AppConfig,

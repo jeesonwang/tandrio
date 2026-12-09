@@ -16,16 +16,15 @@ use tokio::sync::oneshot;
 use crate::config::{
     available_provider_count, catalog_is_implicit_only, load_process_catalog,
     load_process_catalog_document, resolve_model_token, write_model_thinking_level,
-    write_skills_disabled, ConfigDocument, ConfigWriteError, CredentialPolicy, FollowUpBehavior,
-    ModelCapabilities, ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition,
-    DEFAULT_BASE_URL,
+    write_skills_disabled, ConfigDocument, ConfigSources, ConfigWriteError, CredentialPolicy,
+    FollowUpBehavior, ModelCapabilities, ModelTokenError, ProcessEndpointInputs, ProviderCatalog,
+    ProviderDefinition, DEFAULT_BASE_URL,
 };
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
 };
 use crate::permission_ui::InteractivePermission;
 use crate::route_snapshots_from_catalog;
-use crate::subagent_resolve::provider_origins_from_catalog;
 use crate::tui::{
     fmt_tokens, permission_label, shorten_cwd, skill_slash_entries, slash_commands, SystemKind,
     ToastKind,
@@ -606,7 +605,7 @@ fn reload_model_catalog_with_origins(
             fallback = loaded;
         }
         let catalog = fallback;
-        let origins = provider_origins_from_catalog(None, None, &catalog, &env, &cli);
+        let origins = ConfigSources::ephemeral_provider_origins(&catalog);
         (catalog, origins, preserved)
     };
     let loaded = match path {
@@ -616,23 +615,16 @@ fn reload_model_catalog_with_origins(
             Err(err) => Err(err.to_string()),
             Ok(text) => ConfigDocument::parse(Some(&text))
                 .and_then(|doc| {
-                    load_process_catalog_document(
+                    let catalog = load_process_catalog_document(
                         &doc,
                         &cli,
                         &env,
                         CredentialPolicy::RequireCredentials,
                         None,
-                    )
-                })
-                .map(|catalog| {
-                    let origins = provider_origins_from_catalog(
-                        Some(&text),
-                        Some(path),
-                        &catalog,
-                        &env,
-                        &cli,
-                    );
-                    (catalog, origins, None)
+                    )?;
+                    let origins =
+                        ConfigSources::new(&doc).provider_origins(Some(path), &catalog, &env, &cli);
+                    Ok((catalog, origins, None))
                 })
                 .map_err(|err| err.to_string()),
         },
