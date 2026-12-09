@@ -40,7 +40,8 @@ impl CredentialSource for AppCredentialSource {
         let doc = read_document(self.path.as_deref())?;
         // Discovery can introduce a new provider. If a definition exists,
         // validate its original fields before the lenient catalog drops it.
-        match SelectedSource::select(doc.values(), provider, false) {
+        let values = doc.values().map_err(config_error)?;
+        match SelectedSource::select(values, provider, false) {
             Ok(_) | Err(AuthError::AuthRequired | AuthError::InvalidProvider) => {}
             Err(err) => return Err(err),
         }
@@ -64,7 +65,7 @@ impl CredentialSource for AppCredentialSource {
     fn known_providers(&self) -> Result<Vec<String>, AuthError> {
         let doc = read_document(self.path.as_deref())?;
         let env = (self.env)();
-        let mut invalid = invalid_cache_provider_ids(doc.values());
+        let mut invalid = invalid_cache_provider_ids(doc.values().map_err(config_error)?);
         let catalog = load_process_catalog_document(
             &doc,
             &self.cli,
@@ -113,9 +114,10 @@ impl CredentialSource for AppCredentialSource {
         .into_iter()
         .flatten()
         .any(|value| !value.trim().is_empty());
-        let selected = SelectedSource::select(doc.values(), provider, process_default)?;
+        let values = doc.values().map_err(config_error)?;
+        let selected = SelectedSource::select(values, provider, process_default)?;
         if let Some(overlay) = overlay {
-            let mut values = doc.values().clone();
+            let mut values = values.clone();
             selected.replace(&mut values, overlay)?;
             let text = toml::to_string(&values).map_err(|_| AuthError::InvalidConfiguration)?;
             doc = ConfigDocument::parse(Some(&text)).map_err(config_error)?;

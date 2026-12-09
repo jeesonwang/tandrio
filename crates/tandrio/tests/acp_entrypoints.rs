@@ -125,6 +125,32 @@ fn logout(v: u8) -> &'static str {
     }
 }
 #[test]
+fn strict_toml_acp_requires_string_profile_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "[[acp.workspace_profiles]]\nname = 2026-12-09\nnamespace = 'native'\n";
+    let err = tandrio::load_acp_config(Some(text), dir.path(), None).unwrap_err();
+    assert_eq!(err, tandrio::ConfigError::BadAcp("invalid [acp]".into()));
+
+    let text = "[[acp.workspace_profiles]]\nname = '2026-12-09'\nnamespace = 'native'\n";
+    let cfg = tandrio::load_acp_config(Some(text), dir.path(), None).unwrap();
+    assert_eq!(cfg.active().unwrap().name, "2026-12-09");
+}
+
+#[test]
+fn strict_toml_acp_ignores_unrelated_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = r#"
+[acp.limits]
+frame_bytes = 201326592
+
+[unrelated]
+"$__toml_private_datetime" = "ordinary string"
+"#;
+    let cfg = tandrio::load_acp_config(Some(text), dir.path(), None).unwrap();
+    assert_eq!(cfg.limits.frame_bytes, 201_326_592);
+}
+
+#[test]
 fn empty_home_and_missing_credentials_initialize_without_http() {
     for v in [1, 2] {
         for named in [false, true] {

@@ -870,6 +870,40 @@ fn load_model_catalog_invalid_toml_is_error() {
 }
 
 #[test]
+fn strict_toml_model_catalog_requires_string_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[[models]]\nid = 2026-12-09\n").unwrap();
+    assert_eq!(
+        load_model_catalog(&path, "gpt-5").unwrap_err(),
+        "invalid TOML"
+    );
+
+    std::fs::write(&path, "[[models]]\nid = '2026-12-09'\n").unwrap();
+    let loaded = load_model_catalog(&path, "gpt-5").unwrap();
+    assert_eq!(loaded.entries[0].id, "2026-12-09");
+}
+
+#[test]
+fn strict_toml_model_catalog_ignores_unrelated_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[[models]]
+id = "configured"
+
+[unrelated]
+"$__toml_private_datetime" = "ordinary string"
+"#,
+    )
+    .unwrap();
+    let loaded = load_model_catalog(&path, "gpt-5").unwrap();
+    assert_eq!(loaded.entries[0].id, "configured");
+}
+
+#[test]
 fn load_model_catalog_all_empty_ids_is_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

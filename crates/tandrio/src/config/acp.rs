@@ -79,12 +79,9 @@ pub(crate) fn load_acp_document(
     config_dir: Option<&Path>,
 ) -> Result<AcpConfig, ConfigError> {
     validate_state_dir(state_dir)?;
-    let section = match doc.values().get("acp") {
-        Some(value) => {
-            AcpFileSection::deserialize(value.clone()).map_err(|_| invalid_acp_section())?
-        }
-        None => AcpFileSection::default(),
-    };
+    let parsed: AcpFileRoot =
+        toml_edit::de::from_document(doc.source().clone()).map_err(|_| invalid_acp_section())?;
+    let section = parsed.acp.unwrap_or_default();
     let mut limits = acp::ServerLimits::default();
     apply_limit(
         &mut limits.frame_bytes,
@@ -382,6 +379,11 @@ fn validate_state_dir(state_dir: &Path) -> Result<(), ConfigError> {
 
 fn invalid_acp_section() -> ConfigError {
     ConfigError::BadAcp("invalid [acp]".into())
+}
+
+#[derive(Deserialize)]
+struct AcpFileRoot {
+    acp: Option<AcpFileSection>,
 }
 
 #[derive(Default, Deserialize)]
