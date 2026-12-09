@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use chrono::NaiveDate;
-use tools::{BackendShell, ToolBridge};
+use tools::BackendShell;
 
 use crate::config::{PromptAudience, PromptProfile, DEFAULT_MVP_PROMPT_TOOLS};
 use crate::prompt::{
@@ -29,11 +29,20 @@ pub struct PromptBundle {
     pub initial_agents_text: Option<String>,
 }
 
+/// Tool names and background-shell capability resolved by the caller for a prompt.
+#[derive(Debug, Clone, Default)]
+pub struct PromptToolSurface {
+    pub active_names: BTreeSet<String>,
+    pub hidden_deferred_names: BTreeSet<String>,
+    pub callable_names: BTreeSet<String>,
+    pub can_background_bash: bool,
+}
+
 /// Stateless compiler that turns a [`PromptProfile`] and [`PromptEnvironment`] into a [`PromptBundle`].
 pub struct PromptCompiler<'a> {
     profile: &'a PromptProfile,
     environment: PromptEnvironment<'a>,
-    tools: Option<&'a ToolBridge>,
+    tool_surface: Option<PromptToolSurface>,
     capabilities: Option<AgentCapabilities>,
     agents_text: Option<String>,
 }
@@ -43,14 +52,14 @@ impl<'a> PromptCompiler<'a> {
         Self {
             profile,
             environment,
-            tools: None,
+            tool_surface: None,
             capabilities: None,
             agents_text: None,
         }
     }
 
-    pub fn with_tools(mut self, tools: &'a ToolBridge) -> Self {
-        self.tools = Some(tools);
+    pub fn with_tool_surface(mut self, surface: PromptToolSurface) -> Self {
+        self.tool_surface = Some(surface);
         self
     }
 
@@ -72,21 +81,19 @@ impl<'a> PromptCompiler<'a> {
         let agents = effective_agents_text.as_deref().unwrap_or_default();
 
         let effective_caps = self.capabilities.map(|mut caps| {
-            if let Some(tools) = self.tools {
-                let bridge_tools: BTreeSet<String> = tools.callable_tool_names();
-                let hidden_bridge = tools.hidden_deferred_names();
+            if let Some(surface) = &self.tool_surface {
                 caps.registered_tools = caps
                     .registered_tools
-                    .intersection(&bridge_tools)
+                    .intersection(&surface.callable_names)
                     .cloned()
                     .collect();
                 caps.deferred_tools = caps
                     .registered_tools
-                    .intersection(&hidden_bridge)
+                    .intersection(&surface.hidden_deferred_names)
                     .cloned()
                     .collect();
                 caps.can_background_bash = caps.can_background_bash
-                    && tools.can_background_bash()
+                    && surface.can_background_bash
                     && caps.registered_tools.contains("bash");
             } else {
                 // The default MVP bridge exposes its tools eagerly and supports background Bash.
@@ -108,16 +115,14 @@ impl<'a> PromptCompiler<'a> {
                 agents,
                 self.environment.is_git_repo,
             )
-        } else if let Some(tools) = self.tools {
-            let active_bridge = tools.active_tool_names();
-            let hidden_bridge = tools.hidden_deferred_names();
-            let bridge_tools: BTreeSet<String> = tools.callable_tool_names();
-            let can_background_bash = tools.can_background_bash() && bridge_tools.contains("bash");
+        } else if let Some(surface) = &self.tool_surface {
+            let can_background_bash =
+                surface.can_background_bash && surface.callable_names.contains("bash");
             render_system_prompt_with_tools_and_agents_and_git(
                 self.profile,
                 PromptAudience::Primary,
-                &active_bridge,
-                &hidden_bridge,
+                &surface.active_names,
+                &surface.hidden_deferred_names,
                 can_background_bash,
                 self.environment.is_git_repo,
                 agents,

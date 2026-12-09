@@ -1,9 +1,5 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::ErrorKind;
-#[cfg(not(unix))]
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use protocol::ThinkingLevel;
 use serde::de::{
@@ -11,7 +7,6 @@ use serde::de::{
 };
 use serde::Deserialize;
 use serde_yaml_ng::{Mapping, Value};
-use skills::{DiscoveryRoots, DiscoverySource, SkillSourceError};
 use tools::{strip_matching_quotes, strip_mcp_prefix, ForkTurns};
 
 use crate::config::PromptMode;
@@ -40,13 +35,49 @@ pub const KNOWN_BUILTIN_TOOL_NAMES: &[&str] = &[
 ];
 
 pub const MAX_ROLE_FILE_BYTES: usize = 64 * 1024;
-pub const MAX_ROLES_PER_DIR: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoleDiscoveryOutcome {
     pub diagnostics: Vec<String>,
     pub user_notices: Vec<String>,
     pub had_io_error: bool,
+}
+
+impl RoleDiscoveryOutcome {
+    /// Record a discovery diagnostic that should also be shown to the user.
+    pub fn push_notice(&mut self, message: String) {
+        self.diagnostics.push(message.clone());
+        self.user_notices.push(message);
+    }
+
+    /// Diagnose a skipped role file and identify the effective fallback.
+    pub fn warn_role_skip(&mut self, catalog: &RoleCatalog, path: &Path, reason: &str) {
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::trim)
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("<unknown>");
+        self.warn_role_skip_for_name(catalog, path, name, reason);
+    }
+
+    fn warn_role_skip_for_name(
+        &mut self,
+        catalog: &RoleCatalog,
+        path: &Path,
+        name: &str,
+        reason: &str,
+    ) {
+        let fallback = catalog
+            .source_label(name)
+            .unwrap_or("none (no fallback role loaded)");
+        self.push_notice(format!(
+            "{}: skipping role '{}' ({reason}); falling back to {}",
+            path.display(),
+            name,
+            fallback
+        ));
+    }
 }
 
 /// Normalize a role's optional model token (`"inherit"` or blank -> `None`).
@@ -261,381 +292,17 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
     })
 }
 
-/// Candidate agent-role directories ordered from lowest to highest precedence.
-pub fn discover_agent_role_dirs(roots: &DiscoveryRoots, remote: bool) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(home) = &roots.home {
-        dirs.push(home.join(".agents").join("agents"));
-    }
-    if let Some(user_dir) = &roots.user_dir {
-        dirs.push(user_dir.join("agents"));
-    }
-    let mut layers = project_layers(&roots.cwd, roots.git_root.as_deref(), remote);
-    layers.reverse();
-    for layer in layers {
-        dirs.push(layer.join(".agents").join("agents"));
-        dirs.push(layer.join(".tandrio").join("agents"));
-    }
-
-    // Deduplicate while keeping the highest-precedence (last) occurrence of each path.
-    let mut seen = BTreeSet::new();
-    let mut deduped_rev = Vec::with_capacity(dirs.len());
-    for dir in dirs.into_iter().rev() {
-        let key = if remote {
-            protocol::workspace::normalize_lexically(&dir)
-        } else {
-            fs::canonicalize(&dir)
-                .unwrap_or_else(|_| protocol::workspace::normalize_lexically(&dir))
-        };
-        if seen.insert(key) {
-            deduped_rev.push(dir);
-        }
-    }
-    deduped_rev.reverse();
-    deduped_rev
-}
-
-/// Discover custom `.md` roles on the local filesystem and upsert them into `catalog`.
-pub fn discover_custom_roles_local(
-    roots: &DiscoveryRoots,
-    catalog: &mut RoleCatalog,
-) -> RoleDiscoveryOutcome {
-    let mut outcome = RoleDiscoveryOutcome::default();
-    for dir in discover_agent_role_dirs(roots, false) {
-        let trust_root = match fs::canonicalize(&dir) {
-            Ok(root) => root,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                outcome.had_io_error = true;
-                outcome.diagnostics.push(format!(
-                    "{}: failed to resolve agent directory: {err}",
-                    dir.display()
-                ));
-                continue;
-            }
-        };
-        let entries = match fs::read_dir(&trust_root) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                outcome.had_io_error = true;
-                outcome.diagnostics.push(format!(
-                    "{}: failed to read agent directory: {err}",
-                    dir.display()
-                ));
-                continue;
-            }
-        };
-        let mut md_paths = Vec::new();
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    outcome.had_io_error = true;
-                    outcome.diagnostics.push(format!(
-                        "{}: failed to inspect agent directory entry: {err}",
-                        dir.display()
-                    ));
-                    continue;
-                }
-            };
-            let path = entry.path();
-            let is_md = path.extension().and_then(|ext| ext.to_str()) == Some("md");
-            if !is_md {
-                continue;
-            }
-            let file_type = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(err) => {
-                    outcome.had_io_error = true;
-                    outcome.diagnostics.push(format!(
-                        "{}: failed to stat role file: {err}",
-                        path.display()
-                    ));
-                    continue;
-                }
-            };
-            if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
-                continue;
-            }
-            md_paths.push(path);
-        }
-        md_paths.sort();
-        if md_paths.len() > MAX_ROLES_PER_DIR {
-            push_role_notice(
-                &mut outcome,
-                format!(
-                    "{}: directory contains {} role files; capping at {MAX_ROLES_PER_DIR}",
-                    dir.display(),
-                    md_paths.len()
-                ),
-            );
-            md_paths.truncate(MAX_ROLES_PER_DIR);
-        }
-        for path in md_paths {
-            let stem_name = candidate_role_name_from_path(&path);
-            let canonical = match fs::canonicalize(&path) {
-                Ok(canon) => canon,
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => {
-                    outcome.had_io_error = true;
-                    outcome.diagnostics.push(format!(
-                        "{}: failed to resolve role file: {err}",
-                        path.display()
-                    ));
-                    continue;
-                }
-            };
-            if !canonical.starts_with(&trust_root) {
-                warn_role_skip(
-                    &mut outcome,
-                    catalog,
-                    &path,
-                    &stem_name,
-                    &format!(
-                        "role symlink escapes authorized directory {}",
-                        dir.display()
-                    ),
-                );
-                continue;
-            }
-            #[cfg(unix)]
-            let bytes = match tools::read_regular_bounded_nofollow(
-                &trust_root,
-                &canonical,
-                MAX_ROLE_FILE_BYTES,
-            ) {
-                Ok(tools::BoundedRegularRead::Bytes(bytes)) => bytes,
-                Ok(tools::BoundedRegularRead::TooLarge { limit }) => {
-                    warn_role_skip(
-                        &mut outcome,
-                        catalog,
-                        &path,
-                        &stem_name,
-                        &format!("role file exceeds {limit} bytes"),
-                    );
-                    continue;
-                }
-                Ok(tools::BoundedRegularRead::NotRegularFile) => {
-                    warn_role_skip(
-                        &mut outcome,
-                        catalog,
-                        &path,
-                        &stem_name,
-                        "role entry is not a regular file",
-                    );
-                    continue;
-                }
-                Ok(tools::BoundedRegularRead::NotUnderRoot) => {
-                    warn_role_skip(
-                        &mut outcome,
-                        catalog,
-                        &path,
-                        &stem_name,
-                        &format!(
-                            "role symlink escapes authorized directory {}",
-                            dir.display()
-                        ),
-                    );
-                    continue;
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => {
-                    outcome.had_io_error = true;
-                    outcome.diagnostics.push(format!(
-                        "{}: failed to read role file: {err}",
-                        path.display()
-                    ));
-                    continue;
-                }
-            };
-            #[cfg(not(unix))]
-            let bytes = {
-                let meta = match fs::metadata(&canonical) {
-                    Ok(meta) => meta,
-                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        outcome.had_io_error = true;
-                        outcome.diagnostics.push(format!(
-                            "{}: failed to inspect role file metadata: {err}",
-                            path.display()
-                        ));
-                        continue;
-                    }
-                };
-                if !meta.is_file() {
-                    warn_role_skip(
-                        &mut outcome,
-                        catalog,
-                        &path,
-                        &stem_name,
-                        "role entry is not a regular file",
-                    );
-                    continue;
-                }
-                let file = match fs::File::open(&canonical) {
-                    Ok(file) => file,
-                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        outcome.had_io_error = true;
-                        outcome.diagnostics.push(format!(
-                            "{}: failed to open role file: {err}",
-                            path.display()
-                        ));
-                        continue;
-                    }
-                };
-                let mut bytes = Vec::new();
-                if let Err(err) = file
-                    .take((MAX_ROLE_FILE_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)
-                {
-                    outcome.had_io_error = true;
-                    outcome.diagnostics.push(format!(
-                        "{}: failed to read role file: {err}",
-                        path.display()
-                    ));
-                    continue;
-                }
-                bytes
-            };
-            ingest_role_bytes(&path, &bytes, catalog, &mut outcome);
-        }
-    }
-    outcome
-}
-
-/// Discover custom `.md` roles through a [`DiscoverySource`] (remote/authorized backend) and upsert them into `catalog`.
-pub async fn discover_custom_roles_with(
-    source: &dyn DiscoverySource,
-    roots: &DiscoveryRoots,
-    catalog: &mut RoleCatalog,
-) -> Result<RoleDiscoveryOutcome, SkillSourceError> {
-    let mut outcome = RoleDiscoveryOutcome::default();
-    for dir in discover_agent_role_dirs(roots, true) {
-        let dir_norm = protocol::workspace::normalize_lexically(&dir);
-        let listed = match source.list(dir.clone()).await {
-            Ok(entries) => entries,
-            Err(err) if err.is_cancelled() => return Err(err),
-            Err(err) if err.is_not_found() => continue,
-            Err(err) => {
-                outcome.had_io_error = true;
-                outcome.diagnostics.push(format!(
-                    "{}: failed to list agent directory: {}",
-                    dir.display(),
-                    err.message
-                ));
-                continue;
-            }
-        };
-        let mut md_paths: Vec<PathBuf> = listed
-            .into_iter()
-            .filter(|entry| {
-                !entry.is_dir
-                    && entry.path.extension().and_then(|ext| ext.to_str()) == Some("md")
-                    && protocol::workspace::normalize_lexically(&entry.path).starts_with(&dir_norm)
-            })
-            .map(|entry| entry.path)
-            .collect();
-        md_paths.sort();
-        if md_paths.len() > MAX_ROLES_PER_DIR {
-            push_role_notice(
-                &mut outcome,
-                format!(
-                    "{}: directory contains {} role files; capping at {MAX_ROLES_PER_DIR}",
-                    dir.display(),
-                    md_paths.len()
-                ),
-            );
-            md_paths.truncate(MAX_ROLES_PER_DIR);
-        }
-        for path in md_paths {
-            let bytes = match source.read(path.clone()).await {
-                Ok(bytes) => bytes,
-                Err(err) if err.is_cancelled() => return Err(err),
-                Err(err) if err.is_not_found() => continue,
-                Err(err) => {
-                    outcome.had_io_error = true;
-                    outcome.diagnostics.push(format!(
-                        "{}: failed to read role file: {}",
-                        path.display(),
-                        err.message
-                    ));
-                    continue;
-                }
-            };
-            ingest_role_bytes(&path, &bytes, catalog, &mut outcome);
-        }
-    }
-    Ok(outcome)
-}
-
-fn push_role_notice(outcome: &mut RoleDiscoveryOutcome, message: String) {
-    outcome.diagnostics.push(message.clone());
-    outcome.user_notices.push(message);
-}
-
-/// Discover all 6 layers of roles in precedence order:
-/// `built-ins` < `config.toml` < `user ~/.agents/agents` < `user $TANDRIO_HOME/agents` <
-/// `project .agents/agents` < `project .tandrio/agents`.
-///
-/// TOML built-in collisions return `Err` (failing startup), while invalid `.md` files emit
-/// warnings naming the skipped path, role name, and fallback layer without failing startup.
-pub fn discover_roles_with_precedence(
-    toml_roles: &[AgentRole],
-    roots: &DiscoveryRoots,
-) -> Result<(RoleCatalog, RoleDiscoveryOutcome), String> {
-    let mut catalog = RoleCatalog::builtin();
-    for role in toml_roles {
-        catalog.upsert_custom(role.clone())?;
-    }
-    let outcome = discover_custom_roles_local(roots, &mut catalog);
-    Ok((catalog, outcome))
-}
-
-fn candidate_role_name_from_path(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("<unknown>")
-        .to_string()
-}
-
-fn warn_role_skip(
-    outcome: &mut RoleDiscoveryOutcome,
-    catalog: &RoleCatalog,
-    path: &Path,
-    role_name: &str,
-    reason: &str,
-) {
-    let fallback = catalog
-        .source_label(role_name)
-        .unwrap_or("none (no fallback role loaded)");
-    push_role_notice(
-        outcome,
-        format!(
-            "{}: skipping role '{}' ({reason}); falling back to {}",
-            path.display(),
-            role_name,
-            fallback
-        ),
-    );
-}
-
-fn ingest_role_bytes(
+/// Validate and register a role from bytes already read by the caller.
+pub fn ingest_role_bytes(
     path: &Path,
     bytes: &[u8],
     catalog: &mut RoleCatalog,
     outcome: &mut RoleDiscoveryOutcome,
 ) {
-    let stem_name = candidate_role_name_from_path(path);
     if bytes.len() > MAX_ROLE_FILE_BYTES {
-        warn_role_skip(
-            outcome,
+        outcome.warn_role_skip(
             catalog,
             path,
-            &stem_name,
             &format!("role file exceeds {MAX_ROLE_FILE_BYTES} bytes"),
         );
         return;
@@ -643,7 +310,7 @@ fn ingest_role_bytes(
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => {
-            warn_role_skip(outcome, catalog, path, &stem_name, "not valid UTF-8");
+            outcome.warn_role_skip(catalog, path, "not valid UTF-8");
             return;
         }
     };
@@ -651,43 +318,13 @@ fn ingest_role_bytes(
         Ok(role) => {
             let role_name = role.name.clone();
             if let Err(err) = catalog.upsert_md_override(role, path.display().to_string()) {
-                warn_role_skip(outcome, catalog, path, &role_name, &err);
+                outcome.warn_role_skip_for_name(catalog, path, &role_name, &err);
             }
         }
         Err(err) => {
-            warn_role_skip(outcome, catalog, path, &stem_name, &err);
+            outcome.warn_role_skip(catalog, path, &err);
         }
     }
-}
-
-fn project_layers(cwd: &Path, git_root: Option<&Path>, remote: bool) -> Vec<PathBuf> {
-    let normalize = |path: &Path| {
-        if remote {
-            protocol::workspace::normalize_lexically(path)
-        } else {
-            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
-    };
-    let cwd = normalize(cwd);
-    let mut layers = vec![cwd.clone()];
-    let Some(git_root) = git_root else {
-        return layers;
-    };
-    let git_root = normalize(git_root);
-    if !cwd.starts_with(&git_root) {
-        return layers;
-    }
-    let mut current = cwd;
-    while current != git_root {
-        match current.parent() {
-            Some(parent) => {
-                current = parent.to_path_buf();
-                layers.push(current.clone());
-            }
-            None => break,
-        }
-    }
-    layers
 }
 
 fn split_frontmatter(text: &str) -> Result<(Option<String>, String), String> {
@@ -953,10 +590,6 @@ fn optional_tool_list(mapping: &Mapping, aliases: &[&str]) -> Result<Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skills::SkillSourceEntry;
-    use std::collections::HashMap;
-    use std::future::Future;
-    use std::pin::Pin;
 
     #[test]
     fn regression_role_markdown_null_output_is_optional() {
@@ -983,42 +616,6 @@ mod tests {
             .is_ok());
         }
         assert!(crate::validate_role_output_json(&schema, r#"{"unit":".5"}"#).is_ok());
-    }
-
-    struct MemoryRoleSource {
-        dirs: HashMap<PathBuf, Vec<SkillSourceEntry>>,
-        files: HashMap<PathBuf, Vec<u8>>,
-        fail_dirs: BTreeSet<PathBuf>,
-    }
-
-    impl DiscoverySource for MemoryRoleSource {
-        fn read(
-            &self,
-            path: PathBuf,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SkillSourceError>> + Send>> {
-            let res = self
-                .files
-                .get(&path)
-                .cloned()
-                .ok_or_else(SkillSourceError::not_found);
-            Box::pin(async move { res })
-        }
-
-        fn list(
-            &self,
-            path: PathBuf,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<SkillSourceEntry>, SkillSourceError>> + Send>>
-        {
-            let res = if self.fail_dirs.contains(&path) {
-                Err(SkillSourceError::new("remote list failure"))
-            } else {
-                self.dirs
-                    .get(&path)
-                    .cloned()
-                    .ok_or_else(SkillSourceError::not_found)
-            };
-            Box::pin(async move { res })
-        }
     }
 
     #[test]
@@ -1171,256 +768,8 @@ Report findings.
     }
 
     #[test]
-    fn local_discovery_orders_six_layers_allows_md_builtin_overrides_and_warns_fallback_on_skip() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        let user_dir = home.join(".tandrio");
-        let repo = tmp.path().join("repo");
-        let pkg = repo.join("crates").join("pkg");
-        fs::create_dir_all(home.join(".agents").join("agents")).unwrap();
-        fs::create_dir_all(user_dir.join("agents")).unwrap();
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::create_dir_all(repo.join(".agents").join("agents")).unwrap();
-        fs::create_dir_all(pkg.join(".tandrio").join("agents")).unwrap();
-
-        fs::write(
-            home.join(".agents").join("agents").join("custom.md"),
-            "---\nname: custom\ndescription: from home\n---\nhome prompt",
-        )
-        .unwrap();
-        fs::write(
-            user_dir.join("agents").join("custom.md"),
-            "---\nname: custom\ndescription: from user\n---\nuser prompt",
-        )
-        .unwrap();
-        fs::write(
-            repo.join(".agents").join("agents").join("custom.md"),
-            "---\nname: custom\ndescription: from repo\n---\nrepo prompt",
-        )
-        .unwrap();
-        fs::write(
-            pkg.join(".tandrio").join("agents").join("custom.md"),
-            "---\nname: custom\ndescription: from cwd tandrio\n---\ncwd prompt",
-        )
-        .unwrap();
-        // Valid project .tandrio/agents/explorer.md overrides built-in explorer.
-        fs::write(
-            pkg.join(".tandrio").join("agents").join("explorer.md"),
-            "---\nname: explorer\ndescription: project explorer override\ntools: [read_file]\n---\nfast scan",
-        )
-        .unwrap();
-        // Invalid higher-layer default.md warns with path, role name, and fallback ("built-in") and skips.
-        fs::write(
-            pkg.join(".tandrio").join("agents").join("default.md"),
-            "---\nname: default\ndescription: invalid\ntools: [unknown_tool_xyz]\n---\nbad",
-        )
-        .unwrap();
-
-        let roots = DiscoveryRoots {
-            cwd: pkg,
-            git_root: Some(repo),
-            user_dir: Some(user_dir),
-            home: Some(home),
-            config_dir: None,
-        };
-        let toml_custom = AgentRole {
-            name: "toml_only".into(),
-            description: "from toml".into(),
-            ..Default::default()
-        };
-        let (catalog, outcome) = discover_roles_with_precedence(&[toml_custom], &roots).unwrap();
-        assert!(!outcome.had_io_error);
-        assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
-        assert!(outcome.diagnostics[0].contains("default.md"));
-        assert!(outcome.diagnostics[0].contains("default"));
-        assert!(outcome.diagnostics[0].contains("built-in"));
-        let custom = catalog.get("custom").unwrap();
-        assert_eq!(custom.description, "from cwd tandrio");
-        assert_eq!(custom.instructions, "cwd prompt");
-        assert_eq!(
-            catalog.get("explorer").unwrap().description,
-            "project explorer override"
-        );
-        assert!(catalog.get("toml_only").is_some());
-    }
-
-    #[tokio::test]
-    async fn remote_discovery_tracks_io_errors_and_reads_via_source() {
-        let remote_cwd = PathBuf::from("/remote/repo");
-        let md_dir = remote_cwd.join(".tandrio").join("agents");
-        let failing_dir = remote_cwd.join(".agents").join("agents");
-        let md_path = md_dir.join("remote_helper.md");
-        let mut source = MemoryRoleSource {
-            dirs: HashMap::new(),
-            files: HashMap::new(),
-            fail_dirs: BTreeSet::from([failing_dir]),
-        };
-        source.dirs.insert(
-            md_dir,
-            vec![SkillSourceEntry {
-                path: md_path.clone(),
-                is_dir: false,
-            }],
-        );
-        source.files.insert(
-            md_path,
-            b"---\nname: remote_helper\ndescription: Remote helper\nmax_turns: 4\n---\nRun remotely."
-                .to_vec(),
-        );
-        let roots = DiscoveryRoots {
-            cwd: remote_cwd,
-            ..Default::default()
-        };
-        let mut catalog = RoleCatalog::builtin();
-        let outcome = discover_custom_roles_with(&source, &roots, &mut catalog)
-            .await
-            .unwrap();
-        assert!(outcome.had_io_error);
-        assert_eq!(outcome.diagnostics.len(), 1);
-        let helper = catalog.get("remote_helper").unwrap();
-        assert_eq!(helper.description, "Remote helper");
-        assert_eq!(helper.max_turns, Some(4));
-    }
-
-    #[test]
-    fn roles_md_validation_caps_symlink_escape_multiline_desc_and_bash_disallowed() {
-        for bad in ["../evil", "root", "Upper", "has space", &"a".repeat(65)] {
-            assert!(
-                crate::roles::validate_role_name(bad).is_err(),
-                "expected {bad:?} to be rejected"
-            );
-        }
-
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(".tandrio/agents");
-        fs::create_dir_all(&dir).unwrap();
-
-        // 1. Oversized file is diagnosed and skipped.
-        let big_body = format!(
-            "---\nname: too_big\ndescription: big\n---\n{}",
-            "x".repeat(MAX_ROLE_FILE_BYTES + 32)
-        );
-        fs::write(dir.join("too_big.md"), big_body).unwrap();
-
-        // 2. Multi-line description collapses to a single line and disallowed bash disables background bash.
-        fs::write(
-            dir.join("multiline.md"),
-            "---\nname: multiline\ndescription: |\n  line one\n  line two\ndisallowed_tools:\n  - bash\n---\nbody",
-        )
-        .unwrap();
-
-        // 3. Symlink escaping trust root is rejected.
-        let outside = tmp.path().join("outside.md");
-        fs::write(
-            &outside,
-            "---\nname: escaped\ndescription: outside\n---\nescaped",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, dir.join("escaped.md")).unwrap();
-
-        let roots = DiscoveryRoots {
-            cwd: tmp.path().to_path_buf(),
-            ..Default::default()
-        };
-        let mut catalog = RoleCatalog::builtin();
-        let outcome = discover_custom_roles_local(&roots, &mut catalog);
-        assert!(catalog.get("too_big").is_none());
-        assert!(catalog.get("escaped").is_none());
-        assert!(
-            outcome
-                .diagnostics
-                .iter()
-                .any(|d| d.contains("too_big.md") || d.contains("exceeds")),
-            "{:?}",
-            outcome.diagnostics
-        );
-        let role = catalog.get("multiline").unwrap();
-        assert!(!role.description.contains('\n'));
-        assert_eq!(role.description, "line one line two");
-        assert!(!role.can_background_bash);
-
-        // 4. Cap at MAX_ROLES_PER_DIR = 64 per directory.
-        let cap_tmp = tempfile::tempdir().unwrap();
-        let cap_dir = cap_tmp.path().join(".tandrio/agents");
-        fs::create_dir_all(&cap_dir).unwrap();
-        for i in 0..70 {
-            fs::write(
-                cap_dir.join(format!("role_{i:02}.md")),
-                format!("---\nname: role_{i:02}\ndescription: r{i}\n---\nprompt {i}"),
-            )
-            .unwrap();
-        }
-        let cap_roots = DiscoveryRoots {
-            cwd: cap_tmp.path().to_path_buf(),
-            ..Default::default()
-        };
-        let mut cap_catalog = RoleCatalog::builtin();
-        let cap_outcome = discover_custom_roles_local(&cap_roots, &mut cap_catalog);
-        let loaded = (0..70)
-            .filter(|i| cap_catalog.get(&format!("role_{i:02}")).is_some())
-            .count();
-        assert_eq!(loaded, MAX_ROLES_PER_DIR);
-        assert!(
-            cap_outcome.diagnostics.iter().any(|d| d.contains("64")),
-            "{:?}",
-            cap_outcome.diagnostics
-        );
-    }
-
-    #[test]
-    fn discover_custom_roles_local_rejects_reserved_root_bad_model_and_non_regular_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(".tandrio/agents");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("root.md"),
-            "---\nname: root\ndescription: reserved\n---\nbody",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("bad_model.md"),
-            "---\nname: bad_model\ndescription: ok\nmodel: \"gpt`evil`\"\n---\nbody",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("long_model.md"),
-            format!(
-                "---\nname: long_model\ndescription: ok\nmodel: {}\n---\nbody",
-                "a".repeat(300)
-            ),
-        )
-        .unwrap();
-
-        #[cfg(unix)]
-        {
-            let fifo = dir.join("pipe.md");
-            let status = std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .expect("run mkfifo");
-            assert!(status.success(), "mkfifo failed: {status}");
-        }
-
-        let roots = DiscoveryRoots {
-            cwd: tmp.path().to_path_buf(),
-            ..Default::default()
-        };
-        let mut catalog = RoleCatalog::builtin();
-        let outcome = discover_custom_roles_local(&roots, &mut catalog);
-        assert!(catalog.get("root").is_none());
-        assert!(catalog.get("bad_model").is_none());
-        assert!(catalog.get("long_model").is_none());
-        assert!(catalog.get("pipe").is_none());
-        assert!(!outcome.diagnostics.is_empty());
-    }
-
-    #[test]
     fn mcp_tool_validation_rejects_malformed_names_and_warns_fallback() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(".tandrio/agents");
-        fs::create_dir_all(&dir).unwrap();
-
+        let dir = Path::new(".tandrio/agents");
         let long_mcp = format!("srv__{}", "x".repeat(65));
         for (idx, bad_tool) in [
             "srv__",
@@ -1456,16 +805,14 @@ Report findings.
         );
 
         // Higher-layer invalid `explorer.md` (`tools: [srv__]`) warn-skips with path, role name, and fallback layer.
-        fs::write(
-            dir.join("explorer.md"),
-            "---\nname: explorer\ndescription: broken override\ntools: [srv__]\n---\nbad\n",
-        )
-        .unwrap();
-        let roots = DiscoveryRoots {
-            cwd: tmp.path().to_path_buf(),
-            ..Default::default()
-        };
-        let (catalog, outcome) = discover_roles_with_precedence(&[], &roots).unwrap();
+        let mut catalog = RoleCatalog::builtin();
+        let mut outcome = RoleDiscoveryOutcome::default();
+        ingest_role_bytes(
+            &dir.join("explorer.md"),
+            b"---\nname: explorer\ndescription: broken override\ntools: [srv__]\n---\nbad\n",
+            &mut catalog,
+            &mut outcome,
+        );
         assert!(
             outcome.diagnostics.iter().any(|d| {
                 d.contains("explorer.md") && d.contains("explorer") && d.contains("built-in")
@@ -1476,41 +823,6 @@ Report findings.
         assert_eq!(
             catalog.get("explorer"),
             RoleCatalog::builtin().get("explorer")
-        );
-    }
-
-    #[test]
-    fn oversized_local_role_override_reports_effective_fallback_layer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(".tandrio/agents");
-        fs::create_dir_all(&dir).unwrap();
-
-        let body = "a".repeat(MAX_ROLE_FILE_BYTES + 128);
-        let default_path = dir.join("default.md");
-        fs::write(
-            &default_path,
-            format!("---\nname: default\ndescription: oversized override\n---\n{body}"),
-        )
-        .unwrap();
-
-        let roots = DiscoveryRoots {
-            cwd: tmp.path().to_path_buf(),
-            ..Default::default()
-        };
-        let (catalog, outcome) = discover_roles_with_precedence(&[], &roots).unwrap();
-        assert!(
-            outcome.user_notices.iter().any(|n| {
-                n.contains("default.md")
-                    && n.contains("default")
-                    && n.contains(&MAX_ROLE_FILE_BYTES.to_string())
-                    && n.contains("falling back to built-in")
-            }),
-            "expected oversized default.md notice to name fallback layer: {:?}",
-            outcome.user_notices
-        );
-        assert_eq!(
-            catalog.get("default"),
-            RoleCatalog::builtin().get("default")
         );
     }
 }

@@ -1865,6 +1865,61 @@ async fn reload_resources_role_only_edit_reports_only_roles_changed_and_skips_mi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_resources_keeps_published_roles_after_partial_local_scan_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    let role_path = ws.join(".tandrio/agents/helper.md");
+    write(
+        &role_path,
+        "---\nname: helper\ndescription: Before reload\n---\nRun.\n",
+    );
+    let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring(&root)
+            .with_skill_roots(None, None, None)
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+
+    let catalog = handle.role_catalog();
+    let description = || {
+        catalog
+            .read()
+            .unwrap()
+            .get("helper")
+            .unwrap()
+            .description
+            .clone()
+    };
+    assert_eq!(description(), "Before reload");
+    write(
+        &role_path,
+        "---\nname: helper\ndescription: After reload\n---\nRun.\n",
+    );
+    let broken_role_dir = ws.join(".agents/agents");
+    write(
+        &broken_role_dir,
+        "regular file where a directory is expected",
+    );
+
+    let error = reload_resources(&handle).await.unwrap_err();
+    assert!(error.contains("failed to read agent directory"), "{error}");
+    assert_eq!(description(), "Before reload");
+
+    fs::remove_file(broken_role_dir).unwrap();
+    let report = reload_resources(&handle).await.unwrap();
+    assert!(report.contains("roles ("), "{report}");
+    assert_eq!(description(), "After reload");
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reload_resources_discovers_parent_roles_after_git_init() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();

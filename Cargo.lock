@@ -45,7 +45,6 @@ name = "agent"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "dirs",
  "jsonschema",
  "protocol",
  "serde",
@@ -53,7 +52,6 @@ dependencies = [
  "serde_yaml_ng",
  "skills",
  "tempfile",
- "tokio",
  "tools",
 ]
 

@@ -4,6 +4,7 @@ mod discovery_backend;
 mod extensions;
 mod host;
 mod prompt_environment;
+pub mod role_discovery;
 pub mod session;
 pub mod slash_commands;
 mod subagents;

@@ -12283,7 +12283,7 @@ pub(super) mod tests {
                     is_git_repo: false,
                 },
             )
-            .with_tools(&bridge)
+            .with_tool_surface(crate::host::prompt_tool_surface(&bridge))
             .compile();
             assert!(
                 built.environment_context.contains(expected_env_word),

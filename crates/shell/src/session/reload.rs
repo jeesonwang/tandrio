@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use super::{CancelDiscovery, SessionEvent, TurnCtx};
 use crate::agents_md::{scan_local_startup, ScanMode, StartupAgentsSnapshot};
 use crate::discovery_backend::scan_remote_startup;
+use crate::role_discovery::{discover_custom_roles_with, discover_roles_with_precedence};
 
 #[derive(Debug, Clone)]
 pub struct AgentsAndRolesCandidate {
@@ -260,7 +261,7 @@ async fn scan_roles_for_reload(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("cancelled".into()),
-            res = agent::discover_custom_roles_with(&bound as &dyn DiscoverySource, &roots, &mut catalog) => {
+            res = discover_custom_roles_with(&bound, &roots, &mut catalog) => {
                 res.map_err(|err| format!("custom role discovery failed: {}", err.message))?
             }
         }
@@ -268,7 +269,7 @@ async fn scan_roles_for_reload(
         let toml_roles = spec.explicit_config_roles.clone();
         let scan_roots = roots.clone();
         let join = tokio::task::spawn_blocking(move || {
-            agent::discover_roles_with_precedence(&toml_roles, &scan_roots)
+            discover_roles_with_precedence(&toml_roles, &scan_roots)
         });
         let (local_catalog, out) = tokio::select! {
             biased;

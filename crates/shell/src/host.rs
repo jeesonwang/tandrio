@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use crate::agents_md::{scan_local_startup, ScanMode, StartupAgentsSnapshot};
 use crate::extensions::ExtensionRuntime;
 use crate::prompt_environment::{environment_shell_for_bridge, ResolvedPromptEnvironment};
+use crate::role_discovery::{discover_custom_roles_local, discover_custom_roles_with};
 use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
@@ -13,7 +14,8 @@ use crate::session::{
     SessionEventSender, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
 use agent::{
-    AgentCapabilities, PromptBundle, PromptCompiler, PromptProfile, RoleCatalog, SystemPromptBase,
+    AgentCapabilities, PromptBundle, PromptCompiler, PromptProfile, PromptToolSurface, RoleCatalog,
+    SystemPromptBase,
 };
 use chat::ChatStateHandle;
 use mcp::{McpInteractionHandler, McpRuntime, McpRuntimeBinding, McpServerConfig};
@@ -750,6 +752,20 @@ pub(crate) fn prepare_startup_agents_on_bridge(
     }
 }
 
+pub(crate) fn prompt_tool_surface(bridge: &ToolBridge) -> PromptToolSurface {
+    let snapshot = bridge.snapshot();
+    PromptToolSurface {
+        active_names: snapshot
+            .definitions()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect(),
+        hidden_deferred_names: snapshot.hidden_deferred_names(),
+        callable_names: snapshot.callable_tool_names(),
+        can_background_bash: bridge.can_background_bash(),
+    }
+}
+
 pub(crate) fn compile_prompt_with_prepared_bridge(
     cwd: &Path,
     profile: &PromptProfile,
@@ -764,7 +780,7 @@ pub(crate) fn compile_prompt_with_prepared_bridge(
     let environment = ResolvedPromptEnvironment::collect(cwd, remote_workspace);
     let mut compiler =
         PromptCompiler::new(profile, environment.input(now, &env_shell, is_git_repo))
-            .with_tools(bridge)
+            .with_tool_surface(prompt_tool_surface(bridge))
             .with_capabilities(caps);
     if let Some(text) = effective_agents_text {
         compiler = compiler.with_agents_text(text);
@@ -2620,7 +2636,7 @@ async fn prepare_roles(
                 CancellationToken::new(),
                 crate::discovery_backend::startup_owner(),
             );
-            return match agent::discover_custom_roles_with(
+            return match discover_custom_roles_with(
                 &source,
                 &roots,
                 &mut wiring.subagents.role_catalog,
@@ -2645,7 +2661,7 @@ async fn prepare_roles(
         home: wiring.extensions.skill_home.clone(),
         config_dir: wiring.extensions.skill_config_dir.clone(),
     };
-    finish_role_discovery(agent::discover_custom_roles_local(
+    finish_role_discovery(discover_custom_roles_local(
         &roots,
         &mut wiring.subagents.role_catalog,
     ))

@@ -7,11 +7,25 @@ use tempfile::tempdir;
 
 use agent::{
     render_environment_context, render_system_prompt, InteractionMode, PromptBundle,
-    PromptCompiler, PromptEnvironment, PromptMode, PromptProfile, SystemPromptBase,
-    BUILTIN_SYSTEM_PROMPT,
+    PromptCompiler, PromptEnvironment, PromptMode, PromptProfile, PromptToolSurface,
+    SystemPromptBase, BUILTIN_SYSTEM_PROMPT,
 };
 use protocol::{ConversationItem, ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use tools::ToolBridge;
+
+fn prompt_tool_surface(bridge: &ToolBridge) -> PromptToolSurface {
+    let snapshot = bridge.snapshot();
+    PromptToolSurface {
+        active_names: snapshot
+            .definitions()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect(),
+        hidden_deferred_names: snapshot.hidden_deferred_names(),
+        callable_names: snapshot.callable_tool_names(),
+        can_background_bash: bridge.can_background_bash(),
+    }
+}
 
 fn write(path: &Path, contents: &str) {
     if let Some(parent) = path.parent() {
@@ -142,11 +156,10 @@ fn compiler_only_uses_explicit_environment_and_instructions() {
 }
 
 #[test]
-fn compiler_reads_injected_tool_bridge_without_mutating() {
+fn compiler_honors_an_empty_tool_surface() {
     let cwd = tempdir().unwrap();
     let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
     let shell = tools::BackendShell::Unknown;
-    let custom = ToolBridge::new();
     let profile = PromptProfile::default();
     let bundle = PromptCompiler::new(
         &profile,
@@ -159,10 +172,42 @@ fn compiler_reads_injected_tool_bridge_without_mutating() {
             is_git_repo: false,
         },
     )
-    .with_tools(&custom)
+    .with_tool_surface(PromptToolSurface::default())
     .compile();
     assert!(!bundle.system_prompt.contains("read_file"));
-    assert!(custom.initial_agents_md_paths().is_none());
+}
+
+#[test]
+fn compiler_keeps_the_supplied_tool_surface_after_bridge_changes() {
+    let bridge = ToolBridge::mvp();
+    let profile = PromptProfile::default();
+    let environment = || PromptEnvironment {
+        cwd: Path::new("/workspace"),
+        date: NaiveDate::from_ymd_opt(2026, 12, 9).unwrap(),
+        shell: &tools::BackendShell::Unknown,
+        os: "unknown",
+        git_branch: None,
+        is_git_repo: false,
+    };
+    let caps = agent::AgentCapabilities {
+        self_path: "/root".into(),
+        registered_tools: ["read_file".into()].into(),
+        ..Default::default()
+    };
+    let compiler = || {
+        PromptCompiler::new(&profile, environment())
+            .with_tool_surface(prompt_tool_surface(&bridge))
+            .with_capabilities(caps.clone())
+    };
+    let before = compiler().compile();
+    let pending = compiler();
+    assert!(before.system_prompt.contains("Explore with `read_file`"));
+
+    // The inherited declaration hides read_file while leaving it callable via the bridge.
+    bridge.set_inherited_declared_names(Some(["tool_search".into(), "tool_call".into()].into()));
+    let fresh = compiler().compile();
+    assert!(!fresh.system_prompt.contains("Explore with `read_file`"));
+    assert_eq!(pending.compile(), before);
 }
 
 #[test]
@@ -612,7 +657,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             is_git_repo: false,
         },
     )
-    .with_tools(&fg_bridge)
+    .with_tool_surface(prompt_tool_surface(&fg_bridge))
     .with_capabilities(overstated_caps)
     .compile();
     assert!(fg_bundle.system_prompt.contains("foreground only"));
@@ -664,7 +709,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             is_git_repo: false,
         },
     )
-    .with_tools(&bg_bridge)
+    .with_tool_surface(prompt_tool_surface(&bg_bridge))
     .with_capabilities(bg_caps)
     .compile();
     assert!(bg_bundle.system_prompt.contains("block_until_ms"));
@@ -697,7 +742,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             is_git_repo: false,
         },
     )
-    .with_tools(&bash_only_bridge)
+    .with_tool_surface(prompt_tool_surface(&bash_only_bridge))
     .with_capabilities(bash_only_caps)
     .compile();
     assert!(!bash_only_bundle.system_prompt.contains("foreground only"));
@@ -733,7 +778,7 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             is_git_repo: false,
         },
     )
-    .with_tools(&edit_no_read_bridge)
+    .with_tool_surface(prompt_tool_surface(&edit_no_read_bridge))
     .with_capabilities(edit_no_read_caps)
     .compile();
     assert!(!edit_no_read_bundle.system_prompt.contains("read_file"));
@@ -855,7 +900,7 @@ fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
 }
 
 #[test]
-fn prompt_compiler_without_capabilities_honors_explicit_tool_bridge_surface() {
+fn prompt_compiler_without_capabilities_honors_explicit_tool_surface() {
     let tmp = tempdir().unwrap();
     let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
     let shell = tools::BackendShell::Unknown;
@@ -878,7 +923,7 @@ fn prompt_compiler_without_capabilities_honors_explicit_tool_bridge_surface() {
             is_git_repo: false,
         },
     )
-    .with_tools(&bridge)
+    .with_tool_surface(prompt_tool_surface(&bridge))
     .compile();
     assert!(built.system_prompt.contains("`select:<name>`"));
     assert!(!built.system_prompt.contains("Use `bash`"));
@@ -1067,7 +1112,7 @@ fn deferred_surface_drops_hidden_tool_lines_except_spawn_agent() {
             is_git_repo: false,
         },
     )
-    .with_tools(&bridge)
+    .with_tool_surface(prompt_tool_surface(&bridge))
     .with_capabilities(caps)
     .with_agents_text(String::new())
     .compile();
@@ -1323,7 +1368,7 @@ fn prompt_v1_render_matrix() {
                 is_git_repo: true,
             },
         )
-        .with_tools(&bridge)
+        .with_tool_surface(prompt_tool_surface(&bridge))
         .with_capabilities(caps)
         .with_agents_text(agents_text.to_owned())
         .compile();
@@ -1383,7 +1428,7 @@ fn prompt_v1_render_matrix() {
                 is_git_repo: false,
             },
         )
-        .with_tools(&bridge)
+        .with_tool_surface(prompt_tool_surface(&bridge))
         .compile();
         assert_eq!(bundle.initial_agents_text.as_deref(), Some(""));
         cases.push(MatrixCase {
@@ -1473,7 +1518,7 @@ fn prompt_v1_render_matrix() {
                 is_git_repo: true,
             },
         )
-        .with_tools(&bridge)
+        .with_tool_surface(prompt_tool_surface(&bridge))
         .with_capabilities(caps)
         .compile();
         cases.push(MatrixCase {
@@ -1516,7 +1561,7 @@ fn prompt_v1_render_matrix() {
                 is_git_repo: true,
             },
         )
-        .with_tools(&bridge)
+        .with_tool_surface(prompt_tool_surface(&bridge))
         .with_capabilities(caps)
         .compile();
         assert_eq!(bundle.initial_agents_text, None);
@@ -1588,7 +1633,7 @@ fn prompt_v1_render_matrix() {
                 is_git_repo: false,
             },
         )
-        .with_tools(&subagent_bridge)
+        .with_tool_surface(prompt_tool_surface(&subagent_bridge))
         .with_capabilities(base_subagent_caps.clone())
         .compile();
         cases.push(MatrixCase {
@@ -1622,7 +1667,7 @@ fn prompt_v1_render_matrix() {
                 is_git_repo: false,
             },
         )
-        .with_tools(&subagent_bridge)
+        .with_tool_surface(prompt_tool_surface(&subagent_bridge))
         .with_capabilities(base_subagent_caps.clone())
         .compile();
         cases.push(MatrixCase {
@@ -1670,7 +1715,7 @@ fn prompt_v1_render_matrix() {
                 is_git_repo: false,
             },
         )
-        .with_tools(&mvp_bridge)
+        .with_tool_surface(prompt_tool_surface(&mvp_bridge))
         .with_capabilities(caps)
         .compile();
         cases.push(MatrixCase {
@@ -1714,7 +1759,7 @@ fn prompt_v1_render_matrix() {
                 is_git_repo: false,
             },
         )
-        .with_tools(&subagent_bridge)
+        .with_tool_surface(prompt_tool_surface(&subagent_bridge))
         .with_capabilities(base_subagent_caps.clone())
         .compile();
         custom_variant_outputs.insert(name, bundle.system_prompt.clone());
@@ -1860,7 +1905,7 @@ fn prompt_compiler_capabilities_only_matches_mvp_bridge() {
 
     assert!(bridge.initial_agents_md_paths().is_none());
     let with_bridge = PromptCompiler::new(&profile, environment())
-        .with_tools(&bridge)
+        .with_tool_surface(prompt_tool_surface(&bridge))
         .with_capabilities(caps)
         .compile();
     assert_eq!(caps_only, with_bridge);
