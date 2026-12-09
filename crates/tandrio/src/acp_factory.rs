@@ -5,15 +5,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use acp::{
-    select_file_backend, AcpServerOptions, ConnectionAuth, FactoryContext, Gateway,
-    InputCapabilities, ProtocolError, RuntimeSession, SessionBindings, SessionFactory,
-    SessionStart, SessionStorageLayout, TerminalHelper, WorkspaceProfile,
+    persist_session_manifest, project_runtime_session, select_file_backend, AcpServerOptions,
+    ConnectionAuth, FactoryContext, Gateway, InputCapabilities, ProtocolError, RuntimeSession,
+    SessionBindings, SessionFactory, SessionStart, SessionStorageLayout, TerminalHelper,
+    WorkspaceProfile,
 };
 use async_trait::async_trait;
-use chat::SessionDescriptor;
 use mcp::{
     HelperClient, McpClient, McpRuntime, McpServerConfig, McpServerRole, McpSource,
     McpWorkspaceBackend, McpWorkspaceBinding,
@@ -315,7 +314,7 @@ impl SessionFactory for TandrioSessionFactory {
     async fn create(
         &self,
         start: SessionStart,
-        bindings: SessionBindings,
+        mut bindings: SessionBindings,
     ) -> acp::AcpResult<RuntimeSession> {
         let access = self.sampling_access()?;
         let mut routes = self.projected_routes(&start.context);
@@ -431,12 +430,9 @@ impl SessionFactory for TandrioSessionFactory {
             };
         wiring = wiring
             .with_policy(policy)
-            .with_storage(self.storage.clone())
             .with_mcp_servers(servers)
-            .with_mcp_bindings(bindings.mcp_bindings)
             .with_backends(bindings.workspace.clone(), backends)
             .with_native_shell_files(native_shell_files)
-            .with_delivery_policy(bindings.delivery.clone())
             .with_route_catalog(routes, cfg.catalog.default_thinking_level)
             .with_route_slots(startup.clone(), live)
             .with_active_route(startup.clone())
@@ -452,13 +448,7 @@ impl SessionFactory for TandrioSessionFactory {
         if let Some(auth) = self.connection_auth() {
             wiring = wiring.with_aux_sampling_access(auth.aux_sampling_access());
         }
-        if let Some(interaction) = bindings.tools_interaction.clone() {
-            wiring = wiring.with_interaction(interaction);
-        }
-        wiring = wiring.with_mcp_interaction(Arc::clone(&bindings.mcp_interaction));
-        if let Some(budget) = bindings.resident_budget.clone() {
-            wiring = wiring.with_resident_budget(budget);
-        }
+        wiring = bindings.apply_to_wiring(wiring, &self.storage);
         let child_access = access.clone();
         wiring = wiring
             .with_child_sampler_factory(move |config| child_sampler(config, child_access.clone()));
@@ -480,15 +470,12 @@ impl SessionFactory for TandrioSessionFactory {
         )
         .await
         .map_err(|error| ProtocolError::internal(error.to_string()))?;
-        if chat::write_session_manifest(&handle.session_path(), &bindings.workspace, false).is_err()
-        {
+        if let Err(error) = persist_session_manifest(&handle, &bindings.workspace).await {
             let _ = handle.shutdown().await;
             let _ = handle.shutdown_history().await;
-            return Err(ProtocolError::internal(
-                "session workspace manifest could not be persisted",
-            ));
+            return Err(error);
         }
-        runtime_from_handle(handle, bindings.workspace).await
+        project_with_cleanup(handle, bindings.workspace, project_runtime_session).await
     }
 
     async fn catalog(&self, context: &FactoryContext) -> acp::AcpResult<Vec<RouteSnapshot>> {
@@ -675,34 +662,22 @@ fn child_sampler(config: &ChildSessionConfig, access: Arc<dyn SamplingAccess>) -
     SamplerHandle::spawn_with_access(built, access)
 }
 
-async fn runtime_from_handle(
+async fn project_with_cleanup(
     handle: SessionHandle,
     workspace: protocol::WorkspaceIdentity,
+    project: impl FnOnce(
+        SessionHandle,
+        protocol::WorkspaceIdentity,
+    ) -> Result<RuntimeSession, (Box<SessionHandle>, ProtocolError)>,
 ) -> acp::AcpResult<RuntimeSession> {
-    let session_id = handle.session_id();
-    let path = handle.session_path();
-    let journal = match chat::ProjectionJournal::open(&path) {
-        Ok(journal) => journal,
-        Err(error) => {
+    match project(handle, workspace) {
+        Ok(runtime) => Ok(runtime),
+        Err((handle, error)) => {
             let _ = handle.shutdown().await;
             let _ = handle.shutdown_history().await;
-            return Err(ProtocolError::internal(error.to_string()));
+            Err(error)
         }
-    };
-    let updated_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs().to_string())
-        .unwrap_or_else(|_| "0".into());
-    Ok(RuntimeSession {
-        handle: Arc::new(handle),
-        descriptor: SessionDescriptor {
-            session_id,
-            workspace,
-            title: None,
-            updated_at,
-        },
-        journal,
-    })
+    }
 }
 
 struct BoundHelper(Arc<HelperClient>);
@@ -1531,6 +1506,156 @@ mod small_model_tests {
         format!(
             "data: {chunk}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
         )
+    }
+
+    fn factory_test_config(base_url: &str) -> String {
+        format!(
+            r#"
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "{}"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "test-model"
+"#,
+            base_url
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn factory_projection_failure_closes_actor_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace =
+            protocol::WorkspaceIdentity::new("native".into(), dir.path().to_path_buf(), vec![])
+                .unwrap();
+        let cli = Cli::try_parse_from(["tandrio", "--acp"]).unwrap();
+        let cfg = crate::load_config(
+            &cli,
+            &EnvSnapshot::default(),
+            Some(&factory_test_config("http://127.0.0.1:9/v1")),
+        )
+        .unwrap();
+        let (route, _) = crate::route_snapshots(&cfg);
+        let scope = scope_for_route(&route, cfg.auto_compact_threshold_percent).unwrap();
+        let wiring = shell::SessionWiring::new(scope.provider_scope.clone())
+            .with_subagents(false)
+            .with_storage(SessionStorageLayout {
+                root: dir.path().to_path_buf(),
+            });
+        let handle = AgentHost::new_session_in_workspace(
+            workspace.clone(),
+            scope,
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring,
+        )
+        .await
+        .unwrap();
+        persist_session_manifest(&handle, &workspace).await.unwrap();
+        let path = handle.session_path();
+        assert!(chat::session_manifest_path(&path).is_file());
+        let probe = handle.actor_exit_probe();
+        assert!(!probe.exited());
+        assert!(matches!(
+            chat::SessionWriteLease::acquire(&path),
+            Err(chat::ChatError::WriterActive)
+        ));
+        let expected = ProtocolError::internal("journal open failed");
+
+        let Err(error) = project_with_cleanup(handle, workspace, |handle, _| {
+            Err((Box::new(handle), expected.clone()))
+        })
+        .await
+        else {
+            panic!("journal failure unexpectedly yielded a runtime session");
+        };
+
+        assert_eq!(error, expected);
+        assert!(probe.exited());
+        assert!(chat::SessionWriteLease::acquire(&path).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn factory_max_turns_precedence() {
+        let mock = MockServer::spawn((0..7).map(|i| {
+            tool_call_sse(
+                &format!("list-{i}"),
+                "list_dir",
+                r#"{"target_directory":"."}"#,
+            )
+        }))
+        .await;
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let storage = SessionStorageLayout {
+            root: state.path().to_path_buf(),
+        };
+        let config_file = state.path().join("config.toml");
+        let toml = factory_test_config(&mock.url);
+        std::fs::write(&config_file, &toml).unwrap();
+        let cli = Cli::try_parse_from(["tandrio", "--acp"]).unwrap();
+        let cfg = crate::load_config(&cli, &EnvSnapshot::default(), Some(&toml)).unwrap();
+        let factory = Arc::new(TandrioSessionFactory::new(
+            cfg,
+            storage.clone(),
+            native_profile(),
+            PermissionMode::Default,
+            Some(7),
+            SkillPaths {
+                user_dir: None,
+                home: None,
+                config_dir: None,
+            },
+        ));
+        let shutdown = CancellationToken::new();
+        let _shutdown = shutdown.clone().drop_guard();
+        let gateway = Gateway::new(
+            factory.clone(),
+            AcpServerOptions {
+                limits: ServerLimits::default(),
+                storage,
+                workspace: WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown,
+            },
+        );
+        let auth = gateway
+            .install_auth(
+                Arc::new(AppCredentialSource::new(Some(config_file), cli)),
+                "main",
+            )
+            .unwrap();
+        auth.login(acp::CONFIGURED_CREDENTIALS).unwrap();
+        factory.install_sampling_access(auth);
+        let (mut start, mut bindings) =
+            gateway.open_inputs(workspace.path().to_path_buf()).unwrap();
+        start.max_turns = Some(3);
+        bindings.delivery = shell::EventDeliveryPolicy::Native;
+        bindings.permission = Arc::new(AtomicPermission::allow_all());
+
+        let runtime = factory.create(start, bindings).await.unwrap();
+        let (respond_to, result) = tokio::sync::oneshot::channel();
+        runtime.handle.send(shell::SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "precedence".into(),
+            text: "List the workspace".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to,
+        });
+        let outcome = tokio::time::timeout(Duration::from_secs(10), result)
+            .await
+            .expect("turn timed out")
+            .expect("session dropped the prompt");
+        runtime.handle.shutdown().await.unwrap();
+        runtime.handle.shutdown_history().await.unwrap();
+        assert_eq!(outcome, shell::TurnOutcome::MaxTurnsReached { limit: 3 });
     }
 
     async fn handle_sse(socket: TcpStream, server: Arc<MockServer>) -> std::io::Result<()> {

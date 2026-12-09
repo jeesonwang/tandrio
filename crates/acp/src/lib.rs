@@ -75,9 +75,9 @@ pub use client_terminal::{
 };
 pub use error::{AcpResult, ProtocolError};
 pub use factory::{
-    CatalogAccess, FactoryContext, ProviderEndpointOverride, ProviderOverlaySnapshot,
-    SecretHeaders, SessionBindings, SessionFactory, SessionSetup, SessionStart,
-    ShellSessionFactory,
+    persist_session_manifest, project_runtime_session, CatalogAccess, FactoryContext,
+    ProviderEndpointOverride, ProviderOverlaySnapshot, SecretHeaders, SessionBindings,
+    SessionFactory, SessionSetup, SessionStart, ShellSessionFactory,
 };
 pub use gateway::{run_stdio, AcpServerOptions, ClientPeer, Gateway, WorkspaceProfile};
 pub use limits::ServerLimits;

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -164,6 +164,28 @@ pub struct SessionBindings {
     pub fs_caps: FsCaps,
     pub workspace_mcp: Option<McpWorkspaceBinding>,
     pub policy: tools::SessionPolicy,
+}
+
+impl SessionBindings {
+    /// Apply shared ACP bindings and transfer the MCP runtime bindings into the wiring.
+    pub fn apply_to_wiring(
+        &mut self,
+        wiring: SessionWiring,
+        storage: &SessionStorageLayout,
+    ) -> SessionWiring {
+        let mut wiring = wiring
+            .with_storage(storage.clone())
+            .with_delivery_policy(self.delivery.clone())
+            .with_mcp_bindings(std::mem::take(&mut self.mcp_bindings))
+            .with_mcp_interaction(Arc::clone(&self.mcp_interaction));
+        if let Some(interaction) = &self.tools_interaction {
+            wiring = wiring.with_interaction(Arc::clone(interaction));
+        }
+        if let Some(budget) = &self.resident_budget {
+            wiring = wiring.with_resident_budget(Arc::clone(budget));
+        }
+        wiring
+    }
 }
 
 #[derive(Clone)]
@@ -370,13 +392,9 @@ impl SessionFactory for ShellSessionFactory {
     async fn create(
         &self,
         start: SessionStart,
-        bindings: SessionBindings,
+        mut bindings: SessionBindings,
     ) -> AcpResult<RuntimeSession> {
         // ChatStateHandle acquires the history lease. This factory must not.
-        let mut start = start;
-        if let Some(max_turns) = self.max_turns {
-            start.max_turns = Some(max_turns);
-        }
         let mut scope = sampler_scope(&start);
         if let Some(route) = &self.route {
             let endpoint = &route.endpoint;
@@ -408,21 +426,12 @@ impl SessionFactory for ShellSessionFactory {
         let files = self.session_files(&bindings)?;
         let mut tool_backends = bindings.backends.clone();
         tool_backends.files = files;
-        let mut wiring = SessionWiring::new(scope.provider_scope.clone())
+        let wiring = SessionWiring::new(scope.provider_scope.clone())
             .with_subagents(false)
             .with_policy(bindings.policy.clone())
-            .with_storage(self.storage.clone())
-            .with_delivery_policy(bindings.delivery.clone())
             .with_mcp_servers(start.mcp_servers.clone())
-            .with_mcp_bindings(bindings.mcp_bindings)
             .with_backends(bindings.workspace.clone(), tool_backends);
-        if let Some(interaction) = bindings.tools_interaction.clone() {
-            wiring = wiring.with_interaction(interaction);
-        }
-        wiring = wiring.with_mcp_interaction(Arc::clone(&bindings.mcp_interaction));
-        if let Some(budget) = bindings.resident_budget.clone() {
-            wiring = wiring.with_resident_budget(budget);
-        }
+        let mut wiring = bindings.apply_to_wiring(wiring, &self.storage);
         let access = self
             .access_slot
             .lock()
@@ -512,20 +521,17 @@ impl SessionFactory for ShellSessionFactory {
             scope,
             bindings.permission,
             start.resume_path,
-            start.max_turns,
+            self.max_turns.or(start.max_turns),
             wiring,
         )
         .await
         .map_err(|error| ProtocolError::internal(error.to_string()))?;
-        if chat::write_session_manifest(&handle.session_path(), &bindings.workspace, false).is_err()
-        {
+        if let Err(error) = persist_session_manifest(&handle, &bindings.workspace).await {
             let _ = handle.shutdown().await;
             let _ = handle.shutdown_history().await;
-            return Err(ProtocolError::internal(
-                "session workspace manifest could not be persisted",
-            ));
+            return Err(error);
         }
-        runtime_from_handle(handle, bindings.workspace)
+        project_runtime_session(handle, bindings.workspace).map_err(|(_, error)| error)
     }
 
     async fn catalog(&self, context: &FactoryContext) -> AcpResult<Vec<RouteSnapshot>> {
@@ -546,14 +552,35 @@ impl SessionFactory for ShellSessionFactory {
     }
 }
 
-fn runtime_from_handle(
+/// Persist the workspace manifest for an ACP session.
+pub async fn persist_session_manifest(
+    handle: &SessionHandle,
+    workspace: &WorkspaceIdentity,
+) -> AcpResult<()> {
+    chat::write_session_manifest(&handle.session_path(), workspace, false)
+        .map_err(|_| ProtocolError::internal("session workspace manifest could not be persisted"))
+}
+
+/// Construct an ACP runtime session, returning ownership of the handle if journal opening fails.
+pub fn project_runtime_session(
     handle: SessionHandle,
     workspace: WorkspaceIdentity,
-) -> AcpResult<RuntimeSession> {
+) -> Result<RuntimeSession, (Box<SessionHandle>, ProtocolError)> {
+    project_runtime_session_with(handle, workspace, |path| {
+        ProjectionJournal::open(path).map_err(|error| ProtocolError::internal(error.to_string()))
+    })
+}
+
+fn project_runtime_session_with(
+    handle: SessionHandle,
+    workspace: WorkspaceIdentity,
+    open_journal: impl FnOnce(&Path) -> AcpResult<ProjectionJournal>,
+) -> Result<RuntimeSession, (Box<SessionHandle>, ProtocolError)> {
+    let journal = match open_journal(&handle.session_path()) {
+        Ok(journal) => journal,
+        Err(error) => return Err((Box::new(handle), error)),
+    };
     let session_id = handle.session_id();
-    let path = handle.session_path();
-    let journal = ProjectionJournal::open(&path)
-        .map_err(|error| ProtocolError::internal(error.to_string()))?;
     let updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs().to_string())
@@ -730,5 +757,142 @@ pub(crate) fn execution_owner(session_id: impl Into<String>) -> ExecutionOwner {
         session_id: session_id.into(),
         executor_id: None,
         turn_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AcpServerOptions, Gateway, WorkspaceProfile};
+
+    #[tokio::test]
+    async fn factory_projection_failure_returns_owned_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace =
+            WorkspaceIdentity::new("native".into(), dir.path().to_path_buf(), vec![]).unwrap();
+        let start = SessionStart {
+            context: FactoryContext {
+                connection: ConnectionId::fresh(),
+                providers: ProviderOverlaySnapshot::default(),
+                auth_generation: 0,
+            },
+            workspace: workspace.clone(),
+            resume_path: None,
+            mcp_servers: BTreeMap::new(),
+            max_turns: None,
+        };
+        let scope = sampler_scope(&start);
+        let wiring = SessionWiring::new(scope.provider_scope.clone())
+            .with_subagents(false)
+            .with_storage(SessionStorageLayout {
+                root: dir.path().to_path_buf(),
+            });
+        let handle = AgentHost::new_session_in_workspace(
+            workspace.clone(),
+            scope,
+            Arc::new(tools::AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring,
+        )
+        .await
+        .unwrap();
+        let id = handle.session_id();
+        persist_session_manifest(&handle, &workspace).await.unwrap();
+        let path = handle.session_path();
+        assert!(chat::session_manifest_path(&path).is_file());
+        let probe = handle.actor_exit_probe();
+        let expected = ProtocolError::internal("journal open failed");
+
+        let Err((handle, error)) = project_runtime_session_with(handle, workspace, |opened| {
+            assert_eq!(opened, path.as_path());
+            Err(expected.clone())
+        }) else {
+            panic!("journal failure unexpectedly yielded a runtime session");
+        };
+
+        assert_eq!(error, expected);
+        assert_eq!(handle.session_id(), id);
+        assert_eq!(handle.session_path(), path);
+        assert!(!probe.exited());
+        assert!(matches!(
+            chat::SessionWriteLease::acquire(&path),
+            Err(chat::ChatError::WriterActive)
+        ));
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        assert!(probe.exited());
+        assert!(chat::SessionWriteLease::acquire(&path).is_ok());
+    }
+
+    #[tokio::test]
+    async fn factory_max_turns_precedence() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let storage = SessionStorageLayout {
+            root: state.path().to_path_buf(),
+        };
+        let factory = Arc::new(
+            ShellSessionFactory::new(storage.clone())
+                .with_max_turns(7)
+                .with_sampler_factory(|| {
+                    let scripts = (0..7)
+                        .map(|i| {
+                            sampler::ScriptedResponse::Events(vec![
+                                sampler::SamplingEvent::Completed {
+                                    request_id: String::new(),
+                                    response: protocol::ConversationResponse::assistant(
+                                        "",
+                                        vec![protocol::ToolCall {
+                                            id: format!("list-{i}"),
+                                            name: "list_dir".into(),
+                                            arguments: r#"{"target_directory":"."}"#.into(),
+                                        }],
+                                    ),
+                                },
+                            ])
+                        })
+                        .collect();
+                    sampler::scripted_handle(scripts).0
+                }),
+        );
+        let shutdown = CancellationToken::new();
+        let _shutdown = shutdown.clone().drop_guard();
+        let gateway = Gateway::new(
+            factory.clone(),
+            AcpServerOptions {
+                limits: Default::default(),
+                storage,
+                workspace: WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown,
+            },
+        );
+        let (mut start, mut bindings) =
+            gateway.open_inputs(workspace.path().to_path_buf()).unwrap();
+        start.max_turns = Some(3);
+        bindings.delivery = EventDeliveryPolicy::Native;
+        bindings.permission = Arc::new(tools::AtomicPermission::allow_all());
+
+        let runtime = factory.create(start, bindings).await.unwrap();
+        let (respond_to, result) = tokio::sync::oneshot::channel();
+        runtime.handle.send(shell::SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: "precedence".into(),
+            text: "List the workspace".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to,
+        });
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), result)
+            .await
+            .expect("turn timed out")
+            .expect("session dropped the prompt");
+        runtime.handle.shutdown().await.unwrap();
+        runtime.handle.shutdown_history().await.unwrap();
+        assert_eq!(outcome, shell::TurnOutcome::MaxTurnsReached { limit: 7 });
     }
 }
