@@ -45,6 +45,10 @@ pub struct AgentRecord {
     pub uninitialized_tombstone: bool,
     #[serde(default)]
     pub undelivered_result_reason: Option<String>,
+    #[serde(default)]
+    pub last_turn_full_message: Option<String>,
+    #[serde(default)]
+    pub last_turn_full_truncated: bool,
 }
 
 #[derive(Clone)]
@@ -994,6 +998,7 @@ mod tests {
                 resident: true,
                 resumable: true,
                 last_turn_id: Some("turn-1".to_string()),
+                active_turn_id: None,
                 message: None,
                 result_truncated: false,
                 session_path: Some(tx_path.display().to_string()),
@@ -1009,6 +1014,8 @@ mod tests {
             persist_seq: 0,
             uninitialized_tombstone: false,
             undelivered_result_reason: None,
+            last_turn_full_message: None,
+            last_turn_full_truncated: false,
         }
     }
 

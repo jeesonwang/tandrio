@@ -30,6 +30,22 @@ impl TuiView {
         let is_exact_ctrl_b = (key.code == KeyCode::Char('\u{0002}') && key.modifiers.is_empty())
             || (matches!(key.code, KeyCode::Char('b' | 'B'))
                 && key.modifiers == KeyModifiers::CONTROL);
+        if is_exact_ctrl_b
+            && !self.subagent_view_stack.is_empty()
+            && !self.modal_overlay_open()
+            && self.permission.is_none()
+            && self.focus == Focus::Input
+            && !self.slash_card_open()
+            && !self.mention_card_open()
+            && self.input.is_empty()
+        {
+            self.toast(
+                "Only available in root session",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
         if is_exact_ctrl_b && self.can_ctrl_b_background() {
             return Some(InputEvent::BackgroundActiveBash);
         }
@@ -55,7 +71,7 @@ impl TuiView {
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.steer_submit_from_composer()
             }
-            KeyCode::Enter if self.replace_pending => {
+            KeyCode::Enter if self.replace_pending && !self.is_empty_subagent_composer() => {
                 self.toast(
                     "session operation in progress",
                     Duration::from_secs(2),
@@ -77,8 +93,14 @@ impl TuiView {
                 None
             }
             KeyCode::Up => {
-                if self.input.is_empty() && !self.queued.is_empty() {
+                if self.subagent_view_stack.is_empty()
+                    && self.input.is_empty()
+                    && !self.queued.is_empty()
+                {
                     let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+                    return None;
+                }
+                if !self.subagent_view_stack.is_empty() && self.input.is_empty() {
                     return None;
                 }
                 self.input_move_vertical(-1);
@@ -115,6 +137,9 @@ impl TuiView {
     pub(super) fn steer_submit_from_composer(&mut self) -> Option<InputEvent> {
         if self.slash_card_open() || self.mention_card_open() {
             return None;
+        }
+        if !self.subagent_view_stack.is_empty() {
+            return self.submit_subagent_composer();
         }
         if self.replace_pending {
             self.toast(

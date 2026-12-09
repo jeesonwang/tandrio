@@ -10,11 +10,11 @@ use shell::SessionCommand;
 
 use super::commands::apply_setting_cycle;
 use super::overlay_build::{
-    ephemeral_info, resume_picker_entries, session_operation_error, start_mcp_reconnect,
-    start_skills_reload, toggle_skill_enabled, SkillToggleContext,
+    ephemeral_info, handle_subagent_copy_command, resume_picker_entries, session_operation_error,
+    start_mcp_reconnect, start_skills_reload, toggle_skill_enabled, SkillToggleContext,
 };
 use super::restore::RestoreCapture;
-use super::runtime::{AfterCancel, SessionRuntime};
+use super::runtime::{AfterCancel, SessionRuntime, SubagentCancelResult, SubagentSubmitResult};
 use super::session_ops::{
     cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
     delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c,
@@ -45,6 +45,19 @@ fn abort_queued_edit(
 }
 
 impl SessionRuntime {
+    fn subagent_submit_blocked_reason(&self) -> Option<&'static str> {
+        if self.replace_phase.is_some()
+            || delete_pending(&self.delete_rx, &self.after_cancel)
+            || self.rewind_rx.is_some()
+            || self.compact_rx.is_some()
+            || self.reload_rx.is_some()
+        {
+            Some("session operation in progress")
+        } else {
+            None
+        }
+    }
+
     pub(crate) async fn dispatch_input(
         &mut self,
         input: InputEvent,
@@ -76,6 +89,188 @@ impl SessionRuntime {
                     return None;
                 }
                 self.handle_submission(submission, view, false).await
+            }
+            InputEvent::SubagentSubmit {
+                root_session_id,
+                session_id,
+                agent_path,
+                expected_turn_id,
+                draft_generation,
+                submission,
+            } => {
+                if let Some(reason) = self.subagent_submit_blocked_reason() {
+                    view.subagent_submit_settled(
+                        &session_id,
+                        draft_generation,
+                        Err(reason.to_string()),
+                    );
+                    return None;
+                }
+                if root_session_id != self.handle.session_id() {
+                    view.subagent_submit_settled(
+                        &session_id,
+                        draft_generation,
+                        Err("root session changed".into()),
+                    );
+                    return None;
+                }
+                if let Err(err) =
+                    protocol::validate_image_spans(&submission.text, &submission.image_spans)
+                {
+                    view.subagent_submit_settled(
+                        &session_id,
+                        draft_generation,
+                        Err(err.to_string()),
+                    );
+                    return None;
+                }
+                if !self
+                    .in_flight_subagent_submits
+                    .insert((session_id.clone(), draft_generation))
+                {
+                    return None;
+                }
+                let subagents = self.handle.subagent_host();
+                let tx = self.subagent_submit_tx.clone();
+                tokio::spawn(async move {
+                    let outcome = match subagents
+                        .submit_subagent_user_message(
+                            &root_session_id,
+                            &session_id,
+                            submission.text,
+                            submission.image_spans,
+                            expected_turn_id.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(res) => Ok(res),
+                        Err(err) => Err(err.to_string()),
+                    };
+                    let _ = tx.send(SubagentSubmitResult {
+                        root_session_id,
+                        session_id,
+                        agent_path,
+                        draft_generation,
+                        refresh_skills: false,
+                        outcome,
+                    });
+                });
+                None
+            }
+            InputEvent::SubagentSkillInvoke {
+                root_session_id,
+                session_id,
+                agent_path,
+                expected_turn_id,
+                draft_generation,
+                name,
+                args,
+                original_input,
+                image_spans,
+            } => {
+                if let Some(reason) = self.subagent_submit_blocked_reason() {
+                    view.subagent_submit_settled(
+                        &session_id,
+                        draft_generation,
+                        Err(reason.to_string()),
+                    );
+                    return None;
+                }
+                if root_session_id != self.handle.session_id() {
+                    view.subagent_submit_settled(
+                        &session_id,
+                        draft_generation,
+                        Err("root session changed".into()),
+                    );
+                    return None;
+                }
+                if !self
+                    .in_flight_subagent_submits
+                    .insert((session_id.clone(), draft_generation))
+                {
+                    return None;
+                }
+                let subagents = self.handle.subagent_host();
+                let tx = self.subagent_submit_tx.clone();
+                tokio::spawn(async move {
+                    let outcome = match subagents
+                        .submit_subagent_skill_input(
+                            &root_session_id,
+                            &session_id,
+                            tools::SubagentSkillInput {
+                                name,
+                                args,
+                                original_input,
+                                image_spans,
+                            },
+                            expected_turn_id.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(res) => Ok(res),
+                        Err(err) => Err(err.to_string()),
+                    };
+                    let _ = tx.send(SubagentSubmitResult {
+                        root_session_id,
+                        session_id,
+                        agent_path,
+                        draft_generation,
+                        refresh_skills: true,
+                        outcome,
+                    });
+                });
+                None
+            }
+            InputEvent::SubagentCancel {
+                root_session_id,
+                session_id,
+                agent_path: _,
+                expected_turn_id,
+            } => {
+                if root_session_id != self.handle.session_id() {
+                    return None;
+                }
+                let key = (session_id.clone(), expected_turn_id.clone());
+                if !self.in_flight_subagent_cancels.insert(key) {
+                    return None;
+                }
+                let subagents = self.handle.subagent_host();
+                let tx = self.subagent_cancel_tx.clone();
+                tokio::spawn(async move {
+                    let outcome = match subagents
+                        .cancel_subagent_turn(
+                            &root_session_id,
+                            &session_id,
+                            expected_turn_id.as_deref(),
+                        )
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => shell::HostCancelOutcome::Failed(err.to_string()),
+                    };
+                    let _ = tx.send(SubagentCancelResult {
+                        root_session_id,
+                        session_id,
+                        expected_turn_id,
+                        outcome,
+                    });
+                });
+                None
+            }
+            InputEvent::SubagentCopy {
+                session_id,
+                agent_path,
+                last_only,
+            } => {
+                handle_subagent_copy_command(
+                    &self.handle,
+                    &session_id,
+                    &agent_path,
+                    last_only,
+                    view,
+                )
+                .await;
+                None
             }
             InputEvent::RewindConfirm { target } => {
                 self.pending_rewind = None;

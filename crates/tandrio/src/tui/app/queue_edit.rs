@@ -45,6 +45,13 @@ impl TuiView {
         self.cancel_esc_arm();
     }
 
+    pub(super) fn abort_queue_edit(&mut self) -> Option<InputEvent> {
+        self.editing_queue.as_ref()?;
+        self.restore_queue_edit_stash();
+        self.editing_queue = None;
+        Some(InputEvent::QueueAbortEdit { drain: true })
+    }
+
     pub(super) fn finish_queue_edit(&mut self, then: QueueEditThen) -> Option<InputEvent> {
         let draft = self.input_draft();
         if draft.text.trim().is_empty() {
@@ -83,6 +90,9 @@ impl TuiView {
     }
 
     pub(super) fn composer_submit_event(&mut self) -> Option<InputEvent> {
+        if !self.subagent_view_stack.is_empty() {
+            return self.submit_subagent_composer();
+        }
         let head =
             if self.editing_queue.is_none() && !self.slash_card_open() && !self.mention_card_open()
             {
@@ -92,6 +102,7 @@ impl TuiView {
             };
         let submission = self.input.take_submission();
         self.note_composer_replaced();
+        self.sync_active_draft_version();
         let submission = submission?;
         if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
             return head.map(InputEvent::QueueSendNow);

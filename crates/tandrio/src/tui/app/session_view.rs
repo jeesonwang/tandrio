@@ -86,26 +86,35 @@ impl TuiView {
         for view in &mut self.subagent_view_stack {
             view.transcript.sync_subagent_rows(&self.subagents);
         }
+        self.backfill_subagent_session_ids();
         self.reconcile_subagent_mirrors();
-        self.sync_agents_row_count();
+        self.subagent_cancelling.retain(|id| {
+            let Some(row) = self.subagents.iter().find(|row| {
+                row.status == tools::AgentStatus::Running
+                    && (row.session_id == *id || row.canonical_path == *id)
+            }) else {
+                return false;
+            };
+            self.subagent_cancelling_turns
+                .get(id)
+                .is_none_or(|turn| *turn == row.active_turn_id)
+        });
+        self.subagent_cancelling_turns.retain(|id, turn| {
+            self.subagents.iter().any(|row| {
+                row.status == tools::AgentStatus::Running
+                    && (row.session_id == *id || row.canonical_path == *id)
+                    && *turn == row.active_turn_id
+            })
+        });
+        self.sync_subagents_overlay();
         self.dirty = true;
     }
 
-    pub(crate) fn sync_agents_row_count(&mut self) {
-        if self.overlays.agents.is_none() {
-            return;
-        }
-        let width = self.content_cols().saturating_sub(2).max(1);
-        let rows = subagents_overlay::render_lines(&self.subagents, width).len();
-        let Some(state) = self.overlays.agents.as_mut() else {
+    pub(crate) fn sync_subagents_overlay(&mut self) {
+        let Some(state) = self.overlays.subagents.as_mut() else {
             return;
         };
-        state.rows = rows;
-        if rows == 0 {
-            state.selected = 0;
-        } else if state.selected >= rows {
-            state.selected = rows.saturating_sub(1);
-        }
+        let _ = state.sync_snapshots(&self.subagents);
     }
 
     #[cfg(test)]
@@ -126,21 +135,32 @@ impl TuiView {
     }
 
     pub(super) fn record_selected_subagent_open(&mut self) {
-        if self.overlays.agents.is_none() {
+        if self.overlays.subagents.is_none() {
             return;
         }
-        self.sync_agents_row_count();
-        let selected = match self.overlays.agents.as_ref() {
-            Some(state) => state.selected,
-            None => return,
+        self.sync_subagents_overlay();
+        let (chosen, hint) = {
+            let Some(state) = self.overlays.subagents.as_mut() else {
+                return;
+            };
+            (state.activate_selected(&self.subagents), state.hint.clone())
         };
-        let ordered = subagents_overlay::sort_snapshots(&self.subagents);
-        let agent_id = match ordered.get(selected) {
-            Some(snap) => snap.canonical_path.clone(),
-            None => return,
+        let Some(snap) = chosen else {
+            if let Some(hint) = hint {
+                self.toast(&hint, Duration::from_secs(2), ToastKind::Info);
+            }
+            self.dirty = true;
+            return;
         };
-        self.overlays.agents = None;
-        self.subagent_open_request = Some(agent_id);
+        self.overlays.last_opened_subagent_session_id = Some(if !snap.session_id.is_empty() {
+            snap.session_id.clone()
+        } else {
+            snap.canonical_path.clone()
+        });
+        self.overlays.subagents = None;
+        self.subagent_open_from_list = true;
+        self.subagent_open_request = Some(snap.canonical_path);
+        self.dirty = true;
     }
 
     fn rail_animation_active(&self) -> bool {
@@ -214,13 +234,15 @@ impl SessionView for TuiView {
         if let SessionEvent::SubagentUpdated { snapshot } = event {
             if snapshot.canonical_path != "/root" {
                 upsert_subagent(&mut self.subagents, snapshot.clone());
+                self.backfill_subagent_session_ids();
                 self.note_subagent_unloaded(snapshot);
+                self.clear_subagent_cancelling_for_snapshot(snapshot);
                 let now_local = Local::now();
                 let now_instant = Instant::now();
                 for view in &mut self.subagent_view_stack {
                     view.transcript.apply_event(event, now_local, now_instant);
                 }
-                self.sync_agents_row_count();
+                self.sync_subagents_overlay();
                 self.dirty = true;
             }
         }
@@ -268,7 +290,8 @@ impl SessionView for TuiView {
             self.overlays.settings = None;
             self.overlays.copy = None;
             self.overlays.status = None;
-            self.overlays.agents = None;
+            self.overlays.subagents = None;
+            self.overlays.close(OverlayKind::Agents);
             self.overlays.model = None;
             self.overlays.effort = None;
             self.overlays.fork = None;
@@ -301,7 +324,8 @@ impl SessionView for TuiView {
         self.overlays.settings = None;
         self.overlays.copy = None;
         self.overlays.status = None;
-        self.overlays.agents = None;
+        self.overlays.subagents = None;
+        self.overlays.close(OverlayKind::Agents);
         self.overlays.model = None;
         self.overlays.effort = None;
         self.overlays.fork = None;
@@ -539,6 +563,9 @@ impl SessionView for TuiView {
     }
 
     fn bind_rail_tasks(&mut self, session_id: &str, binding_generation: u64) {
+        if !session_id.is_empty() {
+            self.root_session_id = session_id.to_string();
+        }
         self.invalidate_rail_frame();
         self.rail_task_snapshot = Some(crate::ui::RailTaskSnapshot {
             session_id: session_id.into(),
@@ -607,6 +634,9 @@ impl SessionView for TuiView {
     }
 
     fn bind_changes(&mut self, session_id: &str) {
+        if !session_id.is_empty() {
+            self.root_session_id = session_id.to_string();
+        }
         TuiView::bind_changes(self, session_id);
     }
 
@@ -620,6 +650,9 @@ impl SessionView for TuiView {
 
     fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::AgentControl>>) {
         self.subagent_reader = reader;
+        self.mention_list = None;
+        self.mention_truncation_toasted = false;
+        self.sync_open_child_settings();
     }
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
@@ -652,12 +685,20 @@ impl SessionView for TuiView {
 
     fn reset_for_session(&mut self) {
         self.cancel_rail_control_arm();
+        self.root_session_id.clear();
         self.active_spawned_foreground_bashes.clear();
         self.subagent_view_stack.clear();
         self.subagent_mirrors.clear();
         self.subagent_seen_resident.clear();
         self.subagent_reloaded_needs_disk.clear();
         self.subagent_open_request = None;
+        self.subagent_open_from_list = false;
+        self.session_drafts.clear();
+        self.active_draft_generation = 0;
+        self.subagent_cancelling.clear();
+        self.subagent_cancelling_turns.clear();
+        self.sync_subagent_scope();
+        self.overlays.last_opened_subagent_session_id = None;
         self.rail_task_snapshot = None;
         self.rail_task_group = Default::default();
         self.rail_subagent_group = Default::default();
@@ -730,6 +771,7 @@ impl SessionView for TuiView {
         self.cancel_esc_arm();
         self.input.clear();
         self.note_composer_replaced();
+        self.sync_active_draft_version();
         self.sync_mention_list();
         self.dirty = true;
     }
@@ -738,6 +780,7 @@ impl SessionView for TuiView {
         self.cancel_esc_arm();
         self.input.set_text(text);
         self.note_composer_replaced();
+        self.sync_active_draft_version();
         self.focus = Focus::Input;
         self.sync_mention_list();
         self.dirty = true;
@@ -750,6 +793,7 @@ impl SessionView for TuiView {
         }
         let text = self.input.submit();
         self.note_composer_replaced();
+        self.sync_active_draft_version();
         self.sync_mention_list();
         self.dirty = true;
         text
@@ -769,9 +813,41 @@ impl SessionView for TuiView {
         self.input
             .restore_draft(&draft.text, &draft.image_spans, draft.image_counter);
         self.note_composer_replaced();
+        self.sync_active_draft_version();
         self.focus = Focus::Input;
         self.sync_mention_list();
         self.dirty = true;
+    }
+
+    fn root_input_draft(&self) -> ComposerDraft {
+        if self.subagent_view_stack.is_empty() {
+            return self.input_draft();
+        }
+        self.session_drafts
+            .get("")
+            .map(|root| root.draft.clone())
+            .unwrap_or_default()
+    }
+
+    fn restore_root_input_draft(&mut self, draft: ComposerDraft) {
+        if self.subagent_view_stack.is_empty() {
+            if draft.text.is_empty() {
+                self.clear_input();
+            } else {
+                self.set_input_draft(&draft);
+            }
+            return;
+        }
+        let root = self.session_drafts.entry(String::new()).or_default();
+        let draft = if draft.text.is_empty() {
+            ComposerDraft::default()
+        } else {
+            draft
+        };
+        if root.draft != draft {
+            root.generation = root.generation.saturating_add(1);
+            root.draft = draft;
+        }
     }
 
     fn take_input_submission(&mut self) -> Option<Submission> {
@@ -783,6 +859,7 @@ impl SessionView for TuiView {
         let empty_noop = submission.is_none() && composer_was_empty && !had_parked;
         if !empty_noop {
             self.note_composer_replaced();
+            self.sync_active_draft_version();
             self.sync_mention_list();
             self.dirty = true;
         }
@@ -834,6 +911,30 @@ impl SessionView for TuiView {
 
     fn add_exit_warnings(&mut self, warnings: Vec<String>) {
         self.exit_warnings.extend(warnings);
+    }
+
+    fn subagent_submit_settled(
+        &mut self,
+        session_id: &str,
+        draft_generation: u64,
+        outcome: Result<(), String>,
+    ) {
+        TuiView::subagent_submit_settled(self, session_id, draft_generation, outcome);
+    }
+
+    fn subagent_cancel_settled(
+        &mut self,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        outcome: shell::HostCancelOutcome,
+    ) {
+        TuiView::subagent_cancel_settled(self, session_id, expected_turn_id, outcome);
+    }
+
+    fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {
+        self.upgrade_replayed_subagent_view_to_live(session_id, agent_path);
+        self.sync_open_child_settings();
+        self.sync_subagent_scope();
     }
 }
 

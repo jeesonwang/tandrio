@@ -56,6 +56,7 @@ pub use commands::{
     SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey, TurnOutcome,
     TurnPreparation, TurnRequest,
 };
+pub(crate) use commands::{HostSubagentSkillMeta, STEER_TARGET_ENDED};
 #[cfg(any(test, feature = "test-support"))]
 pub use compact::{
     fail_next_compaction_identity, script_compaction_notify_faults, CompactionNotifyFault,
@@ -81,8 +82,8 @@ pub use events::{
 pub use handle::DeleteError;
 pub(crate) use handle::SessionRef;
 pub use handle::{
-    ActorExitProbe, ClientPromptReceipts, SessionHandle, SubmittedOperation, SubmittedPrompt,
-    SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
+    ActorExitProbe, ClientPromptReceipts, SessionHandle, SubagentHostHandle, SubmittedOperation,
+    SubmittedPrompt, SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
 };
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
@@ -697,6 +698,7 @@ pub struct RunningTurn {
     pub supervisor_join: JoinHandle<()>,
     pub worker_abort: tokio::task::AbortHandle,
     pub cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
+    pub turn_cancel_acks: Vec<oneshot::Sender<tools::HostCancelOutcome>>,
     pub admission_open: bool,
     /// Set once the worker has taken the last inject. A later steer starts its own segment.
     pub injection_closed: bool,
@@ -1593,6 +1595,24 @@ impl ExtensionOps {
         };
         let validated = validate_strict_skill_catalog(catalog)?;
         Ok((scanned_epoch, self.apply_disabled_config(&validated)))
+    }
+
+    pub(crate) async fn refresh_dirty_for_bridge(
+        &self,
+        bridge: Option<&ToolBridge>,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<SkillCatalog>, String> {
+        if !self.skills_dirty() {
+            return Ok(self.skills());
+        }
+        let (scanned_epoch, catalog) = self.scan_skills_strict(cancel).await?;
+        let applied = self.apply_disabled_config(&catalog);
+        self.replace_skills(applied.clone());
+        if let Some(bridge) = bridge {
+            self.publish_skills(bridge);
+        }
+        let _ = self.clear_skills_dirty_if_epoch(scanned_epoch);
+        Ok(applied)
     }
 }
 

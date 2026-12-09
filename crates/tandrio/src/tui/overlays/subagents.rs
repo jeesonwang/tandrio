@@ -11,10 +11,143 @@ use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::{tool_label, ACCENT_SUCCESS, DIM, FAILED, FG, RUNNING};
 use crate::ui::InputEvent;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentsState {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentsState {
     pub selected: usize,
     pub rows: usize,
+    pub selected_session_id: Option<String>,
+    pub selection_invalidated: bool,
+    pub last_opened_session_id: Option<String>,
+    pub initialized: bool,
+    pub hint: Option<String>,
+}
+
+fn snapshot_identity(snap: &AgentSnapshot) -> &str {
+    if !snap.session_id.is_empty() {
+        &snap.session_id
+    } else {
+        &snap.canonical_path
+    }
+}
+
+impl SubagentsState {
+    pub(crate) fn with_last_opened(last_opened_session_id: Option<String>) -> Self {
+        Self {
+            last_opened_session_id,
+            ..Self::default()
+        }
+    }
+
+    /// Synchronize selection with the live snapshot list, preserving the selected row by
+    /// `session_id` and invalidating highlight if that row disappears.
+    /// Returns `true` when an active selection just became invalidated.
+    pub(crate) fn sync_snapshots(&mut self, snaps: &[AgentSnapshot]) -> bool {
+        let ordered = sort_snapshots(snaps);
+        self.rows = ordered.len();
+        if !self.initialized {
+            self.initialized = true;
+            self.selection_invalidated = false;
+            self.hint = None;
+            if ordered.is_empty() {
+                self.selected = 0;
+                self.selected_session_id = None;
+            } else if let Some(idx) = self.last_opened_session_id.as_deref().and_then(|id| {
+                ordered
+                    .iter()
+                    .position(|snap| snapshot_identity(snap) == id)
+            }) {
+                self.selected = idx;
+                self.selected_session_id = Some(snapshot_identity(ordered[idx]).to_string());
+            } else {
+                self.selected = 0;
+                self.selected_session_id = Some(snapshot_identity(ordered[0]).to_string());
+            }
+            return false;
+        }
+        if self.selection_invalidated {
+            self.selected = 0;
+            self.selected_session_id = None;
+            return false;
+        }
+        if let Some(prev_id) = self.selected_session_id.as_deref() {
+            if let Some(idx) = ordered
+                .iter()
+                .position(|snap| snapshot_identity(snap) == prev_id)
+            {
+                self.selected = idx;
+                false
+            } else {
+                self.selected_session_id = None;
+                self.selection_invalidated = true;
+                self.selected = 0;
+                self.hint = Some("Selected subagent removed — select another row".to_string());
+                true
+            }
+        } else {
+            if !ordered.is_empty() {
+                self.selected = 0;
+                self.selected_session_id = Some(snapshot_identity(ordered[0]).to_string());
+                self.hint = None;
+            } else {
+                self.selected = 0;
+            }
+            false
+        }
+    }
+
+    pub(crate) fn move_selection_with(&mut self, snaps: &[AgentSnapshot], delta: i32) {
+        let _ = self.sync_snapshots(snaps);
+        let ordered = sort_snapshots(snaps);
+        self.rows = ordered.len();
+        if ordered.is_empty() {
+            self.selected = 0;
+            self.selected_session_id = None;
+            return;
+        }
+        let last = ordered.len().saturating_sub(1) as i32;
+        let next = if self.selection_invalidated || self.selected_session_id.is_none() {
+            if delta >= 0 {
+                0
+            } else {
+                last as usize
+            }
+        } else {
+            (self.selected as i32).saturating_add(delta).clamp(0, last) as usize
+        };
+        self.selected = next;
+        self.selected_session_id = Some(snapshot_identity(ordered[next]).to_string());
+        self.selection_invalidated = false;
+        self.hint = None;
+    }
+
+    pub(crate) fn select_index(&mut self, snaps: &[AgentSnapshot], idx: usize) {
+        let ordered = sort_snapshots(snaps);
+        self.rows = ordered.len();
+        self.initialized = true;
+        if let Some(snap) = ordered.get(idx) {
+            self.selected = idx;
+            self.selected_session_id = Some(snapshot_identity(snap).to_string());
+            self.selection_invalidated = false;
+            self.hint = None;
+        }
+    }
+
+    pub(crate) fn activate_selected(&mut self, snaps: &[AgentSnapshot]) -> Option<AgentSnapshot> {
+        let _ = self.sync_snapshots(snaps);
+        if self.selection_invalidated {
+            self.hint = Some("Selected subagent removed — select another row".to_string());
+            return None;
+        }
+        let selected_id = self.selected_session_id.as_deref()?;
+        let ordered = sort_snapshots(snaps);
+        let snap = ordered
+            .into_iter()
+            .find(|snap| snapshot_identity(snap) == selected_id)
+            .cloned()?;
+        self.last_opened_session_id = Some(snapshot_identity(&snap).to_string());
+        self.hint = None;
+        Some(snap)
+    }
 }
 
 pub(crate) fn compare_tree_snapshots(a: &AgentSnapshot, b: &AgentSnapshot) -> Ordering {
@@ -48,7 +181,7 @@ fn path_depth(canonical_path: &str) -> usize {
 }
 
 pub(crate) fn handle_key(
-    state: &mut AgentsState,
+    state: &mut SubagentsState,
     key: KeyEvent,
     ctx: OverlayCtx<'_>,
 ) -> Option<InputEvent> {
@@ -57,19 +190,19 @@ pub(crate) fn handle_key(
     }
     match key.code {
         KeyCode::Up | KeyCode::Char('k' | 'K') => {
-            move_selection(state, -1);
+            move_selection(state, -1, ctx);
             None
         }
         KeyCode::Down | KeyCode::Char('j' | 'J') => {
-            move_selection(state, 1);
+            move_selection(state, 1, ctx);
             None
         }
         KeyCode::PageUp => {
-            move_selection(state, -ctx.page_step);
+            move_selection(state, -ctx.page_step, ctx);
             None
         }
         KeyCode::PageDown => {
-            move_selection(state, ctx.page_step);
+            move_selection(state, ctx.page_step, ctx);
             None
         }
         KeyCode::Esc => None,
@@ -77,13 +210,8 @@ pub(crate) fn handle_key(
     }
 }
 
-pub(crate) fn move_selection(state: &mut AgentsState, delta: i32) {
-    if state.rows == 0 {
-        state.selected = 0;
-        return;
-    }
-    let last = state.rows.saturating_sub(1) as i32;
-    state.selected = (state.selected as i32).saturating_add(delta).clamp(0, last) as usize;
+pub(crate) fn move_selection(state: &mut SubagentsState, delta: i32, ctx: OverlayCtx<'_>) {
+    state.move_selection_with(ctx.subagents, delta);
 }
 
 pub(crate) fn reload_reason_label(code: &str) -> String {
@@ -300,4 +428,102 @@ fn status_color(status: AgentStatus) -> (u8, u8, u8) {
 
 fn rgb(color: (u8, u8, u8)) -> ratatui::style::Color {
     ratatui::style::Color::Rgb(color.0, color.1, color.2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::path::Path;
+
+    fn snap(path: &str, sid: &str, status: AgentStatus) -> AgentSnapshot {
+        AgentSnapshot {
+            root_session_id: "root-1".into(),
+            session_id: sid.into(),
+            parent_session_id: "root-1".into(),
+            canonical_path: path.into(),
+            task_name: path.rsplit('/').next().unwrap_or(path).into(),
+            role_name: "default".into(),
+            status,
+            resident: true,
+            resumable: true,
+            last_turn_id: None,
+            active_turn_id: None,
+            message: None,
+            result_truncated: false,
+            session_path: None,
+            reload_failure: None,
+            task_line: Some(format!("task for {path}")),
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+        }
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn test_ctx<'a>(subagents: &'a [AgentSnapshot]) -> OverlayCtx<'a> {
+        OverlayCtx {
+            width: 80,
+            height: 24,
+            page_step: 10,
+            queued: &[],
+            cwd: Path::new("."),
+            subagents,
+        }
+    }
+
+    #[test]
+    fn subagents_state_clears_highlight_on_removed_row_and_blocks_blind_enter() {
+        let a = snap("/root/a", "sid-a", AgentStatus::Running);
+        let b = snap("/root/b", "sid-b", AgentStatus::Running);
+        let c = snap("/root/c", "sid-c", AgentStatus::Completed);
+        let initial = vec![a.clone(), b.clone()];
+
+        let mut state = SubagentsState::default();
+        state.sync_snapshots(&initial);
+        assert_eq!(state.selected_session_id.as_deref(), Some("sid-a"));
+        assert!(!state.selection_invalidated);
+
+        // Move highlight to /root/b
+        let _ = handle_key(&mut state, key(KeyCode::Down), test_ctx(&initial));
+        assert_eq!(state.selected, 1);
+        assert_eq!(state.selected_session_id.as_deref(), Some("sid-b"));
+
+        // Inserting a new row before /root/b preserves selection by session_id
+        let z0 = snap("/root/0", "sid-0", AgentStatus::Running);
+        let shifted = vec![z0.clone(), a.clone(), b.clone()];
+        state.sync_snapshots(&shifted);
+        assert_eq!(state.selected, 2);
+        assert_eq!(state.selected_session_id.as_deref(), Some("sid-b"));
+        assert!(!state.selection_invalidated);
+
+        // Live snapshot removes currently selected /root/b -> clears highlight & sets selection_invalidated
+        let after_remove = vec![a.clone(), c.clone()];
+        state.sync_snapshots(&after_remove);
+        assert_eq!(state.selected_session_id, None);
+        assert!(state.selection_invalidated);
+        assert!(state.hint.is_some());
+
+        // Pressing Enter before explicit re-selection returns None and keeps hint
+        assert_eq!(state.activate_selected(&after_remove), None);
+        assert!(state.selection_invalidated);
+        assert!(state.hint.is_some());
+
+        // Pressing Down explicitly re-selects a valid row, clearing selection_invalidated
+        let _ = handle_key(&mut state, key(KeyCode::Down), test_ctx(&after_remove));
+        assert!(!state.selection_invalidated);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.selected_session_id.as_deref(), Some("sid-a"));
+
+        // Now Enter opens /root/a and records last_opened_session_id
+        let chosen = state.activate_selected(&after_remove);
+        assert_eq!(
+            chosen.as_ref().map(|item| item.session_id.as_str()),
+            Some("sid-a")
+        );
+        assert_eq!(state.last_opened_session_id.as_deref(), Some("sid-a"));
+    }
 }

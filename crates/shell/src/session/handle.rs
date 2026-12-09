@@ -806,6 +806,7 @@ pub(crate) struct SessionRef {
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     session_id: String,
     session_path: PathBuf,
+    extensions: ExtensionOps,
     bridge: Option<Arc<ToolBridge>>,
     chat: Option<ChatStateHandle>,
     events: Option<super::WeakSessionEventSender>,
@@ -822,6 +823,14 @@ impl SessionRef {
 
     pub(crate) fn session_path(&self) -> &PathBuf {
         &self.session_path
+    }
+
+    pub(crate) fn extensions(&self) -> &ExtensionOps {
+        &self.extensions
+    }
+
+    pub(crate) fn bridge(&self) -> Option<&Arc<ToolBridge>> {
+        self.bridge.as_ref()
     }
 
     pub(crate) fn command_sender(&self) -> mpsc::UnboundedSender<SessionCommand> {
@@ -988,6 +997,127 @@ async fn send_drain_agent_inbox(
         })
         .map_err(|_| "session actor closed".to_string())?;
     await_receipt(rx, timeout, "drain_agent_inbox").await?
+}
+
+#[derive(Clone)]
+pub struct SubagentHostHandle {
+    cleanup_coordinator: Arc<TreeCleanupCoordinator>,
+    control: Option<Arc<dyn AgentControl>>,
+}
+
+impl SubagentHostHandle {
+    pub async fn cancel_subagent_turn(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<tools::HostCancelOutcome, SubagentError> {
+        if let Some(manager) = self.cleanup_coordinator.manager() {
+            return manager
+                .cancel_agent_turn(root_session_id, target_session_id, expected_turn_id)
+                .await;
+        }
+        match &self.control {
+            Some(control) => {
+                control
+                    .cancel_subagent_turn(root_session_id, target_session_id, expected_turn_id)
+                    .await
+            }
+            None => Err(SubagentError::Runtime(
+                "agent tree manager unavailable".into(),
+            )),
+        }
+    }
+
+    pub async fn submit_subagent_user_message(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        text: String,
+        image_spans: Vec<protocol::ImageSpan>,
+        expected_running_turn_id: Option<&str>,
+    ) -> Result<tools::SubagentUserSubmitOutcome, SubagentError> {
+        if let Some(manager) = self.cleanup_coordinator.manager() {
+            return manager
+                .submit_user_message(
+                    root_session_id,
+                    target_session_id,
+                    text,
+                    image_spans,
+                    expected_running_turn_id,
+                )
+                .await;
+        }
+        match &self.control {
+            Some(control) => {
+                control
+                    .submit_subagent_user_message(
+                        root_session_id,
+                        target_session_id,
+                        text,
+                        image_spans,
+                        expected_running_turn_id,
+                    )
+                    .await
+            }
+            None => Err(SubagentError::Runtime(
+                "agent tree manager unavailable".into(),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_subagent_user_skill(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        skill_name: &str,
+        args: String,
+        original_input: String,
+        expected_running_turn_id: Option<&str>,
+    ) -> Result<tools::SubagentUserSubmitOutcome, SubagentError> {
+        self.submit_subagent_skill_input(
+            root_session_id,
+            target_session_id,
+            tools::SubagentSkillInput {
+                name: skill_name.into(),
+                args,
+                original_input,
+                image_spans: Vec::new(),
+            },
+            expected_running_turn_id,
+        )
+        .await
+    }
+
+    pub async fn submit_subagent_skill_input(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        input: tools::SubagentSkillInput,
+        expected_turn_id: Option<&str>,
+    ) -> Result<tools::SubagentUserSubmitOutcome, SubagentError> {
+        if let Some(manager) = self.cleanup_coordinator.manager() {
+            return manager
+                .submit_user_skill_input(
+                    root_session_id,
+                    target_session_id,
+                    input,
+                    expected_turn_id,
+                )
+                .await;
+        }
+        self.control
+            .as_ref()
+            .ok_or_else(|| SubagentError::Runtime("agent tree manager unavailable".into()))?
+            .submit_subagent_skill_input(
+                root_session_id,
+                target_session_id,
+                input,
+                expected_turn_id,
+            )
+            .await
+    }
 }
 
 impl fmt::Debug for SessionHandle {
@@ -1450,6 +1580,13 @@ impl SessionHandle {
         self.agent_control()
     }
 
+    pub fn subagent_host(&self) -> SubagentHostHandle {
+        SubagentHostHandle {
+            cleanup_coordinator: Arc::clone(&self.cleanup_coordinator),
+            control: self.agent_control(),
+        }
+    }
+
     pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
         self.cleanup_coordinator.shutdown_subagents().await
     }
@@ -1477,6 +1614,58 @@ impl SessionHandle {
                 "agent tree manager unavailable".into(),
             )),
         }
+    }
+
+    pub async fn cancel_subagent_turn(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<tools::HostCancelOutcome, SubagentError> {
+        self.subagent_host()
+            .cancel_subagent_turn(root_session_id, target_session_id, expected_turn_id)
+            .await
+    }
+
+    pub async fn submit_subagent_user_message(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        text: String,
+        image_spans: Vec<protocol::ImageSpan>,
+        expected_running_turn_id: Option<&str>,
+    ) -> Result<tools::SubagentUserSubmitOutcome, SubagentError> {
+        self.subagent_host()
+            .submit_subagent_user_message(
+                root_session_id,
+                target_session_id,
+                text,
+                image_spans,
+                expected_running_turn_id,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_subagent_user_skill(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        skill_name: &str,
+        args: String,
+        original_input: String,
+        expected_running_turn_id: Option<&str>,
+    ) -> Result<tools::SubagentUserSubmitOutcome, SubagentError> {
+        self.subagent_host()
+            .submit_subagent_user_skill(
+                root_session_id,
+                target_session_id,
+                skill_name,
+                args,
+                original_input,
+                expected_running_turn_id,
+            )
+            .await
     }
 
     pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
@@ -1924,6 +2113,7 @@ impl SessionHandle {
             cmd_tx: self.cmd_tx.clone(),
             session_id: self.session_id.clone(),
             session_path: self.session_path.clone(),
+            extensions: self.extensions.clone(),
             bridge: self.bridge.clone(),
             chat: self.chat.clone(),
             events: self.events.clone(),
@@ -1990,6 +2180,14 @@ impl SessionHandle {
 
     pub(crate) fn with_bridge(mut self, bridge: Arc<ToolBridge>) -> Self {
         self.bridge = Some(bridge);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_test_agent_control(mut self, control: Arc<dyn AgentControl>) -> Self {
+        let mut bridge = ToolBridge::mvp();
+        bridge.register_agents(control, tools::WaitBounds::default());
+        self.bridge = Some(Arc::new(bridge));
         self
     }
 

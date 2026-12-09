@@ -124,6 +124,25 @@ pub trait SessionView: Send {
     fn bind_subagent_reader(&mut self, reader: Option<std::sync::Arc<dyn tools::AgentControl>>) {
         let _ = reader;
     }
+    fn subagent_submit_settled(
+        &mut self,
+        session_id: &str,
+        draft_generation: u64,
+        outcome: Result<(), String>,
+    ) {
+        let _ = (session_id, draft_generation, outcome);
+    }
+    fn subagent_cancel_settled(
+        &mut self,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        outcome: shell::HostCancelOutcome,
+    ) {
+        let _ = (session_id, expected_turn_id, outcome);
+    }
+    fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {
+        let _ = (session_id, agent_path);
+    }
     fn clear_todos(&mut self) {}
     fn foreground_bash_spawned(&mut self, call_id: &str) {
         let _ = call_id;
@@ -161,6 +180,16 @@ pub trait SessionView: Send {
     }
     fn set_input_draft(&mut self, draft: &ComposerDraft) {
         self.set_input(&draft.text);
+    }
+    fn root_input_draft(&self) -> ComposerDraft {
+        self.input_draft()
+    }
+    fn restore_root_input_draft(&mut self, draft: ComposerDraft) {
+        if draft.text.is_empty() {
+            self.clear_input();
+        } else {
+            self.set_input_draft(&draft);
+        }
     }
     fn take_input_submission(&mut self) -> Option<Submission> {
         let text = self.take_input()?;

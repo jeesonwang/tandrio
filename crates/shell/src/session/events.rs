@@ -750,20 +750,92 @@ impl Drop for QueueOutbox {
 }
 pub(crate) struct PreparedQueueFunding {
     workspace: Arc<protocol::ContentWorkspace>,
-    extra: ContentReservation,
-    outbox: QueueOutbox,
+    extra: Option<ContentReservation>,
+    presupplied_items: usize,
+    presupplied_bytes: usize,
+    outbox: Option<QueueOutbox>,
 }
 impl PreparedQueueFunding {
     pub(crate) fn commit(mut self, slot: &mut Option<QueueFunding>) {
-        self.workspace.supply(self.extra);
+        if let Some(extra) = self.extra.take() {
+            self.workspace.supply(extra);
+        }
+        self.presupplied_items = 0;
+        self.presupplied_bytes = 0;
+        let mut outbox = self.outbox.take().expect("prepared queue outbox");
         if let Some(funding) = slot {
-            funding.outbox.items += std::mem::take(&mut self.outbox.items);
-            funding.outbox.bytes += std::mem::take(&mut self.outbox.bytes);
+            funding.outbox.items += std::mem::take(&mut outbox.items);
+            funding.outbox.bytes += std::mem::take(&mut outbox.bytes);
         } else {
             *slot = Some(QueueFunding {
-                workspace: self.workspace,
-                outbox: self.outbox,
+                workspace: Arc::clone(&self.workspace),
+                outbox,
             });
+        }
+    }
+}
+impl Drop for PreparedQueueFunding {
+    fn drop(&mut self) {
+        if self.presupplied_items != 0 || self.presupplied_bytes != 0 {
+            self.workspace
+                .reclaim_unused(self.presupplied_items, self.presupplied_bytes);
+        }
+    }
+}
+
+pub(crate) enum PreparedQueuedNotice {
+    Direct {
+        event: Box<SessionEvent>,
+    },
+    Prepaid {
+        prepared: Box<PreparedSessionEvent>,
+        from_current_items: usize,
+        from_current_bytes: usize,
+    },
+}
+
+impl PreparedQueuedNotice {
+    pub(crate) fn send(self, events: &SessionEventSender) -> bool {
+        match self {
+            Self::Direct { event } => {
+                let _ = events.send(*event);
+                true
+            }
+            Self::Prepaid { prepared, .. } => {
+                let mut failure = None;
+                prepared.send(&mut failure).is_ok()
+            }
+        }
+    }
+
+    pub(crate) fn rollback(self, current: Option<&mut QueueFunding>) {
+        let Self::Prepaid {
+            mut prepared,
+            from_current_items,
+            from_current_bytes,
+        } = self
+        else {
+            return;
+        };
+        if let Some(inflight) = prepared.inflight.take() {
+            let mut outbox = prepared
+                .sender
+                .shared
+                .outbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !inflight.uses_local_outbox {
+                let rel_items = 1usize.saturating_sub(from_current_items);
+                let rel_bytes = inflight.outbox_bytes.saturating_sub(from_current_bytes);
+                outbox.items = outbox.items.saturating_sub(rel_items);
+                outbox.bytes = outbox.bytes.saturating_sub(rel_bytes);
+                if let Some(cur) = current {
+                    cur.outbox.items += from_current_items;
+                    cur.outbox.bytes += from_current_bytes;
+                }
+            }
+            drop(outbox);
+            drop(inflight);
         }
     }
 }
@@ -3259,13 +3331,64 @@ impl SessionEventSender {
         }
         Ok(Some(PreparedQueueFunding {
             workspace,
-            extra,
-            outbox: QueueOutbox {
+            extra: Some(extra),
+            presupplied_items: 0,
+            presupplied_bytes: 0,
+            outbox: Some(QueueOutbox {
                 shared: Arc::downgrade(&self.shared),
                 items: extra_items,
                 bytes: extra_bytes,
-            },
+            }),
         }))
+    }
+
+    pub(crate) fn prepare_queued_notice(
+        &self,
+        event: SessionEvent,
+        source_bytes: usize,
+        current: &mut Option<QueueFunding>,
+        prepared_funding: &mut Option<PreparedQueueFunding>,
+    ) -> Result<PreparedQueuedNotice, ()> {
+        let Some(prep) = prepared_funding.as_mut() else {
+            return Ok(PreparedQueuedNotice::Direct {
+                event: Box::new(event),
+            });
+        };
+        if let Some(extra) = prep.extra.take() {
+            prep.presupplied_items = extra.items();
+            prep.presupplied_bytes = extra.bytes();
+            prep.workspace.supply(extra);
+        }
+        let prep_outbox = prep.outbox.as_mut().expect("prepared queue outbox");
+        let bytes = event_payload_bytes(&event);
+        let cur_items = current.as_ref().map_or(0, |c| c.outbox.items);
+        let cur_bytes = current.as_ref().map_or(0, |c| c.outbox.bytes);
+        if prep_outbox.items.saturating_add(cur_items) == 0
+            || prep_outbox.bytes.saturating_add(cur_bytes) < bytes
+        {
+            return Err(());
+        }
+        let source = prep.workspace.take(1, source_bytes).map_err(|_| ())?;
+        let mut failure = None;
+        let prepared = protocol::with_content_workspace_sync(Some(&prep.workspace), || {
+            self.prepare_reliable(event, vec![source], None, None, true, &mut failure)
+        })
+        .map_err(|_| ())?;
+        let from_prep_items = 1usize.min(prep_outbox.items);
+        let from_current_items = 1usize - from_prep_items;
+        let from_prep_bytes = bytes.min(prep_outbox.bytes);
+        let from_current_bytes = bytes - from_prep_bytes;
+        prep_outbox.items -= from_prep_items;
+        prep_outbox.bytes -= from_prep_bytes;
+        if let Some(cur) = current.as_mut() {
+            cur.outbox.items -= from_current_items;
+            cur.outbox.bytes -= from_current_bytes;
+        }
+        Ok(PreparedQueuedNotice::Prepaid {
+            prepared: Box::new(prepared),
+            from_current_items,
+            from_current_bytes,
+        })
     }
 
     pub(crate) fn send_queue_prepaid(

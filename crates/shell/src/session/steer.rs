@@ -169,8 +169,10 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
         }
         let attached = attach_for_turn(ctx, cancel, &item.text).await;
         emit_attach_skip_notices(&ctx.events, &attached.skips);
-        let user_authored_text = Some(item.text.clone());
-        let mut content = item.text;
+        let (mut content, user_authored_text, skill_invocation) = match item.skill {
+            Some(skill) => (skill.expanded_text, Some(item.text), Some(skill.display)),
+            None => (item.text.clone(), Some(item.text), None),
+        };
         if !attached.blocks.is_empty() {
             content.push_str("\n\n");
             content.push_str(&attached.blocks.join("\n\n"));
@@ -182,7 +184,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
                 content,
                 images: super::commands::image_refs_in_span_order(&item.image_spans),
                 prompt_index: None,
-                skill_invocation: None,
+                skill_invocation,
                 created_at: None,
                 interjection: true,
                 user_authored_text,

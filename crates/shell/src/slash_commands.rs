@@ -43,6 +43,7 @@ pub enum SlashCommand {
     Queue,
     Steer,
     Settings,
+    Subagents,
     Agents,
     Tasks,
     InvalidUsage {
@@ -159,6 +160,11 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/settings",
                 usage: "/settings",
             },
+            "/subagents" if parts.next().is_none() => SlashCommand::Subagents,
+            "/subagents" => SlashCommand::InvalidUsage {
+                command: "/subagents",
+                usage: "/subagents",
+            },
             "/agents" if parts.next().is_none() => SlashCommand::Agents,
             "/agents" => SlashCommand::InvalidUsage {
                 command: "/agents",
@@ -201,6 +207,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "mcps",
     "skills",
     "reload",
+    "subagents",
     "agents",
     "skill",
     "copy",
@@ -377,6 +384,21 @@ pub fn command_fields<'a>(
             }),
     )
 }
+/// Returns whether `cmd` is permitted inside an active subagent conversation.
+pub fn is_subagent_allowed_command(cmd: &SlashCommand) -> bool {
+    matches!(
+        cmd,
+        SlashCommand::Help
+            | SlashCommand::Subagents
+            | SlashCommand::Agents
+            | SlashCommand::Tasks
+            | SlashCommand::Copy
+            | SlashCommand::McpList
+            | SlashCommand::SkillsList
+            | SlashCommand::SkillInvoke { .. }
+    )
+}
+
 pub fn command_catalog_bytes<'a>(
     fields: impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)>,
 ) -> usize {
@@ -450,7 +472,8 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     ("settings", "Show the committed configuration", None),
-    ("agents", "Show live and retained subagents", None),
+    ("subagents", "List subagents", None),
+    ("agents", "Browse agent roles", None),
     ("tasks", "Show background tasks", None),
 ];
 
@@ -560,6 +583,7 @@ mod tests {
                 "mcps",
                 "skills",
                 "reload",
+                "subagents",
                 "agents",
                 "skill",
                 "copy",
@@ -930,5 +954,70 @@ mod tests {
             parse_input("/forked"),
             ParsedInput::Slash(SlashCommand::Unknown(ref raw)) if raw == "/forked"
         ));
+    }
+
+    #[test]
+    fn parse_subagents_and_agents_reject_extra_args_and_filter_subagent_scope() {
+        assert!(matches!(
+            parse_input("/subagents"),
+            ParsedInput::Slash(SlashCommand::Subagents)
+        ));
+        assert!(matches!(
+            parse_input("/subagents foo"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/subagents",
+                usage: "/subagents",
+            })
+        ));
+        assert!(matches!(
+            parse_input("/agents"),
+            ParsedInput::Slash(SlashCommand::Agents)
+        ));
+        assert!(matches!(
+            parse_input("/agents foo"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/agents",
+                usage: "/agents",
+            })
+        ));
+        assert!(BUILTIN_SLASH_NAMES.contains(&"subagents"));
+        assert!(BUILTIN_SLASH_NAMES.contains(&"agents"));
+
+        for allowed in [
+            "/copy",
+            "/skills foo bar",
+            "/subagents",
+            "/agents",
+            "/tasks",
+            "/help",
+            "/mcps",
+            "/skills",
+        ] {
+            let ParsedInput::Slash(cmd) = parse_input(allowed) else {
+                panic!("expected slash command: {allowed}");
+            };
+            assert!(
+                is_subagent_allowed_command(&cmd),
+                "subagent scope must allow {allowed}"
+            );
+        }
+
+        for rejected in [
+            "/queue",
+            "/steer",
+            "/mcps reconnect x",
+            "/skills reload",
+            "/compact",
+            "/new",
+            "/always-approve",
+        ] {
+            let ParsedInput::Slash(cmd) = parse_input(rejected) else {
+                panic!("expected slash command: {rejected}");
+            };
+            assert!(
+                !is_subagent_allowed_command(&cmd),
+                "subagent scope must reject {rejected}"
+            );
+        }
     }
 }

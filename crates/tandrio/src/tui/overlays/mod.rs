@@ -10,6 +10,7 @@ pub(crate) mod queue;
 pub(crate) mod rename;
 pub(crate) mod resume;
 pub(crate) mod rewind;
+pub(crate) mod roles;
 pub(crate) mod settings;
 pub(crate) mod skills;
 pub(crate) mod status;
@@ -45,7 +46,7 @@ pub(crate) use resume::ResumeState;
 pub(crate) use rewind::RewindState;
 pub(crate) use skills::SkillsState;
 pub(crate) use status::StatusState;
-pub(crate) use subagents::AgentsState;
+pub(crate) use subagents::SubagentsState;
 pub(crate) use tasks::TasksState;
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Esc clear", "↓ results"];
@@ -57,6 +58,7 @@ pub(crate) struct OverlayCtx<'a> {
     pub page_step: i32,
     pub queued: &'a [QueuedPromptView],
     pub cwd: &'a Path,
+    pub subagents: &'a [tools::AgentSnapshot],
 }
 
 pub(crate) struct OverlayLayout {
@@ -77,7 +79,9 @@ pub(crate) struct OverlayHost {
     pub skills: Option<SkillsState>,
     pub copy: Option<CopyState>,
     pub status: Option<StatusState>,
-    pub agents: Option<AgentsState>,
+    pub subagents: Option<SubagentsState>,
+    pub agents: Option<roles::RolesOverlayState>,
+    pub last_opened_subagent_session_id: Option<String>,
     pub model: Option<ModelState>,
     pub effort: Option<EffortState>,
     pub fork: Option<ForkState>,
@@ -106,7 +110,9 @@ impl Default for OverlayHost {
             skills: None,
             copy: None,
             status: None,
+            subagents: None,
             agents: None,
+            last_opened_subagent_session_id: None,
             model: None,
             effort: None,
             fork: None,
@@ -147,13 +153,17 @@ impl OverlayHost {
                 self.mcps = Some(McpsState {
                     servers,
                     expanded: BTreeSet::new(),
+                    read_only: false,
                 });
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
             }
             OverlayOpen::Skills { items } => {
-                self.skills = Some(SkillsState { items });
+                self.skills = Some(SkillsState {
+                    items,
+                    read_only: false,
+                });
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
@@ -175,11 +185,16 @@ impl OverlayHost {
                 });
                 OverlayAck::Hosted
             }
-            OverlayOpen::Agents => {
-                self.agents = Some(AgentsState {
-                    selected: 0,
-                    rows: 0,
-                });
+            OverlayOpen::Subagents => {
+                self.subagents = Some(SubagentsState::with_last_opened(
+                    self.last_opened_subagent_session_id.clone(),
+                ));
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Agents { roles } => {
+                self.agents = Some(roles::RolesOverlayState::new(roles));
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
             }
             OverlayOpen::Model { current, entries } => {
@@ -313,6 +328,9 @@ impl OverlayHost {
     }
 
     pub fn close(&mut self, kind: OverlayKind) {
+        if kind == OverlayKind::Agents && self.agents.is_none() {
+            return;
+        }
         match kind {
             OverlayKind::Help => self.help = None,
             OverlayKind::Resume => self.resume = None,
@@ -320,6 +338,7 @@ impl OverlayHost {
             OverlayKind::Skills => self.skills = None,
             OverlayKind::Copy => self.copy = None,
             OverlayKind::Status => self.status = None,
+            OverlayKind::Subagents => self.subagents = None,
             OverlayKind::Agents => self.agents = None,
             OverlayKind::Model => self.model = None,
             OverlayKind::Effort => self.effort = None,
@@ -340,6 +359,7 @@ impl OverlayHost {
                 | OverlayKind::Resume
                 | OverlayKind::Mcps
                 | OverlayKind::Skills
+                | OverlayKind::Agents
                 | OverlayKind::Settings
                 | OverlayKind::Tasks
         ) {
@@ -355,6 +375,7 @@ impl OverlayHost {
         self.skills = None;
         self.copy = None;
         self.status = None;
+        self.subagents = None;
         self.agents = None;
         self.model = None;
         self.effort = None;
@@ -443,6 +464,7 @@ impl OverlayHost {
             OverlayKind::Skills => self.skills.is_some(),
             OverlayKind::Copy => self.copy.is_some(),
             OverlayKind::Status => self.status.is_some(),
+            OverlayKind::Subagents => self.subagents.is_some(),
             OverlayKind::Agents => self.agents.is_some(),
             OverlayKind::Model => self.model.is_some(),
             OverlayKind::Effort => self.effort.is_some(),
@@ -585,13 +607,19 @@ impl OverlayHost {
             }
             return event;
         }
-        if self.agents.is_some() {
+        if self.subagents.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
-            let event = subagents::handle_key(self.agents.as_mut().unwrap(), key, ctx);
+            let event = subagents::handle_key(self.subagents.as_mut().unwrap(), key, ctx);
             if !blocked && matches!(key.code, KeyCode::Esc) {
-                self.agents = None;
+                self.subagents = None;
             }
             return event;
+        }
+        if let Some(agents) = self.agents.as_mut() {
+            if agents.handle_key(key, ctx.page_step) {
+                self.close(OverlayKind::Agents);
+            }
+            return None;
         }
         if self.status.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
@@ -702,6 +730,8 @@ impl OverlayHost {
             skills::push_query_chars(state, chars, ctx, &mut self.modal_list);
         } else if let Some(state) = self.mcps.as_mut() {
             mcps::push_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.agents.as_mut() {
+            state.push_query_chars(chars);
         }
     }
 
@@ -720,8 +750,10 @@ impl OverlayHost {
             copy::move_selection(state, delta);
         } else if let Some(state) = self.status.as_mut() {
             status::move_selection(state, delta);
+        } else if let Some(state) = self.subagents.as_mut() {
+            subagents::move_selection(state, delta, ctx);
         } else if let Some(state) = self.agents.as_mut() {
-            subagents::move_selection(state, delta);
+            state.move_by(delta);
         } else if let Some(state) = self.model.as_mut() {
             model::move_selection(state, delta);
         } else if let Some(state) = self.effort.as_mut() {
@@ -771,10 +803,11 @@ impl OverlayHost {
             help::list_view_rows(width, height, search)
         } else if self.settings.is_some() {
             settings::list_view_rows(width, height, search)
-        } else if self.skills.is_some() {
-            skills::list_view_rows(width, height, search)
+        } else if let Some(state) = self.skills.as_ref() {
+            skills::list_view_rows(width, height, search, state.read_only)
         } else {
-            mcps::list_view_rows(width, height, search)
+            let read_only = self.mcps.as_ref().is_some_and(|state| state.read_only);
+            mcps::list_view_rows(width, height, search, read_only)
         }
     }
 
@@ -844,6 +877,7 @@ impl OverlayHost {
         }
         self.copy = None;
         self.status = None;
+        self.subagents = None;
         self.agents = None;
         self.model = None;
         self.effort = None;

@@ -425,7 +425,10 @@ impl EchoGuard {
             unsafe {
                 std::ptr::addr_of_mut!(RESTORE_TERM).write(original);
                 RESTORE_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
-                libc::signal(libc::SIGINT, restore_echo_and_exit as usize);
+                libc::signal(
+                    libc::SIGINT,
+                    restore_echo_and_exit as *const () as libc::sighandler_t,
+                );
             }
             Ok(Self { fd, original })
         }

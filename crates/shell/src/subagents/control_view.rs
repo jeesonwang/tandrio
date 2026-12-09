@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use protocol::ConversationItem;
+use protocol::{ConversationItem, ImageSpan};
 use tokio_util::sync::CancellationToken;
 use tools::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentPath,
-    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns, KillOutcome,
-    PathError, SubagentError, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
+    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns,
+    HostCancelOutcome, KillOutcome, PathError, SubagentError, SubagentUserSubmitOutcome,
+    TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
 };
 
 use super::AgentTreeManager;
@@ -140,6 +141,89 @@ impl AgentControl for AgentControlView {
         self.manager.cancel_agent(resolved.as_str()).await
     }
 
+    async fn cancel_subagent_turn(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<HostCancelOutcome, SubagentError> {
+        if !self.caller_path.is_root() {
+            return Err(SubagentError::InvalidArguments(
+                "host subagent action requires root control".into(),
+            ));
+        }
+        self.manager
+            .cancel_agent_turn(root_session_id, target_session_id, expected_turn_id)
+            .await
+    }
+
+    async fn submit_subagent_user_message(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        if !self.caller_path.is_root() {
+            return Err(SubagentError::InvalidArguments(
+                "host subagent action requires root control".into(),
+            ));
+        }
+        self.manager
+            .submit_user_message(
+                root_session_id,
+                target_session_id,
+                text,
+                image_spans,
+                expected_turn_id,
+            )
+            .await
+    }
+
+    async fn submit_subagent_user_skill(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        skill_name: &str,
+        args: String,
+        original_input: String,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        if !self.caller_path.is_root() {
+            return Err(SubagentError::InvalidArguments(
+                "host subagent action requires root control".into(),
+            ));
+        }
+        self.manager
+            .submit_user_skill(
+                root_session_id,
+                target_session_id,
+                skill_name,
+                &args,
+                &original_input,
+                expected_turn_id,
+            )
+            .await
+    }
+
+    async fn submit_subagent_skill_input(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        input: tools::SubagentSkillInput,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        if !self.caller_path.is_root() {
+            return Err(SubagentError::InvalidArguments(
+                "host subagent action requires root control".into(),
+            ));
+        }
+        self.manager
+            .submit_user_skill_input(root_session_id, target_session_id, input, expected_turn_id)
+            .await
+    }
+
     async fn list_agents(
         &self,
         path_prefix: Option<&str>,
@@ -179,6 +263,14 @@ impl AgentControl for AgentControlView {
     fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError> {
         let resolved = self.resolve_view_path(target_path)?;
         self.manager.read_transcript(resolved.as_str())
+    }
+
+    fn agent_cwd(&self, target_path: &str) -> Option<std::path::PathBuf> {
+        let resolved = self.resolve_view_path(target_path).ok()?;
+        if !resolved.matches_prefix(&self.caller_path) {
+            return None;
+        }
+        self.manager.agent_cwd(resolved.as_str())
     }
 
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {

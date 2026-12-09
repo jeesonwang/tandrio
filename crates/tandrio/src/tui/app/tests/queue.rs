@@ -1,6 +1,113 @@
 use super::*;
 
 #[test]
+fn draft_navigation_isolates_undo_and_redo_between_root_and_child() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_input("root draft");
+    v.input.insert_str(" root edit");
+    assert!(v.input.undo());
+    v.open_live_subagent("/root/child".into());
+    assert!(!v.input.redo());
+    assert!(!v.input.undo());
+
+    v.set_input("child draft");
+    v.input.insert_str(" child edit");
+    assert!(v.input.undo());
+    v.close_subagent_view();
+    assert_eq!(v.input.buffer(), "root draft");
+    while v.input.redo() {
+        assert!(!v.input.buffer().contains("child"));
+    }
+    while v.input.undo() {
+        assert!(!v.input.buffer().contains("child"));
+    }
+}
+
+#[test]
+fn draft_navigation_late_root_cancel_restores_rows_to_root() {
+    use crate::session_ui::{apply_restore_rows, RestoreCapture};
+
+    for edited_after_cancel in [false, true] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_input("root draft");
+        let capture = RestoreCapture {
+            s0: v.input_draft(),
+            editing_prompt_id: None,
+            edit_stash: None,
+        };
+        if edited_after_cancel {
+            v.set_input("new root draft");
+        }
+        v.open_live_subagent("/root/child".into());
+        v.set_input("child draft");
+        assert!(v.input.insert_image(protocol::ImageRef::path("child.png")));
+        let child = v.input_draft();
+
+        apply_restore_rows(
+            &mut v,
+            Some(capture),
+            &[shell::RestoredQueueItem {
+                prompt_id: "q".into(),
+                text: "queued".into(),
+                image_spans: Vec::new(),
+            }],
+        );
+        assert_eq!(v.input_draft(), child);
+        v.close_subagent_view();
+        let expected = if edited_after_cancel {
+            "new root draft\nqueued"
+        } else {
+            "queued\nroot draft"
+        };
+        assert_eq!(v.input.buffer(), expected);
+    }
+}
+
+#[test]
+fn draft_navigation_entering_child_aborts_root_queue_edit_with_drain() {
+    use crate::session_ui::TerminalEvents;
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_subagents(&[tools::AgentSnapshot {
+        root_session_id: "root".into(),
+        parent_session_id: "root".into(),
+        session_id: "child".into(),
+        canonical_path: "/root/child".into(),
+        task_name: "child".into(),
+        role_name: "default".into(),
+        status: tools::AgentStatus::Running,
+        resident: true,
+        resumable: true,
+        last_turn_id: None,
+        active_turn_id: None,
+        message: None,
+        result_truncated: false,
+        session_path: None,
+        reload_failure: None,
+        task_line: None,
+        activity_name: None,
+        activity_summary: None,
+        segment_started_at: None,
+    }]);
+    v.set_input("root stash");
+    open_row_for_edit(&mut v, queued_view("q", "queued"));
+    v.draw().unwrap();
+    assert!(
+        matches!(v.handle_terminal(key('e')), Some(InputEvent::QueueBeginEdit(id)) if id == "q")
+    );
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    let event = v.handle_terminal(key_enter());
+    assert_eq!(v.active_subagent_path(), Some("/root/child"));
+    assert!(matches!(
+        event,
+        Some(InputEvent::QueueAbortEdit { drain: true })
+    ));
+    assert!(v.input.is_empty());
+    v.close_subagent_view();
+    assert_eq!(v.input.buffer(), "root stash");
+}
+
+#[test]
 fn queue_actions_pause_when_resize_hides_all_messages() {
     for height in [6, 7, 8] {
         for action in [

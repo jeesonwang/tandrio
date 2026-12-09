@@ -96,14 +96,14 @@ use super::todo_list::{
 };
 use super::turn_status::TurnStatus;
 use super::{
-    compose_status_line, shorten_cwd, slash_argument_ghost, slash_ghost, slash_matches_with,
-    AnchorPoint, BranchCache, BranchSegment, EntryId, Focus, HeaderPresentation, InputBox,
-    LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle,
-    StatusLineInput, SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg, ToolStatus,
-    TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR, ACCENT_PRIMARY, ACCENT_SUCCESS,
-    BACKGROUND, BORDER, BORDER_FOCUS, BORDER_MUTED, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK,
-    DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, MUTED, RUNNING, SELECT_BG,
-    TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    compose_status_line, shorten_cwd, slash_argument_ghost_for_scope, slash_ghost,
+    slash_matches_for_scope, AnchorPoint, BranchCache, BranchSegment, EntryId, Focus,
+    HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
+    SkillSlashEntry, SpanRole, SpanStyle, StatusLineInput, SystemKind, TerminalColor, ToastKind,
+    ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR,
+    ACCENT_PRIMARY, ACCENT_SUCCESS, BACKGROUND, BORDER, BORDER_FOCUS, BORDER_MUTED, DIFF_DELETE,
+    DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, MUTED,
+    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 use super::{cue_palette, palette, queue_palette, theme_paint, todo_palette};
 #[cfg(test)]
@@ -134,6 +134,12 @@ enum TuiTerminal {
     Test(Terminal<TestBackend>, bool),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VersionedDraft {
+    pub(crate) generation: u64,
+    pub(crate) draft: ComposerDraft,
+}
+
 #[derive(Debug)]
 pub(crate) struct InputLayout {
     pub(crate) lines: Vec<Line<'static>>,
@@ -142,7 +148,7 @@ pub(crate) struct InputLayout {
 }
 
 pub(crate) struct Toast {
-    text: String,
+    pub(crate) text: String,
     until: Instant,
     remaining: Duration,
     visible: bool,
@@ -362,15 +368,21 @@ pub struct TuiView {
     /// Header already selected in scrollback on mouse-down. Release toggles
     /// that header only; a click that merely selects does not.
     header_toggle_arm: Option<InteractionTarget>,
-    /// Parent row or `/agents` asked to open this agent. The next frame consumes it.
+    /// Parent row or `/subagents` asked to open this agent. The next frame consumes it.
     subagent_open_request: Option<String>,
+    subagent_open_from_list: bool,
     subagent_mirrors: HashMap<String, Vec<SessionEvent>>,
     /// Agents this view has already observed as resident. A `resident: false`
     /// snapshot before that is the pre-commit row, not an unload.
     subagent_seen_resident: HashSet<String>,
     subagent_reloaded_needs_disk: HashSet<String>,
+    pub(crate) root_session_id: String,
     pub(crate) subagent_view_stack: Vec<subagent_transcript::SubagentTranscriptView>,
     subagent_reader: Option<Arc<dyn tools::AgentControl>>,
+    pub(crate) session_drafts: HashMap<String, VersionedDraft>,
+    active_draft_generation: u64,
+    subagent_cancelling: HashSet<String>,
+    subagent_cancelling_turns: HashMap<String, Option<String>>,
     modal_pointer_capture: bool,
     pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
     exit_warnings: Vec<String>,
@@ -533,11 +545,17 @@ impl TuiView {
             pointer_position: None,
             header_toggle_arm: None,
             subagent_open_request: None,
+            subagent_open_from_list: false,
             subagent_mirrors: HashMap::new(),
             subagent_seen_resident: HashSet::new(),
             subagent_reloaded_needs_disk: HashSet::new(),
+            root_session_id: String::new(),
             subagent_view_stack: Vec::new(),
             subagent_reader: None,
+            session_drafts: HashMap::new(),
+            active_draft_generation: 0,
+            subagent_cancelling: HashSet::new(),
+            subagent_cancelling_turns: HashMap::new(),
             modal_pointer_capture: false,
             active_spawned_foreground_bashes: BTreeSet::new(),
             exit_warnings: Vec::new(),
@@ -556,6 +574,9 @@ impl TuiView {
         session_id: &str,
         store: Option<Arc<chat::SessionImageStore>>,
     ) {
+        if !session_id.is_empty() {
+            self.root_session_id = session_id.to_string();
+        }
         if session_id != self.paste_session_id {
             self.paste_session_id = session_id.to_string();
             self.note_composer_replaced();
@@ -684,6 +705,7 @@ impl TuiView {
             || self.mcps_or_skills_open()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
+            || self.overlays.subagents.is_some()
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()

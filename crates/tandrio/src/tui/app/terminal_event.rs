@@ -20,7 +20,7 @@ impl TuiView {
             }
         }
         self.dirty = true;
-        match event {
+        let input = match event {
             Event::Key(key) if permission_overlay::copy_selection_if_requested(self, &key) => None,
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
                 if let Some(state) = self.permission.as_mut() {
@@ -31,6 +31,43 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
+                if self.permission.is_none()
+                    && self.overlays.delete.is_none()
+                    && self.overlays.rewind.is_none()
+                    && (self.overlays.agents.is_some()
+                        || (self.overlays.subagents.is_some() && !self.modal_is_open()))
+                {
+                    self.cancel_esc_arm();
+                    self.overlays.close(OverlayKind::Subagents);
+                    self.overlays.close(OverlayKind::Agents);
+                    self.sync_queue_card_slot();
+                    return None;
+                }
+                if !self.subagent_view_stack.is_empty() {
+                    self.cancel_esc_arm();
+                    let other_modal = self.modal_is_open()
+                        || self.overlays.delete.is_some()
+                        || self.overlays.rewind.is_some()
+                        || self.overlays.copy.is_some()
+                        || self.overlays.status.is_some()
+                        || self.overlays.model.is_some()
+                        || self.overlays.effort.is_some()
+                        || self.overlays.fork.is_some()
+                        || self.overlays.rename.is_some();
+                    if self.permission.is_none() && other_modal {
+                        self.close_modal();
+                        self.overlays.delete = None;
+                        self.overlays.rewind = None;
+                        self.overlays.copy = None;
+                        self.overlays.status = None;
+                        self.overlays.model = None;
+                        self.overlays.effort = None;
+                        self.overlays.fork = None;
+                        self.overlays.rename = None;
+                        return None;
+                    }
+                    return self.handle_subagent_ctrl_c();
+                }
                 let editing = self.editing_queue.take();
                 let editing_prompt_id = editing.as_ref().map(|session| session.prompt_id.clone());
                 let edit_stash = editing.and_then(|session| session.stash);
@@ -39,7 +76,7 @@ impl TuiView {
                 self.close_modal();
                 self.overlays.copy = None;
                 self.overlays.status = None;
-                self.overlays.agents = None;
+                self.overlays.subagents = None;
                 self.overlays.model = None;
                 self.overlays.effort = None;
                 self.overlays.fork = None;
@@ -55,6 +92,15 @@ impl TuiView {
                 if self.modal_overlay_open() {
                     return None;
                 }
+                if !self.subagent_view_stack.is_empty() {
+                    self.cancel_esc_arm();
+                    self.toast(
+                        "Only available in root session",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
+                    return None;
+                }
                 self.cancel_esc_arm();
                 Some(InputEvent::Eof)
             }
@@ -63,6 +109,18 @@ impl TuiView {
                     || self.overlays.delete.is_some()
                     || self.overlays.rewind.is_some()
                 {
+                    return None;
+                }
+                if !self.subagent_view_stack.is_empty() {
+                    if self.modal_overlay_open() {
+                        return None;
+                    }
+                    self.cancel_esc_arm();
+                    self.toast(
+                        "Only available in root session",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
                     return None;
                 }
                 self.cancel_esc_arm();
@@ -112,7 +170,8 @@ impl TuiView {
                     || self.overlays.help.is_some()
                     || self.overlays.settings.is_some()
                     || self.overlays.skills.is_some()
-                    || self.overlays.mcps.is_some() =>
+                    || self.overlays.mcps.is_some()
+                    || self.overlays.agents.is_some() =>
             {
                 let page_step = self.overlay_page_step();
                 let ctx = OverlayCtx {
@@ -121,6 +180,7 @@ impl TuiView {
                     page_step,
                     queued: &self.queued,
                     cwd: &self.cwd,
+                    subagents: &self.subagents,
                 };
                 self.overlays.push_query_chars(text.chars(), ctx);
                 None
@@ -138,7 +198,7 @@ impl TuiView {
                     || self.overlays.resume.is_some()
                     || self.overlays.copy.is_some()
                     || self.overlays.status.is_some()
-                    || self.overlays.agents.is_some()
+                    || self.overlays.subagents.is_some()
                     || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()
                     || self.overlays.fork.is_some()
@@ -151,7 +211,8 @@ impl TuiView {
                 self.cancel_esc_arm();
                 self.focus = Focus::Input;
                 let home = dirs::home_dir();
-                if let Some(paths) = image_paths_from_paste(&text, &self.cwd, home.as_deref()) {
+                let paste_cwd = self.active_composer_cwd();
+                if let Some(paths) = image_paths_from_paste(&text, &paste_cwd, home.as_deref()) {
                     for path in &paths {
                         let _ = self
                             .input
@@ -162,6 +223,7 @@ impl TuiView {
                 } else {
                     self.input.insert_str(&text);
                 }
+                self.sync_active_draft_version();
                 self.sync_mention_list();
                 self.sync_queue_card_slot();
                 None
@@ -169,11 +231,18 @@ impl TuiView {
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Key(key) => {
                 let out = self.dispatch_key(key);
+                self.sync_active_draft_version();
                 self.sync_mention_list();
                 self.sync_queue_card_slot();
                 out
             }
             _ => None,
+        };
+        if input.is_none() && self.subagent_open_request.is_some() {
+            // The next draw installs the child. Restore the root stash and release
+            // the actor's edit hold while this navigation can still emit an event.
+            return self.abort_queue_edit();
         }
+        input
     }
 }

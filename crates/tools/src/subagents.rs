@@ -16,6 +16,28 @@ use crate::tasks::{KillOutcome, ShutdownCleanupReport, TaskRecordSnapshot};
 use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 
 pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+pub const LIST_AGENTS_MAX_MESSAGE_BYTES: usize = 32 * 1024;
+pub const LIST_AGENTS_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+pub const LIST_AGENTS_TRUNCATION_PREFIX: &str = "[已截断，仅保留最后 32 KiB]";
+
+/// Bounds a single ended turn's last assistant message for `list_agents` to at most
+/// `LIST_AGENTS_MAX_MESSAGE_BYTES` (32 KiB) of UTF-8 bytes, keeping the trailing portion
+/// preceded by `LIST_AGENTS_TRUNCATION_PREFIX` when truncated.
+pub fn cap_list_agent_message_tail(text: &str) -> (String, bool) {
+    if text.len() <= LIST_AGENTS_MAX_MESSAGE_BYTES {
+        return (text.to_string(), false);
+    }
+    let max_tail =
+        LIST_AGENTS_MAX_MESSAGE_BYTES.saturating_sub(LIST_AGENTS_TRUNCATION_PREFIX.len());
+    let mut start = text.len().saturating_sub(max_tail);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut out = String::with_capacity(LIST_AGENTS_TRUNCATION_PREFIX.len() + (text.len() - start));
+    out.push_str(LIST_AGENTS_TRUNCATION_PREFIX);
+    out.push_str(&text[start..]);
+    (out, true)
+}
 
 impl AgentSnapshot {
     /// Actual in-memory clone footprint, including non-serialized live fields.
@@ -29,6 +51,7 @@ impl AgentSnapshot {
             + self.task_name.len()
             + self.role_name.len()
             + bytes(&self.last_turn_id)
+            + bytes(&self.active_turn_id)
             + bytes(&self.message)
             + bytes(&self.session_path)
             + bytes(&self.reload_failure)
@@ -56,6 +79,7 @@ impl AgentSnapshot {
             resident: self.resident,
             resumable: self.resumable,
             last_turn_id: self.last_turn_id.clone(),
+            active_turn_id: self.active_turn_id.clone(),
             message: self.message.clone(),
             result_truncated: self.result_truncated,
             session_path: self.session_path.clone(),
@@ -197,7 +221,7 @@ fn tool_error(err: SubagentError) -> ToolRunResult {
         SubagentError::ResultTooLarge(detail) => (
             "result_too_large",
             if detail.trim().is_empty() {
-                "Result exceeded 16 KiB; retry with a narrower path_prefix.".to_string()
+                "Result exceeded 64 KiB; retry with a narrower path_prefix.".to_string()
             } else {
                 detail.clone()
             },
@@ -431,6 +455,12 @@ pub struct AgentSendResult {
 pub struct AgentListRow {
     pub agent_name: String,
     pub agent_status: AgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +480,30 @@ pub struct AgentWaitResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostCancelOutcome {
+    Confirmed,
+    StaleOrIdle,
+    TimedOut,
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub struct SubagentSkillInput {
+    pub name: String,
+    pub args: String,
+    pub original_input: String,
+    pub image_spans: Vec<protocol::ImageSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubagentUserSubmitOutcome {
+    StartedTurn { turn_id: String },
+    SteeredTurn { turn_id: String },
+    ReloadedAndStarted { session_id: String, turn_id: String },
+    Rejected(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSnapshot {
     pub root_session_id: String,
     pub session_id: String,
@@ -461,6 +515,8 @@ pub struct AgentSnapshot {
     pub resident: bool,
     pub resumable: bool,
     pub last_turn_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub active_turn_id: Option<String>,
     pub message: Option<String>,
     pub result_truncated: bool,
     pub session_path: Option<String>,
@@ -538,6 +594,61 @@ pub trait AgentControl: Send + Sync {
         Err(SubagentError::Runtime("unsupported".into()))
     }
 
+    async fn cancel_subagent_turn(
+        &self,
+        _root_session_id: &str,
+        _target_session_id: &str,
+        _expected_turn_id: Option<&str>,
+    ) -> Result<HostCancelOutcome, SubagentError> {
+        Err(SubagentError::Runtime("unsupported".into()))
+    }
+
+    async fn submit_subagent_user_message(
+        &self,
+        _root_session_id: &str,
+        _target_session_id: &str,
+        _text: String,
+        _image_spans: Vec<protocol::ImageSpan>,
+        _expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        Err(SubagentError::Runtime("unsupported".into()))
+    }
+
+    async fn submit_subagent_user_skill(
+        &self,
+        _root_session_id: &str,
+        _target_session_id: &str,
+        _skill_name: &str,
+        _args: String,
+        _original_input: String,
+        _expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        Err(SubagentError::Runtime("unsupported".into()))
+    }
+
+    async fn submit_subagent_skill_input(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        input: SubagentSkillInput,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        if !input.image_spans.is_empty() {
+            return Ok(SubagentUserSubmitOutcome::Rejected(
+                "this host does not support skill images".into(),
+            ));
+        }
+        self.submit_subagent_user_skill(
+            root_session_id,
+            target_session_id,
+            &input.name,
+            input.args,
+            input.original_input,
+            expected_turn_id,
+        )
+        .await
+    }
+
     async fn list_agents(
         &self,
         path_prefix: Option<&str>,
@@ -561,6 +672,10 @@ pub trait AgentControl: Send + Sync {
     /// file, or a damaged line is an error. The error does not include the path
     /// or file bytes.
     fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError>;
+
+    fn agent_cwd(&self, _target_path: &str) -> Option<std::path::PathBuf> {
+        None
+    }
 
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError>;
 
@@ -1066,8 +1181,10 @@ impl Tool for ListAgentsTool {
     fn description(&self) -> &'static str {
         "List resident agents in this tree, optionally filtered by a path_prefix.\n\n\
          Usage notes:\n\
+         - Only currently resident agents are listed (unloaded or evicted agents are omitted until reloaded).\n\
+         - Prefer passing path_prefix to inspect only the target subtree and keep responses within the 64 KiB cap.\n\
          - path_prefix matches by full path segment (canonical or relative to caller).\n\
-         - Returns canonical agent_name and agent_status for each resident agent."
+         - For agents whose latest turn has ended (completed, errored, interrupted, or shutdown), rows include last_turn_id (a logical turn identifier, not a UI display ID) and, when assistant text was produced, last_message (tail-capped at 32 KiB) with truncated."
     }
 
     fn should_defer(&self) -> bool {
@@ -1088,11 +1205,11 @@ impl Tool for ListAgentsTool {
         }
         match self.control.list_agents(args.path_prefix.as_deref()).await {
             Ok(result) => match serde_json::to_string(&result) {
-                Ok(text) if text.len() <= MAX_DISPLAY_BYTES => {
+                Ok(text) if text.len() <= LIST_AGENTS_MAX_RESPONSE_BYTES => {
                     ToolRunResult::new(true, text, "list_agents")
                 }
                 Ok(_) => tool_error(SubagentError::ResultTooLarge(
-                    "Agent list exceeds 16 KiB; retry with a narrower path_prefix.".to_string(),
+                    "Agent list exceeds 64 KiB; retry with a narrower path_prefix.".to_string(),
                 )),
                 Err(_) => tool_error(SubagentError::Runtime(
                     "agent list result could not be encoded".to_string(),
@@ -1189,5 +1306,217 @@ fn success_bounded_wait(mut result: AgentWaitResult) -> ToolRunResult {
         Err(_) => tool_error(SubagentError::Runtime(
             "wait result could not be encoded".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockListControl {
+        rows: Vec<AgentListRow>,
+    }
+
+    #[async_trait]
+    impl AgentControl for MockListControl {
+        async fn spawn_agent(
+            &self,
+            _: &str,
+            _: String,
+            _: Option<&str>,
+            _: Option<ForkTurns>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<AgentSpawnResult, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn send_agent_message(
+            &self,
+            _: &str,
+            _: String,
+            _: AgentMessageMode,
+            _: Option<&str>,
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<AgentSendResult, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn interrupt_agent(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: &CancellationToken,
+        ) -> Result<AgentInterruptResult, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn list_agents(&self, _: Option<&str>) -> Result<AgentListResult, SubagentError> {
+            Ok(AgentListResult {
+                agents: self.rows.clone(),
+            })
+        }
+
+        async fn wait_agent(
+            &self,
+            _: u64,
+            _: &CancellationToken,
+        ) -> Result<AgentWaitResult, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn terminate_agent(&self, _: &str) -> Result<TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("unused".into()))
+        }
+
+        async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, SubagentError> {
+            Ok(Vec::new())
+        }
+
+        fn has_open_agents(&self) -> bool {
+            false
+        }
+
+        fn read_transcript(&self, _: &str) -> Result<Vec<ConversationItem>, SubagentError> {
+            Err(SubagentError::NotFound)
+        }
+
+        async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
+            Ok(Vec::new())
+        }
+
+        async fn read_tree_task_log_page(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: u64,
+            _: usize,
+        ) -> Result<TaskLogPage, SubagentError> {
+            Err(SubagentError::NotFound)
+        }
+
+        async fn kill_tree_task(
+            &self,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<KillOutcome, SubagentError> {
+            Ok(KillOutcome::NotFound)
+        }
+    }
+
+    #[test]
+    fn cap_list_agent_message_tail_preserves_utf8_tail_and_prefix() {
+        let exact_ascii = "a".repeat(32 * 1024);
+        let (msg, truncated) = cap_list_agent_message_tail(&exact_ascii);
+        assert!(!truncated);
+        assert_eq!(msg.len(), 32_768);
+        assert_eq!(msg, exact_ascii);
+
+        let over_ascii = format!("HEAD_{}_{}_TAIL", "a".repeat(32 * 1024), "b".repeat(128));
+        let (msg, truncated) = cap_list_agent_message_tail(&over_ascii);
+        assert!(truncated);
+        assert!(msg.len() <= 32_768);
+        assert_eq!(msg.len(), 32_768);
+        assert!(msg.starts_with("[已截断，仅保留最后 32 KiB]"));
+        assert!(msg.ends_with("_TAIL"));
+        assert!(!msg.contains("HEAD_"));
+
+        for pad in 0..4 {
+            let text = format!(
+                "{}HEAD_{}_TAIL_结尾🦀",
+                "x".repeat(pad),
+                "🦀中".repeat(6_000)
+            );
+            assert!(text.len() > 32_768);
+            let (msg, truncated) = cap_list_agent_message_tail(&text);
+            assert!(truncated);
+            assert!(msg.len() <= 32_768, "pad={pad} len={}", msg.len());
+            let tail = msg
+                .strip_prefix("[已截断，仅保留最后 32 KiB]")
+                .expect("truncation prefix");
+            assert!(text.ends_with(tail), "tail mismatch for pad={pad}");
+            assert!(msg.ends_with("_TAIL_结尾🦀"));
+            assert!(!msg.contains("HEAD_"));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_agents_enforces_64kib_response_cap_with_result_too_large() {
+        let ctx = ToolContext::new(std::path::PathBuf::from("."), CancellationToken::new());
+
+        // > 16 KiB and <= 64 KiB must succeed cleanly under the 64 KiB response cap.
+        let within_cap_rows = vec![
+            AgentListRow {
+                agent_name: "/root/a".into(),
+                agent_status: AgentStatus::Completed,
+                last_turn_id: Some("turn-a".into()),
+                last_message: Some("a".repeat(20 * 1024)),
+                truncated: Some(false),
+            },
+            AgentListRow {
+                agent_name: "/root/b".into(),
+                agent_status: AgentStatus::Completed,
+                last_turn_id: Some("turn-b".into()),
+                last_message: Some("b".repeat(20 * 1024)),
+                truncated: Some(false),
+            },
+        ];
+        let tool_ok = ListAgentsTool::new(Arc::new(MockListControl {
+            rows: within_cap_rows,
+        }));
+        let res_ok = tool_ok
+            .run(&ctx, ListAgentsArgs { path_prefix: None })
+            .await;
+        assert!(res_ok.ok, "{}", res_ok.prompt_text);
+        assert!(res_ok.prompt_text.len() > MAX_DISPLAY_BYTES);
+        assert!(res_ok.prompt_text.len() <= 64 * 1024);
+
+        // > 64 KiB must fail with result_too_large and narrower path_prefix hint.
+        let over_cap_rows = vec![
+            AgentListRow {
+                agent_name: "/root/a".into(),
+                agent_status: AgentStatus::Completed,
+                last_turn_id: Some("turn-a".into()),
+                last_message: Some("a".repeat(25 * 1024)),
+                truncated: Some(false),
+            },
+            AgentListRow {
+                agent_name: "/root/b".into(),
+                agent_status: AgentStatus::Completed,
+                last_turn_id: Some("turn-b".into()),
+                last_message: Some("b".repeat(25 * 1024)),
+                truncated: Some(false),
+            },
+            AgentListRow {
+                agent_name: "/root/c".into(),
+                agent_status: AgentStatus::Completed,
+                last_turn_id: Some("turn-c".into()),
+                last_message: Some("c".repeat(25 * 1024)),
+                truncated: Some(false),
+            },
+        ];
+        let tool_big = ListAgentsTool::new(Arc::new(MockListControl {
+            rows: over_cap_rows,
+        }));
+        let res_big = tool_big
+            .run(&ctx, ListAgentsArgs { path_prefix: None })
+            .await;
+        assert!(!res_big.ok);
+        assert_eq!(res_big.summary, "result_too_large");
+        let err_json: serde_json::Value =
+            serde_json::from_str(&res_big.prompt_text).expect("valid error json");
+        assert_eq!(err_json["error"], "result_too_large");
+        let msg = err_json["message"].as_str().expect("error message");
+        assert!(msg.contains("path_prefix"), "{msg}");
+        assert!(msg.contains("64 KiB"), "{msg}");
     }
 }

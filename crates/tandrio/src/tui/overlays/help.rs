@@ -591,6 +591,7 @@ mod tests {
             page_step: 10,
             queued: &[],
             cwd: Path::new("."),
+            subagents: &[],
         }
     }
 

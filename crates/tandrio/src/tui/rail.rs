@@ -505,6 +505,7 @@ mod tests {
             resident: true,
             resumable: false,
             last_turn_id: None,
+            active_turn_id: None,
             message: None,
             result_truncated: false,
             session_path: None,

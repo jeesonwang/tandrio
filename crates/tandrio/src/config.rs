@@ -133,7 +133,7 @@ impl PartialEq for AppConfig {
             && self.task_log_session_limit_mib == other.task_log_session_limit_mib
             && self.max_resident_subagents == other.max_resident_subagents
             && self.wait_bounds == other.wait_bounds
-            && self.role_catalog.roles() == other.role_catalog.roles()
+            && self.role_catalog == other.role_catalog
             && self.tools == other.tools
             && route_snapshots_eq(self.small_model.as_ref(), other.small_model.as_ref())
             && self.subagent_origins == other.subagent_origins
@@ -3532,7 +3532,7 @@ fn parse_subagents_config(
             output,
         };
         role_catalog
-            .register(role)
+            .upsert_custom(role)
             .map_err(ConfigError::BadSubagentConfig)?;
     }
     Ok((max_resident_subagents, wait_bounds, role_catalog))

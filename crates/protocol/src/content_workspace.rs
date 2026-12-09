@@ -54,6 +54,16 @@ impl ContentWorkspace {
         self.recycle(guard);
     }
 
+    /// Return pre-supplied capacity that was not committed back to the ledger.
+    pub fn reclaim_unused(&self, items: usize, bytes: usize) {
+        let mut available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        let take_items = items.min(available.items());
+        let take_bytes = bytes.min(available.bytes());
+        if let Ok(guard) = available.split(take_items, take_bytes) {
+            drop(guard);
+        }
+    }
+
     /// A producer may extend its exact workspace before enqueue, never by
     /// borrowing from another token. Failure leaves the existing owner intact.
     pub fn ensure_available(&self, bytes: usize) -> Result<(), BudgetExceeded> {

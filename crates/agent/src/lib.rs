@@ -26,10 +26,11 @@ pub use prompt::{
 pub use roles::{
     sanitize_role_description, schema_decimal, validate_role_model, validate_role_name,
     validate_role_output_json, AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog,
-    RoleOutputSchema, MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
+    RoleOutputSchema, RoleSource, RoleSourceKind, MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
 };
 pub use roles_md::{
-    discover_agent_role_dirs, discover_custom_roles_local, discover_custom_roles_with,
-    discover_roles_with_precedence, normalize_role_model, normalize_role_tool_name,
-    parse_agent_role_markdown, RoleDiscoveryOutcome, KNOWN_BUILTIN_TOOL_NAMES, MAX_ROLE_FILE_BYTES,
+    discover_agent_role_dirs, discover_agent_role_dirs_tagged, discover_custom_roles_local,
+    discover_custom_roles_with, discover_roles_with_precedence, format_role_source_location,
+    normalize_role_model, normalize_role_tool_name, parse_agent_role_markdown,
+    RoleDiscoveryOutcome, KNOWN_BUILTIN_TOOL_NAMES, MAX_ROLE_FILE_BYTES,
 };

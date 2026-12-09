@@ -12,6 +12,7 @@ impl TuiView {
             && self.overlays.skills.is_none()
             && self.overlays.copy.is_none()
             && self.overlays.status.is_none()
+            && self.overlays.subagents.is_none()
             && self.overlays.agents.is_none()
             && self.overlays.model.is_none()
             && self.overlays.effort.is_none()
@@ -30,10 +31,11 @@ impl TuiView {
         if let Some(stub) = &self.mention_list_stub {
             return stub.clone();
         }
-        if self.cwd.as_os_str().is_empty() {
+        let cwd = self.active_composer_cwd();
+        if cwd.as_os_str().is_empty() {
             return (Vec::new(), false);
         }
-        list_mention_files(&self.cwd)
+        list_mention_files(&cwd)
     }
 
     pub(super) fn sync_mention_list(&mut self) {
