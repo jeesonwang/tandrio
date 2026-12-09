@@ -215,3 +215,65 @@ fn git_root_finds_dot_git_and_build_gitignore_reads_file() {
         .matched_path_or_any_parents(Path::new("build/out"), false)
         .is_ignore());
 }
+
+#[test]
+fn shared_startup_helpers_order_candidates_and_include_overflow_in_initial_paths() {
+    use tools::{ancestor_dirs, startup_candidate_paths, FormattedStartupAgentsMd};
+
+    let repo = Path::new("/repo");
+    let cwd = repo.join("pkg");
+    let user = Path::new("/user");
+    assert_eq!(ancestor_dirs(&cwd, repo, 1), [cwd.clone()]);
+    assert!(ancestor_dirs(&cwd, repo, 0).is_empty());
+    assert!(ancestor_dirs(&cwd, user, usize::MAX).is_empty());
+    let mut dirs = ancestor_dirs(&cwd, repo, usize::MAX);
+    assert_eq!(dirs, [cwd.clone(), repo.to_path_buf()]);
+    dirs.reverse();
+    let candidates = startup_candidate_paths(Some(user), &dirs);
+    assert_eq!(
+        candidates,
+        [
+            user.join("AGENTS.md"),
+            repo.join("AGENTS.md"),
+            cwd.join("AGENTS.md"),
+        ]
+    );
+    assert_eq!(startup_candidate_paths(None, &dirs), candidates[1..]);
+
+    let formatted = FormattedStartupAgentsMd {
+        inlined_paths: candidates[..1].to_vec(),
+        overflow_paths: candidates[1..].to_vec(),
+        ..Default::default()
+    };
+    assert_eq!(formatted.initial_paths(), candidates);
+}
+
+#[test]
+fn runtime_discovery_keeps_the_ten_directories_closest_to_the_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut dir = root.clone();
+    let mut dirs = Vec::new();
+    for depth in 0..12 {
+        dir.push(format!("depth-{depth}"));
+        write(&dir.join("AGENTS.md"), "instructions");
+        dirs.push(dir.clone());
+    }
+    let expected_dirs = &dirs[2..];
+    let expected_paths: Vec<_> = expected_dirs
+        .iter()
+        .map(|dir| dir.join("AGENTS.md"))
+        .collect();
+
+    let mut local = AgentsMdTracker::new();
+    local.seed(vec![], Some(root.clone()), vec![], None);
+    assert_eq!(local.check_path(&dir.join("file.rs")), expected_paths);
+
+    let mut logical = AgentsMdTracker::new();
+    logical.set_remote_paths(true);
+    logical.seed(vec![], Some(root.clone()), vec![], None);
+    assert_eq!(
+        logical.pending_unchecked_logical_dirs(&dir, &[root]),
+        expected_dirs
+    );
+}

@@ -37,11 +37,11 @@ pub use terminal_presentation::{
 
 pub use agent_path::{AgentPath, PathError};
 pub use agents_md::{
-    build_gitignore, escape_agents_md_body, format_agents_md_discovery_reminder,
+    ancestor_dirs, build_gitignore, escape_agents_md_body, format_agents_md_discovery_reminder,
     format_startup_agents_md, format_startup_agents_md_with_mode, git_root, is_ignored,
     parse_agents_md_compaction_manifest, parse_agents_md_discovery_reminder,
-    parse_agents_md_reminder_paths, startup_dir_chain, unescape_xml_attr, AgentsMdTracker,
-    FormattedStartupAgentsMd, ParsedAgentsMdReminder, AGENTS_MD_DISCOVERY_PREFIX,
+    parse_agents_md_reminder_paths, startup_candidate_paths, startup_dir_chain, unescape_xml_attr,
+    AgentsMdTracker, FormattedStartupAgentsMd, ParsedAgentsMdReminder, AGENTS_MD_DISCOVERY_PREFIX,
     AGENTS_MD_FILENAME, AGENTS_MD_MANIFEST_BEGIN, AGENTS_MD_MANIFEST_END,
     DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES, MAX_COMPACTION_AGENTS_MD_INLINE_BYTES,
     MAX_COMPACTION_AGENTS_MD_MANIFEST_BYTES, MAX_COMPACTION_AGENTS_MD_PATHS,

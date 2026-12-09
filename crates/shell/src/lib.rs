@@ -1,3 +1,4 @@
+mod agents_md;
 pub mod aux_model;
 mod discovery_backend;
 mod extensions;

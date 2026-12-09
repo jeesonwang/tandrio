@@ -25,6 +25,17 @@ pub struct FormattedStartupAgentsMd {
     pub overflow_paths: Vec<PathBuf>,
 }
 
+impl FormattedStartupAgentsMd {
+    /// Paths already reported at startup, including path-only overflow entries.
+    pub fn initial_paths(&self) -> Vec<PathBuf> {
+        self.inlined_paths
+            .iter()
+            .chain(&self.overflow_paths)
+            .cloned()
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedAgentsMdReminder {
     StructuredManifest(Vec<String>),
@@ -187,29 +198,33 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Walk from `start` toward `root`, including both when the limit permits.
+/// Inputs use the caller's path semantics. A start outside the root yields no directories.
+pub fn ancestor_dirs(start: &Path, root: &Path, max_dirs: usize) -> Vec<PathBuf> {
+    start
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .take(max_dirs)
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Build `AGENTS.md` candidate paths with the user directory first, when supplied.
+pub fn startup_candidate_paths(user_dir: Option<&Path>, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    user_dir
+        .into_iter()
+        .chain(dirs.iter().map(PathBuf::as_path))
+        .map(|dir| dir.join(AGENTS_MD_FILENAME))
+        .collect()
+}
+
 /// Directories from git root down to cwd (inclusive). Without a git root,
 /// only cwd.
 pub fn startup_dir_chain(cwd: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
-    match git_root(cwd) {
-        Some(root) => {
-            let mut dirs = Vec::new();
-            let mut cur = cwd.to_path_buf();
-            loop {
-                let at_root = cur == root;
-                dirs.push(cur.clone());
-                if at_root {
-                    break;
-                }
-                match cur.parent() {
-                    Some(parent) => cur = parent.to_path_buf(),
-                    None => break,
-                }
-            }
-            dirs.reverse();
-            (Some(root), dirs)
-        }
-        None => (None, vec![cwd.to_path_buf()]),
-    }
+    let root = git_root(cwd);
+    let mut dirs = ancestor_dirs(cwd, root.as_deref().unwrap_or(cwd), usize::MAX);
+    dirs.reverse();
+    (root, dirs)
 }
 
 pub fn build_gitignore(repo_root: &Path) -> Option<Gitignore> {
@@ -454,37 +469,18 @@ impl AgentsMdTracker {
             return Vec::new();
         };
         let start = protocol::workspace::normalize_lexically(start_dir);
-        if !start.starts_with(git_root)
-            || !allowed_roots
-                .iter()
-                .any(|root| start.starts_with(protocol::workspace::normalize_lexically(root)))
-        {
-            return Vec::new();
-        }
+        let allowed_roots: Vec<_> = allowed_roots
+            .iter()
+            .map(|root| protocol::workspace::normalize_lexically(root))
+            .collect();
         let mut pending = Vec::new();
-        let mut current = Some(start.as_path());
-        let mut depth = 0usize;
-        while let Some(dir) = current {
-            if !dir.starts_with(git_root)
-                || !allowed_roots
-                    .iter()
-                    .any(|root| dir.starts_with(protocol::workspace::normalize_lexically(root)))
-            {
-                break;
+        for dir in ancestor_dirs(&start, git_root, MAX_WALK_DEPTH)
+            .into_iter()
+            .take_while(|dir| allowed_roots.iter().any(|root| dir.starts_with(root)))
+        {
+            if !self.checked_dirs.contains(&dir) && self.in_flight_dirs.insert(dir.clone()) {
+                pending.push(dir);
             }
-            if depth >= MAX_WALK_DEPTH {
-                break;
-            }
-            depth += 1;
-            let dir_buf = dir.to_path_buf();
-            if !self.checked_dirs.contains(&dir_buf) && !self.in_flight_dirs.contains(&dir_buf) {
-                self.in_flight_dirs.insert(dir_buf.clone());
-                pending.push(dir_buf);
-            }
-            if dir == git_root.as_path() {
-                break;
-            }
-            current = dir.parent();
         }
         pending.reverse();
         pending
@@ -526,9 +522,8 @@ impl AgentsMdTracker {
         if self.remote_paths {
             return vec![];
         }
-        let git_root = match &self.git_root {
-            Some(root) => root.clone(),
-            None => return vec![],
+        let Some(git_root) = &self.git_root else {
+            return vec![];
         };
 
         let is_dir = target_path.is_dir();
@@ -541,43 +536,22 @@ impl AgentsMdTracker {
             }
         };
         let start_dir = normalize_path(raw_start_dir);
-        if !start_dir.starts_with(&git_root) {
-            return vec![];
-        }
-
         let mut discoveries = Vec::new();
-        let mut current = Some(start_dir.as_path());
-        let mut depth = 0;
-        while let Some(dir) = current {
-            if !dir.starts_with(&git_root) {
-                break;
+        for dir in ancestor_dirs(&start_dir, git_root, MAX_WALK_DEPTH) {
+            if !self.checked_dirs.insert(dir.clone()) {
+                continue;
             }
-            if depth >= MAX_WALK_DEPTH {
-                break;
-            }
-            depth += 1;
-
-            let dir_buf = dir.to_path_buf();
-            if !self.checked_dirs.contains(&dir_buf) {
-                self.checked_dirs.insert(dir_buf);
-
-                let agents_path = dir.join(AGENTS_MD_FILENAME);
-                if agents_path.is_file() {
-                    let canonical = normalize_path(agents_path);
-                    if !self.is_ignored(&canonical)
-                        && !self.initial_discovery.contains(&canonical)
-                        && !self.reminded.contains(&canonical)
-                    {
-                        discoveries.push(canonical.clone());
-                        self.reminded.insert(canonical);
-                    }
+            let agents_path = dir.join(AGENTS_MD_FILENAME);
+            if agents_path.is_file() {
+                let canonical = normalize_path(agents_path);
+                if !self.is_ignored(&canonical)
+                    && !self.initial_discovery.contains(&canonical)
+                    && !self.reminded.contains(&canonical)
+                {
+                    discoveries.push(canonical.clone());
+                    self.reminded.insert(canonical);
                 }
             }
-
-            if dir == git_root.as_path() {
-                break;
-            }
-            current = dir.parent();
         }
 
         discoveries.reverse();

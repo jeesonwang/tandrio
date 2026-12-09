@@ -21,8 +21,8 @@ use sampler::{estimate_request_token_budget, SamplingPermit};
 use tokio_util::sync::CancellationToken;
 use tools::{
     is_ignored, parse_agents_md_compaction_manifest, parse_agents_md_reminder_paths,
-    ParsedAgentsMdReminder, TaskRecordSnapshot, AGENTS_MD_FILENAME, AGENTS_MD_MANIFEST_BEGIN,
-    AGENTS_MD_MANIFEST_END, MAX_COMPACTION_AGENTS_MD_INLINE_BYTES,
+    startup_candidate_paths, ParsedAgentsMdReminder, TaskRecordSnapshot, AGENTS_MD_FILENAME,
+    AGENTS_MD_MANIFEST_BEGIN, AGENTS_MD_MANIFEST_END, MAX_COMPACTION_AGENTS_MD_INLINE_BYTES,
     MAX_COMPACTION_AGENTS_MD_MANIFEST_BYTES, MAX_COMPACTION_AGENTS_MD_PATHS,
 };
 
@@ -1869,24 +1869,14 @@ fn fit_agents_md_compaction_reminder(
 }
 
 fn startup_agents_md_paths(cwd: &Path, explicit_user_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
     let user_dir = explicit_user_dir
         .map(Path::to_path_buf)
         .or_else(agent::tandrio_user_dir);
-    if let Some(dir) = user_dir {
-        let path = dir.join(AGENTS_MD_FILENAME);
-        if path.is_file() {
-            paths.push(path);
-        }
-    }
     let (_git_root, dirs) = tools::startup_dir_chain(cwd);
-    for dir in dirs {
-        let path = dir.join(AGENTS_MD_FILENAME);
-        if path.is_file() {
-            paths.push(path);
-        }
-    }
-    paths
+    startup_candidate_paths(user_dir.as_deref(), &dirs)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 async fn runtime_compaction_reminder(ctx: &TurnCtx) -> Option<String> {

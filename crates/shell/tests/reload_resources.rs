@@ -436,6 +436,58 @@ impl FileBackend for MockDiscovery {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_candidates_keep_local_scope_with_and_without_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let user = root.join("user");
+    let repo = root.join("repo");
+    let cwd = repo.join("pkg");
+    write(&user.join("AGENTS.md"), "LOCAL-USER-RULE");
+    write(&repo.join("AGENTS.md"), "LOCAL-REPO-RULE");
+    write(&cwd.join("AGENTS.md"), "LOCAL-CWD-RULE");
+    write(&root.join("AGENTS.md"), "LOCAL-OUTSIDE-RULE");
+
+    for with_git in [false, true] {
+        if with_git {
+            fs::create_dir(repo.join(".git")).unwrap();
+        }
+        let (sampler, _) = scripted_handle(vec![]);
+        let handle = AgentHost::new_session(
+            cwd.clone(),
+            sampler_config(),
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            test_wiring(&root)
+                .with_skill_roots(Some(user.clone()), Some(root.clone()), None)
+                .with_sampler_override(sampler),
+        )
+        .await
+        .unwrap();
+        let text = system_text(&handle).await;
+        let user_at = text.find("LOCAL-USER-RULE").unwrap();
+        let cwd_at = text.find("LOCAL-CWD-RULE").unwrap();
+        assert!(user_at < cwd_at, "{text}");
+        let repo_at = text.find("LOCAL-REPO-RULE");
+        let mut expected =
+            std::collections::HashSet::from([user.join("AGENTS.md"), cwd.join("AGENTS.md")]);
+        if with_git {
+            assert!(
+                repo_at.is_some_and(|at| user_at < at && at < cwd_at),
+                "{text}"
+            );
+            expected.insert(repo.join("AGENTS.md"));
+        } else {
+            assert!(repo_at.is_none(), "{text}");
+        }
+        assert!(!text.contains("LOCAL-OUTSIDE-RULE"), "{text}");
+        let bridge = handle.tool_bridge().unwrap();
+        assert_eq!(bridge.initial_agents_md_paths(), Some(expected));
+        assert_eq!(bridge.agents_md_git_root(), with_git.then(|| repo.clone()));
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reload_agents_md_noop_when_unchanged_and_updates_system_on_edit() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();

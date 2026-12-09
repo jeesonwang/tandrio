@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::agents_md::{scan_local_startup, ScanMode, StartupAgentsSnapshot};
 use crate::extensions::ExtensionRuntime;
 use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
@@ -705,53 +706,6 @@ pub(crate) fn environment_shell_for_bridge(
     }
 }
 
-fn local_dir_chain_from_root(cwd: &Path, root: &Path) -> Vec<PathBuf> {
-    if !cwd.starts_with(root) {
-        return vec![cwd.to_path_buf()];
-    }
-    let mut dirs = Vec::new();
-    let mut cur = cwd.to_path_buf();
-    loop {
-        let at_root = cur == root;
-        dirs.push(cur.clone());
-        if at_root {
-            break;
-        }
-        match cur.parent() {
-            Some(parent) => cur = parent.to_path_buf(),
-            None => break,
-        }
-    }
-    dirs.reverse();
-    dirs
-}
-
-fn collect_local_startup_agents_for_chain(
-    cwd: &Path,
-    user_dir: Option<&Path>,
-    session_home: Option<&Path>,
-    chain: &[PathBuf],
-) -> tools::FormattedStartupAgentsMd {
-    let mut entries = Vec::new();
-    let mut push_if_readable = |path: PathBuf| {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            entries.push((path, content));
-        }
-    };
-    if let Some(dir) = user_dir {
-        push_if_readable(dir.join(tools::AGENTS_MD_FILENAME));
-    }
-    for dir in chain {
-        push_if_readable(dir.join(tools::AGENTS_MD_FILENAME));
-    }
-    tools::format_startup_agents_md(
-        cwd,
-        session_home,
-        &entries,
-        tools::DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
-    )
-}
-
 pub(crate) fn prepare_startup_agents_on_bridge(
     bridge: &ToolBridge,
     init: StartupAgentsInit<'_>,
@@ -781,41 +735,21 @@ pub(crate) fn prepare_startup_agents_on_bridge(
     } else if init.remote_workspace {
         (Some(String::new()), resolve_non_scan_git_root(None))
     } else {
-        let (formatted, git_root, chain) = match explicit_git_root {
-            Some(None) => {
-                let chain = vec![init.cwd.to_path_buf()];
-                let formatted = collect_local_startup_agents_for_chain(
-                    init.cwd,
-                    init.user_dir,
-                    init.session_home,
-                    &chain,
-                );
-                (formatted, None, chain)
-            }
-            Some(Some(explicit_root)) => {
-                let chain = local_dir_chain_from_root(init.cwd, &explicit_root);
-                let formatted = collect_local_startup_agents_for_chain(
-                    init.cwd,
-                    init.user_dir,
-                    init.session_home,
-                    &chain,
-                );
-                (formatted, Some(explicit_root), chain)
-            }
-            None => {
-                let formatted = agent::collect_startup_agents_md_with_roots(
-                    init.cwd,
-                    init.user_dir,
-                    init.session_home,
-                );
-                let (git_root, chain) = tools::startup_dir_chain(init.cwd);
-                (formatted, git_root, chain)
-            }
-        };
-        let mut initial_paths = formatted.inlined_paths;
-        initial_paths.extend(formatted.overflow_paths);
+        let git_root = explicit_git_root.unwrap_or_else(|| tools::git_root(init.cwd));
+        let StartupAgentsSnapshot {
+            formatted,
+            git_root,
+            dirs,
+        } = scan_local_startup(
+            init.cwd,
+            init.user_dir,
+            init.session_home,
+            git_root,
+            ScanMode::BestEffort,
+        )
+        .expect("best-effort AGENTS.md scan skips per-file read errors");
         let gitignore = git_root.as_deref().and_then(tools::build_gitignore);
-        bridge.seed_agents_md(initial_paths, git_root.clone(), chain, gitignore);
+        bridge.seed_agents_md(formatted.initial_paths(), git_root.clone(), dirs, gitignore);
         (Some(formatted.rendered), git_root)
     };
 
@@ -1832,15 +1766,10 @@ pub(crate) async fn build_child_bridge_overrides(
             CancellationToken::new(),
         )
         .await;
-        let mut initial_paths = remote.inlined_paths;
-        initial_paths.extend(remote.overflow_paths);
+        let initial_paths = remote.formatted.initial_paths();
         (
-            Some(remote.rendered),
-            Some((
-                initial_paths,
-                config.discovery_roots.git_root.clone(),
-                remote.allowed_dirs,
-            )),
+            Some(remote.formatted.rendered),
+            Some((initial_paths, remote.git_root, remote.dirs)),
         )
     } else {
         (None, None)
@@ -2263,24 +2192,27 @@ impl AgentHost {
         }
         let explicit_config_roles = extract_explicit_custom_roles(&wiring.subagents.role_catalog);
         let agents = prepare_agents(&wiring, &workspace).await;
-        let role_notices = prepare_roles(
-            &mut wiring,
-            &workspace,
-            agents.as_ref().and_then(|(_, root)| root.as_deref()),
-        )
-        .await;
+        let agents_git_root = agents
+            .as_ref()
+            .and_then(|snapshot| snapshot.git_root.clone());
+        let role_notices = prepare_roles(&mut wiring, &workspace, agents_git_root.as_deref()).await;
+        let (agents_text, agent_paths) = agents
+            .map(|snapshot| {
+                let paths = snapshot.formatted.initial_paths();
+                (
+                    snapshot.formatted.rendered,
+                    (paths, snapshot.git_root, snapshot.dirs),
+                )
+            })
+            .unzip();
         let built = build_prompt_and_bridge(
             cwd.clone(),
             wiring.prompt_profile(),
             &wiring,
             slot.clone(),
             Some(AgentBuildExtras {
-                agents_text: agents.as_ref().map(|(remote, _)| remote.rendered.clone()),
-                agent_paths: agents.as_ref().map(|(remote, git_root)| {
-                    let mut paths = remote.inlined_paths.clone();
-                    paths.extend(remote.overflow_paths.clone());
-                    (paths, git_root.clone(), remote.allowed_dirs.clone())
-                }),
+                agents_text,
+                agent_paths,
                 remote_workspace,
             }),
         );
@@ -2417,7 +2349,7 @@ impl AgentHost {
                     prepared.handle.extensions().discovery_roots(),
                     &workspace,
                 );
-                roots.git_root = agents.as_ref().and_then(|(_, root)| root.clone());
+                roots.git_root = agents_git_root;
                 let config = prepared.handle.extensions().skills_config();
                 let catalog = crate::discovery_backend::discover_authorized(
                     Arc::clone(&backends.discovery_files),
@@ -2649,10 +2581,7 @@ fn install_native(
 async fn prepare_agents(
     wiring: &SessionWiring,
     workspace: &WorkspaceIdentity,
-) -> Option<(
-    crate::discovery_backend::RemoteStartupAgentsMd,
-    Option<PathBuf>,
-)> {
+) -> Option<StartupAgentsSnapshot> {
     let backends = wiring.workspace_config.backends.as_ref()?;
     if !crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref()) {
         return None;
@@ -2668,21 +2597,22 @@ async fn prepare_agents(
     let roots = crate::discovery_backend::filter_remote_discovery_roots(
         DiscoveryRoots {
             cwd,
-            git_root: git_root.clone(),
+            git_root,
             user_dir: wiring.extensions.skill_user_dir.clone(),
             home: wiring.extensions.skill_home.clone(),
             config_dir: wiring.extensions.skill_config_dir.clone(),
         },
         workspace,
     );
-    let remote = crate::discovery_backend::read_agents_markdown(
-        Arc::clone(&backends.discovery_files),
-        workspace,
-        &roots,
-        CancellationToken::new(),
+    Some(
+        crate::discovery_backend::read_agents_markdown(
+            Arc::clone(&backends.discovery_files),
+            workspace,
+            &roots,
+            CancellationToken::new(),
+        )
+        .await,
     )
-    .await;
-    Some((remote, git_root))
 }
 
 async fn prepare_roles(

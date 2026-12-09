@@ -13,6 +13,8 @@ use tools::{
     ReadGuardPhase, TextSnapshot, WorkspaceIdentity, AGENTS_MD_FILENAME,
 };
 
+use crate::agents_md::{ScanMode, StartupAgentsSnapshot};
+
 /// Adapts an already configured file authority. Skills never see the tools crate.
 pub struct BackendDiscoverySource {
     files: Arc<dyn FileBackend>,
@@ -272,14 +274,6 @@ pub async fn workspace_git_root(
 
 pub const MAX_REMOTE_AGENTS_MD_FILE_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct RemoteStartupAgentsMd {
-    pub rendered: String,
-    pub inlined_paths: Vec<PathBuf>,
-    pub overflow_paths: Vec<PathBuf>,
-    pub allowed_dirs: Vec<PathBuf>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteAgentProbe {
     Present(PathBuf),
@@ -301,55 +295,37 @@ pub enum RemoteAgentContent {
 /// Eligible files are inside workspace roots or an already authorized user dir.
 /// Local parent directories are not joined onto remote paths. A resolved path
 /// outside those roots is not copied into the prompt.
-pub async fn read_agents_markdown(
+pub(crate) async fn read_agents_markdown(
     files: Arc<dyn FileBackend>,
     workspace: &WorkspaceIdentity,
     roots: &DiscoveryRoots,
     cancel: CancellationToken,
-) -> RemoteStartupAgentsMd {
-    collect_agents_markdown_inner(files, workspace, roots, cancel, false)
+) -> StartupAgentsSnapshot {
+    scan_remote_startup(files, workspace, roots, cancel, ScanMode::BestEffort)
         .await
-        .unwrap_or_default()
+        .expect("best-effort AGENTS.md scan skips per-file backend errors")
 }
 
-/// Strictly read startup AGENTS.md through the discovery authority; transient backend
-/// errors or cancellations return `Err` instead of publishing an incomplete snapshot.
-pub async fn try_read_agents_markdown(
+/// Scan startup files through the authorized discovery backend.
+pub(crate) async fn scan_remote_startup(
     files: Arc<dyn FileBackend>,
     workspace: &WorkspaceIdentity,
     roots: &DiscoveryRoots,
     cancel: CancellationToken,
-) -> Result<RemoteStartupAgentsMd, String> {
-    collect_agents_markdown_inner(files, workspace, roots, cancel, true).await
-}
-
-async fn collect_agents_markdown_inner(
-    files: Arc<dyn FileBackend>,
-    workspace: &WorkspaceIdentity,
-    roots: &DiscoveryRoots,
-    cancel: CancellationToken,
-    strict: bool,
-) -> Result<RemoteStartupAgentsMd, String> {
-    let allowed = allowed_agent_dirs(workspace, roots);
+    mode: ScanMode,
+) -> Result<StartupAgentsSnapshot, String> {
+    let dirs = allowed_agent_dirs(workspace, roots);
     let op = BackendOperationContext {
         owner: startup_owner(),
         cancel: cancel.clone(),
         phase: ReadGuardPhase::Preview,
     };
-    let mut entries = Vec::new();
-    for dir in &allowed {
-        let requested = dir.join(AGENTS_MD_FILENAME);
-        if !agent_file_allowed(&requested, &allowed) {
-            continue;
-        }
-        match probe_and_read_allowed_agent_file(
-            Arc::clone(&files),
-            &cancel,
-            &op,
-            requested,
-            &allowed,
-        )
-        .await
+    // The authorized directory order already includes the user directory, if supplied.
+    let candidates = tools::startup_candidate_paths(None, &dirs);
+    let mut entries = Vec::with_capacity(candidates.len());
+    for requested in candidates {
+        match probe_and_read_allowed_agent_file(Arc::clone(&files), &cancel, &op, requested, &dirs)
+            .await
         {
             RemoteAgentContent::Present { path, mut text } => {
                 if text.len() > MAX_REMOTE_AGENTS_MD_FILE_BYTES {
@@ -358,12 +334,10 @@ async fn collect_agents_markdown_inner(
                 }
                 entries.push((path, text));
             }
-            RemoteAgentContent::Missing | RemoteAgentContent::DisallowedOrRedirected => {}
-            RemoteAgentContent::TransientErr(err) => {
-                if strict {
-                    return Err(err);
-                }
-            }
+            RemoteAgentContent::TransientErr(err) if mode == ScanMode::Strict => return Err(err),
+            RemoteAgentContent::Missing
+            | RemoteAgentContent::DisallowedOrRedirected
+            | RemoteAgentContent::TransientErr(_) => {}
         }
     }
     let formatted = tools::format_startup_agents_md_with_mode(
@@ -373,11 +347,10 @@ async fn collect_agents_markdown_inner(
         tools::DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
         true,
     );
-    Ok(RemoteStartupAgentsMd {
-        rendered: formatted.rendered,
-        inlined_paths: formatted.inlined_paths,
-        overflow_paths: formatted.overflow_paths,
-        allowed_dirs: allowed,
+    Ok(StartupAgentsSnapshot {
+        formatted,
+        git_root: roots.git_root.clone(),
+        dirs,
     })
 }
 
@@ -463,36 +436,17 @@ pub fn allowed_agent_dirs(workspace: &WorkspaceIdentity, roots: &DiscoveryRoots)
     let cwd_norm = protocol::workspace::normalize_lexically(&roots.cwd);
     if let Some(git_root) = &roots.git_root {
         let git_root = protocol::workspace::normalize_lexically(git_root);
-        let mut current = cwd_norm.clone();
-        if current.starts_with(&git_root)
+        if cwd_norm.starts_with(&git_root)
             && normalized_roots
                 .iter()
                 .any(|root| git_root.starts_with(root))
         {
-            let mut chain = Vec::new();
-            loop {
-                if !normalized_roots
-                    .iter()
-                    .any(|root| current.starts_with(root))
-                {
-                    chain.clear();
-                    break;
-                }
-                chain.push(current.clone());
-                if current == git_root {
-                    break;
-                }
-                let Some(parent) = current.parent() else {
-                    chain.clear();
-                    break;
-                };
-                current = parent.to_path_buf();
-            }
-            if !chain.is_empty() {
-                push_ancestors(&git_root, &mut dirs);
-                for dir in chain.iter().rev() {
-                    push_unique_dir(&mut dirs, dir);
-                }
+            push_ancestors(&git_root, &mut dirs);
+            for dir in tools::ancestor_dirs(&cwd_norm, &git_root, usize::MAX)
+                .iter()
+                .rev()
+            {
+                push_unique_dir(&mut dirs, dir);
             }
         }
     } else if normalized_roots

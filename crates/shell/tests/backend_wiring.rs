@@ -45,6 +45,7 @@ struct MemFile {
     outside: Mutex<Vec<PathBuf>>,
     list_gate: Mutex<Option<Arc<ListGate>>>,
     read_error: Mutex<Option<String>>,
+    transient_read_error_path: Mutex<Option<PathBuf>>,
     resolve_alias: Mutex<BTreeMap<PathBuf, PathBuf>>,
     write_gate: Mutex<Option<Arc<WriteGate>>>,
     writes: AtomicUsize,
@@ -127,6 +128,7 @@ impl MemFile {
             outside: Mutex::new(Vec::new()),
             list_gate: Mutex::new(None),
             read_error: Mutex::new(None),
+            transient_read_error_path: Mutex::new(None),
             resolve_alias: Mutex::new(BTreeMap::new()),
             write_gate: Mutex::new(None),
             writes: AtomicUsize::new(0),
@@ -293,6 +295,15 @@ impl FileBackend for MemFile {
             .lock()
             .expect("reads")
             .push(path.logical_path.clone());
+        if self
+            .transient_read_error_path
+            .lock()
+            .expect("transient read error path")
+            .as_deref()
+            == Some(path.logical_path.as_path())
+        {
+            return Err(BackendError::io("transient AGENTS.md read error"));
+        }
         match self.text(&path.logical_path) {
             Some(text) => Ok(TextSnapshot::Present {
                 text,
@@ -2231,6 +2242,289 @@ async fn remote_agents_discovery_refuses_same_root_identity_redirect() {
         failures.is_empty(),
         "AGENTS discovery followed an unselected identity: {failures:?}"
     );
+}
+
+async fn spawn_remote_agents_test(
+    storage_root: &Path,
+    additional_roots: Vec<PathBuf>,
+    files: Arc<MemFile>,
+    discovery_files: Arc<MemFile>,
+    script: Vec<sampler::ScriptedResponse>,
+) -> (shell::SessionHandle, sampler::ScriptedProbe) {
+    let workspace = WorkspaceIdentity::new(
+        files.namespace.clone(),
+        "/repo/pkg".into(),
+        additional_roots,
+    )
+    .unwrap();
+    let backends = ToolBackends {
+        files,
+        discovery_files,
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let (sampler, probe) = scripted_handle(script);
+    let handle = AgentHost::new_session_in_workspace(
+        workspace.clone(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring()
+            .with_backends(workspace, backends)
+            .with_skill_roots(None, None, None)
+            .with_subagents(false)
+            .with_storage(chat::SessionStorageLayout {
+                root: storage_root.to_path_buf(),
+            })
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+    (handle, probe)
+}
+
+fn remote_agents_response(
+    text: &str,
+    tool_calls: Vec<protocol::ToolCall>,
+) -> sampler::ScriptedResponse {
+    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+        request_id: String::new(),
+        response: protocol::ConversationResponse::assistant(text, tool_calls),
+    }])
+}
+
+fn remote_agents_edit(path: &Path, content: &str) -> [sampler::ScriptedResponse; 3] {
+    [
+        remote_agents_response(
+            "",
+            vec![protocol::ToolCall {
+                id: format!("read-{content}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"target_file": path}).to_string(),
+            }],
+        ),
+        remote_agents_response(
+            "",
+            vec![protocol::ToolCall {
+                id: format!("write-{content}"),
+                name: "write_file".into(),
+                arguments: serde_json::json!({"path": path, "content": content}).to_string(),
+            }],
+        ),
+        remote_agents_response("done", vec![]),
+    ]
+}
+
+fn remote_agents_system(items: &[protocol::ConversationItem]) -> &str {
+    match &items[0] {
+        protocol::ConversationItem::System(system) => &system.content,
+        other => panic!("expected System[0], got {other:?}"),
+    }
+}
+
+async fn run_remote_agents_turn(
+    handle: &shell::SessionHandle,
+    probe: &sampler::ScriptedProbe,
+    prompt: &str,
+) -> String {
+    let submission = handle.submit_prompt(prompt.into()).unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), submission.completion)
+        .await
+        .expect("prompt timed out")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        shell::TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    let requests = probe.captured_requests();
+    remote_agents_system(&requests.last().unwrap().items).to_owned()
+}
+
+#[tokio::test]
+async fn agents_md_remote_additional_root_requires_manual_reload() {
+    let storage = tempfile::tempdir().unwrap();
+    let repo = PathBuf::from("/repo/AGENTS.md");
+    let cwd = PathBuf::from("/repo/pkg/AGENTS.md");
+    let other = PathBuf::from("/other/AGENTS.md");
+    let files = MemFile::new("editor")
+        .insert(cwd.clone(), "CWD_OLD")
+        .insert(other.clone(), "OTHER_OLD");
+    let discovery = MemFile::new("discovery")
+        .insert("/repo/.git/HEAD".into(), "ref: refs/heads/main\n")
+        .insert(repo, "REPO_RULE")
+        .insert(cwd.clone(), "CWD_OLD")
+        .insert(other.clone(), "OTHER_OLD");
+    let mut script = Vec::from(remote_agents_edit(&other, "OTHER_NEW"));
+    script.push(remote_agents_response("done", vec![]));
+    script.push(remote_agents_response("done", vec![]));
+    script.extend(remote_agents_edit(&cwd, "CWD_NEW"));
+    script.push(remote_agents_response("done", vec![]));
+    let (handle, probe) = spawn_remote_agents_test(
+        storage.path(),
+        vec!["/repo".into(), "/other".into()],
+        files.clone(),
+        discovery.clone(),
+        script,
+    )
+    .await;
+    let startup = remote_agents_system(&handle.items().await.unwrap()).to_owned();
+    let repo_at = startup.find("REPO_RULE").unwrap();
+    let cwd_at = startup.find("CWD_OLD").unwrap();
+    let other_at = startup.find("OTHER_OLD").unwrap();
+    assert!(repo_at < cwd_at && cwd_at < other_at, "{startup}");
+
+    assert_eq!(
+        run_remote_agents_turn(&handle, &probe, "edit other root").await,
+        startup
+    );
+    assert_eq!(files.text(&other).as_deref(), Some("OTHER_NEW"));
+    discovery.insert(other.clone(), "OTHER_NEW");
+    assert_eq!(
+        run_remote_agents_turn(&handle, &probe, "after other edit").await,
+        startup
+    );
+
+    let reload = handle.submit_reload_resources();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(10), reload.completion)
+        .await
+        .expect("reload timed out")
+        .unwrap()
+        .unwrap();
+    assert!(report.contains("AGENTS.md (3)"), "{report}");
+    let reloaded = run_remote_agents_turn(&handle, &probe, "after manual reload").await;
+    assert!(
+        reloaded.contains("OTHER_NEW") && !reloaded.contains("OTHER_OLD"),
+        "{reloaded}"
+    );
+
+    assert_eq!(
+        run_remote_agents_turn(&handle, &probe, "edit cwd").await,
+        reloaded
+    );
+    assert_eq!(files.text(&cwd).as_deref(), Some("CWD_NEW"));
+    discovery.insert(cwd, "CWD_NEW");
+    let refreshed = run_remote_agents_turn(&handle, &probe, "after cwd edit").await;
+    assert!(
+        refreshed.contains("CWD_NEW") && !refreshed.contains("CWD_OLD"),
+        "{refreshed}"
+    );
+    assert!(refreshed.contains("OTHER_NEW"), "{refreshed}");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn agents_md_strict_rescan_skips_redirected_identity() {
+    let storage = tempfile::tempdir().unwrap();
+    let repo = PathBuf::from("/repo/AGENTS.md");
+    let cwd = PathBuf::from("/repo/pkg/AGENTS.md");
+    let outside = PathBuf::from("/outside/AGENTS.md");
+    let files = MemFile::new("editor").insert(cwd.clone(), "AUTHORIZED_OLD");
+    let discovery = MemFile::new("discovery")
+        .insert("/repo/.git/HEAD".into(), "ref: refs/heads/main\n")
+        .insert(repo.clone(), "REDIRECTED_OLD")
+        .insert(cwd.clone(), "AUTHORIZED_OLD")
+        .insert(outside.clone(), "OUTSIDE_RULE");
+    let mut script = Vec::from(remote_agents_edit(&cwd, "AUTHORIZED_UPDATED"));
+    script.push(remote_agents_response("done", vec![]));
+    let (handle, probe) = spawn_remote_agents_test(
+        storage.path(),
+        vec!["/repo".into()],
+        files.clone(),
+        discovery.clone(),
+        script,
+    )
+    .await;
+    let bridge = handle.tool_bridge().unwrap();
+    assert_eq!(
+        bridge.initial_agents_md_paths(),
+        Some(std::collections::HashSet::from([repo.clone(), cwd.clone()]))
+    );
+    let previous = run_remote_agents_turn(&handle, &probe, "edit authorized candidate").await;
+    assert!(previous.contains("REDIRECTED_OLD") && previous.contains("AUTHORIZED_OLD"));
+    assert_eq!(files.text(&cwd).as_deref(), Some("AUTHORIZED_UPDATED"));
+    discovery.insert(cwd.clone(), "AUTHORIZED_UPDATED");
+    discovery.alias_resolve(repo.clone(), outside.clone());
+    discovery.reads.lock().unwrap().clear();
+
+    let refreshed = run_remote_agents_turn(&handle, &probe, "rescan after redirect").await;
+    assert!(refreshed.contains("AUTHORIZED_UPDATED"), "{refreshed}");
+    for omitted in ["AUTHORIZED_OLD", "REDIRECTED_OLD", "OUTSIDE_RULE"] {
+        assert!(!refreshed.contains(omitted), "{refreshed}");
+    }
+    assert!(!discovery.saw_read(&repo));
+    assert!(!discovery.saw_read(&outside));
+    assert!(discovery.saw_read(&cwd));
+    assert_eq!(
+        bridge.initial_agents_md_paths(),
+        Some(std::collections::HashSet::from([cwd]))
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn agents_md_strict_rescan_preserves_snapshot_on_transient_error() {
+    let storage = tempfile::tempdir().unwrap();
+    let repo = PathBuf::from("/repo/AGENTS.md");
+    let cwd = PathBuf::from("/repo/pkg/AGENTS.md");
+    let files = MemFile::new("editor").insert(cwd.clone(), "CWD_OLD");
+    let discovery = MemFile::new("discovery")
+        .insert("/repo/.git/HEAD".into(), "ref: refs/heads/main\n")
+        .insert(repo.clone(), "REPO_OLD")
+        .insert(cwd.clone(), "CWD_OLD");
+    let mut script = Vec::from(remote_agents_edit(&cwd, "CWD_NEW"));
+    script.extend([
+        remote_agents_response("done", vec![]),
+        remote_agents_response("done", vec![]),
+    ]);
+    let (handle, probe) = spawn_remote_agents_test(
+        storage.path(),
+        vec!["/repo".into()],
+        files.clone(),
+        discovery.clone(),
+        script,
+    )
+    .await;
+    let bridge = handle.tool_bridge().unwrap();
+    let previous_paths = Some(std::collections::HashSet::from([repo.clone(), cwd.clone()]));
+    assert_eq!(bridge.initial_agents_md_paths(), previous_paths);
+    let previous = run_remote_agents_turn(&handle, &probe, "edit cwd").await;
+    assert!(previous.contains("REPO_OLD") && previous.contains("CWD_OLD"));
+    assert_eq!(files.text(&cwd).as_deref(), Some("CWD_NEW"));
+    discovery
+        .insert(repo.clone(), "REPO_NEW")
+        .insert(cwd.clone(), "CWD_NEW");
+    *discovery.transient_read_error_path.lock().unwrap() = Some(cwd.clone());
+    discovery.reads.lock().unwrap().clear();
+
+    let during_failure =
+        run_remote_agents_turn(&handle, &probe, "rescan hits transient error").await;
+    assert_eq!(during_failure, previous);
+    assert_eq!(bridge.initial_agents_md_paths(), previous_paths);
+    let attempted: Vec<_> = discovery
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|path| path.ends_with("AGENTS.md"))
+        .cloned()
+        .collect();
+    assert_eq!(attempted, [repo, cwd]);
+
+    *discovery.transient_read_error_path.lock().unwrap() = None;
+    let recovered = run_remote_agents_turn(&handle, &probe, "retry without editing").await;
+    assert!(
+        recovered.contains("REPO_NEW") && recovered.contains("CWD_NEW"),
+        "{recovered}"
+    );
+    assert!(
+        !recovered.contains("REPO_OLD") && !recovered.contains("CWD_OLD"),
+        "{recovered}"
+    );
+    assert_eq!(bridge.initial_agents_md_paths(), previous_paths);
+    assert_eq!(files.writes(), 1);
+    handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]
