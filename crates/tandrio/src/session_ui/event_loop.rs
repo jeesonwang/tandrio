@@ -294,6 +294,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         live_auto_compact_threshold,
         route_memory,
         in_flight_subagent_cancels: HashSet::new(),
+        in_flight_subagent_submits: HashSet::new(),
         subagent_submit_tx,
         subagent_submit_rx,
         subagent_cancel_tx,
@@ -831,6 +832,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         };
                         rt.queued_asks.clear();
                         rt.in_flight_subagent_cancels.clear();
+                        rt.in_flight_subagent_submits.clear();
                         while rt.subagent_submit_rx.try_recv().is_ok() {}
                         while rt.subagent_cancel_rx.try_recv().is_ok() {}
                         rail_tasks.cancel();
@@ -1005,6 +1007,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             },
             Some(settled) = rt.subagent_submit_rx.recv() => {
                 if settled.root_session_id == rt.handle.session_id() {
+                    rt.in_flight_subagent_submits.remove(&(settled.session_id.clone(), settled.draft_generation));
                     match settled.outcome {
                         Ok(
                             tools::SubagentUserSubmitOutcome::StartedTurn { .. }
@@ -1048,7 +1051,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 rt.in_flight_subagent_cancels
                     .remove(&(cancel.session_id.clone(), cancel.expected_turn_id.clone()));
                 if cancel.root_session_id == rt.handle.session_id() {
-                    view.subagent_cancel_settled(&cancel.session_id, cancel.outcome);
+                    view.subagent_cancel_settled(&cancel.session_id, cancel.expected_turn_id.as_deref(), cancel.outcome);
                 }
             },
             _ = ticks.tick(), if view.needs_frame() || view.needs_running_task_poll() => {

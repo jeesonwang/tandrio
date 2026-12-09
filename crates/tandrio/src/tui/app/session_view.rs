@@ -886,8 +886,13 @@ impl SessionView for TuiView {
         TuiView::subagent_submit_settled(self, session_id, draft_generation, outcome);
     }
 
-    fn subagent_cancel_settled(&mut self, session_id: &str, outcome: shell::HostCancelOutcome) {
-        TuiView::subagent_cancel_settled(self, session_id, outcome);
+    fn subagent_cancel_settled(
+        &mut self,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        outcome: shell::HostCancelOutcome,
+    ) {
+        TuiView::subagent_cancel_settled(self, session_id, expected_turn_id, outcome);
     }
 
     fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {

@@ -7608,6 +7608,10 @@ impl AgentTreeManager {
         try_evict_one_resident(&self.shared, &mut excluded, cancel, &barrier_cancel).await
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the manager's terminal routing interface"
+    )]
     pub async fn route_turn_terminal(
         &self,
         session_id: &str,
@@ -8877,6 +8881,10 @@ fn resolve_terminal_output(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The turn identity, parent preview, and last assistant message are distinct routing inputs"
+)]
 async fn route_turn_terminal_shared(
     shared: &Arc<SharedTree>,
     session_id: &str,

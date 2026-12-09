@@ -12342,8 +12342,7 @@ mod tests {
             )),
             "dropped StrictSteer must never spill into Turn 2 history: {items:?}"
         );
-        let requests = probe.requests.lock().unwrap();
-        let spilled_in_requests = requests.iter().any(|req| {
+        let spilled_in_requests = probe.requests.lock().unwrap().iter().any(|req| {
             req.items.iter().any(|item| {
                 matches!(
                     item,

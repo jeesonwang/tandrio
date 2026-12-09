@@ -117,6 +117,12 @@ impl SessionRuntime {
                     );
                     return None;
                 }
+                if !self
+                    .in_flight_subagent_submits
+                    .insert((session_id.clone(), draft_generation))
+                {
+                    return None;
+                }
                 let subagents = self.handle.subagent_host();
                 let tx = self.subagent_submit_tx.clone();
                 tokio::spawn(async move {
@@ -190,6 +196,12 @@ impl SessionRuntime {
                             return None;
                         }
                     }
+                }
+                if !self
+                    .in_flight_subagent_submits
+                    .insert((session_id.clone(), draft_generation))
+                {
+                    return None;
                 }
                 let subagents = self.handle.subagent_host();
                 let tx = self.subagent_submit_tx.clone();

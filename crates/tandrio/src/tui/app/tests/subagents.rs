@@ -6256,7 +6256,11 @@ fn subagent_ctrl_c_targets_active_child_even_with_other_agent_ask_open_and_list_
 
     // Clear permission and cancelling state to verify list overlay Ctrl+C behavior.
     v.permission = None;
-    v.subagent_cancel_settled("sid-a", shell::HostCancelOutcome::StaleOrIdle);
+    v.subagent_cancel_settled(
+        "sid-a",
+        Some("turn-a"),
+        shell::HostCancelOutcome::StaleOrIdle,
+    );
     assert_ne!(v.subagent_cancel_status_line(), Some("Stopping…"));
 
     // Ctrl+C when /subagents is open closes overlay only.
@@ -6408,4 +6412,75 @@ fn subagent_empty_session_id_backfill_and_closed_reload_migrate_draft() {
         "reopened draft leaked: {}",
         v.input.buffer()
     );
+}
+
+#[test]
+fn agents_overlay_search_and_details_in_child_preserve_the_draft_and_focus() {
+    let mut v = TuiView::headless_for_test(40, 22);
+    v.input.insert_str("parent draft");
+    v.set_subagents(&[snapshot("worker", AgentStatus::Completed)]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), Some("/root/worker"));
+    v.input.insert_str("worker draft");
+    v.overlay(OverlayCommand::Open(OverlayOpen::Agents {
+        roles: vec![crate::ui::RoleCatalogItem::from_role(
+            &agent::AgentRole {
+                name: "reviewer".into(),
+                description: "Review changes".into(),
+                prompt_mode: Some(agent::PromptMode::Full),
+                ..agent::AgentRole::default()
+            },
+            None,
+        )],
+    }));
+    assert_eq!(v.handle_crossterm(Event::Paste("review".into())), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Search  [review]"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Prompt mode  full"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Search  [review]"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Search  []"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert!(!v.overlay_open(OverlayKind::Agents));
+    assert_eq!(v.active_subagent_path(), Some("/root/worker"));
+    assert_eq!(v.input.buffer(), "worker draft");
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert_eq!(v.input.buffer(), "parent draft");
+}
+
+#[test]
+fn old_subagent_cancel_feedback_keeps_the_next_turn_stopping() {
+    let mut view = TuiView::headless_for_test(100, 24);
+    let mut child = snapshot("worker", AgentStatus::Running);
+    child.active_turn_id = Some("turn-1".into());
+    view.set_subagents(&[child.clone()]);
+    view.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    view.handle_crossterm(key_code(KeyCode::Enter));
+    view.draw().unwrap();
+    let ctrl_c = || key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(matches!(
+        view.handle_crossterm(ctrl_c()),
+        Some(InputEvent::SubagentCancel { .. })
+    ));
+    child.active_turn_id = Some("turn-2".into());
+    view.set_subagents(&[child.clone()]);
+    assert!(matches!(
+        view.handle_crossterm(ctrl_c()),
+        Some(InputEvent::SubagentCancel { .. })
+    ));
+
+    view.subagent_cancel_settled(
+        &child.session_id,
+        Some("turn-1"),
+        shell::HostCancelOutcome::StaleOrIdle,
+    );
+    assert_eq!(view.subagent_cancel_status_line(), Some("Stopping…"));
+    assert!(view.toast.is_none());
 }

@@ -316,13 +316,13 @@ pub fn format_role_source_location(
             }
         }
         RoleSourceKind::Project => {
-            if let Some(rel) = strip_prefix_flexible(path, &roots.cwd) {
+            if let Some(rel) = roots
+                .git_root
+                .as_deref()
+                .and_then(|root| strip_prefix_flexible(path, root))
+                .or_else(|| strip_prefix_flexible(path, &roots.cwd))
+            {
                 return rel.display().to_string();
-            }
-            if let Some(git_root) = roots.git_root.as_deref() {
-                if let Some(rel) = strip_prefix_flexible(path, git_root) {
-                    return rel.display().to_string();
-                }
             }
             path.display().to_string()
         }

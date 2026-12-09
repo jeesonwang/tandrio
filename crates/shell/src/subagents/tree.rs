@@ -1530,6 +1530,10 @@ impl TreeState {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The terminal recorder takes both the notice preview and the full list result"
+    )]
     pub fn record_turn_terminal(
         &mut self,
         session_id: &str,

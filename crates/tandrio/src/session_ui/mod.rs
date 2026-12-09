@@ -3783,6 +3783,7 @@ models = [{ id = "a-model" }]
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
         route_memory,
         in_flight_subagent_cancels: std::collections::HashSet::new(),
+        in_flight_subagent_submits: std::collections::HashSet::new(),
         subagent_submit_tx,
         subagent_submit_rx,
         subagent_cancel_tx,

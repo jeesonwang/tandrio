@@ -650,8 +650,14 @@ impl<V: SessionView> SessionView for RecordingView<V> {
         self.inner
             .subagent_submit_settled(session_id, draft_generation, outcome);
     }
-    fn subagent_cancel_settled(&mut self, session_id: &str, outcome: shell::HostCancelOutcome) {
-        self.inner.subagent_cancel_settled(session_id, outcome);
+    fn subagent_cancel_settled(
+        &mut self,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        outcome: shell::HostCancelOutcome,
+    ) {
+        self.inner
+            .subagent_cancel_settled(session_id, expected_turn_id, outcome);
     }
     fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {
         self.inner.upgrade_subagent_to_live(session_id, agent_path);
@@ -790,6 +796,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             &test_sampler_config(),
         ),
         in_flight_subagent_cancels: HashSet::new(),
+        in_flight_subagent_submits: HashSet::new(),
         subagent_submit_tx,
         subagent_submit_rx,
         subagent_cancel_tx,
@@ -15102,11 +15109,16 @@ impl SessionView for SharedTuiView {
             .unwrap()
             .subagent_submit_settled(session_id, draft_generation, outcome);
     }
-    fn subagent_cancel_settled(&mut self, session_id: &str, outcome: shell::HostCancelOutcome) {
+    fn subagent_cancel_settled(
+        &mut self,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        outcome: shell::HostCancelOutcome,
+    ) {
         self.0
             .lock()
             .unwrap()
-            .subagent_cancel_settled(session_id, outcome);
+            .subagent_cancel_settled(session_id, expected_turn_id, outcome);
     }
     fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {
         self.0
@@ -16060,4 +16072,542 @@ async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
         timeout(Duration::from_secs(2), ui).await.unwrap().unwrap(),
         0
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_human_turn() {
+    use protocol::{AgentMessageKind, AgentTurnStatus};
+    use tools::AgentStatus;
+
+    const WORKER: &str = "/root/worker";
+    const STEER: &str = "review the previous draft instead";
+    const HUMAN: &str = "start the new direction";
+    const TAIL: &str = "FINAL-TAIL";
+    let long_result = format!("RESULT-START {} {TAIL}", "复核".repeat(7000));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let second_started = Arc::new(Notify::new());
+    let (child_sampler, child_probe) = scripted_handle(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("before steer", vec![]),
+            }],
+        },
+        completed_text(&long_result),
+        ScriptedResponse::Gated {
+            started: second_started.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![],
+        },
+        completed_text("human finished"),
+    ]);
+    let child_sampler = Mutex::new(Some(child_sampler));
+    let (root_sampler, root_probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "spawn-worker",
+                "spawn_agent",
+                r#"{"task_name":"worker","message":"initial model work","fork_turns":"none"}"#,
+            )],
+        ),
+        completed_text("worker started"),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "list-worker",
+                "list_agents",
+                r#"{"path_prefix":"/root/worker"}"#,
+            )],
+        ),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "follow-up",
+                "send_agent_message",
+                r#"{"target":"/root/worker","message":"second model turn","mode":"queue"}"#,
+            )],
+        ),
+        completed_text("follow-up sent"),
+        completed_text("notices inspected"),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: workspace.join("sessions"),
+        })
+        .with_skill_roots(None, None, None)
+        .with_subagents(true)
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
+        .with_child_sampler_factory(move |_| {
+            child_sampler
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one child sampler")
+        })
+        .with_sampler_override(root_sampler);
+    let handle = AgentHost::new_session(
+        workspace,
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    let control = handle.agent_control().unwrap();
+    let root_path = handle.session_path();
+    let spawn = handle.submit_prompt("launch worker".into()).unwrap();
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let initial_turn = control
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.canonical_path == WORKER)
+        .unwrap()
+        .active_turn_id
+        .unwrap();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui = {
+        let tui = tui.clone();
+        tokio::spawn(async move {
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                Some(term_rx),
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut SharedTuiView(tui),
+            )
+            .await
+        })
+    };
+    let wait_for_parent_notice = |turn_id: String| {
+        let path = root_path.clone();
+        async move {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let history = tokio::fs::read_to_string(&path).await.unwrap();
+                    if history.lines().filter_map(|line| serde_json::from_str::<ConversationItem>(line).ok()).any(|item| {
+                        matches!(item, ConversationItem::AgentMessage(msg) if msg.kind == AgentMessageKind::TurnResult && msg.turn_id.as_deref() == Some(turn_id.as_str()))
+                    }) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("model turn notice should be persisted in the parent transcript");
+        }
+    };
+    let open_worker = |active_turn: &str| {
+        let mut view = tui.lock().unwrap();
+        assert!(view.subagent_rows().iter().any(|row| {
+            row.canonical_path == WORKER && row.active_turn_id.as_deref() == Some(active_turn)
+        }));
+        view.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        assert_eq!(view.handle_crossterm(enter_key()), None);
+        view.draw().unwrap();
+        assert_eq!(view.active_subagent_path(), Some(WORKER));
+    };
+    let wait_for_tui_running = |expected: Option<String>| {
+        let tui = tui.clone();
+        async move {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let active = tui
+                        .lock()
+                        .unwrap()
+                        .subagent_rows()
+                        .iter()
+                        .find(|row| row.canonical_path == WORKER)
+                        .and_then(|row| row.active_turn_id.clone());
+                    if let Some(active) = active {
+                        if expected.as_ref().is_none_or(|id| *id == active) {
+                            break active;
+                        }
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("TUI should observe the running child turn")
+        }
+    };
+    let wait_for_result = |expected: AgentStatus, turn: Option<String>| {
+        let control = control.clone();
+        async move {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let listed = control.list_agents(Some(WORKER)).await.unwrap();
+                    if let Some(row) = listed.agents.into_iter().next() {
+                        if row.agent_status == expected
+                            && row.last_turn_id.is_some()
+                            && turn
+                                .as_ref()
+                                .is_none_or(|id| row.last_turn_id.as_ref() == Some(id))
+                        {
+                            break row;
+                        }
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("expected ended turn from list_agents")
+        }
+    };
+    let submit = |text: &'static str| {
+        let tui = tui.clone();
+        let term_tx = term_tx.clone();
+        async move {
+            term_tx
+                .send(crossterm::event::Event::Paste(text.into()))
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while tui.lock().unwrap().input.buffer() != text {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                term_tx.send(enter_key()).unwrap();
+                while !tui.lock().unwrap().input.is_empty() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("Enter should submit and clear the child draft on acknowledgement");
+        }
+    };
+
+    wait_for_tui_running(Some(initial_turn.clone())).await;
+    open_worker(&initial_turn);
+    submit(STEER).await;
+    assert_eq!(child_probe.captured_requests().len(), 1);
+    release.notify_one();
+    let row = wait_for_result(AgentStatus::Completed, Some(initial_turn.clone())).await;
+    assert_eq!(row.truncated, Some(true));
+    let tail = row.last_message.unwrap();
+    assert!(tail.starts_with("[已截断，仅保留最后 32 KiB]"));
+    assert!(tail.ends_with(TAIL));
+    assert!(tail.len() <= 32 * 1024);
+    let requests = child_probe.captured_requests();
+    assert!(requests[1]
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(user) if user.content == STEER)));
+
+    {
+        let mut view = tui.lock().unwrap();
+        view.handle_crossterm(crossterm::event::Event::Key(KeyCode::Esc.into()));
+        assert!(view.active_subagent_path().is_none());
+    }
+    wait_for_parent_notice(initial_turn.clone()).await;
+    input_tx
+        .send(InputEvent::Line("send the model follow-up".into()))
+        .unwrap();
+    timeout(Duration::from_secs(5), second_started.notified())
+        .await
+        .unwrap();
+    let cancelled_turn = control
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.canonical_path == WORKER)
+        .unwrap()
+        .active_turn_id
+        .unwrap();
+    wait_for_tui_running(Some(cancelled_turn.clone())).await;
+    let listed = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(result) = root_probe.captured_requests().iter().find_map(|request| {
+                request.items.iter().find_map(|item| match item {
+                    ConversationItem::ToolResult(result)
+                        if result.tool_call_id == "list-worker" =>
+                    {
+                        Some(result.clone())
+                    }
+                    _ => None,
+                })
+            }) {
+                break result;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("parent should receive a list_agents tool result");
+    assert_eq!(listed.ok, Some(true));
+    let model_listing: tools::AgentListResult = serde_json::from_str(&listed.content)
+        .expect("the full list_agents result must be valid JSON at the model boundary");
+    assert_eq!(model_listing.agents.len(), 1);
+    assert_eq!(
+        model_listing.agents[0].last_turn_id.as_deref(),
+        Some(initial_turn.as_str())
+    );
+    assert_eq!(model_listing.agents[0].truncated, Some(true));
+    assert_eq!(
+        model_listing.agents[0].last_message.as_deref(),
+        Some(tail.as_str())
+    );
+    assert_ne!(cancelled_turn, initial_turn);
+    open_worker(&cancelled_turn);
+    term_tx
+        .send(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ))
+        .unwrap();
+    wait_for_result(AgentStatus::Interrupted, Some(cancelled_turn.clone())).await;
+    wait_for_parent_notice(cancelled_turn.clone()).await;
+    assert_eq!(tui.lock().unwrap().active_subagent_path(), Some(WORKER));
+    submit(HUMAN).await;
+    let row = wait_for_result(AgentStatus::Completed, None).await;
+    assert_ne!(row.last_turn_id.as_deref(), Some(cancelled_turn.as_str()));
+    assert_eq!(row.last_message.as_deref(), Some("human finished"));
+    let requests = child_probe.captured_requests();
+    assert!(requests[3]
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(user) if user.content == HUMAN)));
+
+    {
+        let mut view = tui.lock().unwrap();
+        view.handle_crossterm(crossterm::event::Event::Key(KeyCode::Esc.into()));
+        assert!(view.active_subagent_path().is_none());
+    }
+    input_tx
+        .send(InputEvent::Line("inspect parent notices".into()))
+        .unwrap();
+    let parent = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(request) = root_probe.captured_requests().into_iter().find(|request| {
+                request.items.iter().any(|item| matches!(item, ConversationItem::User(user) if user.content == "inspect parent notices"))
+            }) {
+                // The first request containing this root prompt has all delivered notices.
+                break request;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    let notices: Vec<_> = parent
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(message)
+                if message.kind == AgentMessageKind::TurnResult
+                    && message.sender_path == WORKER =>
+            {
+                Some(message)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices.len(),
+        2,
+        "only model-initiated turns notify the parent"
+    );
+    let completed = notices
+        .iter()
+        .find(|msg| msg.turn_id.as_deref() == Some(initial_turn.as_str()))
+        .unwrap();
+    assert_eq!(completed.status, Some(AgentTurnStatus::Completed));
+    assert!(completed.truncated);
+    assert!(completed.body.starts_with("RESULT-START"));
+    assert!(completed.body.len() <= 8 * 1024);
+    assert!(!completed.body.contains(TAIL));
+    assert!(notices.iter().any(
+        |msg| msg.turn_id.as_deref() == Some(cancelled_turn.as_str())
+            && msg.status == Some(AgentTurnStatus::Interrupted)
+    ));
+    assert!(!parent.items.iter().any(|item| matches!(item, ConversationItem::User(user) if user.content == STEER || user.content == HUMAN)));
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), ui).await.unwrap().unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_directory_reopens_with_source_only_role_reload() {
+    use crossterm::event::{Event, KeyEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let home = root.join("home");
+    let user = home.join(".tandrio");
+    let repo = root.join("workspace");
+    let workspace = repo.join("pkg");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let from = user.join("agents/migrator.md");
+    let to = workspace.join(".tandrio/agents/migrator.md");
+    std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::write(&from, "---\nname: migrator\ndescription: Identical definition\n---\nPRIVATE_ROLE_INSTRUCTIONS with api_key=fixture-secret\n").unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session(
+        workspace,
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring()
+            .with_storage(chat::SessionStorageLayout {
+                root: root.join("sessions"),
+            })
+            .with_subagents(true)
+            .with_skill_roots(Some(user), Some(home), None)
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+    let mut runtime = runtime_with_handle(handle);
+    let mut view = TuiView::headless_for_test(100, 30);
+    let assert_source = |view: &mut TuiView, selected: &str, previous: &str, location: &str| {
+        view.draw().unwrap();
+        let painted = view.test_backend().to_string();
+        assert!(
+            painted
+                .lines()
+                .any(|line| line.contains("migrator") && line.contains(selected)),
+            "{painted}"
+        );
+        for (label, count) in [(selected, "1"), (previous, "0")] {
+            assert!(
+                painted.lines().any(|line| {
+                    line.split_once('│')
+                        .and_then(|(_, rest)| rest.split_once('│'))
+                        .is_some_and(|(category, _)| category.split_whitespace().eq([label, count]))
+                }),
+                "expected {label} {count}:\n{painted}"
+            );
+        }
+        assert_eq!(view.handle_crossterm(Event::Paste("migrator".into())), None);
+        assert_eq!(view.handle_crossterm(enter_key()), None);
+        view.draw().unwrap();
+        let details = view.test_backend().to_string();
+        assert!(details.contains(location), "{details}");
+        assert!(details.contains("Identical definition"), "{details}");
+        assert!(!details.contains("PRIVATE_ROLE_INSTRUCTIONS"));
+        assert!(!details.contains("fixture-secret"));
+        assert_eq!(
+            view.handle_crossterm(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL
+            ))),
+            None
+        );
+        assert!(!view.overlay_open(OverlayKind::Agents));
+    };
+    runtime.handle_line("/agents".into(), &mut view).await;
+    assert_source(
+        &mut view,
+        "User",
+        "Project",
+        "~/.tandrio/agents/migrator.md",
+    );
+
+    std::fs::rename(&from, &to).unwrap();
+    runtime.handle_line("/reload".into(), &mut view).await;
+    let report = timeout(Duration::from_secs(5), runtime.reload_rx.take().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(report.contains("roles ("), "{report}");
+    runtime.handle_line("/agents".into(), &mut view).await;
+    assert_source(
+        &mut view,
+        "Project",
+        "User",
+        "Project · pkg/.tandrio/agents/migrator.md",
+    );
+    let repo_role = repo.join(".tandrio/agents/migrator.md");
+    std::fs::create_dir_all(repo_role.parent().unwrap()).unwrap();
+    std::fs::rename(to, repo_role).unwrap();
+    runtime.handle_line("/reload".into(), &mut view).await;
+    let report = timeout(Duration::from_secs(5), runtime.reload_rx.take().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(report.contains("roles ("), "{report}");
+    runtime.handle_line("/agents".into(), &mut view).await;
+    assert_source(
+        &mut view,
+        "Project",
+        "User",
+        "Project · .tandrio/agents/migrator.md",
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subagent_runtime_coalesces_repeated_submits_for_the_same_draft() {
+    let control = Arc::new(MockSubagentControl::new(vec![]));
+    let first = control.push_submit_gate();
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "root-repeat-submit".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/root-repeat-submit.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .with_test_agent_control(Arc::clone(&control) as Arc<dyn tools::AgentControl>);
+    let mut runtime = runtime_with_handle(handle);
+    let mut view = RecordingView::new();
+    let submit = |draft_generation| InputEvent::SubagentSubmit {
+        root_session_id: "root-repeat-submit".into(),
+        session_id: "sid-a".into(),
+        agent_path: "/root/a".into(),
+        expected_turn_id: Some("turn-1".into()),
+        draft_generation,
+        submission: crate::ui::Submission {
+            text: "one direction".into(),
+            image_spans: vec![],
+            command_text: "one direction".into(),
+        },
+    };
+    runtime.dispatch_input(submit(1), &mut view).await;
+    runtime.dispatch_input(submit(1), &mut view).await;
+    runtime.dispatch_input(submit(2), &mut view).await;
+    let second = timeout(Duration::from_secs(1), runtime.subagent_submit_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        second.draft_generation, 2,
+        "a revised draft remains independently submittable"
+    );
+    assert_eq!(control.submit_calls.load(Ordering::SeqCst), 2);
+    first
+        .send(Ok(tools::SubagentUserSubmitOutcome::SteeredTurn {
+            turn_id: "turn-1".into(),
+        }))
+        .unwrap();
 }

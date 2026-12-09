@@ -359,6 +359,7 @@ pub(crate) struct SessionRuntime {
     pub live_auto_compact_threshold: Arc<AtomicU8>,
     pub route_memory: RouteMemory,
     pub in_flight_subagent_cancels: HashSet<(String, Option<String>)>,
+    pub in_flight_subagent_submits: HashSet<(String, u64)>,
     pub subagent_submit_tx: mpsc::UnboundedSender<SubagentSubmitResult>,
     pub subagent_submit_rx: mpsc::UnboundedReceiver<SubagentSubmitResult>,
     pub subagent_cancel_tx: mpsc::UnboundedSender<SubagentCancelResult>,

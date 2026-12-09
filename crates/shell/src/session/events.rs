@@ -785,10 +785,10 @@ impl Drop for PreparedQueueFunding {
 
 pub(crate) enum PreparedQueuedNotice {
     Direct {
-        event: SessionEvent,
+        event: Box<SessionEvent>,
     },
     Prepaid {
-        prepared: PreparedSessionEvent,
+        prepared: Box<PreparedSessionEvent>,
         from_current_items: usize,
         from_current_bytes: usize,
     },
@@ -798,7 +798,7 @@ impl PreparedQueuedNotice {
     pub(crate) fn send(self, events: &SessionEventSender) -> bool {
         match self {
             Self::Direct { event } => {
-                let _ = events.send(event);
+                let _ = events.send(*event);
                 true
             }
             Self::Prepaid { prepared, .. } => {
@@ -3350,7 +3350,9 @@ impl SessionEventSender {
         prepared_funding: &mut Option<PreparedQueueFunding>,
     ) -> Result<PreparedQueuedNotice, ()> {
         let Some(prep) = prepared_funding.as_mut() else {
-            return Ok(PreparedQueuedNotice::Direct { event });
+            return Ok(PreparedQueuedNotice::Direct {
+                event: Box::new(event),
+            });
         };
         if let Some(extra) = prep.extra.take() {
             prep.presupplied_items = extra.items();
@@ -3383,7 +3385,7 @@ impl SessionEventSender {
             cur.outbox.bytes -= from_current_bytes;
         }
         Ok(PreparedQueuedNotice::Prepaid {
-            prepared,
+            prepared: Box::new(prepared),
             from_current_items,
             from_current_bytes,
         })

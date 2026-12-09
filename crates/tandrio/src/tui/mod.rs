@@ -148,7 +148,12 @@ impl SessionView for NullView {
         }
     }
 
-    fn subagent_cancel_settled(&mut self, _session_id: &str, outcome: shell::HostCancelOutcome) {
+    fn subagent_cancel_settled(
+        &mut self,
+        _session_id: &str,
+        _expected_turn_id: Option<&str>,
+        outcome: shell::HostCancelOutcome,
+    ) {
         match outcome {
             shell::HostCancelOutcome::Confirmed => {}
             shell::HostCancelOutcome::StaleOrIdle => {

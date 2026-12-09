@@ -213,14 +213,9 @@ impl TuiView {
         event: &SessionEvent,
     ) {
         if matches!(event, SessionEvent::TurnEnded { .. }) {
-            if !correlation.session_id.is_empty() {
-                self.subagent_cancelling.remove(&correlation.session_id);
-                self.subagent_cancelling_turns
-                    .remove(&correlation.session_id);
-            }
-            self.subagent_cancelling.remove(&correlation.agent_path);
-            self.subagent_cancelling_turns
-                .remove(&correlation.agent_path);
+            let turn_id = correlation.turn_id.as_deref();
+            self.clear_subagent_cancelling_for_turn(&correlation.session_id, turn_id);
+            self.clear_subagent_cancelling_for_turn(&correlation.agent_path, turn_id);
         }
         let key = correlation_mirror_key(correlation);
         if !self.accepts_subagent_mirror(key, &correlation.agent_path) {
@@ -1776,9 +1771,7 @@ impl TuiView {
     }
 
     pub(super) fn submit_subagent_composer(&mut self) -> Option<InputEvent> {
-        if self.active_subagent_view().is_none() {
-            return None;
-        }
+        self.active_subagent_view()?;
         if self.input.buffer().trim().is_empty()
             && self.input.image_spans().is_empty()
             && !self.input.has_pending_continuation()
@@ -2016,31 +2009,27 @@ impl TuiView {
         }
     }
 
+    fn clear_subagent_cancelling_for_turn(&mut self, key: &str, turn_id: Option<&str>) -> bool {
+        if self
+            .subagent_cancelling_turns
+            .get(key)
+            .map(Option::as_deref)
+            != Some(turn_id)
+        {
+            return false;
+        }
+        self.subagent_cancelling_turns.remove(key);
+        self.subagent_cancelling.remove(key)
+    }
+
     pub(crate) fn subagent_cancel_settled(
         &mut self,
         session_id: &str,
+        expected_turn_id: Option<&str>,
         outcome: shell::HostCancelOutcome,
     ) {
-        if session_id.is_empty() {
+        if !self.clear_subagent_cancelling_for_turn(session_id, expected_turn_id) {
             return;
-        }
-        let matching_paths: Vec<String> = self
-            .subagents
-            .iter()
-            .filter(|row| row.session_id == session_id)
-            .map(|row| row.canonical_path.clone())
-            .chain(
-                self.subagent_view_stack
-                    .iter()
-                    .filter(|view| view.session_id == session_id)
-                    .map(|view| view.agent_path.clone()),
-            )
-            .collect();
-        self.subagent_cancelling.remove(session_id);
-        self.subagent_cancelling_turns.remove(session_id);
-        for path in matching_paths {
-            self.subagent_cancelling.remove(&path);
-            self.subagent_cancelling_turns.remove(&path);
         }
         let active_matches = self
             .active_subagent_view()

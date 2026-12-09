@@ -120,8 +120,13 @@ pub trait SessionView: Send {
     ) {
         let _ = (session_id, draft_generation, outcome);
     }
-    fn subagent_cancel_settled(&mut self, session_id: &str, outcome: shell::HostCancelOutcome) {
-        let _ = (session_id, outcome);
+    fn subagent_cancel_settled(
+        &mut self,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        outcome: shell::HostCancelOutcome,
+    ) {
+        let _ = (session_id, expected_turn_id, outcome);
     }
     fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {
         let _ = (session_id, agent_path);
