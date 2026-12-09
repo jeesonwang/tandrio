@@ -180,7 +180,12 @@ enum DisplayKind {
 #[async_trait]
 pub trait TerminalHelper: Send + Sync {
     async fn prepare(&self, spec: CommandSpec) -> BackendResult<PreparedShellJob>;
-    async fn start(&self, _job: &HelperJobId) -> BackendResult<()> {
+    async fn start(
+        &self,
+        _job: &HelperJobId,
+        _cancel: CancellationToken,
+        _admit: tools::CommandStartAdmission<'_>,
+    ) -> BackendResult<()> {
         Err(BackendError::unsupported(
             "helper-owned execution is unavailable",
         ))
@@ -829,7 +834,7 @@ impl CommandBackend for ClientTerminalBackend {
             if start.stopping || cancel.is_cancelled() {
                 return Err(BackendError::cancelled());
             }
-            spec.check_shell_dispatch()?;
+            spec.check_shell_dispatch().map_err(|err| *err)?;
             let reply = request.enqueue().map_err(dispatch_error)?;
             *shared.deadline.lock().expect("terminal deadline") = if spec.deadline == Duration::MAX
             {

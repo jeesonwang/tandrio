@@ -105,6 +105,30 @@ impl HelperClient {
         self.job_call(TOOL_START, job).await.map(|_| ())
     }
 
+    /// Start the job only after the caller confirms admission at queue commit.
+    pub async fn start_guarded(
+        &self,
+        job: &HelperJobId,
+        cancel: CancellationToken,
+        admit: tools::CommandStartAdmission<'_>,
+    ) -> BackendResult<()> {
+        let args = job_args(job).map_err(|err| *err)?;
+        let mut admission_error = None;
+        let mut commit = |enqueue: &mut dyn FnMut()| {
+            admission_error = admit(enqueue).err();
+        };
+        let result = self
+            .client
+            .call_with_admission(TOOL_START, args, cancel, None, Some(&mut commit))
+            .await;
+        if let Some(err) = admission_error {
+            return Err(*err);
+        }
+        helper_result_text(result.map_err(map_mcp)?)
+            .map(|_| ())
+            .map_err(|err| *err)
+    }
+
     pub async fn status(&self, job: &HelperJobId) -> BackendResult<HelperJobStatus> {
         let text = self.job_call(TOOL_STATUS, job).await?;
         decode(&text).map_err(BackendError::from)
@@ -149,10 +173,7 @@ impl HelperClient {
     }
 
     async fn job_call(&self, tool: &str, job: &HelperJobId) -> BackendResult<String> {
-        let params = JobParams { job: job.clone() };
-        let value = serde_json::to_value(&params)
-            .map_err(|_| BackendError::io("helper job could not be encoded"))?;
-        self.call(tool, value).await
+        self.call(tool, job_args(job).map_err(|err| *err)?).await
     }
 
     async fn call(&self, tool: &str, args: serde_json::Value) -> BackendResult<String> {
@@ -161,17 +182,26 @@ impl HelperClient {
             .call(tool, args, CancellationToken::new())
             .await
             .map_err(map_mcp)?;
-        let mut text = String::new();
-        for block in &result.content {
-            if let rmcp::model::ContentBlock::Text(part) = block {
-                text.push_str(&part.text);
-            }
-        }
-        if result.is_error.unwrap_or(false) {
-            return Err(helper_tool_error(&text));
-        }
-        Ok(text)
+        helper_result_text(result).map_err(|err| *err)
     }
+}
+
+fn job_args(job: &HelperJobId) -> Result<serde_json::Value, Box<BackendError>> {
+    serde_json::to_value(JobParams { job: job.clone() })
+        .map_err(|_| Box::new(BackendError::io("helper job could not be encoded")))
+}
+
+fn helper_result_text(result: rmcp::model::CallToolResult) -> Result<String, Box<BackendError>> {
+    let mut text = String::new();
+    for block in &result.content {
+        if let rmcp::model::ContentBlock::Text(part) = block {
+            text.push_str(&part.text);
+        }
+    }
+    if result.is_error.unwrap_or(false) {
+        return Err(Box::new(helper_tool_error(&text)));
+    }
+    Ok(text)
 }
 
 impl Drop for HelperClient {

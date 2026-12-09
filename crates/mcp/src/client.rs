@@ -486,6 +486,18 @@ impl McpClient {
         cancel: CancellationToken,
         turn: Option<String>,
     ) -> Result<rmcp::model::CallToolResult, McpError> {
+        self.call_with_admission(raw_name, args, cancel, turn, None)
+            .await
+    }
+
+    pub(crate) async fn call_with_admission(
+        &self,
+        raw_name: &str,
+        args: serde_json::Value,
+        cancel: CancellationToken,
+        turn: Option<String>,
+        commit: Option<rmcp::service::RequestCommit<'_>>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
         if self.lifetime.is_cancelled() || cancel.is_cancelled() {
             return Err(McpError::Cancelled);
         }
@@ -502,19 +514,27 @@ impl McpClient {
         params.arguments = arguments;
         let mut request = CallToolRequest::new(params);
         request.extensions.insert(OutboundTurn(turn));
-        let handle = self
-            .peer
-            .send_cancellable_request(
-                ClientRequest::CallToolRequest(request),
-                PeerRequestOptions::with_timeout(self.tool_timeout),
-            )
-            .await
-            .map_err(|err| map_service_error(self.limit_exceeded(), err))?;
+        let request = ClientRequest::CallToolRequest(request);
+        let options = PeerRequestOptions::with_timeout(self.tool_timeout);
+        let guarded = commit.is_some();
+        let handle = if let Some(commit) = commit {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(McpError::Cancelled),
+                _ = self.lifetime.cancelled() => return Err(McpError::Cancelled),
+                sent = self.peer.send_cancellable_request_guarded(request, options, commit) => sent,
+            }
+        } else {
+            self.peer.send_cancellable_request(request, options).await
+        }
+        .map_err(|err| map_service_error(self.limit_exceeded(), err))?;
         let peer = handle.peer.clone();
         let request_id = handle.id.clone();
         let outcome = tokio::select! {
             biased;
-            _ = cancel.cancelled() => None,
+            // An admitted start stays owned until the helper returns. The caller
+            // needs that receipt to clean up safely even after local cancellation.
+            _ = cancel.cancelled(), if !guarded => None,
             _ = self.lifetime.cancelled() => None,
             result = handle.await_response() => Some(result),
         };

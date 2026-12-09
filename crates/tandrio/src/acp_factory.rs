@@ -716,8 +716,13 @@ impl TerminalHelper for BoundHelper {
         self.0.prepare(spec, state).await
     }
 
-    async fn start(&self, job: &HelperJobId) -> tools::BackendResult<()> {
-        self.0.start(job).await
+    async fn start(
+        &self,
+        job: &HelperJobId,
+        cancel: CancellationToken,
+        admit: tools::CommandStartAdmission<'_>,
+    ) -> tools::BackendResult<()> {
+        self.0.start_guarded(job, cancel, admit).await
     }
 
     async fn status(&self, job: &HelperJobId) -> tools::BackendResult<tools::HelperJobStatus> {

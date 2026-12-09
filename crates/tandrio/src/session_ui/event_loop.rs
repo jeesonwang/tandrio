@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use sampler::SamplerConfig;
 use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
@@ -209,16 +209,26 @@ impl TerminalEventCapture {
         let mut blocked_prompt = None;
         if let Event::Key(key) = &event {
             let code = match key.code {
-                KeyCode::Char(ch) if ch.is_ascii() => KeyCode::Char(ch.to_ascii_lowercase()),
-                // Permission shortcuts are ASCII. Avoid retaining arbitrary composer text.
-                KeyCode::Char(_) => {
+                KeyCode::Enter if !key.modifiers.contains(KeyModifiers::CONTROL) => KeyCode::Enter,
+                KeyCode::Esc => key.code,
+                KeyCode::Tab if key.modifiers.is_empty() => key.code,
+                KeyCode::Char(ch @ ('1'..='9' | 'y' | 'Y' | 'a' | 'A' | 'w' | 'W' | 'n' | 'N'))
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL
+                            | KeyModifiers::ALT
+                            | KeyModifiers::SUPER
+                            | KeyModifiers::META,
+                    ) =>
+                {
+                    KeyCode::Char(ch.to_ascii_lowercase())
+                }
+                _ => {
                     return CapturedTerminalEvent {
                         event,
                         prompt_id,
                         blocked_prompt,
                     };
                 }
-                code => code,
             };
             match key.kind {
                 KeyEventKind::Press if code == KeyCode::Tab && key.modifiers.is_empty() => {

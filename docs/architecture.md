@@ -118,7 +118,11 @@ src/
 
 ### `crates/tools`
 
-After permission preflight (parse, preview, deny, and prompts stay one-call-at-a-time in batch order), auto-allow reads (`read_file`, `list_dir`, `grep`) in the same batch overlap. Same-path writes/replaces are serialized; `bash` does not run concurrently with other mutating tools. Relative paths are relative to cwd. Default bash is available (confirm / `--bypass`); tool-layer path deny does **not** constrain the shell. There is no OS sandbox: `bash` can still read denied paths (including `.env`) and write outside the workspace. Set `[workspace] bash_requires_sandbox = true` to deny all bash when no sandbox is available (including under `--bypass`). `write_file` / `edit_file` are constrained to cwd and `writable_roots`; paths outside that workspace are hard-denied and `--bypass` cannot override the boundary. `/rewind` does not restore workspace files. Default sensitive Deny rules apply only to read/edit tools (`**/.env`, `**/*.pem`, `**/.ssh/**`, …). Permission rules are `deny > ask > allow`; a missing `action` is deny, and `tool = "read"` with no `pattern` denies every read. Ask preview and enumeration do not read file contents; approval or `--bypass` only authorizes that call’s exact canonical path (call-wide only when the rule has no `pattern`).
+Permission preflight parses and previews calls, evaluates rules, and requests approval. Automatically allowed reads (`read_file`, `list_dir`, `grep`) in the same batch can overlap. Same-path writes are serialized, and mutating `bash` calls run under an exclusive lock.
+
+Bash preflight evaluates Read and Edit rules for statically identifiable accesses and checks known writes against the configured workspace boundary. Rules use `deny > ask > allow`. The default sensitive rules cover paths such as `**/.env`, `**/*.pem`, and `**/.ssh/**`. Explicit Deny and verified write-boundary violations apply in all permission modes. AUTO requires a one-time host confirmation for dangerous operations or incomplete analysis.
+
+Bash runs without an OS sandbox, so arbitrary subprocess access can extend beyond the paths identified during preflight. Set `[workspace] bash_requires_sandbox = true` to deny Bash when a sandbox is unavailable, including under `--bypass`. The `write_file` and `edit_file` tools enforce the workspace and `writable_roots` boundary. `/rewind` restores conversation history only.
 
 ```text
 src/

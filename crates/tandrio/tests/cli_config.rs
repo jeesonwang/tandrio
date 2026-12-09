@@ -2751,6 +2751,26 @@ can_delegate = false
 }
 
 #[test]
+fn regression_role_toml_preserves_schema_numbers() {
+    let config = r#"
+api_key = "test-key"
+[subagents.roles.sample.output]
+type = "number"
+allOf = [{ minimum = +1.000_000_000_000_000_1 }]
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(config)).unwrap();
+    let schema = cfg
+        .role_catalog
+        .get("sample")
+        .unwrap()
+        .output
+        .as_ref()
+        .unwrap();
+    assert!(agent::validate_role_output_json(schema, "1").is_err());
+    assert!(agent::validate_role_output_json(schema, "1.0000000000000001").is_ok());
+}
+
+#[test]
 fn subagents_config_validates_roles_thinking_levels_and_wires_session() {
     let default_cfg = empty_cfg();
     assert_eq!(default_cfg.max_resident_subagents, 4);

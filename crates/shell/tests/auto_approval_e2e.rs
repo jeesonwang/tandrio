@@ -1127,6 +1127,7 @@ async fn remote_shell_session(
     let wiring = SessionWiring::new(config.provider_scope.clone())
         .with_permission_mode(mode)
         .with_policy(policy)
+        .with_file_op_lock(tools::FileOpLock::new())
         .with_storage(chat::SessionStorageLayout {
             root: storage.to_path_buf(),
         })
@@ -1535,6 +1536,66 @@ async fn auto_routine_shell_uses_classifier_even_with_static_allow() {
     let items = handle.items().await.unwrap();
     assert!(items.iter().any(|item| matches!(item, ConversationItem::ToolResult(result) if result.content.lines().any(|line| line == "routine-reviewed"))));
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_auto_routine_shell_combines_classifier_and_rule_ask() {
+    for classifier_allows in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join("review.txt"), "reviewed").unwrap();
+        let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+        let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+        let perm = RecordingPermission::new([PermissionDecision::Allow]);
+        let aux = MockAuxClient::new();
+        if classifier_allows {
+            aux.push_text(
+                AuxModelRole::ApprovalClassify,
+                r#"{"verdict":"allow","reason":""}"#,
+            );
+        } else {
+            aux.push_err(AuxModelRole::ApprovalClassify, AuxLlmError::Timeout);
+        }
+        let (handle, _) = run_session(
+            repo,
+            base.join("storage"),
+            perm.clone(),
+            aux.clone(),
+            SmallModelRoute::Available(small),
+            vec![alpha.clone()],
+            alpha,
+            vec![
+                bash_call("review", "true || cargo test; cat review.txt"),
+                completed_text("done"),
+            ],
+            |w| {
+                w.with_policy(bash_allow_policy(Some((
+                    RuleAction::Ask,
+                    RuleTool::Read,
+                    "review.txt",
+                ))))
+            },
+        )
+        .await;
+
+        let outcome = prompt(&handle, "review", "read the file").await;
+        let previews = perm.previews();
+        assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 1);
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].1.requirement, PermissionRequirement::CallOnly);
+        let reason = previews[0].1.classifier_reason.as_deref().unwrap();
+        assert!(reason.contains("review.txt"), "{reason}");
+        assert_eq!(reason.contains("timed out"), !classifier_allows);
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                final_text: "done".into()
+            }
+        );
+        handle.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

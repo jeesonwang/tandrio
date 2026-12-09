@@ -96,6 +96,10 @@ pub enum ServiceError {
     InputRequiredRoundsExceeded { max_rounds: usize },
 }
 
+/// Runs after queue capacity is available. Invoke `enqueue` to commit the
+/// request synchronously, or return without invoking it to cancel admission.
+pub type RequestCommit<'a> = &'a mut (dyn FnMut(&mut dyn FnMut()) + Send);
+
 trait TransferObject:
     std::fmt::Debug + Clone + serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static
 {
@@ -857,7 +861,19 @@ impl<R: ServiceRole> Peer<R> {
         request: R::Req,
         options: PeerRequestOptions,
     ) -> Result<RequestHandle<R>, ServiceError> {
-        self.send_request_with_option_and_subscription(request, options, None)
+        self.send_request_with_option_and_subscription(request, options, None, None)
+            .await
+    }
+
+    /// Wait for queue capacity, then let the caller authorize and enqueue the
+    /// request in a synchronous operation.
+    pub async fn send_cancellable_request_guarded(
+        &self,
+        request: R::Req,
+        options: PeerRequestOptions,
+        commit: RequestCommit<'_>,
+    ) -> Result<RequestHandle<R>, ServiceError> {
+        self.send_request_with_option_and_subscription(request, options, None, Some(commit))
             .await
     }
 
@@ -866,6 +882,7 @@ impl<R: ServiceRole> Peer<R> {
         mut request: R::Req,
         options: PeerRequestOptions,
         subscription_sender: Option<SubscriptionChannel<R::PeerNot>>,
+        commit: Option<RequestCommit<'_>>,
     ) -> Result<RequestHandle<R>, ServiceError> {
         R::enforce_request_association(
             &request,
@@ -891,6 +908,12 @@ impl<R: ServiceRole> Peer<R> {
         request
             .get_meta_mut()
             .set_progress_token(progress_token.clone());
+        let reserved = if let Some(commit) = commit {
+            let permit = self.tx.reserve().await.map_err(|_| ServiceError::TransportClosed)?;
+            Some((permit, commit))
+        } else {
+            None
+        };
         let (responder, receiver) = tokio::sync::oneshot::channel();
         let progress_reset_rx = if options.reset_timeout_on_progress && options.timeout.is_some() {
             let (sender, receiver) = mpsc::channel(1);
@@ -906,16 +929,19 @@ impl<R: ServiceRole> Peer<R> {
             self.subscription_channels_write()
                 .insert(id.clone(), channel);
         }
-        if self
-            .tx
-            .send(PeerSinkMessage::Request {
-                request,
-                id: id.clone(),
-                responder,
-            })
-            .await
-            .is_err()
-        {
+        let message = PeerSinkMessage::Request { request, id: id.clone(), responder };
+        let sent = if let Some((permit, commit)) = reserved {
+            let mut pending = Some((permit, message));
+            commit(&mut || {
+                if let Some((permit, message)) = pending.take() {
+                    permit.send(message);
+                }
+            });
+            pending.is_none().then_some(()).ok_or(ServiceError::Cancelled { reason: None })
+        } else {
+            self.tx.send(message).await.map_err(|_| ServiceError::TransportClosed)
+        };
+        if let Err(error) = sent {
             if progress_reset_rx.is_some() {
                 self.progress_timeout_watchers
                     .write()
@@ -923,7 +949,7 @@ impl<R: ServiceRole> Peer<R> {
                     .remove(&progress_token);
             }
             self.unregister_subscription(&id);
-            return Err(ServiceError::TransportClosed);
+            return Err(error);
         }
         Ok(RequestHandle {
             id,
@@ -948,6 +974,7 @@ impl<R: ServiceRole> Peer<R> {
                 request,
                 options,
                 Some((sender, channel_capacity)),
+                None,
             )
             .await?;
         Ok((handle, receiver))

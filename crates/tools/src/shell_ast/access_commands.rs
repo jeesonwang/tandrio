@@ -170,12 +170,13 @@ fn parse(a: &mut Analyzer, name: &str, args: &[Word], scope: &Scope, bsd_sed: bo
                 // Keep the next literal as a candidate: an unknown flag may take no value.
                 break;
             };
-            if matches!(role, OptionRole::LineLength) && key == "-l" {
-                if rest.is_empty() || !rest.starts_with(|c: char| c.is_ascii_digit()) {
-                    out.bsd_line_buffering = true;
-                    if bsd_sed {
-                        continue;
-                    }
+            if matches!(role, OptionRole::LineLength)
+                && key == "-l"
+                && (rest.is_empty() || !rest.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                out.bsd_line_buffering = true;
+                if bsd_sed {
+                    continue;
                 }
             }
             match role {

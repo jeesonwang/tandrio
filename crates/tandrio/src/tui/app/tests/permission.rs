@@ -119,6 +119,26 @@ fn permission_first_card_accepts_legacy_keys_previously_typed_in_composer() {
 }
 
 #[test]
+fn regression_permission_ctrl_c_uses_the_current_card() {
+    use crate::session_ui::TerminalEventCapture;
+
+    let first = Some(uuid::Uuid::now_v7());
+    let next = Some(uuid::Uuid::now_v7());
+    let ctrl_c = key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let mut terminal = TerminalEventCapture::default();
+    assert_eq!(terminal.capture(ctrl_c.clone(), first).prompt_id, first);
+    assert_eq!(terminal.capture(ctrl_c, next).prompt_id, next);
+    assert_eq!(
+        terminal.capture(key_code(KeyCode::Down), first).prompt_id,
+        first
+    );
+    assert_eq!(
+        terminal.capture(key_code(KeyCode::Down), next).prompt_id,
+        next
+    );
+}
+
+#[test]
 fn permission_legacy_tab_rearms_only_the_blocked_key_on_the_current_card() {
     use crate::session_ui::TerminalEventCapture;
 

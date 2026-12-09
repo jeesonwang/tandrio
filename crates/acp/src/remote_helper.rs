@@ -113,7 +113,7 @@ impl CommandBackend for RemoteHelperBackend {
             job: Mutex::new(None),
             started: watch::channel(None).0,
             exit: watch::channel(None).0,
-            stop: CancellationToken::new(),
+            stop: cancel.child_token(),
             kill: CancellationToken::new(),
             cleanup_lock: tokio::sync::Mutex::new(()),
             cleaned: std::sync::atomic::AtomicBool::new(false),
@@ -270,24 +270,27 @@ async fn supervise(
     };
     let job = prepared.job;
     *shared.job.lock().expect("helper job") = Some(job.clone());
-    let mut admission = || {
-        if cancel.is_cancelled() || shared.stop.is_cancelled() {
-            return Err(BackendError::cancelled());
+    let mut admit = |enqueue: &mut dyn FnMut()| {
+        let mut dispatch = || {
+            if shared.stop.is_cancelled() {
+                return Err(Box::new(BackendError::cancelled()));
+            }
+            spec.check_shell_dispatch()?;
+            enqueue();
+            Ok(())
+        };
+        match &permit {
+            Some(permit) => permit
+                .while_live(dispatch)
+                .unwrap_or_else(|| Err(Box::new(BackendError::cancelled()))),
+            None => dispatch(),
         }
-        spec.check_shell_dispatch()
     };
-    let admitted = match &permit {
-        Some(permit) => permit
-            .while_live(admission)
-            .unwrap_or_else(|| Err(BackendError::cancelled())),
-        None => admission(),
-    };
-    if let Err(error) = admitted {
-        shared.started.send_replace(Some(Err(error.clone())));
-        shared.exit.send_replace(Some(Err(error)));
-        return;
-    }
-    if let Err(error) = shared.helper.start(&job).await {
+    if let Err(error) = shared
+        .helper
+        .start(&job, shared.stop.clone(), &mut admit)
+        .await
+    {
         shared.started.send_replace(Some(Err(error.clone())));
         shared.exit.send_replace(Some(Err(error)));
         return;
@@ -441,6 +444,7 @@ mod tests {
 
     struct HeldHelper {
         hold_prepare: bool,
+        hold_admission: bool,
         hold_start: bool,
         entered: Notify,
         resume: Notify,
@@ -469,8 +473,20 @@ mod tests {
                 },
             })
         }
-        async fn start(&self, _: &HelperJobId) -> BackendResult<()> {
-            self.starts.fetch_add(1, Ordering::SeqCst);
+        async fn start(
+            &self,
+            _: &HelperJobId,
+            _: CancellationToken,
+            admit: tools::CommandStartAdmission<'_>,
+        ) -> BackendResult<()> {
+            if self.hold_admission {
+                self.entered.notify_one();
+                self.resume.notified().await;
+            }
+            admit(&mut || {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+            })
+            .map_err(|err| *err)?;
             if self.hold_start {
                 self.entered.notify_one();
                 self.resume.notified().await;
@@ -540,6 +556,7 @@ mod tests {
         for hold_prepare in [true, false] {
             let helper = Arc::new(HeldHelper {
                 hold_prepare,
+                hold_admission: false,
                 hold_start: !hold_prepare,
                 entered: Notify::new(),
                 resume: Notify::new(),
@@ -602,9 +619,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_remote_start_check_releases_prepared_job_without_starting() {
+    async fn regression_stale_remote_start_check_releases_prepared_job_without_starting() {
+        for hold_prepare in [true, false] {
+            check_stale_remote_start(hold_prepare).await;
+        }
+    }
+
+    async fn check_stale_remote_start(hold_prepare: bool) {
         let helper = Arc::new(HeldHelper {
-            hold_prepare: true,
+            hold_prepare,
+            hold_admission: !hold_prepare,
             hold_start: false,
             entered: Notify::new(),
             resume: Notify::new(),
@@ -670,6 +694,7 @@ mod tests {
     async fn missing_snapshot_preserves_error_and_live_owner() {
         let helper = Arc::new(HeldHelper {
             hold_prepare: false,
+            hold_admission: false,
             hold_start: false,
             entered: Notify::new(),
             resume: Notify::new(),
@@ -746,8 +771,13 @@ mod tests {
                     },
                 })
             }
-            async fn start(&self, _: &HelperJobId) -> BackendResult<()> {
-                Ok(())
+            async fn start(
+                &self,
+                _: &HelperJobId,
+                _: CancellationToken,
+                admit: tools::CommandStartAdmission<'_>,
+            ) -> BackendResult<()> {
+                admit(&mut || {}).map_err(|err| *err)
             }
             async fn status(&self, _: &HelperJobId) -> BackendResult<HelperJobStatus> {
                 Ok(HelperJobStatus::Exited {

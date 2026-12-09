@@ -159,6 +159,30 @@ fn bounded_diagnostic(text: &str) -> String {
     format!("{}...", &text[..end])
 }
 
+/// Normalize a YAML or TOML decimal spelling without rounding it through a float.
+pub fn schema_decimal(raw: &str) -> Result<serde_json::Number, serde_json::Error> {
+    let raw = raw.replace('_', "");
+    let unsigned = raw.strip_prefix(['+', '-']).unwrap_or(&raw);
+    let exp_start = unsigned.find(['e', 'E']).unwrap_or(unsigned.len());
+    let (mantissa, exponent) = unsigned.split_at(exp_start);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return raw.parse();
+    }
+    let whole = whole.trim_start_matches('0');
+    let mut json = String::new();
+    if raw.starts_with('-') {
+        json.push('-');
+    }
+    json.push_str(if whole.is_empty() { "0" } else { whole });
+    if !fraction.is_empty() {
+        json.push('.');
+        json.push_str(fraction);
+    }
+    json.push_str(exponent);
+    json.parse()
+}
+
 /// Parse a child agent's final response as JSON and validate it against its role's schema.
 pub fn validate_role_output_json(schema: &RoleOutputSchema, raw_text: &str) -> Result<(), String> {
     let parsed = JsonText::parse(raw_text.as_bytes()).map_err(|err| {

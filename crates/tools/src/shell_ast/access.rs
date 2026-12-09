@@ -533,7 +533,9 @@ impl Analyzer {
                 }
                 if let Some(body) = n.child_by_field_name("body") {
                     if body.kind() == "command" {
-                        self.command(body, src, scope, depth, outer, success, extra);
+                        let (span, mut words) = self.command_words(body, src, scope, depth, outer);
+                        words.extend(extra);
+                        self.argv(&words, scope, depth, &span, success);
                     } else {
                         if !extra.is_empty() {
                             self.issue(ShellAnalysisIssue::UnsupportedOptions);
@@ -550,7 +552,10 @@ impl Analyzer {
                     );
                 }
             }
-            "command" => self.command(n, src, scope, depth, outer, success, Vec::new()),
+            "command" => {
+                let (span, words) = self.command_words(n, src, scope, depth, outer);
+                self.argv(&words, scope, depth, &span, success);
+            }
             "file_redirect" => {
                 self.substitutions(n, src, scope, depth, outer);
                 let mut c = n.walk();
@@ -644,16 +649,14 @@ impl Analyzer {
         }
     }
 
-    fn command(
+    fn command_words(
         &mut self,
         n: Node<'_>,
         src: &str,
         scope: &mut Scope,
         depth: usize,
         outer: Option<&Range<usize>>,
-        success: bool,
-        extra: Vec<Word>,
-    ) {
+    ) -> (Range<usize>, Vec<Word>) {
         let range = outer.cloned().unwrap_or_else(|| n.byte_range());
         self.result.command_spans.push(range.clone());
         let mut words = Vec::new();
@@ -678,8 +681,7 @@ impl Analyzer {
                 _ => {}
             }
         }
-        words.extend(extra);
-        self.argv(&words, scope, depth, &range, success);
+        (range, words)
     }
     fn substitutions(
         &mut self,

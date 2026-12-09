@@ -770,8 +770,8 @@ enum TaskOutcome {
 }
 
 enum ExecuteOutcome {
-    Finished(ExecutedCall),
-    Rejected(ExecutedCall),
+    Finished(Box<ExecutedCall>),
+    Rejected(Box<ExecutedCall>),
 }
 
 enum ExecutionAttempt {
@@ -781,11 +781,11 @@ enum ExecutionAttempt {
 
 impl ExecutionAttempt {
     fn finished(executed: ExecutedCall) -> Self {
-        Self::Complete(ExecuteOutcome::Finished(executed))
+        Self::Complete(ExecuteOutcome::Finished(Box::new(executed)))
     }
 
     fn rejected(executed: ExecutedCall) -> Self {
-        Self::Complete(ExecuteOutcome::Rejected(executed))
+        Self::Complete(ExecuteOutcome::Rejected(Box::new(executed)))
     }
 }
 
@@ -793,7 +793,7 @@ impl ExecutionAttempt {
 impl ExecuteOutcome {
     fn into_executed(self) -> ExecutedCall {
         match self {
-            Self::Finished(executed) | Self::Rejected(executed) => executed,
+            Self::Finished(executed) | Self::Rejected(executed) => *executed,
         }
     }
 }
@@ -1528,8 +1528,8 @@ fn spawn_prepared_call(
         )
         .await
         {
-            ExecuteOutcome::Finished(executed) => TaskOutcome::Finished(Box::new(executed)),
-            ExecuteOutcome::Rejected(executed) => TaskOutcome::Rejected(Box::new(executed)),
+            ExecuteOutcome::Finished(executed) => TaskOutcome::Finished(executed),
+            ExecuteOutcome::Rejected(executed) => TaskOutcome::Rejected(executed),
         };
         panic_notify.disarmed = true;
         let _ = done_tx.send(Completion { target, result });
@@ -3453,6 +3453,16 @@ fn sanitize_reason_or_default(raw: &str, fallback: &str) -> String {
     }
 }
 
+fn append_approval_reason(preview: &mut tools::PermissionPreview, reason: &str) {
+    match &mut preview.classifier_reason {
+        Some(existing) => {
+            existing.push('\n');
+            existing.push_str(reason);
+        }
+        None => preview.classifier_reason = Some(reason.to_owned()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn evaluate_remote_edit_fast_path_in_preflight(
     tool_ctx: &ToolContext,
@@ -3801,20 +3811,14 @@ async fn preflight_shell_approval(
         .await
         .map_err(|failure| shell_failure_preflight("bash", failure))?;
     loop {
-        let reason = match evidence.requirement {
-            ShellReviewRequirement::HumanOnly(reason) => Some(reason),
-            _ => None,
-        };
-        let separate_ask = !matches!(evidence.requirement, ShellReviewRequirement::None)
-            && matches!(evidence.evaluation.verdict, Some(PolicyVerdict::Ask(_)));
-        if reason.is_none() && !separate_ask {
+        let ShellReviewRequirement::HumanOnly(reason) = evidence.requirement else {
             return Ok(PreparedShellApproval {
                 evidence,
                 once: None,
                 used_automatic_permission: false,
                 force_recheck: false,
             });
-        }
+        };
 
         match wait_before_human_prompt(batch_pause, cancel).await {
             PromptGate::Cancelled => return Err(Preflight::Cancelled),
@@ -3834,8 +3838,7 @@ async fn preflight_shell_approval(
             continue;
         }
         let _prompt = batch_pause.map(|(batch, seq)| batch.begin_prompt(seq));
-        let mut once = None;
-        if let Some(reason) = reason {
+        let once = {
             let binding = OnceApprovalBinding::new(
                 tool_ctx.execution_owner.clone(),
                 &preview.call_id,
@@ -3856,7 +3859,7 @@ async fn preflight_shell_approval(
                 _ = cancel.cancelled() => OnceApprovalReply::Cancelled,
                 reply = ctx.permission.request_once(&request) => reply,
             };
-            once = match reply {
+            match reply {
                 OnceApprovalReply::Confirmed(receipt) => Some((receipt, request.binding)),
                 OnceApprovalReply::Cancelled => return Err(Preflight::Cancelled),
                 OnceApprovalReply::Denied => {
@@ -3873,22 +3876,22 @@ async fn preflight_shell_approval(
                         ),
                     })
                 }
-            };
-            if !separate_ask {
-                return Ok(PreparedShellApproval {
-                    evidence,
-                    once,
-                    used_automatic_permission: false,
-                    force_recheck: false,
-                });
             }
-            let refreshed = prepare_current_shell_approval(ctx, tool_ctx, args, read_only, cancel)
-                .await
-                .map_err(|failure| shell_failure_preflight("bash", failure))?;
-            if refreshed.fingerprint != evidence.fingerprint {
-                evidence = refreshed;
-                continue;
-            }
+        };
+        if !matches!(evidence.evaluation.verdict, Some(PolicyVerdict::Ask(_))) {
+            return Ok(PreparedShellApproval {
+                evidence,
+                once,
+                used_automatic_permission: false,
+                force_recheck: false,
+            });
+        }
+        let refreshed = prepare_current_shell_approval(ctx, tool_ctx, args, read_only, cancel)
+            .await
+            .map_err(|failure| shell_failure_preflight("bash", failure))?;
+        if refreshed.fingerprint != evidence.fingerprint {
+            evidence = refreshed;
+            continue;
         }
 
         // An ordinary Ask covers the exact rule matches in the evidence.
@@ -4113,6 +4116,15 @@ async fn preflight_one(
             ShellReviewRequirement::Classifier
         )
     });
+    let classifier_ask = match &admission.evaluated.verdict {
+        Some(PolicyVerdict::Ask(reason)) if force_classifier => {
+            preview.classifier_reason = Some(reason.clone());
+            preview.requirement = tools::PermissionRequirement::CallOnly;
+            admission.grant = None;
+            true
+        }
+        _ => false,
+    };
     let automatic_origin = (!force_classifier)
         .then(|| admission.automatic_origin(ctx, &effective_name))
         .flatten();
@@ -4230,8 +4242,10 @@ async fn preflight_one(
                 projection = target.enrich_projection(projection);
             }
             if projection.truncated {
-                preview.classifier_reason =
-                    Some("tool arguments truncated; manual review required".to_string());
+                append_approval_reason(
+                    &mut preview,
+                    "tool arguments truncated; manual review required",
+                );
                 (
                     await_preview_permission(
                         ctx,
@@ -4280,12 +4294,13 @@ async fn preflight_one(
                         ),
                     }
                 };
-                let fallback = matches!(&verdict, crate::aux_model::ApprovalVerdict::Block { .. });
+                let needs_prompt = classifier_ask
+                    || matches!(&verdict, crate::aux_model::ApprovalVerdict::Block { .. });
                 let (stale_shell_verdict, _fallback_prompt) = loop {
                     if cancel.is_cancelled() {
                         return Preflight::Cancelled;
                     }
-                    if fallback {
+                    if needs_prompt {
                         match wait_before_human_prompt(batch_pause, cancel).await {
                             PromptGate::Cancelled => return Preflight::Cancelled,
                             PromptGate::Rejected => {
@@ -4301,7 +4316,7 @@ async fn preflight_one(
                     let mut stale = shell_approval
                         .as_ref()
                         .is_some_and(|shell| !shell.evidence.inputs.still_current(ctx));
-                    if fallback && !stale {
+                    if needs_prompt && !stale {
                         if let (Some(shell), Some((lock, _))) = (&shell_approval, &shell_lock) {
                             let refreshed = match prepare_current_shell_approval(
                                 ctx,
@@ -4342,16 +4357,11 @@ async fn preflight_one(
                         (PermissionDecision::Allow, ApprovalOrigin::AutoClassifier)
                     }
                     crate::aux_model::ApprovalVerdict::Allow => {
-                        let already_approved = PolicyEvaluation::default();
                         match check_live_auto_or_explicit_permission(
                             ctx,
                             &effective_name,
                             admission.grant.as_ref(),
-                            if force_classifier {
-                                &already_approved
-                            } else {
-                                &admission.evaluated
-                            },
+                            &admission.evaluated,
                         ) {
                             LiveAutoCheck::StillAllowed => {
                                 (PermissionDecision::Allow, ApprovalOrigin::AutoClassifier)
@@ -4387,7 +4397,7 @@ async fn preflight_one(
                     crate::aux_model::ApprovalVerdict::Block { reason, .. } => {
                         let clean = sanitize_reason_or_default(&reason, "");
                         if !clean.is_empty() {
-                            preview.classifier_reason = Some(clean);
+                            append_approval_reason(&mut preview, &clean);
                         }
                         (
                             await_preview_permission(
@@ -4569,29 +4579,29 @@ async fn execute_prepared(
             biased;
             _ = cancel.cancelled() => Preflight::Cancelled,
             _ = batch_rejection.wait_rejected_for(call_seq) => {
-                return ExecuteOutcome::Finished(ExecutedCall::terminal(
+                return ExecuteOutcome::Finished(Box::new(ExecutedCall::terminal(
                     "bash", InvocationOutcome::Skipped, skipped_after_rejection_message("bash"),
-                ));
+                )));
             }
             outcome = preflight => outcome,
         };
         prepared = match outcome {
             Preflight::Run(prepared) => *prepared,
-            Preflight::Ready(result) => return ExecuteOutcome::Finished(result),
+            Preflight::Ready(result) => return ExecuteOutcome::Finished(Box::new(result)),
             Preflight::Cancelled => {
-                return ExecuteOutcome::Finished(ExecutedCall::terminal(
+                return ExecuteOutcome::Finished(Box::new(ExecutedCall::terminal(
                     "bash",
                     InvocationOutcome::Cancelled,
                     "cancelled",
-                ))
+                )))
             }
             Preflight::Rejected { tool_name, reason } => {
                 batch_rejection.mark_rejected(call_seq);
-                return ExecuteOutcome::Rejected(ExecutedCall::terminal(
+                return ExecuteOutcome::Rejected(Box::new(ExecutedCall::terminal(
                     &tool_name,
                     InvocationOutcome::Denied,
                     permission_rejection_message(&tool_name, reason),
-                ));
+                )));
             }
         };
         pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
@@ -5077,7 +5087,7 @@ async fn execute_prepared_attempt(
         };
     let approved = ApprovedAccessSet::for_call(&retry.call.id, &name, &evaluated.ask_matches);
     let session_home = ctx.extensions.discovery_roots().home;
-    let allow_canonicalize = !super::compact::uses_remote_agents_paths(&ctx);
+    let allow_canonicalize = !super::compact::uses_remote_agents_paths(ctx);
     let started = started_display_for_with_home_and_mode(
         &prepared.origin,
         &ctx.cwd,
@@ -5366,7 +5376,7 @@ async fn execute_prepared_attempt(
             mark_self_edit_dirty(ctx, &prepared.accesses);
         }
         if ctx.agents_md_enabled {
-            let is_logical = super::compact::uses_remote_agents_paths(&ctx);
+            let is_logical = super::compact::uses_remote_agents_paths(ctx);
             executed.discovery_targets =
                 discovery_targets(ctx, &name, &prepared.accesses, is_logical);
         }

@@ -112,14 +112,21 @@ impl CommandSpec {
     }
 
     /// Consume the local admission check immediately before committing to start.
-    pub fn check_shell_dispatch(&mut self) -> BackendResult<()> {
+    pub fn check_shell_dispatch(&mut self) -> Result<(), Box<BackendError>> {
         match self.shell_dispatch_check.take().map(|check| check()) {
             None | Some(ShellDispatchCheck::Proceed) => Ok(()),
-            Some(ShellDispatchCheck::Recheck) => Err(BackendError::shell_dispatch_recheck()),
-            Some(ShellDispatchCheck::Cancelled) => Err(BackendError::cancelled()),
+            Some(ShellDispatchCheck::Recheck) => {
+                Err(Box::new(BackendError::shell_dispatch_recheck()))
+            }
+            Some(ShellDispatchCheck::Cancelled) => Err(Box::new(BackendError::cancelled())),
         }
     }
 }
+
+/// The helper calls this after reserving capacity for its startup request.
+/// The caller validates the approval and invokes enqueue in the same operation.
+pub type CommandStartAdmission<'a> =
+    &'a mut (dyn FnMut(&mut dyn FnMut()) -> Result<(), Box<BackendError>> + Send);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {

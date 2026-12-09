@@ -6,6 +6,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use protocol::ThinkingLevel;
+use serde::de::{
+    self, DeserializeSeed, EnumAccess, IgnoredAny, MapAccess, SeqAccess, VariantAccess, Visitor,
+};
+use serde::Deserialize;
 use serde_yaml_ng::{Mapping, Value};
 use skills::{DiscoveryRoots, DiscoverySource, SkillSourceError};
 use tools::{strip_matching_quotes, strip_mcp_prefix, ForkTurns};
@@ -201,7 +205,7 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
         None => None,
     };
 
-    let output = parse_output_schema(path, &name, &mapping)?;
+    let output = parse_output_schema(path, &name, &mapping, &frontmatter)?;
 
     let can_delegate =
         optional_bool_aliases(&mapping, &["can_delegate", "can-delegate", "canDelegate"])?
@@ -786,20 +790,135 @@ fn parse_output_schema(
     path: &Path,
     role_name: &str,
     mapping: &Mapping,
+    frontmatter: &str,
 ) -> Result<Option<RoleOutputSchema>, String> {
     let Some((key, raw_value)) = mapping_get_aliases(mapping, &["output"]) else {
         return Ok(None);
     };
-    serde_json::to_value(raw_value)
-        .map_err(|err| err.to_string())
-        .and_then(RoleOutputSchema::from_json)
-        .map(Some)
-        .map_err(|err| {
-            format!(
-                "{}: role '{role_name}' field '{key}': {err}",
-                path.display()
-            )
-        })
+    if matches!(raw_value, Value::Null) {
+        return Ok(None);
+    }
+    serde::Deserializer::deserialize_map(
+        serde_yaml_ng::Deserializer::from_str(frontmatter),
+        OutputSchemaField {
+            key,
+            shape: raw_value,
+        },
+    )
+    .map_err(|err| err.to_string())
+    .and_then(RoleOutputSchema::from_json)
+    .map(Some)
+    .map_err(|err| {
+        format!(
+            "{}: role '{role_name}' field '{key}': {err}",
+            path.display()
+        )
+    })
+}
+
+/// The regular YAML parse determines each value's type. Read numeric scalars
+/// as text on this pass so Schema constraints keep their original precision.
+struct OutputSchemaField<'a> {
+    key: &'a str,
+    shape: &'a Value,
+}
+
+impl<'de> Visitor<'de> for OutputSchemaField<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("role frontmatter containing an output schema")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut output = None;
+        while let Some(key) = map.next_key::<Value>()? {
+            if key.as_str() == Some(self.key) {
+                output = Some(map.next_value_seed(YamlSchema(self.shape))?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        output.ok_or_else(|| de::Error::missing_field("output"))
+    }
+}
+
+struct YamlSchema<'a>(&'a Value);
+
+impl<'de> DeserializeSeed<'de> for YamlSchema<'_> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<Self::Value, D::Error> {
+        match self.0 {
+            Value::Number(n) if n.is_f64() => {
+                let raw = String::deserialize(decoder)?;
+                crate::roles::schema_decimal(&raw)
+                    .map(serde_json::Value::Number)
+                    .map_err(|_| de::Error::custom("invalid JSON Schema number"))
+            }
+            Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(_) => {
+                decoder.deserialize_any(self)
+            }
+            value => {
+                IgnoredAny::deserialize(decoder)?;
+                serde_json::to_value(value).map_err(de::Error::custom)
+            }
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for YamlSchema<'_> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a YAML schema mapping, sequence, or tagged value")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let Value::Sequence(shape) = self.0 else {
+            return Err(de::Error::custom("expected a schema sequence"));
+        };
+        let mut values = Vec::with_capacity(shape.len());
+        for item in shape {
+            let value = seq
+                .next_element_seed(YamlSchema(item))?
+                .ok_or_else(|| de::Error::custom("incomplete schema sequence"))?;
+            values.push(value);
+        }
+        Ok(serde_json::Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let Value::Mapping(shape) = self.0 else {
+            return Err(de::Error::custom("expected a schema mapping"));
+        };
+        let mut values = serde_json::Map::new();
+        // Mapping iteration preserves YAML source order, including keys reached by aliases.
+        for (key_shape, value_shape) in shape {
+            let key = map
+                .next_key_seed(YamlSchema(key_shape))?
+                .ok_or_else(|| de::Error::custom("incomplete schema mapping"))?;
+            let name = match key {
+                serde_json::Value::String(key) => key,
+                serde_json::Value::Number(key) => key.to_string(),
+                serde_json::Value::Bool(key) => key.to_string(),
+                _ => return Err(de::Error::custom("invalid JSON Schema key")),
+            };
+            values.insert(name, map.next_value_seed(YamlSchema(value_shape))?);
+        }
+        Ok(serde_json::Value::Object(values))
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        let Value::Tagged(tagged) = self.0 else {
+            return Err(de::Error::custom("expected a tagged schema value"));
+        };
+        let (_, variant) = data.variant::<String>()?;
+        let value = variant.newtype_variant_seed(YamlSchema(&tagged.value))?;
+        let mut object = serde_json::Map::new();
+        object.insert(tagged.tag.to_string(), value);
+        Ok(serde_json::Value::Object(object))
+    }
 }
 
 fn optional_tool_list(mapping: &Mapping, aliases: &[&str]) -> Result<Option<Vec<String>>, String> {
@@ -838,6 +957,33 @@ mod tests {
     use std::collections::HashMap;
     use std::future::Future;
     use std::pin::Pin;
+
+    #[test]
+    fn regression_role_markdown_null_output_is_optional() {
+        for output in ["output:", "output: null", "output: ~"] {
+            let text = format!("---\nname: sample\ndescription: Sample\n{output}\n---\nRun.");
+            let role = parse_agent_role_markdown(Path::new("sample.md"), &text).unwrap();
+            assert!(role.output.is_none());
+        }
+    }
+
+    #[test]
+    fn regression_role_markdown_preserves_schema_numbers() {
+        let text = "---\nname: sample\ndescription: Sample\noutput:\n  type: object\n  properties:\n    score: { minimum: &bound +01.0000000000000001 }\n    alias: { minimum: *bound }\n    unit: { const: '.5' }\n---\nRun.";
+        let role = parse_agent_role_markdown(Path::new("sample.md"), text).unwrap();
+        let schema = role.output.unwrap();
+        for name in ["score", "alias"] {
+            assert!(
+                crate::validate_role_output_json(&schema, &format!(r#"{{"{name}":1}}"#)).is_err()
+            );
+            assert!(crate::validate_role_output_json(
+                &schema,
+                &format!(r#"{{"{name}":1.0000000000000001}}"#)
+            )
+            .is_ok());
+        }
+        assert!(crate::validate_role_output_json(&schema, r#"{"unit":".5"}"#).is_ok());
+    }
 
     struct MemoryRoleSource {
         dirs: HashMap<PathBuf, Vec<SkillSourceEntry>>,
@@ -1002,7 +1148,7 @@ Report findings.
 
     #[test]
     fn parse_markdown_rejects_invalid_or_shorthand_output_schemas() {
-        for output in ["{verdict: pass | fail}", "{type: unknown}", "null"] {
+        for output in ["{verdict: pass | fail}", "{type: unknown}", r#""null""#] {
             let md = format!("---\nname: custom\ndescription: Review\noutput: {output}\n---\nbody");
             let err = parse_agent_role_markdown(Path::new("/tmp/custom.md"), &md).unwrap_err();
             assert!(err.contains("field 'output'"), "{err}");

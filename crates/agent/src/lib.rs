@@ -24,9 +24,9 @@ pub use prompt::{
     SKILL_CATALOG_END, SUBAGENT_SYSTEM_PROMPT,
 };
 pub use roles::{
-    sanitize_role_description, validate_role_model, validate_role_name, validate_role_output_json,
-    AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog, RoleOutputSchema,
-    MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
+    sanitize_role_description, schema_decimal, validate_role_model, validate_role_name,
+    validate_role_output_json, AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog,
+    RoleOutputSchema, MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
 };
 pub use roles_md::{
     discover_agent_role_dirs, discover_custom_roles_local, discover_custom_roles_with,
