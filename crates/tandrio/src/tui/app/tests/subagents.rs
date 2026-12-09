@@ -5479,6 +5479,16 @@ fn subagent_overlay_live_removal_blocks_blind_enter_and_esc_closes_panels_first(
     assert!(!v.slash_card_open());
     assert_eq!(v.active_subagent_path(), Some("/root/a"));
 
+    // Inside subagent view, Esc closes @ mention completion card before closing subagent view
+    v.input.clear();
+    v.stub_mention_listing(vec!["src/main.rs".into()], false);
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('@'))).is_none());
+    assert!(v.mention_card_open());
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!v.mention_card_open());
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    v.input.clear();
+
     // Direct Enter in subagent view submits text cleanly
     v.input.set_text("hello child");
     assert_eq!(
@@ -5489,4 +5499,297 @@ fn subagent_overlay_live_removal_blocks_blind_enter_and_esc_closes_panels_first(
     // Next Esc returns to root
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
     assert_eq!(v.active_subagent_path(), None);
+}
+
+#[test]
+fn replay_keeps_same_text_prompt_steered_across_turn_end_and_unpersisted_new_turn() {
+    let items = vec![
+        ConversationItem::user("turn 1"),
+        ConversationItem::interjection_user("continue"),
+        ConversationItem::assistant("reply 1", vec![]),
+    ];
+
+    // Case A: new turn starter not yet on disk -> previous turn's persisted interjection must not swallow it
+    let events_unpersisted = vec![
+        SessionEvent::PromptStarted {
+            prompt_id: "p-2".into(),
+            text: "turn 2".into(),
+            skill_name: None,
+        },
+        SessionEvent::PromptSteered {
+            prompt_id: "p-2".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 2".into(),
+        },
+    ];
+    let mut transcript_a = TranscriptModel::default();
+    super::subagent_transcript::replay_post_persisted_mirror_events(
+        &mut transcript_a,
+        &items,
+        &events_unpersisted,
+        &[],
+    );
+    assert_eq!(
+        transcript_a
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "continue"))
+            .count(),
+        2,
+        "unpersisted new turn PromptSteered must not be swallowed: {:?}",
+        transcript_a.entries()
+    );
+
+    // Case B: replay_slice starts in turn 1 and crosses TurnEnded into turn 2 with same steer text
+    let events_across_end = vec![
+        SessionEvent::PromptStarted {
+            prompt_id: "p-1".into(),
+            text: "turn 1".into(),
+            skill_name: None,
+        },
+        SessionEvent::PromptSteered {
+            prompt_id: "p-1".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 1 pending tail".into(),
+        },
+        SessionEvent::TurnEnded {
+            prompt_id: "p-1".into(),
+            outcome: TurnOutcome::Completed {
+                final_text: "reply 1 pending tail".into(),
+            },
+        },
+        SessionEvent::PromptStarted {
+            prompt_id: "p-2".into(),
+            text: "turn 2".into(),
+            skill_name: None,
+        },
+        SessionEvent::PromptSteered {
+            prompt_id: "p-2".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 2".into(),
+        },
+    ];
+    let mut transcript_b = TranscriptModel::default();
+    super::subagent_transcript::replay_post_persisted_mirror_events(
+        &mut transcript_b,
+        &items,
+        &events_across_end,
+        &[],
+    );
+    assert_eq!(
+        transcript_b
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "continue"))
+            .count(),
+        2,
+        "PromptSteered after TurnEnded must not be swallowed by prior turn's interjection: {:?}",
+        transcript_b.entries()
+    );
+
+    // Case C: turn 1 skipped as Persisted, followed by promptless turn 2 before disk advances to new starter
+    let events_promptless_after_skipped = vec![
+        SessionEvent::PromptStarted {
+            prompt_id: "p-1".into(),
+            text: "turn 1".into(),
+            skill_name: None,
+        },
+        SessionEvent::PromptSteered {
+            prompt_id: "p-1".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 1".into(),
+        },
+        SessionEvent::TurnEnded {
+            prompt_id: "p-1".into(),
+            outcome: TurnOutcome::Completed {
+                final_text: "reply 1".into(),
+            },
+        },
+        SessionEvent::StreamStarted,
+        SessionEvent::PromptSteered {
+            prompt_id: "p-2".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 2".into(),
+        },
+    ];
+    let mut transcript_c = TranscriptModel::default();
+    super::subagent_transcript::replay_post_persisted_mirror_events(
+        &mut transcript_c,
+        &items,
+        &events_promptless_after_skipped,
+        &[],
+    );
+    assert_eq!(
+        transcript_c
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "continue"))
+            .count(),
+        2,
+        "PromptSteered in promptless turn after skipped persisted turn must not be swallowed: {:?}",
+        transcript_c.entries()
+    );
+}
+
+#[test]
+fn subagent_empty_up_key_does_not_focus_hidden_root_queue() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.set_queue(&PromptQueueView {
+        unconfirmed: Vec::new(),
+        running_prompt_id: Some("root-turn-1".into()),
+        queued: vec![shell::QueuedPromptView {
+            prompt_id: "q-1".into(),
+            kind: shell::QueuedKind::Prompt,
+            preview: "queued root item".into(),
+            text: "queued root item".into(),
+            inject: false,
+            image_spans: Vec::new(),
+            leased: false,
+        }],
+    });
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.session_id = "sid-a".into();
+    v.set_subagents(&[snap_a]);
+    v.draw().expect("draw root");
+    assert!(v.overlays.queue_painted());
+
+    // Enter subagent view
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw subagent");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    assert!(v.input.is_empty());
+    assert!(!v.overlays.queue_focused());
+
+    // Pressing Up on empty subagent composer must not focus hidden root queue
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert!(!v.overlays.queue_focused());
+    assert!(!v.overlays.queue_painted());
+    assert_eq!(v.focus, Focus::Input);
+
+    // Direct Open(Queue) while in subagent view must also keep queue unfocused
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    assert!(!v.overlays.queue_focused());
+    assert!(!v.overlays.queue_painted());
+
+    // Composer remains editable in subagent view
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('x'))).is_none());
+    assert_eq!(v.input.buffer(), "x");
+
+    // Returning to root restores queue visibility and allows Up to focus queue when root composer is empty
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("draw root again");
+    assert!(v.overlays.queue_painted());
+    assert!(v.input.is_empty());
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert!(v.overlays.queue_focused());
+}
+
+#[test]
+fn upgrade_replayed_subagent_view_keeps_seen_resident_for_subsequent_unload_and_handles_empty_sid()
+{
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("initial prompt"),
+            ConversationItem::assistant("initial reply", vec![]),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
+    unloaded.resident = false;
+    unloaded.resumable = true;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    v.draw().expect("draw parent");
+
+    // Open replayed view (has session_id = OPEN_AGENT_SID)
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert!(!v.active_subagent_view().unwrap().is_live());
+
+    // Reload -> resident = true + mirror delta under session_id
+    let mut reloaded = running_snapshot(AgentStatus::Running);
+    reloaded.resident = true;
+    reloaded.active_turn_id = Some("turn-2".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: reloaded });
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "FROM-VIEW-SID".into(),
+    }));
+
+    // Call upgrade with empty session_id parameter: must still read view.session_id mirror
+    v.upgrade_replayed_subagent_view_to_live("", OPEN_AGENT);
+    assert!(v.active_subagent_view().unwrap().is_live());
+    assert!(
+        v.active_subagent_view()
+            .unwrap()
+            .transcript
+            .entries()
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Assistant { text, .. } if text.contains("FROM-VIEW-SID"))),
+        "upgrade with empty session_id must fall back to view.session_id mirror"
+    );
+
+    // Subsequent second unload (before set_subagents refresh) must freeze view.live = false
+    let mut unloaded_again = running_snapshot(AgentStatus::Completed);
+    unloaded_again.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: unloaded_again,
+    });
+    assert!(
+        !v.active_subagent_view().unwrap().is_live(),
+        "subsequent unload after in-place upgrade must freeze view"
+    );
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "POST-UNLOAD-LEAK".into(),
+    }));
+    assert!(
+        !v.active_subagent_view()
+            .unwrap()
+            .transcript
+            .entries()
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Assistant { text, .. } if text.contains("POST-UNLOAD-LEAK")))
+    );
+
+    // Draft migration from empty-sid view to session_id must keep newer generation
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("back to parent");
+    let mut no_sid = snapshot("/root/no-sid", AgentStatus::Completed);
+    no_sid.session_id = String::new();
+    no_sid.resident = false;
+    no_sid.resumable = true;
+    v.set_subagents(&[no_sid]);
+    v.subagent_open_request = Some("/root/no-sid".into());
+    v.draw().expect("open no-sid view");
+    assert_eq!(v.active_subagent_path(), Some("/root/no-sid"));
+    v.session_drafts.insert(
+        "sid-real".into(),
+        super::VersionedDraft {
+            generation: 1,
+            draft: ComposerDraft {
+                text: "stale old draft".into(),
+                image_spans: Vec::new(),
+                image_counter: 0,
+            },
+        },
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('a'))).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('b'))).is_none());
+    v.upgrade_replayed_subagent_view_to_live("sid-real", "/root/no-sid");
+    assert_eq!(
+        v.session_drafts
+            .get("sid-real")
+            .map(|d| d.draft.text.as_str()),
+        Some("ab")
+    );
 }

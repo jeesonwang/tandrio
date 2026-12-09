@@ -77,8 +77,14 @@ impl TuiView {
                 None
             }
             KeyCode::Up => {
-                if self.input.is_empty() && !self.queued.is_empty() {
+                if self.subagent_view_stack.is_empty()
+                    && self.input.is_empty()
+                    && !self.queued.is_empty()
+                {
                     let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+                    return None;
+                }
+                if !self.subagent_view_stack.is_empty() && self.input.is_empty() {
                     return None;
                 }
                 self.input_move_vertical(-1);

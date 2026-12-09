@@ -119,7 +119,7 @@ impl TuiView {
                 }
                 OverlayOpen::Queue => {
                     self.cancel_esc_arm();
-                    if self.queued.is_empty() {
+                    if !self.subagent_view_stack.is_empty() || self.queued.is_empty() {
                         self.focus = Focus::Input;
                         self.dirty = true;
                         OverlayAck::Hosted

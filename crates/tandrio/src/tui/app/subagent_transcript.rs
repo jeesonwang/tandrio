@@ -265,6 +265,7 @@ impl TuiView {
                 .any(|row| row.canonical_path == request || row.session_id == request);
             if !known {
                 self.subagent_open_request = None;
+                self.subagent_open_from_list = false;
             }
         }
         // If an ancestor on the stack vanished (e.g. session replacement), pop it and descendants.
@@ -364,6 +365,9 @@ impl TuiView {
             return;
         };
         self.subagent_open_request = None;
+        if request.is_empty() {
+            return;
+        }
         let snap = self
             .subagents
             .iter()
@@ -1111,32 +1115,38 @@ impl TuiView {
         session_id: &str,
         agent_path: &str,
     ) {
-        let lookup_key = if !session_id.is_empty() {
-            session_id
-        } else {
-            agent_path
-        };
-        let events = if !session_id.is_empty() {
-            self.subagent_mirrors
-                .get(session_id)
-                .or_else(|| self.subagent_mirrors.get(agent_path))
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            self.subagent_mirrors
-                .get(agent_path)
-                .cloned()
-                .unwrap_or_default()
-        };
         let mut upgraded = false;
         let mut migrated_from: Option<String> = None;
+        let mut upgraded_targets: Vec<(String, String)> = Vec::new();
         for view in &mut self.subagent_view_stack {
-            if !view.matches_key_or_path(lookup_key, agent_path) {
+            if !view.matches_key_or_path(session_id, agent_path) {
                 continue;
             }
             if view.live && !view.missing {
                 continue;
             }
+            let mirror_sid = if !session_id.is_empty() {
+                session_id
+            } else {
+                view.session_id.as_str()
+            };
+            let mirror_path = if !agent_path.is_empty() {
+                agent_path
+            } else {
+                view.agent_path.as_str()
+            };
+            let events = if !mirror_sid.is_empty() {
+                self.subagent_mirrors
+                    .get(mirror_sid)
+                    .or_else(|| self.subagent_mirrors.get(mirror_path))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                self.subagent_mirrors
+                    .get(mirror_path)
+                    .cloned()
+                    .unwrap_or_default()
+            };
             if view.session_id.is_empty() && !session_id.is_empty() {
                 migrated_from = Some(view.agent_path.clone());
                 view.session_id = session_id.to_string();
@@ -1176,13 +1186,18 @@ impl TuiView {
             }
             view.live = true;
             view.missing = false;
+            upgraded_targets.push((view.session_id.clone(), view.agent_path.clone()));
             upgraded = true;
         }
         if let Some(old_path) = migrated_from {
-            if let Some(draft) = self.session_drafts.remove(&old_path) {
-                self.session_drafts
-                    .entry(session_id.to_string())
-                    .or_insert(draft);
+            if let Some(migrated) = self.session_drafts.remove(&old_path) {
+                let keep_migrated = match self.session_drafts.get(session_id) {
+                    Some(existing) => migrated.generation >= existing.generation,
+                    None => true,
+                };
+                if keep_migrated {
+                    self.session_drafts.insert(session_id.to_string(), migrated);
+                }
             }
             if self.subagent_cancelling.remove(&old_path) {
                 self.subagent_cancelling.insert(session_id.to_string());
@@ -1192,13 +1207,54 @@ impl TuiView {
             }
         }
         if upgraded {
+            let matches_upgraded = |row: &tools::AgentSnapshot| {
+                (!session_id.is_empty() && row.session_id == session_id)
+                    || (!agent_path.is_empty() && row.canonical_path == agent_path)
+                    || upgraded_targets.iter().any(|(sid, path)| {
+                        (!sid.is_empty() && row.session_id == *sid)
+                            || (!path.is_empty() && row.canonical_path == *path)
+                    })
+            };
+            let has_resident = self
+                .subagents
+                .iter()
+                .any(|row| row.resident && matches_upgraded(row));
+            if has_resident {
+                for row in &self.subagents {
+                    if row.resident && matches_upgraded(row) {
+                        self.subagent_seen_resident
+                            .insert(snapshot_mirror_key(row).to_string());
+                    }
+                }
+            } else {
+                if !session_id.is_empty() {
+                    self.subagent_seen_resident.remove(session_id);
+                }
+                if !agent_path.is_empty() {
+                    self.subagent_seen_resident.remove(agent_path);
+                }
+                for (sid, path) in &upgraded_targets {
+                    if !sid.is_empty() {
+                        self.subagent_seen_resident.remove(sid);
+                    }
+                    if !path.is_empty() {
+                        self.subagent_seen_resident.remove(path);
+                    }
+                }
+            }
             if !session_id.is_empty() {
-                self.subagent_seen_resident.remove(session_id);
                 self.subagent_reloaded_needs_disk.remove(session_id);
             }
             if !agent_path.is_empty() {
-                self.subagent_seen_resident.remove(agent_path);
                 self.subagent_reloaded_needs_disk.remove(agent_path);
+            }
+            for (sid, path) in &upgraded_targets {
+                if !sid.is_empty() {
+                    self.subagent_reloaded_needs_disk.remove(sid);
+                }
+                if !path.is_empty() {
+                    self.subagent_reloaded_needs_disk.remove(path);
+                }
             }
             self.dirty = true;
         }
@@ -1512,7 +1568,7 @@ fn tool_replay_id(event: &SessionEvent) -> Option<&str> {
     }
 }
 
-fn replay_post_persisted_mirror_events(
+pub(super) fn replay_post_persisted_mirror_events(
     transcript: &mut TranscriptModel,
     items: &[ConversationItem],
     events: &[SessionEvent],
@@ -1541,6 +1597,7 @@ fn replay_post_persisted_mirror_events(
         .collect();
     let mut upper_item_bound = items.len();
     let mut skipped_turn_end_idx: Option<usize> = None;
+    let mut skipped_window_end: Option<usize> = None;
     for (r_idx, &(start, end_idx)) in turn_ranges.iter().enumerate().rev() {
         let same_up_to_here = turn_prompts[r_idx].map_or(0, |prompt| {
             turn_prompts[..=r_idx]
@@ -1548,20 +1605,21 @@ fn replay_post_persisted_mirror_events(
                 .filter(|other| **other == Some(prompt))
                 .count()
         });
-        match check_turn_slice_persisted(
+        match check_turn_slice_persisted_with_end(
             &items[..upper_item_bound],
             &events[start..=end_idx],
             same_up_to_here,
         ) {
-            TurnPersistMatch::Persisted => {
+            (TurnPersistMatch::Persisted, window_end) => {
                 replay_start = end_idx + 1;
                 skipped_turn_end_idx = Some(r_idx);
+                skipped_window_end = window_end;
                 break;
             }
-            TurnPersistMatch::UnpersistedAtStarter(pos) => {
+            (TurnPersistMatch::UnpersistedAtStarter(pos), _) => {
                 upper_item_bound = pos;
             }
-            TurnPersistMatch::Unpersisted => {}
+            (TurnPersistMatch::Unpersisted, _) => {}
         }
     }
     let replay_slice = &events[replay_start..];
@@ -1722,15 +1780,24 @@ fn replay_post_persisted_mirror_events(
     }
 
     let skip_first_prompt = persisted_step_cutoff.is_some() || tail_starter_matches;
-    let mut persisted_interjections: VecDeque<&str> = tail_items
-        .iter()
-        .filter_map(|item| match item {
-            ConversationItem::User(u) if u.interjection && !item.is_environment_context() => {
-                Some(u.content.as_str())
-            }
-            _ => None,
-        })
-        .collect();
+    let interjections_belong_to_replay_turn = !matches!(
+        replay_slice.first(),
+        Some(SessionEvent::PromptStarted { .. }) if !skip_first_prompt
+    ) && skipped_window_end
+        .is_none_or(|end| active_turn_start >= end);
+    let mut persisted_interjections: VecDeque<&str> = if interjections_belong_to_replay_turn {
+        tail_items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::User(u) if u.interjection && !item.is_environment_context() => {
+                    Some(u.content.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        VecDeque::new()
+    };
 
     for (idx, event) in replay_slice.iter().enumerate() {
         if idx == 0 && skip_first_prompt && matches!(event, SessionEvent::PromptStarted { .. }) {
@@ -1773,6 +1840,9 @@ fn replay_post_persisted_mirror_events(
             _ => {}
         }
         apply_child_event(transcript, event);
+        if matches!(event, SessionEvent::TurnEnded { .. }) {
+            persisted_interjections.clear();
+        }
     }
 }
 
@@ -2090,13 +2160,22 @@ fn window_matches_turn(
     }
 }
 
+#[cfg(test)]
 pub(super) fn check_turn_slice_persisted(
     items: &[ConversationItem],
     turn_slice: &[SessionEvent],
     same_prompt_count: usize,
 ) -> TurnPersistMatch {
+    check_turn_slice_persisted_with_end(items, turn_slice, same_prompt_count).0
+}
+
+fn check_turn_slice_persisted_with_end(
+    items: &[ConversationItem],
+    turn_slice: &[SessionEvent],
+    same_prompt_count: usize,
+) -> (TurnPersistMatch, Option<usize>) {
     let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = turn_slice.last() else {
-        return TurnPersistMatch::Unpersisted;
+        return (TurnPersistMatch::Unpersisted, None);
     };
 
     let mut turn_call_ids: Vec<&str> = Vec::new();
@@ -2134,7 +2213,7 @@ pub(super) fn check_turn_slice_persisted(
             .filter_map(|(pos, item)| starter_matches_prompt(item, prompt_text).then_some(pos))
             .collect();
         if matching_positions.len() < same_prompt_count.max(1) {
-            return TurnPersistMatch::Unpersisted;
+            return (TurnPersistMatch::Unpersisted, None);
         }
         let pos = *matching_positions.last().expect("non-empty positions");
         let end = turn_window_end(items, pos + 1, &turn_call_ids);
@@ -2148,9 +2227,9 @@ pub(super) fn check_turn_slice_persisted(
             has_later_turn,
             false,
         ) {
-            return TurnPersistMatch::Persisted;
+            return (TurnPersistMatch::Persisted, Some(end));
         }
-        return TurnPersistMatch::UnpersistedAtStarter(pos);
+        return (TurnPersistMatch::UnpersistedAtStarter(pos), None);
     }
 
     if let Some(pos) = items.iter().rposition(|item| {
@@ -2170,9 +2249,9 @@ pub(super) fn check_turn_slice_persisted(
             has_later_turn,
             false,
         ) {
-            return TurnPersistMatch::Persisted;
+            return (TurnPersistMatch::Persisted, Some(end));
         }
-        return TurnPersistMatch::UnpersistedAtStarter(pos);
+        return (TurnPersistMatch::UnpersistedAtStarter(pos), None);
     }
 
     if let Some(first_call_id) = turn_call_ids.first().copied() {
@@ -2198,10 +2277,10 @@ pub(super) fn check_turn_slice_persisted(
                 has_later_turn,
                 false,
             ) {
-                return TurnPersistMatch::Persisted;
+                return (TurnPersistMatch::Persisted, Some(win_end));
             }
         }
-        return TurnPersistMatch::Unpersisted;
+        return (TurnPersistMatch::Unpersisted, None);
     }
 
     // Promptless wake with no tool calls: restrict strictly past last starter and TurnAborted.
@@ -2220,9 +2299,9 @@ pub(super) fn check_turn_slice_persisted(
         false,
         true,
     ) {
-        TurnPersistMatch::Persisted
+        (TurnPersistMatch::Persisted, Some(items.len()))
     } else {
-        TurnPersistMatch::Unpersisted
+        (TurnPersistMatch::Unpersisted, None)
     }
 }
 
