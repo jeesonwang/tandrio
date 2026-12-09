@@ -104,13 +104,23 @@ impl TuiView {
             .max(fork_rows)
             .max(rename_rows)
             .max(mention_rows);
-        let card_footer_rows = self
+        let card_footer_rows = if self
             .overlays
             .model
             .as_ref()
-            .filter(|state| !state.entries.is_empty())
-            .map(|_| model_overlay::NAME_FOOTER_ROWS)
-            .unwrap_or(0);
+            .is_some_and(|state| !state.entries.is_empty())
+        {
+            model_overlay::NAME_FOOTER_ROWS
+        } else if self
+            .overlays
+            .subagents
+            .as_ref()
+            .is_some_and(|state| state.selection_invalidated)
+        {
+            1
+        } else {
+            0
+        };
         let measure = FrameMeasure {
             now,
             footer_width,
@@ -282,6 +292,11 @@ impl TuiView {
             row_hits: queue_row_hits,
         } = self.prepare_queue_list(&screen);
         self.geometry.row_hits = queue_row_hits;
+        let subagent_target_path = self
+            .active_subagent_view()
+            .map(|view| view.agent_path.clone());
+        let subagent_cancel_status = self.subagent_cancel_status_line();
+        let terminal_width = self.width as usize;
         let action_line = if screen.footer.height > 0 {
             Some(self.prepare_action_line(footer_width, slash_open, mention_open))
         } else {
@@ -489,15 +504,52 @@ impl TuiView {
                     f.render_widget(Paragraph::new(queue_list_lines), queue_a);
                 }
                 if input_a.height > 0 {
-                    let border_style = mode_style.unwrap_or_else(|| {
+                    let border_style = if subagent_target_path.is_some() {
                         let color = if input_focused { BORDER_FOCUS } else { BORDER };
                         Style::default().fg(rgb(color))
-                    });
+                    } else {
+                        mode_style.unwrap_or_else(|| {
+                            let color = if input_focused { BORDER_FOCUS } else { BORDER };
+                            Style::default().fg(rgb(color))
+                        })
+                    };
                     let mut block = Block::default().border_style(border_style);
                     if input_a.height >= 2 {
                         block = block.borders(Borders::ALL).border_type(BorderType::Rounded);
                         let label_budget = (input_a.width as usize).saturating_sub(5);
-                        if label_budget > 0 {
+                        if let Some(target_path) = subagent_target_path.as_deref() {
+                            if label_budget > 0 {
+                                let target_label = super::chrome::subagent_composer_target_label(
+                                    target_path,
+                                    terminal_width,
+                                    label_budget,
+                                );
+                                if !target_label.is_empty() {
+                                    block = block.title_top(
+                                        Line::from(vec![
+                                            Span::styled("─ ", border_style),
+                                            Span::styled(
+                                                target_label,
+                                                Style::default().fg(rgb(DIM)),
+                                            ),
+                                            Span::styled(" ", border_style),
+                                        ])
+                                        .left_aligned(),
+                                    );
+                                }
+                                if let Some(cancel_label) = subagent_cancel_status {
+                                    let label = truncate_ellipsis(cancel_label, label_budget);
+                                    block = block.title_bottom(
+                                        Line::from(vec![
+                                            Span::styled(" ", border_style),
+                                            Span::styled(label, Style::default().fg(rgb(DIM))),
+                                            Span::styled(" ─", border_style),
+                                        ])
+                                        .right_aligned(),
+                                    );
+                                }
+                            }
+                        } else if label_budget > 0 {
                             let label = truncate_ellipsis(permission_text, label_budget);
                             let label_style =
                                 mode_style.unwrap_or_else(|| Style::default().fg(rgb(DIM)));
@@ -855,9 +907,11 @@ impl TuiView {
         rail_cols: u16,
         todo_rows: u16,
     ) -> FramePass {
-        let agents_rows = if self.overlays.agents.is_some() {
+        let agents_rows = if self.overlays.subagents.is_some() {
             subagents_overlay::render_lines(&self.subagents, column_width.saturating_sub(2).max(1))
                 .len()
+        } else if self.overlays.agents_placeholder {
+            1
         } else {
             0
         };
@@ -915,7 +969,9 @@ impl TuiView {
             toast_urgent: self.toast.as_ref().is_some_and(Toast::urgent),
             status: status_line.is_some(),
             todo_list_rows: todo_rows,
-            queue_list_rows: if self.permission.is_some() {
+            queue_list_rows: if !self.subagent_view_stack.is_empty() {
+                0
+            } else if self.permission.is_some() {
                 self.overlays.queue_list_rows(self.queued.len())
             } else {
                 self.overlays
@@ -924,7 +980,9 @@ impl TuiView {
                     .map(|pane| queue_overlay::list_height(self.queued.len(), pane.focused))
                     .unwrap_or(0)
             },
-            queue_focused: if self.permission.is_some() {
+            queue_focused: if !self.subagent_view_stack.is_empty() {
+                false
+            } else if self.permission.is_some() {
                 self.overlays.queue_focused()
             } else {
                 self.overlays

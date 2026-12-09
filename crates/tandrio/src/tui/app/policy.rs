@@ -12,7 +12,8 @@ impl TuiView {
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
-            || self.overlays.agents.is_some()
+            || self.overlays.subagents.is_some()
+            || self.overlays.agents_placeholder
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.fork.is_some()
@@ -29,7 +30,7 @@ impl TuiView {
     }
 
     pub(super) fn queue_slot_occupied(&self) -> bool {
-        self.modal_card_open()
+        self.modal_card_open() || !self.subagent_view_stack.is_empty()
     }
 
     pub(super) fn modal_toast_reserved(&self) -> bool {
@@ -69,7 +70,8 @@ impl TuiView {
     }
 
     pub(super) fn queue_review_available(&self) -> bool {
-        self.composer_has_focus()
+        self.subagent_view_stack.is_empty()
+            && self.composer_has_focus()
             && self.input.is_empty()
             && !self.slash_card_open()
             && !self.mention_card_open()

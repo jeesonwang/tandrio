@@ -164,6 +164,7 @@ fn display_todo_control_chars_never_reach_terminal_cells() {
 #[test]
 fn display_modal_wheel_does_not_scroll_sidebar_todos() {
     let cases = vec![
+        ("subagents", OverlayOpen::Subagents),
         ("agents", OverlayOpen::Agents),
         (
             "status",

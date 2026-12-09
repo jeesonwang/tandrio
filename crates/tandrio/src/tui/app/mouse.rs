@@ -295,6 +295,7 @@ impl TuiView {
             page_step,
             queued: &self.queued,
             cwd: &self.cwd,
+            subagents: &self.subagents,
         };
         self.overlays.scroll_details(delta, ctx)
     }
@@ -354,7 +355,8 @@ impl TuiView {
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
-            || self.overlays.agents.is_some()
+            || self.overlays.subagents.is_some()
+            || self.overlays.agents_placeholder
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.fork.is_some()
@@ -362,7 +364,7 @@ impl TuiView {
             || self.overlays.tasks.is_some()
             || self.overlays.queue_focused()
         {
-            self.sync_agents_row_count();
+            self.sync_subagents_overlay();
             let page_step = if self.overlays.queue_focused() {
                 self.overlays.queue_page_step()
             } else {
@@ -374,6 +376,7 @@ impl TuiView {
                 page_step,
                 queued: &self.queued,
                 cwd: &self.cwd,
+                subagents: &self.subagents,
             };
             self.overlays.move_selection(dir, ctx);
             if self.overlays.queue_focused() {
@@ -415,8 +418,8 @@ impl TuiView {
                 }
             }
         }
-        if self.overlays.agents.is_some() {
-            self.sync_agents_row_count();
+        if self.overlays.subagents.is_some() {
+            self.sync_subagents_overlay();
         }
         if let Some(layout) = &self.geometry.card_layout {
             if layout.outer.contains(pos) {
@@ -465,12 +468,12 @@ impl TuiView {
                             self.dirty = true;
                         }
                     }
-                } else if let Some(overlay) = self.overlays.agents.as_mut() {
+                } else if let Some(overlay) = self.overlays.subagents.as_mut() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
                         if idx < overlay.rows {
-                            overlay.selected = idx;
+                            overlay.select_index(&self.subagents, idx);
                             self.dirty = true;
                         }
                     }

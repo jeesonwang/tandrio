@@ -12,7 +12,8 @@ impl TuiView {
             && self.overlays.skills.is_none()
             && self.overlays.copy.is_none()
             && self.overlays.status.is_none()
-            && self.overlays.agents.is_none()
+            && self.overlays.subagents.is_none()
+            && !self.overlays.agents_placeholder
             && self.overlays.model.is_none()
             && self.overlays.effort.is_none()
             && self.overlays.fork.is_none()

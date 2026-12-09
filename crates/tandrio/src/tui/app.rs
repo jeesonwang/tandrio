@@ -132,6 +132,12 @@ enum TuiTerminal {
     Test(Terminal<TestBackend>, bool),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VersionedDraft {
+    pub(crate) generation: u64,
+    pub(crate) draft: ComposerDraft,
+}
+
 #[derive(Debug)]
 pub(crate) struct InputLayout {
     pub(crate) lines: Vec<Line<'static>>,
@@ -359,8 +365,9 @@ pub struct TuiView {
     /// Header already selected in scrollback on mouse-down. Release toggles
     /// that header only; a click that merely selects does not.
     header_toggle_arm: Option<InteractionTarget>,
-    /// Parent row or `/agents` asked to open this agent. The next frame consumes it.
+    /// Parent row or `/subagents` asked to open this agent. The next frame consumes it.
     subagent_open_request: Option<String>,
+    subagent_open_from_list: bool,
     subagent_mirrors: HashMap<String, Vec<SessionEvent>>,
     /// Agents this view has already observed as resident. A `resident: false`
     /// snapshot before that is the pre-commit row, not an unload.
@@ -368,6 +375,9 @@ pub struct TuiView {
     subagent_reloaded_needs_disk: HashSet<String>,
     pub(crate) subagent_view_stack: Vec<subagent_transcript::SubagentTranscriptView>,
     subagent_reader: Option<Arc<dyn tools::AgentControl>>,
+    pub(crate) session_drafts: HashMap<String, VersionedDraft>,
+    active_draft_generation: u64,
+    subagent_cancelling: HashSet<String>,
     modal_pointer_capture: bool,
     pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
     exit_warnings: Vec<String>,
@@ -517,11 +527,15 @@ impl TuiView {
             pointer_position: None,
             header_toggle_arm: None,
             subagent_open_request: None,
+            subagent_open_from_list: false,
             subagent_mirrors: HashMap::new(),
             subagent_seen_resident: HashSet::new(),
             subagent_reloaded_needs_disk: HashSet::new(),
             subagent_view_stack: Vec::new(),
             subagent_reader: None,
+            session_drafts: HashMap::new(),
+            active_draft_generation: 0,
+            subagent_cancelling: HashSet::new(),
             modal_pointer_capture: false,
             active_spawned_foreground_bashes: BTreeSet::new(),
             exit_warnings: Vec::new(),
@@ -668,7 +682,8 @@ impl TuiView {
             || self.mcps_or_skills_open()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
-            || self.overlays.agents.is_some()
+            || self.overlays.subagents.is_some()
+            || self.overlays.agents_placeholder
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.fork.is_some()

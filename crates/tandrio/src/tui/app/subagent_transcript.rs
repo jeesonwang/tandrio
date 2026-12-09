@@ -30,6 +30,10 @@ impl SubagentTranscriptView {
         self.live
     }
 
+    fn draft_key(&self) -> &str {
+        self.mirror_key()
+    }
+
     fn mirror_key(&self) -> &str {
         if !self.session_id.is_empty() {
             &self.session_id
@@ -208,6 +212,12 @@ impl TuiView {
         correlation: &shell::AgentEventCorrelation,
         event: &SessionEvent,
     ) {
+        if matches!(event, SessionEvent::TurnEnded { .. }) {
+            if !correlation.session_id.is_empty() {
+                self.subagent_cancelling.remove(&correlation.session_id);
+            }
+            self.subagent_cancelling.remove(&correlation.agent_path);
+        }
         let key = correlation_mirror_key(correlation);
         if !self.accepts_subagent_mirror(key, &correlation.agent_path) {
             return;
@@ -263,9 +273,17 @@ impl TuiView {
             .iter()
             .position(|view| !self.subagents.iter().any(|row| view.matches_snapshot(row)))
         {
+            let before_key = self.active_draft_key();
+            self.save_active_session_draft();
             let removed = self.subagent_view_stack.split_off(bad_idx);
             for view in removed {
                 self.subagent_mirrors.remove(view.mirror_key());
+            }
+            if self.active_draft_key() != before_key {
+                self.restore_active_session_draft();
+                if self.subagent_view_stack.is_empty() {
+                    self.sync_queue_card_slot();
+                }
             }
         }
         for view in &mut self.subagent_view_stack {
@@ -341,6 +359,7 @@ impl TuiView {
     }
 
     pub(super) fn consume_subagent_open_request(&mut self) {
+        let from_list = std::mem::take(&mut self.subagent_open_from_list);
         let Some(request) = self.subagent_open_request.clone() else {
             return;
         };
@@ -357,6 +376,16 @@ impl TuiView {
             Some(row) => (row.session_id, row.canonical_path, row.resident),
             None => (String::new(), request, false),
         };
+        if from_list {
+            let identity = if !session_id.is_empty() {
+                session_id.clone()
+            } else {
+                agent_path.clone()
+            };
+            if !identity.is_empty() {
+                self.overlays.last_opened_subagent_session_id = Some(identity);
+            }
+        }
         if resident {
             self.open_live_subagent_entry(session_id, agent_path);
             return;
@@ -956,6 +985,225 @@ impl TuiView {
         self.install_subagent_view(session_id, agent_path, transcript, false, true);
     }
 
+    fn active_draft_key(&self) -> String {
+        match self.subagent_view_stack.last() {
+            Some(view) => view.draft_key().to_string(),
+            None => String::new(),
+        }
+    }
+
+    pub(super) fn sync_active_draft_version(&mut self) {
+        if self.editing_queue.is_some() && self.subagent_view_stack.is_empty() {
+            return;
+        }
+        let key = self.active_draft_key();
+        let draft = self.input_draft();
+        let changed = match self.session_drafts.get(&key) {
+            Some(prev) => prev.draft != draft,
+            None => !draft.text.is_empty() || !draft.image_spans.is_empty(),
+        };
+        if changed {
+            let next_gen = self
+                .session_drafts
+                .get(&key)
+                .map_or(self.active_draft_generation, |prev| prev.generation)
+                .saturating_add(1);
+            self.active_draft_generation = next_gen;
+            self.session_drafts.insert(
+                key,
+                VersionedDraft {
+                    generation: next_gen,
+                    draft,
+                },
+            );
+        }
+    }
+
+    fn save_active_session_draft(&mut self) {
+        if self.editing_queue.is_some() && self.subagent_view_stack.is_empty() {
+            return;
+        }
+        let key = self.active_draft_key();
+        let draft = self.input_draft();
+        let generation = match self.session_drafts.get(&key) {
+            Some(prev) if prev.draft == draft => prev.generation,
+            Some(prev) => prev.generation.saturating_add(1),
+            None => {
+                if draft.text.is_empty() && draft.image_spans.is_empty() {
+                    self.active_draft_generation
+                } else {
+                    self.active_draft_generation.saturating_add(1)
+                }
+            }
+        };
+        self.active_draft_generation = generation;
+        self.session_drafts
+            .insert(key, VersionedDraft { generation, draft });
+    }
+
+    fn restore_active_session_draft(&mut self) {
+        let key = self.active_draft_key();
+        let entry = self
+            .session_drafts
+            .get(&key)
+            .cloned()
+            .unwrap_or(VersionedDraft {
+                generation: 0,
+                draft: ComposerDraft {
+                    text: String::new(),
+                    image_spans: Vec::new(),
+                    image_counter: 0,
+                },
+            });
+        self.cancel_esc_arm();
+        self.input.restore_draft(
+            &entry.draft.text,
+            &entry.draft.image_spans,
+            entry.draft.image_counter,
+        );
+        self.note_composer_replaced();
+        self.active_draft_generation = entry.generation;
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_subagent_cancelling(&mut self, session_id: &str, cancelling: bool) {
+        if cancelling {
+            self.subagent_cancelling.insert(session_id.to_string());
+        } else {
+            self.subagent_cancelling.remove(session_id);
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn clear_subagent_cancelling_for_snapshot(
+        &mut self,
+        snapshot: &tools::AgentSnapshot,
+    ) {
+        if snapshot.status != tools::AgentStatus::Running {
+            if !snapshot.session_id.is_empty() {
+                self.subagent_cancelling.remove(&snapshot.session_id);
+            }
+            self.subagent_cancelling.remove(&snapshot.canonical_path);
+        }
+    }
+
+    pub(crate) fn subagent_cancel_status_line(&self) -> Option<&'static str> {
+        let view = self.active_subagent_view()?;
+        if (!view.session_id.is_empty() && self.subagent_cancelling.contains(&view.session_id))
+            || self.subagent_cancelling.contains(&view.agent_path)
+        {
+            return Some("Stopping…");
+        }
+        let snap = self
+            .subagents
+            .iter()
+            .find(|row| view.matches_snapshot(row))?;
+        (snap.resident
+            && (snap.status == tools::AgentStatus::Running || snap.active_turn_id.is_some()))
+        .then_some("Ctrl+C stop turn")
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn upgrade_replayed_subagent_view_to_live(
+        &mut self,
+        session_id: &str,
+        agent_path: &str,
+    ) {
+        let lookup_key = if !session_id.is_empty() {
+            session_id
+        } else {
+            agent_path
+        };
+        let events = if !session_id.is_empty() {
+            self.subagent_mirrors
+                .get(session_id)
+                .or_else(|| self.subagent_mirrors.get(agent_path))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.subagent_mirrors
+                .get(agent_path)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut upgraded = false;
+        let mut migrated_from: Option<String> = None;
+        for view in &mut self.subagent_view_stack {
+            if !view.matches_key_or_path(lookup_key, agent_path) {
+                continue;
+            }
+            if view.live && !view.missing {
+                continue;
+            }
+            if view.session_id.is_empty() && !session_id.is_empty() {
+                migrated_from = Some(view.agent_path.clone());
+                view.session_id = session_id.to_string();
+            }
+            let read_path = if !agent_path.is_empty() {
+                agent_path
+            } else {
+                view.agent_path.as_str()
+            };
+            let loaded = self
+                .subagent_reader
+                .as_ref()
+                .and_then(|reader| reader.read_transcript(read_path).ok());
+            match loaded {
+                Some(items) if !items.is_empty() => {
+                    replay_post_persisted_mirror_events(
+                        &mut view.transcript,
+                        &items,
+                        &events,
+                        &self.subagents,
+                    );
+                }
+                _ => {
+                    if view.missing {
+                        let mut transcript = TranscriptModel::default();
+                        transcript.set_cwd(&self.cwd);
+                        transcript.set_show_timestamps(self.transcript.show_timestamps());
+                        transcript.set_run_edit_cards(self.run_edit);
+                        transcript.set_owner_agent_path(&view.agent_path);
+                        view.transcript = transcript;
+                    }
+                    for event in &events {
+                        apply_child_event(&mut view.transcript, event);
+                    }
+                    view.transcript.sync_subagent_rows(&self.subagents);
+                }
+            }
+            view.live = true;
+            view.missing = false;
+            upgraded = true;
+        }
+        if let Some(old_path) = migrated_from {
+            if let Some(draft) = self.session_drafts.remove(&old_path) {
+                self.session_drafts
+                    .entry(session_id.to_string())
+                    .or_insert(draft);
+            }
+            if self.subagent_cancelling.remove(&old_path) {
+                self.subagent_cancelling.insert(session_id.to_string());
+            }
+            if self.overlays.last_opened_subagent_session_id.as_deref() == Some(old_path.as_str()) {
+                self.overlays.last_opened_subagent_session_id = Some(session_id.to_string());
+            }
+        }
+        if upgraded {
+            if !session_id.is_empty() {
+                self.subagent_seen_resident.remove(session_id);
+                self.subagent_reloaded_needs_disk.remove(session_id);
+            }
+            if !agent_path.is_empty() {
+                self.subagent_seen_resident.remove(agent_path);
+                self.subagent_reloaded_needs_disk.remove(agent_path);
+            }
+            self.dirty = true;
+        }
+    }
+
     fn install_subagent_view(
         &mut self,
         session_id: String,
@@ -964,6 +1212,11 @@ impl TuiView {
         live: bool,
         missing: bool,
     ) {
+        if self.subagent_view_stack.is_empty() && self.editing_queue.is_some() {
+            self.restore_queue_edit_stash();
+            self.editing_queue = None;
+        }
+        self.save_active_session_draft();
         // Keep only strict tree ancestors of `agent_path` on the stack so
         // drilling down preserves parent frames while opening a sibling or
         // ancestor cleanly unwinds back to the shared tree branch.
@@ -984,6 +1237,7 @@ impl TuiView {
             }
         }
         self.text_selection = None;
+        self.overlays.suspend_queue();
         self.subagent_view_stack.push(SubagentTranscriptView {
             session_id,
             agent_path,
@@ -998,6 +1252,7 @@ impl TuiView {
             activity_units: Vec::new(),
             activity_state: ActivityState::default(),
         });
+        self.restore_active_session_draft();
         self.dirty = true;
     }
 
@@ -1012,12 +1267,20 @@ impl TuiView {
     }
 
     pub(crate) fn close_subagent_view(&mut self) {
+        if self.subagent_view_stack.is_empty() {
+            return;
+        }
+        self.save_active_session_draft();
         let Some(view) = self.subagent_view_stack.pop() else {
             return;
         };
         let agent_path = view.agent_path.clone();
         self.drop_mirror_if_unresident(&view);
         self.text_selection = None;
+        self.restore_active_session_draft();
+        if self.subagent_view_stack.is_empty() {
+            self.sync_queue_card_slot();
+        }
         self.dirty = true;
 
         if !self.subagent_view_stack.is_empty() {
@@ -1196,6 +1459,7 @@ impl TuiView {
             task,
             subagents_overlay::status_word(status),
             &view.agent_path,
+            self.subagent_cancel_status_line(),
             width,
             palette(self.theme).dim,
         )
@@ -1458,10 +1722,28 @@ fn replay_post_persisted_mirror_events(
     }
 
     let skip_first_prompt = persisted_step_cutoff.is_some() || tail_starter_matches;
+    let mut persisted_interjections: VecDeque<&str> = tail_items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::User(u) if u.interjection && !item.is_environment_context() => {
+                Some(u.content.as_str())
+            }
+            _ => None,
+        })
+        .collect();
 
     for (idx, event) in replay_slice.iter().enumerate() {
         if idx == 0 && skip_first_prompt && matches!(event, SessionEvent::PromptStarted { .. }) {
             continue;
+        }
+        if let SessionEvent::PromptSteered { text, .. } = event {
+            if let Some(pos) = persisted_interjections
+                .iter()
+                .position(|persisted| *persisted == text.as_str())
+            {
+                persisted_interjections.remove(pos);
+                continue;
+            }
         }
         if persisted_step_cutoff.is_some_and(|cut| idx < cut)
             && matches!(
@@ -2003,6 +2285,7 @@ fn header_line(
     task: &str,
     status: &str,
     agent_id: &str,
+    cancel_status: Option<&str>,
     width: usize,
     dim: (u8, u8, u8),
 ) -> Line<'static> {
@@ -2016,8 +2299,23 @@ fn header_line(
         format!("{task} · {status}")
     };
     let suffix = id_suffix(agent_id);
-    let suffix_width = UnicodeWidthStr::width(suffix.as_str());
+    let right = match (cancel_status, suffix.is_empty()) {
+        (Some(cancel), false) => format!("{cancel}  {suffix}"),
+        (Some(cancel), true) => cancel.to_string(),
+        (None, false) => suffix.clone(),
+        (None, true) => String::new(),
+    };
+    let right_width = UnicodeWidthStr::width(right.as_str());
     let left_width = UnicodeWidthStr::width(left.as_str());
+    if !right.is_empty() && left_width + 2 + right_width <= width {
+        let pad = width - left_width - right_width;
+        return Line::from(vec![
+            Span::raw(left),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(right, Style::default().fg(rgb(dim))),
+        ]);
+    }
+    let suffix_width = UnicodeWidthStr::width(suffix.as_str());
     if !suffix.is_empty() && left_width + 2 + suffix_width <= width {
         let pad = width - left_width - suffix_width;
         return Line::from(vec![

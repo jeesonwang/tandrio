@@ -117,6 +117,51 @@ fn build_scrollback_action_hints(
     ActionHints::parts(full, compact)
 }
 
+pub(super) fn subagent_composer_target_label(
+    agent_path: &str,
+    terminal_width: usize,
+    budget: usize,
+) -> String {
+    if budget == 0 || agent_path.is_empty() {
+        return String::new();
+    }
+    let full = format!("To {agent_path}");
+    if UnicodeWidthStr::width(full.as_str()) <= budget {
+        return full;
+    }
+    if terminal_width < 30 {
+        return truncate_ellipsis(&full, budget);
+    }
+    if UnicodeWidthStr::width(agent_path) <= budget {
+        return agent_path.to_string();
+    }
+    let leaf = agent_path.rsplit('/').next().unwrap_or(agent_path);
+    let short_with_to = format!("To …/{leaf}");
+    if UnicodeWidthStr::width(short_with_to.as_str()) <= budget {
+        return short_with_to;
+    }
+    let short = format!("…/{leaf}");
+    if UnicodeWidthStr::width(short.as_str()) <= budget {
+        return short;
+    }
+    let mut rev_tail = Vec::new();
+    let mut width_used = 1usize; // leading '…'
+    for ch in leaf.chars().rev() {
+        let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width_used + ch_w > budget {
+            break;
+        }
+        width_used += ch_w;
+        rev_tail.push(ch);
+    }
+    if rev_tail.is_empty() {
+        truncate_ellipsis(&full, budget)
+    } else {
+        let tail: String = rev_tail.into_iter().rev().collect();
+        format!("…{tail}")
+    }
+}
+
 fn list_action_hints(has_rows: bool, action: Option<&str>, exit: &str) -> ActionHints {
     let mut full = Vec::new();
     let mut compact = Vec::new();
@@ -157,6 +202,9 @@ impl TuiView {
     }
 
     fn composer_action(&self) -> Option<&'static str> {
+        if self.active_subagent_view().is_some() {
+            return None;
+        }
         if self.replace_pending {
             None
         } else if self.editing_queue.is_some() {
@@ -182,6 +230,28 @@ impl TuiView {
     }
 
     fn composer_action_hints(&self) -> ActionHints {
+        if self.active_subagent_view().is_some() {
+            let mut full = Vec::new();
+            let mut compact = Vec::new();
+            let has_draft = !self.input.buffer().trim().is_empty()
+                || !self.input.image_spans().is_empty()
+                || self.input.has_pending_continuation();
+            if !self.replace_pending && has_draft {
+                full.push("Enter send");
+                compact.push("Enter send");
+            }
+            if let Some(cancel) = self.subagent_cancel_status_line() {
+                full.push(cancel);
+                compact.push(cancel);
+            }
+            if self.question_help_available() {
+                full.push("? Help");
+                if compact.is_empty() {
+                    compact.push("? Help");
+                }
+            }
+            return ActionHints::parts(full, compact);
+        }
         let mut full = Vec::new();
         let mut compact = Vec::new();
         if let Some(action) = self.composer_action() {
@@ -314,7 +384,18 @@ impl TuiView {
                 state.items.get(state.selected).map(|_| "Enter copy"),
                 "Esc close",
             )
-        } else if self.overlays.agents.is_some() {
+        } else if let Some(state) = self.overlays.subagents.as_ref() {
+            if state.selection_invalidated {
+                ActionHints::new(
+                    "Selection removed · ↑/↓ select · Esc close",
+                    "↑/↓ select · Esc",
+                )
+            } else if !self.subagents.is_empty() {
+                ActionHints::new("↑/↓ select · Enter open · Esc close", "↑/↓ · Enter · Esc")
+            } else {
+                ActionHints::new("Esc close", "Esc")
+            }
+        } else if self.overlays.agents_placeholder {
             ActionHints::new("Esc close", "Esc")
         } else if let Some(state) = self.overlays.status.as_ref() {
             if state.expanded {

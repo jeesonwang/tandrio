@@ -18,6 +18,7 @@ pub enum OverlayKind {
     Skills,
     Copy,
     Status,
+    Subagents,
     Agents,
     Model,
     Effort,
@@ -66,6 +67,7 @@ pub enum OverlayOpen {
     Status {
         lines: Vec<(String, String)>,
     },
+    Subagents,
     Agents,
     Model {
         current: String,

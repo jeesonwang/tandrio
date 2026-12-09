@@ -68,6 +68,15 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
+                OverlayOpen::Subagents => {
+                    self.cancel_esc_arm();
+                    self.dismiss_peer_modals(OverlayKind::Subagents);
+                    let ack = self.overlays.open(OverlayOpen::Subagents);
+                    self.sync_subagents_overlay();
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
                 OverlayOpen::Agents => {
                     self.cancel_esc_arm();
                     self.dismiss_peer_modals(OverlayKind::Agents);
@@ -195,6 +204,7 @@ impl TuiView {
                     page_step,
                     queued: &self.queued,
                     cwd: &self.cwd,
+                    subagents: &self.subagents,
                 };
                 let ack = self.overlays.refresh(refresh, ctx);
                 self.focus = Focus::Input;
@@ -236,6 +246,12 @@ impl TuiView {
                     OverlayKind::Status => {
                         self.cancel_esc_arm();
                         self.overlays.close(OverlayKind::Status);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Subagents => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Subagents);
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }

@@ -29,6 +29,18 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
+                if self.permission.is_none()
+                    && self.overlays.delete.is_none()
+                    && self.overlays.rewind.is_none()
+                    && !self.modal_is_open()
+                    && (self.overlays.subagents.is_some() || self.overlays.agents_placeholder)
+                {
+                    self.cancel_esc_arm();
+                    self.overlays.close(OverlayKind::Subagents);
+                    self.overlays.close(OverlayKind::Agents);
+                    self.sync_queue_card_slot();
+                    return None;
+                }
                 let editing = self.editing_queue.take();
                 let editing_prompt_id = editing.as_ref().map(|session| session.prompt_id.clone());
                 let edit_stash = editing.and_then(|session| session.stash);
@@ -37,7 +49,8 @@ impl TuiView {
                 self.close_modal();
                 self.overlays.copy = None;
                 self.overlays.status = None;
-                self.overlays.agents = None;
+                self.overlays.subagents = None;
+                self.overlays.agents_placeholder = false;
                 self.overlays.model = None;
                 self.overlays.effort = None;
                 self.overlays.fork = None;
@@ -119,6 +132,7 @@ impl TuiView {
                     page_step,
                     queued: &self.queued,
                     cwd: &self.cwd,
+                    subagents: &self.subagents,
                 };
                 self.overlays.push_query_chars(text.chars(), ctx);
                 None
@@ -136,7 +150,8 @@ impl TuiView {
                     || self.overlays.resume.is_some()
                     || self.overlays.copy.is_some()
                     || self.overlays.status.is_some()
-                    || self.overlays.agents.is_some()
+                    || self.overlays.subagents.is_some()
+                    || self.overlays.agents_placeholder
                     || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()
                     || self.overlays.fork.is_some()
@@ -160,6 +175,7 @@ impl TuiView {
                 } else {
                     self.input.insert_str(&text);
                 }
+                self.sync_active_draft_version();
                 self.sync_mention_list();
                 self.sync_queue_card_slot();
                 None
@@ -167,6 +183,7 @@ impl TuiView {
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Key(key) => {
                 let out = self.dispatch_key(key);
+                self.sync_active_draft_version();
                 self.sync_mention_list();
                 self.sync_queue_card_slot();
                 out

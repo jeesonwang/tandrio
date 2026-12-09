@@ -771,6 +771,7 @@ mod regression_tests {
             page_step: 5,
             queued: &[],
             cwd: std::path::Path::new("/"),
+            subagents: &[],
         }
     }
     #[test]

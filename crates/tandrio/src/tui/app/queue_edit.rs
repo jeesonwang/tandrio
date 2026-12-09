@@ -92,6 +92,7 @@ impl TuiView {
             };
         let submission = self.input.take_submission();
         self.note_composer_replaced();
+        self.sync_active_draft_version();
         let submission = submission?;
         if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
             return head.map(InputEvent::QueueSendNow);

@@ -52,6 +52,7 @@ impl TuiView {
                     EscArm::Clear => {
                         self.input.clear();
                         self.note_composer_replaced();
+                        self.sync_active_draft_version();
                         self.toast = None;
                         None
                     }
@@ -118,6 +119,7 @@ impl TuiView {
                 page_step,
                 queued: &self.queued,
                 cwd: &self.cwd,
+                subagents: &self.subagents,
             };
             return self.overlays.handle_key(key, ctx);
         }
@@ -139,6 +141,7 @@ impl TuiView {
                         page_step,
                         queued: &self.queued,
                         cwd: &self.cwd,
+                        subagents: &self.subagents,
                     };
                     self.overlays.push_query_chars(std::iter::once(ch), ctx);
                     return None;
@@ -170,7 +173,8 @@ impl TuiView {
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
-            || self.overlays.agents.is_some()
+            || self.overlays.subagents.is_some()
+            || self.overlays.agents_placeholder
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.fork.is_some()
@@ -179,8 +183,8 @@ impl TuiView {
             || queue_was_focused
         {
             self.cancel_esc_arm();
-            self.sync_agents_row_count();
-            if self.overlays.agents.is_some()
+            self.sync_subagents_overlay();
+            if self.overlays.subagents.is_some()
                 && key.code == KeyCode::Enter
                 && key.modifiers.is_empty()
             {
@@ -199,6 +203,7 @@ impl TuiView {
                 page_step,
                 queued: &self.queued,
                 cwd: &self.cwd,
+                subagents: &self.subagents,
             };
             let event = self.overlays.handle_key(key, ctx);
             if queue_was_focused
@@ -427,7 +432,8 @@ impl TuiView {
         self.overlays.help = None;
         self.overlays.copy = None;
         self.overlays.status = None;
-        self.overlays.agents = None;
+        self.overlays.subagents = None;
+        self.overlays.agents_placeholder = false;
         self.overlays.model = None;
         self.overlays.effort = None;
         self.overlays.fork = None;

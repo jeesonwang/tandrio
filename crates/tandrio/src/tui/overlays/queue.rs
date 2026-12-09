@@ -421,6 +421,7 @@ mod tests {
             page_step: 8,
             queued,
             cwd: Path::new("/"),
+            subagents: &[],
         }
     }
 
