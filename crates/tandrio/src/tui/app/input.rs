@@ -124,6 +124,7 @@ impl TuiView {
             return self.overlays.handle_key(key, ctx);
         }
         if self.modal_is_open()
+            && self.overlays.agents.is_none()
             && (self.overlay_view_width() < 20 || self.overlay_view_height() < 6)
         {
             if key.code == KeyCode::Esc {
@@ -174,7 +175,7 @@ impl TuiView {
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
             || self.overlays.subagents.is_some()
-            || self.overlays.agents_placeholder
+            || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.fork.is_some()
@@ -441,7 +442,7 @@ impl TuiView {
         self.overlays.copy = None;
         self.overlays.status = None;
         self.overlays.subagents = None;
-        self.overlays.agents_placeholder = false;
+        self.overlays.close(OverlayKind::Agents);
         self.overlays.model = None;
         self.overlays.effort = None;
         self.overlays.fork = None;

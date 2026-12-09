@@ -13,7 +13,7 @@ impl TuiView {
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
             || self.overlays.subagents.is_some()
-            || self.overlays.agents_placeholder
+            || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.fork.is_some()
@@ -126,6 +126,7 @@ impl TuiView {
             || self.overlays.skills.is_some()
             || self.overlays.resume.is_some()
             || self.overlays.tasks.is_some()
+            || self.overlays.agents.is_some()
     }
 
     pub(super) fn close_modal(&mut self) {
@@ -135,6 +136,7 @@ impl TuiView {
         self.overlays.close(OverlayKind::Skills);
         self.overlays.close(OverlayKind::Resume);
         self.overlays.close(OverlayKind::Tasks);
+        self.overlays.close(OverlayKind::Agents);
         self.geometry.modal_row_hits.clear();
         self.sync_queue_card_slot();
         self.dirty = true;

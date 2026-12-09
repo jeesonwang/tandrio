@@ -32,8 +32,8 @@ use crate::tui::{
 use crate::tui::{model_footer_label, model_status_label};
 use crate::ui::{
     McpsOverlayRow, McpsServerSnapshot, ModelPickerEntry, OverlayAck, OverlayCommand, OverlayKind,
-    OverlayOpen, OverlayRefresh, PromptQueueView, RewindPick, SessionPickerEntry, SessionView,
-    SkillsOverlayItem,
+    OverlayOpen, OverlayRefresh, PromptQueueView, RewindPick, RoleCatalogItem, SessionPickerEntry,
+    SessionView, SkillsOverlayItem,
 };
 
 use super::runtime::{publish_model_footer, RouteMemory, StatusSnapshot};
@@ -391,45 +391,37 @@ pub(crate) async fn open_subagents_overlay_or_text(
     }
 }
 
-fn role_source_kind_label(kind: agent::RoleSourceKind) -> &'static str {
-    match kind {
-        agent::RoleSourceKind::Project => "project",
-        agent::RoleSourceKind::User => "user",
-        agent::RoleSourceKind::Config => "config",
-        agent::RoleSourceKind::BuiltIn => "built-in",
-        agent::RoleSourceKind::Other => "other",
-    }
-}
-
 pub(crate) fn open_agents_overlay_or_text(handle: &SessionHandle, view: &mut dyn SessionView) {
-    if view.overlay(OverlayCommand::Open(OverlayOpen::Agents)) == OverlayAck::Unhosted {
+    let roles = {
         let catalog_lock = handle.role_catalog();
         let catalog = catalog_lock.read().unwrap_or_else(|p| p.into_inner());
         let mut roles = catalog.roles();
         roles.sort_by(|a, b| a.name.cmp(&b.name));
-        if roles.is_empty() {
-            view.system("no agent roles", SystemKind::Info);
-            return;
-        }
-        let summary = roles
+        roles
             .into_iter()
+            .map(|role| RoleCatalogItem::from_role(role, catalog.source(&role.name)))
+            .collect::<Vec<_>>()
+    };
+    let summary = if roles.is_empty() {
+        "No agent roles".into()
+    } else {
+        roles
+            .iter()
             .map(|role| {
-                let (kind, location) = match catalog.source(&role.name) {
-                    Some(source) => (
-                        role_source_kind_label(source.kind),
-                        source.location.as_str(),
-                    ),
-                    None => ("other", "unknown"),
-                };
-                let desc = role.description.trim();
-                if desc.is_empty() {
-                    format!("{} [{kind}: {location}]", role.name)
+                let label = RoleCatalogItem::source_label(role.source_kind).to_ascii_lowercase();
+                let location = tools::sanitize_display_text(&role.source_location);
+                let prefix = format!("{} [{label}: {location}]", role.name);
+                let description = role.description.trim();
+                if description.is_empty() {
+                    prefix
                 } else {
-                    format!("{} [{kind}: {location}] — {desc}", role.name)
+                    format!("{prefix} — {description}")
                 }
             })
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n")
+    };
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Agents { roles })) == OverlayAck::Unhosted {
         view.system(&summary, SystemKind::Info);
     }
 }

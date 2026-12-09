@@ -241,14 +241,6 @@ impl TuiView {
             ));
             card_selected = (!invalidated && !self.subagents.is_empty() && n > 0)
                 .then_some(selected.min(n.saturating_sub(1)));
-        } else if self.overlays.agents_placeholder && screen.card.height > 0 {
-            card_title = "Agents".to_string();
-            card_body_lines = vec![Line::from(Span::styled(
-                truncate_ellipsis("Agent roles catalog", inner_w.max(1)),
-                Style::default().fg(rgb(DIM)),
-            ))];
-            card_layout = Some(layout_card(screen.card, 0, card_body_lines.len(), 0, 0));
-            card_selected = None;
         } else if let Some(overlay) = self
             .overlays
             .model

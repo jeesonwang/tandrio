@@ -3551,7 +3551,9 @@ fn subagent_view_page_up_down_with_input_focus_scrolls_child_not_parent() {
 fn closed_permission_ask_does_not_dismiss_agents_overlay_or_enter_queue() {
     let mut rt = crate::session_ui_tests::test_runtime();
     let mut v = TuiView::headless_for_test(100, 24);
-    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Agents {
+        roles: Vec::new(),
+    }));
     assert!(v.overlay_open(OverlayKind::Agents));
 
     let (closed_ask, rx) = child_ask("bash", "/root/dead");
@@ -6267,7 +6269,9 @@ fn subagent_ctrl_c_targets_active_child_even_with_other_agent_ask_open_and_list_
     assert!(!v.overlay_open(OverlayKind::Subagents));
 
     // Ctrl+C when /agents is open closes overlay only.
-    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Agents {
+        roles: Vec::new(),
+    }));
     assert!(v.overlay_open(OverlayKind::Agents));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),

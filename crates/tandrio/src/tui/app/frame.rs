@@ -441,6 +441,7 @@ impl TuiView {
         };
 
         let modal_notice = self.toast.as_ref().filter(|_| modal_toast);
+        let agents_state = self.overlays.agents.as_mut().filter(|_| !hide_modals);
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
             let modal_list = &mut modal_list;
@@ -681,6 +682,9 @@ impl TuiView {
                 if let Some((area, highlights)) = permission_selection_highlights.as_ref() {
                     render_text_selection(f, *area, highlights);
                 }
+                if let Some(agents) = agents_state {
+                    agents.draw(f, chrome);
+                }
                 if draw_help {
                     if let Some(session_id) = help_session.as_deref() {
                         help_overlay::render(f, chrome, modal_list, modal_row_hits, session_id);
@@ -912,8 +916,6 @@ impl TuiView {
         let agents_rows = if self.overlays.subagents.is_some() {
             subagents_overlay::render_lines(&self.subagents, column_width.saturating_sub(2).max(1))
                 .len()
-        } else if self.overlays.agents_placeholder {
-            1
         } else {
             0
         };

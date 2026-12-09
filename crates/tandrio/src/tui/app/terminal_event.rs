@@ -32,8 +32,8 @@ impl TuiView {
                 if self.permission.is_none()
                     && self.overlays.delete.is_none()
                     && self.overlays.rewind.is_none()
-                    && !self.modal_is_open()
-                    && (self.overlays.subagents.is_some() || self.overlays.agents_placeholder)
+                    && (self.overlays.agents.is_some()
+                        || (self.overlays.subagents.is_some() && !self.modal_is_open()))
                 {
                     self.cancel_esc_arm();
                     self.overlays.close(OverlayKind::Subagents);
@@ -75,7 +75,6 @@ impl TuiView {
                 self.overlays.copy = None;
                 self.overlays.status = None;
                 self.overlays.subagents = None;
-                self.overlays.agents_placeholder = false;
                 self.overlays.model = None;
                 self.overlays.effort = None;
                 self.overlays.fork = None;
@@ -169,7 +168,8 @@ impl TuiView {
                     || self.overlays.help.is_some()
                     || self.overlays.settings.is_some()
                     || self.overlays.skills.is_some()
-                    || self.overlays.mcps.is_some() =>
+                    || self.overlays.mcps.is_some()
+                    || self.overlays.agents.is_some() =>
             {
                 let page_step = self.overlay_page_step();
                 let ctx = OverlayCtx {
@@ -197,7 +197,6 @@ impl TuiView {
                     || self.overlays.copy.is_some()
                     || self.overlays.status.is_some()
                     || self.overlays.subagents.is_some()
-                    || self.overlays.agents_placeholder
                     || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()
                     || self.overlays.fork.is_some()

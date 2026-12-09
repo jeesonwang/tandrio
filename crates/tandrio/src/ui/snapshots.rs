@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use agent::{AgentRole, PromptMode, RoleOutputSchema, RoleSource, RoleSourceKind};
 use mcp::McpServerStatus;
+use protocol::ThinkingLevel;
 use shell::{QueuedPromptView, SessionEvent};
 use skills::{SkillDiagnostic, SkillInfo};
+use tools::{ForkTurns, ToolScope};
 
 use crate::extensions_ui::SkillModalGroup;
 
@@ -42,6 +46,64 @@ pub enum SkillsOverlayItem {
         group: SkillModalGroup,
     },
     Diagnostic(SkillDiagnostic),
+}
+
+/// Display fields from an effective role definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleCatalogItem {
+    pub name: String,
+    pub description: String,
+    pub source_kind: RoleSourceKind,
+    pub source_location: String,
+    pub default_model: Option<String>,
+    pub default_reasoning_effort: Option<ThinkingLevel>,
+    pub fork_turns: Option<ForkTurns>,
+    pub can_delegate: bool,
+    pub can_background_bash: bool,
+    pub tool_scope_summary: String,
+    pub allowed_tools: Option<Vec<String>>,
+    pub disallowed_tools: BTreeSet<String>,
+    pub max_turns: Option<u32>,
+    pub prompt_mode: Option<PromptMode>,
+    pub output_schema_fields: Option<RoleOutputSchema>,
+}
+
+impl RoleCatalogItem {
+    pub(crate) fn from_role(role: &AgentRole, source: Option<&RoleSource>) -> Self {
+        let tool_scope_summary = match role.tool_scope() {
+            ToolScope::All => "All tools".into(),
+            ToolScope::AllowSet(names) => format!("{} allowed", names.len()),
+            ToolScope::Exclude(names) => format!("All except {}", names.len()),
+        };
+        Self {
+            name: role.name.clone(),
+            description: role.description.clone(),
+            source_kind: source.map_or(RoleSourceKind::Other, |source| source.kind),
+            source_location: source
+                .map_or_else(|| "unknown".into(), |source| source.location.clone()),
+            default_model: role.default_model.clone(),
+            default_reasoning_effort: role.default_reasoning_effort,
+            fork_turns: role.fork_turns,
+            can_delegate: role.can_delegate,
+            can_background_bash: role.can_background_bash,
+            tool_scope_summary,
+            allowed_tools: role.allowed_tools.clone(),
+            disallowed_tools: role.disallowed_tools.clone(),
+            max_turns: role.max_turns,
+            prompt_mode: role.prompt_mode,
+            output_schema_fields: role.output.clone(),
+        }
+    }
+
+    pub(crate) fn source_label(kind: RoleSourceKind) -> &'static str {
+        match kind {
+            RoleSourceKind::Project => "Project",
+            RoleSourceKind::User => "User",
+            RoleSourceKind::Config => "Config",
+            RoleSourceKind::BuiltIn => "Built-in",
+            RoleSourceKind::Other => "Other",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

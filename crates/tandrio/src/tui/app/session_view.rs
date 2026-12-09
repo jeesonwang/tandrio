@@ -291,7 +291,7 @@ impl SessionView for TuiView {
             self.overlays.copy = None;
             self.overlays.status = None;
             self.overlays.subagents = None;
-            self.overlays.agents_placeholder = false;
+            self.overlays.close(OverlayKind::Agents);
             self.overlays.model = None;
             self.overlays.effort = None;
             self.overlays.fork = None;
@@ -325,7 +325,7 @@ impl SessionView for TuiView {
         self.overlays.copy = None;
         self.overlays.status = None;
         self.overlays.subagents = None;
-        self.overlays.agents_placeholder = false;
+        self.overlays.close(OverlayKind::Agents);
         self.overlays.model = None;
         self.overlays.effort = None;
         self.overlays.fork = None;

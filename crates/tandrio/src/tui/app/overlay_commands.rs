@@ -85,10 +85,10 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
-                OverlayOpen::Agents => {
+                OverlayOpen::Agents { roles } => {
                     self.cancel_esc_arm();
                     self.dismiss_peer_modals(OverlayKind::Agents);
-                    let ack = self.overlays.open(OverlayOpen::Agents);
+                    let ack = self.overlays.open(OverlayOpen::Agents { roles });
                     self.focus = Focus::Input;
                     self.dirty = true;
                     ack

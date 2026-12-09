@@ -395,8 +395,6 @@ impl TuiView {
             } else {
                 ActionHints::new("Esc close", "Esc")
             }
-        } else if self.overlays.agents_placeholder {
-            ActionHints::new("Esc close", "Esc")
         } else if let Some(state) = self.overlays.status.as_ref() {
             if state.expanded {
                 return Some(ActionHints::new(
