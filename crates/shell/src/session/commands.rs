@@ -14,7 +14,7 @@ use crate::subagents::{ChildSessionConfig, ProviderOrigin, SubagentOrigins};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSubagentSkillMeta {
     pub name: String,
-    pub original_input: String,
+    pub expanded_text: String,
     pub display: SkillInvocationDisplay,
 }
 
@@ -34,6 +34,12 @@ pub trait AgentInboxDrainer: Send + Sync {
         turn_id: &str,
     ) -> Result<usize, String>;
     fn on_sampling_submitted(&self, message_ids: &[String]);
+    /// Opens a fresh capture for a main sample of the active root turn.
+    fn start_root_sample(&self, _turn_id: &str) -> Option<Arc<Mutex<super::turn::RootSampleText>>> {
+        None
+    }
+    /// Reconciles the stream with the last nonempty assistant item after a durable commit.
+    fn on_assistant_sample_committed(&self, _turn_id: &str, _message: Option<(String, bool)>) {}
     fn on_messages_compacted(&self, _message_ids: &[String]) {}
     fn wake_prompt_text(&self, _origin_message_id: Option<&str>) -> Option<String> {
         None
@@ -620,6 +626,8 @@ impl RewindReport {
         }
     }
 }
+
+pub(crate) const STEER_TARGET_ENDED: &str = "steer target ended before injection";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnOutcome {

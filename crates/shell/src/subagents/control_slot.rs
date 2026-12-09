@@ -162,6 +162,23 @@ impl AgentControl for AgentControlSlot {
             .await
     }
 
+    async fn submit_subagent_skill_input(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        input: tools::SubagentSkillInput,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        self.bound()?
+            .submit_subagent_skill_input(
+                root_session_id,
+                target_session_id,
+                input,
+                expected_turn_id,
+            )
+            .await
+    }
+
     async fn list_agents(
         &self,
         path_prefix: Option<&str>,

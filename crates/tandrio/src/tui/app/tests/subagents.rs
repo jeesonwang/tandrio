@@ -3025,6 +3025,7 @@ fn tui_multilevel_transcript_stack_drills_to_grandchild_and_returns_to_child_wit
     });
     let mut rec_snap = snapshot("/root/build/recovery", AgentStatus::Running);
     rec_snap.session_id = "sess-rec".into();
+    rec_snap.active_turn_id = Some("turn-rec".into());
     rec_snap.parent_session_id = "sess-build".into();
     rec_snap.task_line = Some("Investigate crash recovery".into());
     v.apply_event(&SessionEvent::SubagentUpdated {
@@ -6149,6 +6150,15 @@ fn subagent_slash_menu_filters_forbidden_and_blocks_manual_forbidden_submit() {
         v.input.clear();
     }
 
+    for command in ["/agents", "/subagents"] {
+        v.input.set_text(&format!("{command} extra"));
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+        assert_eq!(
+            v.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some(format!("Usage: {command}").as_str()),
+        );
+    }
+
     // Allowed /copy and /copy last route to SubagentCopy.
     v.input.set_text("/copy");
     assert_eq!(
@@ -6225,6 +6235,11 @@ fn subagent_ctrl_c_targets_active_child_even_with_other_agent_ask_open_and_list_
     v.draw().expect("draw subagent A");
     assert_eq!(v.active_subagent_path(), Some("/root/a"));
 
+    // An approval can cover this read-only modal without dismissing it.
+    v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: Vec::new(),
+    }));
+
     // Foreground permission card belongs to subagent B.
     let mut card_b = crate::tui::card::PermissionCardState::new("bash", "allow child B bash");
     card_b.source_agent_id = Some("/root/b".into());
@@ -6248,6 +6263,8 @@ fn subagent_ctrl_c_targets_active_child_even_with_other_agent_ask_open_and_list_
     );
     assert_eq!(v.subagent_cancel_status_line(), Some("Stopping…"));
 
+    assert!(v.overlay_open(OverlayKind::Skills));
+
     // Repeated Ctrl+C while waiting for confirmation is merged (no duplicate or root CtrlC).
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
@@ -6256,6 +6273,7 @@ fn subagent_ctrl_c_targets_active_child_even_with_other_agent_ask_open_and_list_
 
     // Clear permission and cancelling state to verify list overlay Ctrl+C behavior.
     v.permission = None;
+    v.overlay(OverlayCommand::Close(OverlayKind::Skills));
     v.subagent_cancel_settled(
         "sid-a",
         Some("turn-a"),
@@ -6282,6 +6300,28 @@ fn subagent_ctrl_c_targets_active_child_even_with_other_agent_ask_open_and_list_
         None
     );
     assert!(!v.overlay_open(OverlayKind::Agents));
+}
+
+#[test]
+fn subagent_ctrl_c_requires_a_turn_identity() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    let mut running = snapshot("/root/a", AgentStatus::Running);
+    running.root_session_id = "root-session".into();
+    running.session_id = "sid-a".into();
+    running.active_turn_id = None;
+    v.set_subagents(&[running]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    v.draw().expect("draw subagent");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    assert_eq!(v.subagent_cancel_status_line(), None);
+    assert_eq!(
+        v.handle_crossterm(crate::tui::test_support::key_mod(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )),
+        None,
+    );
 }
 
 #[test]
@@ -6483,4 +6523,61 @@ fn old_subagent_cancel_feedback_keeps_the_next_turn_stopping() {
     );
     assert_eq!(view.subagent_cancel_status_line(), Some("Stopping…"));
     assert!(view.toast.is_none());
+}
+
+#[test]
+fn subagent_review_image_commands_use_scoped_routing() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    push_parent_row(&mut v);
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    open_selected_row(&mut v, OPEN_AGENT);
+    for command in [
+        "/compact",
+        "/copy last",
+        "/skills review notes",
+        "/review notes",
+    ] {
+        v.input.set_text(&format!("{command} "));
+        assert!(v
+            .input
+            .insert_image(protocol::ImageRef::path("picture.png")));
+        let event = v.submit_subagent_composer();
+        if command.contains("review") {
+            assert!(
+                matches!(event, Some(InputEvent::SubagentSkillInvoke { ref name, ref args, .. }) if name == "review" && args == "notes"),
+                "{event:?}"
+            );
+        } else {
+            assert_eq!(event, None, "{command}");
+            assert!(v.toast.is_some());
+        }
+        assert_eq!(v.input.image_spans().len(), 1);
+    }
+}
+
+#[test]
+fn subagent_review_submit_upgrades_externally_reloaded_replay() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![ConversationItem::user("history")]),
+    })));
+    push_parent_row(&mut v);
+    let mut snapshot = running_snapshot(AgentStatus::Completed);
+    snapshot.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot });
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert!(!v.active_subagent_view().unwrap().is_live());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    v.input.set_text("keep going");
+    let Some(InputEvent::SubagentSubmit {
+        draft_generation, ..
+    }) = v.submit_subagent_composer()
+    else {
+        panic!("expected submit")
+    };
+    v.subagent_submit_settled(OPEN_AGENT_SID, draft_generation, Ok(()));
+    assert!(v.active_subagent_view().unwrap().is_live());
+    assert!(v.input.is_empty());
 }

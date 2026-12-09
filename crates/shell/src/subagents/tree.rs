@@ -17,6 +17,7 @@ use tools::{
 use super::config::{PersistedChildConfig, ReloadConfigError};
 use super::inbox::{NodeActivityLog, NodeInbox};
 use super::store::AgentRecord;
+use crate::session::turn::RootSampleText;
 use crate::session::{NextAgentTurn, TurnOutcome};
 
 pub(crate) fn task_line_from(message: &str) -> Option<String> {
@@ -1045,6 +1046,7 @@ struct AdmittedTurn {
     turn_finished: bool,
     claim_next_handled: bool,
     result_delivered: bool,
+    committed_assistant_message: Option<(String, bool)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1052,6 +1054,7 @@ pub(crate) struct PendingInitialTurn {
     pub runtime_gen: u64,
     pub turn_id: String,
     pub early_terminal: Option<(TurnOutcome, bool)>,
+    pub committed_assistant_message: Option<(String, bool)>,
 }
 
 /// Shared in-memory state of one agent tree; mutations hold `std::sync::Mutex<TreeState>` briefly
@@ -1059,6 +1062,7 @@ pub(crate) struct PendingInitialTurn {
 #[derive(Debug)]
 pub struct TreeState {
     root_session_id: String,
+    root_sample_text: Option<Arc<Mutex<RootSampleText>>>,
     max_resident_subagents: usize,
     last_used_seq: u64,
     next_runtime_gen: u64,
@@ -1092,6 +1096,7 @@ impl TreeState {
 
         Self {
             root_session_id: root_id,
+            root_sample_text: None,
             max_resident_subagents,
             last_used_seq: 0,
             next_runtime_gen: 2,
@@ -1124,6 +1129,72 @@ impl TreeState {
 
     pub fn root_session_id(&self) -> &str {
         &self.root_session_id
+    }
+
+    pub(super) fn start_root_turn(&mut self, turn_id: &str) {
+        self.root_sample_text = None;
+        if let Some(node) = self.nodes_by_session.get_mut(&self.root_session_id) {
+            node.status = AgentStatus::Running;
+            node.last_turn_full_message = None;
+            node.last_turn_full_truncated = false;
+        }
+        if let Some(rt) = self.runtimes_by_session.get_mut(&self.root_session_id) {
+            rt.active_turn_id = Some(turn_id.to_owned());
+        }
+    }
+
+    fn is_active_root_turn(&self, turn_id: &str) -> bool {
+        self.runtimes_by_session
+            .get(&self.root_session_id)
+            .is_some_and(|rt| rt.active_turn_id.as_deref() == Some(turn_id))
+    }
+
+    pub(super) fn start_root_sample(
+        &mut self,
+        turn_id: &str,
+    ) -> Option<Arc<Mutex<RootSampleText>>> {
+        if !self.is_active_root_turn(turn_id) {
+            return None;
+        }
+        let capture = Arc::new(Mutex::new(RootSampleText::default()));
+        self.root_sample_text = Some(Arc::clone(&capture));
+        Some(capture)
+    }
+
+    pub(super) fn commit_root_sample(&mut self, turn_id: &str, message: Option<(String, bool)>) {
+        if self.is_active_root_turn(turn_id) {
+            self.root_sample_text = None;
+            if let (Some((text, truncated)), Some(node)) = (
+                message,
+                self.nodes_by_session.get_mut(&self.root_session_id),
+            ) {
+                node.last_turn_full_message = Some(text);
+                node.last_turn_full_truncated = truncated;
+            }
+        }
+    }
+
+    pub(super) fn finish_root_turn(&mut self, turn_id: &str, status: AgentStatus) {
+        let Some(rt) = self.runtimes_by_session.get_mut(&self.root_session_id) else {
+            return;
+        };
+        if rt.active_turn_id.as_deref() != Some(turn_id) {
+            return;
+        }
+        rt.active_turn_id = None;
+        let capture = self.root_sample_text.take();
+        if let Some(node) = self.nodes_by_session.get_mut(&self.root_session_id) {
+            if matches!(status, AgentStatus::Interrupted | AgentStatus::Errored) {
+                if let Some((text, truncated)) =
+                    capture.and_then(|c| c.lock().unwrap_or_else(|p| p.into_inner()).last_message())
+                {
+                    node.last_turn_full_message = Some(text);
+                    node.last_turn_full_truncated = truncated;
+                }
+            }
+            node.status = status;
+            node.last_turn_id = Some(turn_id.to_owned());
+        }
     }
 
     pub fn reserved_slots(&self) -> usize {
@@ -1521,6 +1592,7 @@ impl TreeState {
                 turn_finished: false,
                 claim_next_handled: false,
                 result_delivered: false,
+                committed_assistant_message: None,
             },
         );
         if let Some(permit) = permit {
@@ -1528,6 +1600,29 @@ impl TreeState {
                 .bind_turn(session_id, &turn_id, permit.permit_id());
         }
         Ok(())
+    }
+
+    pub fn record_committed_assistant_message(
+        &mut self,
+        session_id: &str,
+        runtime_gen: u64,
+        turn_id: &str,
+        message: (String, bool),
+    ) {
+        if session_id == self.root_session_id {
+            self.commit_root_sample(turn_id, Some(message));
+        } else if let Some(turn) = self
+            .admitted_turns
+            .get_mut(&(session_id.into(), turn_id.into()))
+        {
+            if turn.runtime_gen == runtime_gen && !turn.result_delivered {
+                turn.committed_assistant_message = Some(message);
+            }
+        } else if let Some(turn) = self.pending_initial_turns.get_mut(session_id) {
+            if turn.runtime_gen == runtime_gen && turn.turn_id == turn_id {
+                turn.committed_assistant_message = Some(message);
+            }
+        }
     }
 
     #[allow(
@@ -1557,13 +1652,13 @@ impl TreeState {
         admitted.result_delivered = true;
         let initiator_session_id = admitted.initiator_session_id.clone();
         let agent_status = agent_status_from_turn_status(status);
-        let (full_message, full_truncated) = match last_assistant_message.as_deref() {
-            Some(text) if !text.is_empty() => {
-                let (capped, capped_truncated) = tools::cap_list_agent_message_tail(text);
-                (Some(capped), capped_truncated)
-            }
-            _ => (None, false),
-        };
+        let committed = admitted.committed_assistant_message.take();
+        let (full_message, full_truncated) = last_assistant_message
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .map(tools::cap_list_agent_message_tail)
+            .or(committed)
+            .map_or((None, false), |(text, truncated)| (Some(text), truncated));
 
         let is_active_on_current_runtime =
             self.runtimes_by_session.get(session_id).is_some_and(|rt| {
@@ -1641,7 +1736,6 @@ impl TreeState {
             finished_turn_id,
             outcome,
             None,
-            None,
             allow_chain,
         )
     }
@@ -1652,7 +1746,6 @@ impl TreeState {
         finished_turn_id: &str,
         outcome: &TurnOutcome,
         resolved_terminal: Option<(AgentTurnStatus, Option<String>, bool)>,
-        resolved_full: Option<(Option<String>, bool)>,
         allow_chain: bool,
     ) -> Option<NextAgentTurn> {
         let (runtime_gen, stopping, active_turn_id) = {
@@ -1675,19 +1768,30 @@ impl TreeState {
             return None;
         }
 
-        let (was_result_delivered, admitted_origin_message_id) = {
+        let (was_result_delivered, admitted_origin_message_id, committed_assistant_message) = {
             let admitted = self.admitted_turns.get_mut(&turn_key)?;
             if admitted.runtime_gen != runtime_gen || admitted.claim_next_handled {
                 return None;
             }
             admitted.claim_next_handled = true;
             admitted.turn_finished = true;
+            // An interrupted sample may have emitted text after the last commit.
+            // Leave its message to terminal routing, which also sees that stream.
+            let committed = match outcome {
+                TurnOutcome::Completed { .. } | TurnOutcome::Empty => {
+                    admitted.committed_assistant_message.clone()
+                }
+                _ => None,
+            };
             (
                 admitted.result_delivered,
                 admitted.origin_message_id.clone(),
+                committed,
             )
         };
 
+        let (full_message, full_truncated) = committed_assistant_message
+            .map_or((None, false), |(text, truncated)| (Some(text), truncated));
         let followup_meta = self.nodes_by_session.get(session_id).and_then(|node| {
             node.inbox.first_pending_followup().map(|env| {
                 (
@@ -1730,8 +1834,8 @@ impl TreeState {
                     {
                         node.last_turn_message = None;
                         node.last_turn_truncated = false;
-                        node.last_turn_full_message = None;
-                        node.last_turn_full_truncated = false;
+                        node.last_turn_full_message = full_message;
+                        node.last_turn_full_truncated = full_truncated;
                     }
                     node.last_turn_id = Some(finished_turn_id.to_string());
                     if !node.is_root() {
@@ -1748,6 +1852,7 @@ impl TreeState {
                         turn_finished: false,
                         claim_next_handled: false,
                         result_delivered: false,
+                        committed_assistant_message: None,
                     },
                 );
                 return Some(NextAgentTurn {
@@ -1780,13 +1885,8 @@ impl TreeState {
                         node.last_turn_truncated = false;
                     }
                 }
-                if let Some((full_message, full_truncated)) = resolved_full {
-                    node.last_turn_full_message = full_message;
-                    node.last_turn_full_truncated = full_truncated;
-                } else if node.last_turn_id.as_deref() != Some(finished_turn_id) {
-                    node.last_turn_full_message = None;
-                    node.last_turn_full_truncated = false;
-                }
+                node.last_turn_full_message = full_message;
+                node.last_turn_full_truncated = full_truncated;
             }
             node.last_turn_id = Some(finished_turn_id.to_string());
         }
@@ -1886,6 +1986,7 @@ impl TreeState {
                         turn_finished: false,
                         claim_next_handled: false,
                         result_delivered: false,
+                        committed_assistant_message: None,
                     },
                 );
                 return Some(NextAgentTurn {

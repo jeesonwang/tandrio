@@ -681,6 +681,22 @@ impl InputBox {
 
     pub fn restore_draft(&mut self, text: &str, spans: &[ImageSpan], image_counter: usize) {
         self.pre_mutate(MutationKind::Replace);
+        self.load_draft(text, spans, image_counter);
+    }
+
+    pub(crate) fn switch_session_draft(
+        &mut self,
+        text: &str,
+        spans: &[ImageSpan],
+        image_counter: usize,
+    ) {
+        self.undo = UndoState::default();
+        self.preferred_col = None;
+        self.edit_live();
+        self.load_draft(text, spans, image_counter);
+    }
+
+    fn load_draft(&mut self, text: &str, spans: &[ImageSpan], image_counter: usize) {
         self.buffer = text.to_string();
         self.image_spans = spans.to_vec();
         self.image_counter = image_counter.max(image_display_high_water(spans));

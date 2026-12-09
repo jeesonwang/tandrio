@@ -169,6 +169,16 @@ pub trait SessionView: Send {
     fn set_input_draft(&mut self, draft: &ComposerDraft) {
         self.set_input(&draft.text);
     }
+    fn root_input_draft(&self) -> ComposerDraft {
+        self.input_draft()
+    }
+    fn restore_root_input_draft(&mut self, draft: ComposerDraft) {
+        if draft.text.is_empty() {
+            self.clear_input();
+        } else {
+            self.set_input_draft(&draft);
+        }
+    }
     fn take_input_submission(&mut self) -> Option<Submission> {
         let text = self.take_input()?;
         Some(Submission {

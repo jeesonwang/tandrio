@@ -289,22 +289,15 @@ pub fn rewind_picks_from_items(items: &[ConversationItem]) -> Vec<RewindPick> {
 
 pub(crate) async fn handle_copy_command(handle: &SessionHandle, view: &mut dyn SessionView) {
     let items = handle.items().await.unwrap_or_default();
-    match copy_overlay_from_items(&items) {
-        None => {
-            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy {
-                items: Vec::new(),
-            })) == OverlayAck::Unhosted
-            {
-                view.system("no assistant reply to copy", SystemKind::Info);
-            }
-        }
-        Some(items) => {
-            let newest = items[0].clone();
-            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy { items }))
-                == OverlayAck::Unhosted
-            {
-                crate::tui::copy_text_best_effort(newest);
-            }
+    show_copy_overlay(view, copy_overlay_from_items(&items).unwrap_or_default());
+}
+
+fn show_copy_overlay(view: &mut dyn SessionView, items: Vec<String>) {
+    let newest = items.first().cloned();
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Copy { items })) == OverlayAck::Unhosted {
+        match newest {
+            Some(text) => crate::tui::copy_text_best_effort(text),
+            None => view.system("no assistant reply to copy", SystemKind::Info),
         }
     }
 }
@@ -316,44 +309,23 @@ pub(crate) async fn handle_subagent_copy_command(
     last_only: bool,
     view: &mut dyn SessionView,
 ) {
-    let mut copied = handle
-        .agent_control()
-        .and_then(|ctl| ctl.read_transcript(agent_path).ok())
-        .and_then(|items| copy_overlay_from_items(&items));
-    if copied.is_none() {
-        if let Ok(snapshots) = handle.agent_snapshots().await {
-            copied = snapshots
-                .into_iter()
-                .find(|snap| {
-                    (!session_id.is_empty() && snap.session_id == session_id)
-                        || (!agent_path.is_empty() && snap.canonical_path == agent_path)
-                })
-                .and_then(|snap| snap.message)
-                .filter(|msg| !msg.trim().is_empty())
-                .map(|msg| vec![msg]);
-        }
+    let target = if session_id.is_empty() {
+        Some(agent_path.to_string())
+    } else {
+        handle.agent_snapshots().await.ok().and_then(|rows| {
+            rows.into_iter()
+                .find(|row| row.session_id == session_id)
+                .map(|row| row.canonical_path)
+        })
+    };
+    let mut replies = target
+        .and_then(|path| handle.agent_control()?.read_transcript(&path).ok())
+        .and_then(|items| copy_overlay_from_items(&items))
+        .unwrap_or_default();
+    if last_only {
+        replies.truncate(1);
     }
-    match copied {
-        None => {
-            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy {
-                items: Vec::new(),
-            })) == OverlayAck::Unhosted
-            {
-                view.system("no assistant reply to copy", SystemKind::Info);
-            }
-        }
-        Some(mut items) => {
-            if last_only {
-                items.truncate(1);
-            }
-            let newest = items[0].clone();
-            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy { items }))
-                == OverlayAck::Unhosted
-            {
-                crate::tui::copy_text_best_effort(newest);
-            }
-        }
-    }
+    show_copy_overlay(view, replies);
 }
 
 pub(crate) async fn open_subagents_overlay_or_text(

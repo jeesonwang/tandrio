@@ -32,9 +32,7 @@ impl TuiView {
             return EscPolicy::NotEsc;
         }
         if self.editing_queue.is_some() && !self.overlays.queue_focused() {
-            self.restore_queue_edit_stash();
-            self.editing_queue = None;
-            return EscPolicy::Handled(Some(InputEvent::QueueAbortEdit { drain: true }));
+            return EscPolicy::Handled(self.abort_queue_edit());
         }
         // The pill advertises Esc only while older rows hide the tail.
         if !self.follow {

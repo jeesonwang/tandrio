@@ -1073,20 +1073,9 @@ impl TuiView {
 
     fn restore_active_session_draft(&mut self) {
         let key = self.active_draft_key();
-        let entry = self
-            .session_drafts
-            .get(&key)
-            .cloned()
-            .unwrap_or(VersionedDraft {
-                generation: 0,
-                draft: ComposerDraft {
-                    text: String::new(),
-                    image_spans: Vec::new(),
-                    image_counter: 0,
-                },
-            });
+        let entry = self.session_drafts.get(&key).cloned().unwrap_or_default();
         self.cancel_esc_arm();
-        self.input.restore_draft(
+        self.input.switch_session_draft(
             &entry.draft.text,
             &entry.draft.image_spans,
             entry.draft.image_counter,
@@ -1153,9 +1142,7 @@ impl TuiView {
             .subagents
             .iter()
             .find(|row| view.matches_snapshot(row))?;
-        (snap.resident
-            && (snap.status == tools::AgentStatus::Running || snap.active_turn_id.is_some()))
-        .then_some("Ctrl+C stop turn")
+        (snap.resident && snap.active_turn_id.is_some()).then_some("Ctrl+C stop turn")
     }
 
     pub(crate) fn upgrade_replayed_subagent_view_to_live(
@@ -1327,10 +1314,6 @@ impl TuiView {
         live: bool,
         missing: bool,
     ) {
-        if self.subagent_view_stack.is_empty() && self.editing_queue.is_some() {
-            self.restore_queue_edit_stash();
-            self.editing_queue = None;
-        }
         self.save_active_session_draft();
         // Keep only strict tree ancestors of `agent_path` on the stack so
         // drilling down preserves parent frames while opening a sibling or
@@ -1753,6 +1736,7 @@ impl TuiView {
         name: String,
         args: String,
         original_input: String,
+        image_spans: Vec<protocol::ImageSpan>,
     ) -> Option<InputEvent> {
         let (root_session_id, session_id, agent_path, expected_turn_id) =
             self.ensure_subagent_submit_ready()?;
@@ -1767,6 +1751,7 @@ impl TuiView {
             name,
             args,
             original_input,
+            image_spans,
         })
     }
 
@@ -1796,75 +1781,93 @@ impl TuiView {
         if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
             return None;
         }
-        if submission.image_spans.is_empty() {
-            match crate::input::parse_input(&submission.command_text) {
-                crate::input::ParsedInput::Empty => return None,
-                crate::input::ParsedInput::Prompt(_) => {}
-                crate::input::ParsedInput::Slash(cmd) => {
-                    if let crate::input::SlashCommand::Unknown(ref raw) = cmd {
-                        if !crate::session_ui::is_removed_skill_slash(raw) {
-                            if let Some((name, args)) = crate::session_ui::unknown_skill_parts(raw)
-                            {
-                                let canonical_name =
-                                    self.matching_skill_slash_name(&name).unwrap_or(name);
-                                return self.build_subagent_skill_invoke(
-                                    canonical_name,
-                                    args,
-                                    submission.text,
-                                );
-                            }
-                        }
-                    }
-                    if !crate::input::is_subagent_allowed_command(&cmd) {
-                        self.toast(
-                            "Only available in root session",
-                            Duration::from_secs(2),
-                            ToastKind::Info,
-                        );
-                        return None;
-                    }
-                    match cmd {
-                        crate::input::SlashCommand::SkillInvoke { name, args } => {
+        match crate::input::parse_input(&submission.command_text) {
+            crate::input::ParsedInput::Empty if submission.image_spans.is_empty() => return None,
+            crate::input::ParsedInput::Empty | crate::input::ParsedInput::Prompt(_) => {}
+            crate::input::ParsedInput::Slash(cmd) => {
+                if let crate::input::SlashCommand::Unknown(ref raw) = cmd {
+                    if !crate::session_ui::is_removed_skill_slash(raw) {
+                        if let Some((name, args)) = crate::session_ui::unknown_skill_parts(raw) {
                             let canonical_name =
                                 self.matching_skill_slash_name(&name).unwrap_or(name);
                             return self.build_subagent_skill_invoke(
                                 canonical_name,
                                 args,
                                 submission.text,
+                                submission.image_spans,
                             );
                         }
-                        crate::input::SlashCommand::Copy => {
-                            let last_only =
-                                submission.command_text.split_whitespace().nth(1) == Some("last");
-                            let _ = self.input.take_submission();
-                            self.note_composer_replaced();
-                            self.sync_active_draft_version();
-                            let (_, session_id, agent_path, _) = self.active_subagent_target()?;
-                            return Some(InputEvent::SubagentCopy {
-                                session_id,
-                                agent_path,
-                                last_only,
-                            });
-                        }
-                        crate::input::SlashCommand::Help
-                        | crate::input::SlashCommand::Subagents
-                        | crate::input::SlashCommand::Agents
-                        | crate::input::SlashCommand::Tasks
-                        | crate::input::SlashCommand::McpList
-                        | crate::input::SlashCommand::SkillsList => {
-                            let _ = self.input.take_submission();
-                            self.note_composer_replaced();
-                            self.sync_active_draft_version();
-                            return Some(InputEvent::Line(submission.text));
-                        }
-                        _ => {
-                            self.toast(
-                                "Only available in root session",
-                                Duration::from_secs(2),
-                                ToastKind::Info,
-                            );
-                            return None;
-                        }
+                    }
+                }
+                if let crate::input::SlashCommand::InvalidUsage {
+                    command: "/agents" | "/subagents",
+                    usage,
+                } = &cmd
+                {
+                    self.toast(
+                        &format!("Usage: {usage}"),
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
+                    return None;
+                }
+                if !crate::input::is_subagent_allowed_command(&cmd) {
+                    self.toast(
+                        "Only available in root session",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
+                    return None;
+                }
+                match cmd {
+                    crate::input::SlashCommand::SkillInvoke { name, args } => {
+                        let canonical_name = self.matching_skill_slash_name(&name).unwrap_or(name);
+                        return self.build_subagent_skill_invoke(
+                            canonical_name,
+                            args,
+                            submission.text,
+                            submission.image_spans,
+                        );
+                    }
+                    _ if !submission.image_spans.is_empty() => {
+                        self.toast(
+                            "This command does not accept images",
+                            Duration::from_secs(2),
+                            ToastKind::Info,
+                        );
+                        return None;
+                    }
+                    crate::input::SlashCommand::Copy => {
+                        let last_only =
+                            submission.command_text.split_whitespace().nth(1) == Some("last");
+                        let _ = self.input.take_submission();
+                        self.note_composer_replaced();
+                        self.sync_active_draft_version();
+                        let (_, session_id, agent_path, _) = self.active_subagent_target()?;
+                        return Some(InputEvent::SubagentCopy {
+                            session_id,
+                            agent_path,
+                            last_only,
+                        });
+                    }
+                    crate::input::SlashCommand::Help
+                    | crate::input::SlashCommand::Subagents
+                    | crate::input::SlashCommand::Agents
+                    | crate::input::SlashCommand::Tasks
+                    | crate::input::SlashCommand::McpList
+                    | crate::input::SlashCommand::SkillsList => {
+                        let _ = self.input.take_submission();
+                        self.note_composer_replaced();
+                        self.sync_active_draft_version();
+                        return Some(InputEvent::Line(submission.text));
+                    }
+                    _ => {
+                        self.toast(
+                            "Only available in root session",
+                            Duration::from_secs(2),
+                            ToastKind::Info,
+                        );
+                        return None;
                     }
                 }
             }
@@ -1922,7 +1925,7 @@ impl TuiView {
             );
             return None;
         }
-        if snap.status != tools::AgentStatus::Running && snap.active_turn_id.is_none() {
+        if snap.active_turn_id.is_none() {
             self.toast(
                 "Subagent is not running",
                 Duration::from_secs(2),
@@ -1977,6 +1980,21 @@ impl TuiView {
             .is_some_and(|view| !view.session_id.is_empty() && view.session_id == session_id);
         match outcome {
             Ok(()) => {
+                if let Some(path) = self
+                    .subagent_view_stack
+                    .iter()
+                    .find(|view| {
+                        view.session_id == session_id
+                            && !view.live
+                            && self
+                                .subagents
+                                .iter()
+                                .any(|row| view.matches_snapshot(row) && row.resident)
+                    })
+                    .map(|view| view.agent_path.clone())
+                {
+                    self.upgrade_replayed_subagent_view_to_live(session_id, &path);
+                }
                 if active_matches {
                     if self.active_draft_generation == draft_generation {
                         self.input.clear();

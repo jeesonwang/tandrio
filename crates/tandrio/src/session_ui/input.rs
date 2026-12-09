@@ -11,8 +11,7 @@ use shell::SessionCommand;
 use super::commands::apply_setting_cycle;
 use super::overlay_build::{
     ephemeral_info, handle_subagent_copy_command, resume_picker_entries, session_operation_error,
-    start_mcp_reconnect, start_skills_reload, sync_skills_cache_and_view, toggle_skill_enabled,
-    SkillToggleContext,
+    start_mcp_reconnect, start_skills_reload, toggle_skill_enabled, SkillToggleContext,
 };
 use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime, SubagentCancelResult, SubagentSubmitResult};
@@ -144,6 +143,7 @@ impl SessionRuntime {
                         session_id,
                         agent_path,
                         draft_generation,
+                        refresh_skills: false,
                         outcome,
                     });
                 });
@@ -158,6 +158,7 @@ impl SessionRuntime {
                 name,
                 args,
                 original_input,
+                image_spans,
             } => {
                 if let Some(reason) = self.subagent_submit_blocked_reason() {
                     view.subagent_submit_settled(
@@ -175,28 +176,6 @@ impl SessionRuntime {
                     );
                     return None;
                 }
-                if self.handle.skills_dirty() {
-                    match self
-                        .handle
-                        .refresh_dirty_skills(&tokio_util::sync::CancellationToken::new())
-                        .await
-                    {
-                        Ok(fresh) => {
-                            sync_skills_cache_and_view(
-                                view,
-                                &self.handle,
-                                &mut self.skills_cache,
-                                Some(fresh),
-                                self.skill_user_dir.as_deref(),
-                                self.skill_home.as_deref(),
-                            );
-                        }
-                        Err(err) => {
-                            view.subagent_submit_settled(&session_id, draft_generation, Err(err));
-                            return None;
-                        }
-                    }
-                }
                 if !self
                     .in_flight_subagent_submits
                     .insert((session_id.clone(), draft_generation))
@@ -207,12 +186,15 @@ impl SessionRuntime {
                 let tx = self.subagent_submit_tx.clone();
                 tokio::spawn(async move {
                     let outcome = match subagents
-                        .submit_subagent_user_skill(
+                        .submit_subagent_skill_input(
                             &root_session_id,
                             &session_id,
-                            &name,
-                            args,
-                            original_input,
+                            tools::SubagentSkillInput {
+                                name,
+                                args,
+                                original_input,
+                                image_spans,
+                            },
                             expected_turn_id.as_deref(),
                         )
                         .await
@@ -225,6 +207,7 @@ impl SessionRuntime {
                         session_id,
                         agent_path,
                         draft_generation,
+                        refresh_skills: true,
                         outcome,
                     });
                 });

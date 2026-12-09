@@ -889,7 +889,7 @@ impl SessionActor {
             .is_some_and(|run| self.has_active_lease_for_key(&run.key))
     }
 
-    fn clear_target(&mut self, target: &TurnKey) {
+    fn clear_target(&mut self, target: &TurnKey, retry_strict_steer: bool) {
         let mut dropped = Vec::new();
         let mut index = 0;
         while index < self.queued.len() {
@@ -905,7 +905,14 @@ impl SessionActor {
             index += 1;
         }
         for row in dropped {
-            self.complete_queued(row, TurnOutcome::Cancelled);
+            let outcome = if retry_strict_steer {
+                TurnOutcome::Error {
+                    message: super::commands::STEER_TARGET_ENDED.into(),
+                }
+            } else {
+                TurnOutcome::Cancelled
+            };
+            self.complete_queued(row, outcome);
         }
     }
 
@@ -1938,7 +1945,7 @@ impl SessionActor {
         let mut prepared = Vec::with_capacity(if budget.is_some() { count } else { 0 });
         if let Some(budget) = &budget {
             for row in self.queued.iter().filter(matches_row) {
-                let steer_event_text = queued_steer_event_text(row);
+                let steer_event_text = queued_text(row);
                 let source = match budget.try_reserve(
                     1,
                     std::mem::size_of::<SessionEvent>()
@@ -2051,22 +2058,27 @@ impl SessionActor {
                             .events
                             .send(SessionEvent::PromptSteered {
                                 prompt_id: row.prompt_id.clone(),
-                                text: queued_steer_event_text(&row),
+                                text: queued_text(&row),
                             })
                             .map_err(|error| error.store(&mut failure))
                     };
                 self.turn_ctx.events.finish_before_start(&row.prompt_id);
-                if matches!(result, Err(error) if error.is_budget()) {
+                let budget_failed = matches!(result, Err(error) if error.is_budget());
+                if budget_failed {
                     self.turn_ctx.events.note_budget_failure();
                     self.signal_cancel_worker();
-                    let _ = row.respond_to.send(TurnOutcome::Error {
-                        message: "content budget exceeded".into(),
-                    });
-                } else {
-                    let _ = row.respond_to.send(TurnOutcome::Steered {
-                        target_prompt_id: target_prompt_id.clone(),
-                    });
                 }
+                // The interjection is already in history, even if publishing its event failed.
+                let outcome = if budget_failed && !row.strict_steer {
+                    TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    }
+                } else {
+                    TurnOutcome::Steered {
+                        target_prompt_id: target_prompt_id.clone(),
+                    }
+                };
+                let _ = row.respond_to.send(outcome);
             } else {
                 index += 1;
             }
@@ -2123,16 +2135,15 @@ impl SessionActor {
             }
             Some(PendingTurnTransition::QueueSendNow { prompt_id }) => {
                 self.move_queued_to_front(&prompt_id);
-                self.clear_target(target);
+                self.clear_target(target, false);
             }
             Some(PendingTurnTransition::Cancel {
                 drop_queue: false, ..
             })
-            | Some(PendingTurnTransition::Finish)
             | Some(PendingTurnTransition::TerminalError) => {
-                self.clear_target(target);
+                self.clear_target(target, false);
             }
-            None => {}
+            Some(PendingTurnTransition::Finish) | None => {}
         }
     }
 
@@ -2490,7 +2501,7 @@ impl SessionActor {
             self.drain_task_events();
         }
         let persisted_prompt_index = match (&request, opts.skill.as_ref()) {
-            (TurnRequest::Prompt { text, image_spans }, Some(skill)) => {
+            (TurnRequest::Prompt { image_spans, .. }, Some(skill)) => {
                 let index = match self.turn_ctx.chat.reserve_prompt_index().await {
                     Ok(index) => index,
                     Err(error) => {
@@ -2513,13 +2524,13 @@ impl SessionActor {
                     .chat
                     .push_item(protocol::ConversationItem::User(protocol::UserItem {
                         client_message: None,
-                        content: text.clone(),
+                        content: skill.expanded_text.clone(),
                         images: super::commands::image_refs_in_span_order(image_spans),
                         prompt_index: Some(index),
                         skill_invocation: Some(skill.display.clone()),
                         created_at: None,
                         interjection: false,
-                        user_authored_text: Some(skill.original_input.clone()),
+                        user_authored_text: Some(skill.display.original_input.clone()),
                     }))
                     .await
                 {
@@ -2629,7 +2640,10 @@ impl SessionActor {
         }
         let generation = self.allocate_turn_generation();
         let (text, skill_name) = if let Some(skill) = opts.skill.as_ref() {
-            (skill.original_input.clone(), Some(skill.name.clone()))
+            (
+                skill.display.original_input.clone(),
+                Some(skill.name.clone()),
+            )
         } else {
             match request {
                 TurnRequest::Prompt { text, .. } => (text.clone(), None),
@@ -2970,7 +2984,10 @@ impl SessionActor {
         });
         if !is_synthetic_wake || is_child_agent_wake {
             let (text, skill_name) = if let Some(skill) = opts.skill.as_ref() {
-                (skill.original_input.clone(), Some(skill.name.clone()))
+                (
+                    skill.display.original_input.clone(),
+                    Some(skill.name.clone()),
+                )
             } else {
                 match request {
                     TurnRequest::Prompt { text, .. } => (text.clone(), None),
@@ -4070,7 +4087,7 @@ impl SessionActor {
         };
         self.move_queued_to_front(&prompt_id);
         if let Some(key) = self.running.as_ref().map(|run| run.key.clone()) {
-            self.clear_target(&key);
+            self.clear_target(&key, false);
         }
         self.publish_queue_state();
     }
@@ -4150,7 +4167,7 @@ impl SessionActor {
         }
         if !drop_queue && !self.has_active_lease_for_running() {
             if let Some(key) = self.running.as_ref().map(|run| run.key.clone()) {
-                self.clear_target(&key);
+                self.clear_target(&key, false);
             }
         }
         self.cancel_running(respond_to);
@@ -4202,7 +4219,7 @@ impl SessionActor {
         });
         if !self.has_active_lease_for_running() {
             if let Some(key) = self.running.as_ref().map(|run| run.key.clone()) {
-                self.clear_target(&key);
+                self.clear_target(&key, false);
             }
         }
         if let Some(run) = self.running.as_mut() {
@@ -4291,6 +4308,11 @@ impl SessionActor {
             taint.note_turn_finished(&run.prompt_id);
         }
         let pending = run.pending.unwrap_or(PendingTurnTransition::Finish);
+        let mut outcome = Self::reject_steered_turn_ended(
+            run.finished_outcome
+                .take()
+                .unwrap_or(TurnOutcome::Cancelled),
+        );
         match &pending {
             PendingTurnTransition::Cancel {
                 drop_queue: true,
@@ -4303,21 +4325,18 @@ impl SessionActor {
             }
             PendingTurnTransition::QueueSendNow { prompt_id } => {
                 self.move_queued_to_front(prompt_id);
-                self.clear_target(&run.key);
+                self.clear_target(&run.key, false);
             }
             PendingTurnTransition::Cancel {
                 drop_queue: false, ..
             }
-            | PendingTurnTransition::Finish
             | PendingTurnTransition::TerminalError => {
-                self.clear_target(&run.key);
+                self.clear_target(&run.key, false);
+            }
+            PendingTurnTransition::Finish => {
+                self.clear_target(&run.key, !matches!(outcome, TurnOutcome::Cancelled));
             }
         }
-        let mut outcome = Self::reject_steered_turn_ended(
-            run.finished_outcome
-                .take()
-                .unwrap_or(TurnOutcome::Cancelled),
-        );
         let mut pause_queue = false;
         if let TurnOutcome::WaitingUser {
             question_id,
@@ -5165,7 +5184,10 @@ impl SessionActor {
             }
             self.flush_pending_task_notices_before_user_turn().await;
             let skill_invocation = opts.skill.as_ref().map(|s| s.display.clone());
-            let user_authored_text = opts.skill.as_ref().map(|s| s.original_input.clone());
+            let user_authored_text = opts
+                .skill
+                .as_ref()
+                .map(|s| s.display.original_input.clone());
             let registration = async {
                 let previous_items = self.turn_ctx.chat.items().await?.try_to_mutable()?;
                 let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
@@ -5177,7 +5199,11 @@ impl SessionActor {
                     .chat
                     .push_item(protocol::ConversationItem::User(protocol::UserItem {
                         client_message: None,
-                        content: text.clone(),
+                        content: opts
+                            .skill
+                            .as_ref()
+                            .map_or(text, |s| &s.expanded_text)
+                            .clone(),
                         images: super::commands::image_refs_in_span_order(image_spans),
                         prompt_index: Some(index),
                         skill_invocation,
@@ -9523,13 +9549,6 @@ fn queued_text(prompt: &QueuedPrompt) -> String {
         TurnRequest::Skill { original_input, .. } => original_input.clone(),
         TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => String::new(),
     }
-}
-
-fn queued_steer_event_text(prompt: &QueuedPrompt) -> String {
-    if let Some(skill) = prompt.skill.as_ref() {
-        return skill.original_input.clone();
-    }
-    queued_text(prompt)
 }
 
 fn queued_image_spans(prompt: &QueuedPrompt) -> Vec<ImageSpan> {

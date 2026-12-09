@@ -68,6 +68,7 @@ pub(crate) struct SubagentSubmitResult {
     pub session_id: String,
     pub agent_path: String,
     pub draft_generation: u64,
+    pub refresh_skills: bool,
     pub outcome: Result<tools::SubagentUserSubmitOutcome, String>,
 }
 

@@ -15818,7 +15818,9 @@ async fn subagent_ctrl_c_dedupes_in_flight_and_keeps_unconfirmed_not_interrupted
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
-    struct LocalSkillSource;
+    struct LocalSkillSource {
+        gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    }
     impl skills::DiscoverySource for LocalSkillSource {
         fn read(
             &self,
@@ -15847,7 +15849,12 @@ async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
                     > + Send,
             >,
         > {
+            let gate = self.gate.lock().unwrap().take();
             Box::pin(async move {
+                if let Some((started, release)) = gate {
+                    started.notify_one();
+                    release.notified().await;
+                }
                 let entries = match std::fs::read_dir(&path) {
                     Ok(rd) => rd,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -15934,9 +15941,12 @@ async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
     .await
     .expect("session");
 
+    let source = Arc::new(LocalSkillSource {
+        gate: Mutex::new(None),
+    });
     handle
         .extensions()
-        .set_discovery_source(Some(Arc::new(LocalSkillSource)));
+        .set_discovery_source(Some(source.clone()));
     handle.extensions().configure_skills(
         skills::SkillsConfig::default(),
         skills::DiscoveryRoots {
@@ -16027,6 +16037,9 @@ async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
         "---\nname: fresh-skill\ndescription: Fresh\n---\nFRESH-SKILL-BODY $ARGUMENTS\n",
     )
     .unwrap();
+    let scan_started = Arc::new(tokio::sync::Notify::new());
+    let scan_release = Arc::new(tokio::sync::Notify::new());
+    *source.gate.lock().unwrap() = Some((scan_started.clone(), scan_release.clone()));
     ext.mark_skills_dirty();
 
     // Type `/fresh-skill hello` directly in TuiView while skill_slash has NOT refreshed yet, then Enter.
@@ -16037,7 +16050,38 @@ async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
             ))
             .unwrap();
     }
+    timeout(Duration::from_secs(2), async {
+        while tui.lock().unwrap().input.buffer() != "/fresh-skill hello" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let image = protocol::ImageRef::remote("https://example.test/skill-attachment.png").unwrap();
+    assert!(tui.lock().unwrap().input.insert_image(image.clone()));
     term_tx.send(enter_key()).unwrap();
+
+    timeout(Duration::from_secs(2), scan_started.notified())
+        .await
+        .expect("skill scan started");
+    term_tx
+        .send(crossterm::event::Event::Key(KeyCode::Esc.into()))
+        .unwrap();
+    let returned = timeout(Duration::from_secs(2), async {
+        while tui.lock().unwrap().active_subagent_path().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    scan_release.notify_one();
+    returned.expect("Esc must return to root while child skill discovery is pending");
+    {
+        let mut view = tui.lock().unwrap();
+        view.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        view.handle_crossterm(enter_key());
+        view.draw().unwrap();
+        assert_eq!(view.active_subagent_path(), Some("/root/worker"));
+    }
 
     // Child probe must receive expanded skill turn, live ExtensionOps catalog must refresh, and draft clears.
     timeout(Duration::from_secs(5), async {
@@ -16047,7 +16091,7 @@ async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
                 probes.first().is_some_and(|probe| {
                     probe.requests.lock().unwrap().iter().any(|req| {
                         req.items.iter().any(|item| {
-                            matches!(item, ConversationItem::User(u) if u.content.contains("FRESH-SKILL-BODY hello"))
+                            matches!(item, ConversationItem::User(u) if u.content.contains("FRESH-SKILL-BODY hello") && u.images == std::slice::from_ref(&image))
                         })
                     })
                 })
@@ -16087,6 +16131,7 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let second_started = Arc::new(Notify::new());
+    let accepted = Arc::new(Notify::new());
     let (child_sampler, child_probe) = scripted_handle(vec![
         ScriptedResponse::Gated {
             started: started.clone(),
@@ -16150,6 +16195,15 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
                 .unwrap()
                 .take()
                 .expect("one child sampler")
+        })
+        .with_child_observer({
+            let accepted = accepted.clone();
+            move |child| {
+                child.set_subagent_taint_test_hold(Some(shell::session::SubagentTaintTestHold {
+                    started: accepted.clone(),
+                    release: Arc::new(Notify::new()),
+                }));
+            }
         })
         .with_sampler_override(root_sampler);
     let handle = AgentHost::new_session(
@@ -16303,9 +16357,15 @@ async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_hu
 
     wait_for_tui_running(Some(initial_turn.clone())).await;
     open_worker(&initial_turn);
-    submit(STEER).await;
-    assert_eq!(child_probe.captured_requests().len(), 1);
-    release.notify_one();
+    let finish_sample = async {
+        timeout(Duration::from_secs(5), accepted.notified())
+            .await
+            .unwrap();
+        assert_eq!(child_probe.captured_requests().len(), 1);
+        assert_eq!(tui.lock().unwrap().input.buffer(), STEER);
+        release.notify_one();
+    };
+    tokio::join!(submit(STEER), finish_sample);
     let row = wait_for_result(AgentStatus::Completed, Some(initial_turn.clone())).await;
     assert_eq!(row.truncated, Some(true));
     let tail = row.last_message.unwrap();
@@ -16610,4 +16670,42 @@ async fn subagent_runtime_coalesces_repeated_submits_for_the_same_draft() {
             turn_id: "turn-1".into(),
         }))
         .unwrap();
+}
+
+#[tokio::test]
+async fn subagent_review_copy_ignores_host_error_without_assistant_reply() {
+    let mut row = test_subagent_snapshot(
+        "root",
+        "child",
+        "/root/a",
+        tools::AgentStatus::Errored,
+        None,
+    );
+    row.message = Some("upstream failed".into());
+    let control = Arc::new(MockSubagentControl::new(vec![row]));
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "root".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/root.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .with_test_agent_control(control);
+    let mut runtime = runtime_with_handle(handle);
+    let mut view = TuiView::headless_for_test(100, 24);
+    runtime
+        .dispatch_input(
+            InputEvent::SubagentCopy {
+                session_id: "child".into(),
+                agent_path: "/root/a".into(),
+                last_only: true,
+            },
+            &mut view,
+        )
+        .await;
+    assert!(!view.overlay_open(OverlayKind::Copy));
+    assert!(view.toast.is_some());
 }

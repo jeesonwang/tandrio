@@ -5896,6 +5896,169 @@ async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreg
     f.root_handle.shutdown().await.unwrap();
 }
 
+async fn root_list_row(h: &TreeHarness) -> tools::AgentListRow {
+    // Prompt replies precede the synchronous turn-ended hooks in the actor.
+    h.root_handle.items().await.unwrap();
+    let list = h
+        .manager
+        .list_agents(&h.root_id, Some("/root"))
+        .await
+        .unwrap();
+    assert_eq!(list.agents.len(), 1);
+    list.agents.into_iter().next().unwrap()
+}
+
+fn root_text_delta(text: impl Into<String>) -> SamplingEvent {
+    SamplingEvent::TextDelta {
+        request_id: String::new(),
+        text: text.into(),
+    }
+}
+
+fn root_sample_error() -> SamplingEvent {
+    SamplingEvent::Error {
+        request_id: String::new(),
+        error: sampler::SamplingError::Transport {
+            message: "stream interrupted".into(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn root_list_agents_cancelled_sample_replaces_earlier_commit() {
+    let first = ConversationResponse {
+        stop_reason: Some(protocol::StopReason::PauseTurn),
+        ..ConversationResponse::assistant("previous sample", vec![])
+    };
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: first,
+            }]),
+            ScriptedResponse::PrefixGated {
+                prefix: vec![
+                    root_text_delta("partial "),
+                    root_text_delta("answer"),
+                    SamplingEvent::ReasoningDelta {
+                        request_id: String::new(),
+                        text: "after text".into(),
+                    },
+                ],
+                started: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                suffix: vec![],
+            },
+        ],
+        vec![],
+    )
+    .await;
+    let mut events = h.root_handle.subscribe().unwrap();
+    let cancel_after_text = async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, crate::SessionEvent::ReasoningDelta { .. }) {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                h.root_handle.send(SessionCommand::Cancel {
+                    drop_queue: true,
+                    quiet_drop: true,
+                    respond_to: tx,
+                });
+                rx.await.unwrap();
+                return;
+            }
+        }
+        panic!("root event stream closed before the sample text arrived");
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            prompt_outcome(&h.root_handle, "cancel", "first"),
+            cancel_after_text
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, crate::TurnOutcome::Cancelled);
+    let row = root_list_row(&h).await;
+    assert_eq!(row.agent_status, AgentStatus::Interrupted);
+    assert_eq!(row.last_turn_id.as_deref(), Some("cancel"));
+    assert_eq!(row.last_message.as_deref(), Some("partial answer"));
+    assert_eq!(row.truncated, Some(false));
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn root_list_agents_errored_sample_keeps_utf8_tail_and_resets_next_turn() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![
+            ScriptedResponse::Events(vec![
+                root_text_delta("discarded"),
+                root_text_delta("界".repeat(12000)),
+                root_text_delta("END"),
+                root_sample_error(),
+            ]),
+            ScriptedResponse::Events(vec![root_sample_error()]),
+        ],
+        vec![],
+    )
+    .await;
+    assert!(matches!(
+        prompt_outcome(&h.root_handle, "error", "first").await,
+        crate::TurnOutcome::Error { .. }
+    ));
+    let row = root_list_row(&h).await;
+    assert_eq!(row.agent_status, AgentStatus::Errored);
+    assert_eq!(row.last_turn_id.as_deref(), Some("error"));
+    let prefix = tools::LIST_AGENTS_TRUNCATION_PREFIX;
+    let kept = (tools::LIST_AGENTS_MAX_MESSAGE_BYTES - prefix.len() - 3) / "界".len();
+    assert_eq!(
+        row.last_message,
+        Some(format!("{prefix}{}END", "界".repeat(kept)))
+    );
+    assert_eq!(row.truncated, Some(true));
+    assert!(matches!(
+        prompt_outcome(&h.root_handle, "silent", "second").await,
+        crate::TurnOutcome::Error { .. }
+    ));
+    let row = root_list_row(&h).await;
+    assert_eq!(row.last_turn_id.as_deref(), Some("silent"));
+    assert_eq!((row.last_message, row.truncated), (None, None));
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn root_list_agents_successful_sample_prefers_last_durable_item() {
+    let response = ConversationResponse::with_items(vec![
+        ConversationItem::assistant("commentary", vec![]),
+        ConversationItem::assistant("final", vec![]),
+    ]);
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![ScriptedResponse::Events(vec![
+            root_text_delta("streamed preview"),
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            },
+        ])],
+        vec![],
+    )
+    .await;
+    assert!(matches!(
+        prompt_outcome(&h.root_handle, "done", "finish").await,
+        crate::TurnOutcome::Completed { .. }
+    ));
+    let row = root_list_row(&h).await;
+    assert_eq!(row.last_turn_id.as_deref(), Some("done"));
+    assert_eq!(row.last_message.as_deref(), Some("final"));
+    assert_eq!(row.truncated, Some(false));
+    h.root_handle.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_index_and_tracks_live_root_status(
 ) {
@@ -16406,6 +16569,27 @@ async fn cancel_agent_turn_distinguishes_confirmed_stale_and_timeout_and_checks_
         AgentStatus::Running
     );
 
+    // Model the tree snapshot taken before a handoff reaches the actor. Even a caller
+    // without an explicit ID must be bound to that snapshot's turn.
+    let t2_id = h
+        .manager
+        .snapshot(&worker_sid)
+        .unwrap()
+        .active_turn_id
+        .unwrap();
+    h.manager
+        .set_active_turn_id_for_test(&worker_sid, Some(t1_id));
+    let stale = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.manager.cancel_agent_turn(&h.root_id, &worker_sid, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    h.manager
+        .set_active_turn_id_for_test(&worker_sid, Some(t2_id));
+    assert_eq!(stale, tools::HostCancelOutcome::StaleOrIdle);
+
     // Unresponsive actor returns TimedOut instead of faking Confirmed.
     let hold_started = Arc::new(Notify::new());
     let hold_release = Arc::new(Notify::new());
@@ -16462,6 +16646,293 @@ async fn cancel_agent_turn_distinguishes_confirmed_stale_and_timeout_and_checks_
     .await;
     let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
+}
+
+async fn idle_worker_for_human_start(next_response: ScriptedResponse) -> (TreeHarness, String) {
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![completed_text_response("ready"), next_response]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "boot".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("t1"),
+            "spawn-worker",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    wait_for_published_result(&h.manager, &sid, "ready").await;
+    (h, sid)
+}
+
+async fn queue_during_human_start(h: &TreeHarness, sid: &str) {
+    assert!(h.manager.snapshot(sid).unwrap().active_turn_id.is_some());
+    let queued = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "agent followup".into(),
+            Some("t1"),
+            "queue-followup",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(queued.accepted);
+    assert_eq!(h.manager.pending_inbox_len(sid), 1);
+}
+
+// Dispatch on the current-thread runtime, then leave the coordinator unpolled while the
+// test controls the actor and admission fence independently.
+async fn poll_human_start_once<F: std::future::Future>(submit: std::pin::Pin<&mut F>) {
+    tokio::select! {
+        biased;
+        _ = submit => panic!("human start settled before actor admission"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn human_start_admission_acceptance_survives_barrier() {
+    for drop_after_accept in [false, true] {
+        let release = Arc::new(Notify::new());
+        let (h, sid) = idle_worker_for_human_start(ScriptedResponse::Gated {
+            started: Arc::new(Notify::new()),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                    "human done",
+                    vec![],
+                )]),
+            }],
+        })
+        .await;
+        let accepted = notify_on_child_prompt_accept(&h.manager, &sid);
+        let baseline = h.manager.shared.tree.lock().unwrap().active_turn_count();
+        let mut submit =
+            Box::pin(
+                h.manager
+                    .submit_user_message(&h.root_id, &sid, "human".into(), vec![], None),
+            );
+        poll_human_start_once(submit.as_mut()).await;
+        tokio::time::timeout(Duration::from_secs(5), accepted.notified())
+            .await
+            .unwrap();
+        let turn_id = h.manager.snapshot(&sid).unwrap().active_turn_id.unwrap();
+        let barrier = super::TreeBarrierScope::enter(&h.manager.shared);
+        h.manager.shared.fence.cancel_barriers();
+        if drop_after_accept {
+            drop(submit);
+        } else {
+            assert_eq!(
+                submit.await.unwrap(),
+                tools::SubagentUserSubmitOutcome::StartedTurn {
+                    turn_id: turn_id.clone()
+                }
+            );
+        }
+        assert_eq!(
+            h.manager.snapshot(&sid).unwrap().active_turn_id,
+            Some(turn_id)
+        );
+        assert_eq!(
+            h.manager.shared.tree.lock().unwrap().active_turn_count(),
+            baseline + 1
+        );
+        drop(barrier);
+        release.notify_one();
+        wait_for_published_result(&h.manager, &sid, "human done").await;
+        assert_eq!(
+            h.manager.shared.tree.lock().unwrap().active_turn_count(),
+            baseline
+        );
+        h.root_handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn human_start_admission_rejection_wakes_queued_followup() {
+    for wait_inside_barrier in [None, Some(true), Some(false)] {
+        let (h, sid) = idle_worker_for_human_start(completed_text_response("followup done")).await;
+        // Limit the real child queue budget so the public submission reaches actor rejection.
+        let events = h.manager.shared.live_handles.lock().unwrap()[&sid]
+            .handle
+            .as_ref()
+            .unwrap()
+            .frozen_event_sender_for_test()
+            .unwrap();
+        let budget = protocol::ContentBudget::new(128, 16 * 1024);
+        let processing = crate::session::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::session::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 0,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let events = events.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget, processing,
+        ));
+        let mut submit = Box::pin(h.manager.submit_user_message(
+            &h.root_id,
+            &sid,
+            "h".repeat(32 * 1024),
+            vec![],
+            None,
+        ));
+        poll_human_start_once(submit.as_mut()).await;
+        queue_during_human_start(&h, &sid).await;
+        assert_eq!(
+            submit.await.unwrap(),
+            tools::SubagentUserSubmitOutcome::Rejected("content budget exceeded".into())
+        );
+        events.with_policy(crate::EventDeliveryPolicy::Native);
+        if let Some(wait) = wait_inside_barrier {
+            // The replacement has been claimed, but its spawned task has not yet run.
+            let barrier = super::TreeBarrierScope::enter(&h.manager.shared);
+            h.manager.shared.fence.cancel_barriers();
+            if wait {
+                tokio::time::timeout(Duration::from_secs(5), h.manager.shared.fence.wait())
+                    .await
+                    .unwrap();
+                assert_eq!(h.manager.snapshot(&sid).unwrap().active_turn_id, None);
+                assert_eq!(h.manager.pending_inbox_len(&sid), 1);
+                assert_eq!(
+                    h.child_probes.lock().unwrap()["default"][0]
+                        .captured_requests()
+                        .len(),
+                    1
+                );
+            }
+            drop(barrier);
+        }
+        wait_for_published_result(&h.manager, &sid, "followup done").await;
+        assert_eq!(h.manager.pending_inbox_len(&sid), 0);
+        h.root_handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn human_start_admission_drop_settles_pending_receipt() {
+    let (h, sid) =
+        idle_worker_for_human_start(completed_text_response("unexpected human start")).await;
+    let before = h.manager.snapshot(&sid).unwrap();
+    let mut submit =
+        Box::pin(
+            h.manager
+                .submit_user_message(&h.root_id, &sid, "human".into(), vec![], None),
+        );
+    poll_human_start_once(submit.as_mut()).await;
+    assert_eq!(
+        h.manager.snapshot(&sid).unwrap().status,
+        AgentStatus::Running
+    );
+    drop(submit);
+    // Synchronize with the child command FIFO after it attempts the closed receipt.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.child_handles.lock().unwrap()[&sid].send(SessionCommand::DrainAgentInbox {
+        wake_if_idle: false,
+        turn_id: None,
+        origin_message_id: None,
+        execution_permit: None,
+        accept: tx,
+    });
+    rx.await.unwrap().unwrap();
+    let after = h.manager.snapshot(&sid).unwrap();
+    assert_eq!(after.active_turn_id, None);
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.task_line, before.task_line);
+    assert_eq!(
+        h.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len(),
+        1
+    );
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn human_start_admission_rejection_defers_wake_while_closed() {
+    for permanent in [false, true] {
+        let (h, sid) = idle_worker_for_human_start(completed_text_response("followup done")).await;
+        let hold = crate::session::SubagentAcceptSendHold {
+            reached: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            sent: Arc::new(Notify::new()),
+            after_sent: None,
+        };
+        h.manager.shared.live_handles.lock().unwrap()[&sid]
+            .handle
+            .as_ref()
+            .unwrap()
+            .set_subagent_accept_send_hold(Some(hold.clone()));
+        let mut submit =
+            Box::pin(
+                h.manager
+                    .submit_user_message(&h.root_id, &sid, "human".into(), vec![], None),
+            );
+        poll_human_start_once(submit.as_mut()).await;
+        tokio::time::timeout(Duration::from_secs(5), hold.reached.notified())
+            .await
+            .unwrap();
+        queue_during_human_start(&h, &sid).await;
+        let barrier = super::TreeBarrierScope::enter(&h.manager.shared);
+        if permanent {
+            h.manager.shared.fence.close();
+            h.manager.shared.shutdown_cancel.cancel();
+            h.manager.shared.tree.lock().unwrap().close_permanently();
+        } else {
+            h.manager.shared.fence.cancel_barriers();
+        }
+        assert!(matches!(submit.await, Err(SubagentError::ShuttingDown)));
+        hold.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), hold.sent.notified())
+            .await
+            .unwrap();
+        h.manager.shared.fence.wait().await;
+        assert_eq!(h.manager.snapshot(&sid).unwrap().active_turn_id, None);
+        assert_eq!(h.manager.pending_inbox_len(&sid), 1);
+        drop(barrier);
+        if permanent {
+            assert_eq!(h.manager.snapshot(&sid).unwrap().active_turn_id, None);
+        } else {
+            wait_for_published_result(&h.manager, &sid, "followup done").await;
+        }
+        h.root_handle.shutdown().await.unwrap();
+    }
+}
+
+fn notify_on_child_prompt_accept(manager: &AgentTreeManager, session_id: &str) -> Arc<Notify> {
+    let accepted = Arc::new(Notify::new());
+    manager.set_child_taint_test_hold(
+        session_id,
+        Some(crate::session::SubagentTaintTestHold {
+            started: accepted.clone(),
+            release: Arc::new(Notify::new()),
+        }),
+    );
+    accepted
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16527,38 +16998,37 @@ async fn human_steer_preserves_model_turn_ownership_and_completion_notice() {
         .active_turn_id
         .expect("active_turn_id during running turn 1");
 
-    // Steer running model turn from human surface.
-    let steer_res = tokio::time::timeout(
-        Duration::from_secs(5),
-        root_ctrl.submit_subagent_user_message(
-            &h.root_id,
-            &worker_sid,
-            "human steer during model turn".into(),
-            vec![],
-            Some(&t1_id),
-        ),
-    )
+    let accepted = notify_on_child_prompt_accept(&h.manager, &worker_sid);
+    let steer = root_ctrl.submit_subagent_user_message(
+        &h.root_id,
+        &worker_sid,
+        "human steer during model turn".into(),
+        vec![],
+        Some(&t1_id),
+    );
+    let finish_sample = async {
+        accepted.notified().await;
+        {
+            let tree = h.manager.shared.tree.lock().unwrap();
+            let (admitted_tid, initiator) =
+                tree.active_turn_initiator_for_test(&worker_sid).unwrap();
+            assert_eq!(initiator.as_deref(), Some(h.root_id.as_str()));
+            assert_eq!(admitted_tid, t1_id);
+        }
+        t1_release.notify_one();
+    };
+    let (steer_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(steer, finish_sample)
+    })
     .await
-    .expect("submit_subagent_user_message timeout")
     .unwrap();
     assert_eq!(
-        steer_res,
+        steer_res.unwrap(),
         tools::SubagentUserSubmitOutcome::SteeredTurn {
-            turn_id: t1_id.clone()
+            turn_id: t1_id.clone(),
         }
     );
 
-    // Ownership must remain parent root_id even after steer.
-    {
-        let tree = h.manager.shared.tree.lock().unwrap();
-        let (admitted_tid, initiator) = tree
-            .active_turn_initiator_for_test(&worker_sid)
-            .expect("admitted turn");
-        assert_eq!(initiator.as_deref(), Some(h.root_id.as_str()));
-        assert_eq!(admitted_tid, t1_id);
-    }
-
-    t1_release.notify_waiters();
     let wait_res =
         tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
             .await
@@ -16593,33 +17063,29 @@ async fn human_steer_preserves_model_turn_ownership_and_completion_notice() {
         .unwrap()
         .active_turn_id
         .expect("active_turn_id for turn 2");
-    let steer_t2 = tokio::time::timeout(
-        Duration::from_secs(5),
-        root_ctrl.submit_subagent_user_message(
-            &h.root_id,
-            &worker_sid,
-            "human steer before cancel".into(),
-            vec![],
-            Some(&t2_id),
-        ),
-    )
-    .await
-    .expect("steer turn 2 timeout")
-    .unwrap();
-    assert_eq!(
-        steer_t2,
-        tools::SubagentUserSubmitOutcome::SteeredTurn {
-            turn_id: t2_id.clone()
-        }
+    let steer = root_ctrl.submit_subagent_user_message(
+        &h.root_id,
+        &worker_sid,
+        "human steer before cancel".into(),
+        vec![],
+        Some(&t2_id),
     );
-    let cancelled = tokio::time::timeout(
-        Duration::from_secs(5),
-        root_ctrl.cancel_subagent_turn(&h.root_id, &worker_sid, Some(&t2_id)),
-    )
+    let cancel_turn = async {
+        accepted.notified().await;
+        root_ctrl
+            .cancel_subagent_turn(&h.root_id, &worker_sid, Some(&t2_id))
+            .await
+    };
+    let (steer_t2, cancelled) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(steer, cancel_turn)
+    })
     .await
-    .expect("cancel turn 2 timeout")
     .unwrap();
-    assert_eq!(cancelled, tools::HostCancelOutcome::Confirmed);
+    assert_eq!(cancelled.unwrap(), tools::HostCancelOutcome::Confirmed);
+    assert_eq!(
+        steer_t2.unwrap(),
+        tools::SubagentUserSubmitOutcome::Rejected("steer cancelled before injection".into())
+    );
     let wait_int =
         tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
             .await
@@ -17026,6 +17492,7 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
         .expect("t2 did not pause at after_empty_lease");
     h.manager.set_child_inject_test_pause(&worker_sid, None);
 
+    let accepted = notify_on_child_prompt_accept(&h.manager, &worker_sid);
     let race_chained_task = tokio::spawn({
         let mgr = h.manager.clone();
         let root_id = h.root_id.clone();
@@ -17061,17 +17528,9 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
         .expect("active Turn 3 id");
     assert_ne!(active_t3, human_t2);
 
-    let race_chained = tokio::time::timeout(Duration::from_secs(5), race_chained_task)
+    tokio::time::timeout(Duration::from_secs(5), accepted.notified())
         .await
-        .expect("submit steer into chained turn timeout")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        race_chained,
-        tools::SubagentUserSubmitOutcome::SteeredTurn {
-            turn_id: active_t3.clone()
-        }
-    );
+        .expect("chained turn accepted steer");
     {
         let tree = h.manager.shared.tree.lock().unwrap();
         let (admitted_tid, initiator) = tree
@@ -17085,7 +17544,19 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
         );
     }
 
-    t3_gated_release.notify_waiters();
+    t3_gated_release.notify_one();
+    let race_chained = tokio::time::timeout(Duration::from_secs(5), race_chained_task)
+        .await
+        .expect("submit steer into chained turn timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        race_chained,
+        tools::SubagentUserSubmitOutcome::SteeredTurn {
+            turn_id: active_t3.clone()
+        }
+    );
+
     let w3 = tokio::time::timeout(Duration::from_secs(5), root_ctrl.wait_agent(2_000, &cancel))
         .await
         .expect("wait_agent Turn 3 timeout")
@@ -17798,4 +18269,164 @@ async fn submit_user_skill_refreshes_dirty_catalog_without_prior_reload() {
 
     let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown()).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), h.root_handle.shutdown_history()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_regression_resubmits_accepted_steer_when_turn_hits_limit_before_injection() {
+    let sample_started = Arc::new(Notify::new());
+    let sample_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                ScriptedResponse::Gated {
+                    started: sample_started.clone(),
+                    release: sample_release.clone(),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("finished at limit", vec![]),
+                        ]),
+                    }],
+                },
+                completed_text_response("new turn"),
+            ]],
+        )],
+    )
+    .await;
+    {
+        let mut catalog = h.manager.shared.role_catalog.write().unwrap();
+        let mut role = catalog.get("default").unwrap().clone();
+        role.max_turns = Some(1);
+        catalog.upsert_md_override(role, "test").unwrap();
+    }
+    h.begin_root_checkpoint(1);
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "initial".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("u1"),
+            "c-steer-limit",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), sample_started.notified())
+        .await
+        .unwrap();
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/worker")
+        .unwrap();
+    let first_turn = h.manager.snapshot(&sid).unwrap().active_turn_id.unwrap();
+    let accepted = notify_on_child_prompt_accept(&h.manager, &sid);
+    let submit = h.manager.submit_user_message(
+        &h.root_id,
+        &sid,
+        "saved human input".into(),
+        vec![],
+        Some(&first_turn),
+    );
+    let complete_first_sample = async {
+        accepted.notified().await;
+        sample_release.notify_one();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(submit, complete_first_sample)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome.unwrap(), tools::SubagentUserSubmitOutcome::StartedTurn { turn_id }
+        if turn_id != first_turn)
+    );
+    let probe = h.child_probes.lock().unwrap()["default"][0].clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if probe.requests.lock().unwrap().iter().any(|request| request.items.iter().any(|item| {
+                matches!(item, ConversationItem::User(user) if user.content == "saved human input" && !user.interjection)
+            })) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("human message sampled in its new turn");
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_regression_list_agents_preserves_last_message_boundaries_and_silent_tail() {
+    let multiple_messages = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::with_items(vec![
+            ConversationItem::assistant("commentary", vec![]),
+            ConversationItem::assistant("final only", vec![]),
+        ]),
+    }]);
+    let tool_step = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+            "last text before silent sample",
+            vec![make_tool_call(
+                "list",
+                "list_dir",
+                serde_json::json!({"target_directory": "."}),
+            )],
+        )]),
+    }]);
+    let silent = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::with_items(vec![]),
+    }]);
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![multiple_messages], vec![tool_step, silent]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let control = crate::subagents::root_control(&h.manager);
+    for (name, call_id) in [("multi", "c-multi"), ("silent_tail", "c-silent")] {
+        control
+            .spawn_agent(
+                name,
+                "initial".into(),
+                None,
+                Some(ForkTurns::None),
+                None,
+                None,
+                Some("u1"),
+                call_id,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let result = control.wait_agent(2_000, &cancel).await.unwrap();
+        assert!(!result.timed_out);
+    }
+    let list = control.list_agents(None).await.unwrap();
+    let messages: Vec<_> = list
+        .agents
+        .iter()
+        .filter(|row| row.agent_name != "/root")
+        .map(|row| row.last_message.as_deref())
+        .collect();
+    assert_eq!(
+        messages,
+        [Some("final only"), Some("last text before silent sample")]
+    );
+    h.root_handle.shutdown().await.unwrap();
 }

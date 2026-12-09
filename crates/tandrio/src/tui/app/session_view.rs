@@ -814,6 +814,37 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn root_input_draft(&self) -> ComposerDraft {
+        if self.subagent_view_stack.is_empty() {
+            return self.input_draft();
+        }
+        self.session_drafts
+            .get("")
+            .map(|root| root.draft.clone())
+            .unwrap_or_default()
+    }
+
+    fn restore_root_input_draft(&mut self, draft: ComposerDraft) {
+        if self.subagent_view_stack.is_empty() {
+            if draft.text.is_empty() {
+                self.clear_input();
+            } else {
+                self.set_input_draft(&draft);
+            }
+            return;
+        }
+        let root = self.session_drafts.entry(String::new()).or_default();
+        let draft = if draft.text.is_empty() {
+            ComposerDraft::default()
+        } else {
+            draft
+        };
+        if root.draft != draft {
+            root.generation = root.generation.saturating_add(1);
+            root.draft = draft;
+        }
+    }
+
     fn take_input_submission(&mut self) -> Option<Submission> {
         self.cancel_esc_arm();
         let composer_was_empty =

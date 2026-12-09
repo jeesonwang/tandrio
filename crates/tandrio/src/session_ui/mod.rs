@@ -46,6 +46,8 @@ mod session_ops;
 
 #[cfg(test)]
 pub(crate) use rail_tasks::{RailTaskReceipt, RailTaskRefresh};
+#[cfg(test)]
+pub(crate) use restore::RestoreCapture;
 
 pub(crate) use crate::ui::UiOperation;
 pub use crate::ui::{ComposerDraft, InputEvent, PromptQueueView, SessionPickerEntry, Submission};

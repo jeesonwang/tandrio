@@ -1076,35 +1076,47 @@ impl SubagentHostHandle {
         original_input: String,
         expected_running_turn_id: Option<&str>,
     ) -> Result<tools::SubagentUserSubmitOutcome, SubagentError> {
+        self.submit_subagent_skill_input(
+            root_session_id,
+            target_session_id,
+            tools::SubagentSkillInput {
+                name: skill_name.into(),
+                args,
+                original_input,
+                image_spans: Vec::new(),
+            },
+            expected_running_turn_id,
+        )
+        .await
+    }
+
+    pub async fn submit_subagent_skill_input(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        input: tools::SubagentSkillInput,
+        expected_turn_id: Option<&str>,
+    ) -> Result<tools::SubagentUserSubmitOutcome, SubagentError> {
         if let Some(manager) = self.cleanup_coordinator.manager() {
             return manager
-                .submit_user_skill(
+                .submit_user_skill_input(
                     root_session_id,
                     target_session_id,
-                    skill_name,
-                    &args,
-                    &original_input,
-                    expected_running_turn_id,
+                    input,
+                    expected_turn_id,
                 )
                 .await;
         }
-        match &self.control {
-            Some(control) => {
-                control
-                    .submit_subagent_user_skill(
-                        root_session_id,
-                        target_session_id,
-                        skill_name,
-                        args,
-                        original_input,
-                        expected_running_turn_id,
-                    )
-                    .await
-            }
-            None => Err(SubagentError::Runtime(
-                "agent tree manager unavailable".into(),
-            )),
-        }
+        self.control
+            .as_ref()
+            .ok_or_else(|| SubagentError::Runtime("agent tree manager unavailable".into()))?
+            .submit_subagent_skill_input(
+                root_session_id,
+                target_session_id,
+                input,
+                expected_turn_id,
+            )
+            .await
     }
 }
 
@@ -2601,17 +2613,6 @@ impl SessionHandle {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Vec<SkillInfo>, String> {
         let (_epoch, catalog) = self.extensions.scan_skills_strict(cancel).await?;
-        Ok(catalog.skills().cloned().collect())
-    }
-
-    pub async fn refresh_dirty_skills(
-        &self,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<Vec<SkillInfo>, String> {
-        let catalog = self
-            .extensions
-            .refresh_dirty_for_bridge(self.bridge.as_deref(), cancel)
-            .await?;
         Ok(catalog.skills().cloned().collect())
     }
 

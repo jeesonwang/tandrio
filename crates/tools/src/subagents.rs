@@ -487,6 +487,14 @@ pub enum HostCancelOutcome {
     Failed(String),
 }
 
+#[derive(Debug)]
+pub struct SubagentSkillInput {
+    pub name: String,
+    pub args: String,
+    pub original_input: String,
+    pub image_spans: Vec<protocol::ImageSpan>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubagentUserSubmitOutcome {
     StartedTurn { turn_id: String },
@@ -616,6 +624,29 @@ pub trait AgentControl: Send + Sync {
         _expected_turn_id: Option<&str>,
     ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
         Err(SubagentError::Runtime("unsupported".into()))
+    }
+
+    async fn submit_subagent_skill_input(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        input: SubagentSkillInput,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        if !input.image_spans.is_empty() {
+            return Ok(SubagentUserSubmitOutcome::Rejected(
+                "this host does not support skill images".into(),
+            ));
+        }
+        self.submit_subagent_user_skill(
+            root_session_id,
+            target_session_id,
+            &input.name,
+            input.args,
+            input.original_input,
+            expected_turn_id,
+        )
+        .await
     }
 
     async fn list_agents(

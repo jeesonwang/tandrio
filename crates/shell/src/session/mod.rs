@@ -46,7 +46,6 @@ pub async fn initialize_empty_changes_ledger(
     ChangesLedger::initialize_empty_store(parent_session_id, cwd, session_path).await
 }
 pub use client_prompt::ClientSubmission;
-pub(crate) use commands::HostSubagentSkillMeta;
 #[cfg(feature = "test-local-accepted")]
 pub use commands::LocalAcceptedSnapshot;
 pub use commands::{
@@ -56,6 +55,7 @@ pub use commands::{
     SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey, TurnOutcome,
     TurnPreparation, TurnRequest,
 };
+pub(crate) use commands::{HostSubagentSkillMeta, STEER_TARGET_ENDED};
 #[cfg(any(test, feature = "test-support"))]
 pub use compact::{
     fail_next_compaction_identity, script_compaction_notify_faults, CompactionNotifyFault,

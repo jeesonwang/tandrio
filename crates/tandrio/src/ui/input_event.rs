@@ -106,6 +106,7 @@ pub enum InputEvent {
         name: String,
         args: String,
         original_input: String,
+        image_spans: Vec<ImageSpan>,
     },
     SubagentCancel {
         root_session_id: String,

@@ -45,6 +45,13 @@ impl TuiView {
         self.cancel_esc_arm();
     }
 
+    pub(super) fn abort_queue_edit(&mut self) -> Option<InputEvent> {
+        self.editing_queue.as_ref()?;
+        self.restore_queue_edit_stash();
+        self.editing_queue = None;
+        Some(InputEvent::QueueAbortEdit { drain: true })
+    }
+
     pub(super) fn finish_queue_edit(&mut self, then: QueueEditThen) -> Option<InputEvent> {
         let draft = self.input_draft();
         if draft.text.trim().is_empty() {

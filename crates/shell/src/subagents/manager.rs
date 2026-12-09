@@ -22,10 +22,10 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::TaskTracker;
 use tools::{
-    cap_list_agent_message_tail, task_dir_for, AgentControl, AgentInterruptResult, AgentListResult,
-    AgentMessageMode, AgentPath, AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus,
-    AgentWaitResult, ForkTurns, HostCancelOutcome, KillOutcome, PathError, SessionPolicy,
-    SubagentError, SubagentUserSubmitOutcome, TaskLogConfig, TaskLogPage, TaskLogStore, TaskPhase,
+    task_dir_for, AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentPath,
+    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
+    HostCancelOutcome, KillOutcome, PathError, SessionPolicy, SubagentError,
+    SubagentUserSubmitOutcome, TaskLogConfig, TaskLogPage, TaskLogStore, TaskPhase,
     TaskRecordSnapshot, TreeCleanupReport, WaitBounds, LIST_AGENTS_MAX_RESPONSE_BYTES,
 };
 
@@ -55,6 +55,7 @@ use super::tree::{
     ResidentRuntime, TeardownGuard, TerminalDisposition, TreeAdmissionFence, TreeNode, TreeState,
 };
 use crate::session::rewind_state::RewindAdmission;
+use crate::session::turn::RootSampleText;
 use crate::session::COMPLETION_NOTICE_BYTES as MAX_NOTICE_BYTES;
 use crate::session::{
     AgentEventCorrelation, AgentInboxDrainer, NextAgentTurn, SessionCommand, SessionEvent,
@@ -583,6 +584,16 @@ impl AgentInboxDrainer for AgentInboxDrainerSlot {
     fn on_sampling_submitted(&self, message_ids: &[String]) {
         if let Some(drainer) = self.bound() {
             drainer.on_sampling_submitted(message_ids);
+        }
+    }
+
+    fn start_root_sample(&self, turn_id: &str) -> Option<Arc<Mutex<RootSampleText>>> {
+        self.bound()?.start_root_sample(turn_id)
+    }
+
+    fn on_assistant_sample_committed(&self, turn_id: &str, message: Option<(String, bool)>) {
+        if let Some(drainer) = self.bound() {
+            drainer.on_assistant_sample_committed(turn_id, message);
         }
     }
 
@@ -1232,6 +1243,62 @@ fn probe_pending_accept_rx(
             AcceptRxState::CheckPendingOnly,
             AcceptProbeVerdict::CheckPendingOnly,
         ),
+    }
+}
+
+/// Settles the provisional tree turn even when the submit future is dropped mid-receipt.
+struct PendingHumanStart<'a> {
+    shared: &'a Arc<SharedTree>,
+    target_sid: &'a str,
+    runtime_gen: u64,
+    turn_id: &'a str,
+    prev_status: AgentStatus,
+    prev_task_line: Option<String>,
+    accept_rx: oneshot::Receiver<Result<String, String>>,
+    accepted: bool,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for PendingHumanStart<'_> {
+    fn drop(&mut self) {
+        // Closing first orders rollback against the actor's accept.send(). A successful
+        // send leaves the actor responsible for releasing the turn's execution permit.
+        if !self.accepted && check_cancelled_accept(&mut self.accept_rx).is_none() {
+            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let wake = state
+                .runtimes_by_session
+                .get(self.target_sid)
+                .filter(|rt| rt.runtime_gen == self.runtime_gen && !rt.stopping)
+                .and_then(ResidentRuntime::try_pin_residency)
+                .and_then(|pin| {
+                    let (token, cancel) = self.shared.fence.admit_start_with_barrier().ok()?;
+                    Some((pin, token, cancel))
+                });
+            let next = state.rollback_or_handoff_unstarted_turn(
+                self.target_sid,
+                self.runtime_gen,
+                self.turn_id,
+                self.prev_status,
+                self.prev_task_line.clone(),
+                wake.is_some(),
+            );
+            drop(state);
+            self.shared.turn_settled.notify_waiters();
+            if let Some((next, (pin, token, cancel))) = next.zip(wake) {
+                self.runtime.spawn(dispatch_handoff_wake(
+                    Arc::clone(self.shared),
+                    token,
+                    cancel,
+                    Some(pin),
+                    self.target_sid.to_owned(),
+                    self.runtime_gen,
+                    self.prev_status,
+                    self.prev_task_line.take(),
+                    next,
+                ));
+            }
+        }
+        emit_subagent_updated(self.shared, self.target_sid);
     }
 }
 
@@ -2191,6 +2258,32 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         self.record_observed_messages(message_ids);
     }
 
+    fn start_root_sample(&self, turn_id: &str) -> Option<Arc<Mutex<RootSampleText>>> {
+        let shared = self.shared.upgrade()?;
+        if self.session_id.as_deref() != Some(shared.root_session_id.as_str()) {
+            return None;
+        }
+        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        state.start_root_sample(turn_id)
+    }
+
+    fn on_assistant_sample_committed(&self, turn_id: &str, message: Option<(String, bool)>) {
+        if let (Some(shared), Some(session_id)) = (self.shared.upgrade(), self.resolve_session_id())
+        {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(message) = message {
+                state.record_committed_assistant_message(
+                    &session_id,
+                    self.runtime_gen,
+                    turn_id,
+                    message,
+                );
+            } else if session_id == shared.root_session_id {
+                state.commit_root_sample(turn_id, None);
+            }
+        }
+    }
+
     fn on_messages_compacted(&self, message_ids: &[String]) {
         self.record_observed_messages(message_ids);
     }
@@ -2216,31 +2309,13 @@ impl AgentInboxDrainer for NodeInboxDrainer {
 
         if session_id == shared.root_session_id {
             let shutting_down = shared.fence.is_permanently_closed();
-            let root_status = match outcome {
-                TurnOutcome::Error { message }
-                    if message == SHUTDOWN_TURN_ERROR && shutting_down =>
-                {
-                    AgentStatus::Interrupted
-                }
-                other => agent_status_from_turn_outcome(other),
-            };
             let (should_flush, root_pin) = {
-                let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(rt) = state.runtimes_by_session.get_mut(&session_id) {
-                    rt.active_turn_id = None;
-                }
+                // The actor invokes the root turn-ended hook before claiming the next turn.
+                let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                 let has_pending = state
                     .nodes_by_session
-                    .get_mut(&session_id)
-                    .map(|node| {
-                        let (full_msg, full_trunc) = root_full_message_from_outcome(outcome);
-                        node.status = root_status;
-                        node.last_turn_id = Some(finished_turn_id.to_string());
-                        node.last_turn_full_message = full_msg;
-                        node.last_turn_full_truncated = full_trunc;
-                        node.inbox.has_any_pending()
-                    })
-                    .unwrap_or(false);
+                    .get(&session_id)
+                    .is_some_and(|node| node.inbox.has_any_pending());
                 let open = state.admission_mode() == AdmissionMode::Open;
                 let pin = state
                     .runtimes_by_session
@@ -2309,7 +2384,6 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             None
         };
 
-        let resolved_full = resolved_full_from_outcome(outcome);
         let (next, stopping_or_closed, claimed_record, should_emit_claim) = {
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(entry) = state.pending_initial_turns.get_mut(&session_id) {
@@ -2323,7 +2397,6 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                 finished_turn_id,
                 outcome,
                 resolved_terminal,
-                resolved_full,
                 allow_chain,
             );
             let mut should_emit_claim = false;
@@ -2518,15 +2591,7 @@ impl AgentTreeManager {
             .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |prompt_id: &str| {
             if let Some(shared) = weak_shared.upgrade() {
                 let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let root_id = state.root_session_id().to_string();
-                if let Some(node) = state.nodes_by_session.get_mut(&root_id) {
-                    node.status = AgentStatus::Running;
-                    node.last_turn_full_message = None;
-                    node.last_turn_full_truncated = false;
-                }
-                if let Some(rt) = state.runtimes_by_session.get_mut(&root_id) {
-                    rt.active_turn_id = Some(prompt_id.to_string());
-                }
+                state.start_root_turn(prompt_id);
             }
         }));
 
@@ -3792,6 +3857,7 @@ impl AgentTreeManager {
                         runtime_gen,
                         turn_id: turn_id.clone(),
                         early_terminal: None,
+                        committed_assistant_message: None,
                     },
                 );
                 state
@@ -6255,28 +6321,22 @@ impl AgentTreeManager {
                 root_session_id,
                 target_session_id,
             )?;
-            let node = state
-                .nodes_by_session
-                .get(target_session_id)
-                .ok_or(SubagentError::NotFound)?;
             let Some(rt) = state.runtimes_by_session.get(target_session_id) else {
                 return Ok(HostCancelOutcome::StaleOrIdle);
             };
             if rt.stopping {
                 return Err(SubagentError::ShuttingDown);
             }
-            if rt.active_turn_id.is_none() && node.status != AgentStatus::Running {
+            let Some(turn_id) = rt.active_turn_id.as_ref() else {
                 return Ok(HostCancelOutcome::StaleOrIdle);
-            }
-            if let Some(expected) = expected_turn_id {
-                if rt.active_turn_id.as_deref() != Some(expected) {
-                    return Ok(HostCancelOutcome::StaleOrIdle);
-                }
+            };
+            if expected_turn_id.is_some_and(|expected| expected != turn_id) {
+                return Ok(HostCancelOutcome::StaleOrIdle);
             }
             let Some(pin) = rt.try_pin_residency() else {
                 return Err(SubagentError::ShuttingDown);
             };
-            (rt.runtime_gen, rt.active_turn_id.clone(), pin)
+            (rt.runtime_gen, turn_id.clone(), pin)
         };
 
         let session_ref = {
@@ -6303,7 +6363,7 @@ impl AgentTreeManager {
         if session_ref
             .command_sender()
             .send(SessionCommand::CancelTurn {
-                expected_turn_id: expected_turn_id.map(str::to_string),
+                expected_turn_id: Some(active_turn_id.clone()),
                 respond_to: tx,
             })
             .is_err()
@@ -6340,12 +6400,7 @@ impl AgentTreeManager {
                     None => true,
                     Some(rt) => {
                         rt.runtime_gen != runtime_gen
-                            || rt.active_turn_id.as_deref() != active_turn_id.as_deref()
-                            || (rt.active_turn_id.is_none()
-                                && state
-                                    .nodes_by_session
-                                    .get(target_session_id)
-                                    .is_some_and(|n| n.status != AgentStatus::Running))
+                            || rt.active_turn_id.as_deref() != Some(active_turn_id.as_str())
                     }
                 };
                 rt_settled || session_ref.command_sender().is_closed()
@@ -6373,49 +6428,16 @@ impl AgentTreeManager {
         root_session_id: &str,
         target_session_id: &str,
         text: String,
-        mut image_spans: Vec<ImageSpan>,
-        expected_running_turn_id: Option<&str>,
+        image_spans: Vec<ImageSpan>,
+        _expected_running_turn_id: Option<&str>,
     ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        let (target_cwd, child_session_path, accepts_images, reload_lock) = {
-            let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            let node = ensure_open_non_root_host_eligible(
-                &state,
-                &self.shared.root_session_id,
-                root_session_id,
-                target_session_id,
-            )?;
-            let cwd = node.creation_config.as_ref().map(|cfg| cfg.cwd.clone());
-            let child_path = node.session_path.as_ref().map(PathBuf::from);
-            let accepts_images = node
-                .creation_config
-                .as_ref()
-                .is_some_and(|cfg| cfg.route.accepts_images);
-            (
-                cwd,
-                child_path,
-                accepts_images,
-                Arc::clone(&node.reload_lock),
-            )
-        };
-        if let Err(reason) = validate_and_normalize_user_images(
-            &text,
-            &mut image_spans,
-            accepts_images,
-            target_cwd.as_deref(),
-            child_session_path.as_deref(),
-            self.shared.root_ref.session_path(),
-        ) {
-            return Ok(SubagentUserSubmitOutcome::Rejected(reason));
-        }
         self.submit_user_prompt_inner(
             root_session_id,
             target_session_id,
             text,
             image_spans,
             None,
-            expected_running_turn_id,
-            reload_lock,
             fence_token,
             barrier_cancel,
         )
@@ -6432,18 +6454,43 @@ impl AgentTreeManager {
         original_input: &str,
         expected_running_turn_id: Option<&str>,
     ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        self.submit_user_skill_input(
+            root_session_id,
+            target_session_id,
+            tools::SubagentSkillInput {
+                name: skill_name.into(),
+                args: args.into(),
+                original_input: original_input.into(),
+                image_spans: Vec::new(),
+            },
+            expected_running_turn_id,
+        )
+        .await
+    }
+
+    pub async fn submit_user_skill_input(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        input: tools::SubagentSkillInput,
+        _expected_running_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        let tools::SubagentSkillInput {
+            name,
+            args,
+            original_input,
+            image_spans,
+        } = input;
         let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
-        let reload_lock = {
+        {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            let node = ensure_open_non_root_host_eligible(
+            ensure_open_non_root_host_eligible(
                 &state,
                 &self.shared.root_session_id,
                 root_session_id,
                 target_session_id,
             )?;
-            Arc::clone(&node.reload_lock)
-        };
-
+        }
         let ext = self.shared.root_ref.extensions();
         let catalog = if ext.skills_dirty() {
             let scan_cancel = barrier_cancel.child_token();
@@ -6462,15 +6509,12 @@ impl AgentTreeManager {
         } else {
             ext.skills()
         };
-        let prepared = match skills::prepare_skill_call(
-            catalog,
-            skill_name,
-            args,
-            skills::InvocationSource::User,
-        ) {
-            Ok(prepared) => prepared,
-            Err(err) => return Ok(SubagentUserSubmitOutcome::Rejected(err.to_string())),
-        };
+        let prepared =
+            match skills::prepare_skill_call(catalog, &name, &args, skills::InvocationSource::User)
+            {
+                Ok(prepared) => prepared,
+                Err(err) => return Ok(SubagentUserSubmitOutcome::Rejected(err.to_string())),
+            };
         let loaded = if let Some(source) = ext.discovery_source() {
             tokio::select! {
                 biased;
@@ -6495,22 +6539,21 @@ impl AgentTreeManager {
             }
         };
 
-        let expanded_text = crate::session::turn::skill_user_content(&loaded, args);
-        let display = crate::session::turn::skill_invocation_display(&loaded, args, original_input);
+        let expanded_text = crate::session::turn::skill_user_content(&loaded, &args);
+        let display =
+            crate::session::turn::skill_invocation_display(&loaded, &args, &original_input);
         let skill_meta = crate::session::HostSubagentSkillMeta {
             name: loaded.name,
-            original_input: original_input.to_string(),
+            expanded_text,
             display,
         };
 
         self.submit_user_prompt_inner(
             root_session_id,
             target_session_id,
-            expanded_text,
-            Vec::new(),
+            original_input,
+            image_spans,
             Some(skill_meta),
-            expected_running_turn_id,
-            reload_lock,
             fence_token,
             barrier_cancel,
         )
@@ -6523,27 +6566,47 @@ impl AgentTreeManager {
         root_session_id: &str,
         target_session_id: &str,
         text: String,
-        image_spans: Vec<ImageSpan>,
+        mut image_spans: Vec<ImageSpan>,
         skill: Option<crate::session::HostSubagentSkillMeta>,
-        _expected_running_turn_id: Option<&str>,
-        reload_lock: Arc<tokio::sync::Mutex<()>>,
-        fence_token: TaskTrackerToken,
-        barrier_cancel: CancellationToken,
+        mut fence_token: TaskTrackerToken,
+        mut barrier_cancel: CancellationToken,
     ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
         let cancel = CancellationToken::new();
-        let before_gen = {
+        let (target_cwd, child_session_path, accepts_images, reload_lock, before_gen) = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            ensure_open_non_root_host_eligible(
+            let node = ensure_open_non_root_host_eligible(
                 &state,
                 &self.shared.root_session_id,
                 root_session_id,
                 target_session_id,
             )?;
-            state
-                .runtimes_by_session
-                .get(target_session_id)
-                .map(|rt| rt.runtime_gen)
+            let cwd = node.creation_config.as_ref().map(|cfg| cfg.cwd.clone());
+            let child_path = node.session_path.as_ref().map(PathBuf::from);
+            let accepts_images = node
+                .creation_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.route.accepts_images);
+            (
+                cwd,
+                child_path,
+                accepts_images,
+                Arc::clone(&node.reload_lock),
+                state
+                    .runtimes_by_session
+                    .get(target_session_id)
+                    .map(|rt| rt.runtime_gen),
+            )
         };
+        if let Err(reason) = validate_and_normalize_user_images(
+            &text,
+            &mut image_spans,
+            accepts_images,
+            target_cwd.as_deref(),
+            child_session_path.as_deref(),
+            self.shared.root_ref.session_path(),
+        ) {
+            return Ok(SubagentUserSubmitOutcome::Rejected(reason));
+        }
         let (initial_pin, mut runtime_gen) = self
             .ensure_resident_and_pinned(
                 None,
@@ -6556,10 +6619,7 @@ impl AgentTreeManager {
             .await?;
         let mut pin = Some(initial_pin);
         let mut reloaded = before_gen.is_none() || before_gen != Some(runtime_gen);
-        let display_source = skill
-            .as_ref()
-            .map_or(text.as_str(), |s| s.original_input.as_str());
-        let next_task_line = task_line_from(display_source);
+        let next_task_line = task_line_from(&text);
 
         enum StepPlan {
             Reload,
@@ -6701,7 +6761,7 @@ impl AgentTreeManager {
                     session_ref,
                 } => {
                     let (accept_tx, accept_rx) = oneshot::channel();
-                    let (outcome_tx, _outcome_rx) = oneshot::channel();
+                    let (outcome_tx, outcome_rx) = oneshot::channel();
                     if session_ref
                         .command_sender()
                         .send(SessionCommand::SubmitSubagentUserPrompt {
@@ -6725,51 +6785,52 @@ impl AgentTreeManager {
                     drop(pin.take());
                     let accept_res = tokio::select! {
                         biased;
+                        res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, accept_rx) => res,
                         _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                         _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                        res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, accept_rx) => res,
                     };
                     match accept_res {
-                        Ok(Ok(Ok(turn_id))) => {
-                            return Ok(SubagentUserSubmitOutcome::SteeredTurn { turn_id });
-                        }
-                        Ok(Ok(Err(err)))
-                            if err == "steer target is not active" || err == "cancelled" =>
-                        {
-                            // Wait for TreeState to advance past the ended/closing turn before retrying.
-                            loop {
-                                let notified = self.shared.turn_settled.notified();
-                                tokio::pin!(notified);
-                                notified.as_mut().enable();
-                                let advanced = {
-                                    let state =
-                                        self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                                    state.runtimes_by_session.get(target_session_id).is_none_or(
-                                        |rt| {
-                                            rt.runtime_gen != runtime_gen
-                                                || rt.stopping
-                                                || rt.active_turn_id.as_deref()
-                                                    != Some(running_turn_id.as_str())
-                                        },
-                                    ) || session_ref.command_sender().is_closed()
-                                };
-                                if advanced {
-                                    break;
+                        Ok(Ok(Ok(_))) => {
+                            // The actor owns the accepted steer. Release the admission fence so
+                            // shutdown can settle it even while the worker is waiting to sample.
+                            drop(fence_token);
+                            match outcome_rx.await {
+                                Ok(TurnOutcome::Steered { target_prompt_id }) => {
+                                    return Ok(SubagentUserSubmitOutcome::SteeredTurn {
+                                        turn_id: target_prompt_id,
+                                    });
                                 }
-                                tokio::select! {
-                                    biased;
-                                    _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                                    _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
-                                    res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, notified) => {
-                                        if res.is_err() {
-                                            return Err(SubagentError::Runtime(
-                                                "timed out waiting for running turn transition".into(),
-                                            ));
-                                        }
+                                Ok(TurnOutcome::Error { message })
+                                    if message == crate::session::STEER_TARGET_ENDED =>
+                                {
+                                    if barrier_cancel.is_cancelled() {
+                                        return Err(SubagentError::ShuttingDown);
                                     }
+                                    (fence_token, barrier_cancel) =
+                                        self.shared.fence.admit_start_with_barrier()?;
+                                }
+                                Ok(TurnOutcome::Error { message }) => {
+                                    return Ok(SubagentUserSubmitOutcome::Rejected(message));
+                                }
+                                Ok(TurnOutcome::Cancelled) => {
+                                    return Ok(SubagentUserSubmitOutcome::Rejected(
+                                        "steer cancelled before injection".into(),
+                                    ));
+                                }
+                                Ok(_) => {
+                                    return Err(SubagentError::Runtime(
+                                        "unexpected steer outcome".into(),
+                                    ))
+                                }
+                                Err(_) => {
+                                    return Err(SubagentError::Runtime(
+                                        "session actor closed".into(),
+                                    ))
                                 }
                             }
                         }
+                        Ok(Ok(Err(err)))
+                            if err == "steer target is not active" || err == "cancelled" => {}
                         Ok(Ok(Err(err))) => {
                             if err == "content budget exceeded"
                                 || err == "image attachment state invalid"
@@ -6787,6 +6848,40 @@ impl AgentTreeManager {
                             ));
                         }
                     }
+                    // Wait for TreeState to advance past the ended/closing turn before retrying.
+                    loop {
+                        let notified = self.shared.turn_settled.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        let advanced = {
+                            let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                            state
+                                .runtimes_by_session
+                                .get(target_session_id)
+                                .is_none_or(|rt| {
+                                    rt.runtime_gen != runtime_gen
+                                        || rt.stopping
+                                        || rt.active_turn_id.as_deref()
+                                            != Some(running_turn_id.as_str())
+                                })
+                                || session_ref.command_sender().is_closed()
+                        };
+                        if advanced {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                            _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                            res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, notified) => {
+                                if res.is_err() {
+                                    return Err(SubagentError::Runtime(
+                                        "timed out waiting for running turn transition".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
                 StepPlan::StartIdle {
                     turn_id,
@@ -6796,10 +6891,19 @@ impl AgentTreeManager {
                     session_ref,
                 } => {
                     let (accept_tx, accept_rx) = oneshot::channel();
+                    let mut admission = PendingHumanStart {
+                        shared: &self.shared,
+                        target_sid: target_session_id,
+                        runtime_gen,
+                        turn_id: &turn_id,
+                        prev_status,
+                        prev_task_line,
+                        accept_rx,
+                        accepted: false,
+                        runtime: tokio::runtime::Handle::current(),
+                    };
                     let (outcome_tx, _outcome_rx) = oneshot::channel();
-                    let permit_any: Arc<dyn Any + Send + Sync> =
-                        Arc::clone(&exec_permit) as Arc<dyn Any + Send + Sync>;
-                    if session_ref
+                    session_ref
                         .command_sender()
                         .send(SessionCommand::SubmitSubagentUserPrompt {
                             prompt_id: turn_id.clone(),
@@ -6808,103 +6912,49 @@ impl AgentTreeManager {
                             skill: skill.clone(),
                             expected_running_turn_id: None,
                             steer_only: false,
-                            execution_permit: Some(permit_any),
+                            execution_permit: Some(exec_permit.clone()),
                             accept: accept_tx,
                             respond_to: outcome_tx,
                         })
-                        .is_err()
-                    {
-                        {
-                            let mut state =
-                                self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                            state.rollback_unstarted_turn(
-                                target_session_id,
-                                runtime_gen,
-                                &turn_id,
-                                prev_status,
-                                prev_task_line,
-                            );
-                        }
-                        drop(exec_permit);
-                        drop(pin.take());
-                        return Err(SubagentError::Runtime("session actor closed".into()));
-                    }
-                    // Release residency pin immediately after dispatch so waiting on accept_rx
-                    // cannot deadlock with concurrent terminate_agent.
+                        .map_err(|_| SubagentError::Runtime("session actor closed".into()))?;
+                    // Waiting for admission must not block a concurrent terminate_agent.
                     drop(pin.take());
-                    let accept_res = tokio::select! {
+                    let receipt = tokio::select! {
                         biased;
-                        _ = barrier_cancel.cancelled() => {
-                            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                            state.rollback_unstarted_turn(target_session_id, runtime_gen, &turn_id, prev_status, prev_task_line);
-                            drop(exec_permit);
-                            return Err(SubagentError::ShuttingDown);
-                        }
-                        _ = self.shared.shutdown_cancel.cancelled() => {
-                            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                            state.rollback_unstarted_turn(target_session_id, runtime_gen, &turn_id, prev_status, prev_task_line);
-                            drop(exec_permit);
-                            return Err(SubagentError::ShuttingDown);
-                        }
-                        res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, accept_rx) => res,
+                        res = &mut admission.accept_rx => res.map_err(|_| SubagentError::Runtime("session actor closed".into())),
+                        _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
+                        _ = self.shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
+                        _ = tokio::time::sleep(ACCEPT_RECEIPT_TIMEOUT) => Err(SubagentError::Runtime(
+                            "timed out waiting for subagent user prompt acceptance".into()
+                        )),
                     };
-                    match accept_res {
-                        Ok(Ok(Ok(accepted_turn_id))) => {
-                            emit_subagent_updated(&self.shared, target_session_id);
-                            drop(exec_permit);
-                            return Ok(if reloaded {
-                                SubagentUserSubmitOutcome::ReloadedAndStarted {
-                                    session_id: target_session_id.to_string(),
-                                    turn_id: accepted_turn_id,
-                                }
-                            } else {
-                                SubagentUserSubmitOutcome::StartedTurn {
-                                    turn_id: accepted_turn_id,
-                                }
-                            });
-                        }
-                        Ok(Ok(Err(err))) => {
-                            {
-                                let mut state =
-                                    self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                                state.rollback_unstarted_turn(
-                                    target_session_id,
-                                    runtime_gen,
-                                    &turn_id,
-                                    prev_status,
-                                    prev_task_line,
-                                );
-                            }
-                            emit_subagent_updated(&self.shared, target_session_id);
-                            drop(exec_permit);
+                    // A send racing the cancellation branch can still have transferred ownership.
+                    let receipt = receipt.or_else(|err| {
+                        check_cancelled_accept(&mut admission.accept_rx)
+                            .map(Ok)
+                            .ok_or(err)
+                    })?;
+                    let accepted_turn_id = match receipt {
+                        Ok(id) => id,
+                        Err(err)
                             if err == "content budget exceeded"
-                                || err == "image attachment state invalid"
-                            {
-                                return Ok(SubagentUserSubmitOutcome::Rejected(err));
-                            }
-                            return Err(SubagentError::Runtime(err));
+                                || err == "image attachment state invalid" =>
+                        {
+                            return Ok(SubagentUserSubmitOutcome::Rejected(err));
                         }
-                        Ok(Err(_)) | Err(_) => {
-                            {
-                                let mut state =
-                                    self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                                state.rollback_unstarted_turn(
-                                    target_session_id,
-                                    runtime_gen,
-                                    &turn_id,
-                                    prev_status,
-                                    prev_task_line,
-                                );
-                            }
-                            emit_subagent_updated(&self.shared, target_session_id);
-                            drop(exec_permit);
-                            return Err(SubagentError::Runtime(if accept_res.is_err() {
-                                "timed out waiting for subagent user prompt acceptance".into()
-                            } else {
-                                "session actor closed".into()
-                            }));
+                        Err(err) => return Err(SubagentError::Runtime(err)),
+                    };
+                    admission.accepted = true;
+                    return Ok(if reloaded {
+                        SubagentUserSubmitOutcome::ReloadedAndStarted {
+                            session_id: target_session_id.to_string(),
+                            turn_id: accepted_turn_id,
                         }
-                    }
+                    } else {
+                        SubagentUserSubmitOutcome::StartedTurn {
+                            turn_id: accepted_turn_id,
+                        }
+                    });
                 }
             }
         }
@@ -8040,14 +8090,15 @@ impl Drop for TreeBarrierScope {
             self.tree_barrier_held = false;
             let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             state.exit_admission_barrier();
+            // Reopen the fence under the tree lock so a concurrent rollback cannot see
+            // Open after the stranded-wake scan but still fail to admit its own wake.
+            drop(self.fence_guard.take());
             if state.admission_mode() == AdmissionMode::Open
                 && !self.shared.fence.is_permanently_closed()
             {
                 wakes = state.claim_stranded_followup_wakes();
             }
         }
-        // Drop fence_guard AFTER TreeState returns to Open so newly admitted ops/wakes see Open.
-        let _ = self.fence_guard.take();
         for (target_sid, runtime_gen, prev_status, prev_task_line, pin, next_turn) in wakes {
             match (
                 self.shared.fence.admit_start_with_barrier(),
@@ -8096,19 +8147,7 @@ fn update_root_status_on_turn_end(shared: &Arc<SharedTree>, turn_id: &str, outco
         other => agent_status_from_turn_outcome(other),
     };
     let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-    let root_id = state.root_session_id().to_string();
-    if let Some(rt) = state.runtimes_by_session.get_mut(&root_id) {
-        if rt.active_turn_id.as_deref() == Some(turn_id) {
-            rt.active_turn_id = None;
-        }
-    }
-    if let Some(node) = state.nodes_by_session.get_mut(&root_id) {
-        let (full_msg, full_trunc) = root_full_message_from_outcome(outcome);
-        node.status = root_status;
-        node.last_turn_id = Some(turn_id.to_string());
-        node.last_turn_full_message = full_msg;
-        node.last_turn_full_truncated = full_trunc;
-    }
+    state.finish_root_turn(turn_id, root_status);
 }
 
 struct SubtreePlan {
@@ -9159,10 +9198,7 @@ async fn commit_accepted_spawn_parts(
     type CommitSpawnOutcome = (Option<AgentRecord>, Option<(TurnOutcome, bool)>);
     let commit_outcome: Result<CommitSpawnOutcome, SubagentError> = {
         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        let early = state
-            .pending_initial_turns
-            .remove(&ctx.child_session_id)
-            .and_then(|e| e.early_terminal);
+        let pending = state.pending_initial_turns.remove(&ctx.child_session_id);
         let caller_shutting_down = state.admission_mode() == AdmissionMode::Closed
             || state
                 .nodes_by_session
@@ -9232,6 +9268,17 @@ async fn commit_accepted_spawn_parts(
                         Some(ctx.initial_msg_id.clone()),
                     )
                     .expect("pre-validated turn start");
+                let early = pending.and_then(|pending| {
+                    if let Some(message) = pending.committed_assistant_message {
+                        state.record_committed_assistant_message(
+                            &ctx.child_session_id,
+                            ctx.runtime_gen,
+                            &ctx.turn_id,
+                            message,
+                        );
+                    }
+                    pending.early_terminal
+                });
                 let mut early_dispatch = None;
                 if let Some((outcome, _allow_chain)) = early {
                     let resolved_terminal = if let TurnOutcome::Completed { final_text } = &outcome
@@ -9259,13 +9306,11 @@ async fn commit_accepted_spawn_parts(
                     } else {
                         None
                     };
-                    let resolved_full = resolved_full_from_outcome(&outcome);
                     let _ = state.finish_turn_and_claim_next_with_terminal(
                         &ctx.child_session_id,
                         &ctx.turn_id,
                         &outcome,
                         resolved_terminal,
-                        resolved_full,
                         false,
                     );
                     if let Some(node) = state.nodes_by_session.get_mut(&ctx.child_session_id) {
@@ -10536,7 +10581,7 @@ fn rollback_handoff_turn(
 async fn dispatch_handoff_wake(
     shared: Arc<SharedTree>,
     fence_token: TaskTrackerToken,
-    barrier_cancel: CancellationToken,
+    mut barrier_cancel: CancellationToken,
     pin: Option<OwnedRwLockReadGuard<()>>,
     target_sid: String,
     runtime_gen: u64,
@@ -10573,21 +10618,38 @@ async fn dispatch_handoff_wake(
     let mut attempts = 0usize;
     loop {
         attempts += 1;
+        // A barrier may have entered after the replacement was claimed, before this
+        // task got to run. Restore the idle slot before the barrier's reopen scan.
         let (accept_tx, mut accept_rx) = oneshot::channel();
-        if target_ref
-            .command_sender()
-            .send(SessionCommand::DrainAgentInbox {
-                wake_if_idle: true,
-                turn_id: Some(next_turn.turn_id.clone()),
-                origin_message_id: next_turn.origin_message_id.clone(),
-                execution_permit: next_turn
-                    .execution_permit
-                    .as_ref()
-                    .map(|p| Arc::clone(p) as Arc<dyn Any + Send + Sync>),
-                accept: accept_tx,
-            })
-            .is_err()
-        {
+        let sent = {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if state.admission_mode() != AdmissionMode::Open || shared.fence.is_closed() {
+                state.rollback_unstarted_turn(
+                    &target_sid,
+                    runtime_gen,
+                    &next_turn.turn_id,
+                    prev_status,
+                    prev_task_line,
+                );
+                drop(state);
+                shared.turn_settled.notify_waiters();
+                emit_subagent_updated(&shared, &target_sid);
+                return;
+            }
+            target_ref
+                .command_sender()
+                .send(SessionCommand::DrainAgentInbox {
+                    wake_if_idle: true,
+                    turn_id: Some(next_turn.turn_id.clone()),
+                    origin_message_id: next_turn.origin_message_id.clone(),
+                    execution_permit: next_turn
+                        .execution_permit
+                        .as_ref()
+                        .map(|p| Arc::clone(p) as Arc<dyn Any + Send + Sync>),
+                    accept: accept_tx,
+                })
+        };
+        if sent.is_err() {
             rollback_handoff_turn(
                 &shared,
                 &target_sid,
@@ -10669,21 +10731,38 @@ async fn dispatch_handoff_wake(
                 return;
             }
             Ok(Err(_)) | Err(()) => {
-                if check_cancelled_accept(&mut accept_rx).is_none() {
-                    rollback_handoff_turn(
-                        &shared,
-                        &target_sid,
-                        runtime_gen,
-                        &next_turn.turn_id,
-                        prev_status,
-                        prev_task_line,
-                    );
-                    drop(pin);
-                    drop(next_turn.execution_permit);
-                    emit_subagent_updated(&shared, &target_sid);
-                } else {
+                if check_cancelled_accept(&mut accept_rx).is_some() {
                     commit_send_snapshot_and_emit(&shared, &target_sid, None, true);
+                    return;
                 }
+                let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                // An aborted rewind can reopen before its cancelled wake gets polled.
+                // The reopen scan saw this slot occupied. Retry its unaccepted wake
+                // under the new barrier token, or roll it back before that scan runs.
+                if accept_wait.is_err() && state.admission_mode() == AdmissionMode::Open {
+                    if let Some(reopened) =
+                        shared
+                            .fence
+                            .check_open_and_barrier_token()
+                            .ok()
+                            .filter(|token| {
+                                !token.is_cancelled() && !shared.shutdown_cancel.is_cancelled()
+                            })
+                    {
+                        barrier_cancel = reopened;
+                        continue;
+                    }
+                }
+                state.rollback_unstarted_turn(
+                    &target_sid,
+                    runtime_gen,
+                    &next_turn.turn_id,
+                    prev_status,
+                    prev_task_line,
+                );
+                drop(state);
+                shared.turn_settled.notify_waiters();
+                emit_subagent_updated(&shared, &target_sid);
                 return;
             }
         }
@@ -10994,10 +11073,8 @@ fn last_assistant_message_from_outcome(
     streamed_last_assistant_text: Option<&str>,
 ) -> Option<String> {
     match outcome {
-        TurnOutcome::Completed { final_text } => {
-            (!final_text.is_empty()).then(|| final_text.clone())
-        }
-        TurnOutcome::Empty => None,
+        // Successful samples are tracked from committed assistant items, including prior tool steps.
+        TurnOutcome::Completed { .. } | TurnOutcome::Empty => None,
         TurnOutcome::Cancelled
         | TurnOutcome::Error { .. }
         | TurnOutcome::MaxTurnsReached { .. }
@@ -11008,31 +11085,6 @@ fn last_assistant_message_from_outcome(
         | TurnOutcome::RejectedInteraction { .. } => streamed_last_assistant_text
             .filter(|text| !text.is_empty())
             .map(str::to_string),
-    }
-}
-
-fn resolved_full_from_outcome(outcome: &TurnOutcome) -> Option<(Option<String>, bool)> {
-    match outcome {
-        TurnOutcome::Completed { final_text } => {
-            if final_text.is_empty() {
-                Some((None, false))
-            } else {
-                let (capped, truncated) = cap_list_agent_message_tail(final_text);
-                Some((Some(capped), truncated))
-            }
-        }
-        TurnOutcome::Empty => Some((None, false)),
-        _ => None,
-    }
-}
-
-fn root_full_message_from_outcome(outcome: &TurnOutcome) -> (Option<String>, bool) {
-    match outcome {
-        TurnOutcome::Completed { final_text } if !final_text.is_empty() => {
-            let (capped, truncated) = cap_list_agent_message_tail(final_text);
-            (Some(capped), truncated)
-        }
-        _ => (None, false),
     }
 }
 

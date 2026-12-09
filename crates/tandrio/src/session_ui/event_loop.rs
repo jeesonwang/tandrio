@@ -1008,6 +1008,16 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             Some(settled) = rt.subagent_submit_rx.recv() => {
                 if settled.root_session_id == rt.handle.session_id() {
                     rt.in_flight_subagent_submits.remove(&(settled.session_id.clone(), settled.draft_generation));
+                    if settled.refresh_skills {
+                        sync_skills_cache_and_view(
+                            view,
+                            &rt.handle,
+                            &mut rt.skills_cache,
+                            None,
+                            rt.skill_user_dir.as_deref(),
+                            rt.skill_home.as_deref(),
+                        );
+                    }
                     match settled.outcome {
                         Ok(
                             tools::SubagentUserSubmitOutcome::StartedTurn { .. }

@@ -18,7 +18,7 @@ impl TuiView {
             }
         }
         self.dirty = true;
-        match event {
+        let input = match event {
             Event::Key(key) if permission_overlay::copy_selection_if_requested(self, &key) => None,
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
                 if let Some(state) = self.permission.as_mut() {
@@ -52,7 +52,7 @@ impl TuiView {
                         || self.overlays.effort.is_some()
                         || self.overlays.fork.is_some()
                         || self.overlays.rename.is_some();
-                    if other_modal {
+                    if self.permission.is_none() && other_modal {
                         self.close_modal();
                         self.overlays.delete = None;
                         self.overlays.rewind = None;
@@ -235,6 +235,12 @@ impl TuiView {
                 out
             }
             _ => None,
+        };
+        if input.is_none() && self.subagent_open_request.is_some() {
+            // The next draw installs the child. Restore the root stash and release
+            // the actor's edit hold while this navigation can still emit an event.
+            return self.abort_queue_edit();
         }
+        input
     }
 }

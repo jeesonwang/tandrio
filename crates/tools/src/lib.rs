@@ -177,10 +177,10 @@ pub use subagents::{
     AgentMessageMode, AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus,
     AgentWaitResult, ForkTurns, HostCancelOutcome, InterruptAgentTool, ListAgentsTool,
     SendAgentMessageArgs, SendAgentMessageTool, SpawnAgentArgs, SpawnAgentTool,
-    SubagentAssociation, SubagentAssociations, SubagentError, SubagentStatusPatch,
-    SubagentUserSubmitOutcome, ToolScope, TreeCleanupReport, WaitAgentTool, WaitBounds,
-    AGENT_COORDINATION_TOOLS, LIST_AGENTS_MAX_MESSAGE_BYTES, LIST_AGENTS_MAX_RESPONSE_BYTES,
-    LIST_AGENTS_TRUNCATION_PREFIX,
+    SubagentAssociation, SubagentAssociations, SubagentError, SubagentSkillInput,
+    SubagentStatusPatch, SubagentUserSubmitOutcome, ToolScope, TreeCleanupReport, WaitAgentTool,
+    WaitBounds, AGENT_COORDINATION_TOOLS, LIST_AGENTS_MAX_MESSAGE_BYTES,
+    LIST_AGENTS_MAX_RESPONSE_BYTES, LIST_AGENTS_TRUNCATION_PREFIX,
 };
 pub use task_logs::{
     decode_log_prefix, first_decodable_unit_len, remove_task_sidecar_dir, task_dir_for,

@@ -132,7 +132,7 @@ enum TuiTerminal {
     Test(Terminal<TestBackend>, bool),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VersionedDraft {
     pub(crate) generation: u64,
     pub(crate) draft: ComposerDraft,
