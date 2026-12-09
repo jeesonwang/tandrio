@@ -61,8 +61,8 @@ pub use lease::{session_write_lock_path, SessionWriteLease};
 pub use persist::fault as persist_fault;
 pub use persist::{
     append_route_item, ensure_private_session_dir, fill_missing_tool_results,
-    history_writer_scratch_bytes, remove_session_artifacts, rewind_history_path,
-    session_artifact_paths, validate_jsonl_items, JSONL_SCHEMA_VERSION,
+    history_writer_scratch_bytes, read_session_user_items, remove_session_artifacts,
+    rewind_history_path, session_artifact_paths, validate_jsonl_items, JSONL_SCHEMA_VERSION,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use projection::fault as projection_fault;

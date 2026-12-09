@@ -217,6 +217,28 @@ impl ClientContentStore {
         self.load_sync(reference)
     }
 
+    /// Recover the authored text of a legacy client message from its verified sidecar.
+    pub fn load_user_text_sync(&self, reference: &StoredContentRef) -> ChatResult<Option<String>> {
+        let blocks = self.load_blocks_sync(reference)?;
+        let mut text = String::new();
+        for block in &blocks {
+            if block.get("type").and_then(Value::as_str) != Some("text") {
+                continue;
+            }
+            if let Some(chunk) = block
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(chunk);
+            }
+        }
+        Ok((!text.trim().is_empty()).then_some(text))
+    }
+
     /// Reserve byte copies before reading, then node allocations before decoding.
     /// The caller retains these guards until its display writes are confirmed.
     pub async fn load_budgeted(

@@ -6,6 +6,7 @@ impl TuiView {
             || self.overlays.delete.is_some()
             || self.overlays.rewind.is_some()
             || self.overlays.resume.is_some()
+            || self.overlays.prompt_history.is_some()
             || self.overlays.help.is_some()
             || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
@@ -125,11 +126,13 @@ impl TuiView {
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.resume.is_some()
+            || self.overlays.prompt_history.is_some()
             || self.overlays.tasks.is_some()
             || self.overlays.agents.is_some()
     }
 
     pub(super) fn close_modal(&mut self) {
+        self.overlays.prompt_history = None;
         self.overlays.close(OverlayKind::Help);
         self.overlays.close(OverlayKind::Settings);
         self.overlays.close(OverlayKind::Mcps);

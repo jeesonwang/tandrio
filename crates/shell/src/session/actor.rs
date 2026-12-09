@@ -5184,16 +5184,24 @@ impl SessionActor {
             }
             self.flush_pending_task_notices_before_user_turn().await;
             let skill_invocation = opts.skill.as_ref().map(|s| s.display.clone());
-            let user_authored_text = opts
-                .skill
-                .as_ref()
-                .map(|s| s.display.original_input.clone());
             let registration = async {
                 let previous_items = self.turn_ctx.chat.items().await?.try_to_mutable()?;
                 let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
                 let index = self.turn_ctx.chat.reserve_prompt_index().await?;
                 let TurnRequest::Prompt { text, image_spans } = &request else {
                     unreachable!()
+                };
+                let original_input = opts
+                    .skill
+                    .as_ref()
+                    .map(|skill| skill.display.original_input.as_str());
+                let user_authored_text = if image_spans.is_empty() {
+                    original_input.map(str::to_owned)
+                } else {
+                    Some(protocol::text_without_image_spans(
+                        original_input.unwrap_or(text),
+                        image_spans,
+                    ))
                 };
                 self.turn_ctx
                     .chat

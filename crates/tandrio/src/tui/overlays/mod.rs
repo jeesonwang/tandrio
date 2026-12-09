@@ -6,6 +6,7 @@ pub(crate) mod help;
 pub(crate) mod mcps;
 pub(crate) mod model;
 pub(crate) mod permission;
+pub(crate) mod prompt_history;
 pub(crate) mod queue;
 pub(crate) mod rename;
 pub(crate) mod resume;
@@ -75,6 +76,7 @@ pub(crate) struct OverlayLayout {
 pub(crate) struct OverlayHost {
     pub help: Option<HelpState>,
     pub resume: Option<ResumeState>,
+    pub prompt_history: Option<prompt_history::PromptHistory>,
     pub mcps: Option<McpsState>,
     pub skills: Option<SkillsState>,
     pub copy: Option<CopyState>,
@@ -106,6 +108,7 @@ impl Default for OverlayHost {
         Self {
             help: None,
             resume: None,
+            prompt_history: None,
             mcps: None,
             skills: None,
             copy: None,
@@ -371,6 +374,7 @@ impl OverlayHost {
     pub fn close_all(&mut self) {
         self.help = None;
         self.resume = None;
+        self.prompt_history = None;
         self.mcps = None;
         self.skills = None;
         self.copy = None;
@@ -857,6 +861,7 @@ impl OverlayHost {
     }
 
     pub fn dismiss_peers(&mut self, keep: OverlayKind) {
+        self.prompt_history = None;
         if keep != OverlayKind::Help {
             self.help = None;
         }

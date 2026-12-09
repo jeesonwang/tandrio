@@ -183,12 +183,10 @@ impl TuiView {
             KeyCode::Char('f' | 'F') if ctrl => self.input.move_right(),
             KeyCode::Char('h' | 'H') if ctrl => self.input.backspace(),
             KeyCode::Char('d' | 'D') if ctrl => self.input.delete(),
-            KeyCode::Char('w' | 'W') if ctrl => {
-                self.input
-                    .delete_word_backward(WordStyle::WhitespaceDelimited);
-            }
+            KeyCode::Char('w' | 'W') if ctrl => self.input.kill_word_backward(),
             KeyCode::Char('u' | 'U') if ctrl => self.input.kill_to_line_start(),
             KeyCode::Char('k' | 'K') if ctrl => self.input.kill_to_line_end(),
+            KeyCode::Char('y' | 'Y') if ctrl => self.input.yank(),
             KeyCode::Char('b' | 'B') if alt => self.input.move_word_left(WordStyle::Small),
             KeyCode::Char('f' | 'F') if alt => self.input.move_word_right(WordStyle::Small),
             KeyCode::Char('d' | 'D') if alt || super_ => {
@@ -199,6 +197,7 @@ impl TuiView {
             KeyCode::Backspace if ctrl || alt => {
                 self.input.delete_word_backward(WordStyle::Small);
             }
+            KeyCode::Delete if ctrl => self.input.delete_word_forward(WordStyle::Small),
             KeyCode::Char('p' | 'P') if ctrl => self.input_move_vertical(-1),
             KeyCode::Char('n' | 'N') if ctrl => self.input_move_vertical(1),
             KeyCode::Char('Z') if ctrl || super_ => {

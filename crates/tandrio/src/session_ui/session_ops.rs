@@ -484,6 +484,7 @@ pub(crate) async fn install_prepared_session(
     view.set_header(branch, &handle.cwd());
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
     bind_view_session_images(view, handle);
+    view.set_prompt_history_directory(handle.session_path().parent());
     view.set_running_tasks(&handle.running_tasks());
 }
 

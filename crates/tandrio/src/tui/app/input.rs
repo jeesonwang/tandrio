@@ -437,6 +437,7 @@ impl TuiView {
 
     pub(super) fn dismiss_rewind_delete_card_peers(&mut self) {
         self.overlays.help = None;
+        self.overlays.prompt_history = None;
         self.overlays.copy = None;
         self.overlays.status = None;
         self.overlays.subagents = None;

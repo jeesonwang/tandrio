@@ -264,6 +264,7 @@ pub struct TuiView {
     terminal: TuiTerminal,
     entered: bool,
     transcript: TranscriptModel,
+    prompt_history_directory: Option<PathBuf>,
     pub(crate) input: InputBox,
     pub(crate) used_tokens: Option<u64>,
     context_window: u64,
@@ -550,6 +551,7 @@ impl TuiView {
             subagent_seen_resident: HashSet::new(),
             subagent_reloaded_needs_disk: HashSet::new(),
             root_session_id: String::new(),
+            prompt_history_directory: None,
             subagent_view_stack: Vec::new(),
             subagent_reader: None,
             session_drafts: HashMap::new(),
@@ -702,6 +704,7 @@ impl TuiView {
             || self.overlays.delete.is_some()
             || self.overlays.rewind.is_some()
             || self.overlays.resume.is_some()
+            || self.overlays.prompt_history.is_some()
             || self.mcps_or_skills_open()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()

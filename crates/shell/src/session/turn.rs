@@ -694,6 +694,7 @@ async fn load_user_skill(
     Ok(PreparedTurnInput {
         persisted_prompt_index: None,
         content: skill_user_content(&loaded, args),
+        user_authored_text: None,
         images: Vec::new(),
         skill_invocation: Some(display),
         is_background_wake: false,
@@ -1074,6 +1075,7 @@ pub(crate) struct TurnStart {
 pub(crate) struct PreparedTurnInput {
     pub(crate) persisted_prompt_index: Option<u64>,
     pub(crate) content: String,
+    pub(crate) user_authored_text: Option<String>,
     pub(crate) images: Vec<ImageRef>,
     pub(crate) skill_invocation: Option<SkillInvocationDisplay>,
     pub(crate) is_background_wake: bool,
@@ -1320,7 +1322,7 @@ async fn process_conversation_turn_inner(
                     skill_invocation: input.skill_invocation,
                     created_at: None,
                     interjection: false,
-                    user_authored_text: None,
+                    user_authored_text: input.user_authored_text,
                 }))
                 .await
             {
@@ -2759,6 +2761,8 @@ pub(crate) fn spawn_turn_supervisor(
         let input = match request {
             TurnRequest::Prompt { text, image_spans } => PreparedTurnInput {
                 persisted_prompt_index,
+                user_authored_text: (!image_spans.is_empty())
+                    .then(|| protocol::text_without_image_spans(&text, &image_spans)),
                 content: text,
                 images: super::commands::image_refs_in_span_order(&image_spans),
                 skill_invocation: None,
@@ -2774,6 +2778,7 @@ pub(crate) fn spawn_turn_supervisor(
                     PreparedTurnInput {
                         persisted_prompt_index,
                         content: String::new(),
+                        user_authored_text: None,
                         images: super::commands::image_refs_in_span_order(&image_spans),
                         skill_invocation: None,
                         is_background_wake: false,
@@ -2790,6 +2795,9 @@ pub(crate) fn spawn_turn_supervisor(
                     .await
                     {
                         Ok(input) => PreparedTurnInput {
+                            user_authored_text: (!image_spans.is_empty()).then(|| {
+                                protocol::text_without_image_spans(&original_input, &image_spans)
+                            }),
                             images: super::commands::image_refs_in_span_order(&image_spans),
                             is_background_wake: false,
                             ..input
@@ -2801,6 +2809,7 @@ pub(crate) fn spawn_turn_supervisor(
             TurnRequest::BackgroundWake => PreparedTurnInput {
                 persisted_prompt_index,
                 content: String::new(),
+                user_authored_text: None,
                 images: Vec::new(),
                 skill_invocation: None,
                 is_background_wake: true,
@@ -2832,6 +2841,7 @@ pub(crate) fn spawn_turn_supervisor(
                 PreparedTurnInput {
                     persisted_prompt_index: None,
                     content: String::new(),
+                    user_authored_text: None,
                     images: Vec::new(),
                     skill_invocation: None,
                     is_background_wake: true,

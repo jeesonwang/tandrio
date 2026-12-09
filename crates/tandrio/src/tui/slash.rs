@@ -477,9 +477,18 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
             "stop a running turn; put the queue back in the input",
         ),
         ("Ctrl+D", "exit when input is empty"),
-        ("Ctrl+R", "resume session"),
+        ("Ctrl+R", "search sent prompts and insert a match"),
         ("Ctrl+T", "collapse or expand the todo list"),
+        ("Ctrl+A", "move to the start of the current line"),
+        ("Ctrl+E", "move to the end of the current line"),
+        ("Ctrl+U", "cut back to the start of the current line"),
+        ("Ctrl+K", "cut forward to the end of the current line"),
+        ("Ctrl+W", "cut the previous whitespace-delimited word"),
+        ("Ctrl+Backspace", "delete the previous word"),
+        ("Ctrl+Delete", "delete the next word"),
+        ("Ctrl+Y", "insert the last cut at the cursor"),
         ("Ctrl+Z", "undo"),
+        ("Ctrl+Shift+Z", "redo"),
         ("? / Ctrl+.", "this help (? needs empty input)"),
         (
             "y / a / w / n",
@@ -853,6 +862,28 @@ mod tests {
             ctrl_enter.detail,
             "steer into current turn; empty sends queue head now"
         );
+    }
+
+    #[test]
+    fn readline_editing_shortcuts_are_listed_in_help() {
+        let (_, keyboard, _) = help_modal_sections("test-session");
+        for shortcut in [
+            "Ctrl+A",
+            "Ctrl+E",
+            "Ctrl+U",
+            "Ctrl+K",
+            "Ctrl+W",
+            "Ctrl+Backspace",
+            "Ctrl+Delete",
+            "Ctrl+Y",
+            "Ctrl+Z",
+            "Ctrl+Shift+Z",
+        ] {
+            assert!(
+                keyboard.iter().any(|row| row.label == shortcut),
+                "Missing keyboard shortcut from help: {shortcut}"
+            );
+        }
     }
 
     #[test]

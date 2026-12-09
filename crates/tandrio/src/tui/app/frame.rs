@@ -26,6 +26,7 @@ impl TuiView {
 
     pub(super) fn draw_at(&mut self, now: Instant) -> io::Result<()> {
         self.poll_branch(now);
+        self.poll_prompt_history();
         self.draw_frame(now)
     }
 
@@ -447,6 +448,11 @@ impl TuiView {
 
         let modal_notice = self.toast.as_ref().filter(|_| modal_toast);
         let agents_state = self.overlays.agents.as_mut().filter(|_| !hide_modals);
+        let prompt_history = self
+            .overlays
+            .prompt_history
+            .as_ref()
+            .filter(|_| !hide_modals);
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
             let modal_list = &mut modal_list;
@@ -689,6 +695,9 @@ impl TuiView {
                 }
                 if let Some(agents) = agents_state {
                     agents.draw(f, chrome);
+                }
+                if let Some(history) = prompt_history {
+                    history.render(f, chrome, modal_list, modal_row_hits);
                 }
                 if draw_help {
                     if let Some(session_id) = help_session.as_deref() {

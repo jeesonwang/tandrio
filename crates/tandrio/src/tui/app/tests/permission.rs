@@ -1246,16 +1246,19 @@ fn permission_paste_preserves_hidden_resume_query() {
 }
 
 #[test]
-fn ctrl_r_opens_resume_unless_permission_is_open() {
+fn ctrl_r_prompt_history_respects_permission_card() {
     let mut v = TuiView::headless_for_test(80, 24);
-    assert!(matches!(
+    assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
-        Some(InputEvent::Line(s)) if s == "/resume"
-    ));
+        None
+    );
+    assert!(v.overlays.prompt_history.is_some());
     v.set_permission_ask(Some(("bash", "echo")));
+    assert!(v.overlays.prompt_history.is_none());
     assert!(v
         .handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL))
         .is_none());
+    assert!(v.overlays.prompt_history.is_none());
 }
 
 #[test]

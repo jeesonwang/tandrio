@@ -287,6 +287,7 @@ impl SessionView for TuiView {
         if ask.is_some() {
             self.invalidate_rail_frame();
             self.overlays.help = None;
+            self.overlays.prompt_history = None;
             self.overlays.settings = None;
             self.overlays.copy = None;
             self.overlays.status = None;
@@ -321,6 +322,7 @@ impl SessionView for TuiView {
         self.cancel_esc_arm();
         self.invalidate_rail_frame();
         self.overlays.help = None;
+        self.overlays.prompt_history = None;
         self.overlays.settings = None;
         self.overlays.copy = None;
         self.overlays.status = None;
@@ -657,6 +659,9 @@ impl SessionView for TuiView {
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
         self.invalidate_rail_frame();
+        if self.overlays.prompt_history.is_some() {
+            self.close_modal();
+        }
         self.transcript
             .replace_items_with_subagents(items, &self.subagents);
         self.activity_state.clear();
@@ -685,6 +690,10 @@ impl SessionView for TuiView {
 
     fn reset_for_session(&mut self) {
         self.cancel_rail_control_arm();
+        self.input.clear_last_kill();
+        if self.overlays.prompt_history.is_some() {
+            self.close_modal();
+        }
         self.root_session_id.clear();
         self.active_spawned_foreground_bashes.clear();
         self.subagent_view_stack.clear();
@@ -732,11 +741,17 @@ impl SessionView for TuiView {
             || self.paste_in_flight > 0
             || self.branch_cache.refresh_requested()
             || self.branch_cache.probe_in_flight()
+            || self
+                .overlays
+                .prompt_history
+                .as_ref()
+                .is_some_and(|history| history.loading())
             || self.rail_animation_active()
     }
 
     fn tick(&mut self, now: Instant) {
         self.poll_branch(now);
+        self.poll_prompt_history();
         self.drain_copy_results();
         self.drain_paste_results();
         if self
@@ -885,6 +900,10 @@ impl SessionView for TuiView {
     fn set_session_replace_pending(&mut self, pending: bool) {
         self.replace_pending = pending;
         self.dirty = true;
+    }
+
+    fn set_prompt_history_directory(&mut self, directory: Option<&Path>) {
+        self.prompt_history_directory = directory.map(Path::to_owned);
     }
 
     fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {

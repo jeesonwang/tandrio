@@ -5,6 +5,7 @@ impl TuiView {
         self.permission.is_none()
             && self.overlays.delete.is_none()
             && self.overlays.resume.is_none()
+            && self.overlays.prompt_history.is_none()
             && self.overlays.rewind.is_none()
             && self.overlays.help.is_none()
             && self.overlays.settings.is_none()

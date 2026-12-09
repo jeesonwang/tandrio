@@ -302,6 +302,7 @@ async fn prompt_span_becomes_user_image() {
     let prompt_user = user_containing(&prompt_items, PROMPT_TEXT);
     assert_eq!(prompt_user.content, PROMPT_TEXT);
     assert_eq!(prompt_user.images, vec![ImageRef::path("/tmp/a.png")]);
+    assert_eq!(prompt_user.user_authored_text.as_deref(), Some(" look"));
 
     let skill = send_skill(&handle, "skill", PROMPT_TEXT, vec![span.clone()]);
     let skill_outcome = outcome_within(skill, "skill").await;
@@ -321,6 +322,7 @@ async fn prompt_span_becomes_user_image() {
         skill_user.content
     );
     assert_eq!(skill_user.images, vec![ImageRef::path("/tmp/a.png")]);
+    assert_eq!(skill_user.user_authored_text.as_deref(), Some(" look"));
 
     let host = send_prompt(
         &handle,
@@ -362,6 +364,7 @@ async fn prompt_span_becomes_user_image() {
     let steered_items = chat.items().await.unwrap();
     let steered = interjection_containing(&steered_items, PROMPT_TEXT);
     assert_eq!(steered.images, vec![ImageRef::path("/tmp/a.png")]);
+    assert_eq!(steered.user_authored_text.as_deref(), Some(" look"));
     handle.send(SessionCommand::Shutdown);
 }
 

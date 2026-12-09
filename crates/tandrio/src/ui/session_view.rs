@@ -201,6 +201,7 @@ pub trait SessionView: Send {
     }
     fn set_ui_operation(&mut self, operation: Option<UiOperation>);
     fn set_session_replace_pending(&mut self, pending: bool);
+    fn set_prompt_history_directory(&mut self, _directory: Option<&Path>) {}
     fn set_session_image_store(
         &mut self,
         session_id: &str,

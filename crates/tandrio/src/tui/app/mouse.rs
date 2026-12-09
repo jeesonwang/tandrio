@@ -346,6 +346,10 @@ impl TuiView {
         {
             return true;
         }
+        if let Some(history) = &self.overlays.prompt_history {
+            history.move_selection(&mut self.overlays.modal_list, dir as isize);
+            return true;
+        }
         if self.slash_card_open() {
             self.input.move_slash(dir);
             return true;

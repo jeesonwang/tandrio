@@ -21,6 +21,10 @@ impl TuiView {
         }
         self.dirty = true;
         let input = match event {
+            Event::Key(key) if self.overlays.prompt_history.is_some() => {
+                self.handle_prompt_history_key(key);
+                None
+            }
             Event::Key(key) if permission_overlay::copy_selection_if_requested(self, &key) => None,
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
                 if let Some(state) = self.permission.as_mut() {
@@ -105,26 +109,8 @@ impl TuiView {
                 Some(InputEvent::Eof)
             }
             Event::Key(key) if ctrl_char(&key, 'r') => {
-                if self.permission.is_some()
-                    || self.overlays.delete.is_some()
-                    || self.overlays.rewind.is_some()
-                {
-                    return None;
-                }
-                if !self.subagent_view_stack.is_empty() {
-                    if self.modal_overlay_open() {
-                        return None;
-                    }
-                    self.cancel_esc_arm();
-                    self.toast(
-                        "Only available in root session",
-                        Duration::from_secs(2),
-                        ToastKind::Info,
-                    );
-                    return None;
-                }
-                self.cancel_esc_arm();
-                Some(InputEvent::Line("/resume".into()))
+                self.open_prompt_history();
+                None
             }
             Event::Key(key) if ctrl_char(&key, 't') => {
                 self.cancel_esc_arm();
@@ -163,6 +149,12 @@ impl TuiView {
                     || self.overlays.delete.is_some()
                     || self.overlays.rewind.is_some() =>
             {
+                None
+            }
+            Event::Paste(text) if self.overlays.prompt_history.is_some() => {
+                if let Some(history) = &mut self.overlays.prompt_history {
+                    history.paste_query(&mut self.overlays.modal_list, &text);
+                }
                 None
             }
             Event::Paste(text)
@@ -244,5 +236,63 @@ impl TuiView {
             return self.abort_queue_edit();
         }
         input
+    }
+
+    fn open_prompt_history(&mut self) {
+        if self.modal_overlay_open() {
+            return;
+        }
+        self.cancel_esc_arm();
+        if !self.subagent_view_stack.is_empty() {
+            self.toast(
+                "Only available in root session",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return;
+        }
+        use crate::tui::overlays::prompt_history::PromptHistory;
+        self.overlays.prompt_history = Some(match &self.prompt_history_directory {
+            Some(directory) => {
+                PromptHistory::load(directory.clone(), self.transcript.show_timestamps())
+            }
+            None => PromptHistory::new(&self.transcript),
+        });
+        self.overlays.modal_list = crate::tui::modal_list::ModalListState::new();
+        self.overlays.modal_list.search_active = true;
+        self.overlays.modal_chrome = crate::tui::modal_window::ModalWindowState::new();
+        self.geometry.modal_row_hits.clear();
+        self.overlays.suspend_queue();
+    }
+
+    pub(super) fn poll_prompt_history(&mut self) {
+        if let Some(history) = &mut self.overlays.prompt_history {
+            self.dirty |= history.poll(&mut self.overlays.modal_list);
+        }
+    }
+
+    fn handle_prompt_history_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc || ctrl_char(&key, 'c') {
+            self.close_modal();
+            return;
+        }
+        if self.overlay_view_width() < 20 || self.overlay_view_height() < 6 {
+            return;
+        }
+        let Some(history) = &mut self.overlays.prompt_history else {
+            return;
+        };
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            if let Some(text) = history
+                .selected(&self.overlays.modal_list)
+                .map(str::to_owned)
+            {
+                self.close_modal();
+                self.set_input(&text);
+            }
+        } else {
+            let page = self.geometry.modal_row_hits.len().max(1) as isize;
+            history.handle_key(&mut self.overlays.modal_list, key, page);
+        }
     }
 }

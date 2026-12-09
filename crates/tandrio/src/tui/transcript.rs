@@ -46,6 +46,8 @@ pub enum TranscriptEntry {
     User {
         id: EntryId,
         text: String,
+        /// When replayed, the original wording before the model input was expanded.
+        authored_text: Option<String>,
         time: Option<String>,
         prompt_id: Option<String>,
     },
@@ -330,6 +332,7 @@ impl TranscriptModel {
         self.push_entry(TranscriptEntry::User {
             id,
             text: text.to_string(),
+            authored_text: None,
             time: Some(format_timestamp(now)),
             prompt_id: None,
         });
@@ -355,6 +358,7 @@ impl TranscriptModel {
         self.push_entry(TranscriptEntry::User {
             id,
             text: original_input.to_string(),
+            authored_text: None,
             time: Some(format_timestamp(now)),
             prompt_id: Some(prompt_id.to_string()),
         });
@@ -2265,7 +2269,7 @@ fn format_timestamp(now: DateTime<Local>) -> String {
     now.format("%-I:%M %p").to_string().trim().to_string()
 }
 
-fn format_replay_clock(created_at: &str, now_local: DateTime<Local>) -> Option<String> {
+pub(super) fn format_replay_clock(created_at: &str, now_local: DateTime<Local>) -> Option<String> {
     let parsed = DateTime::parse_from_rfc3339(created_at).ok()?;
     let local = parsed.with_timezone(&Local);
     if local.date_naive() == now_local.date_naive() {
@@ -2708,6 +2712,59 @@ fn keep_started_display(stored: &Option<ToolDisplayData>) -> bool {
     )
 }
 
+fn displayed_user_text(user: &protocol::UserItem) -> &str {
+    user.skill_invocation
+        .as_ref()
+        .map(|skill| skill.original_input.as_str())
+        .filter(|text| !text.is_empty())
+        .unwrap_or(&user.content)
+}
+
+fn without_steer_attachments(mut text: &str) -> &str {
+    const OPEN: &str = "\n\n<attached_file path=\"";
+    const CLOSE: &str = "\n</attached_file>";
+    // The native writer escapes closing tags inside file bodies. Walk complete
+    // trailing blocks backwards so earlier literal markup in the prompt survives.
+    while let Some(body) = text.strip_suffix(CLOSE) {
+        let start = body.rfind(CLOSE).map_or(0, |end| end + CLOSE.len());
+        let Some(open) = body[start..].find(OPEN) else {
+            break;
+        };
+        text = &body[..start + open];
+    }
+    text
+}
+
+pub(super) fn reusable_user_text(user: &protocol::UserItem) -> &str {
+    if user.client_message.is_some() {
+        // Disk history resolves legacy sidecars. A replay without a store has
+        // only the flattened model input, which may contain embedded resources.
+        return user.user_authored_text.as_deref().unwrap_or("");
+    }
+    let original = displayed_user_text(user);
+    let input = if user.interjection && user.skill_invocation.is_none() {
+        without_steer_attachments(original)
+    } else {
+        original
+    };
+    match user.user_authored_text.as_deref() {
+        // Older native steers stored the display text verbatim. The file
+        // attachments, if any, were appended after that text.
+        Some(text)
+            if !user.images.is_empty()
+                && user.interjection
+                && text.contains("[Image #")
+                && (text == original || text == input) =>
+        {
+            ""
+        }
+        Some(text) => text,
+        None if user.images.is_empty() => input,
+        // Old rows have image references but no offsets for their labels.
+        None => "",
+    }
+}
+
 fn push_user_item(
     entries: &mut Vec<TranscriptEntry>,
     mut alloc_id: impl FnMut() -> EntryId,
@@ -2718,44 +2775,32 @@ fn push_user_item(
         .created_at
         .as_deref()
         .and_then(|raw| format_replay_clock(raw, now_local));
-    match user.skill_invocation.as_ref() {
-        Some(invocation) => {
-            let restored = restore_skill_invocation(invocation.clone());
-            let text = if restored.original_input.is_empty() {
-                user.content.clone()
-            } else {
-                restored.original_input.clone()
-            };
-            entries.push(TranscriptEntry::User {
-                id: alloc_id(),
-                text,
-                time,
-                prompt_id: None,
-            });
-            let call_id = restored_skill_call_id(user, entries.len() as u64);
-            entries.push(TranscriptEntry::Tool {
-                id: alloc_id(),
-                call_id: Some(call_id),
-                name: "load_skill".into(),
-                summary: skill_header_summary(&restored.name, ""),
-                output: String::new(),
-                output_base_offset: 0,
-                output_truncated: false,
-                collapsed: true,
-                status: ToolStatus::Ok,
-                display: Some(ToolDisplayData::Skill(skill_display_from_invocation(
-                    &restored,
-                ))),
-            });
-        }
-        None => {
-            entries.push(TranscriptEntry::User {
-                id: alloc_id(),
-                text: user.content.clone(),
-                time,
-                prompt_id: None,
-            });
-        }
+    let text = displayed_user_text(user);
+    let reusable = reusable_user_text(user);
+    entries.push(TranscriptEntry::User {
+        id: alloc_id(),
+        text: text.to_owned(),
+        authored_text: (reusable != text).then(|| reusable.to_owned()),
+        time,
+        prompt_id: None,
+    });
+    if let Some(invocation) = &user.skill_invocation {
+        let restored = restore_skill_invocation(invocation.clone());
+        let call_id = restored_skill_call_id(user, entries.len() as u64);
+        entries.push(TranscriptEntry::Tool {
+            id: alloc_id(),
+            call_id: Some(call_id),
+            name: "load_skill".into(),
+            summary: skill_header_summary(&restored.name, ""),
+            output: String::new(),
+            output_base_offset: 0,
+            output_truncated: false,
+            collapsed: true,
+            status: ToolStatus::Ok,
+            display: Some(ToolDisplayData::Skill(skill_display_from_invocation(
+                &restored,
+            ))),
+        });
     }
 }
 

@@ -828,13 +828,12 @@ pub(crate) fn extract_user_text_status_with_store(
     if let Some(meta) = &user.client_message {
         // Legacy ACP items have `client_message: Some` and `user_authored_text: None`.
         // Their `content` field mixes user text with embedded resources; never fall back to it.
-        let Some(blocks) =
-            client_store.and_then(|store| store.load_blocks_sync(&meta.content_ref).ok())
+        let Some(text) =
+            client_store.and_then(|store| store.load_user_text_sync(&meta.content_ref).ok())
         else {
             return ExtractedUserText::Unavailable;
         };
-        return extract_user_text_from_client_blocks(&blocks)
-            .map_or(ExtractedUserText::Empty, ExtractedUserText::Text);
+        return text.map_or(ExtractedUserText::Empty, ExtractedUserText::Text);
     }
     let text = strip_attached_file_blocks(&user.content);
     if !text.trim().is_empty() {
@@ -898,26 +897,6 @@ fn extract_skill_user_text(skill: &protocol::SkillInvocationDisplay) -> Option<S
         return Some(format!("/{name}"));
     }
     None
-}
-
-fn extract_user_text_from_client_blocks(blocks: &[serde_json::Value]) -> Option<String> {
-    let mut text = String::new();
-    for block in blocks {
-        if block.get("type").and_then(serde_json::Value::as_str) != Some("text") {
-            continue;
-        }
-        let Some(chunk) = block.get("text").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        if !chunk.is_empty() {
-            text.push_str(chunk);
-            text.push('\n');
-        }
-    }
-    if text.ends_with('\n') {
-        text.pop();
-    }
-    (!text.trim().is_empty()).then_some(text)
 }
 
 pub(crate) fn extract_user_text_parts(

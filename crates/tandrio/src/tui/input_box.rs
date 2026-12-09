@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use protocol::{ImageRef, ImageSpan};
@@ -24,6 +25,23 @@ const UNDO_CAP: usize = 100;
 struct PendingCont {
     text: String,
     image_spans: Vec<ImageSpan>,
+}
+
+struct KilledText {
+    text: String,
+    elements: Vec<KilledElement>,
+    starts_with_raw_file_ref: bool,
+    ends_with_raw_file_ref: bool,
+}
+
+struct KilledElement {
+    range: Range<usize>,
+    kind: KilledElementKind,
+}
+
+enum KilledElementKind {
+    FileRef,
+    Image(ImageRef),
 }
 
 #[derive(Clone)]
@@ -102,6 +120,7 @@ pub struct InputBox {
     hist_draft: Option<(String, Vec<InputElement>, Vec<ImageSpan>, usize)>,
     preferred_col: Option<usize>,
     undo: UndoState,
+    last_kill: Option<KilledText>,
     skill_slash: Vec<SkillSlashEntry>,
     subagent_scope: bool,
     #[cfg(test)]
@@ -271,10 +290,27 @@ impl InputBox {
 
     pub fn delete_word_backward(&mut self, style: WordStyle) {
         let start = self.word_boundary_left(style);
-        if start == self.cursor {
+        self.delete_edit_range(start, self.cursor, false);
+    }
+
+    pub fn delete_word_forward(&mut self, style: WordStyle) {
+        let end = self.word_boundary_right(style);
+        self.delete_edit_range(self.cursor, end, false);
+    }
+
+    pub fn kill_word_backward(&mut self) {
+        let start = self.word_boundary_left(WordStyle::WhitespaceDelimited);
+        self.delete_edit_range(start, self.cursor, true);
+    }
+
+    fn delete_edit_range(&mut self, start: usize, end: usize, save_kill: bool) {
+        if start == end {
             return;
         }
-        let (start, end) = expand_range_to_elements(&self.elements, start, self.cursor);
+        let (start, end) = expand_range_to_elements(&self.elements, start, end);
+        if save_kill {
+            self.last_kill = Some(self.capture_kill(start, end));
+        }
         self.pre_mutate(MutationKind::Kill);
         self.buffer.replace_range(start..end, "");
         self.shift_delete(start, end);
@@ -282,16 +318,143 @@ impl InputBox {
         self.post_mutate();
     }
 
-    pub fn delete_word_forward(&mut self, style: WordStyle) {
-        let end = self.word_boundary_right(style);
-        if end == self.cursor {
-            return;
+    fn raw_file_ref_at(&self, at: usize) -> Option<(usize, usize)> {
+        let (start, end) = mention_token_at(&self.buffer, at)?;
+        // The shell accepts a whole whitespace-delimited @token with a nonempty path.
+        // Chips (including image placeholders with internal spaces) have their own bounds.
+        (end - start > 1 && !self.elements.iter().any(|e| e.start < end && start < e.end))
+            .then_some((start, end))
+    }
+
+    fn capture_kill(&self, start: usize, end: usize) -> KilledText {
+        let mut elements: Vec<_> = self
+            .elements
+            .iter()
+            .filter(|element| {
+                element.kind == InputElementKind::FileRef
+                    && element.start >= start
+                    && element.end <= end
+            })
+            .map(|element| KilledElement {
+                range: element.start - start..element.end - start,
+                kind: KilledElementKind::FileRef,
+            })
+            .collect();
+        elements.extend(
+            self.image_spans
+                .iter()
+                .filter(|span| span.start >= start && span.end <= end)
+                .map(|span| KilledElement {
+                    range: span.start - start..span.end - start,
+                    kind: KilledElementKind::Image(span.image.clone()),
+                }),
+        );
+        elements.sort_by_key(|element| element.range.start);
+        KilledText {
+            text: self.buffer[start..end].to_string(),
+            elements,
+            // Interior raw mentions already have both delimiters in the copied text.
+            starts_with_raw_file_ref: self
+                .raw_file_ref_at(start)
+                .is_some_and(|(token_start, token_end)| token_start == start && token_end <= end),
+            ends_with_raw_file_ref: self
+                .raw_file_ref_at(end)
+                .is_some_and(|(token_start, token_end)| start <= token_start && token_end == end),
         }
-        let (start, end) = expand_range_to_elements(&self.elements, self.cursor, end);
-        self.pre_mutate(MutationKind::Kill);
-        self.buffer.replace_range(start..end, "");
-        self.shift_delete(start, end);
-        self.cursor = start;
+    }
+
+    fn yank_rejoins_cut(&self, text: &str) -> bool {
+        // Undo/redo can also return to a cut. Rejoin a partial token verbatim if
+        // inserting the saved text here reconstructs the pre-edit buffer.
+        matches!(self.undo.last_kind, Some(MutationKind::Kill) | None)
+            && self.undo.stack.last().is_some_and(|before| {
+                let (left, right) = self.buffer.split_at(self.cursor);
+                before
+                    .buffer
+                    .strip_prefix(left)
+                    .and_then(|rest| rest.strip_suffix(right))
+                    == Some(text)
+            })
+    }
+
+    pub(crate) fn yank(&mut self) {
+        let Some(killed) = self.last_kill.take() else {
+            return;
+        };
+        let at = self.cursor;
+        let raw_neighbor = self
+            .raw_file_ref_at(at)
+            .filter(|_| !self.yank_rejoins_cut(&killed.text));
+        self.pre_mutate(MutationKind::Replace);
+        let mut text = String::with_capacity(killed.text.len());
+        let mut elements = Vec::new();
+        let mut spans = Vec::new();
+        let mut consumed = 0;
+        let left = self.buffer[..at].chars().next_back();
+        let right = self.buffer[at..].chars().next();
+        // The shell recognizes mentions as whitespace-delimited tokens.
+        let follows_file_ref = raw_neighbor.is_some_and(|(_, end)| end == at)
+            || self
+                .elements
+                .iter()
+                .any(|element| element.kind == InputElementKind::FileRef && element.end == at);
+        if (follows_file_ref && killed.text.starts_with(|ch: char| !ch.is_whitespace()))
+            || (killed.starts_with_raw_file_ref && left.is_some_and(|ch| !ch.is_whitespace()))
+        {
+            text.push(' ');
+        }
+        for element in &killed.elements {
+            text.push_str(&killed.text[consumed..element.range.start]);
+            match &element.kind {
+                KilledElementKind::FileRef => {
+                    let previous = if text.is_empty() {
+                        left
+                    } else {
+                        text.chars().next_back()
+                    };
+                    if previous.is_some_and(|ch| !ch.is_whitespace()) {
+                        text.push(' ');
+                    }
+                    let start = at + text.len();
+                    text.push_str(&killed.text[element.range.clone()]);
+                    elements.push(InputElement {
+                        kind: InputElementKind::FileRef,
+                        start,
+                        end: at + text.len(),
+                    });
+                    let next = killed.text[element.range.end..].chars().next().or(right);
+                    if next.is_some_and(|ch| !ch.is_whitespace()) {
+                        text.push(' ');
+                    }
+                }
+                KilledElementKind::Image(image) => {
+                    let span = self.new_image_span(at + text.len(), image.clone());
+                    text.push_str(&span.placeholder);
+                    elements.push(image_element(&span));
+                    spans.push(span);
+                }
+            }
+            consumed = element.range.end;
+        }
+        text.push_str(&killed.text[consumed..]);
+        let precedes_file_ref = raw_neighbor.is_some_and(|(start, _)| start == at)
+            || self
+                .elements
+                .iter()
+                .any(|element| element.kind == InputElementKind::FileRef && element.start == at);
+        if (precedes_file_ref && text.ends_with(|ch: char| !ch.is_whitespace()))
+            || (killed.ends_with_raw_file_ref && right.is_some_and(|ch| !ch.is_whitespace()))
+        {
+            text.push(' ');
+        }
+        self.buffer.insert_str(at, &text);
+        self.shift_insert(at, text.len());
+        self.elements.extend(elements);
+        self.elements.sort_by_key(|element| element.start);
+        self.image_spans.extend(spans);
+        self.image_spans.sort_by_key(|span| span.start);
+        self.cursor = at + text.len();
+        self.last_kill = Some(killed);
         self.post_mutate();
     }
 
@@ -318,12 +481,7 @@ impl InputBox {
         } else {
             return;
         };
-        let (start, end) = expand_range_to_elements(&self.elements, start, self.cursor);
-        self.pre_mutate(MutationKind::Kill);
-        self.buffer.replace_range(start..end, "");
-        self.shift_delete(start, end);
-        self.cursor = start;
-        self.post_mutate();
+        self.delete_edit_range(start, self.cursor, true);
     }
 
     pub fn kill_to_line_end(&mut self) {
@@ -337,12 +495,7 @@ impl InputBox {
         } else {
             return;
         };
-        let (start, end) = expand_range_to_elements(&self.elements, self.cursor, end);
-        self.pre_mutate(MutationKind::Kill);
-        self.buffer.replace_range(start..end, "");
-        self.shift_delete(start, end);
-        self.cursor = start;
-        self.post_mutate();
+        self.delete_edit_range(self.cursor, end, true);
     }
 
     fn word_boundary_left(&self, style: WordStyle) -> usize {
@@ -565,31 +718,29 @@ impl InputBox {
 
     pub fn insert_image(&mut self, image: ImageRef) -> bool {
         self.pre_mutate(MutationKind::Replace);
-        self.image_counter = self.image_counter.saturating_add(1);
-        let placeholder = image_chip_text(self.image_counter);
         let at = self.cursor;
-        let n = placeholder.len();
-        self.buffer.insert_str(at, &placeholder);
-        self.shift_insert(at, n);
-        let id = uuid::Uuid::now_v7().to_string();
-        let end = at + n;
-        self.elements.push(InputElement {
-            kind: InputElementKind::Image { id: id.clone() },
-            start: at,
-            end,
-        });
+        let span = self.new_image_span(at, image);
+        self.buffer.insert_str(at, &span.placeholder);
+        self.shift_insert(at, span.placeholder.len());
+        self.elements.push(image_element(&span));
         self.elements.sort_by_key(|element| element.start);
-        self.image_spans.push(ImageSpan {
-            id,
-            start: at,
-            end,
-            placeholder,
-            image,
-        });
+        self.cursor = span.end;
+        self.image_spans.push(span);
         self.image_spans.sort_by_key(|span| span.start);
-        self.cursor = end;
         self.post_mutate();
         true
+    }
+
+    fn new_image_span(&mut self, start: usize, image: ImageRef) -> ImageSpan {
+        self.image_counter = self.image_counter.saturating_add(1);
+        let placeholder = image_chip_text(self.image_counter);
+        ImageSpan {
+            id: uuid::Uuid::now_v7().to_string(),
+            start,
+            end: start + placeholder.len(),
+            placeholder,
+            image,
+        }
     }
 
     pub fn has_line_continuation(&self) -> bool {
@@ -668,7 +819,8 @@ impl InputBox {
 
         let (text, spans) = self.join_pending(line, spans);
         let command_text = command_text_for(&text, &spans);
-        if let Some(recorded) = text_without_image_spans(&text, &spans) {
+        let recorded = protocol::text_without_image_spans(&text, &spans);
+        if !recorded.trim().is_empty() {
             self.remember(recorded);
         }
         self.image_counter = 0;
@@ -691,6 +843,7 @@ impl InputBox {
         image_counter: usize,
     ) {
         self.undo = UndoState::default();
+        self.clear_last_kill();
         self.preferred_col = None;
         self.edit_live();
         self.load_draft(text, spans, image_counter);
@@ -700,16 +853,7 @@ impl InputBox {
         self.buffer = text.to_string();
         self.image_spans = spans.to_vec();
         self.image_counter = image_counter.max(image_display_high_water(spans));
-        self.elements = spans
-            .iter()
-            .map(|span| InputElement {
-                kind: InputElementKind::Image {
-                    id: span.id.clone(),
-                },
-                start: span.start,
-                end: span.end,
-            })
-            .collect();
+        self.elements = spans.iter().map(image_element).collect();
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = true;
@@ -840,6 +984,10 @@ impl InputBox {
         self.mention_dismissed = false;
         self.pending_cont = None;
         self.post_mutate();
+    }
+
+    pub(crate) fn clear_last_kill(&mut self) {
+        self.last_kill = None;
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1128,6 +1276,16 @@ impl InputBox {
     }
 }
 
+fn image_element(span: &ImageSpan) -> InputElement {
+    InputElement {
+        kind: InputElementKind::Image {
+            id: span.id.clone(),
+        },
+        start: span.start,
+        end: span.end,
+    }
+}
+
 fn mention_token_range_suffix(token: &str) -> &str {
     let rest = token.strip_prefix('@').unwrap_or(token);
     let path = super::file_mentions::mention_filter_needle(token);
@@ -1342,24 +1500,6 @@ fn collapse_meeting_whitespace(text: &mut String, at: usize) {
     }
     if left < at && right > at {
         text.replace_range(left..right, " ");
-    }
-}
-
-fn text_without_image_spans(text: &str, spans: &[ImageSpan]) -> Option<String> {
-    let mut out = text.to_string();
-    for span in spans.iter().rev() {
-        if span.start > span.end || span.end > out.len() {
-            continue;
-        }
-        if !out.is_char_boundary(span.start) || !out.is_char_boundary(span.end) {
-            continue;
-        }
-        out.replace_range(span.start..span.end, "");
-    }
-    if out.trim().is_empty() {
-        None
-    } else {
-        Some(out)
     }
 }
 
@@ -1922,6 +2062,102 @@ mod tests {
         box_.kill_to_line_start();
         box_.kill_to_line_end();
         assert_eq!(box_.buffer(), "");
+    }
+
+    #[test]
+    fn yank_delimits_whole_typed_and_recalled_file_mentions() {
+        for recalled in [false, true] {
+            let mut box_ = InputBox::default();
+            box_.insert_str("read\u{2003}@src/日本.rs:02-04");
+            if recalled {
+                box_.submit().unwrap();
+                assert!(box_.history(-1));
+            }
+            box_.kill_word_backward();
+            box_.set_text("leftright");
+            box_.cursor = "left".len();
+            box_.yank();
+            assert_eq!(box_.buffer(), "left @src/日本.rs:02-04 right");
+        }
+    }
+
+    #[test]
+    fn yank_preserves_existing_raw_file_mentions_at_either_edge() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("word");
+        box_.kill_word_backward();
+        for (target, cursor, expected) in [
+            ("@a.rs:2", 7, "@a.rs:2 word"),
+            ("@a.rs:2", 0, "word @a.rs:2"),
+            ("@a.rs:bad,", 0, "word @a.rs:bad,"),
+            ("@a.rs:2", 3, "@a.wordrs:2"),
+            ("user@a.rs", 4, "userword@a.rs"),
+            ("@", 1, "@word"),
+        ] {
+            box_.set_text(target);
+            box_.cursor = cursor;
+            box_.yank();
+            assert_eq!(box_.buffer(), expected);
+        }
+    }
+
+    #[test]
+    fn yank_keeps_partial_tokens_literal_and_rejoins_them_at_the_cut() {
+        for (source, cursor, kill_prefix, fragment) in [
+            ("@src.rs:2-4", 7, true, "@src.rs"),
+            ("@src.rs:2-4", 7, false, ":2-4"),
+            ("user@src.rs", 4, false, "@src.rs"),
+            ("user@src.rs", 4, true, "user"),
+            ("@", 1, true, "@"),
+        ] {
+            let mut box_ = InputBox::default();
+            box_.insert_str(source);
+            box_.cursor = cursor;
+            if kill_prefix {
+                box_.kill_to_line_start();
+            } else {
+                box_.kill_to_line_end();
+            }
+            box_.yank();
+            assert_eq!(box_.buffer(), source);
+            assert!(box_.undo());
+            box_.yank();
+            assert_eq!(box_.buffer(), source);
+            box_.set_text("xy");
+            box_.move_left();
+            box_.yank();
+            assert_eq!(box_.buffer(), format!("x{fragment}y"));
+        }
+    }
+
+    #[test]
+    fn yank_preserves_raw_mentions_and_real_images_in_one_kill() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@a:3\t");
+        let image = image_ref("/tmp/a.png");
+        box_.insert_image(image.clone());
+        box_.insert_str(" [Image #9] @b:2-4");
+        box_.kill_to_line_start();
+        box_.insert_str("xy");
+        box_.move_left();
+        box_.yank();
+        assert_eq!(box_.buffer(), "x @a:3\t[Image #2] [Image #9] @b:2-4 y");
+        let spans = box_.image_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].image, image);
+        assert!(protocol::validate_image_spans(box_.buffer(), spans).is_ok());
+    }
+
+    #[test]
+    fn yank_keeps_a_token_overlapping_an_image_literal() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@file");
+        box_.insert_image(image_ref("/tmp/a.png"));
+        box_.kill_to_line_start();
+        box_.insert_str("prefix");
+        box_.yank();
+        assert_eq!(box_.buffer(), "prefix@file[Image #2]");
+        assert!(protocol::validate_image_spans(box_.buffer(), box_.image_spans()).is_ok());
     }
 
     #[test]
