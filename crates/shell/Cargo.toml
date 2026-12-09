@@ -33,6 +33,7 @@ libc = "0.2"
 
 [dev-dependencies]
 libc = "0.2"
+mcp = { path = "../mcp", features = ["test-support"] }
 shell = { path = ".", features = ["test-support"] }
 schemars = { workspace = true }
 tempfile = { workspace = true }

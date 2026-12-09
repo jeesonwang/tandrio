@@ -51,9 +51,6 @@ pub use transport::{
 };
 pub use workspace_backend::{McpRuntimeBinding, McpWorkspaceBackend, McpWorkspaceBinding};
 
-use std::path::{Path, PathBuf};
-use std::sync::Once;
-
 pub const MAX_RPC_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PAGES_PER_SERVER: usize = 100;
 pub const MAX_TOOLS_PER_SERVER: usize = 256;
@@ -67,98 +64,114 @@ pub const SESSION_STARTUP_DEADLINE_SECS: u64 = 30;
 pub const MAX_TOOLS_PER_SESSION: usize = 512;
 pub const MAX_SESSION_SCHEMA_BYTES: usize = 512 * 1024;
 
-pub fn fixture_server_bin() -> PathBuf {
-    fixture_bin("MCP_FIXTURE_SERVER", "mcp_fixture_server")
-}
+#[cfg(any(test, feature = "test-support"))]
+pub use fixture::{fixture_fault_bin, fixture_server_bin};
 
-pub fn fixture_fault_bin() -> PathBuf {
-    fixture_bin("MCP_FIXTURE_FAULT", "mcp_fixture_fault")
-}
+#[cfg(any(test, feature = "test-support"))]
+mod fixture {
+    use std::path::{Path, PathBuf};
+    use std::sync::Once;
 
-fn fixture_bin(env_key: &str, name: &str) -> PathBuf {
-    if let Ok(path) = std::env::var(env_key) {
-        let path = PathBuf::from(path);
-        if path.is_file() {
+    /// Returns the MCP server fixture path, building the fixtures if no valid override is set.
+    pub fn fixture_server_bin() -> PathBuf {
+        fixture_bin("MCP_FIXTURE_SERVER", "mcp_fixture_server")
+    }
+
+    /// Returns the MCP fault fixture path, building the fixtures if no valid override is set.
+    pub fn fixture_fault_bin() -> PathBuf {
+        fixture_bin("MCP_FIXTURE_FAULT", "mcp_fixture_fault")
+    }
+
+    fn fixture_bin(env_key: &str, name: &str) -> PathBuf {
+        if let Ok(path) = std::env::var(env_key) {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return path;
+            }
+        }
+
+        // Always ask Cargo; existence of a previous binary is not freshness.
+        ensure_fixture_bins();
+        if let Some(path) = find_fixture_bin(name) {
             return path;
+        }
+
+        panic!(
+            "MCP fixture `{}` not found after auto-build. Run `cargo build -p mcp --bins --features fixture-server`.",
+            bin_name(name)
+        );
+    }
+
+    fn find_fixture_bin(name: &str) -> Option<PathBuf> {
+        let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+        let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        find_fixture_bin_in(
+            name,
+            target.as_deref(),
+            &workspace_target,
+            !cfg!(debug_assertions),
+        )
+    }
+
+    pub(super) fn find_fixture_bin_in(
+        name: &str,
+        target: Option<&Path>,
+        workspace_target: &Path,
+        release: bool,
+    ) -> Option<PathBuf> {
+        // Only the selected build profile is refreshed by auto-build.
+        let path = target
+            .unwrap_or(workspace_target)
+            .join(if release { "release" } else { "debug" })
+            .join(bin_name(name));
+        path.is_file().then_some(path)
+    }
+
+    pub(super) fn ensure_fixture_bins() {
+        static BUILD: Once = Once::new();
+        BUILD.call_once(|| build_fixture_bins(!cfg!(debug_assertions)));
+    }
+
+    pub(super) fn build_fixture_bins(release: bool) {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.arg("build")
+            .args(["--profile", if release { "release" } else { "dev" }])
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--bins")
+            .arg("--features")
+            .arg("fixture-server")
+            .arg("--offline")
+            .arg("--locked");
+        if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        match cmd.status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => panic!("failed to auto-build MCP fixtures: {status}"),
+            Err(err) => panic!("failed to spawn cargo to build MCP fixtures: {err}"),
         }
     }
 
-    // Always ask Cargo; existence of a previous binary is not freshness.
-    ensure_fixture_bins();
-    if let Some(path) = find_fixture_bin(name) {
-        return path;
-    }
-
-    panic!(
-        "MCP fixture `{}` not found after auto-build. Run `cargo build -p mcp --bins --features fixture-server`.",
-        bin_name(name)
-    );
-}
-
-fn find_fixture_bin(name: &str) -> Option<PathBuf> {
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
-    let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
-    find_fixture_bin_in(
-        name,
-        target.as_deref(),
-        &workspace_target,
-        !cfg!(debug_assertions),
-    )
-}
-
-fn find_fixture_bin_in(
-    name: &str,
-    target: Option<&Path>,
-    workspace_target: &Path,
-    release: bool,
-) -> Option<PathBuf> {
-    // Only the selected build profile is refreshed by auto-build.
-    let path = target
-        .unwrap_or(workspace_target)
-        .join(if release { "release" } else { "debug" })
-        .join(bin_name(name));
-    path.is_file().then_some(path)
-}
-
-fn ensure_fixture_bins() {
-    static BUILD: Once = Once::new();
-    BUILD.call_once(|| build_fixture_bins(!cfg!(debug_assertions)));
-}
-
-fn build_fixture_bins(release: bool) {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let mut cmd = std::process::Command::new(cargo);
-    cmd.arg("build")
-        .args(["--profile", if release { "release" } else { "dev" }])
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("--bins")
-        .arg("--features")
-        .arg("fixture-server")
-        .arg("--offline")
-        .arg("--locked");
-    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
-        cmd.env("CARGO_TARGET_DIR", dir);
-    }
-    match cmd.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => panic!("failed to auto-build MCP fixtures: {status}"),
-        Err(err) => panic!("failed to spawn cargo to build MCP fixtures: {err}"),
-    }
-}
-
-fn bin_name(name: &str) -> String {
-    if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
+    pub(super) fn bin_name(name: &str) -> String {
+        if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        }
     }
 }
 
 #[cfg(test)]
 mod fixture_path_tests {
-    use super::*;
+    use std::path::{Path, PathBuf};
+
+    use super::fixture::{bin_name, find_fixture_bin_in};
+    #[cfg(unix)]
+    use super::fixture::{build_fixture_bins, ensure_fixture_bins};
+    use super::{fixture_fault_bin, fixture_server_bin};
 
     fn fixture_file(root: &Path, profile: &str, name: &str) -> PathBuf {
         let path = root.join(profile).join(bin_name(name));

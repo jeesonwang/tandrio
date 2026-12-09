@@ -2048,6 +2048,7 @@ dependencies = [
  "futures",
  "http",
  "libc",
+ "mcp",
  "protocol",
  "reqwest 0.13.4",
  "rmcp",

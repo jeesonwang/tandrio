@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+test-support = []
 fixture-server = ["rmcp/server", "rmcp/transport-io", "rmcp/elicitation"]
 
 [dependencies]
@@ -41,6 +42,7 @@ url = "2"
 libc = "0.2"
 
 [dev-dependencies]
+mcp = { path = ".", features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 toml = { workspace = true }
