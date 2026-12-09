@@ -3,6 +3,7 @@ pub mod aux_model;
 mod discovery_backend;
 mod extensions;
 mod host;
+mod prompt_environment;
 pub mod session;
 pub mod slash_commands;
 mod subagents;

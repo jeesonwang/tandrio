@@ -29,6 +29,35 @@ fn test_wiring() -> SessionWiring {
     ))
 }
 
+fn test_sampler_config() -> sampler::SamplerConfig {
+    sampler::SamplerConfig {
+        base_url: "https://example.invalid/v1".into(),
+        api_key: Some("k".into()),
+        model: "gpt-5".into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: protocol::AuthScheme::Bearer,
+        headers: Vec::new(),
+        header_values: Default::default(),
+        query_params: Vec::new(),
+        context_window: 256_000,
+        context_window_overridden: true,
+        max_completion_tokens: 8_192,
+        max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: true,
+        auto_compact_threshold_percent: 85,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        prompt_cache: Default::default(),
+        prompt_cache_overrides: Default::default(),
+        include_stream_options: true,
+        accepts_images: true,
+        generation: 0,
+        provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
+    }
+}
+
 fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
     ToolCall {
         id: id.into(),
@@ -157,6 +186,87 @@ async fn prompt_and_wait(h: &SessionHandle, text: &str) -> TurnOutcome {
         .await
         .expect("prompt oneshot timed out")
         .unwrap()
+}
+
+async fn startup_system(cwd: &Path, wiring: SessionWiring) -> String {
+    let (sampler, _) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session(
+        cwd.to_path_buf(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring.with_subagents(false).with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+    let items = handle.items().await.unwrap();
+    let Some(ConversationItem::System(system)) = items.first() else {
+        panic!("missing startup system prompt");
+    };
+    handle.shutdown().await.unwrap();
+    handle.shutdown_history().await.unwrap();
+    system.content.clone()
+}
+
+#[tokio::test]
+async fn startup_loads_only_agents_md_in_user_root_leaf_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let user_dir = home.join(".tandrio");
+    let repo = home.join("repo");
+    let leaf = repo.join("pkg");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write(&user_dir.join("AGENTS.md"), "user-home-rule");
+    write(&repo.join("AGENTS.md"), "repo-root-rule");
+    write(&leaf.join("AGENTS.md"), "leaf-rule");
+    write(&home.join("AGENTS.md"), "above-repo-rule");
+    write(&repo.join("AGENT.md"), "singular-filename-rule");
+    write(&repo.join("Claude.md"), "claude-file-rule");
+    write(&repo.join(".cursor/rules/x.md"), "cursor-file-rule");
+
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: tmp.path().join("sessions"),
+        })
+        .with_skill_roots(Some(user_dir), Some(home), None);
+    let system = startup_system(&leaf, wiring).await;
+    let user = system.find("user-home-rule").unwrap();
+    let root = system.find("repo-root-rule").unwrap();
+    let leaf = system.find("leaf-rule").unwrap();
+    assert!(user < root && root < leaf, "{system}");
+    for path in [
+        "$HOME/.tandrio/AGENTS.md",
+        "$HOME/repo/AGENTS.md",
+        "AGENTS.md",
+    ] {
+        assert!(system.contains(&format!("<project_instructions path=\"{path}\">")));
+    }
+    for rule in [
+        "above-repo-rule",
+        "singular-filename-rule",
+        "claude-file-rule",
+        "cursor-file-rule",
+    ] {
+        assert!(!system.contains(rule), "{system}");
+    }
+}
+
+#[tokio::test]
+async fn non_git_startup_loads_cwd_agents_md_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("parent");
+    let cwd = parent.join("cwd");
+    write(&parent.join("AGENTS.md"), "parent-only-rule");
+    write(&cwd.join("AGENTS.md"), "cwd-only-rule");
+
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: tmp.path().join("sessions"),
+        })
+        .with_skill_roots(None, None, None);
+    let system = startup_system(&cwd, wiring).await;
+    assert!(system.contains("cwd-only-rule"), "{system}");
+    assert!(!system.contains("parent-only-rule"), "{system}");
 }
 
 fn reminder_texts(items: &[ConversationItem]) -> Vec<String> {
@@ -537,32 +647,7 @@ async fn disabled_agents_md_omits_section_skips_seeding_and_suppresses_runtime_r
 
     let handle = AgentHost::new_session(
         ws.clone(),
-        sampler::SamplerConfig {
-            base_url: "https://example.invalid/v1".into(),
-            api_key: Some("k".into()),
-            model: "gpt-5".into(),
-            api_backend: ApiBackend::ChatCompletions,
-            auth_scheme: protocol::AuthScheme::Bearer,
-            headers: Vec::new(),
-            header_values: Default::default(),
-            query_params: Vec::new(),
-            context_window: 256_000,
-            context_window_overridden: true,
-            max_completion_tokens: 8_192,
-            max_completion_tokens_overridden: true,
-            parallel_tool_calls: None,
-            parallel_tool_calls_overridden: true,
-            auto_compact_threshold_percent: 85,
-            model_discovery: false,
-            models_url: None,
-            models_inherit_request_config: false,
-            prompt_cache: Default::default(),
-            prompt_cache_overrides: Default::default(),
-            include_stream_options: true,
-            accepts_images: true,
-            generation: 0,
-            provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
-        },
+        test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
         wiring,
@@ -651,32 +736,7 @@ async fn overflow_startup_agents_md_paths_are_seeded_and_never_re_reminded() {
 
     let handle = AgentHost::new_session(
         sub.clone(),
-        sampler::SamplerConfig {
-            base_url: "https://example.invalid/v1".into(),
-            api_key: Some("k".into()),
-            model: "gpt-5".into(),
-            api_backend: ApiBackend::ChatCompletions,
-            auth_scheme: protocol::AuthScheme::Bearer,
-            headers: Vec::new(),
-            header_values: Default::default(),
-            query_params: Vec::new(),
-            context_window: 256_000,
-            context_window_overridden: true,
-            max_completion_tokens: 8_192,
-            max_completion_tokens_overridden: true,
-            parallel_tool_calls: None,
-            parallel_tool_calls_overridden: true,
-            auto_compact_threshold_percent: 85,
-            model_discovery: false,
-            models_url: None,
-            models_inherit_request_config: false,
-            prompt_cache: Default::default(),
-            prompt_cache_overrides: Default::default(),
-            include_stream_options: true,
-            accepts_images: true,
-            generation: 0,
-            provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
-        },
+        test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
         wiring,
@@ -769,32 +829,7 @@ async fn empty_local_scan_seeds_empty_startup_set_and_discovers_nested_once() {
 
     let handle = AgentHost::new_session(
         ws.clone(),
-        sampler::SamplerConfig {
-            base_url: "https://example.invalid/v1".into(),
-            api_key: Some("k".into()),
-            model: "gpt-5".into(),
-            api_backend: ApiBackend::ChatCompletions,
-            auth_scheme: protocol::AuthScheme::Bearer,
-            headers: Vec::new(),
-            header_values: Default::default(),
-            query_params: Vec::new(),
-            context_window: 256_000,
-            context_window_overridden: true,
-            max_completion_tokens: 8_192,
-            max_completion_tokens_overridden: true,
-            parallel_tool_calls: None,
-            parallel_tool_calls_overridden: true,
-            auto_compact_threshold_percent: 85,
-            model_discovery: false,
-            models_url: None,
-            models_inherit_request_config: false,
-            prompt_cache: Default::default(),
-            prompt_cache_overrides: Default::default(),
-            include_stream_options: true,
-            accepts_images: true,
-            generation: 0,
-            provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "gpt-5"),
-        },
+        test_sampler_config(),
         Arc::new(AtomicPermission::allow_all()),
         None,
         wiring,

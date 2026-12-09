@@ -12278,7 +12278,8 @@ pub(super) mod tests {
                     cwd: std::path::Path::new("/workspace"),
                     date: chrono::Local::now().date_naive(),
                     shell: &shell_cap,
-                    remote_workspace: false,
+                    os: std::env::consts::OS,
+                    git_branch: None,
                     is_git_repo: false,
                 },
             )

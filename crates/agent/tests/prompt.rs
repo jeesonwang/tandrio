@@ -6,7 +6,6 @@ use chrono::NaiveDate;
 use tempfile::tempdir;
 
 use agent::{
-    collect_agents_md_with_user_dir, collect_startup_agents_md_with_roots,
     render_environment_context, render_system_prompt, InteractionMode, PromptBundle,
     PromptCompiler, PromptEnvironment, PromptMode, PromptProfile, SystemPromptBase,
     BUILTIN_SYSTEM_PROMPT,
@@ -82,7 +81,8 @@ fn compiler_puts_environment_context_in_bundle_not_system() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -92,6 +92,53 @@ fn compiler_puts_environment_context_in_bundle_not_system() {
         .starts_with(ENVIRONMENT_CONTEXT_OPEN_TAG));
     assert!(!bundle.system_prompt.contains(ENVIRONMENT_CONTEXT_OPEN_TAG));
     assert!(!bundle.system_prompt.contains("<os>"));
+}
+
+#[test]
+fn compiler_only_uses_explicit_environment_and_instructions() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path();
+    let head = cwd.join(".git/HEAD");
+    let agents = cwd.join("AGENTS.md");
+    let profile = PromptProfile::default();
+    let environment = || PromptEnvironment {
+        cwd,
+        date: NaiveDate::from_ymd_opt(2026, 12, 9).unwrap(),
+        shell: &tools::BackendShell::Unknown,
+        os: std::env::consts::OS,
+        git_branch: Some("provided-branch"),
+        is_git_repo: true,
+    };
+    let compile = || {
+        PromptCompiler::new(&profile, environment())
+            .with_agents_text("PROVIDED_RULE".to_owned())
+            .compile()
+    };
+
+    write(&head, "ref: refs/heads/initial-disk-branch\n");
+    let before = compile();
+    assert!(before.system_prompt.contains("PROVIDED_RULE"));
+    assert!(before
+        .environment_context
+        .contains("<git_branch>provided-branch</git_branch>"));
+    assert!(before
+        .environment_context
+        .contains("<current_date>2026-12-09</current_date>"));
+
+    write(&agents, "ON_DISK_RULE");
+    write(&head, "ref: refs/heads/on-disk-branch\n");
+    let after = compile();
+    assert_eq!(after, before);
+    assert!(!after.system_prompt.contains("ON_DISK_RULE"));
+    assert!(!after.environment_context.contains("on-disk-branch"));
+
+    let without_agents = PromptCompiler::new(&profile, environment()).compile();
+    assert_eq!(without_agents.initial_agents_text.as_deref(), Some(""));
+    assert!(without_agents.system_prompt.contains(
+        "When working in subdirectories not listed above, check for additional AGENTS.md files."
+    ));
+    assert!(!without_agents.system_prompt.contains("ON_DISK_RULE"));
+    assert!(!without_agents.system_prompt.contains("PROVIDED_RULE"));
 }
 
 #[test]
@@ -107,7 +154,8 @@ fn compiler_reads_injected_tool_bridge_without_mutating() {
             cwd: cwd.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -118,88 +166,8 @@ fn compiler_reads_injected_tool_bridge_without_mutating() {
 }
 
 #[test]
-fn agents_md_walks_to_git_root_root_to_leaf() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path().join("root");
-    let pkg = root.join("pkg");
-    fs::create_dir_all(&pkg).unwrap();
-    fs::create_dir_all(root.join(".git")).unwrap();
-    write(&root.join("AGENTS.md"), "root-rules");
-    write(&pkg.join("AGENTS.md"), "leaf-rules");
-
-    let text = collect_agents_md_with_user_dir(&pkg, None);
-    let root_at = text.find("root-rules").unwrap();
-    let leaf_at = text.find("leaf-rules").unwrap();
-    assert!(root_at < leaf_at);
-}
-
-#[test]
-fn agents_md_ignores_claude_md_and_other_agent_rules() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path().join("root");
-    let pkg = root.join("pkg");
-    fs::create_dir_all(&pkg).unwrap();
-    fs::create_dir_all(root.join(".git")).unwrap();
-    write(&root.join("AGENTS.md"), "keep-agents");
-    write(&root.join("AGENT.md"), "agent-md-must-not-appear");
-    write(&root.join("Claude.md"), "unique-claude-md-token");
-    write(
-        &root.join(".cursor").join("rules").join("x.md"),
-        "unique-other-rules-token",
-    );
-    write(&pkg.join("AGENTS.md"), "keep-leaf");
-
-    let text = collect_agents_md_with_user_dir(&pkg, None);
-    assert!(text.contains("keep-agents"));
-    assert!(text.contains("keep-leaf"));
-    assert!(!text.contains("unique-claude-md-token"));
-    assert!(!text.contains("unique-other-rules-token"));
-    assert!(!text.contains("agent-md-must-not-appear"));
-}
-
-#[test]
-fn no_git_reads_only_cwd_agents() {
-    let tmp = tempdir().unwrap();
-    let parent = tmp.path().join("parent");
-    let cwd = parent.join("cwd");
-    fs::create_dir_all(&cwd).unwrap();
-    write(&parent.join("AGENTS.md"), "parent-must-not-appear");
-    write(&cwd.join("AGENTS.md"), "cwd-only-agents");
-
-    let text = collect_agents_md_with_user_dir(&cwd, None);
-    assert!(text.contains("cwd-only-agents"));
-    assert!(!text.contains("parent-must-not-appear"));
-}
-
-#[test]
-fn agents_md_prepends_user_dir_before_repo() {
-    let tmp = tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let root = tmp.path().join("root");
-    let pkg = root.join("pkg");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&pkg).unwrap();
-    fs::create_dir_all(root.join(".git")).unwrap();
-    write(&home.join("AGENTS.md"), "user-home-rules");
-    write(&root.join("AGENTS.md"), "root-rules");
-    write(&pkg.join("AGENTS.md"), "leaf-rules");
-
-    let text = collect_agents_md_with_user_dir(&pkg, Some(&home));
-    let home_at = text.find("user-home-rules").unwrap();
-    let root_at = text.find("root-rules").unwrap();
-    let leaf_at = text.find("leaf-rules").unwrap();
-    assert!(home_at < root_at && root_at < leaf_at);
-}
-
-#[test]
 fn system_prompt_does_not_embed_runtime_environment() {
-    let tmp = tempdir().unwrap();
-    let cwd = tmp.path().canonicalize().unwrap();
-    let s = render_system_prompt(
-        &cwd,
-        &PromptProfile::default(),
-        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
-    );
+    let s = render_system_prompt(&PromptProfile::default(), false, "");
     assert!(s.contains("You are Tandrio, a coding agent for software engineering tasks."));
     assert!(!s.contains("Working directory:"), "{s}");
     assert!(!s.contains(ENVIRONMENT_CONTEXT_OPEN_TAG), "{s}");
@@ -208,9 +176,15 @@ fn system_prompt_does_not_embed_runtime_environment() {
 
 #[test]
 fn environment_context_is_a_user_message_with_os_shell_cwd_date() {
-    let tmp = tempdir().unwrap();
-    let cwd = tmp.path().canonicalize().unwrap();
-    let s = render_environment_context(&cwd, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
+    let cwd = Path::new("/workspace");
+    let s = render_environment_context(&PromptEnvironment {
+        cwd,
+        date: NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
+        shell: &tools::BackendShell::Unknown,
+        os: "test-os",
+        git_branch: None,
+        is_git_repo: false,
+    });
     assert!(
         s.starts_with(ENVIRONMENT_CONTEXT_OPEN_TAG),
         "expected environment_context wrapper:\n{s}"
@@ -220,10 +194,7 @@ fn environment_context_is_a_user_message_with_os_shell_cwd_date() {
         "expected closing tag:\n{s}"
     );
     assert!(s.contains(&format!("<cwd>{}</cwd>", cwd.display())), "{s}");
-    assert!(
-        s.contains(&format!("<os>{}</os>", std::env::consts::OS)),
-        "{s}"
-    );
+    assert!(s.contains("<os>test-os</os>"), "{s}");
     assert!(s.contains("<shell>"), "{s}");
     assert!(s.contains("<current_date>2026-08-18</current_date>"), "{s}");
     assert!(!s.contains("<git_branch>"), "no-git omits branch:\n{s}");
@@ -236,16 +207,13 @@ fn environment_context_is_a_user_message_with_os_shell_cwd_date() {
 
 #[test]
 fn render_extend_includes_builtin_blurb_full_skips_it() {
-    let tmp = tempdir().unwrap();
-    let cwd = tmp.path().to_path_buf();
-    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
     let blurb = "You are Tandrio, a coding agent for software engineering tasks.";
 
-    let extend = render_system_prompt(&cwd, &PromptProfile::default(), date);
+    let extend = render_system_prompt(&PromptProfile::default(), false, "");
     assert!(extend.contains(blurb));
 
     let full = PromptProfile::default().with_base(SystemPromptBase::Custom(String::new()));
-    let full_prompt = render_system_prompt(&cwd, &full, date);
+    let full_prompt = render_system_prompt(&full, false, "");
     assert!(!full_prompt.contains(blurb));
     assert!(full_prompt.contains(protocol::HOST_SECURITY_INVARIANTS));
     assert!(full_prompt.contains("# AGENTS.md"));
@@ -253,94 +221,8 @@ fn render_extend_includes_builtin_blurb_full_skips_it() {
 }
 
 #[test]
-fn render_includes_git_branch_from_head() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path().join("repo");
-    fs::create_dir_all(root.join(".git")).unwrap();
-    write(
-        &root.join(".git").join("HEAD"),
-        "ref: refs/heads/feature-x\n",
-    );
-
-    let s = render_environment_context(&root, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
-    assert!(
-        s.contains("<git_branch>feature-x</git_branch>"),
-        "expected branch from .git/HEAD:\n{s}"
-    );
-}
-
-#[test]
-fn render_includes_git_branch_from_gitdir_file() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path().join("repo");
-    let git_dir = tmp.path().join("actual-git");
-    fs::create_dir_all(&root).unwrap();
-    fs::create_dir_all(&git_dir).unwrap();
-    write(
-        &root.join(".git"),
-        &format!("gitdir: {}\n", git_dir.display()),
-    );
-    write(&git_dir.join("HEAD"), "ref: refs/heads/worktree-branch\n");
-
-    let s = render_environment_context(&root, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
-    assert!(
-        s.contains("<git_branch>worktree-branch</git_branch>"),
-        "expected branch from gitdir file:\n{s}"
-    );
-}
-
-#[test]
-fn render_marks_detached_head() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path().join("repo");
-    fs::create_dir_all(root.join(".git")).unwrap();
-    write(
-        &root.join(".git").join("HEAD"),
-        "0123456789abcdef0123456789abcdef01234567\n",
-    );
-
-    let s = render_environment_context(&root, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
-    assert!(
-        s.contains("<git_branch>detached</git_branch>"),
-        "expected detached marker:\n{s}"
-    );
-}
-
-#[test]
-fn environment_context_omits_git_status_for_real_repo() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path().join("repo");
-    fs::create_dir_all(&root).unwrap();
-    let init = std::process::Command::new("git")
-        .args(["init", "-b", "main"])
-        .current_dir(&root)
-        .output()
-        .expect("git init");
-    if !init.status.success() {
-        return;
-    }
-    write(&root.join("tracked.txt"), "hello\n");
-    let _ = std::process::Command::new("git")
-        .args(["add", "tracked.txt"])
-        .current_dir(&root)
-        .status();
-    let s = render_environment_context(&root, NaiveDate::from_ymd_opt(2026, 8, 18).unwrap());
-    assert!(
-        !s.contains("<git_status>"),
-        "environment_context must not dump git status:\n{s}"
-    );
-    assert!(!s.contains("tracked.txt"), "{s}");
-}
-
-#[test]
 fn builtin_prompt_includes_git_safety_and_verification() {
-    let tmp = tempdir().unwrap();
-    fs::create_dir_all(tmp.path().join(".git")).unwrap();
-    let s = render_system_prompt(
-        tmp.path(),
-        &PromptProfile::default(),
-        NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
-    );
+    let s = render_system_prompt(&PromptProfile::default(), true, "");
     assert!(s.contains("You are Tandrio, a coding agent for software engineering tasks."));
     assert!(
         s.contains("git reset --hard"),
@@ -374,43 +256,9 @@ fn builtin_prompt_stays_under_size_budget() {
 }
 
 #[test]
-fn remote_compiler_never_scans_host_agents_or_git() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path();
-    fs::create_dir(root.join(".git")).unwrap();
-    write(
-        &root.join(".git/HEAD"),
-        "ref: refs/heads/HOST_ONLY_BRANCH\n",
-    );
-    write(&root.join("AGENTS.md"), "HOST_ONLY_RULES\n");
-    let profile = PromptProfile::default();
-    let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
-    let shell = tools::BackendShell::Unknown;
-    let bundle = PromptCompiler::new(
-        &profile,
-        PromptEnvironment {
-            cwd: root,
-            date,
-            shell: &shell,
-            remote_workspace: true,
-            is_git_repo: false,
-        },
-    )
-    .compile();
-    assert!(!bundle.system_prompt.contains("HOST_ONLY_RULES"));
-    assert!(!bundle.environment_context.contains("HOST_ONLY_BRANCH"));
-    assert!(bundle.environment_context.contains("<os>unknown</os>"));
-    assert!(bundle
-        .environment_context
-        .contains("<shell>unknown</shell>"));
-}
-
-#[test]
 fn prompt_reflects_exact_registered_tools_roles_and_models() {
     use std::collections::BTreeSet;
 
-    let tmp = tempdir().unwrap();
-    let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
     let catalog = agent::RoleCatalog::builtin();
     let mut explorer = catalog
         .get("explorer")
@@ -443,11 +291,11 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
         ..Default::default()
     };
 
-    let explorer_prompt = agent::render_system_prompt_with_capabilities(
-        tmp.path(),
+    let explorer_prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
         &PromptProfile::default(),
-        date,
         Some(&explorer_caps),
+        "",
+        false,
     );
     assert!(explorer_prompt.contains("read_file"));
     assert!(explorer_prompt.contains("list_dir"));
@@ -501,11 +349,11 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
         ..Default::default()
     };
 
-    let root_prompt = agent::render_system_prompt_with_capabilities(
-        tmp.path(),
+    let root_prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
         &PromptProfile::default(),
-        date,
         Some(&root_caps),
+        "",
+        false,
     );
     assert!(root_prompt.contains("/root/"));
     assert!(root_prompt.contains("6"));
@@ -527,8 +375,6 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
 fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capacity() {
     use std::collections::BTreeSet;
 
-    let tmp = tempdir().unwrap();
-    let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
     let catalog = agent::RoleCatalog::builtin();
     let explorer = catalog.get("explorer").unwrap().clone();
     let non_delegating_reviewer = catalog.get("reviewer").unwrap().clone();
@@ -568,11 +414,11 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
             }],
             ..Default::default()
         };
-        let prompt = agent::render_system_prompt_with_capabilities(
-            tmp.path(),
+        let prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
             &PromptProfile::default(),
-            date,
             Some(&caps),
+            "",
+            false,
         );
         assert!(
             !prompt.contains("- Available roles:"),
@@ -618,11 +464,11 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
         }],
         ..Default::default()
     };
-    let coord_prompt = agent::render_system_prompt_with_capabilities(
-        tmp.path(),
+    let coord_prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
         &PromptProfile::default(),
-        date,
         Some(&coord_caps),
+        "",
+        false,
     );
     assert!(!coord_prompt.contains("- Available roles:"));
     assert!(!coord_prompt.contains("- Available models:"));
@@ -659,11 +505,11 @@ fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capac
         available_models: vec![],
         ..Default::default()
     };
-    let zero_prompt = agent::render_system_prompt_with_capabilities(
-        tmp.path(),
+    let zero_prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
         &PromptProfile::default(),
-        date,
         Some(&zero_cap_caps),
+        "",
+        false,
     );
     assert!(!zero_prompt.contains("- Available roles:"));
     assert!(!zero_prompt.contains("- Available models:"));
@@ -761,7 +607,8 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -812,7 +659,8 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -844,7 +692,8 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -879,7 +728,8 @@ fn foreground_only_bash_prompt_and_schema_agree() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -895,8 +745,6 @@ fn foreground_only_bash_prompt_and_schema_agree() {
 #[test]
 fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplicate() {
     use std::collections::BTreeSet;
-    let tmp = tempfile::tempdir().unwrap();
-    let date = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
 
     // Only when BOTH `tool_search` and `tool_call` are registered should the two-stage guidance render.
     let with_bridge = agent::AgentCapabilities {
@@ -916,11 +764,11 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
         available_models: Vec::new(),
         ..Default::default()
     };
-    let prompt_with_bridge = agent::render_system_prompt_with_capabilities(
-        tmp.path(),
+    let prompt_with_bridge = agent::render_system_prompt_with_capabilities_and_agents_and_git(
         &PromptProfile::default(),
-        date,
         Some(&with_bridge),
+        "",
+        false,
     );
     assert!(prompt_with_bridge.contains("`tool_search`"));
     assert!(prompt_with_bridge.contains("`tool_call`"));
@@ -955,11 +803,11 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
             available_models: Vec::new(),
             ..Default::default()
         };
-        let prompt = agent::render_system_prompt_with_capabilities(
-            tmp.path(),
+        let prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
             &PromptProfile::default(),
-            date,
             Some(&caps),
+            "",
+            false,
         );
         assert!(
             !prompt.contains("`select:<name>`"),
@@ -970,8 +818,6 @@ fn tool_search_bridge_guidance_is_conditional_and_tool_descriptions_never_duplic
 
 #[test]
 fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
-    let tmp = tempdir().unwrap();
-    let date = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
     let catalog = agent::RoleCatalog::builtin();
     let caps = agent::AgentCapabilities {
         self_path: "/root".to_string(),
@@ -994,11 +840,11 @@ fn deferred_spawn_agent_keeps_role_and_model_catalogs_in_system_prompt() {
         }],
         ..Default::default()
     };
-    let rendered = agent::render_system_prompt_with_capabilities(
-        tmp.path(),
+    let rendered = agent::render_system_prompt_with_capabilities_and_agents_and_git(
         &PromptProfile::default(),
-        date,
         Some(&caps),
+        "",
+        false,
     );
     assert!(rendered.contains("- Available roles:"));
     assert!(rendered.contains("- Available models:"));
@@ -1027,7 +873,8 @@ fn prompt_compiler_without_capabilities_honors_explicit_tool_bridge_surface() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -1039,8 +886,8 @@ fn prompt_compiler_without_capabilities_honors_explicit_tool_bridge_surface() {
 }
 
 #[test]
-fn backend_shell_capability_aligns_environment_context_and_bash_tool() {
-    use tools::{BackendShell, NativeCommandBackend};
+fn environment_context_renders_supplied_shell_capability() {
+    use tools::BackendShell;
 
     let tmp = tempdir().unwrap();
     let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
@@ -1059,34 +906,18 @@ fn backend_shell_capability_aligns_environment_context_and_bash_tool() {
         ),
         (BackendShell::Unknown, "<shell>unknown</shell>"),
     ] {
-        let local_env = agent::render_environment_context_with_shell(tmp.path(), date, &cap);
-        assert!(local_env.contains(expected_tag), "{cap:?}: {local_env}");
-        let remote_env =
-            agent::render_remote_environment_context_with_shell(tmp.path(), date, &cap);
-        assert!(remote_env.contains(expected_tag), "{cap:?}: {remote_env}");
+        for os in [std::env::consts::OS, "unknown"] {
+            let env = render_environment_context(&PromptEnvironment {
+                cwd: tmp.path(),
+                date,
+                shell: &cap,
+                os,
+                git_branch: None,
+                is_git_repo: false,
+            });
+            assert!(env.contains(expected_tag), "{cap:?}: {env}");
+        }
     }
-
-    let profile = PromptProfile::default();
-    let resolved_shell = tools::resolve_posix_shell();
-    let native_built = PromptCompiler::new(
-        &profile,
-        PromptEnvironment {
-            cwd: tmp.path(),
-            date,
-            shell: resolved_shell,
-            remote_workspace: false,
-            is_git_repo: false,
-        },
-    )
-    .with_agents_text(String::new())
-    .compile();
-    let expected_native = format!("<shell>{}</shell>", resolved_shell.binary_path());
-    assert!(
-        native_built.environment_context.contains(&expected_native),
-        "{}",
-        native_built.environment_context
-    );
-    let _ = NativeCommandBackend::new();
 }
 
 #[test]
@@ -1116,7 +947,8 @@ fn full_mode_role_with_partial_image_warning_still_receives_complete_host_securi
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -1154,7 +986,8 @@ fn non_git_workspace_omits_git_section() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -1173,7 +1006,8 @@ fn non_git_workspace_omits_git_section() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: true,
         },
     )
@@ -1188,7 +1022,8 @@ fn non_git_workspace_omits_git_section() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: true,
+            os: "unknown",
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -1227,7 +1062,8 @@ fn deferred_surface_drops_hidden_tool_lines_except_spawn_agent() {
             cwd: tmp.path(),
             date,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -1259,8 +1095,6 @@ fn prompt_md_uses_standard_markdown_fences() {
 
 #[test]
 fn structured_output_prompt_and_fork_boundary_restrictions_render() {
-    let tmp = tempdir().unwrap();
-    let date = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
     let catalog = agent::RoleCatalog::builtin();
     let reviewer = catalog.get("reviewer").unwrap();
     let caps = agent::AgentCapabilities {
@@ -1272,11 +1106,11 @@ fn structured_output_prompt_and_fork_boundary_restrictions_render() {
         max_resident_subagents: 0,
         ..Default::default()
     };
-    let prompt = agent::render_system_prompt_with_capabilities(
-        tmp.path(),
+    let prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
         &PromptProfile::default(),
-        date,
         Some(&caps),
+        "",
+        false,
     );
     assert!(prompt.contains("## Structured Output Format"), "{prompt}");
     assert!(prompt.contains("overall_correctness"), "{prompt}");
@@ -1301,29 +1135,6 @@ fn structured_output_prompt_and_fork_boundary_restrictions_render() {
 #[test]
 fn prompt_v1_render_matrix() {
     use std::collections::BTreeSet;
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-
-    struct TandrioHomeGuard {
-        previous: Option<OsString>,
-    }
-
-    impl TandrioHomeGuard {
-        fn set(path: &Path) -> Self {
-            let previous = std::env::var_os("TANDRIO_HOME");
-            std::env::set_var("TANDRIO_HOME", path);
-            Self { previous }
-        }
-    }
-
-    impl Drop for TandrioHomeGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(val) => std::env::set_var("TANDRIO_HOME", val),
-                None => std::env::remove_var("TANDRIO_HOME"),
-            }
-        }
-    }
 
     struct EnvVars<'a> {
         cwd: &'a str,
@@ -1340,53 +1151,11 @@ fn prompt_v1_render_matrix() {
             .replace("{{LOCAL_DATE}}", vars.local_date)
     }
 
-    let tmp = tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
-
-    let isolated_tandrio_home = base.join("isolated_tandrio_home");
-    fs::create_dir_all(&isolated_tandrio_home).unwrap();
-    let _tandrio_home_guard = TandrioHomeGuard::set(&isolated_tandrio_home);
-
-    let isolated_home = base.join("isolated_home");
-    let isolated_user_dir = isolated_home.join(".tandrio");
-    fs::create_dir_all(&isolated_user_dir).unwrap();
-    write(&isolated_user_dir.join("AGENTS.md"), "Home user rule.\n");
-
-    let home_repo = isolated_home.join("repo");
-    let home_repo_pkg = home_repo.join("pkg");
-    fs::create_dir_all(home_repo.join(".git")).unwrap();
-    fs::create_dir_all(&home_repo_pkg).unwrap();
-    write(
-        &home_repo.join(".git").join("HEAD"),
-        "ref: refs/heads/feat/v1-matrix\n",
-    );
-    write(&home_repo.join("AGENTS.md"), "Repo root rule.\n");
-    write(&home_repo_pkg.join("AGENTS.md"), "Pkg leaf rule.\n");
-
-    let direct_repo = base.join("direct_repo");
-    let direct_repo_pkg = direct_repo.join("pkg");
-    fs::create_dir_all(direct_repo.join(".git")).unwrap();
-    fs::create_dir_all(&direct_repo_pkg).unwrap();
-    write(
-        &direct_repo.join(".git").join("HEAD"),
-        "ref: refs/heads/feat/v1-matrix\n",
-    );
-    write(&direct_repo_pkg.join("AGENTS.md"), "Pkg direct rule.\n");
-
-    let empty_home = base.join("empty_home");
-    let empty_user_dir = base.join("empty_user_dir");
-    fs::create_dir_all(&empty_home).unwrap();
-    fs::create_dir_all(&empty_user_dir).unwrap();
-
-    let git_empty = base.join("git_empty");
-    fs::create_dir_all(git_empty.join(".git")).unwrap();
-    write(
-        &git_empty.join(".git").join("HEAD"),
-        "0123456789abcdef0123456789abcdef01234567\n",
-    );
-
-    let non_git = base.join("non_git");
-    fs::create_dir_all(&non_git).unwrap();
+    let home_repo_pkg = Path::new("/workspace/isolated_home/repo/pkg");
+    let direct_repo_pkg = Path::new("/workspace/direct_repo/pkg");
+    let git_empty = Path::new("/workspace/git_empty");
+    let non_git = Path::new("/workspace/non_git");
+    let fixture_branch = Some("feat/v1-matrix");
 
     let fixed_date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
     let catalog = agent::RoleCatalog::builtin();
@@ -1402,7 +1171,6 @@ fn prompt_v1_render_matrix() {
         reasoning_efforts: vec![protocol::ThinkingLevel::Low, protocol::ThinkingLevel::High],
     }];
 
-    let resolved_shell = tools::resolve_posix_shell();
     let bash_shell = tools::BackendShell::Bash {
         program: "/bin/bash".to_string(),
     };
@@ -1410,8 +1178,18 @@ fn prompt_v1_render_matrix() {
         program: "/bin/sh".to_string(),
     };
     let unknown_shell = tools::BackendShell::Unknown;
-    let native_shell = resolved_shell.binary_path();
+    let native_shell = bash_shell.binary_path();
     let os_name = std::env::consts::OS;
+    let render_env = |cwd, shell, os, git_branch, is_git_repo| {
+        render_environment_context(&PromptEnvironment {
+            cwd,
+            date: fixed_date,
+            shell,
+            os,
+            git_branch,
+            is_git_repo,
+        })
+    };
 
     struct MatrixCase {
         name: &'static str,
@@ -1426,9 +1204,12 @@ fn prompt_v1_render_matrix() {
     // 01: direct 9-tool fallback, Interactive, local Git, local AGENTS.md
     {
         let profile = PromptProfile::default();
-        let system = render_system_prompt(&direct_repo_pkg, &profile, fixed_date);
-        let env =
-            agent::render_environment_context_with_shell(&direct_repo_pkg, fixed_date, &bash_shell);
+        let system = render_system_prompt(
+            &profile,
+            true,
+            "<project_instructions path=\"AGENTS.md\">\nPkg direct rule.\n</project_instructions>",
+        );
+        let env = render_env(direct_repo_pkg, &bash_shell, os_name, fixture_branch, true);
         cases.push(MatrixCase {
             name: "01_direct_nine_tool_primary_interactive_git",
             system,
@@ -1443,8 +1224,8 @@ fn prompt_v1_render_matrix() {
         let profile = PromptProfile::default()
             .with_interaction_mode(InteractionMode::Headless)
             .with_agents_md(false);
-        let system = render_system_prompt(&non_git, &profile, fixed_date);
-        let env = agent::render_environment_context_with_shell(&non_git, fixed_date, &sh_shell);
+        let system = render_system_prompt(&profile, false, "");
+        let env = render_env(non_git, &sh_shell, os_name, None, false);
         cases.push(MatrixCase {
             name: "02_direct_nine_tool_primary_headless_non_git_no_agents",
             system,
@@ -1458,19 +1239,8 @@ fn prompt_v1_render_matrix() {
     {
         let profile = PromptProfile::default().with_interaction_mode(InteractionMode::Acp);
         let remote_cwd = Path::new("/remote/proj");
-        let system = agent::render_system_prompt_with_capabilities_and_agents_and_git(
-            remote_cwd,
-            &profile,
-            fixed_date,
-            None,
-            Some(""),
-            false,
-        );
-        let env = agent::render_remote_environment_context_with_shell(
-            remote_cwd,
-            fixed_date,
-            &unknown_shell,
-        );
+        let system = render_system_prompt(&profile, false, "");
+        let env = render_env(remote_cwd, &unknown_shell, "unknown", None, false);
         cases.push(MatrixCase {
             name: "03_direct_nine_tool_primary_acp_remote_empty_agents",
             system,
@@ -1505,15 +1275,12 @@ fn prompt_v1_render_matrix() {
             ..Default::default()
         };
         let system = agent::render_system_prompt_with_capabilities_and_agents_and_git(
-            &direct_repo_pkg,
             &profile,
-            fixed_date,
             Some(&caps),
-            Some("<project_instructions path=\"AGENTS.md\">\nDirect caps rule.\n</project_instructions>"),
+            "<project_instructions path=\"AGENTS.md\">\nDirect caps rule.\n</project_instructions>",
             true,
         );
-        let env =
-            agent::render_environment_context_with_shell(&direct_repo_pkg, fixed_date, &bash_shell);
+        let env = render_env(direct_repo_pkg, &bash_shell, os_name, fixture_branch, true);
         cases.push(MatrixCase {
             name: "04_direct_caps_primary_deferred_and_roles",
             system,
@@ -1540,30 +1307,27 @@ fn prompt_v1_render_matrix() {
             available_models: models.clone(),
             ..Default::default()
         };
-        let agents_text = collect_startup_agents_md_with_roots(
-            &home_repo_pkg,
-            Some(&isolated_user_dir),
-            Some(&isolated_home),
-        )
-        .rendered;
+        let agents_text = concat!(
+            "<project_instructions path=\"$HOME/.tandrio/AGENTS.md\">\nHome user rule.\n</project_instructions>\n\n",
+            "<project_instructions path=\"$HOME/repo/AGENTS.md\">\nRepo root rule.\n</project_instructions>\n\n",
+            "<project_instructions path=\"AGENTS.md\">\nPkg leaf rule.\n</project_instructions>",
+        );
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &home_repo_pkg,
+                cwd: home_repo_pkg,
                 date: fixed_date,
-                shell: resolved_shell,
-                remote_workspace: false,
+                shell: &bash_shell,
+                os: os_name,
+                git_branch: fixture_branch,
                 is_git_repo: true,
             },
         )
         .with_tools(&bridge)
         .with_capabilities(caps)
-        .with_agents_text(agents_text.clone())
+        .with_agents_text(agents_text.to_owned())
         .compile();
-        assert_eq!(
-            bundle.initial_agents_text.as_deref(),
-            Some(agents_text.as_str())
-        );
+        assert_eq!(bundle.initial_agents_text.as_deref(), Some(agents_text));
         cases.push(MatrixCase {
             name: "05_builder_primary_interactive_explicit_bridge_git_with_agents",
             system: bundle.system_prompt,
@@ -1579,10 +1343,11 @@ fn prompt_v1_render_matrix() {
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &git_empty,
+                cwd: git_empty,
                 date: fixed_date,
-                shell: resolved_shell,
-                remote_workspace: false,
+                shell: &bash_shell,
+                os: os_name,
+                git_branch: Some("detached"),
                 is_git_repo: true,
             },
         )
@@ -1610,10 +1375,11 @@ fn prompt_v1_render_matrix() {
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &non_git,
+                cwd: non_git,
                 date: fixed_date,
-                shell: resolved_shell,
-                remote_workspace: false,
+                shell: &bash_shell,
+                os: os_name,
+                git_branch: None,
                 is_git_repo: false,
             },
         )
@@ -1655,10 +1421,11 @@ fn prompt_v1_render_matrix() {
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &git_empty,
+                cwd: git_empty,
                 date: fixed_date,
-                shell: resolved_shell,
-                remote_workspace: false,
+                shell: &bash_shell,
+                os: os_name,
+                git_branch: Some("detached"),
                 is_git_repo: true,
             },
         )
@@ -1698,10 +1465,11 @@ fn prompt_v1_render_matrix() {
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &git_empty,
+                cwd: git_empty,
                 date: fixed_date,
-                shell: resolved_shell,
-                remote_workspace: false,
+                shell: &bash_shell,
+                os: os_name,
+                git_branch: Some("detached"),
                 is_git_repo: true,
             },
         )
@@ -1736,14 +1504,15 @@ fn prompt_v1_render_matrix() {
             available_models: Vec::new(),
             ..Default::default()
         };
-        let remote_cwd = PathBuf::from("/remote/workspace/app");
+        let remote_cwd = Path::new("/remote/workspace/app");
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &remote_cwd,
+                cwd: remote_cwd,
                 date: fixed_date,
                 shell: &unknown_shell,
-                remote_workspace: true,
+                os: "unknown",
+                git_branch: None,
                 is_git_repo: true,
             },
         )
@@ -1763,14 +1532,15 @@ fn prompt_v1_render_matrix() {
     // 11: compiler remote primary Interactive, non-Git, empty AGENTS.md
     {
         let profile = PromptProfile::default();
-        let remote_cwd = PathBuf::from("/remote/non_git");
+        let remote_cwd = Path::new("/remote/non_git");
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &remote_cwd,
+                cwd: remote_cwd,
                 date: fixed_date,
                 shell: &unknown_shell,
-                remote_workspace: true,
+                os: "unknown",
+                git_branch: None,
                 is_git_repo: false,
             },
         )
@@ -1810,10 +1580,11 @@ fn prompt_v1_render_matrix() {
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &non_git,
+                cwd: non_git,
                 date: fixed_date,
-                shell: resolved_shell,
-                remote_workspace: false,
+                shell: &bash_shell,
+                os: os_name,
+                git_branch: None,
                 is_git_repo: false,
             },
         )
@@ -1843,10 +1614,11 @@ fn prompt_v1_render_matrix() {
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &non_git,
+                cwd: non_git,
                 date: fixed_date,
-                shell: resolved_shell,
-                remote_workspace: false,
+                shell: &bash_shell,
+                os: os_name,
+                git_branch: None,
                 is_git_repo: false,
             },
         )
@@ -1890,10 +1662,11 @@ fn prompt_v1_render_matrix() {
         let bundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &non_git,
+                cwd: non_git,
                 date: fixed_date,
-                shell: resolved_shell,
-                remote_workspace: false,
+                shell: &bash_shell,
+                os: os_name,
+                git_branch: None,
                 is_git_repo: false,
             },
         )
@@ -1933,10 +1706,11 @@ fn prompt_v1_render_matrix() {
         let bundle: PromptBundle = PromptCompiler::new(
             &profile,
             PromptEnvironment {
-                cwd: &non_git,
+                cwd: non_git,
                 date: fixed_date,
-                shell: resolved_shell,
-                remote_workspace: false,
+                shell: &bash_shell,
+                os: os_name,
+                git_branch: None,
                 is_git_repo: false,
             },
         )
@@ -2052,7 +1826,8 @@ fn prompt_compiler_capabilities_only_matches_mvp_bridge() {
         cwd: tmp.path(),
         date,
         shell: &shell,
-        remote_workspace: true,
+        os: "unknown",
+        git_branch: None,
         is_git_repo: false,
     };
 

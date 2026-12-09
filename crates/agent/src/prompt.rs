@@ -1,15 +1,10 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
 
-use chrono::NaiveDate;
 use protocol::{ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG};
 use skills::SkillCatalog;
-use tools::{
-    format_startup_agents_md, git_root, resolve_posix_shell, startup_dir_chain, BackendShell,
-    FormattedStartupAgentsMd, AGENTS_MD_FILENAME, DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
-};
+use tools::BackendShell;
 
+use crate::builder::PromptEnvironment;
 pub use crate::config::DEFAULT_MVP_PROMPT_TOOLS;
 use crate::config::{InteractionMode, PromptAudience, PromptProfile, SystemPromptBase};
 use crate::roles::AgentCapabilities;
@@ -22,96 +17,6 @@ pub const BUILTIN_SYSTEM_PROMPT: &str = include_str!("../templates/prompt.md");
 
 /// Built-in subagent system prompt body (`templates/subagent_prompt.md`).
 pub const SUBAGENT_SYSTEM_PROMPT: &str = include_str!("../templates/subagent_prompt.md");
-
-pub fn tandrio_user_dir() -> Option<PathBuf> {
-    match std::env::var_os("TANDRIO_HOME") {
-        Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
-        _ => dirs::home_dir().map(|h| h.join(".tandrio")),
-    }
-}
-
-pub fn collect_agents_md(cwd: &Path) -> String {
-    collect_agents_md_with_user_dir(cwd, tandrio_user_dir().as_deref())
-}
-
-pub fn collect_agents_md_with_user_dir(cwd: &Path, user_dir: Option<&Path>) -> String {
-    let session_home = dirs::home_dir();
-    collect_startup_agents_md_with_roots(cwd, user_dir, session_home.as_deref()).rendered
-}
-
-pub fn collect_startup_agents_md_with_roots(
-    cwd: &Path,
-    user_dir: Option<&Path>,
-    session_home: Option<&Path>,
-) -> FormattedStartupAgentsMd {
-    let mut entries = Vec::new();
-    if let Some(dir) = user_dir {
-        push_agents_entry(&mut entries, dir.join(AGENTS_MD_FILENAME));
-    }
-    let (_git_root, dirs) = startup_dir_chain(cwd);
-    for dir in dirs {
-        push_agents_entry(&mut entries, dir.join(AGENTS_MD_FILENAME));
-    }
-    format_startup_agents_md(
-        cwd,
-        session_home,
-        &entries,
-        DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
-    )
-}
-
-fn push_agents_entry(entries: &mut Vec<(PathBuf, String)>, path: PathBuf) {
-    if let Ok(content) = fs::read_to_string(&path) {
-        entries.push((path, content));
-    }
-}
-
-pub fn try_collect_startup_agents_md_with_roots(
-    cwd: &Path,
-    user_dir: Option<&Path>,
-    session_home: Option<&Path>,
-) -> Result<
-    (
-        tools::FormattedStartupAgentsMd,
-        Option<PathBuf>,
-        Vec<PathBuf>,
-    ),
-    String,
-> {
-    let mut entries = Vec::new();
-    let mut try_push = |path: PathBuf| -> Result<(), String> {
-        match fs::metadata(&path) {
-            Ok(meta) if !meta.is_file() => return Ok(()),
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(format!("failed to read {}: {err}", path.display()));
-            }
-        }
-        match fs::read_to_string(&path) {
-            Ok(content) => {
-                entries.push((path, content));
-                Ok(())
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(format!("failed to read {}: {err}", path.display())),
-        }
-    };
-    if let Some(dir) = user_dir {
-        try_push(dir.join(AGENTS_MD_FILENAME))?;
-    }
-    let (git_root, dirs) = startup_dir_chain(cwd);
-    for dir in &dirs {
-        try_push(dir.join(AGENTS_MD_FILENAME))?;
-    }
-    let formatted = format_startup_agents_md(
-        cwd,
-        session_home,
-        &entries,
-        DEFAULT_STARTUP_AGENTS_MD_MAX_BYTES,
-    );
-    Ok((formatted, git_root, dirs))
-}
 
 pub const SKILL_CATALOG_BEGIN: &str = "<skill_catalog>";
 pub const SKILL_CATALOG_END: &str = "</skill_catalog>";
@@ -134,8 +39,6 @@ pub fn render_skill_catalog(catalog: &SkillCatalog) -> String {
         _ => String::new(),
     }
 }
-
-const MAX_BRANCH_CHARS: usize = 200;
 
 fn xml_text(value: &str) -> String {
     value
@@ -166,111 +69,17 @@ fn shell_tag_value(shell: &BackendShell) -> &str {
     }
 }
 
-fn git_dir(root: &Path) -> Option<PathBuf> {
-    let git_path = root.join(".git");
-    let meta = fs::symlink_metadata(&git_path).ok()?;
-    if meta.is_dir() {
-        return Some(git_path);
-    }
-    if !meta.is_file() {
-        return None;
-    }
-    let text = fs::read_to_string(&git_path).ok()?;
-    for line in text.lines() {
-        let Some(dir) = line.trim().strip_prefix("gitdir:") else {
-            continue;
-        };
-        let dir = dir.trim();
-        if dir.is_empty() {
-            continue;
-        }
-        let path = Path::new(dir);
-        let resolved = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            root.join(path)
-        };
-        return Some(resolved);
-    }
-    None
-}
-
-fn branch_from_head(head: &str) -> String {
-    let head = head.lines().next().unwrap_or("").trim();
-    if let Some(name) = head.strip_prefix("ref: refs/heads/") {
-        let name = name.trim();
-        if !name.is_empty() && name.len() <= MAX_BRANCH_CHARS {
-            return name.to_string();
-        }
-    }
-    "detached".into()
-}
-
-fn current_git_branch(cwd: &Path) -> Option<String> {
-    let root = git_root(cwd)?;
-    let git_dir = git_dir(&root)?;
-    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    Some(branch_from_head(&head))
-}
-
-pub fn render_current_environment_context(cwd: &Path) -> String {
-    render_environment_context(cwd, chrono::Local::now().date_naive())
-}
-
-pub fn render_current_environment_context_with_shell(cwd: &Path, shell: &BackendShell) -> String {
-    render_environment_context_with_shell(cwd, chrono::Local::now().date_naive(), shell)
-}
-
-/// Remote paths and platform details cannot be inferred from the agent host.
-pub fn render_remote_environment_context(cwd: &Path, now: NaiveDate) -> String {
-    render_remote_environment_context_with_shell(cwd, now, &BackendShell::Unknown)
-}
-
-pub fn render_remote_environment_context_with_shell(
-    cwd: &Path,
-    now: NaiveDate,
-    shell: &BackendShell,
-) -> String {
-    let cwd = protocol::workspace::normalize_lexically(cwd);
-    let body = format!(
-        "<cwd>{}</cwd>\n<os>unknown</os>\n<shell>{}</shell>\n<current_date>{}</current_date>",
-        xml_text(&cwd.display().to_string()),
-        xml_text(shell_tag_value(shell)),
-        now.format("%Y-%m-%d"),
-    );
-    format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n{body}\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}")
-}
-
-pub fn render_current_remote_environment_context(cwd: &Path) -> String {
-    render_remote_environment_context(cwd, chrono::Local::now().date_naive())
-}
-
-pub fn render_current_remote_environment_context_with_shell(
-    cwd: &Path,
-    shell: &BackendShell,
-) -> String {
-    render_remote_environment_context_with_shell(cwd, chrono::Local::now().date_naive(), shell)
-}
-
-pub fn render_environment_context(cwd: &Path, now: NaiveDate) -> String {
-    render_environment_context_with_shell(cwd, now, resolve_posix_shell())
-}
-
-pub fn render_environment_context_with_shell(
-    cwd: &Path,
-    now: NaiveDate,
-    shell: &BackendShell,
-) -> String {
-    let cwd_display = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+/// Render pre-resolved environment inputs as the separate environment context message.
+pub fn render_environment_context(environment: &PromptEnvironment<'_>) -> String {
     let mut body = format!(
         "<cwd>{}</cwd>\n<os>{}</os>\n<shell>{}</shell>\n<current_date>{}</current_date>",
-        xml_text(&cwd_display.display().to_string()),
-        xml_text(std::env::consts::OS),
-        xml_text(shell_tag_value(shell)),
-        now.format("%Y-%m-%d"),
+        xml_text(&environment.cwd.display().to_string()),
+        xml_text(environment.os),
+        xml_text(shell_tag_value(environment.shell)),
+        environment.date.format("%Y-%m-%d"),
     );
-    if let Some(branch) = current_git_branch(cwd) {
-        body.push_str(&format!("\n<git_branch>{}</git_branch>", xml_text(&branch)));
+    if let Some(branch) = environment.git_branch {
+        body.push_str(&format!("\n<git_branch>{}</git_branch>", xml_text(branch)));
     }
     format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n{body}\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}")
 }
@@ -451,11 +260,7 @@ fn render_builtin_prompt(
     parts.join("\n\n")
 }
 
-fn render_agents_md_section_with_override(cwd: &Path, agents: Option<&str>) -> String {
-    let agents = match agents {
-        Some(text) => text.to_string(),
-        None => collect_agents_md(cwd),
-    };
+fn render_agents_md_section(agents: &str) -> String {
     if agents.is_empty() {
         format!("# AGENTS.md\n{ADDITIONAL_AGENTS_HINT}")
     } else {
@@ -463,13 +268,21 @@ fn render_agents_md_section_with_override(cwd: &Path, agents: Option<&str>) -> S
     }
 }
 
-pub fn render_system_prompt(cwd: &Path, profile: &PromptProfile, now: NaiveDate) -> String {
-    render_system_prompt_with_agents(cwd, profile, now, None)
+/// Render the system prompt with the default prompt tool surface and explicit instructions.
+pub fn render_system_prompt(profile: &PromptProfile, is_git_repo: bool, agents: &str) -> String {
+    render_system_prompt_with_tools_and_agents_and_git(
+        profile,
+        PromptAudience::Primary,
+        &default_builtin_tools(),
+        &BTreeSet::new(),
+        true,
+        is_git_repo,
+        agents,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_base_and_agents_parts(
-    cwd: &Path,
     profile: &PromptProfile,
     audience: PromptAudience,
     active_tools: &BTreeSet<String>,
@@ -477,7 +290,7 @@ fn render_base_and_agents_parts(
     can_background_bash: bool,
     can_delegate: bool,
     is_git_repo: bool,
-    agents: Option<&str>,
+    agents: &str,
 ) -> Vec<String> {
     let mut parts = Vec::new();
     match &profile.base {
@@ -499,26 +312,23 @@ fn render_base_and_agents_parts(
         }
     }
     if profile.include_agents_md {
-        parts.push(render_agents_md_section_with_override(cwd, agents));
+        parts.push(render_agents_md_section(agents));
     }
     parts
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_system_prompt_with_tools_and_agents_and_git(
-    cwd: &Path,
     profile: &PromptProfile,
     audience: PromptAudience,
     active_tools: &BTreeSet<String>,
     deferred_tools: &BTreeSet<String>,
     can_background_bash: bool,
     is_git_repo: bool,
-    agents: Option<&str>,
+    agents: &str,
 ) -> String {
     let can_delegate =
         active_tools.contains("spawn_agent") || deferred_tools.contains("spawn_agent");
     render_base_and_agents_parts(
-        cwd,
         profile,
         audience,
         active_tools,
@@ -529,25 +339,6 @@ pub(crate) fn render_system_prompt_with_tools_and_agents_and_git(
         agents,
     )
     .join("\n\n")
-}
-
-fn render_system_prompt_with_agents(
-    cwd: &Path,
-    profile: &PromptProfile,
-    _now: NaiveDate,
-    agents: Option<&str>,
-) -> String {
-    let deferred = BTreeSet::new();
-    render_system_prompt_with_tools_and_agents_and_git(
-        cwd,
-        profile,
-        PromptAudience::Primary,
-        &default_builtin_tools(),
-        &deferred,
-        true,
-        git_root(cwd).is_some(),
-        agents,
-    )
 }
 
 fn effective_registered_tools(caps: &AgentCapabilities) -> BTreeSet<String> {
@@ -855,43 +646,15 @@ fn render_multiagent_section(
     Some(out)
 }
 
-pub fn render_system_prompt_with_capabilities(
-    cwd: &Path,
-    profile: &PromptProfile,
-    now: NaiveDate,
-    capabilities: Option<&AgentCapabilities>,
-) -> String {
-    render_system_prompt_with_capabilities_and_agents(cwd, profile, now, capabilities, None)
-}
-
-/// `agents` replaces the local AGENTS.md scan. `None` reads this machine.
-pub(crate) fn render_system_prompt_with_capabilities_and_agents(
-    cwd: &Path,
-    profile: &PromptProfile,
-    now: NaiveDate,
-    capabilities: Option<&AgentCapabilities>,
-    agents: Option<&str>,
-) -> String {
-    render_system_prompt_with_capabilities_and_agents_and_git(
-        cwd,
-        profile,
-        now,
-        capabilities,
-        agents,
-        git_root(cwd).is_some(),
-    )
-}
-
+/// Render the system prompt for the supplied capabilities, instructions, and Git status.
 pub fn render_system_prompt_with_capabilities_and_agents_and_git(
-    cwd: &Path,
     profile: &PromptProfile,
-    now: NaiveDate,
     capabilities: Option<&AgentCapabilities>,
-    agents: Option<&str>,
+    agents: &str,
     is_git_repo: bool,
 ) -> String {
     let Some(caps) = capabilities else {
-        return render_system_prompt_with_agents_and_git(cwd, profile, now, agents, is_git_repo);
+        return render_system_prompt(profile, is_git_repo, agents);
     };
 
     let effective_registered = effective_registered_tools(caps);
@@ -905,7 +668,6 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git(
     };
 
     let mut parts = render_base_and_agents_parts(
-        cwd,
         profile,
         audience,
         &active_tools,
@@ -920,26 +682,6 @@ pub fn render_system_prompt_with_capabilities_and_agents_and_git(
         parts.push(coord_section);
     }
     parts.join("\n\n")
-}
-
-fn render_system_prompt_with_agents_and_git(
-    cwd: &Path,
-    profile: &PromptProfile,
-    _now: NaiveDate,
-    agents: Option<&str>,
-    is_git_repo: bool,
-) -> String {
-    let deferred = BTreeSet::new();
-    render_system_prompt_with_tools_and_agents_and_git(
-        cwd,
-        profile,
-        PromptAudience::Primary,
-        &default_builtin_tools(),
-        &deferred,
-        true,
-        is_git_repo,
-        agents,
-    )
 }
 
 const FORK_BOUNDARY_TASK_PREVIEW_MAX_BYTES: usize = 2048;

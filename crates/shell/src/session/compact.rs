@@ -26,6 +26,10 @@ use tools::{
     MAX_COMPACTION_AGENTS_MD_MANIFEST_BYTES, MAX_COMPACTION_AGENTS_MD_PATHS,
 };
 
+use crate::prompt_environment::{
+    environment_shell_for_bridge, resolve_prompt_environment, tandrio_user_dir,
+};
+
 use super::events::{CompactionSummaryOp, CompactionTerminal};
 use super::turn::{drain_sample, fail_content_budget, CurrentRequestGuard, SampleOut};
 use super::{
@@ -1171,18 +1175,18 @@ async fn compact_full_replace(
             Ok(mut new_items) => {
                 new_items = chat::overlay_live_envelope(new_items, &items);
                 let remote_ws = ctx.policy.policy.uses_remote_paths();
-                let env_shell = if remote_ws && ctx.bridge.commands().is_native() {
-                    tools::BackendShell::Unknown
-                } else {
-                    ctx.bridge.commands().shell_capability()
-                };
-                let environment = if remote_ws {
-                    agent::render_current_remote_environment_context_with_shell(
-                        &ctx.cwd, &env_shell,
-                    )
-                } else {
-                    agent::render_current_environment_context_with_shell(&ctx.cwd, &env_shell)
-                };
+                let env_shell = environment_shell_for_bridge(&ctx.bridge, remote_ws);
+                let is_git_repo = ctx
+                    .system_prompt_spec
+                    .as_ref()
+                    .is_some_and(|spec| spec.workspace_git_root.is_some());
+                let environment = resolve_prompt_environment(
+                    &ctx.cwd,
+                    chrono::Local::now().date_naive(),
+                    &env_shell,
+                    is_git_repo,
+                    remote_ws,
+                );
                 protocol::apply_environment_context(&mut new_items, environment);
                 new_items
             }
@@ -1481,7 +1485,7 @@ pub(crate) fn validate_restored_agents_md_path(
         .or_else(|| tools::git_root(&ctx.cwd))
         .map(tools::normalize_path);
     let in_git = git_root.as_ref().is_some_and(|root| key.starts_with(root));
-    let fallback_user = agent::tandrio_user_dir();
+    let fallback_user = tandrio_user_dir();
     let user_dir = roots.user_dir.as_deref().or(fallback_user.as_deref());
     let in_user =
         user_dir.is_some_and(|user| tools::normalize_path(user.join(AGENTS_MD_FILENAME)) == key);
@@ -1871,7 +1875,7 @@ fn fit_agents_md_compaction_reminder(
 fn startup_agents_md_paths(cwd: &Path, explicit_user_dir: Option<&Path>) -> Vec<PathBuf> {
     let user_dir = explicit_user_dir
         .map(Path::to_path_buf)
-        .or_else(agent::tandrio_user_dir);
+        .or_else(tandrio_user_dir);
     let (_git_root, dirs) = tools::startup_dir_chain(cwd);
     startup_candidate_paths(user_dir.as_deref(), &dirs)
         .into_iter()

@@ -44,7 +44,7 @@ fn builder_system_prompt_does_not_embed_skill_catalog() {
         "SECRET_BODY do the review",
     );
     let now = NaiveDate::from_ymd_opt(2026, 9, 10).unwrap();
-    let rendered = render_system_prompt(tmp.path(), &PromptProfile::default(), now);
+    let rendered = render_system_prompt(&PromptProfile::default(), false, "");
     assert!(
         !rendered.contains(&format!("{SKILL_CATALOG_BEGIN}\n")),
         "initial renderer must not bake the catalog: {rendered}"
@@ -61,7 +61,8 @@ fn builder_system_prompt_does_not_embed_skill_catalog() {
             cwd: tmp.path(),
             date: now,
             shell: &shell,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )

@@ -1038,16 +1038,16 @@ async fn prompt_v1_request_surface() {
                 Some(isolated_config_dir.clone()),
             )
             .with_subagents(false)
-            .with_interaction_mode(InteractionMode::Acp)
-            .with_sampler_override(sampler);
+            .with_interaction_mode(InteractionMode::Acp);
+        let startup_wiring = wiring.clone().with_sampler_override(sampler);
 
         let date_before = chrono::Local::now().date_naive();
         let handle = AgentHost::new_session(
             ws.clone(),
-            sampler_cfg,
+            sampler_cfg.clone(),
             Arc::new(AtomicPermission::allow_all()),
             None,
-            wiring,
+            startup_wiring,
         )
         .await
         .unwrap();
@@ -1060,6 +1060,7 @@ async fn prompt_v1_request_surface() {
             .unwrap()
             .unwrap();
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let session_path = handle.session_path();
         handle.shutdown().await.unwrap();
         handle.shutdown_history().await.unwrap();
 
@@ -1072,6 +1073,40 @@ async fn prompt_v1_request_surface() {
             cwd_display: ws.display().to_string(),
             local_date: date_before.format("%Y-%m-%d").to_string(),
         });
+
+        // Resume the same history after the workspace becomes a detached worktree.
+        let git_dir = base.join("acp_worktree_gitdir");
+        std::fs::create_dir(&git_dir).unwrap();
+        std::fs::write(ws.join(".git"), "gitdir: ../acp_worktree_gitdir\n").unwrap();
+        std::fs::write(
+            git_dir.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "Resumed worktree rule.\n").unwrap();
+        let (resume_sampler, resume_probe) = scripted_handle(vec![completed("resume ok")]);
+        let resumed = AgentHost::new_session(
+            ws,
+            sampler_cfg,
+            Arc::new(AtomicPermission::allow_all()),
+            Some(session_path),
+            wiring.with_sampler_override(resume_sampler),
+        )
+        .await
+        .unwrap();
+        let turn = resumed.submit_prompt("resume acp task".into()).unwrap();
+        let outcome = timeout(Duration::from_secs(5), turn.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let extract = extract_request_surface(&resume_probe.captured_requests()[0]);
+        assert!(extract.system.contains("## Git\n"));
+        assert!(extract.system.contains("Resumed worktree rule."));
+        assert!(extract.env.contains("<git_branch>detached</git_branch>"));
+        assert_eq!(extract.user_tasks, ["acp task", "resume acp task"]);
+        resumed.shutdown().await.unwrap();
+        resumed.shutdown_history().await.unwrap();
     }
 
     // Case 4: Root Remote workspace with unknown OS/shell and empty remote discovery

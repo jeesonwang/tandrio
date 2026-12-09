@@ -6,19 +6,18 @@ use tools::{BackendShell, ToolBridge};
 
 use crate::config::{PromptAudience, PromptProfile, DEFAULT_MVP_PROMPT_TOOLS};
 use crate::prompt::{
-    collect_agents_md, render_environment_context_with_shell,
-    render_remote_environment_context_with_shell,
-    render_system_prompt_with_capabilities_and_agents_and_git,
+    render_environment_context, render_system_prompt_with_capabilities_and_agents_and_git,
     render_system_prompt_with_tools_and_agents_and_git,
 };
 use crate::roles::AgentCapabilities;
 
-/// Inputs describing the execution environment for a single prompt compilation.
+/// Resolved environment inputs for a prompt. The caller supplies the path and platform details.
 pub struct PromptEnvironment<'a> {
     pub cwd: &'a Path,
     pub date: NaiveDate,
     pub shell: &'a BackendShell,
-    pub remote_workspace: bool,
+    pub os: &'a str,
+    pub git_branch: Option<&'a str>,
     pub is_git_repo: bool,
 }
 
@@ -66,15 +65,11 @@ impl<'a> PromptCompiler<'a> {
     }
 
     pub fn compile(self) -> PromptBundle {
-        let effective_agents_text = if self.profile.include_agents_md {
-            match self.agents_text {
-                Some(text) => Some(text),
-                None if self.environment.remote_workspace => Some(String::new()),
-                None => Some(collect_agents_md(self.environment.cwd)),
-            }
-        } else {
-            None
-        };
+        let effective_agents_text = self
+            .profile
+            .include_agents_md
+            .then(|| self.agents_text.unwrap_or_default());
+        let agents = effective_agents_text.as_deref().unwrap_or_default();
 
         let effective_caps = self.capabilities.map(|mut caps| {
             if let Some(tools) = self.tools {
@@ -108,11 +103,9 @@ impl<'a> PromptCompiler<'a> {
 
         let system_prompt = if let Some(caps) = effective_caps.as_ref() {
             render_system_prompt_with_capabilities_and_agents_and_git(
-                self.environment.cwd,
                 self.profile,
-                self.environment.date,
                 Some(caps),
-                effective_agents_text.as_deref(),
+                agents,
                 self.environment.is_git_repo,
             )
         } else if let Some(tools) = self.tools {
@@ -121,43 +114,26 @@ impl<'a> PromptCompiler<'a> {
             let bridge_tools: BTreeSet<String> = tools.callable_tool_names();
             let can_background_bash = tools.can_background_bash() && bridge_tools.contains("bash");
             render_system_prompt_with_tools_and_agents_and_git(
-                self.environment.cwd,
                 self.profile,
                 PromptAudience::Primary,
                 &active_bridge,
                 &hidden_bridge,
                 can_background_bash,
                 self.environment.is_git_repo,
-                effective_agents_text.as_deref(),
+                agents,
             )
         } else {
             render_system_prompt_with_capabilities_and_agents_and_git(
-                self.environment.cwd,
                 self.profile,
-                self.environment.date,
                 None,
-                effective_agents_text.as_deref(),
+                agents,
                 self.environment.is_git_repo,
-            )
-        };
-
-        let environment_context = if self.environment.remote_workspace {
-            render_remote_environment_context_with_shell(
-                self.environment.cwd,
-                self.environment.date,
-                self.environment.shell,
-            )
-        } else {
-            render_environment_context_with_shell(
-                self.environment.cwd,
-                self.environment.date,
-                self.environment.shell,
             )
         };
 
         PromptBundle {
             system_prompt,
-            environment_context,
+            environment_context: render_environment_context(&self.environment),
             initial_agents_text: effective_agents_text,
         }
     }

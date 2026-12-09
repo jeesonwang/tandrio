@@ -3,7 +3,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use agent::{AgentCapabilities, RoleCatalog};
-use chrono::Local;
 use skills::{DiscoverySource, SkillCatalog};
 use tokio_util::sync::CancellationToken;
 
@@ -328,21 +327,14 @@ pub(crate) async fn scan_agents_and_roles_candidate(
     } else {
         Vec::new()
     };
-    let agents_override = if ctx.agents_md_enabled {
-        Some(formatted.rendered.as_str())
-    } else {
-        None
-    };
     let new_system = if spec.freeze_inherited_prompt {
         None
     } else {
         Some(
             agent::render_system_prompt_with_capabilities_and_agents_and_git(
-                &ctx.cwd,
                 &spec.profile,
-                Local::now().date_naive(),
                 Some(&caps),
-                agents_override,
+                &formatted.rendered,
                 git_root.is_some(),
             ),
         )

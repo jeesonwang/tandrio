@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::agents_md::{scan_local_startup, ScanMode, StartupAgentsSnapshot};
 use crate::extensions::ExtensionRuntime;
+use crate::prompt_environment::{environment_shell_for_bridge, ResolvedPromptEnvironment};
 use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
@@ -12,8 +13,7 @@ use crate::session::{
     SessionEventSender, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
 use agent::{
-    AgentCapabilities, PromptBundle, PromptCompiler, PromptEnvironment, PromptProfile, RoleCatalog,
-    SystemPromptBase,
+    AgentCapabilities, PromptBundle, PromptCompiler, PromptProfile, RoleCatalog, SystemPromptBase,
 };
 use chat::ChatStateHandle;
 use mcp::{McpInteractionHandler, McpRuntime, McpRuntimeBinding, McpServerConfig};
@@ -695,17 +695,6 @@ pub(crate) struct PreparedStartupAgents {
     pub is_git_repo: bool,
 }
 
-pub(crate) fn environment_shell_for_bridge(
-    bridge: &ToolBridge,
-    remote_workspace: bool,
-) -> tools::BackendShell {
-    if remote_workspace && bridge.commands().is_native() {
-        tools::BackendShell::Unknown
-    } else {
-        bridge.commands().shell_capability()
-    }
-}
-
 pub(crate) fn prepare_startup_agents_on_bridge(
     bridge: &ToolBridge,
     init: StartupAgentsInit<'_>,
@@ -772,18 +761,11 @@ pub(crate) fn compile_prompt_with_prepared_bridge(
 ) -> PromptBundle {
     let env_shell = environment_shell_for_bridge(bridge, remote_workspace);
     let now = chrono::Local::now().date_naive();
-    let mut compiler = PromptCompiler::new(
-        profile,
-        PromptEnvironment {
-            cwd,
-            date: now,
-            shell: &env_shell,
-            remote_workspace,
-            is_git_repo,
-        },
-    )
-    .with_tools(bridge)
-    .with_capabilities(caps);
+    let environment = ResolvedPromptEnvironment::collect(cwd, remote_workspace);
+    let mut compiler =
+        PromptCompiler::new(profile, environment.input(now, &env_shell, is_git_repo))
+            .with_tools(bridge)
+            .with_capabilities(caps);
     if let Some(text) = effective_agents_text {
         compiler = compiler.with_agents_text(text);
     }

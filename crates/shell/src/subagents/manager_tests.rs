@@ -12465,7 +12465,8 @@ fn chat_completions_system_prompt_stays_byte_identical_after_tool_image_across_m
             cwd: dir.path(),
             date: test_date,
             shell: &shell_cap,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -12480,7 +12481,8 @@ fn chat_completions_system_prompt_stays_byte_identical_after_tool_image_across_m
             cwd: dir.path(),
             date: test_date,
             shell: &shell_cap,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
@@ -12499,7 +12501,8 @@ fn chat_completions_system_prompt_stays_byte_identical_after_tool_image_across_m
             cwd: dir.path(),
             date: test_date,
             shell: &shell_cap,
-            remote_workspace: false,
+            os: std::env::consts::OS,
+            git_branch: None,
             is_git_repo: false,
         },
     )
