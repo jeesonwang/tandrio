@@ -782,6 +782,30 @@ fn bad_models_url_is_config_error() {
 }
 
 #[test]
+fn provider_catalog_rejects_root_datetime_marker() {
+    let provider = r#"
+[[providers]]
+id = "fixture"
+api = "chat_completions"
+base_url = "https://example.invalid/v1"
+auth_scheme = "none"
+models = [{ id = "fixture-model" }]
+"#;
+    let catalog = tandrio::load_provider_catalog(Some(provider), "current").unwrap();
+    assert_eq!(catalog.providers[0].route_name, "fixture");
+    assert_eq!(catalog.providers[0].models[0].id, "fixture-model");
+
+    for value in ["ordinary string", "2026-12-09"] {
+        let text = format!("'$__toml_private_datetime' = '{value}'\n{provider}");
+        assert_eq!(
+            tandrio::load_provider_catalog(Some(&text), "current").unwrap_err(),
+            ConfigError::InvalidToml,
+            "marker value {value}"
+        );
+    }
+}
+
+#[test]
 fn load_model_catalog_reads_entries_and_last_duplicate_wins() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

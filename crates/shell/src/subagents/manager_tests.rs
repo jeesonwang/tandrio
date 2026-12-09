@@ -12470,7 +12470,7 @@ fn chat_completions_system_prompt_stays_byte_identical_after_tool_image_across_m
             is_git_repo: false,
         },
     )
-    .with_tool_surface(crate::host::prompt_tool_surface(&bridge))
+    .with_tool_surface(crate::host::prompt_tool_surface(&bridge, false))
     .with_capabilities(primary_caps)
     .compile()
     .system_prompt;
@@ -12486,7 +12486,7 @@ fn chat_completions_system_prompt_stays_byte_identical_after_tool_image_across_m
             is_git_repo: false,
         },
     )
-    .with_tool_surface(crate::host::prompt_tool_surface(&bridge))
+    .with_tool_surface(crate::host::prompt_tool_surface(&bridge, false))
     .with_capabilities(subagent_caps.clone())
     .compile()
     .system_prompt;
@@ -12506,7 +12506,7 @@ fn chat_completions_system_prompt_stays_byte_identical_after_tool_image_across_m
             is_git_repo: false,
         },
     )
-    .with_tool_surface(crate::host::prompt_tool_surface(&bridge))
+    .with_tool_surface(crate::host::prompt_tool_surface(&bridge, false))
     .with_capabilities(subagent_caps)
     .compile()
     .system_prompt;

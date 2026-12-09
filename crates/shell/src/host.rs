@@ -752,14 +752,22 @@ pub(crate) fn prepare_startup_agents_on_bridge(
     }
 }
 
-pub(crate) fn prompt_tool_surface(bridge: &ToolBridge) -> PromptToolSurface {
+pub(crate) fn prompt_tool_surface(
+    bridge: &ToolBridge,
+    include_active_names: bool,
+) -> PromptToolSurface {
     let snapshot = bridge.snapshot();
-    PromptToolSurface {
-        active_names: snapshot
+    let active_names = if include_active_names {
+        snapshot
             .definitions()
             .into_iter()
             .map(|spec| spec.name)
-            .collect(),
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    PromptToolSurface {
+        active_names,
         hidden_deferred_names: snapshot.hidden_deferred_names(),
         callable_names: snapshot.callable_tool_names(),
         can_background_bash: bridge.can_background_bash(),
@@ -780,7 +788,7 @@ pub(crate) fn compile_prompt_with_prepared_bridge(
     let environment = ResolvedPromptEnvironment::collect(cwd, remote_workspace);
     let mut compiler =
         PromptCompiler::new(profile, environment.input(now, &env_shell, is_git_repo))
-            .with_tool_surface(prompt_tool_surface(bridge))
+            .with_tool_surface(prompt_tool_surface(bridge, false))
             .with_capabilities(caps);
     if let Some(text) = effective_agents_text {
         compiler = compiler.with_agents_text(text);

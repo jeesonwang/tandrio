@@ -32,8 +32,13 @@ impl ConfigDocument {
     pub(crate) fn values(&self) -> Result<&toml::Table, ConfigError> {
         self.values
             .get_or_init(|| {
-                toml_edit::de::from_document(self.source.clone())
-                    .map_err(|_| ConfigError::InvalidToml)
+                // Preserve the legacy catalog's root classification before requiring a table.
+                let root: toml::Value = toml_edit::de::from_document(self.source.clone())
+                    .map_err(|_| ConfigError::InvalidToml)?;
+                match root {
+                    toml::Value::Table(table) => Ok(table),
+                    _ => Err(ConfigError::InvalidToml),
+                }
             })
             .as_ref()
             .map_err(Clone::clone)
