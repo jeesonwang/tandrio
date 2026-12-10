@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::client_prompt::ClientSubmission;
 use super::commands::{
-    merge_pending_transition, FollowUpRoute, HostSubagentSkillMeta, PendingTurnTransition,
-    RestoredQueueItem, SteerLease, SteerPayload, SteerResolveReason, TurnKey,
+    merge_pending_transition, FollowUpRoute, HostSubagentSkillMeta, MentionSource,
+    PendingTurnTransition, RestoredQueueItem, SteerLease, SteerPayload, SteerResolveReason,
+    TurnKey,
 };
 use super::compact::{
     compact_chat, format_unconfirmed, CompactFailKind, CompactOutcome, SessionOperationGuard,
@@ -956,7 +957,11 @@ impl SessionActor {
         let (respond_to, _unused) = oneshot::channel();
         let queued = QueuedPrompt {
             prompt_id,
-            request: TurnRequest::Prompt { text, image_spans },
+            request: TurnRequest::Prompt {
+                text,
+                image_spans,
+                mention_source: MentionSource::Disabled,
+            },
             respond_to,
             inject_target: None,
             lease_id: None,
@@ -1102,6 +1107,7 @@ impl SessionActor {
                     args,
                     original_input,
                     image_spans,
+                    scan_mentions: false,
                 },
                 respond_to,
                 inject_target: None,
@@ -1166,6 +1172,7 @@ impl SessionActor {
             args,
             original_input,
             image_spans,
+            scan_mentions: false,
         };
         let queue_prepared =
             match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
@@ -1301,7 +1308,16 @@ impl SessionActor {
                 .admit_steer_target(&expected_target)
                 .then_some(expected_target),
         };
-        let request = TurnRequest::Prompt { text, image_spans };
+        let mention_source = if client_submission.is_some() {
+            MentionSource::Disabled
+        } else {
+            MentionSource::Prompt
+        };
+        let request = TurnRequest::Prompt {
+            text,
+            image_spans,
+            mention_source,
+        };
         if client_submission.is_some() {
             let mut queued = QueuedPrompt {
                 prompt_id,
@@ -1467,6 +1483,7 @@ impl SessionActor {
             args,
             original_input,
             image_spans,
+            ..
         } = request
         else {
             let rejection = client_submission.map_or(
@@ -1541,7 +1558,10 @@ impl SessionActor {
             });
             return;
         }
-        let TurnRequest::Prompt { text, image_spans } = &queued.request else {
+        let TurnRequest::Prompt {
+            text, image_spans, ..
+        } = &queued.request
+        else {
             if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
                 self.local_hold = None;
             }
@@ -1883,6 +1903,11 @@ impl SessionActor {
                         - std::mem::size_of::<QueuedPromptView>()
                         - preview_line(queue_request_parts(&row.request).0, 80).len()
                         + std::mem::size_of::<SteerPayload>()
+                        + if row.request.scans_prompt_mentions() {
+                            0
+                        } else {
+                            row.request.mention_input_bytes()
+                        }
                 })
                 .sum::<usize>();
         let budget = self.turn_ctx.events.queue_budget();
@@ -1988,11 +2013,18 @@ impl SessionActor {
                 && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str())
             {
                 row.lease_id = Some(lease_id);
+                let scan_prompt_mentions = row.request.scans_prompt_mentions();
                 items.push(SteerPayload {
                     prompt_id: row.prompt_id.clone(),
                     text: queued_text(row),
                     image_spans: queued_image_spans(row),
                     skill: row.skill.clone(),
+                    scan_prompt_mentions,
+                    skill_mentions: if scan_prompt_mentions {
+                        None
+                    } else {
+                        row.request.mention_input()
+                    },
                 });
             }
         }
@@ -4022,7 +4054,11 @@ impl SessionActor {
             self.publish_queue_state();
             return;
         }
-        let candidate = TurnRequest::Prompt { text, image_spans };
+        let candidate = TurnRequest::Prompt {
+            text,
+            image_spans,
+            mention_source: MentionSource::Prompt,
+        };
         let prepared =
             match self.prepare_queue_change(Some((&prompt_id, &candidate, false, false)), false) {
                 Ok(prepared) => prepared,
@@ -4030,7 +4066,10 @@ impl SessionActor {
                     return;
                 }
             };
-        let TurnRequest::Prompt { text, image_spans } = candidate else {
+        let TurnRequest::Prompt {
+            text, image_spans, ..
+        } = candidate
+        else {
             unreachable!()
         };
         self.commit_queue_change(prepared);
@@ -4053,7 +4092,14 @@ impl SessionActor {
             TurnRequest::Prompt {
                 text: existing,
                 image_spans: spans,
+                mention_source,
             } => {
+                if let (MentionSource::Skill { argument_start }, Some(skill)) =
+                    (mention_source, &row.skill)
+                {
+                    *argument_start =
+                        text.len() - super::mentions::skill_arguments(&skill.name, &text).len();
+                }
                 *existing = text;
                 *spans = image_spans;
             }
@@ -4062,6 +4108,7 @@ impl SessionActor {
                 args,
                 original_input,
                 image_spans: spans,
+                ..
             } => {
                 let command_text = strip_image_spans(&text, &image_spans);
                 *args = edited_skill_args(name, &command_text);
@@ -5058,9 +5105,20 @@ impl SessionActor {
         } else {
             (FollowUpRoute::Queue, allow_start_if_idle)
         };
+        let mention_source =
+            skill
+                .as_ref()
+                .map_or(MentionSource::Prompt, |skill| MentionSource::Skill {
+                    argument_start: text.len()
+                        - super::mentions::skill_arguments(&skill.name, &text).len(),
+                });
         self.admit_subagent_prompt_inner(
             prompt_id,
-            TurnRequest::Prompt { text, image_spans },
+            TurnRequest::Prompt {
+                text,
+                image_spans,
+                mention_source,
+            },
             route,
             accept,
             respond_to,
@@ -5188,7 +5246,10 @@ impl SessionActor {
                 let previous_items = self.turn_ctx.chat.items().await?.try_to_mutable()?;
                 let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
                 let index = self.turn_ctx.chat.reserve_prompt_index().await?;
-                let TurnRequest::Prompt { text, image_spans } = &request else {
+                let TurnRequest::Prompt {
+                    text, image_spans, ..
+                } = &request
+                else {
                     unreachable!()
                 };
                 let original_input = opts
@@ -7706,7 +7767,7 @@ impl SessionActor {
                     }) => {
                         self.admit_subagent_prompt(
                             prompt_id,
-                            TurnRequest::Prompt { text, image_spans },
+                            TurnRequest::Prompt { text, image_spans, mention_source: MentionSource::Prompt },
                             route,
                             accept,
                             respond_to,
@@ -7844,6 +7905,7 @@ impl SessionActor {
                                 args,
                                 original_input,
                                 image_spans,
+                                scan_mentions: true,
                             },
                             respond_to,
                             false,
@@ -8192,7 +8254,7 @@ impl SessionActor {
                     }) => {
                         self.admit_subagent_prompt(
                             prompt_id,
-                            TurnRequest::Prompt { text, image_spans },
+                            TurnRequest::Prompt { text, image_spans, mention_source: MentionSource::Prompt },
                             route,
                             accept,
                             respond_to,
@@ -8331,6 +8393,7 @@ impl SessionActor {
                                 args,
                                 original_input,
                                 image_spans,
+                                scan_mentions: true,
                             },
                             respond_to,
                             false,
@@ -8755,6 +8818,7 @@ impl SessionActor {
                         args,
                         original_input,
                         image_spans,
+                        scan_mentions: true,
                     };
                     self.accept_skill_prompt(prompt_id, request, respond_to, true)
                         .await;
@@ -9204,7 +9268,11 @@ impl SessionActor {
                 }) => {
                     self.admit_subagent_prompt(
                         prompt_id,
-                        TurnRequest::Prompt { text, image_spans },
+                        TurnRequest::Prompt {
+                            text,
+                            image_spans,
+                            mention_source: MentionSource::Prompt,
+                        },
                         route,
                         accept,
                         respond_to,
@@ -9569,9 +9637,9 @@ fn queued_image_spans(prompt: &QueuedPrompt) -> Vec<ImageSpan> {
 
 fn turn_request_spans_ok(request: &TurnRequest) -> bool {
     match request {
-        TurnRequest::Prompt { text, image_spans } => {
-            protocol::validate_image_spans(text, image_spans).is_ok()
-        }
+        TurnRequest::Prompt {
+            text, image_spans, ..
+        } => protocol::validate_image_spans(text, image_spans).is_ok(),
         TurnRequest::Skill {
             original_input,
             image_spans,
@@ -9629,24 +9697,7 @@ fn collapse_meeting_whitespace(text: &mut String, at: usize) {
 }
 
 fn edited_skill_args(name: &str, input: &str) -> String {
-    let trimmed = input.trim_start();
-    let Some(without_slash) = trimmed.strip_prefix('/') else {
-        return input.to_string();
-    };
-    let (command, rest) = without_slash
-        .split_once(char::is_whitespace)
-        .unwrap_or((without_slash, ""));
-    let (invoked_name, args) = if command == "skills" {
-        let rest = rest.trim_start();
-        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
-    } else {
-        (command, rest)
-    };
-    if skills::normalize_skill_name(invoked_name) == skills::normalize_skill_name(name) {
-        args.trim_start().to_string()
-    } else {
-        input.to_string()
-    }
+    super::mentions::skill_arguments(name, input).to_owned()
 }
 
 fn deferred_queue_id(id: &str) -> String {
@@ -9658,7 +9709,9 @@ fn deferred_queue_id(id: &str) -> String {
 
 fn queue_request_parts(request: &TurnRequest) -> (&str, &[ImageSpan]) {
     match request {
-        TurnRequest::Prompt { text, image_spans } => (text, image_spans),
+        TurnRequest::Prompt {
+            text, image_spans, ..
+        } => (text, image_spans),
         TurnRequest::Skill {
             original_input,
             image_spans,
@@ -9848,6 +9901,7 @@ mod tests {
                 request: TurnRequest::Prompt {
                     text: long.clone(),
                     image_spans: Vec::new(),
+                    mention_source: MentionSource::Prompt,
                 },
                 respond_to: b_tx,
                 inject_target: None,
@@ -9868,6 +9922,7 @@ mod tests {
                     args: "src".into(),
                     original_input: "/skill review src".into(),
                     image_spans: Vec::new(),
+                    scan_mentions: true,
                 },
                 respond_to: c_tx,
                 inject_target: None,
@@ -11571,6 +11626,7 @@ mod tests {
                 request: super::TurnRequest::Prompt {
                     text: "hello".into(),
                     image_spans: Vec::new(),
+                    mention_source: MentionSource::Prompt,
                 },
                 persisted_prompt_index: Some(1),
             },
@@ -11654,6 +11710,7 @@ mod tests {
                 super::TurnRequest::Prompt {
                     text: "new user prompt".into(),
                     image_spans: Vec::new(),
+                    mention_source: MentionSource::Prompt,
                 },
                 super::FollowUpRoute::Queue,
                 acc_tx,
@@ -11727,6 +11784,7 @@ mod tests {
                 super::TurnRequest::Prompt {
                     text: "must not persist".into(),
                     image_spans: Vec::new(),
+                    mention_source: MentionSource::Prompt,
                 },
                 super::FollowUpRoute::Queue,
                 acc_tx,
@@ -11865,6 +11923,7 @@ mod tests {
             request: TurnRequest::Prompt {
                 text: "queued".into(),
                 image_spans: Vec::new(),
+                mention_source: MentionSource::Prompt,
             },
             respond_to: q_tx,
             inject_target: None,
@@ -12168,6 +12227,7 @@ mod tests {
                     &TurnRequest::Prompt {
                         text: "direct".into(),
                         image_spans: Vec::new(),
+                        mention_source: MentionSource::Prompt,
                     },
                     false,
                     false,
@@ -12188,6 +12248,7 @@ mod tests {
             TurnRequest::Prompt {
                 text: "direct".into(),
                 image_spans: Vec::new(),
+                mention_source: MentionSource::Prompt,
             },
             direct_tx,
             None,

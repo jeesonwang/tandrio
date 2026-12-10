@@ -8,6 +8,7 @@ use protocol::{ConversationItem, ImageRef, ImageSpan, SkillInvocationDisplay, Th
 use sampler::EndpointUpdate;
 use tokio::sync::oneshot;
 
+use super::mentions::{skill_arguments, MentionInput};
 use super::ExtensionServerStatus;
 use crate::subagents::{ChildSessionConfig, ProviderOrigin, SubagentOrigins};
 
@@ -91,12 +92,14 @@ pub enum TurnRequest {
     Prompt {
         text: String,
         image_spans: Vec<ImageSpan>,
+        mention_source: MentionSource,
     },
     Skill {
         name: String,
         args: String,
         original_input: String,
         image_spans: Vec<ImageSpan>,
+        scan_mentions: bool,
     },
     BackgroundWake,
     AgentWake {
@@ -104,6 +107,67 @@ pub enum TurnRequest {
         origin_message_id: Option<String>,
         execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
     },
+}
+
+/// The user-authored text available for attachment scanning at dispatch.
+pub enum MentionSource {
+    Disabled,
+    Prompt,
+    Skill { argument_start: usize },
+}
+
+impl TurnRequest {
+    pub(super) fn scans_prompt_mentions(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt {
+                mention_source: MentionSource::Prompt,
+                ..
+            }
+        )
+    }
+
+    fn mention_parts(&self) -> Option<(&str, usize, &[ImageSpan])> {
+        let (text, args, spans) = match self {
+            Self::Prompt {
+                text,
+                image_spans,
+                mention_source: MentionSource::Prompt,
+            } => (text, text.as_str(), image_spans),
+            Self::Prompt {
+                text,
+                image_spans,
+                mention_source: MentionSource::Skill { argument_start },
+            } => (text, text.get(*argument_start..)?, image_spans),
+            Self::Skill {
+                name,
+                original_input,
+                image_spans,
+                scan_mentions: true,
+                ..
+            } => (
+                original_input,
+                skill_arguments(name, original_input),
+                image_spans,
+            ),
+            _ => return None,
+        };
+        args.contains('@')
+            .then_some((args, text.len() - args.len(), spans))
+    }
+
+    pub(super) fn mention_input(&self) -> Option<MentionInput> {
+        let (text, offset, spans) = self.mention_parts()?;
+        Some(MentionInput::from_fragment(text, offset, spans))
+    }
+
+    pub(super) fn mention_input_bytes(&self) -> usize {
+        self.mention_parts().map_or(0, |(text, offset, spans)| {
+            text.len()
+                + spans.iter().filter(|span| span.end >= offset).count()
+                    * std::mem::size_of::<std::ops::Range<usize>>()
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +196,8 @@ pub struct SteerPayload {
     pub text: String,
     pub image_spans: Vec<ImageSpan>,
     pub skill: Option<HostSubagentSkillMeta>,
+    pub(crate) scan_prompt_mentions: bool,
+    pub(crate) skill_mentions: Option<MentionInput>,
 }
 
 pub struct SteerLease {

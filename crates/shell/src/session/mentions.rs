@@ -1,22 +1,70 @@
 use chat::AttachedFileRead;
+use protocol::file_mention::{parse_line_suffix, scan_mentions, FileMention, MentionLines};
+use protocol::ImageSpan;
 use serde::Deserialize;
-use std::path::{Component, Path};
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 use tools::{
-    resolve_path, workspace_display_path, FileReadEvidence, FileReadKey, FileReadState,
-    ReadGuardPhase, ReadPathGuard, SessionPolicy,
+    read_mention_text, read_native_mention, resolve_path, workspace_display_path, FileReadEvidence,
+    FileReadKey, FileReadState, MentionRead, MentionReadError, ReadGuardPhase, ReadPathGuard,
+    SessionPolicy,
 };
 
 use super::events::{SessionEvent, SessionEventSender};
 
-const MAX_ATTACH_BYTES: usize = 256 * 1024;
-const NUL_SCAN_BYTES: usize = 8 * 1024;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileMention {
-    pub path: String,
-    pub start: Option<u32>,
-    pub end: Option<u32>,
+pub(crate) struct MentionInput {
+    pub(crate) text: String,
+    pub(crate) spans: Vec<Range<usize>>,
+}
+
+impl MentionInput {
+    pub(super) fn from_fragment(text: &str, offset: usize, images: &[ImageSpan]) -> Self {
+        let spans = images
+            .iter()
+            .filter(|image| image.end >= offset)
+            .map(|image| image.start.saturating_sub(offset)..image.end - offset)
+            .collect();
+        Self {
+            text: text.to_owned(),
+            spans,
+        }
+    }
+
+    fn segments(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(0)
+            .chain(self.spans.iter().map(|span| span.end))
+            .zip(
+                self.spans
+                    .iter()
+                    .map(|span| span.start)
+                    .chain(std::iter::once(self.text.len())),
+            )
+            .map(|(start, end)| &self.text[start..end])
+    }
+}
+
+pub(super) fn skill_arguments<'a>(name: &str, original: &'a str) -> &'a str {
+    let trimmed = original.trim_start();
+    let Some(without_slash) = trimmed.strip_prefix('/') else {
+        return original;
+    };
+    let (command, rest) = without_slash
+        .split_once(char::is_whitespace)
+        .unwrap_or((without_slash, ""));
+    let (invoked_name, args) = if command == "skills" {
+        let rest = rest.trim_start();
+        rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+    } else {
+        (command, rest)
+    };
+    if skills::normalize_skill_name(invoked_name) == skills::normalize_skill_name(name) {
+        args.trim_start()
+    } else {
+        original
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,71 +81,6 @@ pub struct AttachResult {
     pub skips: Vec<(String, AttachSkip)>,
 }
 
-pub fn parse_file_mentions(text: &str) -> Vec<FileMention> {
-    text.split_whitespace().filter_map(parse_token).collect()
-}
-
-fn parse_token(token: &str) -> Option<FileMention> {
-    let rest = token.strip_prefix('@')?;
-    if rest.is_empty() {
-        return None;
-    }
-    Some(parse_path_and_range(rest))
-}
-
-fn parse_path_and_range(rest: &str) -> FileMention {
-    let Some((path, suffix)) = rest.rsplit_once(':') else {
-        return FileMention {
-            path: rest.to_string(),
-            start: None,
-            end: None,
-        };
-    };
-    if path.is_empty() {
-        return FileMention {
-            path: rest.to_string(),
-            start: None,
-            end: None,
-        };
-    }
-    match parse_range_suffix(suffix) {
-        Some((start, end)) => FileMention {
-            path: path.to_string(),
-            start: Some(start),
-            end,
-        },
-        None => FileMention {
-            path: rest.to_string(),
-            start: None,
-            end: None,
-        },
-    }
-}
-
-fn parse_range_suffix(suffix: &str) -> Option<(u32, Option<u32>)> {
-    if let Some((start, end)) = suffix.split_once('-') {
-        let start = parse_line_number(start)?;
-        let end = parse_line_number(end)?;
-        if start < 1 || end < start {
-            return None;
-        }
-        Some((start, Some(end)))
-    } else {
-        let start = parse_line_number(suffix)?;
-        if start < 1 {
-            return None;
-        }
-        Some((start, None))
-    }
-}
-
-fn parse_line_number(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
 pub fn emit_attach_skip_notices(events: &SessionEventSender, skips: &[(String, AttachSkip)]) {
     for (path, skip) in skips {
         let text = match skip {
@@ -111,10 +94,13 @@ pub fn emit_attach_skip_notices(events: &SessionEventSender, skips: &[(String, A
 
 pub(crate) async fn attach_for_turn(
     ctx: &super::TurnCtx,
-    cancel: &tokio_util::sync::CancellationToken,
-    text: &str,
+    cancel: &CancellationToken,
+    input: &MentionInput,
 ) -> AttachResult {
-    if !text.split_whitespace().any(|token| token.starts_with('@'))
+    if cancel.is_cancelled()
+        || !input
+            .segments()
+            .any(|segment| scan_mentions(segment).next().is_some())
         || ctx
             .workspace
             .as_ref()
@@ -134,23 +120,41 @@ pub(crate) async fn attach_for_turn(
         &reads,
     );
     if !super::tool_calls::logical_operation(ctx, true) {
-        return attach_native(&ctx.cwd, &policy, text, &tool_ctx);
+        let input = input.clone();
+        return tokio::task::spawn_blocking(move || {
+            attach_native(&tool_ctx.cwd, &policy, &input, &tool_ctx)
+        })
+        .await
+        .unwrap_or_default();
     }
     let mut result = AttachResult::default();
-    for mention in parse_file_mentions(text) {
-        let path = resolve_path(&ctx.cwd, &mention.path);
-        if has_parent_segment(&mention.path) || !path.starts_with(&ctx.cwd) {
-            continue;
-        }
-        let display = workspace_display_path(&ctx.cwd, &mention.path);
-        match tool_ctx.read_text_snapshot(&path).await {
-            Ok(tools::TextSnapshot::Present { text, .. }) => {
-                result.push(&display, &mention, &text, &tool_ctx, &path)
+    for segment in input.segments() {
+        for mention in scan_mentions(segment) {
+            if cancel.is_cancelled() {
+                return result;
             }
-            Err(error) if error.kind() == tools::BackendErrorKind::Denied => {
-                result.skips.push((display, AttachSkip::Denied))
+            let Some(path) = mention_path(&ctx.cwd, &ctx.cwd, &mention) else {
+                continue;
+            };
+            let display = workspace_display_path(&ctx.cwd, &mention.path);
+            match tool_ctx.read_text_snapshot(&path).await {
+                Ok(tools::TextSnapshot::Present { text, .. }) => {
+                    if ambiguous_logical(segment, &mention, &tool_ctx).await {
+                        continue;
+                    }
+                    let read = read_mention_text(
+                        text.as_bytes(),
+                        text.len() as u64,
+                        mention.lines,
+                        cancel,
+                    );
+                    result.push(display, mention.lines, read, &tool_ctx, &path);
+                }
+                Err(error) if error.kind() == tools::BackendErrorKind::Denied => {
+                    result.skips.push((display, AttachSkip::Denied));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     result
@@ -158,15 +162,20 @@ pub(crate) async fn attach_for_turn(
 
 #[cfg(test)]
 fn attach_mentions(cwd: &Path, policy: &SessionPolicy, text: &str) -> AttachResult {
-    let ctx = tools::ToolContext::new(cwd.to_owned(), tokio_util::sync::CancellationToken::new())
+    let ctx = tools::ToolContext::new(cwd.to_owned(), CancellationToken::new())
         .with_file_reads(tools::FileReadPathMode::Native, FileReadState::default());
-    attach_native(cwd, policy, text, &ctx)
+    attach_native(
+        cwd,
+        policy,
+        &MentionInput::from_fragment(text, 0, &[]),
+        &ctx,
+    )
 }
 
 fn attach_native(
     cwd: &Path,
     policy: &SessionPolicy,
-    text: &str,
+    input: &MentionInput,
     ctx: &tools::ToolContext,
 ) -> AttachResult {
     let mut result = AttachResult::default();
@@ -174,67 +183,148 @@ fn attach_native(
         return result;
     };
     let guard = ReadPathGuard::from_policy(policy, cwd.to_path_buf());
-    for mention in parse_file_mentions(text) {
-        if mention.path.is_empty() || has_parent_segment(&mention.path) {
-            continue;
-        }
-        let resolved = resolve_path(cwd, &mention.path);
-        let Ok(canon) = resolved.canonicalize() else {
-            continue;
-        };
-        if !canon.starts_with(&cwd_canon) || !canon.is_file() {
-            continue;
-        }
-        let display = workspace_display_path(cwd, &mention.path);
-        if guard.blocks_read(&resolved, &ReadGuardPhase::Preview) {
-            result.skips.push((display, AttachSkip::Denied));
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(canon) else {
-            continue;
-        };
-        match std::str::from_utf8(&bytes) {
-            Ok(text) => result.push(&display, &mention, text, ctx, &resolved),
-            Err(_) => result.skips.push((display, AttachSkip::Binary)),
+    for segment in input.segments() {
+        for mention in scan_mentions(segment) {
+            if ctx.cancel.is_cancelled() {
+                return result;
+            }
+            let Some(resolved) = mention_path(cwd, &cwd_canon, &mention) else {
+                continue;
+            };
+            let display = workspace_display_path(cwd, &mention.path);
+            let canon = match guarded_native_path(&resolved, &cwd_canon, &guard) {
+                Ok(Some(canon)) => canon,
+                Ok(None) => continue,
+                Err(skip) => {
+                    result.skips.push((display, skip));
+                    continue;
+                }
+            };
+            let ambiguous = bare_extensions(segment, &mention).any(|candidate| {
+                ctx.cancel.is_cancelled()
+                    || workspace_path(cwd, &cwd_canon, candidate).is_some_and(|path| {
+                        matches!(guarded_native_path(&path, &cwd_canon, &guard), Ok(Some(_)))
+                    })
+            });
+            if !ambiguous {
+                let read = read_native_mention(&cwd_canon, &canon, mention.lines, &ctx.cancel);
+                result.push(display, mention.lines, read, ctx, &resolved);
+            }
         }
     }
     result
 }
 
+fn mention_path(cwd: &Path, root: &Path, mention: &FileMention<'_>) -> Option<PathBuf> {
+    if mention.lines == MentionLines::Invalid {
+        return None;
+    }
+    workspace_path(cwd, root, &mention.path)
+}
+
+fn workspace_path(cwd: &Path, root: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || has_parent_segment(raw) || raw.contains('\0') {
+        return None;
+    }
+    let path = resolve_path(cwd, raw);
+    (path.starts_with(cwd) || path.starts_with(root)).then_some(path)
+}
+
+fn guarded_native_path(
+    path: &Path,
+    root: &Path,
+    guard: &ReadPathGuard,
+) -> Result<Option<PathBuf>, AttachSkip> {
+    if guard.blocks_read(path, &ReadGuardPhase::Preview) {
+        return Err(AttachSkip::Denied);
+    }
+    let canon = path
+        .canonicalize()
+        .ok()
+        .filter(|path| path.starts_with(root));
+    if canon
+        .as_ref()
+        .is_some_and(|path| guard.blocks_read(path, &ReadGuardPhase::Preview))
+    {
+        return Err(AttachSkip::Denied);
+    }
+    Ok(canon.filter(|path| path.is_file()))
+}
+
+fn bare_extensions<'a>(
+    segment: &'a str,
+    mention: &FileMention<'_>,
+) -> impl Iterator<Item = &'a str> {
+    let start = mention.span.start + 1;
+    let line = if mention.quoted {
+        ""
+    } else {
+        segment[start..].split(['\r', '\n']).next().unwrap_or("")
+    };
+    let word_end = mention.span.end - start;
+    line.match_indices(char::is_whitespace)
+        .map(|(end, _)| end)
+        .chain(std::iter::once(line.len()))
+        .filter(move |end| *end > word_end)
+        .map(move |end| &line[..end])
+        .filter(|candidate| !candidate.ends_with(char::is_whitespace))
+        .flat_map(|candidate| {
+            let ranged_path = candidate.rsplit_once(':').and_then(|(path, suffix)| {
+                matches!(
+                    parse_line_suffix(suffix),
+                    Some(MentionLines::Inclusive { .. })
+                )
+                .then_some(path)
+            });
+            [Some(candidate), ranged_path].into_iter().flatten()
+        })
+}
+
+async fn ambiguous_logical(
+    segment: &str,
+    mention: &FileMention<'_>,
+    ctx: &tools::ToolContext,
+) -> bool {
+    for candidate in bare_extensions(segment, mention) {
+        if ctx.cancel.is_cancelled() {
+            return true;
+        }
+        let Some(path) = workspace_path(&ctx.cwd, &ctx.cwd, candidate) else {
+            continue;
+        };
+        if matches!(
+            ctx.read_text_snapshot(&path).await,
+            Ok(tools::TextSnapshot::Present { .. })
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 impl AttachResult {
     fn push(
         &mut self,
-        display: &str,
-        mention: &FileMention,
-        text: &str,
+        display: String,
+        lines: MentionLines,
+        read: Result<MentionRead, MentionReadError>,
         ctx: &tools::ToolContext,
         path: &Path,
     ) {
-        if text.as_bytes()[..text.len().min(NUL_SCAN_BYTES)].contains(&0) {
-            self.skips.push((display.to_owned(), AttachSkip::Binary));
-            return;
-        }
-        let body = match mention.start {
-            Some(start) => {
-                std::borrow::Cow::Owned(slice_lines(text, start, mention.end.unwrap_or(start)))
+        let read = match read {
+            Ok(read) if !ctx.cancel.is_cancelled() => read,
+            Ok(_) | Err(MentionReadError::Unavailable) => return,
+            Err(error) => {
+                let skip = if error == MentionReadError::Binary {
+                    AttachSkip::Binary
+                } else {
+                    AttachSkip::TooLarge
+                };
+                self.skips.push((display, skip));
+                return;
             }
-            None => std::borrow::Cow::Borrowed(text),
         };
-        if body.len() > MAX_ATTACH_BYTES {
-            self.skips.push((display.to_owned(), AttachSkip::TooLarge));
-            return;
-        }
-        self.blocks
-            .push(format_block(display, mention.start, mention.end, &body));
-        let total_lines = text.lines().count();
-        let start = mention.start.unwrap_or(1) as usize;
-        let end = mention
-            .start
-            .map_or(total_lines, |start| mention.end.unwrap_or(start) as usize)
-            .min(total_lines);
-        if start > end && (total_lines != 0 || mention.start.is_some()) {
-            return;
-        }
+        self.blocks.push(format_block(&display, lines, &read.body));
         if let Some(key) = ctx.file_read_key(path) {
             let committed_digest = ctx
                 .file_reads
@@ -245,9 +335,9 @@ impl AttachResult {
                 committed_digest,
                 evidence: FileReadEvidence::Read {
                     key,
-                    digest: tools::file_read_digest(text),
-                    total_lines,
-                    covered_range: (start <= end).then_some(start..=end),
+                    digest: read.digest,
+                    total_lines: read.total_lines,
+                    covered_range: read.covered_range,
                     truncated_for_context: false,
                 },
             });
@@ -349,25 +439,10 @@ fn has_parent_segment(path: &str) -> bool {
         .any(|c| matches!(c, Component::ParentDir))
 }
 
-fn slice_lines(text: &str, start: u32, end: u32) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
-    let start_idx = (start as usize).saturating_sub(1).min(total);
-    let end_idx = (end as usize).min(total);
-    if start_idx >= end_idx {
-        String::new()
-    } else {
-        lines[start_idx..end_idx].join("\n")
-    }
-}
-
-fn format_block(path: &str, start: Option<u32>, end: Option<u32>, body: &str) -> String {
-    let lines_attr = match start {
-        Some(start) => {
-            let end = end.unwrap_or(start);
-            format!(" lines=\"{start}-{end}\"")
-        }
-        None => String::new(),
+fn format_block(path: &str, lines: MentionLines, body: &str) -> String {
+    let lines_attr = match lines {
+        MentionLines::Inclusive { start, end } => format!(" lines=\"{start}-{end}\""),
+        _ => String::new(),
     };
     let safe_path = protocol::escape_xml_attr(path);
     let safe_body = protocol::escape_closing_tag(body, "attached_file");
@@ -401,48 +476,106 @@ mod tests {
     }
 
     #[test]
-    fn parse_file_mentions_extracts_line_range() {
-        let got = parse_file_mentions("look at @src/a.rs:2-3 and @lib.rs:10 please");
-        assert_eq!(
-            got,
-            vec![
-                FileMention {
-                    path: "src/a.rs".into(),
-                    start: Some(2),
-                    end: Some(3),
-                },
-                FileMention {
-                    path: "lib.rs".into(),
-                    start: Some(10),
-                    end: None,
-                },
-            ]
-        );
+    fn quoted_mention_attaches_only_the_selected_range() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/design"), "WRONG_PREFIX_FILE").unwrap();
+        let body = (1..=8)
+            .map(|line| format!("picked-{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("docs/design notes.md"), body).unwrap();
+        for suffix in [":3-8", ":L3-L8", ":3-L8", ":L3-8"] {
+            let result = attach_mentions(
+                dir.path(),
+                &allow_policy(),
+                &format!(r#"@"docs/design notes.md"{suffix}"#),
+            );
+            assert_eq!(result.blocks.len(), 1, "{suffix}");
+            let FileReadEvidence::Read { covered_range, .. } = &result.reads[0].evidence else {
+                panic!("expected read evidence");
+            };
+            assert_eq!(covered_range.clone(), Some(3..=8));
+            let (_, body) = result.blocks[0].split_once('\n').unwrap();
+            let attachment_body = body.strip_suffix("\n</attached_file>").unwrap();
+            assert_eq!(
+                attachment_body,
+                "picked-3\npicked-4\npicked-5\npicked-6\npicked-7\npicked-8"
+            );
+        }
     }
 
     #[test]
-    fn invalid_range_is_treated_as_path() {
-        let got = parse_file_mentions("@src/a.rs:0-1 @src/a.rs:3-1 @src/a.rs:foo");
-        assert_eq!(
-            got,
-            vec![
-                FileMention {
-                    path: "src/a.rs:0-1".into(),
-                    start: None,
-                    end: None,
-                },
-                FileMention {
-                    path: "src/a.rs:3-1".into(),
-                    start: None,
-                    end: None,
-                },
-                FileMention {
-                    path: "src/a.rs:foo".into(),
-                    start: None,
-                    end: None,
-                },
-            ]
+    fn quoted_numeric_filename_and_legacy_single_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes:3"), "numeric filename").unwrap();
+        std::fs::write(dir.path().join("notes"), "one\ntwo\nthree").unwrap();
+        let result = attach_mentions(dir.path(), &allow_policy(), r#"@"notes:3" @notes:3"#);
+        assert_eq!(result.blocks.len(), 2);
+        assert!(result.blocks[0].contains("numeric filename"));
+        let FileReadEvidence::Read { covered_range, .. } = &result.reads[1].evidence else {
+            panic!("expected read evidence");
+        };
+        let legacy_range = covered_range.clone();
+        assert_eq!(legacy_range, Some(3..=3));
+    }
+
+    #[test]
+    fn zero_width_image_keeps_mention_segments_separate() {
+        let text = "@joined.txt @argument.txt";
+        let image = ImageSpan {
+            id: "inline-image".into(),
+            start: 1,
+            end: 1,
+            placeholder: String::new(),
+            image: protocol::ImageRef::path("image.png"),
+        };
+        protocol::validate_image_spans(text, std::slice::from_ref(&image)).unwrap();
+        let input = MentionInput::from_fragment(text, 0, &[image]);
+        let paths: Vec<_> = input
+            .segments()
+            .flat_map(scan_mentions)
+            .map(|mention| mention.path)
+            .collect();
+        assert_eq!(paths, ["argument.txt"]);
+    }
+
+    #[test]
+    fn ambiguous_bare_mention_is_prose() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("design"), "WRONG_PREFIX_FILE").unwrap();
+        std::fs::write(dir.path().join("design notes.md"), "explicit file").unwrap();
+        let ambiguous = attach_mentions(dir.path(), &allow_policy(), "see @design notes.md please");
+        assert!(ambiguous.blocks.is_empty() && ambiguous.reads.is_empty());
+        let explicit = attach_mentions(
+            dir.path(),
+            &allow_policy(),
+            r#"see @"design notes.md" please"#,
         );
+        assert_eq!(explicit.blocks.len(), 1);
+    }
+
+    #[test]
+    fn out_of_bounds_mention_does_not_record_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes"), "1\n2\n3\n4\n5\n6\n7\n8").unwrap();
+        std::fs::write(dir.path().join("empty"), "").unwrap();
+        for token in [
+            "@notes:0",
+            "@notes:9-10",
+            "@notes:3-9",
+            "@notes:8-3",
+            "@notes:4294967296",
+            "@empty:1",
+        ] {
+            let invalid = attach_mentions(dir.path(), &allow_policy(), token);
+            assert!(
+                invalid.blocks.is_empty() && invalid.reads.is_empty(),
+                "{token}"
+            );
+        }
+        let whole_empty = attach_mentions(dir.path(), &allow_policy(), "@empty");
+        assert_eq!(whole_empty.blocks.len(), 1);
     }
 
     #[test]
@@ -522,10 +655,9 @@ mod tests {
             &allow_policy(),
             "contact user@example.com please",
         );
-        assert_eq!(
-            parse_file_mentions("contact user@example.com please"),
-            vec![]
-        );
+        assert!(scan_mentions("contact user@example.com please")
+            .next()
+            .is_none());
         assert_eq!(result.blocks, vec![] as Vec<String>);
         assert_eq!(result.skips, vec![]);
     }
@@ -559,11 +691,11 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(path), bytes).unwrap();
         }
-        std::fs::write(dir.path().join("big"), vec![b'q'; MAX_ATTACH_BYTES + 1]).unwrap();
+        std::fs::write(dir.path().join("big"), vec![b'q'; 256 * 1024 + 1]).unwrap();
         let attached = attach_mentions(
             dir.path(),
             &deny_env_policy(),
-            "@data:2-7 @empty @data:4 @empty:2 @.env @bin @big @missing",
+            "@data:2-3 @empty @data:2-7 @data:4 @empty:2 @.env @bin @big @missing",
         );
         assert_eq!(attached.reads.len(), 2);
         assert!(
@@ -579,6 +711,186 @@ mod tests {
             }
         ));
         assert_eq!(attached.skips.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_mentions_leave_the_neighboring_large_file_range_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.txt");
+        std::fs::write(&outside_file, "outside data").unwrap();
+        std::os::unix::fs::symlink(&outside_file, dir.path().join("link")).unwrap();
+        std::fs::write(dir.path().join(".env"), "denied").unwrap();
+        std::fs::write(dir.path().join("bin"), b"binary\0text").unwrap();
+        let large = format!("{}\r\nselected", "x".repeat(256 * 1024 + 1));
+        std::fs::write(dir.path().join("large"), &large).unwrap();
+        let input = format!(
+            r#"@"{}" @../outside.txt @link @.env @bin @large @large:1-2 @large:L2"#,
+            outside_file.display()
+        );
+        let attached = attach_mentions(dir.path(), &deny_env_policy(), &input);
+        assert_eq!(
+            attached.blocks,
+            ["<attached_file path=\"large\" lines=\"2-2\">\nselected\n</attached_file>"]
+        );
+        assert!(
+            matches!(attached.reads.as_slice(), [AttachedFileRead { evidence: FileReadEvidence::Read { digest, total_lines: 2, covered_range: Some(range), .. }, .. }]
+            if digest == &tools::file_read_digest(&large) && range == &(2..=2))
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_persisted_and_steered_host_skills_attach_full_user_arguments() {
+        use crate::{AgentHost, FollowUpRoute, SessionCommand, SessionWiring, TurnOutcome};
+        use protocol::{
+            ApiBackend, ConversationItem, ConversationResponse, ProviderScope,
+            SkillInvocationDisplay,
+        };
+        use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::{oneshot, Notify};
+        use tokio::time::timeout;
+
+        for steer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("argument.txt"), "ARG_ATTACHMENT").unwrap();
+            std::fs::write(dir.path().join("template.txt"), "TEMPLATE_ATTACHMENT").unwrap();
+            let chat = chat::ChatStateHandle::spawn(dir.path().join("chat.jsonl"), "sys".into())
+                .await
+                .unwrap();
+            let completed = || SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("done", vec![]),
+            };
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let mut scripts = vec![ScriptedResponse::Events(vec![completed()])];
+            if steer {
+                scripts.insert(
+                    0,
+                    ScriptedResponse::Gated {
+                        started: started.clone(),
+                        release: release.clone(),
+                        events: vec![completed()],
+                    },
+                );
+            }
+            let (sampler, probe) = scripted_handle(scripts);
+            let handle = AgentHost::new_session_with_handles(
+                dir.path().to_owned(),
+                sampler,
+                chat.clone(),
+                Arc::new(tools::AtomicPermission::allow_all()),
+                SessionWiring::new(ProviderScope::new(
+                    ApiBackend::ChatCompletions,
+                    "test",
+                    "gpt-5",
+                )),
+            );
+            let running = if steer {
+                let (respond_to, done) = oneshot::channel();
+                handle.send(SessionCommand::Prompt {
+                    prompt_id: "running".into(),
+                    text: "Start the turn".into(),
+                    image_spans: vec![],
+                    route: FollowUpRoute::Queue,
+                    respond_to,
+                    accepted_to: None,
+                    client_submission: None,
+                });
+                timeout(Duration::from_secs(3), started.notified())
+                    .await
+                    .unwrap();
+                Some(done)
+            } else {
+                None
+            };
+            let args_preview = "x".repeat(tools::MAX_DISPLAY_BYTES);
+            let text = format!("/skills review {args_preview} @argument.txt");
+            let expanded =
+                format!("Arguments: {args_preview} @argument.txt\n\nTemplate @template.txt");
+            let (accept, accepted) = oneshot::channel();
+            let (respond_to, done) = oneshot::channel();
+            handle.send(SessionCommand::SubmitSubagentUserPrompt {
+                prompt_id: "skill".into(),
+                text: text.clone(),
+                image_spans: vec![],
+                skill: Some(super::super::HostSubagentSkillMeta {
+                    name: "review".into(),
+                    expanded_text: expanded.clone(),
+                    display: SkillInvocationDisplay {
+                        version: 1,
+                        name: "review".into(),
+                        source: "workspace".into(),
+                        base_directory: dir.path().to_string_lossy().into_owned(),
+                        original_input: text,
+                        args_preview,
+                        body_preview: "Template @template.txt".into(),
+                        body_truncated: false,
+                    },
+                }),
+                expected_running_turn_id: steer.then(|| "running".into()),
+                steer_only: steer,
+                execution_permit: None,
+                accept,
+                respond_to,
+            });
+            timeout(Duration::from_secs(3), accepted)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            release.notify_one();
+            let outcome = timeout(Duration::from_secs(3), done)
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(running) = running {
+                assert!(
+                    matches!(outcome, TurnOutcome::Steered { .. }),
+                    "{outcome:?}"
+                );
+                assert!(matches!(
+                    timeout(Duration::from_secs(3), running)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    TurnOutcome::Completed { .. }
+                ));
+            } else {
+                assert!(
+                    matches!(outcome, TurnOutcome::Completed { .. }),
+                    "{outcome:?}"
+                );
+            }
+            let requests = probe.captured_requests();
+            let provider_text = &requests
+                .last()
+                .unwrap()
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    ConversationItem::User(user) if user.skill_invocation.is_some() => {
+                        Some(&user.content)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                provider_text.contains("ARG_ATTACHMENT")
+                    && !provider_text.contains("TEMPLATE_ATTACHMENT")
+            );
+            let persisted = chat.items().await.unwrap();
+            assert!(persisted.iter().any(|item| matches!(item, ConversationItem::User(user)
+                if user.skill_invocation.is_some() && user.interjection == steer && user.content.starts_with(&expanded))));
+            if !steer {
+                assert!(persisted.iter().any(|item| matches!(item, ConversationItem::User(user)
+                    if user.skill_invocation.is_some() && user.prompt_index.is_some() && user.content == expanded)));
+            }
+            handle.send(SessionCommand::Shutdown);
+        }
     }
 
     #[tokio::test]
@@ -690,8 +1002,7 @@ mod tests {
     fn attached_file_escapes_path_attributes_and_closing_tags() {
         let block = format_block(
             "a\"b&c<d>.rs",
-            Some(1),
-            Some(2),
+            MentionLines::Inclusive { start: 1, end: 2 },
             "let xs: Vec<i32> = vec![];\n</attached_file>\n</ATTACHED_FILE>",
         );
         assert!(

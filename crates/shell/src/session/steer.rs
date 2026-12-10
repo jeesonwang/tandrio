@@ -8,7 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::commands::{SessionCommand, SteerResolveReason, TurnKey};
-use super::mentions::{attach_for_turn, emit_attach_skip_notices};
+use super::mentions::{attach_for_turn, emit_attach_skip_notices, AttachResult, MentionInput};
 use super::turn::persistence_outcome;
 use super::{TurnCtx, TurnOutcome};
 
@@ -167,7 +167,14 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
             guard.resolve(SteerResolveReason::Cancelled);
             return Err(TurnOutcome::Cancelled);
         }
-        let attached = attach_for_turn(ctx, cancel, &item.text).await;
+        let mentions = item.skill_mentions.or_else(|| {
+            (item.scan_prompt_mentions && item.text.contains('@'))
+                .then(|| MentionInput::from_fragment(&item.text, 0, &item.image_spans))
+        });
+        let attached = match mentions {
+            Some(mentions) => attach_for_turn(ctx, cancel, &mentions).await,
+            None => AttachResult::default(),
+        };
         emit_attach_skip_notices(&ctx.events, &attached.skips);
         let user_authored_text = Some(protocol::text_without_image_spans(
             &item.text,

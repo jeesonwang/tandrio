@@ -2,15 +2,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chat::ChatStateHandle;
+use chat::{ChatStateHandle, ClientContentStore};
 use protocol::{
-    ApiBackend, ConversationItem, ConversationResponse, ImageRef, ImageSpan, ProviderScope,
-    UserItem,
+    ApiBackend, ClientMessageMeta, ConversationItem, ConversationResponse, ImageRef, ImageSpan,
+    ProviderScope, UserItem,
 };
-use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
-    AgentHost, FollowUpRoute, QueuedPromptView, RewindReport, SessionCommand, SessionEvent,
-    SessionEventReceiver, SessionHandle, SessionWiring, TurnKey, TurnOutcome,
+    AgentHost, ClientSubmission, FollowUpRoute, QueuedPromptView, RewindReport, SessionCommand,
+    SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring, TurnKey, TurnOutcome,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
@@ -66,10 +66,18 @@ async fn spawn_session(
     cwd: PathBuf,
     scripts: Vec<ScriptedResponse>,
 ) -> (SessionHandle, ChatStateHandle) {
+    let (handle, chat, _) = spawn_captured_session(cwd, scripts).await;
+    (handle, chat)
+}
+
+async fn spawn_captured_session(
+    cwd: PathBuf,
+    scripts: Vec<ScriptedResponse>,
+) -> (SessionHandle, ChatStateHandle, ScriptedProbe) {
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    let (sampler, _) = scripted_handle(scripts);
+    let (sampler, probe) = scripted_handle(scripts);
     let handle = AgentHost::new_session_with_handles(
         cwd,
         sampler,
@@ -77,7 +85,244 @@ async fn spawn_session(
         Arc::new(AtomicPermission::allow_all()),
         test_wiring(),
     );
-    (handle, chat)
+    (handle, chat, probe)
+}
+
+#[tokio::test]
+async fn quoted_mention_attaches_only_the_selected_range() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    std::fs::write(dir.path().join("docs/design"), "WRONG_PREFIX_FILE").unwrap();
+    let body = (1..=8)
+        .map(|line| format!("picked-{line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(dir.path().join("docs/design notes.md"), body).unwrap();
+    let (handle, chat, probe) =
+        spawn_captured_session(dir.path().to_path_buf(), vec![completed_text("done")]).await;
+    let input = r#"Read @"docs/design notes.md":3-8, exactly.
+Read @"docs/design notes.md":3-8 and @docs/design notes.md alongside @"missing file" or @missing.
+Leave @, @ user@example.com, \@docs/design and @"unterminated @docs/design in the text."#;
+    let outcome = send_prompt(&handle, "quoted", input, vec![], FollowUpRoute::Queue);
+    assert!(matches!(
+        outcome_within(outcome, "quoted mention").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    let provider_text = &user_containing(&requests[0].items, input).content;
+    assert!(!provider_text.contains("WRONG_PREFIX_FILE"));
+    assert!(provider_text.contains("picked-3\npicked-4\npicked-5\npicked-6\npicked-7\npicked-8"));
+    assert!(!provider_text.contains("picked-2"));
+    assert_eq!(
+        user_containing(&chat.items().await.unwrap(), input).content,
+        input
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn acp_structured_prompt_does_not_attach_file_mentions() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("private.txt"), "UNEXPECTED_ATTACHMENT").unwrap();
+    let (handle, chat, probe) =
+        spawn_captured_session(dir.path().to_path_buf(), vec![completed_text("done")]).await;
+    let input = r#"Keep @"private.txt" as structured client text."#;
+    let store = ClientContentStore::open(&dir.path().join("session.jsonl")).unwrap();
+    let staged = store
+        .stage(vec![serde_json::json!({"type": "text", "text": input})])
+        .await
+        .unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let meta = ClientMessageMeta {
+        message_id: "structured-message".into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    let (accept, accepted) = oneshot::channel();
+    let (respond_to, done) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "structured".into(),
+        text: input.into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        accepted_to: Some(accept),
+        client_submission: Some(ClientSubmission::new(prepared, meta)),
+        respond_to,
+    });
+    let receipt = timeout(Duration::from_secs(3), accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.message_id, "structured-message");
+    assert!(matches!(
+        outcome_within(done, "structured prompt").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    assert_eq!(user_containing(&requests[0].items, input).content, input);
+    assert_eq!(
+        user_containing(&chat.items().await.unwrap(), input).content,
+        input
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn skill_mentions_only_use_supplied_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    write_mention_skill(dir.path());
+    let (handle, _, probe) =
+        spawn_captured_session(dir.path().to_path_buf(), vec![completed_text("done")]).await;
+    let args = "@argument.txt";
+    let input = format!("/skills review {args}");
+    let outcome = send_skill_args(&handle, "skill", &input, args, vec![]);
+    assert!(matches!(
+        outcome_within(outcome, "skill mention").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    let user = skill_user(&requests[0].items);
+    let provider_text = &user.content;
+    assert!(
+        provider_text.contains("ARG_ATTACHMENT") && !provider_text.contains("TEMPLATE_ATTACHMENT")
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn mention_skill_arguments_survive_persisted_queue_and_steer() {
+    for route in ["immediate", "queued", "edited", "steered"] {
+        let dir = tempfile::tempdir().unwrap();
+        write_mention_skill(dir.path());
+        std::fs::write(dir.path().join("joined.txt"), "JOINED_ATTACHMENT").unwrap();
+        std::fs::write(
+            dir.path().join("joined path.txt"),
+            "QUOTED_JOINED_ATTACHMENT",
+        )
+        .unwrap();
+        let args = format!(
+            "{} @{PLACEHOLDER}joined.txt @\"joined{PLACEHOLDER} path.txt\" @argument.txt",
+            "x".repeat(skills::MAX_SKILL_ARGS_BYTES - 128)
+        );
+        let input = format!("/skills review {args}");
+        let spans: Vec<_> = input
+            .match_indices(PLACEHOLDER)
+            .enumerate()
+            .map(|(index, (start, _))| {
+                let mut span = path_span(&format!("image-{index}"), PLACEHOLDER);
+                span.start = start;
+                span.end += start;
+                span
+            })
+            .collect();
+        let actual_args = args.replace(PLACEHOLDER, "");
+        let (started, release, blocker_script) = gated_blocker();
+        let mut scripts = vec![completed_text("skill result")];
+        if route != "immediate" {
+            scripts.insert(0, blocker_script);
+        }
+        let (handle, chat, probe) = spawn_captured_session(dir.path().to_path_buf(), scripts).await;
+        let mut events = handle.subscribe().unwrap();
+        let blocker = if route != "immediate" {
+            let blocker = send_prompt(&handle, "block", "running", vec![], FollowUpRoute::Queue);
+            timeout(Duration::from_secs(2), started.notified())
+                .await
+                .unwrap();
+            Some(blocker)
+        } else {
+            None
+        };
+        let skill = if route == "edited" {
+            send_skill(&handle, "skill", "/skills review look", vec![])
+        } else {
+            send_skill_args(&handle, "skill", &input, &actual_args, spans.clone())
+        };
+        if route != "immediate" {
+            let key = wait_running_key(&mut events, "block").await;
+            wait_queue(&mut events, |_, queued| {
+                queued.iter().any(|row| row.prompt_id == "skill")
+            })
+            .await;
+            if route == "edited" {
+                handle.send(SessionCommand::QueueBeginEdit {
+                    prompt_id: "skill".into(),
+                });
+                handle.send(SessionCommand::QueueEdit {
+                    prompt_id: "skill".into(),
+                    text: input.clone(),
+                    image_spans: spans,
+                    drain: false,
+                });
+                wait_queue(&mut events, |_, queued| {
+                    queued.iter().any(|row| row.text == input)
+                })
+                .await;
+            }
+            if route == "steered" {
+                handle.send(SessionCommand::QueueSteer {
+                    prompt_id: "skill".into(),
+                    expected_target: key,
+                });
+                wait_queue(&mut events, |_, queued| {
+                    queued
+                        .iter()
+                        .any(|row| row.prompt_id == "skill" && row.inject)
+                })
+                .await;
+            }
+            release.notify_one();
+        }
+        let outcome = outcome_within(skill, route).await;
+        if route == "steered" {
+            assert!(
+                matches!(outcome, TurnOutcome::Steered { .. }),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, TurnOutcome::Completed { .. }),
+                "{route}: {outcome:?}"
+            );
+        }
+        if let Some(blocker) = blocker {
+            assert!(matches!(
+                outcome_within(blocker, "blocker").await,
+                TurnOutcome::Completed { .. }
+            ));
+        }
+        let requests = probe.captured_requests();
+        let requested = &requests.last().unwrap().items;
+        let persisted = chat.items().await.unwrap();
+        let (provider, stored) = if route == "steered" {
+            (
+                interjection_containing(requested, &input),
+                interjection_containing(&persisted, &input),
+            )
+        } else {
+            (skill_user(requested), skill_user(&persisted))
+        };
+        assert!(provider.content.contains("ARG_ATTACHMENT"), "{route}");
+        assert!(!provider.content.contains("TEMPLATE_ATTACHMENT"), "{route}");
+        assert!(!provider.content.contains("JOINED_ATTACHMENT"), "{route}");
+        assert_eq!(
+            stored.images,
+            vec![ImageRef::path("/tmp/a.png"); 2],
+            "{route}"
+        );
+        assert_eq!(
+            stored.user_authored_text.as_deref(),
+            Some(input.replace(PLACEHOLDER, "").as_str())
+        );
+        handle.send(SessionCommand::Shutdown);
+    }
+}
+
+fn write_mention_skill(dir: &Path) {
+    write_skill(dir);
+    std::fs::write(dir.join(".tandrio/skills/review/SKILL.md"), "---\nname: review\ndescription: Review the notes.\n---\nReview the template @template.txt here.\n").unwrap();
+    std::fs::write(dir.join("template.txt"), "TEMPLATE_ATTACHMENT").unwrap();
+    std::fs::write(dir.join("argument.txt"), "ARG_ATTACHMENT").unwrap();
 }
 
 fn send_prompt(
@@ -106,11 +351,21 @@ fn send_skill(
     original_input: &str,
     image_spans: Vec<ImageSpan>,
 ) -> oneshot::Receiver<TurnOutcome> {
+    send_skill_args(handle, prompt_id, original_input, "look", image_spans)
+}
+
+fn send_skill_args(
+    handle: &SessionHandle,
+    prompt_id: &str,
+    original_input: &str,
+    args: &str,
+    image_spans: Vec<ImageSpan>,
+) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::SkillPrompt {
         prompt_id: prompt_id.into(),
         name: "review".into(),
-        args: "look".into(),
+        args: args.into(),
         original_input: original_input.into(),
         image_spans,
         respond_to: tx,
