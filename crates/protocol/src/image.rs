@@ -10,6 +10,8 @@ use image::{
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::file_mention::scan_mentions;
+
 const IMAGE_ATTACHMENT_INVALID: &str = "image attachment state invalid";
 const UNSUPPORTED_IMAGE_URL: &str = "unsupported image URL";
 const UNSUPPORTED_IMAGE_FORMAT: &str = "unsupported image format";
@@ -107,15 +109,49 @@ pub fn validate_image_spans(text: &str, spans: &[ImageSpan]) -> Result<(), &'sta
     Ok(())
 }
 
-/// Extract reusable prompt text from validated image spans, preserving literal labels.
+/// Extract reusable prompt text, preserving literal image labels and file mention boundaries.
 pub fn text_without_image_spans(text: &str, spans: &[ImageSpan]) -> String {
-    let mut out = text.to_owned();
-    for span in spans.iter().rev() {
-        if out.get(span.start..span.end) == Some(span.placeholder.as_str()) {
-            out.replace_range(span.start..span.end, "");
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for span in spans {
+        let Some(segment) = text.get(start..span.start) else {
+            continue;
+        };
+        if text.get(span.start..span.end) == Some(span.placeholder.as_str()) {
+            append_prompt_segment(&mut out, segment);
+            start = span.end;
         }
     }
+    append_prompt_segment(&mut out, &text[start..]);
     out
+}
+
+fn append_prompt_segment(out: &mut String, segment: &str) {
+    let boundary = out.len();
+    let start = out.rfind(['\r', '\n']).map_or(0, |offset| offset + 1);
+    let end = boundary + segment.find(['\r', '\n']).unwrap_or(segment.len());
+    out.push_str(segment);
+
+    // Dispatch treats image spans as line boundaries for both mention parsing
+    // and the longer-path lookup for bare mentions. Preserve that behavior on recall.
+    let line = &out[start..end];
+    let offset = boundary - start;
+    let (left, right) = line.split_at(offset);
+    if left.trim().is_empty() || right.trim().is_empty() {
+        return;
+    }
+    let needs_boundary = scan_mentions(left).any(|mention| !mention.quoted) || {
+        let separate_spans = scan_mentions(left).map(|mention| mention.span).chain(
+            scan_mentions(right)
+                .map(|mention| offset + mention.span.start..offset + mention.span.end),
+        );
+        !scan_mentions(line)
+            .map(|mention| mention.span)
+            .eq(separate_spans)
+    };
+    if needs_boundary {
+        out.insert(boundary, '\n');
+    }
 }
 
 pub fn try_shift_image_spans(
@@ -529,6 +565,69 @@ mod tests {
         assert!(ImageRef::remote("file:///tmp/a.png").is_err());
         assert!(serde_json::from_str::<ImageRef>(r#"{"kind":"nope","path":"x"}"#).is_err());
         assert!(serde_json::from_str::<ImageRef>(r#"{"kind":"url"}"#).is_err());
+    }
+
+    #[test]
+    fn image_projection_preserves_file_mention_boundaries() {
+        let label = "[Image #1]";
+        for (left, right, expected) in [
+            (
+                "@",
+                r#""docs/design notes.md""#,
+                "@\n\"docs/design notes.md\"",
+            ),
+            (
+                r#"Read @"docs/design"#,
+                " notes.md\"",
+                "Read @\"docs/design\n notes.md\"",
+            ),
+            (
+                "Read @docs/design ",
+                "notes.md",
+                "Read @docs/design \nnotes.md",
+            ),
+            (
+                r#"@"docs/design notes.md""#,
+                ":L3",
+                "@\"docs/design notes.md\"\n:L3",
+            ),
+            (
+                "Review",
+                r#"@"docs/design notes.md""#,
+                "Review\n@\"docs/design notes.md\"",
+            ),
+            (
+                "Review ",
+                r#"@"docs/design notes.md""#,
+                "Review @\"docs/design notes.md\"",
+            ),
+            (
+                r#"Review @"notes.md" "#,
+                "again",
+                "Review @\"notes.md\" again",
+            ),
+            (
+                "Literal [Image #1] and ",
+                " more",
+                "Literal [Image #1] and  more",
+            ),
+            ("", " look", " look"),
+            ("", "", ""),
+        ] {
+            let input = format!("{left}{label}{right}");
+            let span = ImageSpan {
+                id: "1".into(),
+                start: left.len(),
+                end: left.len() + label.len(),
+                placeholder: label.into(),
+                image: ImageRef::path("/tmp/a.png"),
+            };
+            assert_eq!(
+                text_without_image_spans(&input, &[span]),
+                expected,
+                "{input}"
+            );
+        }
     }
 
     #[test]

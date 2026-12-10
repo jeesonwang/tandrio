@@ -120,6 +120,70 @@ Leave @, @ user@example.com, \@docs/design and @"unterminated @docs/design in th
     handle.send(SessionCommand::Shutdown);
 }
 
+#[tokio::test]
+async fn image_boundary_survives_replaying_persisted_prompt_text() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    std::fs::write(
+        dir.path().join("docs/design notes.md"),
+        "UNINTENDED_ATTACHMENT",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("independent.md"), "INDEPENDENT_ATTACHMENT").unwrap();
+    let (handle, chat, probe) = spawn_captured_session(
+        dir.path().to_path_buf(),
+        vec![completed_text("original"), completed_text("replayed")],
+    )
+    .await;
+    let input = r#"@[Image #1]"docs/design notes.md"
+Read @"independent.md":L1"#;
+    let label = "[Image #1]";
+    let span = ImageSpan {
+        id: "prompt-image".into(),
+        start: 1,
+        end: 1 + label.len(),
+        placeholder: label.into(),
+        image: ImageRef::path("/tmp/a.png"),
+    };
+    let outcome = send_prompt(
+        &handle,
+        "original",
+        input,
+        vec![span.clone()],
+        FollowUpRoute::Queue,
+    );
+    assert!(matches!(
+        outcome_within(outcome, "original with image").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    let original = user_containing(&requests[0].items, input);
+    assert_eq!(original.images, vec![span.image]);
+    assert!(!original.content.contains("UNINTENDED_ATTACHMENT"));
+    assert!(original.content.contains("INDEPENDENT_ATTACHMENT"));
+
+    let items = chat.items().await.unwrap();
+    let replay = user_containing(&items, input)
+        .user_authored_text
+        .as_deref()
+        .unwrap();
+    let outcome = send_prompt(&handle, "replayed", replay, vec![], FollowUpRoute::Queue);
+    assert!(matches!(
+        outcome_within(outcome, "replayed without image").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    let replayed = user_containing(&requests[1].items, replay);
+    assert!(replayed.images.is_empty());
+    assert!(!replayed.content.contains("UNINTENDED_ATTACHMENT"));
+    assert!(replayed.content.contains("INDEPENDENT_ATTACHMENT"));
+    assert_eq!(
+        replay,
+        "@\n\"docs/design notes.md\"\nRead @\"independent.md\":L1"
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_mention_labels_keep_distinct_provider_attachments() {
@@ -337,11 +401,13 @@ async fn mention_skill_arguments_survive_persisted_queue_and_steer() {
             "QUOTED_JOINED_ATTACHMENT",
         )
         .unwrap();
+        let filler = "x".repeat(skills::MAX_SKILL_ARGS_BYTES - 128);
         let args = format!(
-            "{} @{PLACEHOLDER}joined.txt @\"joined{PLACEHOLDER} path.txt\" @argument.txt",
-            "x".repeat(skills::MAX_SKILL_ARGS_BYTES - 128)
+            "{filler} @{PLACEHOLDER}joined.txt @\"joined{PLACEHOLDER} path.txt\" @argument.txt"
         );
         let input = format!("/skills review {args}");
+        let authored_text =
+            format!("/skills review {filler} @\njoined.txt @\"joined\n path.txt\" @argument.txt");
         let spans: Vec<_> = input
             .match_indices(PLACEHOLDER)
             .enumerate()
@@ -448,7 +514,8 @@ async fn mention_skill_arguments_survive_persisted_queue_and_steer() {
         );
         assert_eq!(
             stored.user_authored_text.as_deref(),
-            Some(input.replace(PLACEHOLDER, "").as_str())
+            Some(authored_text.as_str()),
+            "{route}"
         );
         handle.send(SessionCommand::Shutdown);
     }

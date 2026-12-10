@@ -320,7 +320,7 @@ impl InputBox {
     }
 
     fn raw_file_ref_at(&self, at: usize) -> Option<(usize, usize)> {
-        let (start, end) = parsed_mention_span_at(&self.buffer, at)?;
+        let (start, end) = self.mention_span_in_text_segment(at, parsed_mention_span_at)?;
         (!self.elements.iter().any(|e| e.start < end && start < e.end)).then_some((start, end))
     }
 
@@ -870,9 +870,15 @@ impl InputBox {
     }
 
     pub fn mention_token(&self) -> Option<(usize, usize)> {
-        let image_index = self
-            .image_spans
-            .partition_point(|span| span.end <= self.cursor);
+        self.mention_span_in_text_segment(self.cursor, mention_token_at)
+    }
+
+    fn mention_span_in_text_segment(
+        &self,
+        at: usize,
+        find: fn(&str, usize) -> Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        let image_index = self.image_spans.partition_point(|span| span.end <= at);
         let start = self.image_spans[..image_index]
             .last()
             .map_or(0, |span| span.end);
@@ -880,11 +886,11 @@ impl InputBox {
             .image_spans
             .get(image_index)
             .map_or(self.buffer.len(), |span| span.start);
-        if self.cursor > end {
+        if at > end {
             return None;
         }
         let text = self.buffer.get(start..end)?;
-        mention_token_at(text, self.cursor - start)
+        find(text, at - start)
             .map(|(token_start, token_end)| (start + token_start, start + token_end))
     }
 
@@ -2204,14 +2210,27 @@ mod tests {
     }
 
     #[test]
-    fn yank_keeps_a_token_overlapping_an_image_literal() {
+    fn yank_delimits_a_raw_file_mention_followed_by_an_image() {
         let mut box_ = InputBox::default();
         box_.insert_str("@file");
         box_.insert_image(image_ref("/tmp/a.png"));
         box_.kill_to_line_start();
         box_.insert_str("prefix");
         box_.yank();
-        assert_eq!(box_.buffer(), "prefix@file[Image #2]");
+        assert_eq!(box_.buffer(), "prefix @file[Image #2]");
+        assert!(protocol::validate_image_spans(box_.buffer(), box_.image_spans()).is_ok());
+    }
+
+    #[test]
+    fn yank_keeps_a_quoted_token_overlapping_an_image_literal() {
+        let mut box_ = InputBox::default();
+        box_.insert_str(r#"@"design"#);
+        box_.insert_image(image_ref("/tmp/a.png"));
+        box_.insert_str(r#" notes.md""#);
+        box_.kill_to_line_start();
+        box_.insert_str("prefix");
+        box_.yank();
+        assert_eq!(box_.buffer(), r#"prefix@"design[Image #2] notes.md""#);
         assert!(protocol::validate_image_spans(box_.buffer(), box_.image_spans()).is_ok());
     }
 

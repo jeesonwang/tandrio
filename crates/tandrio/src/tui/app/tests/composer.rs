@@ -225,6 +225,113 @@ async fn ctrl_r_prompt_history_reads_saved_sessions_after_restart() {
 }
 
 #[test]
+fn up_arrow_recall_keeps_the_boundary_of_a_removed_image() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.set_input("@");
+    v.input
+        .insert_image(protocol::ImageRef::path("/tmp/example.png"));
+    v.handle_crossterm(Event::Paste(r#""docs/design notes.md""#.into()));
+    let original = r#"@[Image #1]"docs/design notes.md""#;
+    let spans = v.input.image_spans().to_vec();
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::ComposerSubmit(submission))
+            if submission.text == original && submission.image_spans == spans
+    ));
+
+    v.handle_crossterm(key_code(KeyCode::Up));
+    let replay = "@\n\"docs/design notes.md\"";
+    assert_eq!(v.input.buffer(), replay);
+    assert!(v.input.file_ref_ranges().is_empty());
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(replay.into()))
+    );
+}
+
+#[tokio::test]
+async fn ctrl_r_recall_keeps_the_persisted_boundary_of_a_removed_image() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, prior_session) = chat::create_session_file(directory.path()).unwrap();
+    let chat = chat::ChatStateHandle::load(prior_session, "system".into())
+        .await
+        .unwrap();
+    let content = r#"@[Image #1]"docs/design notes.md""#;
+    let span = protocol::ImageSpan {
+        id: "history-image".into(),
+        start: 1,
+        end: "@[Image #1]".len(),
+        placeholder: "[Image #1]".into(),
+        image: protocol::ImageRef::path("/tmp/example.png"),
+    };
+    let authored = protocol::text_without_image_spans(content, std::slice::from_ref(&span));
+    chat.push_item(ConversationItem::User(protocol::UserItem {
+        content: content.into(),
+        user_authored_text: Some(authored),
+        images: vec![span.image],
+        prompt_index: Some(0),
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: None,
+    }))
+    .await
+    .unwrap();
+
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.set_prompt_history_directory(Some(directory.path()));
+    v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while v.overlays.prompt_history.as_ref().unwrap().loading() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            v.tick(Instant::now());
+        }
+    })
+    .await
+    .expect("The saved session history should finish loading");
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    let replay = "@\n\"docs/design notes.md\"";
+    assert_eq!(v.input.buffer(), replay);
+    assert!(v.input.file_ref_ranges().is_empty());
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(replay.into()))
+    );
+}
+
+#[test]
+fn ctrl_y_delimits_raw_file_mentions_beside_an_image() {
+    let ctrl = |ch| key_mod(KeyCode::Char(ch), KeyModifiers::CONTROL);
+    let token = r#"@"docs/design notes.md""#;
+    for (image_first, move_left, expected) in [
+        (true, false, format!("[Image #1]{token} word")),
+        (false, true, format!("{token} word[Image #1]")),
+    ] {
+        let mut v = TuiView::headless_for_test(90, 25);
+        v.set_input("word");
+        v.handle_crossterm(ctrl('w'));
+        let image = protocol::ImageRef::path("/tmp/example.png");
+        if image_first {
+            v.input.insert_image(image.clone());
+        }
+        v.handle_crossterm(Event::Paste(token.into()));
+        if !image_first {
+            v.input.insert_image(image.clone());
+        }
+        if move_left {
+            v.handle_crossterm(key_code(KeyCode::Left));
+        }
+        assert!(v.input.file_ref_ranges().is_empty());
+        v.handle_crossterm(ctrl('y'));
+        assert_eq!(v.input.buffer(), expected);
+        let spans = v.input.image_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].image, image);
+        assert!(protocol::validate_image_spans(v.input.buffer(), spans).is_ok());
+    }
+}
+
+#[test]
 fn readline_editing_ctrl_y_inserts_the_last_nonempty_kill_at_the_cursor() {
     let mut v = TuiView::headless_for_test(90, 25);
     v.set_input("keep selected word");
