@@ -33,10 +33,9 @@ pub use schema::{
     ShowTimestamps, ThemePreference,
 };
 pub use write::{
-    read_optional_top_level_string, read_startup_model, write_config_atomic,
-    write_follow_up_behavior, write_model_thinking_level, write_skills_disabled,
-    write_startup_selection, write_top_level_string, write_top_level_u8, ConfigWriteError,
-    SkillsDisabledError,
+    read_startup_model, write_config_atomic, write_follow_up_behavior, write_model_thinking_level,
+    write_skills_disabled, write_startup_selection, write_top_level_string, write_top_level_u8,
+    ConfigWriteError, SkillsDisabledError,
 };
 
 use acp::load_acp_document;

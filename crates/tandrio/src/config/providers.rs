@@ -194,8 +194,8 @@ pub(crate) fn load_process_catalog_document(
     }
     route_names.extend(configured_ids);
     let mut file = file_config_from_catalog(&doc.catalog_projection()?.file);
-    file.provider = top_level_text(source, "provider");
-    file.model = top_level_text(source, "model");
+    file.provider = doc.top_level_text("provider").map(str::to_owned);
+    file.model = doc.top_level_text("model").map(str::to_owned);
     let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
     let mut catalog =
         load_provider_catalog_with_key(doc, &implicit_model_id, env.api_key.as_deref(), policy)?;
@@ -760,16 +760,6 @@ pub(super) fn empty_catalog_error(warnings: &[String]) -> ConfigError {
         .cloned()
         .unwrap_or_else(|| "no usable model".to_string());
     ConfigError::StartupFailed(message)
-}
-
-fn top_level_text(doc: &toml_edit::ImDocument<String>, key: &str) -> Option<String> {
-    let raw = doc.get(key).and_then(toml_edit::Item::as_str)?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
 }
 
 fn file_config_from_catalog(file: &CatalogFile) -> FileConfig {

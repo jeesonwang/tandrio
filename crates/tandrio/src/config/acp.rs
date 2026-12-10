@@ -79,8 +79,7 @@ pub(crate) fn load_acp_document(
     config_dir: Option<&Path>,
 ) -> Result<AcpConfig, ConfigError> {
     validate_state_dir(state_dir)?;
-    let parsed: AcpFileRoot =
-        toml_edit::de::from_document(doc.source().clone()).map_err(|_| invalid_acp_section())?;
+    let parsed: AcpFileRoot = doc.decode().map_err(|_| invalid_acp_section())?;
     let section = parsed.acp.unwrap_or_default();
     let mut limits = acp::ServerLimits::default();
     apply_limit(

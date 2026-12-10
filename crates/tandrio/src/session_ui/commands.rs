@@ -5,9 +5,9 @@ use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    load_process_catalog, read_optional_top_level_string, read_startup_model,
-    write_follow_up_behavior, write_startup_selection, write_top_level_string, write_top_level_u8,
-    ConfigWriteError, FollowUpBehavior,
+    load_process_catalog_document, write_follow_up_behavior, write_startup_selection,
+    write_top_level_string, write_top_level_u8, ConfigDocument, ConfigWriteError, CredentialPolicy,
+    FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog, DEFAULT_MODEL,
 };
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
 use crate::permission_ui::InteractivePermission;
@@ -112,35 +112,67 @@ fn refresh_settings_if_open(rt: &SessionRuntime, view: &mut dyn SessionView) {
     }
 }
 
+struct StartupSettingsSource {
+    model: String,
+    provider: Option<String>,
+    catalog: Result<ProviderCatalog, String>,
+}
+
+fn read_startup_settings(
+    path: &Path,
+    inputs: &ProcessEndpointInputs,
+    read: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> Result<StartupSettingsSource, ConfigWriteError> {
+    let text = match read(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StartupSettingsSource {
+                model: DEFAULT_MODEL.to_owned(),
+                provider: None,
+                catalog: Err(err.to_string()),
+            });
+        }
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+    };
+    let doc = ConfigDocument::parse(Some(&text)).map_err(|_| ConfigWriteError::InvalidToml)?;
+    let catalog = load_process_catalog_document(
+        &doc,
+        &inputs.cli(),
+        &inputs.env(),
+        CredentialPolicy::RequireCredentials,
+        None,
+    )
+    .map_err(|err| err.to_string());
+    Ok(StartupSettingsSource {
+        model: doc
+            .top_level_text("model")
+            .unwrap_or(DEFAULT_MODEL)
+            .to_owned(),
+        provider: doc.top_level_text("provider").map(str::to_owned),
+        catalog,
+    })
+}
+
 pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
-    if let Some(path) = rt.config_path.clone() {
-        match read_startup_model(&path) {
-            Ok(model) => {
-                let provider = read_optional_top_level_string(&path, "provider")
-                    .ok()
-                    .flatten();
-                rt.startup_choices = match std::fs::read_to_string(&path) {
-                    Ok(text) => {
-                        let cli = rt.route_memory.endpoint_inputs.cli();
-                        let env = rt.route_memory.endpoint_inputs.env();
-                        match load_process_catalog(Some(&text), &cli, &env) {
-                            Ok(load) => {
-                                for warning in &load.warnings {
-                                    model_notice(view, warning);
-                                }
-                                let (selected, labels, writes) =
-                                    startup_selection(&model, provider.as_deref(), &load);
-                                rt.startup_model = selected;
-                                rt.startup_writes = writes;
-                                labels
-                            }
-                            Err(err) => {
-                                model_notice(view, &format!("config.toml: {err}"));
-                                rt.startup_model = model;
-                                rt.startup_writes.clear();
-                                startup_choices(&rt.startup_model, &rt.startup_choices)
-                            }
+    if let Some(path) = rt.config_path.as_deref() {
+        match read_startup_settings(path, &rt.route_memory.endpoint_inputs, |path| {
+            std::fs::read_to_string(path)
+        }) {
+            Ok(StartupSettingsSource {
+                model,
+                provider,
+                catalog,
+            }) => {
+                rt.startup_choices = match catalog {
+                    Ok(catalog) => {
+                        for warning in &catalog.warnings {
+                            model_notice(view, warning);
                         }
+                        let (selected, labels, writes) =
+                            startup_selection(&model, provider.as_deref(), &catalog);
+                        rt.startup_model = selected;
+                        rt.startup_writes = writes;
+                        labels
                     }
                     Err(err) => {
                         model_notice(view, &format!("config.toml: {err}"));
@@ -150,9 +182,7 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
                     }
                 };
             }
-            Err(err) => {
-                model_notice(view, &format!("config.toml: {err}"));
-            }
+            Err(err) => model_notice(view, &format!("config.toml: {err}")),
         }
     }
     let snapshot = settings_snapshot(rt);
@@ -1042,5 +1072,44 @@ impl SessionRuntime {
         }
         self.queue.note_unconfirmed(prompt_id);
         view.set_queue(&self.queue);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_selection_uses_one_config_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let first = r#"
+provider = "first"
+model = "first-model"
+
+[[providers]]
+id = "first"
+auth_scheme = "none"
+base_url = "https://first.invalid/v1"
+models = [{ id = "first-model" }]
+"#;
+        std::fs::write(&path, first).unwrap();
+        let source = read_startup_settings(&path, &ProcessEndpointInputs::default(), |path| {
+            let snapshot = std::fs::read_to_string(path)?;
+            crate::write_config_atomic(path, &first.replace("first", "second"), false)?;
+            Ok(snapshot)
+        })
+        .unwrap();
+        let catalog = source.catalog.unwrap();
+        assert_eq!(source.model, "first-model");
+        assert_eq!(source.provider.as_deref(), Some("first"));
+        assert_eq!(catalog.providers.len(), 1);
+        assert_eq!(catalog.providers[0].route_name, "first");
+        let (selected, choices, writes) =
+            startup_selection(&source.model, source.provider.as_deref(), &catalog);
+        assert_eq!(selected, "first-model [first]");
+        assert_eq!(choices, ["first-model [first]"]);
+        assert_eq!(writes[0].provider.as_deref(), Some("first"));
+        assert_eq!(writes[0].model_id, "first-model");
     }
 }

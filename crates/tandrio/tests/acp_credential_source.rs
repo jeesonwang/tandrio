@@ -837,6 +837,18 @@ fn known_providers_preserves_metadata_without_credentials() {
 }
 
 #[test]
+fn known_providers_keeps_invalid_default_cache_fallback_with_root_datetime_marker() {
+    let (_dir, source) = fix1_source(
+        "'$__toml_private_datetime' = 'ordinary string'\nauth_scheme = 'none'\nprompt_cache = 'bad'\n",
+    );
+    assert_eq!(source.known_providers().unwrap(), vec!["default"]);
+    assert_eq!(
+        source.reload("default").unwrap_err(),
+        AuthError::InvalidConfiguration
+    );
+}
+
+#[test]
 fn acp_startup_defers_credentials_without_changing_auth_or_metadata_and_tui_stays_strict() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join(".tandrio/config.toml");

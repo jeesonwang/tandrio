@@ -2,7 +2,7 @@ use std::path::Path;
 
 use protocol::ThinkingLevel;
 
-use super::{FollowUpBehavior, DEFAULT_MODEL};
+use super::{ConfigDocument, FollowUpBehavior, DEFAULT_MODEL};
 
 pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -305,26 +305,6 @@ fn value_id(value: Option<&toml_edit::Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn read_optional_top_level_string(
-    path: &Path,
-    key: &str,
-) -> Result<Option<String>, ConfigWriteError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
-    };
-    let doc = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| ConfigWriteError::InvalidToml)?;
-    Ok(doc
-        .get(key)
-        .and_then(toml_edit::Item::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string))
-}
-
 pub fn write_top_level_u8(path: &Path, key: &str, value: u8) -> Result<(), ConfigWriteError> {
     write_top_level_item(path, key, toml_edit::value(i64::from(value)))
 }
@@ -359,13 +339,11 @@ pub fn read_startup_model(path: &Path) -> Result<String, ConfigWriteError> {
         }
         Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
     };
-    let doc = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| ConfigWriteError::InvalidToml)?;
-    Ok(match doc.get("model").and_then(toml_edit::Item::as_str) {
-        Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
-        _ => DEFAULT_MODEL.to_string(),
-    })
+    let doc = ConfigDocument::parse(Some(&text)).map_err(|_| ConfigWriteError::InvalidToml)?;
+    Ok(doc
+        .top_level_text("model")
+        .unwrap_or(DEFAULT_MODEL)
+        .to_owned())
 }
 
 fn document_has_api_key(doc: &toml_edit::DocumentMut) -> bool {

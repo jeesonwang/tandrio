@@ -456,7 +456,7 @@ pub(super) fn parse_show_timestamps(value: Option<&toml::Value>) -> ShowTimestam
 }
 
 pub(super) fn parse_file(doc: &super::ConfigDocument) -> Result<FileConfig, ConfigError> {
-    toml_edit::de::from_document(doc.source().clone()).map_err(|_| ConfigError::InvalidToml)
+    doc.decode()
 }
 
 #[cfg(test)]

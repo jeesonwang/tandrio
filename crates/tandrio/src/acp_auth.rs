@@ -65,7 +65,9 @@ impl CredentialSource for AppCredentialSource {
     fn known_providers(&self) -> Result<Vec<String>, AuthError> {
         let doc = read_document(self.path.as_deref())?;
         let env = (self.env)();
-        let mut invalid = invalid_cache_provider_ids(doc.values().map_err(config_error)?);
+        // Metadata scans the root as a table so catalog projection errors can use the fallback below.
+        let values = doc.decode::<toml::Table>().map_err(config_error)?;
+        let mut invalid = invalid_cache_provider_ids(&values);
         let catalog = load_process_catalog_document(
             &doc,
             &self.cli,
