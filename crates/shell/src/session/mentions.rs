@@ -8,9 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 use tools::{
-    read_mention_text, read_native_mention, resolve_path, workspace_display_path, FileReadEvidence,
-    FileReadKey, FileReadState, MentionRead, MentionReadError, ReadGuardPhase, ReadPathGuard,
-    SessionPolicy,
+    read_mention_text, read_native_mention, resolve_path, FileReadEvidence, FileReadKey,
+    FileReadState, MentionRead, MentionReadError, ReadGuardPhase, ReadPathGuard, SessionPolicy,
 };
 
 use super::events::{SessionEvent, SessionEventSender};
@@ -155,7 +154,7 @@ async fn attach_logical(input: &MentionInput, tool_ctx: &tools::ToolContext) -> 
             let Some(candidates) = ambiguity_candidates(line, &mention, candidates_left) else {
                 continue;
             };
-            let display = workspace_display_path(&tool_ctx.cwd, &mention.path);
+            let display = mention_display_path(&tool_ctx.cwd, &tool_ctx.cwd, &path);
             match tool_ctx.read_text_snapshot(&path).await {
                 Ok(tools::TextSnapshot::Present { text, .. }) => {
                     if ambiguous_logical(&candidates, &mut candidates_left, tool_ctx).await {
@@ -214,7 +213,7 @@ fn attach_native(
             let Some(candidates) = ambiguity_candidates(line, &mention, candidates_left) else {
                 continue;
             };
-            let display = workspace_display_path(cwd, &mention.path);
+            let display = mention_display_path(cwd, &cwd_canon, &resolved);
             let canon = match guarded_native_path(&resolved, &cwd_canon, &guard) {
                 Ok(Some(canon)) => canon,
                 Ok(None) | Err(NativeProbeError::Unknown) => continue,
@@ -247,6 +246,21 @@ fn mention_path(cwd: &Path, root: &Path, mention: &FileMention<'_>) -> Option<Pa
         return None;
     }
     workspace_path(cwd, root, &mention.path)
+}
+
+fn mention_display_path(cwd: &Path, root: &Path, path: &Path) -> String {
+    let relative = path
+        .strip_prefix(cwd)
+        .or_else(|_| path.strip_prefix(root))
+        .unwrap_or(path);
+    if relative.as_os_str().is_empty() {
+        return ".".into();
+    }
+    relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn workspace_path(cwd: &Path, root: &Path, raw: &str) -> Option<PathBuf> {
@@ -1003,6 +1017,55 @@ mod tests {
             }
         ));
         assert_eq!(attached.skips.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_mention_labels_match_their_own_body_and_read_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("a")).unwrap();
+        let expected = [(r"a\b.rs", "backslash file"), ("a/b.rs", "nested file")];
+        for (path, body) in expected {
+            std::fs::write(root.join(path), body).unwrap();
+        }
+        let input = r#"@"a\\b.rs" @"a/b.rs""#;
+        let attached = attach_mentions(&root, &allow_policy(), input);
+        let provider_attachments: Vec<_> = attached
+            .blocks
+            .iter()
+            .map(|block| {
+                let (header, body) = block.split_once('\n').unwrap();
+                let label = header.strip_prefix("<attached_file path=\"").unwrap();
+                (
+                    label.strip_suffix("\">").unwrap(),
+                    body.strip_suffix("\n</attached_file>").unwrap(),
+                )
+            })
+            .collect();
+        let ctx = tools::ToolContext::new(root.clone(), CancellationToken::new())
+            .with_file_reads(tools::FileReadPathMode::Native, FileReadState::default());
+        for ((mention, read), (path, body)) in
+            scan_mentions(input).zip(&attached.reads).zip(expected)
+        {
+            assert_eq!(mention.path, path);
+            assert_eq!(
+                read.evidence.key(),
+                &ctx.file_read_key(&root.join(path)).unwrap()
+            );
+            assert!(
+                matches!(&read.evidence, FileReadEvidence::Read { digest, .. }
+                if digest == &tools::file_read_digest(body))
+            );
+        }
+        assert_eq!(attached.reads.len(), 2);
+        let backslash_read_key = attached.reads[0].evidence.key();
+        let nested_read_key = attached.reads[1].evidence.key();
+        assert_ne!(backslash_read_key, nested_read_key);
+        assert_eq!(
+            provider_attachments,
+            [(r"a\b.rs", "backslash file"), ("a/b.rs", "nested file")]
+        );
     }
 
     #[cfg(unix)]

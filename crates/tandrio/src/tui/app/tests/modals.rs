@@ -162,9 +162,9 @@ fn mention_backspace_deletes_whole_chip() {
     let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
     type_chars(&mut v, "@src");
     v.handle_crossterm(key_code(KeyCode::Tab));
-    assert_eq!(v.input.buffer(), "@src/main.rs ");
+    assert_eq!(v.input.buffer(), "@\"src/main.rs\" ");
     v.handle_crossterm(key_code(KeyCode::Backspace));
-    assert_eq!(v.input.buffer(), "@src/main.rs");
+    assert_eq!(v.input.buffer(), "@\"src/main.rs\"");
     v.handle_crossterm(key_code(KeyCode::Backspace));
     assert_eq!(v.input.buffer(), "");
 }

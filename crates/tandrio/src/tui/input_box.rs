@@ -3,6 +3,7 @@ use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use protocol::file_mention::{encode_quoted_mention, scan_mentions, MentionLines};
 use protocol::{ImageRef, ImageSpan};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -319,11 +320,8 @@ impl InputBox {
     }
 
     fn raw_file_ref_at(&self, at: usize) -> Option<(usize, usize)> {
-        let (start, end) = mention_token_at(&self.buffer, at)?;
-        // The shell accepts a whole whitespace-delimited @token with a nonempty path.
-        // Chips (including image placeholders with internal spaces) have their own bounds.
-        (end - start > 1 && !self.elements.iter().any(|e| e.start < end && start < e.end))
-            .then_some((start, end))
+        let (start, end) = parsed_mention_span_at(&self.buffer, at)?;
+        (!self.elements.iter().any(|e| e.start < end && start < e.end)).then_some((start, end))
     }
 
     fn capture_kill(&self, start: usize, end: usize) -> KilledText {
@@ -688,7 +686,7 @@ impl InputBox {
             return false;
         };
         self.buffer = line.clone();
-        self.elements.clear();
+        self.elements = draft_elements(&self.buffer, &[]);
         self.image_spans.clear();
         // History replaces the visible line; parked images still belong to this prompt.
         if self.pending_cont.is_none() {
@@ -833,7 +831,7 @@ impl InputBox {
 
     pub fn restore_draft(&mut self, text: &str, spans: &[ImageSpan], image_counter: usize) {
         self.pre_mutate(MutationKind::Replace);
-        self.load_draft(text, spans, image_counter);
+        self.load_draft(text.to_owned(), spans, image_counter);
     }
 
     pub(crate) fn switch_session_draft(
@@ -846,14 +844,14 @@ impl InputBox {
         self.clear_last_kill();
         self.preferred_col = None;
         self.edit_live();
-        self.load_draft(text, spans, image_counter);
+        self.load_draft(text.to_owned(), spans, image_counter);
     }
 
-    fn load_draft(&mut self, text: &str, spans: &[ImageSpan], image_counter: usize) {
-        self.buffer = text.to_string();
+    fn load_draft(&mut self, text: String, spans: &[ImageSpan], image_counter: usize) {
+        self.elements = draft_elements(&text, spans);
+        self.buffer = text;
         self.image_spans = spans.to_vec();
         self.image_counter = image_counter.max(image_display_high_water(spans));
-        self.elements = spans.iter().map(image_element).collect();
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = true;
@@ -872,7 +870,22 @@ impl InputBox {
     }
 
     pub fn mention_token(&self) -> Option<(usize, usize)> {
-        mention_token_at(&self.buffer, self.cursor)
+        let image_index = self
+            .image_spans
+            .partition_point(|span| span.end <= self.cursor);
+        let start = self.image_spans[..image_index]
+            .last()
+            .map_or(0, |span| span.end);
+        let end = self
+            .image_spans
+            .get(image_index)
+            .map_or(self.buffer.len(), |span| span.start);
+        if self.cursor > end {
+            return None;
+        }
+        let text = self.buffer.get(start..end)?;
+        mention_token_at(text, self.cursor - start)
+            .map(|(token_start, token_end)| (start + token_start, start + token_end))
     }
 
     pub fn mention_open(&self) -> bool {
@@ -894,8 +907,8 @@ impl InputBox {
         let Some((start, end)) = self.mention_token() else {
             return;
         };
-        let range = mention_token_range_suffix(&self.buffer[start..end]).to_string();
-        let replacement = format!("@{path}{range}");
+        let range = mention_token_range_suffix(&self.buffer[start..end]);
+        let replacement = encode_quoted_mention(path, range);
         self.pre_mutate(MutationKind::Replace);
         self.shift_delete(start, end);
         self.buffer.replace_range(start..end, &replacement);
@@ -944,20 +957,11 @@ impl InputBox {
 
     pub fn set_text(&mut self, text: &str) {
         self.pre_mutate(MutationKind::Replace);
-        self.buffer = text
+        let text = text
             .chars()
             .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
             .collect();
-        self.elements.clear();
-        self.image_spans.clear();
-        self.image_counter = 0;
-        self.cursor = self.buffer.len();
-        self.slash_idx = 0;
-        self.slash_dismissed = true;
-        self.mention_idx = 0;
-        self.mention_dismissed = true;
-        self.pending_cont = None;
-        self.undo.last_cursor = self.cursor;
+        self.load_draft(text, &[], 0);
     }
 
     pub fn clear(&mut self) {
@@ -1215,6 +1219,12 @@ impl InputBox {
     }
 
     fn file_ref_grows_with_insert(&self, at: usize, insert: &str) -> Option<usize> {
+        if !insert
+            .bytes()
+            .all(|byte| matches!(byte, b':' | b'L' | b'-' | b'0'..=b'9'))
+        {
+            return None;
+        }
         let (idx, elem) = self.elements.iter().enumerate().find(|(_, e)| {
             e.kind == InputElementKind::FileRef
                 && at == e.end
@@ -1222,9 +1232,6 @@ impl InputBox {
         })?;
         let mut token = self.buffer[elem.start..elem.end].to_string();
         token.push_str(insert);
-        if token.chars().any(char::is_whitespace) {
-            return None;
-        }
         let rest = token.strip_prefix('@')?;
         mention_range_being_appended(rest).then_some(idx)
     }
@@ -1286,6 +1293,28 @@ fn image_element(span: &ImageSpan) -> InputElement {
     }
 }
 
+fn draft_elements(text: &str, spans: &[ImageSpan]) -> Vec<InputElement> {
+    let mut elements: Vec<_> = spans.iter().map(image_element).collect();
+    let starts = std::iter::once(0).chain(spans.iter().map(|span| span.end));
+    let ends = spans
+        .iter()
+        .map(|span| span.start)
+        .chain(std::iter::once(text.len()));
+    for (start, end) in starts.zip(ends) {
+        if let Some(segment) = text.get(start..end) {
+            elements.extend(scan_mentions(segment).filter_map(|mention| {
+                (mention.lines != MentionLines::Invalid).then_some(InputElement {
+                    kind: InputElementKind::FileRef,
+                    start: start + mention.span.start,
+                    end: start + mention.span.end,
+                })
+            }));
+        }
+    }
+    elements.sort_by_key(|element| element.start);
+    elements
+}
+
 fn mention_token_range_suffix(token: &str) -> &str {
     let rest = token.strip_prefix('@').unwrap_or(token);
     let path = super::file_mentions::mention_filter_needle(token);
@@ -1296,22 +1325,47 @@ fn mention_range_being_appended(rest: &str) -> bool {
     let Some((path, suffix)) = rest.rsplit_once(':') else {
         return false;
     };
-    !path.is_empty() && is_partial_line_range(suffix)
+    !path.is_empty()
+        && (!path.starts_with('"') || path.ends_with('"'))
+        && is_partial_line_range(suffix)
 }
 
 fn is_partial_line_range(suffix: &str) -> bool {
-    if suffix.is_empty() {
-        return true;
-    }
     if let Some((start, end)) = suffix.split_once('-') {
+        let start = start.strip_prefix('L').unwrap_or(start);
         return !start.is_empty()
             && start.bytes().all(|b| b.is_ascii_digit())
-            && end.bytes().all(|b| b.is_ascii_digit());
+            && is_partial_line_range_part(end);
     }
-    suffix.bytes().all(|b| b.is_ascii_digit())
+    is_partial_line_range_part(suffix)
+}
+
+fn is_partial_line_range_part(part: &str) -> bool {
+    part.strip_prefix('L')
+        .unwrap_or(part)
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+}
+
+fn parsed_mention_span_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
+    let start = buffer
+        .get(..cursor)?
+        .rfind(['\r', '\n'])
+        .map_or(0, |offset| offset + 1);
+    let end = buffer
+        .get(cursor..)?
+        .find(['\r', '\n'])
+        .map_or(buffer.len(), |offset| cursor + offset);
+    let mention = scan_mentions(&buffer[start..end]).find(|mention| {
+        mention.span.start <= cursor - start && cursor - start <= mention.span.end
+    })?;
+    Some((start + mention.span.start, start + mention.span.end))
 }
 
 fn mention_token_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
+    if let Some(span) = parsed_mention_span_at(buffer, cursor) {
+        return Some(span);
+    }
     let cursor = cursor.min(buffer.len());
     if !buffer.is_char_boundary(cursor) {
         return None;
@@ -2094,7 +2148,8 @@ mod tests {
             ("user@a.rs", 4, "userword@a.rs"),
             ("@", 1, "@word"),
         ] {
-            box_.set_text(target);
+            box_.clear();
+            box_.insert_str(target);
             box_.cursor = cursor;
             box_.yank();
             assert_eq!(box_.buffer(), expected);
@@ -2393,7 +2448,7 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
         box_.complete_mention("src/main.rs");
-        let chip = "@src/main.rs";
+        let chip = "@\"src/main.rs\"";
         assert_eq!(box_.buffer(), format!("{chip} "));
         assert_eq!(box_.cursor(), format!("{chip} ").len());
         assert_eq!(box_.file_ref_ranges(), vec![(0, chip.len())]);
@@ -2414,11 +2469,11 @@ mod tests {
         assert_eq!(box_.buffer(), "@sr");
         box_.insert('c');
         box_.complete_mention("src/main.rs");
-        assert_eq!(box_.buffer(), "@src/main.rs ");
+        assert_eq!(box_.buffer(), "@\"src/main.rs\" ");
         assert!(!box_.mention_open());
         assert!(!box_.overlay_open());
         box_.backspace();
-        assert_eq!(box_.buffer(), "@src/main.rs");
+        assert_eq!(box_.buffer(), "@\"src/main.rs\"");
         box_.backspace();
         assert_eq!(box_.buffer(), "");
         assert_eq!(box_.cursor(), 0);
@@ -2439,7 +2494,7 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
         box_.complete_mention("src/main.rs");
-        let chip_end = "@src/main.rs".len();
+        let chip_end = "@\"src/main.rs\"".len();
         assert_eq!(box_.cursor(), chip_end + 1);
         box_.move_left();
         assert_eq!(box_.cursor(), chip_end);
@@ -2461,13 +2516,13 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
         box_.complete_mention("src/main.rs");
-        let first = "@src/main.rs".len();
+        let first = "@\"src/main.rs\"".len();
         assert_eq!(box_.file_ref_ranges(), vec![(0, first)]);
-        assert_eq!(box_.buffer(), "@src/main.rs ");
+        assert_eq!(box_.buffer(), "@\"src/main.rs\" ");
         box_.insert_str("@b");
         box_.complete_mention("b.rs");
-        let second_start = "@src/main.rs ".len();
-        let second_end = second_start + "@b.rs".len();
+        let second_start = "@\"src/main.rs\" ".len();
+        let second_end = second_start + "@\"b.rs\"".len();
         assert_eq!(
             box_.file_ref_ranges(),
             vec![(0, first), (second_start, second_end)]
@@ -2475,7 +2530,7 @@ mod tests {
         assert!(!box_.mention_open());
         box_.backspace();
         box_.backspace();
-        assert_eq!(box_.buffer(), "@src/main.rs ");
+        assert_eq!(box_.buffer(), "@\"src/main.rs\" ");
         assert_eq!(box_.file_ref_ranges(), vec![(0, first)]);
     }
 
@@ -2489,7 +2544,7 @@ mod tests {
         assert!(box_.file_ref_ranges().is_empty());
         assert_eq!(box_.buffer(), "@src");
         assert!(box_.redo());
-        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/main.rs".len())]);
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@\"src/main.rs\"".len())]);
     }
 
     #[test]
@@ -2497,7 +2552,7 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("see @src");
         box_.complete_mention("src/main.rs");
-        assert_eq!(box_.buffer(), "see @src/main.rs ");
+        assert_eq!(box_.buffer(), "see @\"src/main.rs\" ");
         box_.move_home();
         for _ in 0.."see ".len() {
             box_.move_right();
@@ -2551,12 +2606,12 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
         box_.complete_mention("src/main.rs");
-        let chip = "@src/main.rs".len();
+        let chip = "@\"src/main.rs\"".len();
         box_.insert('x');
-        assert_eq!(box_.buffer(), "@src/main.rs x");
+        assert_eq!(box_.buffer(), "@\"src/main.rs\" x");
         assert_eq!(box_.file_ref_ranges(), vec![(0, chip)]);
         box_.backspace();
-        assert_eq!(box_.buffer(), "@src/main.rs ");
+        assert_eq!(box_.buffer(), "@\"src/main.rs\" ");
         assert_eq!(box_.file_ref_ranges(), vec![(0, chip)]);
     }
 
@@ -2576,10 +2631,105 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@src/a.rs:2-3");
         box_.complete_mention("src/a.rs");
-        assert_eq!(box_.buffer(), "@src/a.rs:2-3 ");
-        assert_eq!(box_.cursor(), "@src/a.rs:2-3 ".len());
-        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/a.rs:2-3".len())]);
+        assert_eq!(box_.buffer(), "@\"src/a.rs\":2-3 ");
+        assert_eq!(box_.cursor(), "@\"src/a.rs\":2-3 ".len());
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@\"src/a.rs\":2-3".len())]);
         assert!(!box_.mention_open());
+    }
+
+    #[test]
+    fn completed_mention_survives_history_yank_and_queue_edit() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@design:L3-L8");
+        box_.complete_mention("docs/design notes.md");
+        let file_ref_ranges = box_.file_ref_ranges();
+        let submission = box_.take_submission().unwrap();
+        let submitted_text = submission.text;
+        assert_eq!(submitted_text, r#"@"docs/design notes.md":L3-L8 "#);
+        assert_eq!(file_ref_ranges, vec![(0, submitted_text.len() - 1)]);
+        assert!(box_.history(-1));
+        assert_eq!(box_.buffer(), submitted_text);
+        assert_eq!(box_.file_ref_ranges(), file_ref_ranges);
+
+        box_.move_left();
+        box_.kill_word_backward();
+        assert_eq!(box_.buffer(), " ");
+        box_.yank();
+        assert_eq!(box_.buffer(), submitted_text);
+        assert_eq!(box_.file_ref_ranges(), file_ref_ranges);
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), " ");
+        assert!(box_.undo());
+        assert_eq!(box_.file_ref_ranges(), file_ref_ranges);
+
+        let quoted = submitted_text.trim_end();
+        let queued = format!("[Image #1]{quoted}[Image #2]");
+        let original_image_spans: Vec<_> = ["[Image #1]", "[Image #2]"]
+            .into_iter()
+            .map(|placeholder| {
+                let start = queued.find(placeholder).unwrap();
+                ImageSpan {
+                    id: placeholder.into(),
+                    start,
+                    end: start + placeholder.len(),
+                    placeholder: placeholder.into(),
+                    image: image_ref("/tmp/a.png"),
+                }
+            })
+            .collect();
+        protocol::validate_image_spans(&queued, &original_image_spans).unwrap();
+        box_.restore_draft(&queued, &original_image_spans, 2);
+        let restored_image_spans = box_.image_spans();
+        assert_eq!(restored_image_spans, original_image_spans);
+        let start = original_image_spans[0].end;
+        let end = original_image_spans[1].start;
+        assert_eq!(box_.file_ref_ranges(), vec![(start, end)]);
+        box_.move_left();
+        assert_eq!(box_.cursor(), end);
+        box_.move_left();
+        assert_eq!(box_.cursor(), start);
+        let submission = box_.take_submission().unwrap();
+        assert_eq!(submission.text, queued);
+        assert_eq!(submission.image_spans, original_image_spans);
+    }
+
+    #[test]
+    fn exact_mention_spans_round_trip_for_each_path_spelling() {
+        use protocol::file_mention::{scan_mentions, MentionLines};
+
+        for (path, token) in [
+            ("docs/design notes.md", r#"@"docs/design notes.md""#),
+            (r#"docs/a"b.md"#, r#"@"docs/a\"b.md""#),
+            (r"a\b.rs", r#"@"a\\b.rs""#),
+            ("日本語.md", r#"@"日本語.md""#),
+            ("notes:3", r#"@"notes:3""#),
+        ] {
+            let mut box_ = InputBox::default();
+            box_.insert_str("看 @find");
+            box_.complete_mention(path);
+            let text = format!("看 {token} ");
+            assert_eq!(box_.buffer(), text);
+            for suffix in ["", ":3", ":L3-L8", ":3-L8", ":L3-8"] {
+                box_.set_text(&text);
+                box_.move_left();
+                for ch in suffix.chars() {
+                    box_.insert(ch);
+                    assert!(!box_.mention_open());
+                }
+                let start = "看 ".len();
+                let end = start + token.len() + suffix.len();
+                assert_eq!(box_.file_ref_ranges(), vec![(start, end)]);
+                let mention = scan_mentions(box_.buffer()).next().unwrap();
+                assert_eq!(mention.span, start..end);
+                assert_eq!(mention.path, path);
+                assert_ne!(mention.lines, MentionLines::Invalid);
+            }
+            box_.set_text(&text);
+            box_.move_left();
+            box_.insert_str(r#""other":3"#);
+            let start = "看 ".len();
+            assert_eq!(box_.file_ref_ranges(), vec![(start, start + token.len())]);
+        }
     }
 
     #[test]
@@ -2587,8 +2737,8 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("@lib.rs:10");
         box_.complete_mention("lib.rs");
-        assert_eq!(box_.buffer(), "@lib.rs:10 ");
-        assert_eq!(box_.file_ref_ranges(), vec![(0, "@lib.rs:10".len())]);
+        assert_eq!(box_.buffer(), "@\"lib.rs\":10 ");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, r#"@"lib.rs":10"#.len())]);
         assert!(!box_.mention_open());
     }
 
@@ -2600,8 +2750,8 @@ mod tests {
         assert!(!box_.mention_open());
         box_.move_left();
         box_.insert_str(":2-3");
-        assert_eq!(box_.buffer(), "@src/a.rs:2-3 ");
-        assert_eq!(box_.file_ref_ranges(), vec![(0, "@src/a.rs:2-3".len())]);
+        assert_eq!(box_.buffer(), "@\"src/a.rs\":2-3 ");
+        assert_eq!(box_.file_ref_ranges(), vec![(0, "@\"src/a.rs\":2-3".len())]);
         assert!(
             !box_.mention_open(),
             "typing :range after a completed chip must not reopen the dropdown"
@@ -2624,13 +2774,13 @@ mod tests {
         box_.move_home();
         box_.move_right();
         box_.insert_str(":2");
-        assert_eq!(box_.buffer(), "@a.rs:2 @b.rs ");
-        let second_start = "@a.rs:2 ".len();
+        assert_eq!(box_.buffer(), "@\"a.rs\":2 @\"b.rs\" ");
+        let second_start = "@\"a.rs\":2 ".len();
         assert_eq!(
             box_.file_ref_ranges(),
             vec![
-                (0, "@a.rs:2".len()),
-                (second_start, second_start + "@b.rs".len())
+                (0, "@\"a.rs\":2".len()),
+                (second_start, second_start + "@\"b.rs\"".len())
             ]
         );
     }
@@ -2645,20 +2795,20 @@ mod tests {
         box_.move_left();
         box_.move_left();
         box_.backspace();
-        assert_eq!(box_.buffer(), "@a.rs@b.rs ");
-        let shared = "@a.rs".len();
+        assert_eq!(box_.buffer(), "@\"a.rs\"@\"b.rs\" ");
+        let shared = "@\"a.rs\"".len();
         assert_eq!(
             box_.file_ref_ranges(),
-            vec![(0, shared), (shared, shared + "@b.rs".len())]
+            vec![(0, shared), (shared, shared + "@\"b.rs\"".len())]
         );
         assert_eq!(box_.cursor(), shared);
         box_.insert(':');
-        assert_eq!(box_.buffer(), "@a.rs:@b.rs ");
+        assert_eq!(box_.buffer(), "@\"a.rs\":@\"b.rs\" ");
         assert_eq!(
             box_.file_ref_ranges(),
             vec![
                 (0, shared),
-                ("@a.rs:".len(), "@a.rs:".len() + "@b.rs".len())
+                ("@\"a.rs\":".len(), "@\"a.rs\":".len() + "@\"b.rs\"".len())
             ]
         );
     }

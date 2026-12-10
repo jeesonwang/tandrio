@@ -120,6 +120,142 @@ Leave @, @ user@example.com, \@docs/design and @"unterminated @docs/design in th
     handle.send(SessionCommand::Shutdown);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_mention_labels_keep_distinct_provider_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    std::fs::write(dir.path().join(r"a\b.rs"), "backslash file").unwrap();
+    std::fs::write(dir.path().join("a/b.rs"), "nested file").unwrap();
+    let (handle, chat, probe) =
+        spawn_captured_session(dir.path().to_path_buf(), vec![completed_text("done")]).await;
+    let input = r#"@"a\\b.rs" @"a/b.rs""#;
+    let outcome = send_prompt(&handle, "distinct", input, vec![], FollowUpRoute::Queue);
+    assert!(matches!(
+        outcome_within(outcome, "distinct paths").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    let provider = user_containing(&requests[0].items, input);
+    assert_eq!(provider.content, format!("{input}\n\n<attached_file path=\"a\\b.rs\">\nbackslash file\n</attached_file>\n\n<attached_file path=\"a/b.rs\">\nnested file\n</attached_file>"));
+    assert_eq!(
+        user_containing(&chat.items().await.unwrap(), input).content,
+        input
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn deleted_queued_mention_is_sent_as_prose() {
+    edited_queued_mention(false).await;
+}
+
+#[tokio::test]
+async fn edited_queued_mention_steers_with_its_exact_range() {
+    edited_queued_mention(true).await;
+}
+
+async fn edited_queued_mention(steer: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("deleted.md"), "DELETED_ATTACHMENT").unwrap();
+    std::fs::write(docs.join("design"), "WRONG_PREFIX_FILE").unwrap();
+    std::fs::write(
+        docs.join("design notes.md"),
+        "skip-1\nskip-2\npicked-3\npicked-4\npicked-5\npicked-6\npicked-7\npicked-8\nskip-9",
+    )
+    .unwrap();
+    std::fs::write(docs.join("present.md"), "STILL_PRESENT_ATTACHMENT").unwrap();
+    let (started, release, blocker_script) = gated_blocker();
+    let (handle, _, probe) = spawn_captured_session(
+        dir.path().to_path_buf(),
+        vec![blocker_script, completed_text("done")],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let blocker = send_prompt(&handle, "block", "running", vec![], FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let key = wait_running_key(&mut events, "block").await;
+    let queued = send_prompt(
+        &handle,
+        "mention",
+        "queued draft",
+        vec![],
+        FollowUpRoute::Queue,
+    );
+    wait_queue(&mut events, |_, rows| {
+        rows.iter().any(|row| row.prompt_id == "mention")
+    })
+    .await;
+    let text = format!(
+        r#"{PLACEHOLDER}@"docs/design notes.md":L3-L8 @"docs/deleted.md" @"docs/present.md""#
+    );
+    let spans = vec![attached_span()];
+    handle.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "mention".into(),
+    });
+    handle.send(SessionCommand::QueueEdit {
+        prompt_id: "mention".into(),
+        text: text.clone(),
+        image_spans: spans.clone(),
+        drain: false,
+    });
+    wait_queue(&mut events, |_, rows| {
+        rows.iter()
+            .any(|row| row.text == text && row.image_spans == spans)
+    })
+    .await;
+    std::fs::remove_file(docs.join("deleted.md")).unwrap();
+    if steer {
+        handle.send(SessionCommand::QueueSteer {
+            prompt_id: "mention".into(),
+            expected_target: key,
+        });
+        wait_queue(&mut events, |_, rows| {
+            rows.iter()
+                .any(|row| row.prompt_id == "mention" && row.inject)
+        })
+        .await;
+    }
+    release.notify_one();
+    let outcome = outcome_within(queued, "edited mention").await;
+    if steer {
+        assert!(
+            matches!(outcome, TurnOutcome::Steered { .. }),
+            "{outcome:?}"
+        );
+    } else {
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+    }
+    assert!(matches!(
+        outcome_within(blocker, "blocker").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    let items = &requests.last().unwrap().items;
+    let token = r#"@"docs/design notes.md":L3-L8"#;
+    let user = if steer {
+        interjection_containing(items, token)
+    } else {
+        user_containing(items, token)
+    };
+    let provider_text = &user.content;
+    assert!(provider_text.contains(r#"@"docs/deleted.md""#));
+    assert!(provider_text.contains("STILL_PRESENT_ATTACHMENT"));
+    assert!(provider_text.contains("<attached_file path=\"docs/design notes.md\" lines=\"3-8\">\npicked-3\npicked-4\npicked-5\npicked-6\npicked-7\npicked-8\n</attached_file>"));
+    assert!(!provider_text.contains("DELETED_ATTACHMENT"));
+    assert!(!provider_text.contains("WRONG_PREFIX_FILE"));
+    assert!(!provider_text.contains("skip-2") && !provider_text.contains("skip-9"));
+    assert_eq!(user.images, vec![spans[0].image.clone()]);
+    handle.send(SessionCommand::Shutdown);
+}
+
 #[tokio::test]
 async fn acp_structured_prompt_does_not_attach_file_mentions() {
     let dir = tempfile::tempdir().unwrap();
