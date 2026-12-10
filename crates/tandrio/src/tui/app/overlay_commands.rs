@@ -25,7 +25,11 @@ impl TuiView {
                 }
                 OverlayOpen::Mcps { servers } => {
                     self.cancel_esc_arm();
+                    let read_only = !self.subagent_view_stack.is_empty();
                     let ack = self.overlays.open(OverlayOpen::Mcps { servers });
+                    if let Some(state) = self.overlays.mcps.as_mut() {
+                        state.read_only = read_only;
+                    }
                     self.dismiss_peer_modals(OverlayKind::Mcps);
                     self.focus = Focus::Input;
                     self.dirty = true;
@@ -33,7 +37,11 @@ impl TuiView {
                 }
                 OverlayOpen::Skills { items } => {
                     self.cancel_esc_arm();
+                    let read_only = !self.subagent_view_stack.is_empty();
                     let ack = self.overlays.open(OverlayOpen::Skills { items });
+                    if let Some(state) = self.overlays.skills.as_mut() {
+                        state.read_only = read_only;
+                    }
                     self.dismiss_peer_modals(OverlayKind::Skills);
                     self.focus = Focus::Input;
                     self.dirty = true;
@@ -68,10 +76,19 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
-                OverlayOpen::Agents => {
+                OverlayOpen::Subagents => {
+                    self.cancel_esc_arm();
+                    self.dismiss_peer_modals(OverlayKind::Subagents);
+                    let ack = self.overlays.open(OverlayOpen::Subagents);
+                    self.sync_subagents_overlay();
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
+                OverlayOpen::Agents { roles } => {
                     self.cancel_esc_arm();
                     self.dismiss_peer_modals(OverlayKind::Agents);
-                    let ack = self.overlays.open(OverlayOpen::Agents);
+                    let ack = self.overlays.open(OverlayOpen::Agents { roles });
                     self.focus = Focus::Input;
                     self.dirty = true;
                     ack
@@ -110,7 +127,7 @@ impl TuiView {
                 }
                 OverlayOpen::Queue => {
                     self.cancel_esc_arm();
-                    if self.queued.is_empty() {
+                    if !self.subagent_view_stack.is_empty() || self.queued.is_empty() {
                         self.focus = Focus::Input;
                         self.dirty = true;
                         OverlayAck::Hosted
@@ -195,6 +212,7 @@ impl TuiView {
                     page_step,
                     queued: &self.queued,
                     cwd: &self.cwd,
+                    subagents: &self.subagents,
                 };
                 let ack = self.overlays.refresh(refresh, ctx);
                 self.focus = Focus::Input;
@@ -236,6 +254,12 @@ impl TuiView {
                     OverlayKind::Status => {
                         self.cancel_esc_arm();
                         self.overlays.close(OverlayKind::Status);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Subagents => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Subagents);
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }

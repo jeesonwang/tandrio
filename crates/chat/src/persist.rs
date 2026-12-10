@@ -1295,6 +1295,7 @@ pub(crate) struct JsonlTranscript {
     ends_without_newline: bool,
     pub separate_next_record: bool,
     pub skipped_terminated_line: bool,
+    has_malformed_rows: bool,
     /// Newline-terminated lines that failed to parse, including their delimiter.
     pub skipped_raw_lines: Vec<Vec<u8>>,
 }
@@ -1370,6 +1371,50 @@ pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)
     Ok((transcript.version, transcript.items))
 }
 
+/// Read the session's archived and live user rows without acquiring a writer lease.
+/// Legacy client rows without recoverable text blocks are omitted.
+pub fn read_session_user_items(path: &Path) -> ChatResult<Vec<protocol::UserItem>> {
+    let (_, live) = read_jsonl(path)?;
+    let archive_path = rewind_history_path(path);
+    let archive = if std::fs::symlink_metadata(&archive_path).is_ok_and(|m| m.is_file()) {
+        // Legacy readers salvage valid rows from damaged JSONL. A partial archive
+        // could mask a live turn with the same prompt index during the merge.
+        read_jsonl_transcript(&archive_path)
+            .ok()
+            .filter(|archive| !archive.has_malformed_rows)
+            .map(|archive| archive.items)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let store = crate::ClientContentStore::open(path)?;
+    Ok(crate::compact::rewind_positions(&archive, &live, false)
+        .into_iter()
+        .filter_map(|pos| {
+            let item = if pos.live {
+                &live[pos.index]
+            } else {
+                &archive[pos.index]
+            };
+            let ConversationItem::User(user) = item else {
+                return None;
+            };
+            if item.is_environment_context() {
+                return None;
+            }
+            let mut user = user.clone();
+            if let (Some(meta), None) = (&user.client_message, &user.user_authored_text) {
+                let text = store
+                    .load_user_text_sync(&meta.content_ref)
+                    .ok()
+                    .flatten()?;
+                user.user_authored_text = Some(text);
+            }
+            Some(user)
+        })
+        .collect())
+}
+
 pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> {
     read_history_transcript(path, false)
 }
@@ -1400,7 +1445,7 @@ pub(crate) fn read_history_transcript_with_max(
     let mut seen_nonempty = false;
     let mut ends_without_newline = false;
     let mut separate_next_record = false;
-    let mut skipped_terminated_line = false;
+    let mut has_malformed_rows = false;
     let mut skipped_raw_lines = Vec::new();
     loop {
         buf.clear();
@@ -1438,8 +1483,8 @@ pub(crate) fn read_history_transcript_with_max(
                         "invalid UTF-8 in v4 transcript at line {line}"
                     )));
                 }
+                has_malformed_rows = true;
                 if has_newline {
-                    skipped_terminated_line = true;
                     skipped_raw_lines.push(buf.clone());
                     MalformedJsonlSkip::new(line, n, JsonlErrorKind::Utf8).warn();
                 } else if track_tail {
@@ -1580,8 +1625,8 @@ pub(crate) fn read_history_transcript_with_max(
                 separate_next_record = !has_newline;
             }
             Err(_) => {
+                has_malformed_rows = true;
                 if has_newline {
-                    skipped_terminated_line = true;
                     skipped_raw_lines.push(buf.clone());
                     MalformedJsonlSkip::new(line, n, JsonlErrorKind::Json).warn();
                 } else if track_tail {
@@ -1621,7 +1666,8 @@ pub(crate) fn read_history_transcript_with_max(
         tool_result_bindings,
         ends_without_newline,
         separate_next_record,
-        skipped_terminated_line,
+        skipped_terminated_line: !skipped_raw_lines.is_empty(),
+        has_malformed_rows,
         skipped_raw_lines,
     })
 }

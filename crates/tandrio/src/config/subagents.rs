@@ -191,7 +191,7 @@ pub(super) fn parse_subagents_config(
             output,
         };
         role_catalog
-            .register(role)
+            .upsert_custom(role)
             .map_err(ConfigError::BadSubagentConfig)?;
     }
     Ok((max_resident_subagents, wait_bounds, role_catalog))

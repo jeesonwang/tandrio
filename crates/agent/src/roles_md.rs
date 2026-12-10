@@ -10,7 +10,7 @@ use serde_yaml_ng::{Mapping, Value};
 use tools::{strip_matching_quotes, strip_mcp_prefix, ForkTurns};
 
 use crate::config::PromptMode;
-use crate::roles::{AgentRole, RoleCatalog, RoleOutputSchema};
+use crate::roles::{AgentRole, RoleCatalog, RoleOutputSchema, RoleSource};
 
 pub const KNOWN_BUILTIN_TOOL_NAMES: &[&str] = &[
     "read_file",
@@ -296,6 +296,7 @@ pub fn parse_agent_role_markdown(path: &Path, text: &str) -> Result<AgentRole, S
 pub fn ingest_role_bytes(
     path: &Path,
     bytes: &[u8],
+    source: RoleSource,
     catalog: &mut RoleCatalog,
     outcome: &mut RoleDiscoveryOutcome,
 ) {
@@ -317,7 +318,7 @@ pub fn ingest_role_bytes(
     match parse_agent_role_markdown(path, text) {
         Ok(role) => {
             let role_name = role.name.clone();
-            if let Err(err) = catalog.upsert_md_override(role, path.display().to_string()) {
+            if let Err(err) = catalog.upsert_md_override_with_source(role, source) {
                 outcome.warn_role_skip_for_name(catalog, path, &role_name, &err);
             }
         }
@@ -810,6 +811,10 @@ Report findings.
         ingest_role_bytes(
             &dir.join("explorer.md"),
             b"---\nname: explorer\ndescription: broken override\ntools: [srv__]\n---\nbad\n",
+            RoleSource {
+                kind: crate::RoleSourceKind::Project,
+                location: "explorer.md".into(),
+            },
             &mut catalog,
             &mut outcome,
         );

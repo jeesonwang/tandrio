@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -142,7 +143,7 @@ async fn persist_sample_response(
     cache_trace: &sampler::CacheTraceFields,
     request_id: &str,
     opened_text: bool,
-    batch_mode: chat::ToolBatchMode,
+    turn_id: &str,
 ) -> Result<Option<chat::ToolBatchRecord>, ChatError> {
     chat::validate_jsonl_items(&response.items)?;
     let display_content = ctx
@@ -154,6 +155,11 @@ async fn persist_sample_response(
         .iter()
         .any(|item| matches!(item, ConversationItem::Assistant(a) if !a.tool_calls.is_empty()))
     {
+        let batch_mode = if response.stop_reason == Some(StopReason::MaxTokens) {
+            chat::ToolBatchMode::Truncated
+        } else {
+            chat::ToolBatchMode::Normal
+        };
         if ctx.events.is_reliable() {
             ctx.events
                 .tool_batch_request(batch_mode)
@@ -177,6 +183,14 @@ async fn persist_sample_response(
     } else {
         ctx.extensions.extension_context(&ctx.bridge)
     };
+    let last_assistant_message = ctx.inbox_drainer.as_ref().and_then(|_| {
+        response.items.iter().rev().find_map(|item| match item {
+            ConversationItem::Assistant(assistant) if !assistant.content.is_empty() => {
+                Some(tools::cap_list_agent_message_tail(&assistant.content))
+            }
+            _ => None,
+        })
+    });
     let committed = ctx
         .chat
         .commit_sample_with_batch_policy(
@@ -188,6 +202,9 @@ async fn persist_sample_response(
             batch_request,
         )
         .await?;
+    if let Some(drainer) = &ctx.inbox_drainer {
+        drainer.on_assistant_sample_committed(turn_id, last_assistant_message);
+    }
     super::prompt_cache::record_completion(
         cache_trace,
         request_id,
@@ -401,7 +418,7 @@ fn emit_skill_update(
     });
 }
 
-fn skill_invocation_display(
+pub(crate) fn skill_invocation_display(
     loaded: &LoadedSkill,
     args: &str,
     original_input: &str,
@@ -420,7 +437,7 @@ fn skill_invocation_display(
     }
 }
 
-fn skill_user_content(loaded: &LoadedSkill, args: &str) -> String {
+pub(crate) fn skill_user_content(loaded: &LoadedSkill, args: &str) -> String {
     let name_attr = protocol::escape_xml_attr(&loaded.name);
     let source_attr = protocol::escape_xml_attr(&loaded.model_source);
     let base_dir_attr = protocol::escape_xml_attr(&loaded.model_base_directory);
@@ -677,6 +694,7 @@ async fn load_user_skill(
     Ok(PreparedTurnInput {
         persisted_prompt_index: None,
         content: skill_user_content(&loaded, args),
+        user_authored_text: None,
         images: Vec::new(),
         skill_invocation: Some(display),
         is_background_wake: false,
@@ -1057,6 +1075,7 @@ pub(crate) struct TurnStart {
 pub(crate) struct PreparedTurnInput {
     pub(crate) persisted_prompt_index: Option<u64>,
     pub(crate) content: String,
+    pub(crate) user_authored_text: Option<String>,
     pub(crate) images: Vec<ImageRef>,
     pub(crate) skill_invocation: Option<SkillInvocationDisplay>,
     pub(crate) is_background_wake: bool,
@@ -1303,7 +1322,7 @@ async fn process_conversation_turn_inner(
                     skill_invocation: input.skill_invocation,
                     created_at: None,
                     interjection: false,
-                    user_authored_text: None,
+                    user_authored_text: input.user_authored_text,
                 }))
                 .await
             {
@@ -1586,7 +1605,13 @@ async fn process_conversation_turn_inner(
             &ctx.events,
             &cancel,
             &request_id,
-            stream_dispatch,
+            Some(MainSampleStreams {
+                stream_dispatch,
+                root_text: ctx
+                    .inbox_drainer
+                    .as_ref()
+                    .and_then(|d| d.start_root_sample(&target.prompt_id)),
+            }),
         )
         .await
         {
@@ -1773,11 +1798,6 @@ async fn process_conversation_turn_inner(
                 Err(outcome) => return outcome,
             }
         }
-        let batch_mode = if stop_reason == Some(StopReason::MaxTokens) {
-            chat::ToolBatchMode::Truncated
-        } else {
-            chat::ToolBatchMode::Normal
-        };
         let committed_batch = match persist_sample_response(
             &ctx,
             sample_anchor,
@@ -1785,7 +1805,7 @@ async fn process_conversation_turn_inner(
             &cache_trace,
             &request_id,
             opened_text,
-            batch_mode,
+            &target.prompt_id,
         )
         .await
         {
@@ -2118,16 +2138,51 @@ pub(crate) type StreamDispatchCtx<'a> = (
     &'a super::CapturedRequestContext,
 );
 
+/// Bounded tail of one root sample. A new sample receives a distinct buffer.
+#[derive(Debug, Default)]
+pub struct RootSampleText {
+    bytes: VecDeque<u8>,
+}
+
+impl RootSampleText {
+    fn push(&mut self, text: &str) {
+        // After dropping up to three leading UTF-8 continuation bytes we still
+        // have more than the cap, so the common formatter can detect truncation.
+        const KEEP: usize = tools::LIST_AGENTS_MAX_MESSAGE_BYTES + 4;
+        let suffix = &text.as_bytes()[text.len().saturating_sub(KEEP)..];
+        let discard = self.bytes.len().saturating_sub(KEEP - suffix.len());
+        self.bytes.drain(..discard);
+        self.bytes.extend(suffix);
+    }
+
+    pub(crate) fn last_message(&mut self) -> Option<(String, bool)> {
+        let bytes = self.bytes.make_contiguous();
+        let start = bytes.iter().position(|b| b & 0xc0 != 0x80)?;
+        let text = std::str::from_utf8(&bytes[start..]).expect("tail of valid UTF-8 text");
+        Some(tools::cap_list_agent_message_tail(text))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MainSampleStreams<'a> {
+    stream_dispatch: Option<StreamDispatchCtx<'a>>,
+    root_text: Option<Arc<Mutex<RootSampleText>>>,
+}
+
 pub(crate) async fn drain_sample(
     sampler: SamplerHandle,
     sampler_events: SharedSamplerEvents,
     events: &SessionEventSender,
     cancel: &CancellationToken,
     request_id: &str,
-    mut stream_dispatch: Option<StreamDispatchCtx<'_>>,
+    main_streams: Option<MainSampleStreams<'_>>,
 ) -> SampleOut {
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
+    let MainSampleStreams {
+        mut stream_dispatch,
+        root_text,
+    } = main_streams.unwrap_or_default();
     let mut rx = sampler_events.lock().await;
     let mut pending_text: Option<HeldText> = None;
     let mut opened_text = false;
@@ -2163,6 +2218,9 @@ pub(crate) async fn drain_sample(
                     if sampling_request_id(&event) != request_id {
                         drop(reservation);
                         continue;
+                    }
+                    if let (Some(capture), SamplingEvent::TextDelta { text, .. }) = (&root_text, &event) {
+                        capture.lock().unwrap_or_else(|p| p.into_inner()).push(text);
                     }
                     if events.is_reliable() {
                         if let SamplingEvent::TextDelta { text, .. } = &event {
@@ -2703,6 +2761,8 @@ pub(crate) fn spawn_turn_supervisor(
         let input = match request {
             TurnRequest::Prompt { text, image_spans } => PreparedTurnInput {
                 persisted_prompt_index,
+                user_authored_text: (!image_spans.is_empty())
+                    .then(|| protocol::text_without_image_spans(&text, &image_spans)),
                 content: text,
                 images: super::commands::image_refs_in_span_order(&image_spans),
                 skill_invocation: None,
@@ -2718,6 +2778,7 @@ pub(crate) fn spawn_turn_supervisor(
                     PreparedTurnInput {
                         persisted_prompt_index,
                         content: String::new(),
+                        user_authored_text: None,
                         images: super::commands::image_refs_in_span_order(&image_spans),
                         skill_invocation: None,
                         is_background_wake: false,
@@ -2734,6 +2795,9 @@ pub(crate) fn spawn_turn_supervisor(
                     .await
                     {
                         Ok(input) => PreparedTurnInput {
+                            user_authored_text: (!image_spans.is_empty()).then(|| {
+                                protocol::text_without_image_spans(&original_input, &image_spans)
+                            }),
                             images: super::commands::image_refs_in_span_order(&image_spans),
                             is_background_wake: false,
                             ..input
@@ -2745,6 +2809,7 @@ pub(crate) fn spawn_turn_supervisor(
             TurnRequest::BackgroundWake => PreparedTurnInput {
                 persisted_prompt_index,
                 content: String::new(),
+                user_authored_text: None,
                 images: Vec::new(),
                 skill_invocation: None,
                 is_background_wake: true,
@@ -2776,6 +2841,7 @@ pub(crate) fn spawn_turn_supervisor(
                 PreparedTurnInput {
                     persisted_prompt_index: None,
                     content: String::new(),
+                    user_authored_text: None,
                     images: Vec::new(),
                     skill_invocation: None,
                     is_background_wake: true,

@@ -642,6 +642,27 @@ impl<V: SessionView> SessionView for RecordingView<V> {
             .expect("exit_warnings")
             .extend(warnings);
     }
+    fn subagent_submit_settled(
+        &mut self,
+        session_id: &str,
+        draft_generation: u64,
+        outcome: Result<(), String>,
+    ) {
+        self.inner
+            .subagent_submit_settled(session_id, draft_generation, outcome);
+    }
+    fn subagent_cancel_settled(
+        &mut self,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        outcome: shell::HostCancelOutcome,
+    ) {
+        self.inner
+            .subagent_cancel_settled(session_id, expected_turn_id, outcome);
+    }
+    fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {
+        self.inner.upgrade_subagent_to_live(session_id, agent_path);
+    }
 }
 
 impl<V: SessionView> TerminalEvents for RecordingView<V> {
@@ -706,6 +727,8 @@ fn dummy_handle() -> SessionHandle {
 
 pub(crate) fn test_runtime() -> SessionRuntime {
     let (permission, _asks) = InteractivePermission::pair();
+    let (subagent_submit_tx, subagent_submit_rx) = mpsc::unbounded_channel();
+    let (subagent_cancel_tx, subagent_cancel_rx) = mpsc::unbounded_channel();
     SessionRuntime {
         handle: dummy_handle(),
         permission,
@@ -773,6 +796,12 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             &test_wiring(),
             &test_sampler_config(),
         ),
+        in_flight_subagent_cancels: HashSet::new(),
+        in_flight_subagent_submits: HashSet::new(),
+        subagent_submit_tx,
+        subagent_submit_rx,
+        subagent_cancel_tx,
+        subagent_cancel_rx,
     }
 }
 
@@ -900,9 +929,15 @@ fn spawn_idle_handle_with_command_results(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -1073,9 +1108,15 @@ fn spawn_latched_handle_at(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -2568,9 +2609,15 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -2743,9 +2790,15 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -2945,9 +2998,15 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -5343,9 +5402,15 @@ fn spawn_latched_compact_handle(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -5726,9 +5791,15 @@ fn spawn_latched_rewind_handle_at(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -6575,9 +6646,15 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -6738,9 +6815,15 @@ fn spawn_latched_counted_handle(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -6905,9 +6988,15 @@ fn spawn_gated_delete_handle(
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -7070,9 +7159,15 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -7228,9 +7323,15 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -7712,9 +7813,15 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -7966,9 +8073,15 @@ fn spawn_hanging_reconnect_handle() -> (
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -8430,9 +8543,15 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 }
                 SessionCommand::SubmitSubagentPrompt {
                     accept, respond_to, ..
+                }
+                | SessionCommand::SubmitSubagentUserPrompt {
+                    accept, respond_to, ..
                 } => {
                     let _ = accept.send(Err("session shut down".into()));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::CancelTurn { respond_to, .. } => {
+                    let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -9391,6 +9510,10 @@ fn runtime_with_handle(handle: SessionHandle) -> SessionRuntime {
     let mut rt = test_runtime();
     rt.handle = handle;
     rt
+}
+
+fn unprompted_terminal_event(event: crossterm::event::Event) -> CapturedTerminalEvent {
+    TerminalEventCapture::default().capture(event, None)
 }
 
 fn enter_key() -> crossterm::event::Event {
@@ -14837,4 +14960,1801 @@ async fn rail_task_history_idle_completion_and_slow_query_keep_root_input_respon
         "leaving the session must abort metadata query"
     );
     actor.await.unwrap();
+}
+
+struct SharedTuiView(Arc<Mutex<TuiView>>);
+
+impl SessionView for SharedTuiView {
+    fn echo_user(&mut self, text: &str) {
+        self.0.lock().unwrap().echo_user(text);
+    }
+    fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .echo_skill_user(prompt_id, name, original_input);
+    }
+    fn begin_turn(&mut self) {
+        self.0.lock().unwrap().begin_turn();
+    }
+    fn apply_event(&mut self, event: &SessionEvent) {
+        self.0.lock().unwrap().apply_event(event);
+    }
+    fn system(&mut self, text: &str, kind: SystemKind) {
+        self.0.lock().unwrap().system(text, kind);
+    }
+    fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+        self.0.lock().unwrap().set_permission_ask(ask);
+    }
+    fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+        self.0.lock().unwrap().set_permission_preview(name, preview);
+    }
+    fn permission_resolved(&mut self, allowed: bool) {
+        self.0.lock().unwrap().permission_resolved(allowed);
+    }
+    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
+        self.0
+            .lock()
+            .unwrap()
+            .set_permission_mode(bypass, accept_edits, auto_approve);
+    }
+    fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
+        self.0.lock().unwrap().set_follow_up_behavior(behavior);
+    }
+    fn set_theme(&mut self, theme: ThemePreference) {
+        self.0.lock().unwrap().set_theme(theme);
+    }
+    fn set_run_edit_cards(&mut self, cards: RunEditCards) {
+        self.0.lock().unwrap().set_run_edit_cards(cards);
+    }
+    fn set_show_timestamps(&mut self, show: ShowTimestamps) {
+        self.0.lock().unwrap().set_show_timestamps(show);
+    }
+    fn set_cancelling(&mut self) {
+        self.0.lock().unwrap().set_cancelling();
+    }
+    fn clear_cancelling(&mut self) {
+        self.0.lock().unwrap().clear_cancelling();
+    }
+    fn set_queue(&mut self, queue: &PromptQueueView) {
+        self.0.lock().unwrap().set_queue(queue);
+    }
+    fn set_model(&mut self, model: &str) {
+        self.0.lock().unwrap().set_model(model);
+    }
+    fn set_model_footer(
+        &mut self,
+        model_id: &str,
+        provider: &str,
+        provider_count: usize,
+        thinking: Option<&str>,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .set_model_footer(model_id, provider, provider_count, thinking);
+    }
+    fn set_header(&mut self, branch: Option<&str>, cwd: &std::path::Path) {
+        self.0.lock().unwrap().set_header(branch, cwd);
+    }
+    fn set_context_window(&mut self, window: u64) {
+        self.0.lock().unwrap().set_context_window(window);
+    }
+    fn set_auto_compact_threshold_percent(&mut self, percent: u8) {
+        self.0
+            .lock()
+            .unwrap()
+            .set_auto_compact_threshold_percent(percent);
+    }
+    fn replace_items(&mut self, items: &[ConversationItem]) {
+        self.0.lock().unwrap().replace_items(items);
+    }
+    fn set_subagents(&mut self, snapshots: &[tools::AgentSnapshot]) {
+        self.0.lock().unwrap().set_subagents(snapshots);
+    }
+    fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
+        self.0.lock().unwrap().set_running_tasks(tasks);
+    }
+    fn bind_rail_tasks(&mut self, session_id: &str, binding_generation: u64) {
+        self.0
+            .lock()
+            .unwrap()
+            .bind_rail_tasks(session_id, binding_generation);
+    }
+    fn set_rail_task_snapshot(&mut self, snapshot: &crate::ui::RailTaskSnapshot) {
+        self.0.lock().unwrap().set_rail_task_snapshot(snapshot);
+    }
+    fn take_rail_task_refresh_request(&mut self) -> bool {
+        self.0.lock().unwrap().take_rail_task_refresh_request()
+    }
+    fn rail_task_metadata_demand(&self) -> bool {
+        self.0.lock().unwrap().rail_task_metadata_demand()
+    }
+    fn bind_changes(&mut self, session_id: &str) {
+        self.0.lock().unwrap().bind_changes(session_id);
+    }
+    fn set_changes(&mut self, snapshot: &tools::TurnDiffSnapshot) {
+        self.0.lock().unwrap().set_changes(snapshot);
+    }
+    fn needs_running_task_poll(&self) -> bool {
+        self.0.lock().unwrap().needs_running_task_poll()
+    }
+    fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::AgentControl>>) {
+        self.0.lock().unwrap().bind_subagent_reader(reader);
+    }
+    fn reset_for_session(&mut self) {
+        self.0.lock().unwrap().reset_for_session();
+    }
+    fn reset_usage(&mut self) {
+        self.0.lock().unwrap().reset_usage();
+    }
+    fn frame_interval(&self) -> Duration {
+        Duration::from_millis(5)
+    }
+    fn tick(&mut self, now: std::time::Instant) {
+        self.0.lock().unwrap().tick(now);
+    }
+    fn input_is_empty(&self) -> bool {
+        self.0.lock().unwrap().input_is_empty()
+    }
+    fn input_text(&self) -> String {
+        self.0.lock().unwrap().input_text()
+    }
+    fn clear_input(&mut self) {
+        self.0.lock().unwrap().clear_input();
+    }
+    fn set_input(&mut self, text: &str) {
+        self.0.lock().unwrap().set_input(text);
+    }
+    fn take_input(&mut self) -> Option<String> {
+        self.0.lock().unwrap().take_input()
+    }
+    fn input_draft(&self) -> ComposerDraft {
+        self.0.lock().unwrap().input_draft()
+    }
+    fn set_input_draft(&mut self, draft: &ComposerDraft) {
+        self.0.lock().unwrap().set_input_draft(draft);
+    }
+    fn take_input_submission(&mut self) -> Option<crate::ui::Submission> {
+        self.0.lock().unwrap().take_input_submission()
+    }
+    fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+        self.0.lock().unwrap().set_ui_operation(operation);
+    }
+    fn set_session_replace_pending(&mut self, pending: bool) {
+        self.0.lock().unwrap().set_session_replace_pending(pending);
+    }
+    fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
+        self.0.lock().unwrap().toast(text, duration, kind);
+    }
+    fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
+        self.0.lock().unwrap().set_skill_slash_entries(entries);
+    }
+    fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
+        self.0.lock().unwrap().overlay(cmd)
+    }
+    fn overlay_open(&self, kind: OverlayKind) -> bool {
+        self.0.lock().unwrap().overlay_open(kind)
+    }
+    fn hosts_overlays(&self) -> bool {
+        self.0.lock().unwrap().hosts_overlays()
+    }
+    fn subagent_submit_settled(
+        &mut self,
+        session_id: &str,
+        draft_generation: u64,
+        outcome: Result<(), String>,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .subagent_submit_settled(session_id, draft_generation, outcome);
+    }
+    fn subagent_cancel_settled(
+        &mut self,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        outcome: shell::HostCancelOutcome,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .subagent_cancel_settled(session_id, expected_turn_id, outcome);
+    }
+    fn upgrade_subagent_to_live(&mut self, session_id: &str, agent_path: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .upgrade_subagent_to_live(session_id, agent_path);
+    }
+}
+
+impl TerminalEvents for SharedTuiView {
+    fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
+        self.0.lock().unwrap().handle_terminal(event)
+    }
+}
+
+struct MockSubagentControl {
+    snapshots: Vec<tools::AgentSnapshot>,
+    submit_calls: AtomicUsize,
+    submit_rx: Mutex<
+        std::collections::VecDeque<
+            oneshot::Receiver<Result<tools::SubagentUserSubmitOutcome, tools::SubagentError>>,
+        >,
+    >,
+    submit_entered: Notify,
+    cancel_calls: AtomicUsize,
+    cancel_args: Mutex<Vec<(String, String, Option<String>)>>,
+    cancel_rx: Mutex<
+        std::collections::VecDeque<
+            oneshot::Receiver<Result<tools::HostCancelOutcome, tools::SubagentError>>,
+        >,
+    >,
+    cancel_entered: Notify,
+}
+
+impl MockSubagentControl {
+    fn new(snapshots: Vec<tools::AgentSnapshot>) -> Self {
+        Self {
+            snapshots,
+            submit_calls: AtomicUsize::new(0),
+            submit_rx: Mutex::new(std::collections::VecDeque::new()),
+            submit_entered: Notify::new(),
+            cancel_calls: AtomicUsize::new(0),
+            cancel_args: Mutex::new(Vec::new()),
+            cancel_rx: Mutex::new(std::collections::VecDeque::new()),
+            cancel_entered: Notify::new(),
+        }
+    }
+
+    fn push_submit_gate(
+        &self,
+    ) -> oneshot::Sender<Result<tools::SubagentUserSubmitOutcome, tools::SubagentError>> {
+        let (tx, rx) = oneshot::channel();
+        self.submit_rx.lock().unwrap().push_back(rx);
+        tx
+    }
+
+    fn push_cancel_gate(
+        &self,
+    ) -> oneshot::Sender<Result<tools::HostCancelOutcome, tools::SubagentError>> {
+        let (tx, rx) = oneshot::channel();
+        self.cancel_rx.lock().unwrap().push_back(rx);
+        tx
+    }
+}
+
+#[async_trait::async_trait]
+impl tools::AgentControl for MockSubagentControl {
+    async fn spawn_agent(
+        &self,
+        _: &str,
+        _: String,
+        _: Option<&str>,
+        _: Option<tools::ForkTurns>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSpawnResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn send_agent_message(
+        &self,
+        _: &str,
+        _: String,
+        _: tools::AgentMessageMode,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSendResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn interrupt_agent(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentInterruptResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn cancel_subagent_turn(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<tools::HostCancelOutcome, tools::SubagentError> {
+        self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+        self.cancel_args.lock().unwrap().push((
+            root_session_id.to_string(),
+            target_session_id.to_string(),
+            expected_turn_id.map(str::to_string),
+        ));
+        let rx = self.cancel_rx.lock().unwrap().pop_front();
+        self.cancel_entered.notify_waiters();
+        match rx {
+            Some(rx) => rx
+                .await
+                .unwrap_or_else(|_| Err(tools::SubagentError::Runtime("gate dropped".into()))),
+            None => Ok(tools::HostCancelOutcome::Confirmed),
+        }
+    }
+    async fn submit_subagent_user_message(
+        &self,
+        _: &str,
+        _: &str,
+        _: String,
+        _: Vec<ImageSpan>,
+        _: Option<&str>,
+    ) -> Result<tools::SubagentUserSubmitOutcome, tools::SubagentError> {
+        self.submit_calls.fetch_add(1, Ordering::SeqCst);
+        let rx = self.submit_rx.lock().unwrap().pop_front();
+        self.submit_entered.notify_waiters();
+        match rx {
+            Some(rx) => rx
+                .await
+                .unwrap_or_else(|_| Err(tools::SubagentError::Runtime("gate dropped".into()))),
+            None => Ok(tools::SubagentUserSubmitOutcome::StartedTurn {
+                turn_id: "turn-new".into(),
+            }),
+        }
+    }
+    async fn list_agents(
+        &self,
+        _: Option<&str>,
+    ) -> Result<tools::AgentListResult, tools::SubagentError> {
+        Ok(tools::AgentListResult { agents: Vec::new() })
+    }
+    async fn wait_agent(
+        &self,
+        _: u64,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentWaitResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn terminate_agent(
+        &self,
+        _: &str,
+    ) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
+        Ok(tools::TreeCleanupReport::default())
+    }
+    async fn shutdown_descendants(&self) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
+        Ok(tools::TreeCleanupReport::default())
+    }
+    async fn snapshots(&self) -> Result<Vec<tools::AgentSnapshot>, tools::SubagentError> {
+        Ok(self.snapshots.clone())
+    }
+    fn has_open_agents(&self) -> bool {
+        !self.snapshots.is_empty()
+    }
+    fn read_transcript(&self, _: &str) -> Result<Vec<ConversationItem>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    async fn list_tree_tasks(
+        &self,
+    ) -> Result<Vec<tools::TaskRecordSnapshot>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    async fn read_tree_task_log_page(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Result<tools::TaskLogPage, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn kill_tree_task(
+        &self,
+        _: Option<&str>,
+        _: &str,
+    ) -> Result<tools::KillOutcome, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+}
+
+fn test_subagent_snapshot(
+    root_session_id: &str,
+    session_id: &str,
+    canonical_path: &str,
+    status: tools::AgentStatus,
+    active_turn_id: Option<&str>,
+) -> tools::AgentSnapshot {
+    tools::AgentSnapshot {
+        root_session_id: root_session_id.into(),
+        session_id: session_id.into(),
+        parent_session_id: root_session_id.into(),
+        canonical_path: canonical_path.into(),
+        task_name: canonical_path.rsplit('/').next().unwrap_or("child").into(),
+        role_name: "default".into(),
+        status,
+        resident: true,
+        resumable: true,
+        last_turn_id: Some("turn-0".into()),
+        active_turn_id: active_turn_id.map(str::to_string),
+        message: None,
+        result_truncated: false,
+        session_path: None,
+        reload_failure: None,
+        task_line: None,
+        activity_name: None,
+        activity_summary: None,
+        segment_started_at: None,
+    }
+}
+
+#[tokio::test]
+async fn subagent_late_submit_failure_preserves_newer_draft_and_blocks_during_root_global_ops() {
+    let snap_a = test_subagent_snapshot(
+        "root-sub-1",
+        "sid-a",
+        "/root/a",
+        tools::AgentStatus::Completed,
+        None,
+    );
+    let control = Arc::new(MockSubagentControl::new(vec![snap_a]));
+    let submit_gate = control.push_submit_gate();
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "root-sub-1".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/root-sub-1.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .with_test_agent_control(Arc::clone(&control) as Arc<dyn tools::AgentControl>);
+
+    let compact_hold = Arc::new(Notify::new());
+    let compact_hold_actor = Arc::clone(&compact_hold);
+    let compact_entered = Arc::new(Notify::new());
+    let compact_entered_actor = Arc::clone(&compact_entered);
+    let rewind_hold = Arc::new(Notify::new());
+    let rewind_hold_actor = Arc::clone(&rewind_hold);
+    let rewind_entered = Arc::new(Notify::new());
+    let rewind_entered_actor = Arc::clone(&rewind_entered);
+    let actor = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
+                }
+                SessionCommand::Compact { respond_to, .. } => {
+                    compact_entered_actor.notify_waiters();
+                    compact_hold_actor.notified().await;
+                    let _ = respond_to.send(Ok(false));
+                }
+                SessionCommand::Rewind { respond_to, .. } => {
+                    rewind_entered_actor.notify_waiters();
+                    rewind_hold_actor.notified().await;
+                    let _ = respond_to.send(RewindReport {
+                        message: "no rewind".into(),
+                        ..Default::default()
+                    });
+                }
+                SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                    let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
+                    break;
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+                SessionCommand::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui = {
+        let tui = Arc::clone(&tui);
+        tokio::spawn(async move {
+            let mut view = SharedTuiView(tui);
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                Some(term_rx),
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut view,
+            )
+            .await
+        })
+    };
+
+    // Enter subagent A view in TuiView.
+    timeout(Duration::from_secs(1), async {
+        while tui.lock().unwrap().subagent_rows().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut guard = tui.lock().unwrap();
+        guard.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        let _ = guard.handle_crossterm(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::from(KeyCode::Enter),
+        ));
+        let _ = guard.draw();
+        assert_eq!(guard.active_subagent_path(), Some("/root/a"));
+    }
+
+    // Type "v1" and submit via Enter -> enters MockSubagentControl::submit_subagent_user_message.
+    for ch in ['v', '1'] {
+        term_tx
+            .send(unprompted_terminal_event(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::from(KeyCode::Char(ch)),
+            )))
+            .unwrap();
+    }
+    term_tx
+        .send(unprompted_terminal_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::from(KeyCode::Enter),
+        )))
+        .unwrap();
+    timeout(Duration::from_secs(1), control.submit_entered.notified())
+        .await
+        .expect("submit entered");
+    assert_eq!(control.submit_calls.load(Ordering::SeqCst), 1);
+
+    // While submit is in flight, user edits draft (generation increments).
+    for ch in ['-', 'v', '2'] {
+        term_tx
+            .send(unprompted_terminal_event(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::from(KeyCode::Char(ch)),
+            )))
+            .unwrap();
+    }
+    timeout(Duration::from_secs(1), async {
+        while tui.lock().unwrap().input.buffer() != "v1-v2" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Release submit gate with failure -> newer draft "v1-v2" must NOT be overwritten.
+    submit_gate
+        .send(Err(tools::SubagentError::Runtime(
+            "child unavailable".into(),
+        )))
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while tui.lock().unwrap().toast.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tui.lock().unwrap().input.buffer(), "v1-v2");
+
+    // Start root /compact and verify subagent submit is rejected while keeping draft.
+    {
+        tui.lock().unwrap().toast = None;
+    }
+    input_tx.send(InputEvent::Line("/compact".into())).unwrap();
+    timeout(Duration::from_secs(1), compact_entered.notified())
+        .await
+        .unwrap();
+    term_tx
+        .send(unprompted_terminal_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::from(KeyCode::Enter),
+        )))
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while tui.lock().unwrap().toast.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        control.submit_calls.load(Ordering::SeqCst),
+        1,
+        "subagent submit must be rejected while root /compact is running"
+    );
+    assert_eq!(tui.lock().unwrap().input.buffer(), "v1-v2");
+
+    compact_hold.notify_waiters();
+    timeout(Duration::from_secs(1), async {
+        sleep(Duration::from_millis(20)).await;
+    })
+    .await
+    .unwrap();
+
+    // Also verify RewindConfirm (rewind_rx) blocks subagent submit while keeping draft.
+    {
+        tui.lock().unwrap().toast = None;
+    }
+    input_tx
+        .send(InputEvent::RewindConfirm { target: 0 })
+        .unwrap();
+    timeout(Duration::from_secs(1), rewind_entered.notified())
+        .await
+        .unwrap();
+    term_tx
+        .send(unprompted_terminal_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::from(KeyCode::Enter),
+        )))
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while tui.lock().unwrap().toast.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        control.submit_calls.load(Ordering::SeqCst),
+        1,
+        "subagent submit must be rejected while root /rewind is running"
+    );
+    assert_eq!(tui.lock().unwrap().input.buffer(), "v1-v2");
+
+    rewind_hold.notify_waiters();
+    input_tx.send(InputEvent::Eof).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(1), ui).await.unwrap().unwrap(),
+        0
+    );
+    actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn subagent_unhosted_commands_emit_readonly_system_text() {
+    let snap_a = test_subagent_snapshot(
+        "root-unhosted-1",
+        "sid-a",
+        "/root/a",
+        tools::AgentStatus::Completed,
+        None,
+    );
+    let control = Arc::new(MockSubagentControl::new(vec![snap_a]));
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "root-unhosted-1".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/root-unhosted-1.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .with_test_agent_control(Arc::clone(&control) as Arc<dyn tools::AgentControl>);
+
+    let mut rt = runtime_with_handle(handle);
+    let mut view = RecordingView::new();
+    rt.dispatch_input(InputEvent::Line("/subagents".into()), &mut view)
+        .await;
+    rt.dispatch_input(InputEvent::Line("/agents".into()), &mut view)
+        .await;
+    let systems = view.systems.lock().unwrap();
+    assert!(
+        systems.iter().any(|s| s.contains("/root/a")),
+        "expected /subagents summary in {systems:?}"
+    );
+    assert!(
+        systems.iter().any(|s| s.contains("default")),
+        "expected /agents role summary in {systems:?}"
+    );
+}
+
+#[tokio::test]
+async fn subagent_ctrl_c_dedupes_in_flight_and_keeps_unconfirmed_not_interrupted() {
+    let snap_a = test_subagent_snapshot(
+        "root-cancel-1",
+        "sid-a",
+        "/root/a",
+        tools::AgentStatus::Running,
+        Some("turn-a1"),
+    );
+    let snap_b = test_subagent_snapshot(
+        "root-cancel-1",
+        "sid-b",
+        "/root/b",
+        tools::AgentStatus::Running,
+        Some("turn-b1"),
+    );
+    let control = Arc::new(MockSubagentControl::new(vec![snap_a, snap_b]));
+    let first_cancel_gate = control.push_cancel_gate();
+    let second_cancel_gate = control.push_cancel_gate();
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "root-cancel-1".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/root-cancel-1.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .with_test_agent_control(Arc::clone(&control) as Arc<dyn tools::AgentControl>);
+
+    let actor = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
+                }
+                SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                    let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
+                    break;
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+                SessionCommand::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui = {
+        let tui = Arc::clone(&tui);
+        tokio::spawn(async move {
+            let mut view = SharedTuiView(tui);
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                Some(term_rx),
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut view,
+            )
+            .await
+        })
+    };
+
+    // Enter subagent A.
+    timeout(Duration::from_secs(1), async {
+        while tui.lock().unwrap().subagent_rows().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut guard = tui.lock().unwrap();
+        guard.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        let _ = guard.handle_crossterm(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::from(KeyCode::Enter),
+        ));
+        let _ = guard.draw();
+        assert_eq!(guard.active_subagent_path(), Some("/root/a"));
+    }
+
+    // Send Ctrl+C via terminal AND a duplicate SubagentCancel directly for same (session_id, turn_id).
+    term_tx
+        .send(unprompted_terminal_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        )))
+        .unwrap();
+    timeout(Duration::from_secs(1), control.cancel_entered.notified())
+        .await
+        .expect("first cancel entered");
+    input_tx
+        .send(InputEvent::SubagentCancel {
+            root_session_id: "root-cancel-1".into(),
+            session_id: "sid-a".into(),
+            agent_path: "/root/a".into(),
+            expected_turn_id: Some("turn-a1".into()),
+        })
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        control.cancel_calls.load(Ordering::SeqCst),
+        1,
+        "duplicate SubagentCancel for same (session_id, turn_id) must dedupe while in flight"
+    );
+    assert_eq!(
+        tui.lock().unwrap().subagent_cancel_status_line(),
+        Some("Stopping…")
+    );
+
+    // TimedOut shows feedback, clears Stopping…, and does NOT mark subagent A Interrupted.
+    first_cancel_gate
+        .send(Ok(tools::HostCancelOutcome::TimedOut))
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while tui.lock().unwrap().subagent_cancel_status_line() == Some("Stopping…") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let guard = tui.lock().unwrap();
+        assert!(guard.toast.is_some(), "TimedOut must display feedback");
+        let snap_a_now = guard
+            .subagent_rows()
+            .iter()
+            .find(|r| r.session_id == "sid-a")
+            .unwrap();
+        assert_eq!(
+            snap_a_now.status,
+            tools::AgentStatus::Running,
+            "unconfirmed TimedOut must not mark subagent Interrupted"
+        );
+    }
+
+    // Start another in-flight cancel on A, then switch to subagent B before late TimedOut returns.
+    {
+        tui.lock().unwrap().toast = None;
+    }
+    term_tx
+        .send(unprompted_terminal_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        )))
+        .unwrap();
+    timeout(Duration::from_secs(1), control.cancel_entered.notified())
+        .await
+        .expect("second cancel entered");
+    {
+        let mut guard = tui.lock().unwrap();
+        guard.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        let _ = guard.handle_crossterm(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::from(KeyCode::Down),
+        ));
+        let _ = guard.handle_crossterm(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::from(KeyCode::Enter),
+        ));
+        let _ = guard.draw();
+        assert_eq!(guard.active_subagent_path(), Some("/root/b"));
+        guard.toast = None;
+    }
+
+    second_cancel_gate
+        .send(Ok(tools::HostCancelOutcome::TimedOut))
+        .unwrap();
+    tokio::task::yield_now().await;
+    sleep(Duration::from_millis(20)).await;
+    {
+        let guard = tui.lock().unwrap();
+        assert_eq!(guard.active_subagent_path(), Some("/root/b"));
+        assert_eq!(
+            guard.subagent_cancel_status_line(),
+            Some("Ctrl+C stop turn")
+        );
+        assert!(
+            guard.toast.is_none(),
+            "late cancel receipt for A must not mutate or toast on B view"
+        );
+    }
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(1), ui).await.unwrap().unwrap(),
+        0
+    );
+    actor.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
+    struct LocalSkillSource {
+        gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    }
+    impl skills::DiscoverySource for LocalSkillSource {
+        fn read(
+            &self,
+            path: PathBuf,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<u8>, skills::SkillSourceError>> + Send>,
+        > {
+            Box::pin(async move {
+                match std::fs::read(&path) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        Err(skills::SkillSourceError::not_found())
+                    }
+                    Err(err) => Err(skills::SkillSourceError::new(err.to_string())),
+                }
+            })
+        }
+
+        fn list(
+            &self,
+            path: PathBuf,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<skills::SkillSourceEntry>, skills::SkillSourceError>,
+                    > + Send,
+            >,
+        > {
+            let gate = self.gate.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some((started, release)) = gate {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                let entries = match std::fs::read_dir(&path) {
+                    Ok(rd) => rd,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(Vec::new());
+                    }
+                    Err(err) => return Err(skills::SkillSourceError::new(err.to_string())),
+                };
+                let mut out = Vec::new();
+                for entry in entries {
+                    let entry =
+                        entry.map_err(|err| skills::SkillSourceError::new(err.to_string()))?;
+                    let is_dir = entry
+                        .file_type()
+                        .map_err(|err| skills::SkillSourceError::new(err.to_string()))?
+                        .is_dir();
+                    out.push(skills::SkillSourceEntry {
+                        is_dir,
+                        path: entry.path(),
+                    });
+                }
+                Ok(out)
+            })
+        }
+    }
+
+    struct NoopChildResolver;
+
+    #[async_trait::async_trait]
+    impl shell::ChildConfigResolver for NoopChildResolver {
+        async fn resolve(
+            &self,
+            _: &shell::PersistedChildConfig,
+        ) -> Result<shell::ChildSessionConfig, shell::ReloadConfigError> {
+            Err(shell::ReloadConfigError::SourceMissing)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let child_probes: Arc<Mutex<Vec<sampler::ScriptedProbe>>> = Arc::new(Mutex::new(Vec::new()));
+    let child_probes_factory = Arc::clone(&child_probes);
+    let (sampler, _) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![ToolCall {
+                id: "spawn-worker".into(),
+                name: "spawn_agent".into(),
+                arguments: serde_json::json!({
+                    "task_name": "worker",
+                    "message": "init child",
+                    "fork_turns": "none",
+                })
+                .to_string(),
+            }],
+        ),
+        completed_text("root ok"),
+    ]);
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: root.join("storage"),
+        })
+        .with_skill_roots(None, None, None)
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildResolver))
+        .with_child_sampler_factory(move |_cfg| {
+            let (child_sampler, child_probe) = scripted_handle(vec![
+                completed_text("worker init ok"),
+                completed_text("worker skill ok"),
+            ]);
+            child_probes_factory.lock().unwrap().push(child_probe);
+            child_sampler
+        })
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .expect("session");
+
+    let source = Arc::new(LocalSkillSource {
+        gate: Mutex::new(None),
+    });
+    handle
+        .extensions()
+        .set_discovery_source(Some(source.clone()));
+    handle.extensions().configure_skills(
+        skills::SkillsConfig::default(),
+        skills::DiscoveryRoots {
+            cwd: ws.clone(),
+            git_root: None,
+            user_dir: None,
+            home: None,
+            config_dir: None,
+        },
+        Arc::new(skills::SkillCatalog::default()),
+    );
+
+    // Spawn a real subagent /root/worker via root prompt before writing the new skill.
+    let ctl = handle.agent_control().expect("manager control");
+    let spawn_prompt = handle
+        .submit_prompt("spawn worker".into())
+        .expect("submit root spawn prompt");
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_prompt.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    timeout(Duration::from_secs(3), async {
+        while ctl
+            .snapshots()
+            .await
+            .unwrap()
+            .iter()
+            .find(|s| s.canonical_path == "/root/worker")
+            .is_none_or(|s| s.status == tools::AgentStatus::Running)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let ext = handle.extensions().clone();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui = {
+        let tui = Arc::clone(&tui);
+        tokio::spawn(async move {
+            let mut view = SharedTuiView(tui);
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                Some(term_rx),
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut view,
+            )
+            .await
+        })
+    };
+
+    // Enter /root/worker view while TuiView::skill_slash is empty.
+    timeout(Duration::from_secs(2), async {
+        while tui.lock().unwrap().subagent_rows().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut guard = tui.lock().unwrap();
+        guard.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        let _ = guard.handle_crossterm(enter_key());
+        let _ = guard.draw();
+        assert_eq!(guard.active_subagent_path(), Some("/root/worker"));
+    }
+
+    // Write fresh skill on disk and mark skills_dirty on the root host (no /reload).
+    let skill_dir = ws.join(".tandrio/skills/fresh-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: fresh-skill\ndescription: Fresh\n---\nFRESH-SKILL-BODY $ARGUMENTS\n",
+    )
+    .unwrap();
+    let scan_started = Arc::new(tokio::sync::Notify::new());
+    let scan_release = Arc::new(tokio::sync::Notify::new());
+    *source.gate.lock().unwrap() = Some((scan_started.clone(), scan_release.clone()));
+    ext.mark_skills_dirty();
+
+    // Type `/fresh-skill hello` directly in TuiView while skill_slash has NOT refreshed yet, then Enter.
+    for ch in "/fresh-skill hello".chars() {
+        term_tx
+            .send(unprompted_terminal_event(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::from(KeyCode::Char(ch)),
+            )))
+            .unwrap();
+    }
+    timeout(Duration::from_secs(2), async {
+        while tui.lock().unwrap().input.buffer() != "/fresh-skill hello" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let image = protocol::ImageRef::remote("https://example.test/skill-attachment.png").unwrap();
+    assert!(tui.lock().unwrap().input.insert_image(image.clone()));
+    term_tx
+        .send(unprompted_terminal_event(enter_key()))
+        .unwrap();
+
+    timeout(Duration::from_secs(2), scan_started.notified())
+        .await
+        .expect("skill scan started");
+    term_tx
+        .send(unprompted_terminal_event(crossterm::event::Event::Key(
+            KeyCode::Esc.into(),
+        )))
+        .unwrap();
+    let returned = timeout(Duration::from_secs(2), async {
+        while tui.lock().unwrap().active_subagent_path().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    scan_release.notify_one();
+    returned.expect("Esc must return to root while child skill discovery is pending");
+    {
+        let mut view = tui.lock().unwrap();
+        view.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        view.handle_crossterm(enter_key());
+        view.draw().unwrap();
+        assert_eq!(view.active_subagent_path(), Some("/root/worker"));
+    }
+
+    // Child probe must receive expanded skill turn, live ExtensionOps catalog must refresh, and draft clears.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let sent = {
+                let probes = child_probes.lock().unwrap();
+                probes.first().is_some_and(|probe| {
+                    probe.requests.lock().unwrap().iter().any(|req| {
+                        req.items.iter().any(|item| {
+                            matches!(item, ConversationItem::User(u) if u.content.contains("FRESH-SKILL-BODY hello") && u.images == std::slice::from_ref(&image))
+                        })
+                    })
+                })
+            };
+            if sent && tui.lock().unwrap().input.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dirty skill must refresh live catalog and invoke child turn");
+    assert!(!ext.skills_dirty());
+    assert!(ext.skills_status().iter().any(|s| s.name == "fresh-skill"));
+    assert!(
+        tui.lock().unwrap().toast.is_none(),
+        "dirty skill invocation must not show Only available in root session toast"
+    );
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), ui).await.unwrap().unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_tui_steer_preserves_model_turn_result_and_ctrl_c_allows_new_human_turn() {
+    use protocol::{AgentMessageKind, AgentTurnStatus};
+    use tools::AgentStatus;
+
+    const WORKER: &str = "/root/worker";
+    const STEER: &str = "review the previous draft instead";
+    const HUMAN: &str = "start the new direction";
+    const TAIL: &str = "FINAL-TAIL";
+    let long_result = format!("RESULT-START {} {TAIL}", "复核".repeat(7000));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let second_started = Arc::new(Notify::new());
+    let accepted = Arc::new(Notify::new());
+    let (child_sampler, child_probe) = scripted_handle(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("before steer", vec![]),
+            }],
+        },
+        completed_text(&long_result),
+        ScriptedResponse::Gated {
+            started: second_started.clone(),
+            release: Arc::new(Notify::new()),
+            events: vec![],
+        },
+        completed_text("human finished"),
+    ]);
+    let child_sampler = Mutex::new(Some(child_sampler));
+    let (root_sampler, root_probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "spawn-worker",
+                "spawn_agent",
+                r#"{"task_name":"worker","message":"initial model work","fork_turns":"none"}"#,
+            )],
+        ),
+        completed_text("worker started"),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "list-worker",
+                "list_agents",
+                r#"{"path_prefix":"/root/worker"}"#,
+            )],
+        ),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "follow-up",
+                "send_agent_message",
+                r#"{"target":"/root/worker","message":"second model turn","mode":"queue"}"#,
+            )],
+        ),
+        completed_text("follow-up sent"),
+        completed_text("notices inspected"),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: workspace.join("sessions"),
+        })
+        .with_skill_roots(None, None, None)
+        .with_subagents(true)
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
+        .with_child_sampler_factory(move |_| {
+            child_sampler
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one child sampler")
+        })
+        .with_child_observer({
+            let accepted = accepted.clone();
+            move |child| {
+                child.set_subagent_taint_test_hold(Some(shell::session::SubagentTaintTestHold {
+                    started: accepted.clone(),
+                    release: Arc::new(Notify::new()),
+                }));
+            }
+        })
+        .with_sampler_override(root_sampler);
+    let handle = AgentHost::new_session(
+        workspace,
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    let control = handle.agent_control().unwrap();
+    let root_path = handle.session_path();
+    let spawn = handle.submit_prompt("launch worker".into()).unwrap();
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let initial_turn = control
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.canonical_path == WORKER)
+        .unwrap()
+        .active_turn_id
+        .unwrap();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (term_tx, term_rx) = mpsc::unbounded_channel();
+    let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui = {
+        let tui = tui.clone();
+        tokio::spawn(async move {
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                Some(term_rx),
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut SharedTuiView(tui),
+            )
+            .await
+        })
+    };
+    let wait_for_parent_notice = |turn_id: String| {
+        let path = root_path.clone();
+        async move {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let history = tokio::fs::read_to_string(&path).await.unwrap();
+                    if history.lines().filter_map(|line| serde_json::from_str::<ConversationItem>(line).ok()).any(|item| {
+                        matches!(item, ConversationItem::AgentMessage(msg) if msg.kind == AgentMessageKind::TurnResult && msg.turn_id.as_deref() == Some(turn_id.as_str()))
+                    }) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("model turn notice should be persisted in the parent transcript");
+        }
+    };
+    let open_worker = |active_turn: &str| {
+        let mut view = tui.lock().unwrap();
+        assert!(view.subagent_rows().iter().any(|row| {
+            row.canonical_path == WORKER && row.active_turn_id.as_deref() == Some(active_turn)
+        }));
+        view.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        assert_eq!(view.handle_crossterm(enter_key()), None);
+        view.draw().unwrap();
+        assert_eq!(view.active_subagent_path(), Some(WORKER));
+    };
+    let wait_for_tui_running = |expected: Option<String>| {
+        let tui = tui.clone();
+        async move {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let active = tui
+                        .lock()
+                        .unwrap()
+                        .subagent_rows()
+                        .iter()
+                        .find(|row| row.canonical_path == WORKER)
+                        .and_then(|row| row.active_turn_id.clone());
+                    if let Some(active) = active {
+                        if expected.as_ref().is_none_or(|id| *id == active) {
+                            break active;
+                        }
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("TUI should observe the running child turn")
+        }
+    };
+    let wait_for_result = |expected: AgentStatus, turn: Option<String>| {
+        let control = control.clone();
+        async move {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let listed = control.list_agents(Some(WORKER)).await.unwrap();
+                    if let Some(row) = listed.agents.into_iter().next() {
+                        if row.agent_status == expected
+                            && row.last_turn_id.is_some()
+                            && turn
+                                .as_ref()
+                                .is_none_or(|id| row.last_turn_id.as_ref() == Some(id))
+                        {
+                            break row;
+                        }
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("expected ended turn from list_agents")
+        }
+    };
+    let submit = |text: &'static str| {
+        let tui = tui.clone();
+        let term_tx = term_tx.clone();
+        async move {
+            term_tx
+                .send(unprompted_terminal_event(crossterm::event::Event::Paste(
+                    text.into(),
+                )))
+                .unwrap();
+            timeout(Duration::from_secs(5), async {
+                while tui.lock().unwrap().input.buffer() != text {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                term_tx
+                    .send(unprompted_terminal_event(enter_key()))
+                    .unwrap();
+                while !tui.lock().unwrap().input.is_empty() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("Enter should submit and clear the child draft on acknowledgement");
+        }
+    };
+
+    wait_for_tui_running(Some(initial_turn.clone())).await;
+    open_worker(&initial_turn);
+    let finish_sample = async {
+        timeout(Duration::from_secs(5), accepted.notified())
+            .await
+            .unwrap();
+        assert_eq!(child_probe.captured_requests().len(), 1);
+        assert_eq!(tui.lock().unwrap().input.buffer(), STEER);
+        release.notify_one();
+    };
+    tokio::join!(submit(STEER), finish_sample);
+    let row = wait_for_result(AgentStatus::Completed, Some(initial_turn.clone())).await;
+    assert_eq!(row.truncated, Some(true));
+    let tail = row.last_message.unwrap();
+    assert!(tail.starts_with("[已截断，仅保留最后 32 KiB]"));
+    assert!(tail.ends_with(TAIL));
+    assert!(tail.len() <= 32 * 1024);
+    let requests = child_probe.captured_requests();
+    assert!(requests[1]
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(user) if user.content == STEER)));
+
+    {
+        let mut view = tui.lock().unwrap();
+        view.handle_crossterm(crossterm::event::Event::Key(KeyCode::Esc.into()));
+        assert!(view.active_subagent_path().is_none());
+    }
+    wait_for_parent_notice(initial_turn.clone()).await;
+    input_tx
+        .send(InputEvent::Line("send the model follow-up".into()))
+        .unwrap();
+    timeout(Duration::from_secs(5), second_started.notified())
+        .await
+        .unwrap();
+    let cancelled_turn = control
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.canonical_path == WORKER)
+        .unwrap()
+        .active_turn_id
+        .unwrap();
+    wait_for_tui_running(Some(cancelled_turn.clone())).await;
+    let listed = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(result) = root_probe.captured_requests().iter().find_map(|request| {
+                request.items.iter().find_map(|item| match item {
+                    ConversationItem::ToolResult(result)
+                        if result.tool_call_id == "list-worker" =>
+                    {
+                        Some(result.clone())
+                    }
+                    _ => None,
+                })
+            }) {
+                break result;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("parent should receive a list_agents tool result");
+    assert_eq!(listed.ok, Some(true));
+    let model_listing: tools::AgentListResult = serde_json::from_str(&listed.content)
+        .expect("the full list_agents result must be valid JSON at the model boundary");
+    assert_eq!(model_listing.agents.len(), 1);
+    assert_eq!(
+        model_listing.agents[0].last_turn_id.as_deref(),
+        Some(initial_turn.as_str())
+    );
+    assert_eq!(model_listing.agents[0].truncated, Some(true));
+    assert_eq!(
+        model_listing.agents[0].last_message.as_deref(),
+        Some(tail.as_str())
+    );
+    assert_ne!(cancelled_turn, initial_turn);
+    open_worker(&cancelled_turn);
+    term_tx
+        .send(unprompted_terminal_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        )))
+        .unwrap();
+    wait_for_result(AgentStatus::Interrupted, Some(cancelled_turn.clone())).await;
+    wait_for_parent_notice(cancelled_turn.clone()).await;
+    assert_eq!(tui.lock().unwrap().active_subagent_path(), Some(WORKER));
+    submit(HUMAN).await;
+    let row = wait_for_result(AgentStatus::Completed, None).await;
+    assert_ne!(row.last_turn_id.as_deref(), Some(cancelled_turn.as_str()));
+    assert_eq!(row.last_message.as_deref(), Some("human finished"));
+    let requests = child_probe.captured_requests();
+    assert!(requests[3]
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(user) if user.content == HUMAN)));
+
+    {
+        let mut view = tui.lock().unwrap();
+        view.handle_crossterm(crossterm::event::Event::Key(KeyCode::Esc.into()));
+        assert!(view.active_subagent_path().is_none());
+    }
+    input_tx
+        .send(InputEvent::Line("inspect parent notices".into()))
+        .unwrap();
+    let parent = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(request) = root_probe.captured_requests().into_iter().find(|request| {
+                request.items.iter().any(|item| matches!(item, ConversationItem::User(user) if user.content == "inspect parent notices"))
+            }) {
+                // The first request containing this root prompt has all delivered notices.
+                break request;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    let notices: Vec<_> = parent
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(message)
+                if message.kind == AgentMessageKind::TurnResult
+                    && message.sender_path == WORKER =>
+            {
+                Some(message)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices.len(),
+        2,
+        "only model-initiated turns notify the parent"
+    );
+    let completed = notices
+        .iter()
+        .find(|msg| msg.turn_id.as_deref() == Some(initial_turn.as_str()))
+        .unwrap();
+    assert_eq!(completed.status, Some(AgentTurnStatus::Completed));
+    assert!(completed.truncated);
+    assert!(completed.body.starts_with("RESULT-START"));
+    assert!(completed.body.len() <= 8 * 1024);
+    assert!(!completed.body.contains(TAIL));
+    assert!(notices.iter().any(
+        |msg| msg.turn_id.as_deref() == Some(cancelled_turn.as_str())
+            && msg.status == Some(AgentTurnStatus::Interrupted)
+    ));
+    assert!(!parent.items.iter().any(|item| matches!(item, ConversationItem::User(user) if user.content == STEER || user.content == HUMAN)));
+
+    input_tx.send(InputEvent::Eof).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), ui).await.unwrap().unwrap(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_directory_reopens_with_source_only_role_reload() {
+    use crossterm::event::{Event, KeyEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let home = root.join("home");
+    let user = home.join(".tandrio");
+    let repo = root.join("workspace");
+    let workspace = repo.join("pkg");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let from = user.join("agents/migrator.md");
+    let to = workspace.join(".tandrio/agents/migrator.md");
+    std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::write(&from, "---\nname: migrator\ndescription: Identical definition\n---\nPRIVATE_ROLE_INSTRUCTIONS with api_key=fixture-secret\n").unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session(
+        workspace,
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring()
+            .with_storage(chat::SessionStorageLayout {
+                root: root.join("sessions"),
+            })
+            .with_subagents(true)
+            .with_skill_roots(Some(user), Some(home), None)
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+    let mut runtime = runtime_with_handle(handle);
+    let mut view = TuiView::headless_for_test(100, 30);
+    let assert_source = |view: &mut TuiView, selected: &str, previous: &str, location: &str| {
+        view.draw().unwrap();
+        let painted = view.test_backend().to_string();
+        assert!(
+            painted
+                .lines()
+                .any(|line| line.contains("migrator") && line.contains(selected)),
+            "{painted}"
+        );
+        for (label, count) in [(selected, "1"), (previous, "0")] {
+            assert!(
+                painted.lines().any(|line| {
+                    line.split_once('│')
+                        .and_then(|(_, rest)| rest.split_once('│'))
+                        .is_some_and(|(category, _)| category.split_whitespace().eq([label, count]))
+                }),
+                "expected {label} {count}:\n{painted}"
+            );
+        }
+        assert_eq!(view.handle_crossterm(Event::Paste("migrator".into())), None);
+        assert_eq!(view.handle_crossterm(enter_key()), None);
+        view.draw().unwrap();
+        let details = view.test_backend().to_string();
+        assert!(details.contains(location), "{details}");
+        assert!(details.contains("Identical definition"), "{details}");
+        assert!(!details.contains("PRIVATE_ROLE_INSTRUCTIONS"));
+        assert!(!details.contains("fixture-secret"));
+        assert_eq!(
+            view.handle_crossterm(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL
+            ))),
+            None
+        );
+        assert!(!view.overlay_open(OverlayKind::Agents));
+    };
+    runtime.handle_line("/agents".into(), &mut view).await;
+    assert_source(
+        &mut view,
+        "User",
+        "Project",
+        "~/.tandrio/agents/migrator.md",
+    );
+
+    std::fs::rename(&from, &to).unwrap();
+    runtime.handle_line("/reload".into(), &mut view).await;
+    let report = timeout(Duration::from_secs(5), runtime.reload_rx.take().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(report.contains("roles ("), "{report}");
+    runtime.handle_line("/agents".into(), &mut view).await;
+    assert_source(
+        &mut view,
+        "Project",
+        "User",
+        "Project · pkg/.tandrio/agents/migrator.md",
+    );
+    let repo_role = repo.join(".tandrio/agents/migrator.md");
+    std::fs::create_dir_all(repo_role.parent().unwrap()).unwrap();
+    std::fs::rename(to, repo_role).unwrap();
+    runtime.handle_line("/reload".into(), &mut view).await;
+    let report = timeout(Duration::from_secs(5), runtime.reload_rx.take().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(report.contains("roles ("), "{report}");
+    runtime.handle_line("/agents".into(), &mut view).await;
+    assert_source(
+        &mut view,
+        "Project",
+        "User",
+        "Project · .tandrio/agents/migrator.md",
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subagent_runtime_coalesces_repeated_submits_for_the_same_draft() {
+    let control = Arc::new(MockSubagentControl::new(vec![]));
+    let first = control.push_submit_gate();
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "root-repeat-submit".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/root-repeat-submit.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .with_test_agent_control(Arc::clone(&control) as Arc<dyn tools::AgentControl>);
+    let mut runtime = runtime_with_handle(handle);
+    let mut view = RecordingView::new();
+    let submit = |draft_generation| InputEvent::SubagentSubmit {
+        root_session_id: "root-repeat-submit".into(),
+        session_id: "sid-a".into(),
+        agent_path: "/root/a".into(),
+        expected_turn_id: Some("turn-1".into()),
+        draft_generation,
+        submission: crate::ui::Submission {
+            text: "one direction".into(),
+            image_spans: vec![],
+            command_text: "one direction".into(),
+        },
+    };
+    runtime.dispatch_input(submit(1), &mut view).await;
+    runtime.dispatch_input(submit(1), &mut view).await;
+    runtime.dispatch_input(submit(2), &mut view).await;
+    let second = timeout(Duration::from_secs(1), runtime.subagent_submit_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        second.draft_generation, 2,
+        "a revised draft remains independently submittable"
+    );
+    assert_eq!(control.submit_calls.load(Ordering::SeqCst), 2);
+    first
+        .send(Ok(tools::SubagentUserSubmitOutcome::SteeredTurn {
+            turn_id: "turn-1".into(),
+        }))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn subagent_review_copy_ignores_host_error_without_assistant_reply() {
+    let mut row = test_subagent_snapshot(
+        "root",
+        "child",
+        "/root/a",
+        tools::AgentStatus::Errored,
+        None,
+    );
+    row.message = Some("upstream failed".into());
+    let control = Arc::new(MockSubagentControl::new(vec![row]));
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "root".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/root.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .with_test_agent_control(control);
+    let mut runtime = runtime_with_handle(handle);
+    let mut view = TuiView::headless_for_test(100, 24);
+    runtime
+        .dispatch_input(
+            InputEvent::SubagentCopy {
+                session_id: "child".into(),
+                agent_path: "/root/a".into(),
+                last_only: true,
+            },
+            &mut view,
+        )
+        .await;
+    assert!(!view.overlay_open(OverlayKind::Copy));
+    assert!(view.toast.is_some());
 }

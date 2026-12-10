@@ -46,6 +46,8 @@ mod session_ops;
 
 #[cfg(test)]
 pub(crate) use rail_tasks::{RailTaskReceipt, RailTaskRefresh};
+#[cfg(test)]
+pub(crate) use restore::RestoreCapture;
 
 pub(crate) use crate::ui::UiOperation;
 pub use crate::ui::{ComposerDraft, InputEvent, PromptQueueView, SessionPickerEntry, Submission};
@@ -68,8 +70,9 @@ pub(crate) use overlay_build::{
     preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay, reload_model_catalog,
     rename_overlay_from, resume_picker_entries, rewind_picks_from_items, rewind_preview,
     show_rewind_report, skills_overlay_items, status_overlay_from, toggle_skill_enabled,
-    try_invoke_skill, unknown_skill_parts, SkillReloadContext, SkillToggleContext,
+    try_invoke_skill, SkillReloadContext, SkillToggleContext,
 };
+pub(crate) use overlay_build::{is_removed_skill_slash, unknown_skill_parts};
 pub(crate) use runtime::RouteMemory;
 #[cfg(test)]
 pub(crate) use runtime::{AfterCancel, CancelWait, SessionRuntime, StatusSnapshot};
@@ -3736,6 +3739,8 @@ models = [{ id = "a-model" }]
 
     let skills_cache = handle.skills_status();
     let session_dir = handle.session_path().parent().unwrap().to_path_buf();
+    let (subagent_submit_tx, subagent_submit_rx) = mpsc::unbounded_channel();
+    let (subagent_cancel_tx, subagent_cancel_rx) = mpsc::unbounded_channel();
     let mut rt = runtime::SessionRuntime {
         handle,
         permission,
@@ -3793,6 +3798,12 @@ models = [{ id = "a-model" }]
         show_timestamps: ShowTimestamps::On,
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
         route_memory,
+        in_flight_subagent_cancels: std::collections::HashSet::new(),
+        in_flight_subagent_submits: std::collections::HashSet::new(),
+        subagent_submit_tx,
+        subagent_submit_rx,
+        subagent_cancel_tx,
+        subagent_cancel_rx,
     };
 
     let cmd_dir = tempfile::tempdir().unwrap();

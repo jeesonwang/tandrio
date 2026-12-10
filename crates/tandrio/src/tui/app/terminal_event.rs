@@ -20,7 +20,11 @@ impl TuiView {
             }
         }
         self.dirty = true;
-        match event {
+        let input = match event {
+            Event::Key(key) if self.overlays.prompt_history.is_some() => {
+                self.handle_prompt_history_key(key);
+                None
+            }
             Event::Key(key) if permission_overlay::copy_selection_if_requested(self, &key) => None,
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
                 if let Some(state) = self.permission.as_mut() {
@@ -31,6 +35,43 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
+                if self.permission.is_none()
+                    && self.overlays.delete.is_none()
+                    && self.overlays.rewind.is_none()
+                    && (self.overlays.agents.is_some()
+                        || (self.overlays.subagents.is_some() && !self.modal_is_open()))
+                {
+                    self.cancel_esc_arm();
+                    self.overlays.close(OverlayKind::Subagents);
+                    self.overlays.close(OverlayKind::Agents);
+                    self.sync_queue_card_slot();
+                    return None;
+                }
+                if !self.subagent_view_stack.is_empty() {
+                    self.cancel_esc_arm();
+                    let other_modal = self.modal_is_open()
+                        || self.overlays.delete.is_some()
+                        || self.overlays.rewind.is_some()
+                        || self.overlays.copy.is_some()
+                        || self.overlays.status.is_some()
+                        || self.overlays.model.is_some()
+                        || self.overlays.effort.is_some()
+                        || self.overlays.fork.is_some()
+                        || self.overlays.rename.is_some();
+                    if self.permission.is_none() && other_modal {
+                        self.close_modal();
+                        self.overlays.delete = None;
+                        self.overlays.rewind = None;
+                        self.overlays.copy = None;
+                        self.overlays.status = None;
+                        self.overlays.model = None;
+                        self.overlays.effort = None;
+                        self.overlays.fork = None;
+                        self.overlays.rename = None;
+                        return None;
+                    }
+                    return self.handle_subagent_ctrl_c();
+                }
                 let editing = self.editing_queue.take();
                 let editing_prompt_id = editing.as_ref().map(|session| session.prompt_id.clone());
                 let edit_stash = editing.and_then(|session| session.stash);
@@ -39,7 +80,7 @@ impl TuiView {
                 self.close_modal();
                 self.overlays.copy = None;
                 self.overlays.status = None;
-                self.overlays.agents = None;
+                self.overlays.subagents = None;
                 self.overlays.model = None;
                 self.overlays.effort = None;
                 self.overlays.fork = None;
@@ -55,18 +96,21 @@ impl TuiView {
                 if self.modal_overlay_open() {
                     return None;
                 }
+                if !self.subagent_view_stack.is_empty() {
+                    self.cancel_esc_arm();
+                    self.toast(
+                        "Only available in root session",
+                        Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
+                    return None;
+                }
                 self.cancel_esc_arm();
                 Some(InputEvent::Eof)
             }
             Event::Key(key) if ctrl_char(&key, 'r') => {
-                if self.permission.is_some()
-                    || self.overlays.delete.is_some()
-                    || self.overlays.rewind.is_some()
-                {
-                    return None;
-                }
-                self.cancel_esc_arm();
-                Some(InputEvent::Line("/resume".into()))
+                self.open_prompt_history();
+                None
             }
             Event::Key(key) if ctrl_char(&key, 't') => {
                 self.cancel_esc_arm();
@@ -107,12 +151,19 @@ impl TuiView {
             {
                 None
             }
+            Event::Paste(text) if self.overlays.prompt_history.is_some() => {
+                if let Some(history) = &mut self.overlays.prompt_history {
+                    history.paste_query(&mut self.overlays.modal_list, &text);
+                }
+                None
+            }
             Event::Paste(text)
                 if self.overlays.resume.is_some()
                     || self.overlays.help.is_some()
                     || self.overlays.settings.is_some()
                     || self.overlays.skills.is_some()
-                    || self.overlays.mcps.is_some() =>
+                    || self.overlays.mcps.is_some()
+                    || self.overlays.agents.is_some() =>
             {
                 let page_step = self.overlay_page_step();
                 let ctx = OverlayCtx {
@@ -121,6 +172,7 @@ impl TuiView {
                     page_step,
                     queued: &self.queued,
                     cwd: &self.cwd,
+                    subagents: &self.subagents,
                 };
                 self.overlays.push_query_chars(text.chars(), ctx);
                 None
@@ -138,7 +190,7 @@ impl TuiView {
                     || self.overlays.resume.is_some()
                     || self.overlays.copy.is_some()
                     || self.overlays.status.is_some()
-                    || self.overlays.agents.is_some()
+                    || self.overlays.subagents.is_some()
                     || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()
                     || self.overlays.fork.is_some()
@@ -151,7 +203,8 @@ impl TuiView {
                 self.cancel_esc_arm();
                 self.focus = Focus::Input;
                 let home = dirs::home_dir();
-                if let Some(paths) = image_paths_from_paste(&text, &self.cwd, home.as_deref()) {
+                let paste_cwd = self.active_composer_cwd();
+                if let Some(paths) = image_paths_from_paste(&text, &paste_cwd, home.as_deref()) {
                     for path in &paths {
                         let _ = self
                             .input
@@ -162,6 +215,7 @@ impl TuiView {
                 } else {
                     self.input.insert_str(&text);
                 }
+                self.sync_active_draft_version();
                 self.sync_mention_list();
                 self.sync_queue_card_slot();
                 None
@@ -169,11 +223,76 @@ impl TuiView {
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Key(key) => {
                 let out = self.dispatch_key(key);
+                self.sync_active_draft_version();
                 self.sync_mention_list();
                 self.sync_queue_card_slot();
                 out
             }
             _ => None,
+        };
+        if input.is_none() && self.subagent_open_request.is_some() {
+            // The next draw installs the child. Restore the root stash and release
+            // the actor's edit hold while this navigation can still emit an event.
+            return self.abort_queue_edit();
+        }
+        input
+    }
+
+    fn open_prompt_history(&mut self) {
+        if self.modal_overlay_open() {
+            return;
+        }
+        self.cancel_esc_arm();
+        if !self.subagent_view_stack.is_empty() {
+            self.toast(
+                "Only available in root session",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return;
+        }
+        use crate::tui::overlays::prompt_history::PromptHistory;
+        self.overlays.prompt_history = Some(match &self.prompt_history_directory {
+            Some(directory) => {
+                PromptHistory::load(directory.clone(), self.transcript.show_timestamps())
+            }
+            None => PromptHistory::new(&self.transcript),
+        });
+        self.overlays.modal_list = crate::tui::modal_list::ModalListState::new();
+        self.overlays.modal_list.search_active = true;
+        self.overlays.modal_chrome = crate::tui::modal_window::ModalWindowState::new();
+        self.geometry.modal_row_hits.clear();
+        self.overlays.suspend_queue();
+    }
+
+    pub(super) fn poll_prompt_history(&mut self) {
+        if let Some(history) = &mut self.overlays.prompt_history {
+            self.dirty |= history.poll(&mut self.overlays.modal_list);
+        }
+    }
+
+    fn handle_prompt_history_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc || ctrl_char(&key, 'c') {
+            self.close_modal();
+            return;
+        }
+        if self.overlay_view_width() < 20 || self.overlay_view_height() < 6 {
+            return;
+        }
+        let Some(history) = &mut self.overlays.prompt_history else {
+            return;
+        };
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            if let Some(text) = history
+                .selected(&self.overlays.modal_list)
+                .map(str::to_owned)
+            {
+                self.close_modal();
+                self.set_input(&text);
+            }
+        } else {
+            let page = self.geometry.modal_row_hits.len().max(1) as isize;
+            history.handle_key(&mut self.overlays.modal_list, key, page);
         }
     }
 }

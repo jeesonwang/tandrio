@@ -57,6 +57,7 @@ fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshot {
         resident: true,
         resumable: true,
         last_turn_id: Some("turn-1".into()),
+        active_turn_id: None,
         message: None,
         result_truncated: false,
         session_path: None,
@@ -329,7 +330,7 @@ fn subagent_view_segment_notice_keeps_running_list() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_subagents(&[running]);
     assert_eq!(v.subagent_rows()[0].status, AgentStatus::Running);
-    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("/root/aa11"), "{painted}");
@@ -415,7 +416,7 @@ fn subagent_view_narrow_width_truncates_long_id_and_summary() {
 
     let mut v = TuiView::headless_for_test(24, 30);
     v.set_subagents(&[row]);
-    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("running"), "{painted}");
@@ -811,7 +812,7 @@ fn subagent_agents_list_is_one_row() {
     let mut v = TuiView::headless_for_test(120, 24);
     v.set_subagents(&rows);
     v.input.insert_str("parent next");
-    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("Subagents"), "{painted}");
@@ -830,7 +831,7 @@ fn subagent_agents_list_is_one_row() {
         event.is_none(),
         "enter submitted the parent composer: {event:?}"
     );
-    assert!(v.overlays.agents.is_none(), "enter left the card open");
+    assert!(v.overlays.subagents.is_none(), "enter left the card open");
     assert_eq!(v.subagent_open_request(), Some("/root/agent-done"));
     assert_eq!(v.input.buffer(), "parent next");
 }
@@ -867,7 +868,7 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
     );
 
     v.set_subagents(&rows);
-    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
     v.draw().expect("draw");
     let body = v.geometry.card_layout.as_ref().unwrap().body;
     assert!(
@@ -884,7 +885,10 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
     for _ in 0..target {
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     }
-    assert_eq!(v.overlays.agents.as_ref().expect("agents").selected, target);
+    assert_eq!(
+        v.overlays.subagents.as_ref().expect("subagents").selected,
+        target
+    );
     v.draw().expect("draw");
     let body = v.geometry.card_layout.as_ref().unwrap().body;
     let y = find_row_in(&v, body, "Omega target").expect("later row in the card");
@@ -897,11 +901,22 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
     );
 
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
-    assert!(v.overlays.agents.is_none());
+    assert!(v.overlays.subagents.is_none());
 }
 
 #[test]
 fn subagent_view_agents_command_is_read_only() {
+    assert!(matches!(
+        parse_input("/subagents"),
+        ParsedInput::Slash(SlashCommand::Subagents)
+    ));
+    match parse_input("/subagents close") {
+        ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
+            assert_eq!(command, "/subagents");
+            assert_eq!(usage, "/subagents");
+        }
+        other => panic!("close became a command: {other:?}"),
+    }
     assert!(matches!(
         parse_input("/agents"),
         ParsedInput::Slash(SlashCommand::Agents)
@@ -913,12 +928,18 @@ fn subagent_view_agents_command_is_read_only() {
         }
         other => panic!("close became a command: {other:?}"),
     }
-    let entry = crate::tui::slash_commands()
+    let subagents_entry = crate::tui::slash_commands()
+        .iter()
+        .find(|entry| entry.command == "/subagents")
+        .expect("/subagents");
+    assert_eq!(subagents_entry.help, "List subagents");
+    assert!(!subagents_entry.help.to_lowercase().contains("close"));
+    let agents_entry = crate::tui::slash_commands()
         .iter()
         .find(|entry| entry.command == "/agents")
         .expect("/agents");
-    assert_eq!(entry.help, "List subagents");
-    assert!(!entry.help.to_lowercase().contains("close"));
+    assert_eq!(agents_entry.help, "Browse agent roles");
+    assert!(!agents_entry.help.to_lowercase().contains("close"));
 }
 
 #[test]
@@ -1901,22 +1922,37 @@ fn subagent_transcript_opens_and_returns() {
         KeyCode::Char('c'),
         crossterm::event::KeyModifiers::CONTROL,
     ));
-    assert!(
-        matches!(ctrl_c, Some(crate::ui::InputEvent::CtrlC { .. })),
-        "{ctrl_c:?}"
+    assert_eq!(
+        ctrl_c, None,
+        "Ctrl+C on pending_init child must not cancel root"
     );
     v.draw().expect("draw");
     assert!(buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
 
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
     assert!(v.handle_crossterm(key_code(KeyCode::Char('p'))).is_none());
     assert_eq!(v.focus, Focus::Input);
     assert_eq!(v.input.buffer(), "p");
     v.input.insert_str("arent next");
     let submitted = v.handle_crossterm(key_code(KeyCode::Enter));
-    assert_eq!(
-        submitted,
-        Some(crate::ui::InputEvent::Line("parent next".into()))
-    );
+    let draft_generation = match submitted {
+        Some(crate::ui::InputEvent::SubagentSubmit {
+            ref session_id,
+            ref agent_path,
+            draft_generation,
+            ref submission,
+            ..
+        }) if session_id == OPEN_AGENT_SID
+            && agent_path == OPEN_AGENT
+            && submission.text == "parent next" =>
+        {
+            draft_generation
+        }
+        other => panic!("expected SubagentSubmit, got {other:?}"),
+    };
+    v.subagent_submit_settled(OPEN_AGENT_SID, draft_generation, Ok(()));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("SCROLL-TAIL"), "{painted}");
@@ -1942,13 +1978,13 @@ fn subagent_transcript_opens_and_returns() {
     assert!(!parent.contains("CHILD-BODY"), "{parent}");
     assert!(!parent.contains("fd156033"), "{parent}");
 
-    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
-    assert!(v.overlays.agents.is_some());
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.overlays.subagents.is_some());
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
-    assert!(v.overlays.agents.is_none());
+    assert!(v.overlays.subagents.is_none());
     v.draw().expect("draw");
     let painted = buffer_text(&v);
-    assert!(painted.contains("· pending_init"), "{painted}");
+    assert!(painted.contains("· running"), "{painted}");
     assert!(painted.contains("SCROLL-TAIL"), "{painted}");
     assert!(!painted.contains("No subagents"), "{painted}");
 
@@ -2338,6 +2374,8 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         persist_seq: 0,
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
+        last_turn_full_message: None,
+        last_turn_full_truncated: false,
     };
     store.write_record(&record).unwrap();
 
@@ -2700,6 +2738,8 @@ async fn subagent_transcript_replays_file() {
         persist_seq: 0,
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
+        last_turn_full_message: None,
+        last_turn_full_truncated: false,
     };
     store.write_record(&record).unwrap();
 
@@ -2990,6 +3030,7 @@ fn tui_multilevel_transcript_stack_drills_to_grandchild_and_returns_to_child_wit
     });
     let mut rec_snap = snapshot("/root/build/recovery", AgentStatus::Running);
     rec_snap.session_id = "sess-rec".into();
+    rec_snap.active_turn_id = Some("turn-rec".into());
     rec_snap.parent_session_id = "sess-build".into();
     rec_snap.task_line = Some("Investigate crash recovery".into());
     v.apply_event(&SessionEvent::SubagentUpdated {
@@ -3069,20 +3110,43 @@ fn tui_multilevel_transcript_stack_drills_to_grandchild_and_returns_to_child_wit
     v.draw().expect("draw updated grandchild");
     assert!(buffer_has(&v, "GRANDCHILD-LIVE-2"), "{}", buffer_text(&v));
 
-    // Typing text & Enter while at depth 2 submits to /root!
+    // Typing text & Enter while at depth 2 submits to active grandchild and preserves stack!
     assert!(v.handle_crossterm(key_code(KeyCode::Char('h'))).is_none());
     assert_eq!(v.focus, Focus::Input);
     v.input.insert_str("i root");
     let submit = v.handle_crossterm(key_code(KeyCode::Enter));
-    assert_eq!(submit, Some(crate::ui::InputEvent::Line("hi root".into())));
+    assert!(
+        matches!(
+            submit,
+            Some(crate::ui::InputEvent::SubagentSubmit {
+                ref session_id,
+                ref agent_path,
+                ref submission,
+                ..
+            }) if session_id == "sess-rec"
+                && agent_path == "/root/build/recovery"
+                && submission.text == "hi root"
+        ),
+        "{submit:?}"
+    );
     assert_eq!(v.subagent_view_stack.len(), 2);
 
-    // Ctrl+C while at depth 2 routes to /root and preserves stack!
+    // Ctrl+C while at depth 2 targets active grandchild and preserves stack!
     let ctrl_c = v.handle_crossterm(crate::tui::test_support::key_mod(
         KeyCode::Char('c'),
         crossterm::event::KeyModifiers::CONTROL,
     ));
-    assert!(matches!(ctrl_c, Some(crate::ui::InputEvent::CtrlC { .. })));
+    assert!(
+        matches!(
+            ctrl_c,
+            Some(crate::ui::InputEvent::SubagentCancel {
+                ref session_id,
+                ref agent_path,
+                ..
+            }) if session_id == "sess-rec" && agent_path == "/root/build/recovery"
+        ),
+        "{ctrl_c:?}"
+    );
     assert_eq!(v.subagent_view_stack.len(), 2);
 
     // Esc pops back to /root/build (len == 1) and shows updates received while drilled down
@@ -3205,11 +3269,11 @@ fn tui_agents_overlay_renders_tree_indentation_and_6_states() {
     assert!(!blob.contains("/tmp/"), "{blob}");
     assert!(!blob.contains("secret line"), "{blob}");
 
-    // Opening /agents selects in the same DFS sorted order
+    // Opening /subagents selects in the same DFS sorted order
     let mut v = TuiView::headless_for_test(120, 24);
     v.set_subagents(&unsorted);
-    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
-    v.draw().expect("draw agents");
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    v.draw().expect("draw subagents");
     // Index 3 is /root/build/recovery
     for _ in 0..3 {
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
@@ -3493,7 +3557,9 @@ fn subagent_view_page_up_down_with_input_focus_scrolls_child_not_parent() {
 fn closed_permission_ask_does_not_dismiss_agents_overlay_or_enter_queue() {
     let mut rt = crate::session_ui_tests::test_runtime();
     let mut v = TuiView::headless_for_test(100, 24);
-    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Agents {
+        roles: Vec::new(),
+    }));
     assert!(v.overlay_open(OverlayKind::Agents));
 
     let (closed_ask, rx) = child_ask("bash", "/root/dead");
@@ -5087,4 +5153,1438 @@ fn subagent_window_matches_turn_accepts_multi_phase_split_assistant_items() {
         vec![("Checking.", false), ("Ready.", false)],
         "multi-phase split assistant items must match Completed final_text as Persisted without replaying text"
     );
+}
+
+#[test]
+fn switching_between_root_and_two_subagents_preserves_independent_drafts_without_queue() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.set_follow_up_behavior(crate::config::FollowUpBehavior::Queue);
+    v.set_queue(&PromptQueueView {
+        unconfirmed: Vec::new(),
+        running_prompt_id: Some("root-turn-1".into()),
+        queued: vec![shell::QueuedPromptView {
+            prompt_id: "q-1".into(),
+            kind: shell::QueuedKind::Prompt,
+            preview: "queued root item".into(),
+            text: "queued root item".into(),
+            inject: false,
+            image_spans: Vec::new(),
+            leased: false,
+        }],
+    });
+    v.input.set_text("root draft");
+    assert!(v.input.insert_image(protocol::ImageRef::path("root.png")));
+    let root_draft_before = v.input_draft();
+
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.session_id = "sid-a".into();
+    snap_a.active_turn_id = Some("turn-a".into());
+    snap_a.task_line = Some("Task A".into());
+    let mut snap_b = snapshot("/root/b", AgentStatus::Completed);
+    snap_b.session_id = "sid-b".into();
+    snap_b.task_line = Some("Task B".into());
+    v.set_subagents(&[snap_a.clone(), snap_b.clone()]);
+    v.draw().expect("draw root");
+
+    // Open /root/a via /subagents
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw subagent A");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    assert!(
+        v.input.is_empty(),
+        "subagent A composer must start empty without root draft"
+    );
+    assert_eq!(v.subagent_cancel_status_line(), Some("Ctrl+C stop turn"));
+
+    // Type draft + image in /root/a, check no Queue/Steer/queued root mode text
+    v.input.set_text("draft a");
+    assert!(v.input.insert_image(protocol::ImageRef::path("a.png")));
+    v.draw().expect("draw subagent A with draft");
+    let painted_a = buffer_text(&v);
+    assert!(painted_a.contains("/root/a"), "{painted_a}");
+    assert!(painted_a.contains("Ctrl+C stop turn"), "{painted_a}");
+    assert!(!painted_a.contains("Queue"), "{painted_a}");
+    assert!(!painted_a.contains("Steer"), "{painted_a}");
+    assert!(!painted_a.contains("Send now"), "{painted_a}");
+    assert!(!painted_a.contains("queued root item"), "{painted_a}");
+
+    // Switch to /root/b via /subagents
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw subagent B");
+    assert_eq!(v.active_subagent_path(), Some("/root/b"));
+    assert!(v.input.is_empty(), "subagent B composer must start empty");
+    assert_eq!(v.subagent_cancel_status_line(), None);
+
+    v.input.set_text("draft b");
+    assert!(v.input.insert_image(protocol::ImageRef::path("b.png")));
+    let draft_b = v.input_draft();
+
+    // Switch back to /root/a via /subagents -> restores A draft + image
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw subagent A restored");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    assert_eq!(v.input.buffer(), "draft a[Image #1]");
+    assert_eq!(v.input.image_spans().len(), 1);
+    assert_eq!(
+        v.input.image_spans()[0].image,
+        protocol::ImageRef::path("a.png")
+    );
+
+    // Narrow 40-col terminal still identifies target path without Queue/Steer
+    v.test_backend_mut().resize(40, 24);
+    v.handle_crossterm(crossterm::event::Event::Resize(40, 24));
+    v.draw().expect("draw narrow subagent A");
+    let narrow_painted = buffer_text(&v);
+    assert!(narrow_painted.contains("/root/a"), "{narrow_painted}");
+    assert!(!narrow_painted.contains("Queue"), "{narrow_painted}");
+    assert!(!narrow_painted.contains("Steer"), "{narrow_painted}");
+
+    // Cancelling shows Stopping… instead of Ctrl+C stop turn
+    v.set_subagent_cancelling("sid-a", true);
+    assert_eq!(v.subagent_cancel_status_line(), Some("Stopping…"));
+    v.draw().expect("draw stopping");
+    assert!(buffer_has(&v, "Stopping…"), "{}", buffer_text(&v));
+
+    // Esc returns to root and restores root draft + image and root queue
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("draw root restored");
+    assert_eq!(v.active_subagent_path(), None);
+    assert_eq!(v.input_draft(), root_draft_before);
+    assert_eq!(v.queued.len(), 1);
+    assert_eq!(
+        v.session_drafts.get("sid-b").map(|d| &d.draft),
+        Some(&draft_b)
+    );
+}
+
+#[test]
+fn unloaded_subagent_replay_upgrades_in_place_on_reload_without_duplicate_history() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("initial prompt"),
+            ConversationItem::interjection_user("persisted steer"),
+            ConversationItem::assistant("initial reply", vec![]),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
+    unloaded.resident = false;
+    unloaded.resumable = true;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    v.draw().expect("draw parent");
+
+    // Open unloaded subagent replay view
+    open_selected_row(&mut v, OPEN_AGENT);
+    let view = v.active_subagent_view().expect("open replayed view");
+    assert!(!view.is_live(), "replayed view must start non-live");
+    assert_eq!(
+        view.transcript
+            .entries()
+            .iter()
+            .filter(
+                |e| matches!(e, TranscriptEntry::User { text, .. } if text == "persisted steer")
+            )
+            .count(),
+        1
+    );
+
+    // Simulate reload + duplicate PromptSteered mirror + new turn stream
+    let mut reloaded = running_snapshot(AgentStatus::Running);
+    reloaded.resident = true;
+    reloaded.active_turn_id = Some("turn-reloaded".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: reloaded });
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p-old".into(),
+        text: "initial prompt".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::PromptSteered {
+        prompt_id: "p-old".into(),
+        text: "persisted steer".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "initial reply".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::PromptSteered {
+        prompt_id: "p-old".into(),
+        text: "fresh reload steer".into(),
+    }));
+
+    // Upgrade open replay view in place
+    v.upgrade_replayed_subagent_view_to_live(OPEN_AGENT_SID, OPEN_AGENT);
+    assert!(
+        v.active_subagent_view().expect("view still open").is_live(),
+        "replayed view must upgrade to live in place"
+    );
+
+    // Subsequent live stream events append immediately
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "LIVE-STREAM-DELTA".into(),
+    }));
+    v.draw().expect("draw upgraded live view");
+
+    let entries = v.active_subagent_view().unwrap().transcript.entries();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "initial prompt"))
+            .count(),
+        1,
+        "initial prompt must not duplicate: {entries:?}"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(
+                |e| matches!(e, TranscriptEntry::User { text, .. } if text == "persisted steer")
+            )
+            .count(),
+        1,
+        "persisted interjection must not duplicate: {entries:?}"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(
+                |e| matches!(e, TranscriptEntry::User { text, .. } if text == "fresh reload steer")
+            )
+            .count(),
+        1,
+        "new PromptSteered must appear once: {entries:?}"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(
+                |e| matches!(e, TranscriptEntry::Assistant { text, .. } if text == "initial reply")
+            )
+            .count(),
+        1,
+        "initial reply must not duplicate: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| matches!(e, TranscriptEntry::Assistant { text, live: true, .. } if text.contains("LIVE-STREAM-DELTA"))),
+        "post-upgrade live delta must stream immediately: {entries:?}"
+    );
+}
+
+#[test]
+fn subagent_esc_returns_by_tree_ancestor_and_remembers_last_opened_row_in_list() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.echo_user("root question");
+    v.input.set_text("root unsent draft");
+
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.session_id = "sid-a".into();
+    let mut snap_a_sub = snapshot("/root/a/sub", AgentStatus::Running);
+    snap_a_sub.session_id = "sid-a-sub".into();
+    snap_a_sub.parent_session_id = "sid-a".into();
+    let mut snap_b = snapshot("/root/b", AgentStatus::Running);
+    snap_b.session_id = "sid-b".into();
+    v.set_subagents(&[snap_a, snap_a_sub, snap_b]);
+
+    // Open /subagents and press Ctrl+C -> only closes overlay, does not emit InputEvent::CtrlC
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.overlay_open(OverlayKind::Subagents));
+    assert!(v
+        .handle_crossterm(crate::tui::test_support::key_mod(
+            KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ))
+        .is_none());
+    assert!(!v.overlay_open(OverlayKind::Subagents));
+
+    // Reopen /subagents, select /root/a (index 0) and open
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("open /root/a");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+
+    // Inside /root/a, Esc does NOT trigger root double-Esc clear/rewind even with non-empty child draft
+    v.input.set_text("child a draft");
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("back to root");
+    assert_eq!(v.active_subagent_path(), None);
+    assert_eq!(v.input.buffer(), "root unsent draft");
+    assert!(
+        v.toast.is_none(),
+        "child Esc must not arm root double-Esc toast"
+    );
+
+    // Open /subagents again -> remembers last opened /root/a, enter /root/a, then drill down to /root/a/sub
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert_eq!(
+        v.overlays
+            .subagents
+            .as_ref()
+            .and_then(|s| s.selected_session_id.as_deref()),
+        Some("sid-a")
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("open /root/a again");
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("drill into /root/a/sub");
+    assert_eq!(
+        v.subagent_view_stack
+            .iter()
+            .map(|view| view.agent_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/root/a", "/root/a/sub"]
+    );
+
+    // Cross-branch switch from /root/a/sub to /root/b prunes unrelated frames
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("switch to /root/b");
+    assert_eq!(
+        v.subagent_view_stack
+            .iter()
+            .map(|view| view.agent_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/root/b"]
+    );
+
+    // Esc returns straight to root, and reopening /subagents remembers /root/b
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("return from /root/b to root");
+    assert!(v.subagent_view_stack.is_empty());
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert_eq!(
+        v.overlays
+            .subagents
+            .as_ref()
+            .and_then(|s| s.selected_session_id.as_deref()),
+        Some("sid-b")
+    );
+}
+
+#[test]
+fn subagent_overlay_live_removal_blocks_blind_enter_and_esc_closes_panels_first() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.session_id = "sid-a".into();
+    let mut snap_b = snapshot("/root/b", AgentStatus::Running);
+    snap_b.session_id = "sid-b".into();
+    let mut snap_c = snapshot("/root/c", AgentStatus::Completed);
+    snap_c.session_id = "sid-c".into();
+    v.set_subagents(&[snap_a.clone(), snap_b.clone(), snap_c.clone()]);
+
+    // Open /subagents and highlight /root/b
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(
+        v.overlays
+            .subagents
+            .as_ref()
+            .and_then(|s| s.selected_session_id.as_deref()),
+        Some("sid-b")
+    );
+
+    // Live update removes /root/b -> highlight invalidated, blind Enter stays open and does not open /root/c
+    v.set_subagents(&[snap_a.clone(), snap_c.clone()]);
+    v.draw().expect("draw invalidated subagents");
+    assert!(v
+        .overlays
+        .subagents
+        .as_ref()
+        .is_some_and(|s| s.selection_invalidated && s.selected_session_id.is_none()));
+    assert!(buffer_has(&v, "Selection removed"), "{}", buffer_text(&v));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    assert!(v.overlay_open(OverlayKind::Subagents));
+    assert_eq!(v.subagent_open_request(), None);
+    assert!(v.toast.is_some());
+
+    // Explicit Down re-selects /root/a, then Enter opens it
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    assert_eq!(v.subagent_open_request(), Some("/root/a"));
+    v.draw().expect("open /root/a");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+
+    // Inside subagent view, Esc closes foreground /subagents overlay before closing subagent view
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.overlay_open(OverlayKind::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!v.overlay_open(OverlayKind::Subagents));
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+
+    // Inside subagent view, Esc closes slash completion card before closing subagent view
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('/'))).is_none());
+    assert!(v.slash_card_open());
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!v.slash_card_open());
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+
+    // Inside subagent view, Esc closes @ mention completion card before closing subagent view
+    v.input.clear();
+    v.stub_mention_listing(vec!["src/main.rs".into()], false);
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('@'))).is_none());
+    assert!(v.mention_card_open());
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!v.mention_card_open());
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    v.input.clear();
+
+    // Direct Enter in subagent view emits SubagentSubmit cleanly
+    v.input.set_text("hello child");
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::SubagentSubmit {
+            ref session_id,
+            ref agent_path,
+            ref submission,
+            ..
+        }) if session_id == "sid-a"
+            && agent_path == "/root/a"
+            && submission.text == "hello child"
+    ));
+
+    // Next Esc returns to root
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert_eq!(v.active_subagent_path(), None);
+}
+
+#[test]
+fn replay_keeps_same_text_prompt_steered_across_turn_end_and_unpersisted_new_turn() {
+    let items = vec![
+        ConversationItem::user("turn 1"),
+        ConversationItem::interjection_user("continue"),
+        ConversationItem::assistant("reply 1", vec![]),
+    ];
+
+    // Case A: new turn starter not yet on disk -> previous turn's persisted interjection must not swallow it
+    let events_unpersisted = vec![
+        SessionEvent::PromptStarted {
+            prompt_id: "p-2".into(),
+            text: "turn 2".into(),
+            skill_name: None,
+        },
+        SessionEvent::PromptSteered {
+            prompt_id: "p-2".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 2".into(),
+        },
+    ];
+    let mut transcript_a = TranscriptModel::default();
+    super::subagent_transcript::replay_post_persisted_mirror_events(
+        &mut transcript_a,
+        &items,
+        &events_unpersisted,
+        &[],
+    );
+    assert_eq!(
+        transcript_a
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "continue"))
+            .count(),
+        2,
+        "unpersisted new turn PromptSteered must not be swallowed: {:?}",
+        transcript_a.entries()
+    );
+
+    // Case B: replay_slice starts in turn 1 and crosses TurnEnded into turn 2 with same steer text
+    let events_across_end = vec![
+        SessionEvent::PromptStarted {
+            prompt_id: "p-1".into(),
+            text: "turn 1".into(),
+            skill_name: None,
+        },
+        SessionEvent::PromptSteered {
+            prompt_id: "p-1".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 1 pending tail".into(),
+        },
+        SessionEvent::TurnEnded {
+            prompt_id: "p-1".into(),
+            outcome: TurnOutcome::Completed {
+                final_text: "reply 1 pending tail".into(),
+            },
+        },
+        SessionEvent::PromptStarted {
+            prompt_id: "p-2".into(),
+            text: "turn 2".into(),
+            skill_name: None,
+        },
+        SessionEvent::PromptSteered {
+            prompt_id: "p-2".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 2".into(),
+        },
+    ];
+    let mut transcript_b = TranscriptModel::default();
+    super::subagent_transcript::replay_post_persisted_mirror_events(
+        &mut transcript_b,
+        &items,
+        &events_across_end,
+        &[],
+    );
+    assert_eq!(
+        transcript_b
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "continue"))
+            .count(),
+        2,
+        "PromptSteered after TurnEnded must not be swallowed by prior turn's interjection: {:?}",
+        transcript_b.entries()
+    );
+
+    // Case C: turn 1 skipped as Persisted, followed by promptless turn 2 before disk advances to new starter
+    let events_promptless_after_skipped = vec![
+        SessionEvent::PromptStarted {
+            prompt_id: "p-1".into(),
+            text: "turn 1".into(),
+            skill_name: None,
+        },
+        SessionEvent::PromptSteered {
+            prompt_id: "p-1".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 1".into(),
+        },
+        SessionEvent::TurnEnded {
+            prompt_id: "p-1".into(),
+            outcome: TurnOutcome::Completed {
+                final_text: "reply 1".into(),
+            },
+        },
+        SessionEvent::StreamStarted,
+        SessionEvent::PromptSteered {
+            prompt_id: "p-2".into(),
+            text: "continue".into(),
+        },
+        SessionEvent::TextDelta {
+            text: "reply 2".into(),
+        },
+    ];
+    let mut transcript_c = TranscriptModel::default();
+    super::subagent_transcript::replay_post_persisted_mirror_events(
+        &mut transcript_c,
+        &items,
+        &events_promptless_after_skipped,
+        &[],
+    );
+    assert_eq!(
+        transcript_c
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "continue"))
+            .count(),
+        2,
+        "PromptSteered in promptless turn after skipped persisted turn must not be swallowed: {:?}",
+        transcript_c.entries()
+    );
+}
+
+#[test]
+fn subagent_empty_up_key_does_not_focus_hidden_root_queue() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.set_queue(&PromptQueueView {
+        unconfirmed: Vec::new(),
+        running_prompt_id: Some("root-turn-1".into()),
+        queued: vec![shell::QueuedPromptView {
+            prompt_id: "q-1".into(),
+            kind: shell::QueuedKind::Prompt,
+            preview: "queued root item".into(),
+            text: "queued root item".into(),
+            inject: false,
+            image_spans: Vec::new(),
+            leased: false,
+        }],
+    });
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.session_id = "sid-a".into();
+    v.set_subagents(&[snap_a]);
+    v.draw().expect("draw root");
+    assert!(v.overlays.queue_painted());
+
+    // Enter subagent view
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw subagent");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    assert!(v.input.is_empty());
+    assert!(!v.overlays.queue_focused());
+
+    // Pressing Up on empty subagent composer must not focus hidden root queue
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert!(!v.overlays.queue_focused());
+    assert!(!v.overlays.queue_painted());
+    assert_eq!(v.focus, Focus::Input);
+
+    // Direct Open(Queue) while in subagent view must also keep queue unfocused
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    assert!(!v.overlays.queue_focused());
+    assert!(!v.overlays.queue_painted());
+
+    // Composer remains editable in subagent view
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('x'))).is_none());
+    assert_eq!(v.input.buffer(), "x");
+
+    // Returning to root restores queue visibility and allows Up to focus queue when root composer is empty
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("draw root again");
+    assert!(v.overlays.queue_painted());
+    assert!(v.input.is_empty());
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert!(v.overlays.queue_focused());
+}
+
+#[test]
+fn upgrade_replayed_subagent_view_keeps_seen_resident_for_subsequent_unload_and_handles_empty_sid()
+{
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("initial prompt"),
+            ConversationItem::assistant("initial reply", vec![]),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
+    unloaded.resident = false;
+    unloaded.resumable = true;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    v.draw().expect("draw parent");
+
+    // Open replayed view (has session_id = OPEN_AGENT_SID)
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert!(!v.active_subagent_view().unwrap().is_live());
+
+    // Reload -> resident = true + mirror delta under session_id
+    let mut reloaded = running_snapshot(AgentStatus::Running);
+    reloaded.resident = true;
+    reloaded.active_turn_id = Some("turn-2".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: reloaded });
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "FROM-VIEW-SID".into(),
+    }));
+
+    // Call upgrade with empty session_id parameter: must still read view.session_id mirror
+    v.upgrade_replayed_subagent_view_to_live("", OPEN_AGENT);
+    assert!(v.active_subagent_view().unwrap().is_live());
+    assert!(
+        v.active_subagent_view()
+            .unwrap()
+            .transcript
+            .entries()
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Assistant { text, .. } if text.contains("FROM-VIEW-SID"))),
+        "upgrade with empty session_id must fall back to view.session_id mirror"
+    );
+
+    // Subsequent second unload (before set_subagents refresh) must freeze view.live = false
+    let mut unloaded_again = running_snapshot(AgentStatus::Completed);
+    unloaded_again.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: unloaded_again,
+    });
+    assert!(
+        !v.active_subagent_view().unwrap().is_live(),
+        "subsequent unload after in-place upgrade must freeze view"
+    );
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "POST-UNLOAD-LEAK".into(),
+    }));
+    assert!(
+        !v.active_subagent_view()
+            .unwrap()
+            .transcript
+            .entries()
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::Assistant { text, .. } if text.contains("POST-UNLOAD-LEAK")))
+    );
+
+    // Draft migration from empty-sid view to session_id must keep newer generation
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("back to parent");
+    let mut no_sid = snapshot("/root/no-sid", AgentStatus::Completed);
+    no_sid.session_id = String::new();
+    no_sid.resident = false;
+    no_sid.resumable = true;
+    v.set_subagents(&[no_sid]);
+    v.subagent_open_request = Some("/root/no-sid".into());
+    v.draw().expect("open no-sid view");
+    assert_eq!(v.active_subagent_path(), Some("/root/no-sid"));
+    v.session_drafts.insert(
+        "sid-real".into(),
+        super::VersionedDraft {
+            generation: 1,
+            draft: ComposerDraft {
+                text: "stale old draft".into(),
+                image_spans: Vec::new(),
+                image_counter: 0,
+            },
+        },
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('a'))).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('b'))).is_none());
+    v.upgrade_replayed_subagent_view_to_live("sid-real", "/root/no-sid");
+    assert_eq!(
+        v.session_drafts
+            .get("sid-real")
+            .map(|d| d.draft.text.as_str()),
+        Some("ab")
+    );
+}
+
+struct MockAgentCwdReader {
+    cwds: BTreeMap<String, std::path::PathBuf>,
+}
+
+#[async_trait::async_trait]
+impl tools::AgentControl for MockAgentCwdReader {
+    async fn spawn_agent(
+        &self,
+        _: &str,
+        _: String,
+        _: Option<&str>,
+        _: Option<tools::ForkTurns>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSpawnResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn send_agent_message(
+        &self,
+        _: &str,
+        _: String,
+        _: tools::AgentMessageMode,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSendResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn interrupt_agent(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentInterruptResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn list_agents(
+        &self,
+        _: Option<&str>,
+    ) -> Result<tools::AgentListResult, tools::SubagentError> {
+        Ok(tools::AgentListResult { agents: Vec::new() })
+    }
+    async fn wait_agent(
+        &self,
+        _: u64,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentWaitResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn terminate_agent(
+        &self,
+        _: &str,
+    ) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
+        Ok(tools::TreeCleanupReport::default())
+    }
+    async fn shutdown_descendants(&self) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
+        Ok(tools::TreeCleanupReport::default())
+    }
+    async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    fn has_open_agents(&self) -> bool {
+        false
+    }
+    fn read_transcript(&self, _: &str) -> Result<Vec<ConversationItem>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    fn agent_cwd(&self, target_path: &str) -> Option<std::path::PathBuf> {
+        self.cwds.get(target_path).cloned()
+    }
+    async fn list_tree_tasks(
+        &self,
+    ) -> Result<Vec<tools::TaskRecordSnapshot>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    async fn read_tree_task_log_page(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Result<tools::TaskLogPage, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn kill_tree_task(
+        &self,
+        _: Option<&str>,
+        _: &str,
+    ) -> Result<tools::KillOutcome, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+}
+
+#[test]
+fn subagent_composer_ignores_empty_enter_ctrl_o_and_up_and_blocks_root_shortcuts() {
+    use crate::tui::test_support::key_mod;
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_changes("root-session-1");
+    v.set_follow_up_behavior(crate::config::FollowUpBehavior::Queue);
+    v.set_queue(&PromptQueueView {
+        unconfirmed: Vec::new(),
+        running_prompt_id: Some("root-turn-1".into()),
+        queued: vec![shell::QueuedPromptView {
+            prompt_id: "q-1".into(),
+            kind: shell::QueuedKind::Prompt,
+            preview: "queued root item".into(),
+            text: "queued root item".into(),
+            inject: false,
+            image_spans: Vec::new(),
+            leased: false,
+        }],
+    });
+    v.foreground_bash_spawned("bash-1");
+
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.root_session_id = "root-session-1".into();
+    snap_a.session_id = "sid-a".into();
+    snap_a.active_turn_id = Some("turn-a".into());
+    v.set_subagents(&[snap_a]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw subagent");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+
+    // Empty composer: Enter / Ctrl+Enter / Ctrl+O / Up must all be no-ops (even under replace_pending).
+    assert!(v.input.is_empty());
+    v.set_session_replace_pending(true);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+    assert!(
+        v.toast.is_none(),
+        "empty subagent Enter during replace_pending must be a silent no-op"
+    );
+    v.set_session_replace_pending(false);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
+        None
+    );
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Up)), None);
+    assert!(!v.overlays.queue_focused());
+
+    // Blocked root shortcuts in subagent view: Shift+Tab, Ctrl+R, Ctrl+D, Ctrl+B.
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::BackTab)), None);
+    assert!(
+        v.toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("Only available in root session")),
+        "Shift+Tab must warn in subagent view"
+    );
+    v.toast = None;
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Tab, KeyModifiers::SHIFT)),
+        None
+    );
+    v.toast = None;
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert!(v
+        .toast
+        .as_ref()
+        .is_some_and(|t| t.text.contains("Only available in root session")));
+    v.toast = None;
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert!(v
+        .toast
+        .as_ref()
+        .is_some_and(|t| t.text.contains("Only available in root session")));
+    v.toast = None;
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert!(v
+        .toast
+        .as_ref()
+        .is_some_and(|t| t.text.contains("Only available in root session")));
+
+    // Ctrl+. and ? remain available for help.
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('.'), KeyModifiers::CONTROL)),
+        Some(InputEvent::Line("/help".into()))
+    );
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Char('?'))),
+        Some(InputEvent::Line("/help".into()))
+    );
+
+    // Non-empty submission always emits InputEvent::SubagentSubmit regardless of self.steer.
+    v.input.set_text("steer me");
+    let ev_enter = v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(
+        matches!(
+            ev_enter,
+            Some(InputEvent::SubagentSubmit {
+                ref root_session_id,
+                ref session_id,
+                ref agent_path,
+                ref expected_turn_id,
+                draft_generation,
+                ref submission,
+            }) if root_session_id == "root-session-1"
+                && session_id == "sid-a"
+                && agent_path == "/root/a"
+                && expected_turn_id.as_deref() == Some("turn-a")
+                && draft_generation >= 1
+                && submission.text == "steer me"
+        ),
+        "got {ev_enter:?}"
+    );
+    let ev_ctrl_enter = v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert!(matches!(
+        ev_ctrl_enter,
+        Some(InputEvent::SubagentSubmit { .. })
+    ));
+    let ev_ctrl_o = v.handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(matches!(ev_ctrl_o, Some(InputEvent::SubagentSubmit { .. })));
+}
+
+#[test]
+fn subagent_slash_menu_filters_forbidden_and_blocks_manual_forbidden_submit() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let child_dir = tempfile::tempdir().unwrap();
+    std::fs::write(root_dir.path().join("root_only.rs"), "").unwrap();
+    std::fs::write(child_dir.path().join("child_only.rs"), "").unwrap();
+
+    let mut cwds = BTreeMap::new();
+    cwds.insert("/root/a".to_string(), child_dir.path().to_path_buf());
+    let reader = Arc::new(MockAgentCwdReader { cwds });
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.set_header(None, root_dir.path());
+    v.bind_changes("root-session-1");
+    v.bind_subagent_reader(Some(reader));
+    v.set_skill_slash_entries(&[SkillSlashEntry {
+        command: "/review".into(),
+        help: "Review changes".into(),
+        tab: "/review ".into(),
+    }]);
+
+    let mut snap_a = snapshot("/root/a", AgentStatus::Completed);
+    snap_a.root_session_id = "root-session-1".into();
+    snap_a.session_id = "sid-a".into();
+    v.set_subagents(&[snap_a]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw subagent");
+
+    // Typing `/` opens scoped completion menu without forbidden commands or unavailable hints.
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('/'))).is_none());
+    assert!(v.slash_card_open());
+    v.draw().expect("draw slash menu");
+    let painted = buffer_text(&v);
+    for forbidden in ["/queue", "/steer", "/compact", "/new", "/always-approve"] {
+        assert!(
+            !painted.contains(forbidden),
+            "subagent slash card must hide {forbidden}:\n{painted}"
+        );
+    }
+    assert!(painted.contains("/subagents"), "{painted}");
+    assert!(painted.contains("/copy"), "{painted}");
+    assert!(!painted.contains("reconnect"), "{painted}");
+    assert!(!painted.contains("reload"), "{painted}");
+    v.input.clear();
+
+    // Manually submitting forbidden commands warns "Only available in root session" and preserves draft.
+    for forbidden_cmd in [
+        "/queue",
+        "/steer",
+        "/compact",
+        "/new",
+        "/mcps reconnect foo",
+        "/skills reload",
+    ] {
+        v.toast = None;
+        v.input.set_text(forbidden_cmd);
+        assert_eq!(
+            v.handle_crossterm(key_code(KeyCode::Enter)),
+            None,
+            "forbidden command {forbidden_cmd} must not emit InputEvent"
+        );
+        assert!(
+            v.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Only available in root session")),
+            "missing root-only toast for {forbidden_cmd}"
+        );
+        assert_eq!(
+            v.input.buffer(),
+            forbidden_cmd,
+            "draft must be preserved for {forbidden_cmd}"
+        );
+        v.input.clear();
+    }
+
+    for command in ["/agents", "/subagents"] {
+        v.input.set_text(&format!("{command} extra"));
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+        assert_eq!(
+            v.toast.as_ref().map(|toast| toast.text.as_str()),
+            Some(format!("Usage: {command}").as_str()),
+        );
+    }
+
+    // Allowed /copy and /copy last route to SubagentCopy.
+    v.input.set_text("/copy");
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::SubagentCopy {
+            session_id: "sid-a".into(),
+            agent_path: "/root/a".into(),
+            last_only: false,
+        })
+    );
+    v.input.set_text("/copy last");
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::SubagentCopy {
+            session_id: "sid-a".into(),
+            agent_path: "/root/a".into(),
+            last_only: true,
+        })
+    );
+
+    // Allowed /<skill> and /skills <name> route to SubagentSkillInvoke.
+    v.input.set_text("/review fix");
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::SubagentSkillInvoke {
+            ref session_id,
+            ref agent_path,
+            ref name,
+            ref args,
+            ref original_input,
+            ..
+        }) if session_id == "sid-a"
+            && agent_path == "/root/a"
+            && name == "review"
+            && args == "fix"
+            && original_input == "/review fix"
+    ));
+    v.input.clear();
+
+    // @mention completes from target subagent working directory instead of root directory.
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('@'))).is_none());
+    assert!(v.mention_card_open());
+    let mentions = v.filtered_mentions();
+    assert!(
+        mentions.contains(&"child_only.rs"),
+        "expected child_only.rs in {mentions:?}"
+    );
+    assert!(
+        !mentions.contains(&"root_only.rs"),
+        "unexpected root_only.rs in {mentions:?}"
+    );
+}
+
+#[test]
+fn subagent_ctrl_c_targets_active_child_even_with_other_agent_ask_open_and_list_overlay_ctrl_c_only_closes_overlay(
+) {
+    use crate::tui::test_support::key_mod;
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_changes("root-session-1");
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.root_session_id = "root-session-1".into();
+    snap_a.session_id = "sid-a".into();
+    snap_a.active_turn_id = Some("turn-a".into());
+    let mut snap_b = snapshot("/root/b", AgentStatus::Running);
+    snap_b.root_session_id = "root-session-1".into();
+    snap_b.session_id = "sid-b".into();
+    snap_b.active_turn_id = Some("turn-b".into());
+    v.set_subagents(&[snap_a, snap_b]);
+
+    // Open subagent A view.
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw subagent A");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+
+    // An approval can cover this read-only modal without dismissing it.
+    v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: Vec::new(),
+    }));
+
+    // Foreground permission card belongs to subagent B.
+    let mut card_b = crate::tui::card::PermissionCardState::new("bash", "allow child B bash");
+    card_b.source_agent_id = Some("/root/b".into());
+    card_b.source_agent_path = Some("/root/b".into());
+    v.permission = Some(card_b);
+
+    // Ctrl+C targets A, preserves B's permission card, and displays Stopping….
+    let cancel_ev = v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(
+        cancel_ev,
+        Some(InputEvent::SubagentCancel {
+            root_session_id: "root-session-1".into(),
+            session_id: "sid-a".into(),
+            agent_path: "/root/a".into(),
+            expected_turn_id: Some("turn-a".into()),
+        })
+    );
+    assert!(
+        v.permission.is_some(),
+        "foreground permission card for other agent must remain untouched"
+    );
+    assert_eq!(v.subagent_cancel_status_line(), Some("Stopping…"));
+
+    assert!(v.overlay_open(OverlayKind::Skills));
+
+    // Repeated Ctrl+C while waiting for confirmation is merged (no duplicate or root CtrlC).
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        None
+    );
+
+    // Clear permission and cancelling state to verify list overlay Ctrl+C behavior.
+    v.permission = None;
+    v.overlay(OverlayCommand::Close(OverlayKind::Skills));
+    v.subagent_cancel_settled(
+        "sid-a",
+        Some("turn-a"),
+        shell::HostCancelOutcome::StaleOrIdle,
+    );
+    assert_ne!(v.subagent_cancel_status_line(), Some("Stopping…"));
+
+    // Ctrl+C when /subagents is open closes overlay only.
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.overlay_open(OverlayKind::Subagents));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert!(!v.overlay_open(OverlayKind::Subagents));
+
+    // Ctrl+C when /agents is open closes overlay only.
+    v.overlay(OverlayCommand::Open(OverlayOpen::Agents {
+        roles: Vec::new(),
+    }));
+    assert!(v.overlay_open(OverlayKind::Agents));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert!(!v.overlay_open(OverlayKind::Agents));
+}
+
+#[test]
+fn subagent_ctrl_c_requires_a_turn_identity() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    let mut running = snapshot("/root/a", AgentStatus::Running);
+    running.root_session_id = "root-session".into();
+    running.session_id = "sid-a".into();
+    running.active_turn_id = None;
+    v.set_subagents(&[running]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    v.draw().expect("draw subagent");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    assert_eq!(v.subagent_cancel_status_line(), None);
+    assert_eq!(
+        v.handle_crossterm(crate::tui::test_support::key_mod(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )),
+        None,
+    );
+}
+
+#[test]
+fn subagent_mcps_and_skills_overlays_are_read_only_in_subsession() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.session_id = "sid-a".into();
+    v.set_subagents(&[snap_a]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw subagent");
+
+    // /mcps opened inside subagent is read-only and blocks reconnect key `r`.
+    v.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
+        servers: vec![crate::ui::McpsOverlayRow {
+            name: "docs".into(),
+            status: mcp::McpServerStatus::Failed,
+            tool_count: 0,
+            last_error: Some("offline".into()),
+            tools: Vec::new(),
+        }],
+    }));
+    assert!(v.overlays.mcps.as_ref().is_some_and(|s| s.read_only));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Char('r'))), None);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert!(!v.overlay_open(OverlayKind::Mcps));
+
+    // /skills opened inside subagent is read-only and blocks toggle `Space` and reload `r`.
+    v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: vec![crate::ui::SkillsOverlayItem::Skill {
+            skill: SkillInfo {
+                name: "review".into(),
+                description: "Review code".into(),
+                path: "/tmp/review/SKILL.md".into(),
+                base_directory: "/tmp/review".into(),
+                model_base_directory: "/tmp/review".into(),
+                source: "/tmp/review/SKILL.md".into(),
+                model_source: "/tmp/review/SKILL.md".into(),
+                hash: "h".into(),
+                enabled: true,
+                user_invocable: true,
+                disable_model_invocation: false,
+                argument_hint: None,
+            },
+            group: crate::extensions_ui::SkillModalGroup::Project,
+        }],
+    }));
+    assert!(v.overlays.skills.as_ref().is_some_and(|s| s.read_only));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Char(' '))), None);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Char('r'))), None);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert!(!v.overlay_open(OverlayKind::Skills));
+
+    // Empty /skills in subagent also blocks `r` reload.
+    v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: Vec::new(),
+    }));
+    assert!(v.overlays.skills.as_ref().is_some_and(|s| s.read_only));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Char('r'))), None);
+}
+
+#[test]
+fn subagent_empty_session_id_backfill_and_closed_reload_migrate_draft() {
+    // Case A: active view opens with empty session_id -> SubagentUpdated backfills session_id & migrates draft.
+    let mut v = TuiView::headless_for_test(100, 24);
+    let mut snap_a = snapshot("/root/a", AgentStatus::Running);
+    snap_a.session_id.clear();
+    v.set_subagents(&[snap_a.clone()]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw /root/a");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    assert_eq!(v.active_subagent_view().unwrap().session_id, "");
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('a'))).is_none());
+    assert_eq!(v.input.buffer(), "a");
+    assert!(v.session_drafts.contains_key("/root/a"));
+    let draft_gen = v.session_drafts["/root/a"].generation;
+
+    let mut backfilled = snap_a;
+    backfilled.session_id = "sid-a".into();
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: backfilled,
+    });
+    assert_eq!(v.active_subagent_view().unwrap().session_id, "sid-a");
+    assert!(!v.session_drafts.contains_key("/root/a"));
+    assert_eq!(
+        v.session_drafts
+            .get("sid-a")
+            .map(|d| (d.generation, d.draft.text.as_str())),
+        Some((draft_gen, "a"))
+    );
+    v.subagent_submit_settled("sid-a", draft_gen, Ok(()));
+    assert!(v.input.is_empty());
+
+    // Case B: user leaves unloaded view with empty session_id before ReloadedAndStarted returns -> still migrates & clears!
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    let mut snap_b = snapshot("/root/b", AgentStatus::Completed);
+    snap_b.session_id.clear();
+    snap_b.resident = false;
+    snap_b.resumable = true;
+    v.set_subagents(&[snap_b.clone()]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw /root/b");
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('b'))).is_none());
+    let draft_b_gen = v.session_drafts["/root/b"].generation;
+
+    // Return to root before reload settles.
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert_eq!(v.active_subagent_path(), None);
+
+    v.upgrade_subagent_to_live("sid-b", "/root/b");
+    v.subagent_submit_settled("sid-b", draft_b_gen, Ok(()));
+    assert!(!v.session_drafts.contains_key("/root/b"));
+    assert_eq!(v.session_drafts["sid-b"].draft.text, "");
+
+    // Reopening /root/b with backfilled session_id must have cleared draft, not leaked "b".
+    let mut snap_b_live = snap_b;
+    snap_b_live.session_id = "sid-b".into();
+    snap_b_live.resident = true;
+    v.set_subagents(&[snap_b_live]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("reopen /root/b");
+    assert!(
+        v.input.is_empty(),
+        "reopened draft leaked: {}",
+        v.input.buffer()
+    );
+}
+
+#[test]
+fn agents_overlay_search_and_details_in_child_preserve_the_draft_and_focus() {
+    let mut v = TuiView::headless_for_test(40, 22);
+    v.input.insert_str("parent draft");
+    v.set_subagents(&[snapshot("worker", AgentStatus::Completed)]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), Some("/root/worker"));
+    v.input.insert_str("worker draft");
+    v.overlay(OverlayCommand::Open(OverlayOpen::Agents {
+        roles: vec![crate::ui::RoleCatalogItem::from_role(
+            &agent::AgentRole {
+                name: "reviewer".into(),
+                description: "Review changes".into(),
+                prompt_mode: Some(agent::PromptMode::Full),
+                ..agent::AgentRole::default()
+            },
+            None,
+        )],
+    }));
+    assert_eq!(v.handle_crossterm(Event::Paste("review".into())), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Search  [review]"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Prompt mode  full"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Search  [review]"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Search  []"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert!(!v.overlay_open(OverlayKind::Agents));
+    assert_eq!(v.active_subagent_path(), Some("/root/worker"));
+    assert_eq!(v.input.buffer(), "worker draft");
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert_eq!(v.input.buffer(), "parent draft");
+}
+
+#[test]
+fn old_subagent_cancel_feedback_keeps_the_next_turn_stopping() {
+    let mut view = TuiView::headless_for_test(100, 24);
+    let mut child = snapshot("worker", AgentStatus::Running);
+    child.active_turn_id = Some("turn-1".into());
+    view.set_subagents(&[child.clone()]);
+    view.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    view.handle_crossterm(key_code(KeyCode::Enter));
+    view.draw().unwrap();
+    let ctrl_c = || key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(matches!(
+        view.handle_crossterm(ctrl_c()),
+        Some(InputEvent::SubagentCancel { .. })
+    ));
+    child.active_turn_id = Some("turn-2".into());
+    view.set_subagents(&[child.clone()]);
+    assert!(matches!(
+        view.handle_crossterm(ctrl_c()),
+        Some(InputEvent::SubagentCancel { .. })
+    ));
+
+    view.subagent_cancel_settled(
+        &child.session_id,
+        Some("turn-1"),
+        shell::HostCancelOutcome::StaleOrIdle,
+    );
+    assert_eq!(view.subagent_cancel_status_line(), Some("Stopping…"));
+    assert!(view.toast.is_none());
+}
+
+#[test]
+fn subagent_review_image_commands_use_scoped_routing() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    push_parent_row(&mut v);
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    open_selected_row(&mut v, OPEN_AGENT);
+    for command in [
+        "/compact",
+        "/copy last",
+        "/skills review notes",
+        "/review notes",
+    ] {
+        v.input.set_text(&format!("{command} "));
+        assert!(v
+            .input
+            .insert_image(protocol::ImageRef::path("picture.png")));
+        let event = v.submit_subagent_composer();
+        if command.contains("review") {
+            assert!(
+                matches!(event, Some(InputEvent::SubagentSkillInvoke { ref name, ref args, .. }) if name == "review" && args == "notes"),
+                "{event:?}"
+            );
+        } else {
+            assert_eq!(event, None, "{command}");
+            assert!(v.toast.is_some());
+        }
+        assert_eq!(v.input.image_spans().len(), 1);
+    }
+}
+
+#[test]
+fn subagent_review_submit_upgrades_externally_reloaded_replay() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![ConversationItem::user("history")]),
+    })));
+    push_parent_row(&mut v);
+    let mut snapshot = running_snapshot(AgentStatus::Completed);
+    snapshot.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot });
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert!(!v.active_subagent_view().unwrap().is_live());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    v.input.set_text("keep going");
+    let Some(InputEvent::SubagentSubmit {
+        draft_generation, ..
+    }) = v.submit_subagent_composer()
+    else {
+        panic!("expected submit")
+    };
+    v.subagent_submit_settled(OPEN_AGENT_SID, draft_generation, Ok(()));
+    assert!(v.active_subagent_view().unwrap().is_live());
+    assert!(v.input.is_empty());
 }

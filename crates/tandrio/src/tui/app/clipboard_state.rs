@@ -24,6 +24,7 @@ impl TuiView {
                     let _ = self
                         .input
                         .insert_image(protocol::ImageRef::path(path.display().to_string()));
+                    self.sync_active_draft_version();
                     self.dirty = true;
                 }
                 Err(message) => {

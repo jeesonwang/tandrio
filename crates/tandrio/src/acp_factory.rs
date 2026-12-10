@@ -1228,6 +1228,14 @@ struct RedactingVisit<'a> {
 }
 
 impl Visit for RedactingVisit<'_> {
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if self.cache_target && field.name() == "cache_key_expected" {
+            self.append(field.name(), if value { "true" } else { "false" });
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         self.push(field.name(), &format!("{value:?}"), false);
     }

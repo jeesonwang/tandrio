@@ -3644,3 +3644,161 @@ async fn child_file_read_waits_for_publication_and_cannot_run_after_cancel() {
         fixture.finish_turn().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_cancel_preserves_background_bash_and_inbox_then_accepts_a_human_turn() {
+    let interrupted_started = Arc::new(Notify::new());
+    let queued_started = Arc::new(Notify::new());
+    let queued_release = Arc::new(Notify::new());
+    let fixture = ParentFixture::boot_with(
+        1,
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "start-background".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({
+                            "command": "exec sleep 30",
+                            "block_until_ms": 0,
+                        })
+                        .to_string(),
+                    }],
+                ),
+            }]),
+            ScriptedResponse::Gated {
+                started: interrupted_started.clone(),
+                release: Arc::new(Notify::new()),
+                events: vec![],
+            },
+            ScriptedResponse::Gated {
+                started: queued_started.clone(),
+                release: queued_release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("queued result", vec![]),
+                }],
+            },
+            completed("human result"),
+        ],
+    )
+    .await;
+    fixture.counting.set_bypass(true);
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let root = fixture.handle.session_id();
+    let target = "/root/worker";
+    let cancel = CancellationToken::new();
+    manager
+        .spawn_agent(
+            &root,
+            "worker",
+            "launch background work".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            Some("model-turn"),
+            &fixture.next_call_id(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), interrupted_started.notified())
+        .await
+        .expect("worker did not return from background launch");
+    let child = manager.resolve_target(&root, target).unwrap();
+    let interrupted_turn = manager.snapshot(&child).unwrap().active_turn_id.unwrap();
+    let tasks = manager.list_tree_tasks().await.unwrap();
+    let task = tasks
+        .iter()
+        .find(|task| {
+            task.owner_session_id.as_deref() == Some(&child)
+                && task.tool_call_id.as_deref() == Some("start-background")
+        })
+        .expect("registered background Bash");
+    assert_eq!(task.phase, tools::TaskPhase::Running);
+    manager
+        .send_agent_message(
+            &root,
+            target,
+            tools::AgentMessageMode::Queue,
+            "queued model work".into(),
+            Some("model-turn"),
+            &fixture.next_call_id(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(manager.pending_inbox_len(&child), 1);
+
+    assert_eq!(
+        manager
+            .cancel_agent_turn(&root, &child, Some(&interrupted_turn))
+            .await
+            .unwrap(),
+        tools::HostCancelOutcome::Confirmed
+    );
+    timeout(Duration::from_secs(5), queued_started.notified())
+        .await
+        .expect("cancelling must leave queued work eligible to start");
+    let active = manager.snapshot(&child).unwrap();
+    let queued_turn = active.active_turn_id.unwrap();
+    assert_ne!(queued_turn, interrupted_turn);
+    assert_eq!(manager.pending_inbox_len(&child), 0);
+    assert!(manager
+        .list_tree_tasks()
+        .await
+        .unwrap()
+        .iter()
+        .any(|current| { current.id == task.id && current.phase == tools::TaskPhase::Running }));
+    queued_release.notify_one();
+    wait_until(|| manager.pending_inbox_len(&root) == 2).await;
+    assert_eq!(
+        manager.pending_inbox_len(&root),
+        2,
+        "both model turns owe the parent a result"
+    );
+
+    let outcome = manager
+        .submit_user_message(&root, &child, "new direction".into(), vec![], None)
+        .await
+        .unwrap();
+    let tools::SubagentUserSubmitOutcome::StartedTurn {
+        turn_id: human_turn,
+    } = outcome
+    else {
+        panic!("expected a new human turn, got {outcome:?}");
+    };
+    assert_ne!(human_turn, queued_turn);
+    let listed = timeout(Duration::from_secs(5), async {
+        loop {
+            let listed = manager.list_agents(&root, Some(target)).await.unwrap();
+            if listed.agents[0].last_turn_id.as_deref() == Some(&human_turn)
+                && listed.agents[0].last_message.is_some()
+            {
+                break listed;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the new completed turn should be readable through list_agents");
+    assert_eq!(listed.agents.len(), 1);
+    assert_eq!(listed.agents[0].agent_status, AgentStatus::Completed);
+    assert_eq!(
+        listed.agents[0].last_message.as_deref(),
+        Some("human result")
+    );
+    assert_eq!(listed.agents[0].truncated, Some(false));
+    assert_eq!(
+        manager.pending_inbox_len(&root),
+        2,
+        "the human turn owes no parent result"
+    );
+    manager.shutdown_descendants().await.unwrap();
+    fixture.finish_turn().await;
+    fixture.handle.shutdown().await.unwrap();
+}

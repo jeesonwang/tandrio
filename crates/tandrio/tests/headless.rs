@@ -765,19 +765,19 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
     std::fs::create_dir(&config_dir).unwrap();
     let secret = "endpoint credential with spaces";
     let mut ids = std::collections::BTreeSet::new();
-    for (i, (log, pinned, reading)) in [
-        (false, "ordinary", Some(25)),
-        (true, "ordinary", Some(25)),
-        (true, "ordinary", None),
-        (true, "ordinary", Some(0)),
-        (true, secret, Some(25)),
+    for (i, (log, pinned, reading, expect_key, mode)) in [
+        (false, "ordinary", Some(25), true, "implicit"),
+        (true, "ordinary", Some(25), true, "implicit"),
+        (true, "ordinary", None, false, "implicit"),
+        (true, "ordinary", Some(0), true, "explicit"),
+        (true, secret, Some(25), true, "implicit"),
     ]
     .into_iter()
     .enumerate()
     {
         server.reset().await;
         std::fs::write(config_dir.join("config.toml"), format!(
-            "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='{secret}'\nmodel_discovery=false\nsupports_prompt_cache_key=true\nprompt_cache_key='{pinned}'\n", server.uri())).unwrap();
+            "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='{secret}'\nmodel_discovery=false\nsupports_prompt_cache_key={expect_key}\nprompt_cache_key='{pinned}'\nsupports_prompt_cache_breakpoints=true\nprompt_cache_mode='{mode}'\n", server.uri())).unwrap();
         let mut chunk = serde_json::json!({"choices":[{"index":0,"delta":{"content":"final"},"finish_reason":"stop"}]});
         if let Some(cached) = reading {
             chunk["usage"] = serde_json::json!({"prompt_tokens":100,"completion_tokens":1,
@@ -815,16 +815,25 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
             .lines()
             .filter(|line| line.contains("tandrio::prompt_cache"))
             .collect();
-        assert_eq!(records.len(), usize::from(log), "{err}");
+        assert_eq!(records.len(), 2 * usize::from(log), "{err}");
         if !log {
             continue;
         }
-        let record = records[0];
+        let policy = records[0];
+        let record = records[1];
         let id = record
             .split_whitespace()
             .find_map(|f| f.strip_prefix("request_id="))
             .unwrap();
         assert!(uuid::Uuid::parse_str(id).is_ok() && ids.insert(id.to_owned()));
+        for field in [
+            "kind=request_policy".to_string(),
+            format!("request_id={id}"),
+            format!("cache_mode={mode}"),
+            format!("cache_key_expected={expect_key}"),
+        ] {
+            assert!(policy.split_whitespace().any(|s| s == field), "{policy}");
+        }
         for field in [
             "kind=main",
             "model=m",
@@ -833,25 +842,29 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
         ] {
             assert!(record.contains(field), "{record}");
         }
-        let wire_key = server
+        let body = server
             .received_requests()
             .await
             .unwrap()
             .into_iter()
-            .find_map(|request| {
-                request.body_json::<serde_json::Value>().ok()?["prompt_cache_key"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
+            .find(|request| request.url.path() == "/chat/completions")
+            .unwrap()
+            .body_json::<serde_json::Value>()
             .unwrap();
-        if pinned == secret {
+        assert_eq!(body["prompt_cache_options"]["mode"], mode);
+        let wire_key = body["prompt_cache_key"].as_str();
+        if !expect_key {
+            assert!(wire_key.is_none());
+            assert!(!record.contains("prompt_cache_key="));
+        } else if pinned == secret {
+            let wire_key = wire_key.unwrap();
             assert_eq!(
-                Some(wire_key.as_str()),
+                Some(wire_key),
                 protocol::normalize_prompt_cache_key(secret).as_deref()
             );
-            assert!(record.contains("prompt_cache_key=<redacted>") && !record.contains(&wire_key));
+            assert!(record.contains("prompt_cache_key=<redacted>") && !record.contains(wire_key));
         } else {
-            assert_eq!(wire_key, pinned);
+            assert_eq!(wire_key, Some(pinned));
             assert!(record.contains("prompt_cache_key=ordinary"));
         }
         if let Some(cached) = reading {

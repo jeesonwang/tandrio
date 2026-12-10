@@ -185,11 +185,14 @@ pub use shell_state::{
 };
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
-    AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
-    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
-    InterruptAgentTool, ListAgentsTool, SendAgentMessageArgs, SendAgentMessageTool, SpawnAgentArgs,
-    SpawnAgentTool, SubagentAssociation, SubagentAssociations, SubagentError, SubagentStatusPatch,
-    ToolScope, TreeCleanupReport, WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
+    cap_list_agent_message_tail, AgentControl, AgentInterruptResult, AgentListResult, AgentListRow,
+    AgentMessageMode, AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus,
+    AgentWaitResult, ForkTurns, HostCancelOutcome, InterruptAgentTool, ListAgentsTool,
+    SendAgentMessageArgs, SendAgentMessageTool, SpawnAgentArgs, SpawnAgentTool,
+    SubagentAssociation, SubagentAssociations, SubagentError, SubagentSkillInput,
+    SubagentStatusPatch, SubagentUserSubmitOutcome, ToolScope, TreeCleanupReport, WaitAgentTool,
+    WaitBounds, AGENT_COORDINATION_TOOLS, LIST_AGENTS_MAX_MESSAGE_BYTES,
+    LIST_AGENTS_MAX_RESPONSE_BYTES, LIST_AGENTS_TRUNCATION_PREFIX,
 };
 pub use task_logs::{
     decode_log_prefix, first_decodable_unit_len, remove_task_sidecar_dir, task_dir_for,

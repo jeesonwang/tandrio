@@ -6,12 +6,14 @@ impl TuiView {
             || self.overlays.delete.is_some()
             || self.overlays.rewind.is_some()
             || self.overlays.resume.is_some()
+            || self.overlays.prompt_history.is_some()
             || self.overlays.help.is_some()
             || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
+            || self.overlays.subagents.is_some()
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
@@ -29,7 +31,7 @@ impl TuiView {
     }
 
     pub(super) fn queue_slot_occupied(&self) -> bool {
-        self.modal_card_open()
+        self.modal_card_open() || !self.subagent_view_stack.is_empty()
     }
 
     pub(super) fn modal_toast_reserved(&self) -> bool {
@@ -69,7 +71,8 @@ impl TuiView {
     }
 
     pub(super) fn queue_review_available(&self) -> bool {
-        self.composer_has_focus()
+        self.subagent_view_stack.is_empty()
+            && self.composer_has_focus()
             && self.input.is_empty()
             && !self.slash_card_open()
             && !self.mention_card_open()
@@ -123,16 +126,20 @@ impl TuiView {
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.resume.is_some()
+            || self.overlays.prompt_history.is_some()
             || self.overlays.tasks.is_some()
+            || self.overlays.agents.is_some()
     }
 
     pub(super) fn close_modal(&mut self) {
+        self.overlays.prompt_history = None;
         self.overlays.close(OverlayKind::Help);
         self.overlays.close(OverlayKind::Settings);
         self.overlays.close(OverlayKind::Mcps);
         self.overlays.close(OverlayKind::Skills);
         self.overlays.close(OverlayKind::Resume);
         self.overlays.close(OverlayKind::Tasks);
+        self.overlays.close(OverlayKind::Agents);
         self.geometry.modal_row_hits.clear();
         self.sync_queue_card_slot();
         self.dirty = true;

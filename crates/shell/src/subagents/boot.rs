@@ -647,6 +647,7 @@ mod tests {
                 resident: true,
                 resumable,
                 last_turn_id: Some("turn-1".to_string()),
+                active_turn_id: None,
                 message: None,
                 result_truncated: false,
                 session_path: session_path_str,
@@ -662,6 +663,8 @@ mod tests {
             persist_seq: 0,
             uninitialized_tombstone: false,
             undelivered_result_reason: None,
+            last_turn_full_message: None,
+            last_turn_full_truncated: false,
         }
     }
 

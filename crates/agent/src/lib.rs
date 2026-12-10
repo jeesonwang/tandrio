@@ -19,7 +19,7 @@ pub use prompt::{
 pub use roles::{
     sanitize_role_description, schema_decimal, validate_role_model, validate_role_name,
     validate_role_output_json, AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog,
-    RoleOutputSchema, MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
+    RoleOutputSchema, RoleSource, RoleSourceKind, MAX_ROLE_DESCRIPTION_BYTES, MAX_ROLE_MODEL_BYTES,
 };
 pub use roles_md::{
     ingest_role_bytes, normalize_role_model, normalize_role_tool_name, parse_agent_role_markdown,

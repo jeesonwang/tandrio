@@ -32,8 +32,8 @@ use crate::tui::{
 use crate::tui::{model_footer_label, model_status_label};
 use crate::ui::{
     McpsOverlayRow, McpsServerSnapshot, ModelPickerEntry, OverlayAck, OverlayCommand, OverlayKind,
-    OverlayOpen, OverlayRefresh, PromptQueueView, RewindPick, SessionPickerEntry, SessionView,
-    SkillsOverlayItem,
+    OverlayOpen, OverlayRefresh, PromptQueueView, RewindPick, RoleCatalogItem, SessionPickerEntry,
+    SessionView, SkillsOverlayItem,
 };
 
 use super::runtime::{publish_model_footer, RouteMemory, StatusSnapshot};
@@ -289,23 +289,112 @@ pub fn rewind_picks_from_items(items: &[ConversationItem]) -> Vec<RewindPick> {
 
 pub(crate) async fn handle_copy_command(handle: &SessionHandle, view: &mut dyn SessionView) {
     let items = handle.items().await.unwrap_or_default();
-    match copy_overlay_from_items(&items) {
-        None => {
-            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy {
-                items: Vec::new(),
-            })) == OverlayAck::Unhosted
-            {
-                view.system("no assistant reply to copy", SystemKind::Info);
-            }
+    show_copy_overlay(view, copy_overlay_from_items(&items).unwrap_or_default());
+}
+
+fn show_copy_overlay(view: &mut dyn SessionView, items: Vec<String>) {
+    let newest = items.first().cloned();
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Copy { items })) == OverlayAck::Unhosted {
+        match newest {
+            Some(text) => crate::tui::copy_text_best_effort(text),
+            None => view.system("no assistant reply to copy", SystemKind::Info),
         }
-        Some(items) => {
-            let newest = items[0].clone();
-            if view.overlay(OverlayCommand::Open(OverlayOpen::Copy { items }))
-                == OverlayAck::Unhosted
-            {
-                crate::tui::copy_text_best_effort(newest);
+    }
+}
+
+pub(crate) async fn handle_subagent_copy_command(
+    handle: &SessionHandle,
+    session_id: &str,
+    agent_path: &str,
+    last_only: bool,
+    view: &mut dyn SessionView,
+) {
+    let target = if session_id.is_empty() {
+        Some(agent_path.to_string())
+    } else {
+        handle.agent_snapshots().await.ok().and_then(|rows| {
+            rows.into_iter()
+                .find(|row| row.session_id == session_id)
+                .map(|row| row.canonical_path)
+        })
+    };
+    let mut replies = target
+        .and_then(|path| handle.agent_control()?.read_transcript(&path).ok())
+        .and_then(|items| copy_overlay_from_items(&items))
+        .unwrap_or_default();
+    if last_only {
+        replies.truncate(1);
+    }
+    show_copy_overlay(view, replies);
+}
+
+pub(crate) async fn open_subagents_overlay_or_text(
+    handle: &SessionHandle,
+    view: &mut dyn SessionView,
+) {
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Subagents)) == OverlayAck::Unhosted {
+        match handle.agent_snapshots().await {
+            Ok(agents) => {
+                let children: Vec<_> = agents
+                    .into_iter()
+                    .filter(|agent| agent.canonical_path != "/root")
+                    .collect();
+                if children.is_empty() {
+                    view.system("no subagents", SystemKind::Info);
+                } else {
+                    let summary = children
+                        .into_iter()
+                        .map(|agent| {
+                            format!(
+                                "{} {:?} resident={} resumable={}",
+                                agent.canonical_path, agent.status, agent.resident, agent.resumable
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    view.system(&summary, SystemKind::Info);
+                }
             }
+            Err(error) => view.system(
+                &format!("subagents unavailable: {error}"),
+                SystemKind::Error,
+            ),
         }
+    }
+}
+
+pub(crate) fn open_agents_overlay_or_text(handle: &SessionHandle, view: &mut dyn SessionView) {
+    let roles = {
+        let catalog_lock = handle.role_catalog();
+        let catalog = catalog_lock.read().unwrap_or_else(|p| p.into_inner());
+        let mut roles = catalog.roles();
+        roles.sort_by(|a, b| a.name.cmp(&b.name));
+        roles
+            .into_iter()
+            .map(|role| RoleCatalogItem::from_role(role, catalog.source(&role.name)))
+            .collect::<Vec<_>>()
+    };
+    let summary = if roles.is_empty() {
+        "No agent roles".into()
+    } else {
+        roles
+            .iter()
+            .map(|role| {
+                let label = RoleCatalogItem::source_label(role.source_kind).to_ascii_lowercase();
+                let location = tools::sanitize_display_text(&role.source_location);
+                let prefix = format!("{} [{label}: {location}]", role.name);
+                let description = role.description.trim();
+                if description.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix} — {description}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Agents { roles })) == OverlayAck::Unhosted {
+        view.system(&summary, SystemKind::Info);
     }
 }
 

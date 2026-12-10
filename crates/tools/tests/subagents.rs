@@ -248,6 +248,9 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
                     agents: vec![AgentListRow {
                         agent_name: "/root/build".into(),
                         agent_status: AgentStatus::Completed,
+                        last_turn_id: None,
+                        last_message: None,
+                        truncated: None,
                     }],
                 }),
                 wait: Mutex::new(AgentWaitResult {
@@ -714,11 +717,14 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
         assert_eq!(body["error"], "invalid_arguments");
     }
 
-    // list_agents exceeding MAX_DISPLAY_BYTES returns result_too_large with narrower path_prefix hint.
-    let huge_rows: Vec<AgentListRow> = (0..10)
+    // list_agents exceeding LIST_AGENTS_MAX_RESPONSE_BYTES (64 KiB) returns result_too_large with narrower path_prefix hint.
+    let huge_rows: Vec<AgentListRow> = (0..40)
         .map(|i| AgentListRow {
             agent_name: format!("/root/n{i}_{}", "x".repeat(2000)),
             agent_status: AgentStatus::Completed,
+            last_turn_id: None,
+            last_message: None,
+            truncated: None,
         })
         .collect();
     *fake.list.lock().unwrap() = AgentListResult { agents: huge_rows };

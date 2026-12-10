@@ -4,7 +4,7 @@ use protocol::ImageSpan;
 
 use crate::settings_menu::SettingId;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComposerDraft {
     pub text: String,
     pub image_spans: Vec<ImageSpan>,
@@ -96,6 +96,36 @@ pub enum InputEvent {
     QueueSendNow(String),
     QueueSteer(String),
     SteerSubmit,
+    SubagentSubmit {
+        root_session_id: String,
+        session_id: String,
+        agent_path: String,
+        expected_turn_id: Option<String>,
+        draft_generation: u64,
+        submission: Submission,
+    },
+    SubagentSkillInvoke {
+        root_session_id: String,
+        session_id: String,
+        agent_path: String,
+        expected_turn_id: Option<String>,
+        draft_generation: u64,
+        name: String,
+        args: String,
+        original_input: String,
+        image_spans: Vec<ImageSpan>,
+    },
+    SubagentCancel {
+        root_session_id: String,
+        session_id: String,
+        agent_path: String,
+        expected_turn_id: Option<String>,
+    },
+    SubagentCopy {
+        session_id: String,
+        agent_path: String,
+        last_only: bool,
+    },
     CyclePermission,
     CycleSetting(SettingId),
     OpenTasks,

@@ -45,7 +45,11 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
                     .collect(),
             },
         ),
-        (OverlayKind::Agents, OverlayOpen::Agents),
+        (OverlayKind::Subagents, OverlayOpen::Subagents),
+        (
+            OverlayKind::Agents,
+            OverlayOpen::Agents { roles: Vec::new() },
+        ),
         (
             OverlayKind::Model,
             OverlayOpen::Model {

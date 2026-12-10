@@ -107,6 +107,17 @@ pub fn validate_image_spans(text: &str, spans: &[ImageSpan]) -> Result<(), &'sta
     Ok(())
 }
 
+/// Extract reusable prompt text from validated image spans, preserving literal labels.
+pub fn text_without_image_spans(text: &str, spans: &[ImageSpan]) -> String {
+    let mut out = text.to_owned();
+    for span in spans.iter().rev() {
+        if out.get(span.start..span.end) == Some(span.placeholder.as_str()) {
+            out.replace_range(span.start..span.end, "");
+        }
+    }
+    out
+}
+
 pub fn try_shift_image_spans(
     spans: &mut [ImageSpan],
     added_prefix: usize,

@@ -32,9 +32,7 @@ impl TuiView {
             return EscPolicy::NotEsc;
         }
         if self.editing_queue.is_some() && !self.overlays.queue_focused() {
-            self.restore_queue_edit_stash();
-            self.editing_queue = None;
-            return EscPolicy::Handled(Some(InputEvent::QueueAbortEdit { drain: true }));
+            return EscPolicy::Handled(self.abort_queue_edit());
         }
         // The pill advertises Esc only while older rows hide the tail.
         if !self.follow {
@@ -52,6 +50,7 @@ impl TuiView {
                     EscArm::Clear => {
                         self.input.clear();
                         self.note_composer_replaced();
+                        self.sync_active_draft_version();
                         self.toast = None;
                         None
                     }
@@ -118,10 +117,12 @@ impl TuiView {
                 page_step,
                 queued: &self.queued,
                 cwd: &self.cwd,
+                subagents: &self.subagents,
             };
             return self.overlays.handle_key(key, ctx);
         }
         if self.modal_is_open()
+            && self.overlays.agents.is_none()
             && (self.overlay_view_width() < 20 || self.overlay_view_height() < 6)
         {
             if key.code == KeyCode::Esc {
@@ -139,6 +140,7 @@ impl TuiView {
                         page_step,
                         queued: &self.queued,
                         cwd: &self.cwd,
+                        subagents: &self.subagents,
                     };
                     self.overlays.push_query_chars(std::iter::once(ch), ctx);
                     return None;
@@ -170,6 +172,7 @@ impl TuiView {
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
+            || self.overlays.subagents.is_some()
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
@@ -179,8 +182,8 @@ impl TuiView {
             || queue_was_focused
         {
             self.cancel_esc_arm();
-            self.sync_agents_row_count();
-            if self.overlays.agents.is_some()
+            self.sync_subagents_overlay();
+            if self.overlays.subagents.is_some()
                 && key.code == KeyCode::Enter
                 && key.modifiers.is_empty()
             {
@@ -199,6 +202,7 @@ impl TuiView {
                 page_step,
                 queued: &self.queued,
                 cwd: &self.cwd,
+                subagents: &self.subagents,
             };
             let event = self.overlays.handle_key(key, ctx);
             if queue_was_focused
@@ -301,6 +305,14 @@ impl TuiView {
             if self.slash_card_open() || self.mention_card_open() {
                 return None;
             }
+            if !self.subagent_view_stack.is_empty() {
+                self.toast(
+                    "Only available in root session",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+                return None;
+            }
             return Some(InputEvent::CyclePermission);
         }
         if self.slash_card_open() {
@@ -346,7 +358,7 @@ impl TuiView {
                 self.input.insert('\n');
                 None
             }
-            KeyCode::Enter if self.replace_pending => {
+            KeyCode::Enter if self.replace_pending && !self.is_empty_subagent_composer() => {
                 self.toast(
                     "session operation in progress",
                     Duration::from_secs(2),
@@ -400,7 +412,7 @@ impl TuiView {
                 self.input.insert('\n');
                 None
             }
-            KeyCode::Enter if self.replace_pending => {
+            KeyCode::Enter if self.replace_pending && !self.is_empty_subagent_composer() => {
                 self.toast(
                     "session operation in progress",
                     Duration::from_secs(2),
@@ -425,9 +437,11 @@ impl TuiView {
 
     pub(super) fn dismiss_rewind_delete_card_peers(&mut self) {
         self.overlays.help = None;
+        self.overlays.prompt_history = None;
         self.overlays.copy = None;
         self.overlays.status = None;
-        self.overlays.agents = None;
+        self.overlays.subagents = None;
+        self.overlays.close(OverlayKind::Agents);
         self.overlays.model = None;
         self.overlays.effort = None;
         self.overlays.fork = None;

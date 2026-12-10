@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent::{AgentRole, RoleCatalog};
+use agent::{AgentRole, RoleCatalog, RoleSource, RoleSourceKind};
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
@@ -2173,5 +2173,74 @@ async fn reload_commit_updates_system_roles_and_same_bridge_seed_and_failure_pre
         !reminders.iter().any(|r| r.contains("AGENTS.md")),
         "newly reloaded startup parent AGENTS.md must not emit duplicate reminder: {reminders:?}"
     );
+    let _ = handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_resources_reports_roles_changed_when_only_source_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let home = root.join("home");
+    let user_dir = home.join(".tandrio");
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    write(&ws.join("AGENTS.md"), "SOURCE-CHANGE-AGENTS\n");
+
+    let role_body =
+        "---\nname: migrator\ndescription: Identical role body\n---\nMigrate carefully.\n";
+    let user_role_path = user_dir.join("agents/migrator.md");
+    let project_role_path = ws.join(".tandrio/agents/migrator.md");
+    write(&user_role_path, role_body);
+
+    let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
+    let handle = AgentHost::new_session(
+        ws.clone(),
+        sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        test_wiring(&root)
+            .with_subagents(true)
+            .with_skill_roots(Some(user_dir), Some(home), None)
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+
+    {
+        let catalog = handle.role_catalog();
+        let roles = catalog.read().unwrap();
+        assert_eq!(
+            roles.source("migrator"),
+            Some(&RoleSource {
+                kind: RoleSourceKind::User,
+                location: "~/.tandrio/agents/migrator.md".to_string(),
+            })
+        );
+    }
+
+    // Move identical role content from user dir to project `.tandrio/agents/`.
+    fs::remove_file(&user_role_path).unwrap();
+    write(&project_role_path, role_body);
+
+    let summary = reload_resources(&handle).await.unwrap();
+    assert!(
+        summary.contains("roles ("),
+        "expected roles_changed == true in reload summary when only source changed, got: {summary}"
+    );
+    assert!(
+        !summary.contains("AGENTS.md"),
+        "AGENTS.md did not change, got: {summary}"
+    );
+    {
+        let catalog = handle.role_catalog();
+        let roles = catalog.read().unwrap();
+        assert_eq!(
+            roles.source("migrator"),
+            Some(&RoleSource {
+                kind: RoleSourceKind::Project,
+                location: ".tandrio/agents/migrator.md".to_string(),
+            })
+        );
+    }
     let _ = handle.shutdown().await;
 }

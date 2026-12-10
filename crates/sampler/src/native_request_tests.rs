@@ -561,6 +561,9 @@ async fn pc_fallback_options_then_basic() {
         )
         .await;
         assert_eq!(result.is_ok(), success);
+        if let Ok((_, _, sent)) = result {
+            assert_eq!(Some(&sent), expected.last());
+        }
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), expected.len());
         for (request, actual) in requests.iter().zip(expected) {

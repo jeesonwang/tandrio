@@ -40,11 +40,11 @@ pub use session::{
     RewindReport, RewindState, RouteSnapshot, RunningTurn, SessionCommand, SessionConfigChange,
     SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation,
     SessionTaskCoordinator, SessionTaskRecord, SharedSamplerEvents, SteerLease, SteerPayload,
-    SteerResolveReason, StopCause, SubagentWriteReceipt, SubagentWriteStatus, SubmittedOperation,
-    SubmittedResourcesReload, SubmittedSkill, SubscribeError, TreeCleanupCoordinator, TurnCtx,
-    TurnKey, TurnOutcome, TurnPreparation, TurnRequest, COMPACTION_TERMINAL_UNDELIVERED,
-    CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
-    SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
+    SteerResolveReason, StopCause, SubagentHostHandle, SubagentWriteReceipt, SubagentWriteStatus,
+    SubmittedOperation, SubmittedResourcesReload, SubmittedSkill, SubscribeError,
+    TreeCleanupCoordinator, TurnCtx, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
+    COMPACTION_TERMINAL_UNDELIVERED, CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED, INTERJECTION_NOTE,
+    SUBAGENT_FOLLOWUP_NOTE, SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use session::{
@@ -70,8 +70,8 @@ pub use subagents::{
 #[cfg(any(test, feature = "test-support"))]
 pub use subagents::{SpawnPause, SpawnTestGate, WaitTestHooks};
 pub use tools::{
-    AgentControl, AgentSnapshot, AgentStatus, ShutdownCleanupReport, SubagentError, ToolScope,
-    TreeCleanupReport, WaitBounds,
+    AgentControl, AgentSnapshot, AgentStatus, HostCancelOutcome, ShutdownCleanupReport,
+    SubagentError, SubagentUserSubmitOutcome, ToolScope, TreeCleanupReport, WaitBounds,
 };
 
 mod fork;

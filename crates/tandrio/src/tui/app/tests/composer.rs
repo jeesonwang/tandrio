@@ -1,6 +1,303 @@
 use super::*;
 
 #[test]
+fn ctrl_r_prompt_history_filters_sent_prompts_and_recalls_the_full_text() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.echo_user("Earlier prompt\nCache check");
+    v.echo_user("Later prompt\nCache check");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "Assistant reply about the cache check".into(),
+    });
+    v.input.remember("Unsent draft cache check".into());
+    v.set_input("working draft");
+
+    let ctrl_r = key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(v.handle_crossterm(ctrl_r), None);
+    v.handle_crossterm(Event::Paste("CACHE CHECK".into()));
+    v.draw().unwrap();
+    assert!(popup_has(&v, "History"));
+    assert!(popup_has(&v, "Later prompt"));
+    assert!(!popup_has(&v, "Unsent draft"));
+    assert!(!popup_has(&v, "Assistant reply"));
+    assert_eq!(v.input.buffer(), "working draft");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.input.buffer(), "Earlier prompt\nCache check");
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "working draft");
+}
+
+#[test]
+fn ctrl_r_prompt_history_can_cancel_an_unmatched_search_without_editing_the_draft() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.echo_user("previous prompt");
+    v.set_input("working draft");
+    v.handle_crossterm(key_code(KeyCode::Left));
+    let cursor = v.input.cursor();
+
+    v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    type_chars(&mut v, "no match here");
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "No matching prompts"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "History"));
+    assert_eq!(v.input.buffer(), "working draft");
+    assert_eq!(v.input.cursor(), cursor);
+}
+
+#[test]
+fn ctrl_r_prompt_history_recalls_the_authored_text_of_a_replayed_prompt() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.replace_items(&[ConversationItem::User(protocol::UserItem {
+        content: "Model input with embedded file content".into(),
+        images: Vec::new(),
+        prompt_index: Some(0),
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: None,
+        user_authored_text: Some("Review @src/main.rs".into()),
+    })]);
+
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.input.buffer(), "Review @src/main.rs");
+}
+
+#[test]
+fn ctrl_r_prompt_history_replay_skips_unavailable_acp_but_keeps_modern_authored_text() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    let client = protocol::ClientMessageMeta {
+        message_id: "client".into(),
+        history_epoch: 0,
+        content_ref: protocol::StoredContentRef {
+            relative_path: "missing.json".into(),
+            sha256: String::new(),
+            bytes: 0,
+        },
+    };
+    let modern: protocol::UserItem = serde_json::from_value(serde_json::json!({
+        "content": "Literal [Image #1]", "user_authored_text": "Literal [Image #1]",
+        "client_message": client, "interjection": true,
+        "images": [protocol::ImageRef::path("/tmp/image.png")]
+    }))
+    .unwrap();
+    let legacy = protocol::UserItem {
+        content: "Flattened ACP resource body".into(),
+        user_authored_text: None,
+        images: Vec::new(),
+        ..modern.clone()
+    };
+    v.replace_items(&[
+        ConversationItem::User(modern),
+        ConversationItem::User(legacy),
+    ]);
+    v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    v.handle_crossterm(key_enter());
+    assert_eq!(v.input.buffer(), "Literal [Image #1]");
+}
+
+#[test]
+fn ctrl_r_prompt_history_recovers_native_steer_text_before_attached_files() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    let files = "\n\n<attached_file path=\"a\">\nfirst file\n</attached_file>\n\n<attached_file path=\"b\" lines=\"1-2\">\nsecond file\n</attached_file>";
+    let steer: protocol::UserItem = serde_json::from_value(serde_json::json!({
+        "content": format!("Literal [Image #1], read @a @b{files}"), "interjection": true
+    }))
+    .unwrap();
+    let legacy_image = protocol::UserItem {
+        content: format!("Compare [Image #2] with @a{files}"),
+        user_authored_text: Some("Compare [Image #2] with @a".into()),
+        images: vec![protocol::ImageRef::path("/tmp/image.png")],
+        ..steer.clone()
+    };
+    v.replace_items(&[
+        ConversationItem::User(steer),
+        ConversationItem::User(legacy_image),
+    ]);
+    v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    v.handle_crossterm(key_enter());
+    assert_eq!(v.input.buffer(), "Literal [Image #1], read @a @b");
+}
+
+#[test]
+fn ctrl_r_prompt_history_skips_legacy_image_placeholders_but_keeps_literal_text() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    let literal = protocol::UserItem {
+        content: "Literal [Image #1]".into(),
+        images: Vec::new(),
+        prompt_index: Some(0),
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: None,
+        user_authored_text: None,
+    };
+    let legacy_image = protocol::UserItem {
+        content: "[Image #1]".into(),
+        images: vec![protocol::ImageRef::path("/tmp/example.png")],
+        prompt_index: Some(1),
+        ..literal.clone()
+    };
+    v.replace_items(&[
+        ConversationItem::User(literal),
+        ConversationItem::User(legacy_image),
+    ]);
+    v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    v.handle_crossterm(key_enter());
+    assert_eq!(v.input.buffer(), "Literal [Image #1]");
+}
+
+#[tokio::test]
+async fn ctrl_r_prompt_history_reads_saved_sessions_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, prior_session) = chat::create_session_file(directory.path()).unwrap();
+    let chat = chat::ChatStateHandle::load(prior_session, "system".into())
+        .await
+        .unwrap();
+    let saved_prompt = protocol::UserItem {
+        content: "Literal [Image #1] [Image #2] in an earlier prompt".into(),
+        user_authored_text: Some("Literal [Image #1]  in an earlier prompt".into()),
+        images: vec![protocol::ImageRef::path("/tmp/example.png")],
+        prompt_index: Some(0),
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: None,
+    };
+    chat.push_item(ConversationItem::User(saved_prompt.clone()))
+        .await
+        .unwrap();
+    chat.push_item(ConversationItem::User(protocol::UserItem {
+        content: "[Image #3]".into(),
+        user_authored_text: Some(String::new()),
+        prompt_index: Some(1),
+        ..saved_prompt
+    }))
+    .await
+    .unwrap();
+
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.set_prompt_history_directory(Some(directory.path()));
+    v.set_input("new session draft");
+    v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while v.overlays.prompt_history.as_ref().unwrap().loading() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            v.tick(Instant::now());
+        }
+    })
+    .await
+    .expect("The saved session history should finish loading");
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.input.buffer(), "Literal [Image #1]  in an earlier prompt");
+    assert!(v.input.image_spans().is_empty());
+}
+
+#[test]
+fn readline_editing_ctrl_y_inserts_the_last_nonempty_kill_at_the_cursor() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.set_input("keep selected word");
+    let ctrl = |ch| key_mod(KeyCode::Char(ch), KeyModifiers::CONTROL);
+
+    v.handle_crossterm(ctrl('w'));
+    assert_eq!(v.input.buffer(), "keep selected ");
+    v.handle_crossterm(ctrl('y'));
+    assert_eq!(v.input.buffer(), "keep selected word");
+    v.handle_crossterm(ctrl('z'));
+    v.handle_crossterm(ctrl('u'));
+    assert!(v.input.buffer().is_empty());
+    v.handle_crossterm(ctrl('w'));
+    type_chars(&mut v, "before after");
+    v.handle_crossterm(key_mod(KeyCode::Left, KeyModifiers::CONTROL));
+    v.handle_crossterm(ctrl('y'));
+    assert_eq!(v.input.buffer(), "before keep selected after");
+
+    v.handle_crossterm(ctrl('z'));
+    assert_eq!(v.input.buffer(), "before after");
+    v.handle_crossterm(ctrl('y'));
+    assert_eq!(v.input.buffer(), "before keep selected after");
+}
+
+#[test]
+fn readline_editing_ctrl_y_restores_image_attachments_and_file_reference_chips() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.set_input("keep\n");
+    let image = protocol::ImageRef::path("/tmp/example.png");
+    v.input.insert_image(image.clone());
+    v.input.insert_str(" @src:2-4");
+    v.input.complete_mention("src/main.rs");
+    let ctrl = |ch| key_mod(KeyCode::Char(ch), KeyModifiers::CONTROL);
+
+    v.handle_crossterm(ctrl('a'));
+    v.handle_crossterm(ctrl('k'));
+    assert_eq!(v.input.buffer(), "keep\n");
+    assert!(v.input.image_spans().is_empty());
+    assert!(v.input.file_ref_ranges().is_empty());
+
+    v.handle_crossterm(key_code(KeyCode::Left));
+    v.handle_crossterm(ctrl('y'));
+    v.handle_crossterm(ctrl('y'));
+    let buffer = v.input.buffer();
+    assert_eq!(
+        buffer,
+        "keep[Image #2] @src/main.rs:2-4 [Image #3] @src/main.rs:2-4 \n"
+    );
+    let spans = v.input.image_spans();
+    assert!(protocol::validate_image_spans(buffer, spans).is_ok());
+    assert_eq!(spans.len(), 2);
+    assert!(spans.iter().all(|span| span.image == image));
+    assert_eq!(
+        v.input
+            .file_ref_ranges()
+            .into_iter()
+            .map(|(start, end)| &buffer[start..end])
+            .collect::<Vec<_>>(),
+        vec!["@src/main.rs:2-4", "@src/main.rs:2-4"]
+    );
+    v.handle_crossterm(ctrl('z'));
+    assert_eq!(v.input.buffer(), "keep[Image #2] @src/main.rs:2-4 \n");
+    assert_eq!(v.input.image_spans().len(), 1);
+    assert_eq!(v.input.file_ref_ranges().len(), 1);
+}
+
+#[test]
+fn readline_editing_ctrl_y_submits_a_file_reference_between_words() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    let ctrl = |ch| key_mod(KeyCode::Char(ch), KeyModifiers::CONTROL);
+    v.set_input("@src:2-4");
+    v.input.complete_mention("src/main.rs");
+    v.handle_crossterm(key_code(KeyCode::Left));
+    v.handle_crossterm(ctrl('w'));
+    v.set_input("inspectsuffix");
+    for _ in 0.."suffix".len() {
+        v.handle_crossterm(key_code(KeyCode::Left));
+    }
+    v.handle_crossterm(ctrl('y'));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line("inspect @src/main.rs:2-4 suffix".into()))
+    );
+}
+
+#[test]
+fn readline_editing_ctrl_delete_deletes_the_next_word() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.set_input("alpha beta");
+    v.handle_crossterm(key_code(KeyCode::Home));
+
+    v.handle_crossterm(key_mod(KeyCode::Delete, KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), " beta");
+    v.handle_crossterm(key_code(KeyCode::Delete));
+    assert_eq!(v.input.buffer(), "beta");
+}
+
+#[test]
 fn files_completion_overlays_history_with_todos_and_queue() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.apply_event(&SessionEvent::TodosUpdated {

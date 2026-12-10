@@ -63,6 +63,7 @@ impl From<MinimalRecord> for LiveRecord {
                 resident: s.resident,
                 resumable: s.resumable,
                 last_turn_id: s.last_turn_id,
+                active_turn_id: None,
                 message: s.message,
                 result_truncated: s.result_truncated,
                 session_path: s.session_path,

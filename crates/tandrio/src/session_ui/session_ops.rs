@@ -20,7 +20,7 @@ use crate::tui::skill_slash_entries;
 use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, SessionView};
 
 use super::overlay_build::session_operation_error;
-use super::restore::{apply_planned_restore, plan_restore, RestoreCapture};
+use super::restore::{plan_restore, RestoreApply, RestoreCapture};
 use super::runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime};
 use super::UiOperation;
 
@@ -291,9 +291,10 @@ pub(crate) fn apply_restore_rows(
     rows: &[RestoredQueueItem],
 ) {
     if let Some(capture) = capture {
-        let current = view.input_draft();
+        let current = view.root_input_draft();
         match plan_restore(&current, &capture, rows) {
-            Ok(apply) => apply_planned_restore(view, apply),
+            Ok(RestoreApply::Keep) => {}
+            Ok(RestoreApply::Replace(draft)) => view.restore_root_input_draft(draft),
             Err(message) => session_operation_error(view, message),
         }
     }
@@ -483,6 +484,7 @@ pub(crate) async fn install_prepared_session(
     view.set_header(branch, &handle.cwd());
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
     bind_view_session_images(view, handle);
+    view.set_prompt_history_directory(handle.session_path().parent());
     view.set_running_tasks(&handle.running_tasks());
 }
 

@@ -1,6 +1,8 @@
 use crate::settings_menu::SettingsSnapshot;
 
-use super::snapshots::{McpsServerSnapshot, RewindPick, SessionPickerEntry, SkillsOverlayItem};
+use super::snapshots::{
+    McpsServerSnapshot, RewindPick, RoleCatalogItem, SessionPickerEntry, SkillsOverlayItem,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayCommand {
@@ -18,6 +20,7 @@ pub enum OverlayKind {
     Skills,
     Copy,
     Status,
+    Subagents,
     Agents,
     Model,
     Effort,
@@ -66,7 +69,10 @@ pub enum OverlayOpen {
     Status {
         lines: Vec<(String, String)>,
     },
-    Agents,
+    Subagents,
+    Agents {
+        roles: Vec<RoleCatalogItem>,
+    },
     Model {
         current: String,
         entries: Vec<ModelPickerEntry>,

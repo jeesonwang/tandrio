@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use protocol::ConversationItem;
+use protocol::{ConversationItem, ImageSpan};
 use tokio_util::sync::CancellationToken;
 use tools::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentSendResult,
-    AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns, KillOutcome, SubagentError,
-    TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
+    AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns, HostCancelOutcome, KillOutcome,
+    SubagentError, SubagentUserSubmitOutcome, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
 };
 
 /// Registered with a tool bridge before the session id / manager binding completes.
@@ -111,6 +111,74 @@ impl AgentControl for AgentControlSlot {
         self.bound()?.cancel_agent(target).await
     }
 
+    async fn cancel_subagent_turn(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        expected_turn_id: Option<&str>,
+    ) -> Result<HostCancelOutcome, SubagentError> {
+        self.bound()?
+            .cancel_subagent_turn(root_session_id, target_session_id, expected_turn_id)
+            .await
+    }
+
+    async fn submit_subagent_user_message(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        self.bound()?
+            .submit_subagent_user_message(
+                root_session_id,
+                target_session_id,
+                text,
+                image_spans,
+                expected_turn_id,
+            )
+            .await
+    }
+
+    async fn submit_subagent_user_skill(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        skill_name: &str,
+        args: String,
+        original_input: String,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        self.bound()?
+            .submit_subagent_user_skill(
+                root_session_id,
+                target_session_id,
+                skill_name,
+                args,
+                original_input,
+                expected_turn_id,
+            )
+            .await
+    }
+
+    async fn submit_subagent_skill_input(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+        input: tools::SubagentSkillInput,
+        expected_turn_id: Option<&str>,
+    ) -> Result<SubagentUserSubmitOutcome, SubagentError> {
+        self.bound()?
+            .submit_subagent_skill_input(
+                root_session_id,
+                target_session_id,
+                input,
+                expected_turn_id,
+            )
+            .await
+    }
+
     async fn list_agents(
         &self,
         path_prefix: Option<&str>,
@@ -148,6 +216,14 @@ impl AgentControl for AgentControlSlot {
 
     fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError> {
         self.bound()?.read_transcript(target_path)
+    }
+
+    fn agent_cwd(&self, target_path: &str) -> Option<std::path::PathBuf> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|control| control.agent_cwd(target_path))
     }
 
     async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {

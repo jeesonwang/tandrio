@@ -35,6 +35,14 @@ const MCPS_MODAL_SHORTCUTS: &[&str] = &[
     "Esc close",
 ];
 
+const MCPS_READ_ONLY_MODAL_SHORTCUTS: &[&str] = &[
+    "↑/↓ nav",
+    "Enter tools",
+    "PgUp/PgDn details",
+    "←/→ expand",
+    "Esc close",
+];
+
 const MCP_GROUP_ORDER: [McpModalGroup; 3] = [
     McpModalGroup::Ready,
     McpModalGroup::Attention,
@@ -45,6 +53,7 @@ const MCP_GROUP_ORDER: [McpModalGroup; 3] = [
 pub struct McpsState {
     pub servers: Vec<McpsOverlayRow>,
     pub expanded: BTreeSet<String>,
+    pub read_only: bool,
 }
 
 fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
@@ -231,12 +240,19 @@ fn mcps_server_columns(row: &McpsOverlayRow) -> (String, String) {
     (row.name.clone(), right)
 }
 
-pub(crate) fn list_view_rows(width: u16, height: u16, search_active: bool) -> usize {
+pub(crate) fn list_view_rows(
+    width: u16,
+    height: u16,
+    search_active: bool,
+    read_only: bool,
+) -> usize {
     let (_, content, _) = modal_regions(
         Rect::new(0, 0, width, height),
         &ModalSizing::large(),
         if search_active {
             SEARCH_MODAL_SHORTCUTS
+        } else if read_only {
+            MCPS_READ_ONLY_MODAL_SHORTCUTS
         } else {
             MCPS_MODAL_SHORTCUTS
         },
@@ -284,7 +300,12 @@ pub(crate) fn handle_key(
     let groups = mcps_modal_groups(&prep);
     let old = visible_rows(&groups, modal_list);
     sync_selection(modal_list, &old);
-    let list_view_rows = list_view_rows(ctx.width, ctx.height, modal_list.search_active);
+    let list_view_rows = list_view_rows(
+        ctx.width,
+        ctx.height,
+        modal_list.search_active,
+        state.read_only,
+    );
     let mut query_changed = false;
     let mut fold_changed = false;
     let event = match key.code {
@@ -374,7 +395,11 @@ pub(crate) fn handle_key(
             None
         }
         KeyCode::Char('r' | 'R') if !modal_list.search_active => {
-            reconnect_selected(state, modal_list)
+            if state.read_only {
+                None
+            } else {
+                reconnect_selected(state, modal_list)
+            }
         }
         KeyCode::Backspace => {
             backspace_query(modal_list);
@@ -410,7 +435,12 @@ pub(crate) fn move_selection_by(
     let groups = mcps_modal_groups(&prep);
     let rows = visible_rows(&groups, modal_list);
     sync_selection(modal_list, &rows);
-    let list_view_rows = list_view_rows(ctx.width, ctx.height, modal_list.search_active);
+    let list_view_rows = list_view_rows(
+        ctx.width,
+        ctx.height,
+        modal_list.search_active,
+        state.read_only,
+    );
     if step_search_or_list(modal_list, &rows, delta) {
         ensure_mcps_visible(modal_list, &rows, state, list_view_rows);
     }
@@ -432,7 +462,12 @@ pub(crate) fn push_query_chars(
     push_query_paste(modal_list, chars);
     let new = visible_rows(&groups, modal_list);
     retain_selection(modal_list, &old, &new);
-    let list_view_rows = list_view_rows(ctx.width, ctx.height, modal_list.search_active);
+    let list_view_rows = list_view_rows(
+        ctx.width,
+        ctx.height,
+        modal_list.search_active,
+        state.read_only,
+    );
     ensure_mcps_visible(modal_list, &new, state, list_view_rows);
 }
 
@@ -476,7 +511,7 @@ pub(crate) fn refresh(
     } else {
         retain_selection(modal_list, &old_rows, &new_rows);
     }
-    let list_view_rows = list_view_rows(width, height, modal_list.search_active);
+    let list_view_rows = list_view_rows(width, height, modal_list.search_active, overlay.read_only);
     ensure_mcps_visible(modal_list, &new_rows, overlay, list_view_rows);
 }
 
@@ -495,7 +530,7 @@ fn detail_scroll_max(
     let total = selected_row(&rows, modal_list)
         .map(|r| mcp_row_visual_height(r, state).saturating_sub(1))
         .unwrap_or(0);
-    let view = list_view_rows(width, height, modal_list.search_active);
+    let view = list_view_rows(width, height, modal_list.search_active, state.read_only);
     total.saturating_sub(view.saturating_sub(1))
 }
 
@@ -542,6 +577,8 @@ pub(crate) fn render(
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let all_shortcuts = if list.search_active {
         SEARCH_MODAL_SHORTCUTS
+    } else if overlay.read_only {
+        MCPS_READ_ONLY_MODAL_SHORTCUTS
     } else {
         MCPS_MODAL_SHORTCUTS
     };

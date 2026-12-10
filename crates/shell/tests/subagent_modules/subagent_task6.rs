@@ -1843,6 +1843,7 @@ fn seeded_record(
             resident: false,
             resumable,
             last_turn_id: None,
+            active_turn_id: None,
             message: None,
             result_truncated: false,
             session_path: session_path_str,
@@ -1858,6 +1859,8 @@ fn seeded_record(
         persist_seq: 0,
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
+        last_turn_full_message: None,
+        last_turn_full_truncated: false,
     }
 }
 

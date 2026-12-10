@@ -3,9 +3,7 @@ use std::collections::HashSet;
 use protocol::ImageSpan;
 use shell::RestoredQueueItem;
 
-use crate::ui::{
-    image_chip_text, image_display_high_water, image_display_number, ComposerDraft, SessionView,
-};
+use crate::ui::{image_chip_text, image_display_high_water, image_display_number, ComposerDraft};
 
 const IMAGE_ATTACHMENT_INVALID: &str = "image attachment state invalid";
 
@@ -20,14 +18,6 @@ pub(crate) struct RestoreCapture {
 pub(crate) enum RestoreApply {
     Keep,
     Replace(ComposerDraft),
-}
-
-pub(crate) fn apply_planned_restore(view: &mut dyn SessionView, apply: RestoreApply) {
-    match apply {
-        RestoreApply::Keep => {}
-        RestoreApply::Replace(draft) if draft.text.is_empty() => view.clear_input(),
-        RestoreApply::Replace(draft) => view.set_input_draft(&draft),
-    }
 }
 
 struct Segment {
