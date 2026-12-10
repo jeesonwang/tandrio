@@ -2,6 +2,7 @@ use chat::AttachedFileRead;
 use protocol::file_mention::{parse_line_suffix, scan_mentions, FileMention, MentionLines};
 use protocol::ImageSpan;
 use serde::Deserialize;
+use std::io;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use tokio_util::sync::CancellationToken;
@@ -13,6 +14,9 @@ use tools::{
 };
 
 use super::events::{SessionEvent, SessionEventSender};
+
+const MAX_AMBIGUITY_CANDIDATES_PER_MENTION: usize = 16;
+const MAX_AMBIGUITY_CANDIDATES_PER_INPUT: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MentionInput {
@@ -43,6 +47,12 @@ impl MentionInput {
                     .chain(std::iter::once(self.text.len())),
             )
             .map(|(start, end)| &self.text[start..end])
+    }
+
+    fn lines(&self) -> impl Iterator<Item = &str> {
+        self.segments()
+            .flat_map(|segment| segment.split(['\r', '\n']))
+            .map(str::trim_end)
     }
 }
 
@@ -127,19 +137,28 @@ pub(crate) async fn attach_for_turn(
         .await
         .unwrap_or_default();
     }
+    attach_logical(input, &tool_ctx).await
+}
+
+async fn attach_logical(input: &MentionInput, tool_ctx: &tools::ToolContext) -> AttachResult {
+    let cancel = &tool_ctx.cancel;
     let mut result = AttachResult::default();
-    for segment in input.segments() {
-        for mention in scan_mentions(segment) {
+    let mut candidates_left = MAX_AMBIGUITY_CANDIDATES_PER_INPUT;
+    for line in input.lines() {
+        for mention in scan_mentions(line) {
             if cancel.is_cancelled() {
                 return result;
             }
-            let Some(path) = mention_path(&ctx.cwd, &ctx.cwd, &mention) else {
+            let Some(path) = mention_path(&tool_ctx.cwd, &tool_ctx.cwd, &mention) else {
                 continue;
             };
-            let display = workspace_display_path(&ctx.cwd, &mention.path);
+            let Some(candidates) = ambiguity_candidates(line, &mention, candidates_left) else {
+                continue;
+            };
+            let display = workspace_display_path(&tool_ctx.cwd, &mention.path);
             match tool_ctx.read_text_snapshot(&path).await {
                 Ok(tools::TextSnapshot::Present { text, .. }) => {
-                    if ambiguous_logical(segment, &mention, &tool_ctx).await {
+                    if ambiguous_logical(&candidates, &mut candidates_left, tool_ctx).await {
                         continue;
                     }
                     let read = read_mention_text(
@@ -148,7 +167,7 @@ pub(crate) async fn attach_for_turn(
                         mention.lines,
                         cancel,
                     );
-                    result.push(display, mention.lines, read, &tool_ctx, &path);
+                    result.push(display, mention.lines, read, tool_ctx, &path);
                 }
                 Err(error) if error.kind() == tools::BackendErrorKind::Denied => {
                     result.skips.push((display, AttachSkip::Denied));
@@ -183,27 +202,35 @@ fn attach_native(
         return result;
     };
     let guard = ReadPathGuard::from_policy(policy, cwd.to_path_buf());
-    for segment in input.segments() {
-        for mention in scan_mentions(segment) {
+    let mut candidates_left = MAX_AMBIGUITY_CANDIDATES_PER_INPUT;
+    for line in input.lines() {
+        for mention in scan_mentions(line) {
             if ctx.cancel.is_cancelled() {
                 return result;
             }
             let Some(resolved) = mention_path(cwd, &cwd_canon, &mention) else {
                 continue;
             };
+            let Some(candidates) = ambiguity_candidates(line, &mention, candidates_left) else {
+                continue;
+            };
             let display = workspace_display_path(cwd, &mention.path);
             let canon = match guarded_native_path(&resolved, &cwd_canon, &guard) {
                 Ok(Some(canon)) => canon,
-                Ok(None) => continue,
-                Err(skip) => {
-                    result.skips.push((display, skip));
+                Ok(None) | Err(NativeProbeError::Unknown) => continue,
+                Err(NativeProbeError::Denied) => {
+                    result.skips.push((display, AttachSkip::Denied));
                     continue;
                 }
             };
-            let ambiguous = bare_extensions(segment, &mention).any(|candidate| {
+            let ambiguous = candidates.into_iter().any(|candidate| {
+                candidates_left -= 1;
                 ctx.cancel.is_cancelled()
                     || workspace_path(cwd, &cwd_canon, candidate).is_some_and(|path| {
-                        matches!(guarded_native_path(&path, &cwd_canon, &guard), Ok(Some(_)))
+                        matches!(
+                            guarded_native_path(&path, &cwd_canon, &guard),
+                            Ok(Some(_)) | Err(NativeProbeError::Unknown)
+                        )
                     })
             });
             if !ambiguous {
@@ -230,73 +257,100 @@ fn workspace_path(cwd: &Path, root: &Path, raw: &str) -> Option<PathBuf> {
     (path.starts_with(cwd) || path.starts_with(root)).then_some(path)
 }
 
+enum NativeProbeError {
+    Denied,
+    Unknown,
+}
+
 fn guarded_native_path(
     path: &Path,
     root: &Path,
     guard: &ReadPathGuard,
-) -> Result<Option<PathBuf>, AttachSkip> {
+) -> Result<Option<PathBuf>, NativeProbeError> {
     if guard.blocks_read(path, &ReadGuardPhase::Preview) {
-        return Err(AttachSkip::Denied);
+        return Err(NativeProbeError::Denied);
     }
-    let canon = path
-        .canonicalize()
-        .ok()
-        .filter(|path| path.starts_with(root));
-    if canon
-        .as_ref()
-        .is_some_and(|path| guard.blocks_read(path, &ReadGuardPhase::Preview))
-    {
-        return Err(AttachSkip::Denied);
+    let Some(canon) = native_probe(path.canonicalize())?.filter(|path| path.starts_with(root))
+    else {
+        return Ok(None);
+    };
+    if guard.blocks_read(&canon, &ReadGuardPhase::Preview) {
+        return Err(NativeProbeError::Denied);
     }
-    Ok(canon.filter(|path| path.is_file()))
+    let is_file = native_probe(canon.metadata())?.is_some_and(|metadata| metadata.is_file());
+    Ok(is_file.then_some(canon))
 }
 
-fn bare_extensions<'a>(
-    segment: &'a str,
+fn native_probe<T>(result: io::Result<T>) -> Result<Option<T>, NativeProbeError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err(NativeProbeError::Unknown),
+    }
+}
+
+fn ambiguity_candidates<'a>(
+    line: &'a str,
     mention: &FileMention<'_>,
-) -> impl Iterator<Item = &'a str> {
+    candidates_left: usize,
+) -> Option<Vec<&'a str>> {
+    let end = mention.span.end;
+    if mention.quoted || end == line.len() {
+        return Some(Vec::new());
+    }
+    let limit = candidates_left.min(MAX_AMBIGUITY_CANDIDATES_PER_MENTION);
     let start = mention.span.start + 1;
-    let line = if mention.quoted {
-        ""
-    } else {
-        segment[start..].split(['\r', '\n']).next().unwrap_or("")
-    };
-    let word_end = mention.span.end - start;
-    line.match_indices(char::is_whitespace)
-        .map(|(end, _)| end)
+    let candidates: Vec<_> = line[end..]
+        .match_indices(char::is_whitespace)
+        .map(|(offset, _)| end + offset)
         .chain(std::iter::once(line.len()))
-        .filter(move |end| *end > word_end)
-        .map(move |end| &line[..end])
+        .filter(|candidate_end| *candidate_end > end)
+        .map(|candidate_end| &line[start..candidate_end])
         .filter(|candidate| !candidate.ends_with(char::is_whitespace))
         .flat_map(|candidate| {
-            let ranged_path = candidate.rsplit_once(':').and_then(|(path, suffix)| {
-                matches!(
-                    parse_line_suffix(suffix),
-                    Some(MentionLines::Inclusive { .. })
-                )
-                .then_some(path)
-            });
+            let ranged_path = candidate
+                .rsplit_once(':')
+                .and_then(|(path, suffix)| parse_line_suffix(suffix).is_some().then_some(path));
             [Some(candidate), ranged_path].into_iter().flatten()
         })
+        .take(limit + 1)
+        .collect();
+    // Require room to check every longer candidate before considering the shorter path.
+    (candidates.len() <= limit).then_some(candidates)
 }
 
 async fn ambiguous_logical(
-    segment: &str,
-    mention: &FileMention<'_>,
+    candidates: &[&str],
+    candidates_left: &mut usize,
     ctx: &tools::ToolContext,
 ) -> bool {
-    for candidate in bare_extensions(segment, mention) {
+    for candidate in candidates {
+        *candidates_left -= 1;
         if ctx.cancel.is_cancelled() {
             return true;
         }
         let Some(path) = workspace_path(&ctx.cwd, &ctx.cwd, candidate) else {
             continue;
         };
-        if matches!(
-            ctx.read_text_snapshot(&path).await,
-            Ok(tools::TextSnapshot::Present { .. })
-        ) {
-            return true;
+        if ctx
+            .read_guard
+            .as_ref()
+            .is_some_and(|guard| guard.blocks_read(&path, &ctx.read_phase))
+        {
+            continue;
+        }
+        match ctx.read_text_snapshot(&path).await {
+            Ok(tools::TextSnapshot::Missing) => {}
+            Err(error) if error.kind() == tools::BackendErrorKind::NotFound => {}
+            // A backend error can leave existence unknown even when its kind is Denied.
+            _ => return true,
         }
     }
     false
@@ -553,6 +607,244 @@ mod tests {
             r#"see @"design notes.md" please"#,
         );
         assert_eq!(explicit.blocks.len(), 1);
+    }
+
+    #[test]
+    fn invalid_range_on_longer_bare_path_never_attaches_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/design"), "wrong prefix").unwrap();
+        std::fs::write(dir.path().join("docs/design notes.md"), "longer path").unwrap();
+        std::fs::write(dir.path().join("independent.txt"), "independent text").unwrap();
+        for suffix in [":0", ":L8-3", ":4294967296", ":3-L"] {
+            let text = format!(r#"@docs/design notes.md{suffix} @"independent.txt""#);
+            let attached = attach_mentions(dir.path(), &allow_policy(), &text);
+            assert_eq!(attached.blocks.len(), 1, "{suffix}: {:?}", attached.blocks);
+            assert!(attached.blocks[0].contains("independent text"));
+            assert_eq!(attached.reads.len(), 1);
+            assert!(attached.reads[0]
+                .evidence
+                .key()
+                .path()
+                .ends_with("independent.txt"));
+        }
+    }
+
+    #[tokio::test]
+    async fn logical_ambiguity_distinguishes_absence_denial_and_unknown() {
+        for (snapshot, policy_denied, attach_prefix) in [
+            (Ok(tools::TextSnapshot::Missing), false, true),
+            (
+                Err(tools::BackendError::not_found("file absent")),
+                false,
+                true,
+            ),
+            (Ok(mention_snapshot("longer candidate")), false, false),
+            (Ok(mention_snapshot("policy denied")), true, true),
+            (
+                Err(tools::BackendError::unsupported("snapshot limit exceeded")),
+                false,
+                false,
+            ),
+            (
+                Err(tools::BackendError::io("snapshot unavailable")),
+                false,
+                false,
+            ),
+            (
+                Err(tools::BackendError::denied("could not verify identity")),
+                false,
+                false,
+            ),
+        ] {
+            let case = format!("{snapshot:?}, policy denied: {policy_denied}");
+            let backend = std::sync::Arc::new(MentionBackend::new(snapshot));
+            let tool_ctx = logical_mention_context(backend.clone(), policy_denied);
+            let input =
+                MentionInput::from_fragment("@notes notes.md\n@\"independent.txt\"", 0, &[]);
+            let result = attach_logical(&input, &tool_ctx).await;
+            assert_eq!(
+                result.blocks.len(),
+                1 + usize::from(attach_prefix),
+                "{case}"
+            );
+            assert_eq!(result.reads.len(), result.blocks.len(), "{case}");
+            assert!(
+                result.blocks.last().unwrap().contains("independent text"),
+                "{case}"
+            );
+            assert_eq!(
+                backend.candidate_probes(),
+                usize::from(!policy_denied),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_bare_prefix_is_skipped_when_lookahead_exceeds_the_probe_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes"), "short prefix").unwrap();
+        std::fs::write(dir.path().join("independent.txt"), "independent text").unwrap();
+        for (extension_count, attach_prefix) in [(16, true), (17, false)] {
+            let text = format!(
+                "@notes{}\n@independent.txt",
+                " word".repeat(extension_count)
+            );
+            let result = attach_mentions(dir.path(), &allow_policy(), &text);
+            assert_eq!(result.blocks.len(), 1 + usize::from(attach_prefix));
+            assert_eq!(result.reads.len(), result.blocks.len());
+            assert!(result.blocks.last().unwrap().contains("independent text"));
+        }
+    }
+
+    #[tokio::test]
+    async fn long_line_ambiguity_bounds_backend_probes_and_keeps_independent_attachments() {
+        let backend = std::sync::Arc::new(MentionBackend::new(Ok(tools::TextSnapshot::Missing)));
+        let tool_ctx = logical_mention_context(backend.clone(), false);
+        let input = MentionInput::from_fragment(
+            &format!(
+                "{}@\"independent.txt\"\n@other.txt",
+                "@notes ".repeat(1_000)
+            ),
+            0,
+            &[],
+        );
+        let result = attach_logical(&input, &tool_ctx).await;
+        assert_eq!(backend.candidate_probes(), 32, "longer path probes");
+        assert!(
+            result.blocks.len() < 1_000,
+            "unruled-out bare prefixes attached"
+        );
+        assert!(result
+            .blocks
+            .iter()
+            .any(|block| block.contains("independent text")));
+        assert!(result
+            .blocks
+            .iter()
+            .any(|block| block.contains("other text")));
+        assert_eq!(result.reads.len(), result.blocks.len());
+    }
+
+    fn mention_snapshot(text: &str) -> tools::TextSnapshot {
+        tools::TextSnapshot::Present {
+            text: text.into(),
+            revision: tools::TextRevision {
+                token: "test revision".into(),
+            },
+        }
+    }
+
+    fn logical_mention_context(
+        backend: std::sync::Arc<MentionBackend>,
+        deny_candidate: bool,
+    ) -> tools::ToolContext {
+        let cwd = PathBuf::from("/workspace");
+        let policy = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/notes notes.md".into()),
+            }])
+            .unwrap(),
+            ..SessionPolicy::default()
+        };
+        let guard = deny_candidate.then(|| ReadPathGuard::from_policy(&policy, cwd.clone()));
+        tools::ToolContext::new(cwd, CancellationToken::new())
+            .with_guards(guard, None)
+            .with_read_phase(ReadGuardPhase::Preview)
+            .with_file_reads(tools::FileReadPathMode::Logical, FileReadState::default())
+            .with_files(backend)
+    }
+
+    struct MentionBackend {
+        longer_snapshot: tools::BackendResult<tools::TextSnapshot>,
+        candidate_probes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MentionBackend {
+        fn new(longer_snapshot: tools::BackendResult<tools::TextSnapshot>) -> Self {
+            Self {
+                longer_snapshot,
+                candidate_probes: 0.into(),
+            }
+        }
+
+        fn candidate_probes(&self) -> usize {
+            self.candidate_probes
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl tools::FileBackend for MentionBackend {
+        fn authority(&self) -> String {
+            "test editor".into()
+        }
+
+        async fn resolve(
+            &self,
+            path: &Path,
+            _: tools::FileIntent,
+            _: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<tools::PathIdentity> {
+            let name = path.file_name().and_then(|name| name.to_str());
+            if !matches!(name, Some("notes" | "independent.txt" | "other.txt")) {
+                self.candidate_probes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(tools::PathIdentity {
+                authority: self.authority(),
+                namespace: "native".into(),
+                logical_path: path.to_path_buf(),
+                verified: String::new(),
+            })
+        }
+
+        async fn read_text(
+            &self,
+            path: &tools::PathIdentity,
+            _: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<tools::TextSnapshot> {
+            match path.logical_path.file_name().and_then(|name| name.to_str()) {
+                Some("notes") => Ok(mention_snapshot("short prefix")),
+                Some("independent.txt") => Ok(mention_snapshot("independent text")),
+                Some("other.txt") => Ok(mention_snapshot("other text")),
+                Some("notes notes.md") => self.longer_snapshot.clone(),
+                _ => Ok(tools::TextSnapshot::Missing),
+            }
+        }
+
+        async fn write_text(
+            &self,
+            _: &tools::PathIdentity,
+            _: &str,
+            _: tools::WritePrecondition,
+            _: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<tools::WriteReceipt> {
+            Err(tools::BackendError::unsupported("writes unavailable"))
+        }
+
+        async fn read_binary(
+            &self,
+            _: &tools::PathIdentity,
+            _: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<Vec<u8>> {
+            Err(tools::BackendError::unsupported(
+                "binary snapshots unavailable",
+            ))
+        }
+
+        async fn list_dir(
+            &self,
+            _: &tools::PathIdentity,
+            _: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+            Err(tools::BackendError::unsupported(
+                "directory snapshots unavailable",
+            ))
+        }
     }
 
     #[test]
