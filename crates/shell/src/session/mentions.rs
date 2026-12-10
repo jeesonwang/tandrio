@@ -280,18 +280,26 @@ fn attach_native(
                     continue;
                 }
             };
-            let ambiguity = candidates.into_iter().find_map(|(candidate, end)| {
-                candidates_left -= 1;
-                if ctx.cancel.is_cancelled() {
-                    return Some(Ambiguity::Unverified);
-                }
-                let path = workspace_path(cwd, &cwd_canon, candidate)?;
-                match guarded_native_path(&path, &cwd_canon, &guard) {
-                    Ok(Some(_)) => Some(Ambiguity::Confirmed(end)),
-                    Err(NativeProbeError::Unknown) => Some(Ambiguity::Unverified),
-                    Ok(None) | Err(NativeProbeError::Denied) => None,
-                }
-            });
+            let mut unverified = false;
+            let ambiguity = candidates
+                .into_iter()
+                .rev()
+                .find_map(|(candidate, end)| {
+                    candidates_left -= 1;
+                    if ctx.cancel.is_cancelled() {
+                        return Some(Ambiguity::Unverified);
+                    }
+                    let path = workspace_path(cwd, &cwd_canon, candidate)?;
+                    match guarded_native_path(&path, &cwd_canon, &guard) {
+                        Ok(Some(_)) => Some(Ambiguity::Confirmed(end)),
+                        Err(NativeProbeError::Unknown) => {
+                            unverified = true;
+                            None
+                        }
+                        Ok(None) | Err(NativeProbeError::Denied) => None,
+                    }
+                })
+                .or_else(|| unverified.then_some(Ambiguity::Unverified));
             if let Some(ambiguity) = ambiguity {
                 if let Ambiguity::Confirmed(end) = ambiguity {
                     remaining = &line[end..];
@@ -305,7 +313,7 @@ fn attach_native(
             };
             let display = mention_display_path(cwd, &cwd_canon, display_path);
             let read = read_native_mention(&cwd_canon, &canon, mention.lines, &ctx.cancel);
-            result.push(display, mention.lines, read, ctx, &resolved);
+            result.push(display, mention.lines, read, ctx, display_path);
         }
     }
     result
@@ -427,7 +435,8 @@ async fn logical_ambiguity(
     candidates_left: &mut usize,
     ctx: &tools::ToolContext,
 ) -> Option<Ambiguity> {
-    for &(candidate, end) in candidates {
+    let mut unverified = false;
+    for &(candidate, end) in candidates.iter().rev() {
         *candidates_left -= 1;
         if ctx.cancel.is_cancelled() {
             return Some(Ambiguity::Unverified);
@@ -446,11 +455,11 @@ async fn logical_ambiguity(
             Ok(tools::TextSnapshot::Missing) => {}
             Ok(tools::TextSnapshot::Present { .. }) => return Some(Ambiguity::Confirmed(end)),
             Err(error) if error.kind() == tools::BackendErrorKind::NotFound => {}
-            // A backend error can leave existence unknown even when its kind is Denied.
-            _ => return Some(Ambiguity::Unverified),
+            // Keep checking for a confirmed span even when another candidate is unreadable.
+            _ => unverified = true,
         }
     }
-    None
+    unverified.then_some(Ambiguity::Unverified)
 }
 
 impl AttachResult {
@@ -714,33 +723,47 @@ mod tests {
             ("design @draft.txt", "longer path"),
             ("draft.txt", "consumed mention"),
             ("other.txt", "independent text"),
+            ("tail.txt", "tail text"),
         ] {
             std::fs::write(dir.path().join(path), body).unwrap();
         }
         let result = attach_mentions(dir.path(), &allow_policy(), "@design @draft.txt @other.txt");
-        assert_only_independent_read(&result, "independent text");
+        assert_only_independent_read(&result, "other.txt", "independent text");
+
+        std::fs::write(
+            dir.path().join("design @draft.txt @other.txt"),
+            "longest path",
+        )
+        .unwrap();
+        let result = attach_mentions(
+            dir.path(),
+            &allow_policy(),
+            "@design @draft.txt @other.txt @tail.txt",
+        );
+        assert_only_independent_read(&result, "tail.txt", "tail text");
     }
 
     #[tokio::test]
     async fn logical_ambiguity_consumes_only_the_confirmed_extension() {
         let backend = std::sync::Arc::new(MentionBackend::new(Ok(mention_snapshot("longer path"))));
         let ctx = logical_mention_context(backend, false);
-        let input = MentionInput::from_fragment("@notes @independent.txt @other.txt", 0, &[]);
+        let input =
+            MentionInput::from_fragment("@notes @independent.txt @other.txt @tail.txt", 0, &[]);
         let result = attach_logical(&input, &ctx).await;
-        assert_only_independent_read(&result, "other text");
+        assert_only_independent_read(&result, "tail.txt", "tail text");
     }
 
-    fn assert_only_independent_read(result: &AttachResult, text: &str) {
+    fn assert_only_independent_read(result: &AttachResult, path: &str, text: &str) {
         assert_eq!(
             result.blocks,
             [format!(
-                "<attached_file path=\"other.txt\">\n{text}\n</attached_file>"
+                "<attached_file path=\"{path}\">\n{text}\n</attached_file>"
             )]
         );
         assert!(matches!(
             result.reads.as_slice(),
             [AttachedFileRead { evidence: FileReadEvidence::Read { key, digest, covered_range: Some(range), .. }, .. }]
-                if key.path().ends_with("other.txt") && digest == &tools::file_read_digest(text)
+                if key.path().ends_with(path) && digest == &tools::file_read_digest(text)
                     && range == &(1..=1)
         ));
     }
@@ -947,8 +970,12 @@ mod tests {
                 Some("notes") => Ok(mention_snapshot("short prefix")),
                 Some("independent.txt") => Ok(mention_snapshot("independent text")),
                 Some("other.txt") => Ok(mention_snapshot("other text")),
-                Some("notes notes.md") => self.longer_snapshot.clone(),
-                Some("notes @independent.txt") => self.longer_snapshot.clone(),
+                Some("tail.txt") => Ok(mention_snapshot("tail text")),
+                Some(
+                    "notes notes.md"
+                    | "notes @independent.txt"
+                    | "notes @independent.txt @other.txt",
+                ) => self.longer_snapshot.clone(),
                 _ => Ok(tools::TextSnapshot::Missing),
             }
         }
@@ -1201,17 +1228,27 @@ mod tests {
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         let path = alias.join(r"a\b.txt");
         std::fs::write(&path, "workspace file").unwrap();
-        let input = protocol::file_mention::encode_quoted_mention(path.to_str().unwrap(), "");
-        let result = attach_mentions(&root.canonicalize().unwrap(), &allow_policy(), &input);
-        assert_eq!(
-            result.blocks,
-            ["<attached_file path=\"a\\b.txt\">\nworkspace file\n</attached_file>"]
-        );
-        assert!(matches!(
-            result.reads.as_slice(),
-            [AttachedFileRead { evidence: FileReadEvidence::Read { key, digest, .. }, .. }]
-                if key.path() == path.canonicalize().unwrap() && digest == &tools::file_read_digest("workspace file")
-        ));
+        let target = path.canonicalize().unwrap();
+        let leaf_alias = dir.path().join("workspace-file-alias");
+        std::os::unix::fs::symlink(&target, &leaf_alias).unwrap();
+        let root = root.canonicalize().unwrap();
+        for reference in [&path, &leaf_alias] {
+            let input =
+                protocol::file_mention::encode_quoted_mention(reference.to_str().unwrap(), "");
+            let result = attach_mentions(&root, &allow_policy(), &input);
+            assert_eq!(
+                result.blocks,
+                ["<attached_file path=\"a\\b.txt\">\nworkspace file\n</attached_file>"]
+            );
+            assert!(
+                matches!(
+                    result.reads.as_slice(),
+                    [AttachedFileRead { evidence: FileReadEvidence::Read { key, digest, .. }, .. }]
+                        if key.path() == target && digest == &tools::file_read_digest("workspace file")
+                ),
+                "attachment evidence must use its displayed path for {reference:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
