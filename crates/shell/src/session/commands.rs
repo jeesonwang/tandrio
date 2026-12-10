@@ -113,6 +113,7 @@ pub enum TurnRequest {
 pub enum MentionSource {
     Disabled,
     Prompt,
+    LegacyClient { authored: Option<String> },
     Skill { argument_start: usize },
 }
 
@@ -127,18 +128,35 @@ impl TurnRequest {
         )
     }
 
-    fn mention_parts(&self) -> Option<(&str, usize, &[ImageSpan])> {
-        let (text, args, spans) = match self {
+    fn mention_parts(&self) -> Option<(&str, usize, &[ImageSpan], bool)> {
+        let (text, args, spans, legacy) = match self {
             Self::Prompt {
                 text,
                 image_spans,
                 mention_source: MentionSource::Prompt,
-            } => (text, text.as_str(), image_spans),
+            } => (text, text.as_str(), image_spans.as_slice(), false),
+            Self::Prompt {
+                mention_source:
+                    MentionSource::LegacyClient {
+                        authored: Some(authored),
+                    },
+                ..
+            } => (authored, authored.as_str(), &[][..], true),
+            Self::Prompt {
+                text,
+                image_spans,
+                mention_source: MentionSource::LegacyClient { authored: None },
+            } => (text, text.as_str(), image_spans.as_slice(), true),
             Self::Prompt {
                 text,
                 image_spans,
                 mention_source: MentionSource::Skill { argument_start },
-            } => (text, text.get(*argument_start..)?, image_spans),
+            } => (
+                text,
+                text.get(*argument_start..)?,
+                image_spans.as_slice(),
+                false,
+            ),
             Self::Skill {
                 name,
                 original_input,
@@ -148,21 +166,24 @@ impl TurnRequest {
             } => (
                 original_input,
                 skill_arguments(name, original_input),
-                image_spans,
+                image_spans.as_slice(),
+                false,
             ),
             _ => return None,
         };
         args.contains('@')
-            .then_some((args, text.len() - args.len(), spans))
+            .then_some((args, text.len() - args.len(), spans, legacy))
     }
 
     pub(super) fn mention_input(&self) -> Option<MentionInput> {
-        let (text, offset, spans) = self.mention_parts()?;
-        Some(MentionInput::from_fragment(text, offset, spans))
+        let (text, offset, spans, legacy) = self.mention_parts()?;
+        let mut input = MentionInput::from_fragment(text, offset, spans);
+        input.legacy = legacy;
+        Some(input)
     }
 
     pub(super) fn mention_input_bytes(&self) -> usize {
-        self.mention_parts().map_or(0, |(text, offset, spans)| {
+        self.mention_parts().map_or(0, |(text, offset, spans, _)| {
             text.len()
                 + spans.iter().filter(|span| span.end >= offset).count()
                     * std::mem::size_of::<std::ops::Range<usize>>()
@@ -188,6 +209,20 @@ pub enum FollowUpRoute {
     StrictSteer {
         expected_target: TurnKey,
     },
+    ClientSteer {
+        expected_target: TurnKey,
+    },
+}
+
+impl FollowUpRoute {
+    pub(super) fn strict_target(&self) -> Option<&TurnKey> {
+        match self {
+            Self::StrictSteer { expected_target } | Self::ClientSteer { expected_target } => {
+                Some(expected_target)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,7 +232,7 @@ pub struct SteerPayload {
     pub image_spans: Vec<ImageSpan>,
     pub skill: Option<HostSubagentSkillMeta>,
     pub(crate) scan_prompt_mentions: bool,
-    pub(crate) skill_mentions: Option<MentionInput>,
+    pub(crate) mention_input: Option<MentionInput>,
 }
 
 pub struct SteerLease {

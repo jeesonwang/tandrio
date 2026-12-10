@@ -346,7 +346,7 @@ async fn acp_structured_prompt_does_not_attach_file_mentions() {
         image_spans: Vec::new(),
         route: FollowUpRoute::Queue,
         accepted_to: Some(accept),
-        client_submission: Some(ClientSubmission::new(prepared, meta)),
+        client_submission: Some(ClientSubmission::new(prepared, meta).with_legacy_file_mentions()),
         respond_to,
     });
     let receipt = timeout(Duration::from_secs(3), accepted)
@@ -364,6 +364,142 @@ async fn acp_structured_prompt_does_not_attach_file_mentions() {
     assert_eq!(
         user_containing(&chat.items().await.unwrap(), input).content,
         input
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn acp_queued_mentions_use_only_normalized_authored_text() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "unselected\nEDITOR_NOTE").unwrap();
+    std::fs::write(dir.path().join("resource.txt"), "UNEXPECTED_RESOURCE_READ").unwrap();
+    let (started, release, blocker_script) = gated_blocker();
+    let (handle, chat, probe) = spawn_captured_session(
+        dir.path().to_path_buf(),
+        vec![blocker_script, completed_text("done")],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let blocker = send_prompt(&handle, "blocker", "running", vec![], FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let authored = "Please read @notes.txt:2\n";
+    let text = format!("{authored}@resource.txt\n");
+    let store = ClientContentStore::open(&dir.path().join("session.jsonl")).unwrap();
+    let blocks = vec![
+        serde_json::json!({"type": "text", "text": authored.trim_end()}),
+        serde_json::json!({"type": "resource_link", "name": "@resource.txt", "uri": "file:///resource.txt"}),
+    ];
+    let staged = store.stage(blocks).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let meta = ClientMessageMeta {
+        message_id: "queued-client-message".into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    let (accept, accepted) = oneshot::channel();
+    let (respond_to, done) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "queued-client".into(),
+        text: text.clone(),
+        image_spans: vec![],
+        route: FollowUpRoute::Queue,
+        accepted_to: Some(accept),
+        client_submission: Some(
+            ClientSubmission::new(prepared, meta)
+                .with_user_authored_text(authored)
+                .with_legacy_file_mentions(),
+        ),
+        respond_to,
+    });
+    wait_queue(&mut events, |_, queued| {
+        queued.iter().any(|row| row.prompt_id == "queued-client")
+    })
+    .await;
+    release.notify_one();
+    assert!(matches!(
+        outcome_within(blocker, "blocker").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let receipt = timeout(Duration::from_secs(3), accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.message_id, "queued-client-message");
+    assert!(matches!(
+        outcome_within(done, "queued client").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    let user = user_containing(&requests.last().unwrap().items, &text);
+    assert!(user.content.contains(
+        "<attached_file path=\"notes.txt\" lines=\"2-2\">\nEDITOR_NOTE\n</attached_file>"
+    ));
+    assert!(
+        !user.content.contains("unselected") && !user.content.contains("UNEXPECTED_RESOURCE_READ")
+    );
+    let persisted = chat.items().await.unwrap();
+    let stored = user_containing(&persisted, &text);
+    assert_eq!(stored.content, text);
+    assert_eq!(stored.user_authored_text.as_deref(), Some(authored));
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn acp_plain_text_steer_keeps_legacy_file_mention_syntax() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "unselected\nSTEER_NOTE").unwrap();
+    std::fs::write(dir.path().join("private.txt"), "UNEXPECTED_QUOTED_READ").unwrap();
+    std::fs::write(dir.path().join("notes.txt:L2"), "literal colon filename").unwrap();
+    let (started, release, blocker_script) = gated_blocker();
+    let (handle, _, probe) = spawn_captured_session(
+        dir.path().to_path_buf(),
+        vec![blocker_script, completed_text("done")],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let blocker = send_prompt(&handle, "blocker", "running", vec![], FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let key = wait_running_key(&mut events, "blocker").await;
+    let input = r#"Use @notes.txt:2 and @notes.txt:L2 and keep @"private.txt" literal"#;
+    let steer = send_prompt(
+        &handle,
+        "client-steer",
+        input,
+        vec![],
+        FollowUpRoute::ClientSteer {
+            expected_target: key,
+        },
+    );
+    wait_queue(&mut events, |_, queued| {
+        queued
+            .iter()
+            .any(|row| row.prompt_id == "client-steer" && row.inject)
+    })
+    .await;
+    release.notify_one();
+    assert!(matches!(
+        outcome_within(steer, "client steer").await,
+        TurnOutcome::Steered { .. }
+    ));
+    assert!(matches!(
+        outcome_within(blocker, "blocker").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let requests = probe.captured_requests();
+    let user = interjection_containing(&requests.last().unwrap().items, input);
+    assert!(user.content.contains(
+        "<attached_file path=\"notes.txt\" lines=\"2-2\">\nSTEER_NOTE\n</attached_file>"
+    ));
+    assert!(user.content.contains(
+        "<attached_file path=\"notes.txt:L2\">\nliteral colon filename\n</attached_file>"
+    ));
+    assert!(
+        !user.content.contains("unselected") && !user.content.contains("UNEXPECTED_QUOTED_READ")
     );
     handle.send(SessionCommand::Shutdown);
 }

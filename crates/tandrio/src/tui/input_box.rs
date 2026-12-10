@@ -1234,7 +1234,10 @@ impl InputBox {
         let (idx, elem) = self.elements.iter().enumerate().find(|(_, e)| {
             e.kind == InputElementKind::FileRef
                 && at == e.end
-                && !self.elements.iter().any(|other| other.start == at)
+                && !self
+                    .elements
+                    .iter()
+                    .any(|other| other.kind == InputElementKind::FileRef && other.start == at)
         })?;
         let mut token = self.buffer[elem.start..elem.end].to_string();
         token.push_str(insert);
@@ -2724,9 +2727,9 @@ mod tests {
             ("notes:3", r#"@"notes:3""#),
         ] {
             let mut box_ = InputBox::default();
-            box_.insert_str("看 @find");
+            box_.insert_str("Café @find");
             box_.complete_mention(path);
-            let text = format!("看 {token} ");
+            let text = format!("Café {token} ");
             assert_eq!(box_.buffer(), text);
             for suffix in ["", ":3", ":L3-L8", ":3-L8", ":L3-8"] {
                 box_.set_text(&text);
@@ -2735,7 +2738,7 @@ mod tests {
                     box_.insert(ch);
                     assert!(!box_.mention_open());
                 }
-                let start = "看 ".len();
+                let start = "Café ".len();
                 let end = start + token.len() + suffix.len();
                 assert_eq!(box_.file_ref_ranges(), vec![(start, end)]);
                 let mention = scan_mentions(box_.buffer()).next().unwrap();
@@ -2746,7 +2749,7 @@ mod tests {
             box_.set_text(&text);
             box_.move_left();
             box_.insert_str(r#""other":3"#);
-            let start = "看 ".len();
+            let start = "Café ".len();
             assert_eq!(box_.file_ref_ranges(), vec![(start, start + token.len())]);
         }
     }
@@ -2802,6 +2805,39 @@ mod tests {
                 (second_start, second_start + "@\"b.rs\"".len())
             ]
         );
+    }
+
+    #[test]
+    fn restored_file_ref_range_grows_at_image_boundary() {
+        let mut box_ = InputBox::default();
+        let chip = r#"@"notes.md""#;
+        let placeholder = "[Image #1]";
+        let draft = format!("{chip}{placeholder}");
+        let mut image = ImageSpan {
+            id: "image".into(),
+            start: chip.len(),
+            end: draft.len(),
+            placeholder: placeholder.into(),
+            image: image_ref("/tmp/a.png"),
+        };
+        box_.restore_draft(&draft, &[image.clone()], 1);
+        box_.move_left();
+        assert_eq!(box_.cursor(), chip.len());
+        let range = ":L3-L8";
+        for ch in range.chars() {
+            box_.insert(ch);
+        }
+        image.start += range.len();
+        image.end += range.len();
+        assert_eq!(box_.buffer(), format!("{chip}{range}{placeholder}"));
+        assert_eq!(box_.file_ref_ranges(), vec![(0, image.start)]);
+        assert_eq!(box_.image_spans(), vec![image.clone()]);
+        box_.backspace();
+        assert_eq!(box_.buffer(), placeholder);
+        assert!(box_.file_ref_ranges().is_empty());
+        image.start = 0;
+        image.end = placeholder.len();
+        assert_eq!(box_.image_spans(), vec![image]);
     }
 
     #[test]

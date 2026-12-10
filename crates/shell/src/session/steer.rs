@@ -167,7 +167,7 @@ pub(crate) async fn inject_pending_steers_with_empty_pause(
             guard.resolve(SteerResolveReason::Cancelled);
             return Err(TurnOutcome::Cancelled);
         }
-        let mentions = item.skill_mentions.or_else(|| {
+        let mentions = item.mention_input.or_else(|| {
             (item.scan_prompt_mentions && item.text.contains('@'))
                 .then(|| MentionInput::from_fragment(&item.text, 0, &item.image_spans))
         });

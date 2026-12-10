@@ -1280,7 +1280,8 @@ impl SessionActor {
             self.capture_submit_during_episode(prompt_id, text, image_spans, respond_to);
             return;
         }
-        if let FollowUpRoute::StrictSteer { expected_target } = &route {
+        let strict_target = route.strict_target();
+        if let Some(expected_target) = strict_target {
             if !self.admit_steer_target(expected_target) {
                 let rejection = client_submission.map_or(
                     chat::PromptInsertError::NotInserted,
@@ -1300,18 +1301,21 @@ impl SessionActor {
         let auto_queue = matches!(route, FollowUpRoute::DeferredQueue);
         let deferred_release = auto_queue && client_submission.is_some();
         let queue_after_barrier = deferred_release && !self.sampler_gate_closed() && start_if_idle;
-        let strict_steer = matches!(route, FollowUpRoute::StrictSteer { .. });
+        let strict_steer = strict_target.is_some();
+        let mention_source = match (&client_submission, &route) {
+            (Some(submission), _) => submission.mention_source(&text),
+            (None, FollowUpRoute::ClientSteer { .. }) => {
+                MentionSource::LegacyClient { authored: None }
+            }
+            (None, _) => MentionSource::Prompt,
+        };
         let inject_target = match route {
             FollowUpRoute::Queue | FollowUpRoute::DeferredQueue => None,
             FollowUpRoute::SteerCurrent { expected_target }
-            | FollowUpRoute::StrictSteer { expected_target } => self
+            | FollowUpRoute::StrictSteer { expected_target }
+            | FollowUpRoute::ClientSteer { expected_target } => self
                 .admit_steer_target(&expected_target)
                 .then_some(expected_target),
-        };
-        let mention_source = if client_submission.is_some() {
-            MentionSource::Disabled
-        } else {
-            MentionSource::Prompt
         };
         let request = TurnRequest::Prompt {
             text,
@@ -2020,7 +2024,7 @@ impl SessionActor {
                     image_spans: queued_image_spans(row),
                     skill: row.skill.clone(),
                     scan_prompt_mentions,
-                    skill_mentions: if scan_prompt_mentions {
+                    mention_input: if scan_prompt_mentions {
                         None
                     } else {
                         row.request.mention_input()
@@ -5176,7 +5180,8 @@ impl SessionActor {
             });
             return;
         }
-        if let FollowUpRoute::StrictSteer { expected_target } = &route {
+        let strict_target = route.strict_target();
+        if let Some(expected_target) = strict_target {
             if !self.admit_steer_target(expected_target) {
                 let _ = accept.send(Err("steer target is not active".into()));
                 let _ = respond_to.send(TurnOutcome::Error {
@@ -5185,11 +5190,12 @@ impl SessionActor {
                 return;
             }
         }
-        let strict_steer = matches!(route, FollowUpRoute::StrictSteer { .. });
+        let strict_steer = strict_target.is_some();
         let inject_target = match route {
             FollowUpRoute::Queue | FollowUpRoute::DeferredQueue => None,
             FollowUpRoute::SteerCurrent { expected_target }
-            | FollowUpRoute::StrictSteer { expected_target } => self
+            | FollowUpRoute::StrictSteer { expected_target }
+            | FollowUpRoute::ClientSteer { expected_target } => self
                 .admit_steer_target(&expected_target)
                 .then_some(expected_target),
         };

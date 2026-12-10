@@ -21,6 +21,7 @@ const MAX_AMBIGUITY_CANDIDATES_PER_INPUT: usize = 32;
 pub(crate) struct MentionInput {
     pub(crate) text: String,
     pub(crate) spans: Vec<Range<usize>>,
+    pub(super) legacy: bool,
 }
 
 impl MentionInput {
@@ -33,6 +34,15 @@ impl MentionInput {
         Self {
             text: text.to_owned(),
             spans,
+            legacy: false,
+        }
+    }
+
+    fn next_mention<'a>(&self, line: &'a str) -> Option<FileMention<'a>> {
+        if self.legacy {
+            next_legacy_mention(line)
+        } else {
+            scan_mentions(line).next()
         }
     }
 
@@ -53,6 +63,39 @@ impl MentionInput {
             .flat_map(|segment| segment.split(['\r', '\n']))
             .map(str::trim_end)
     }
+}
+
+fn next_legacy_mention(line: &str) -> Option<FileMention<'_>> {
+    let mut rest = line.trim_start();
+    while !rest.is_empty() {
+        let start = line.len() - rest.len();
+        let len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(len);
+        rest = tail.trim_start();
+        let Some(raw) = token.strip_prefix('@').filter(|raw| !raw.is_empty()) else {
+            continue;
+        };
+        let (path, lines) = raw
+            .rsplit_once(':')
+            .filter(|(path, suffix)| {
+                !path.is_empty()
+                    && suffix
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || byte == b'-')
+            })
+            .and_then(|(path, suffix)| match parse_line_suffix(suffix) {
+                Some(lines @ MentionLines::Inclusive { .. }) => Some((path, lines)),
+                _ => None,
+            })
+            .unwrap_or((raw, MentionLines::Whole));
+        return Some(FileMention {
+            span: start..start + len,
+            path: path.into(),
+            quoted: false,
+            lines,
+        });
+    }
+    None
 }
 
 pub(super) fn skill_arguments<'a>(name: &str, original: &'a str) -> &'a str {
@@ -109,7 +152,7 @@ pub(crate) async fn attach_for_turn(
     if cancel.is_cancelled()
         || !input
             .segments()
-            .any(|segment| scan_mentions(segment).next().is_some())
+            .any(|segment| input.next_mention(segment).is_some())
         || ctx
             .workspace
             .as_ref()
@@ -143,21 +186,32 @@ async fn attach_logical(input: &MentionInput, tool_ctx: &tools::ToolContext) -> 
     let cancel = &tool_ctx.cancel;
     let mut result = AttachResult::default();
     let mut candidates_left = MAX_AMBIGUITY_CANDIDATES_PER_INPUT;
-    for line in input.lines() {
-        for mention in scan_mentions(line) {
+    for mut remaining in input.lines() {
+        while let Some(mention) = input.next_mention(remaining) {
+            let line = remaining;
+            remaining = &line[mention.span.end..];
             if cancel.is_cancelled() {
                 return result;
             }
-            let Some(path) = mention_path(&tool_ctx.cwd, &tool_ctx.cwd, &mention) else {
+            let Some(path) = mention_path(&tool_ctx.cwd, &mention)
+                .filter(|path| path.starts_with(&tool_ctx.cwd))
+            else {
                 continue;
             };
-            let Some(candidates) = ambiguity_candidates(line, &mention, candidates_left) else {
+            let Some(candidates) =
+                ambiguity_candidates(line, &mention, candidates_left, input.legacy)
+            else {
                 continue;
             };
             let display = mention_display_path(&tool_ctx.cwd, &tool_ctx.cwd, &path);
             match tool_ctx.read_text_snapshot(&path).await {
                 Ok(tools::TextSnapshot::Present { text, .. }) => {
-                    if ambiguous_logical(&candidates, &mut candidates_left, tool_ctx).await {
+                    if let Some(ambiguity) =
+                        logical_ambiguity(&candidates, &mut candidates_left, tool_ctx).await
+                    {
+                        if let Ambiguity::Confirmed(end) = ambiguity {
+                            remaining = &line[end..];
+                        }
                         continue;
                     }
                     let read = read_mention_text(
@@ -202,50 +256,66 @@ fn attach_native(
     };
     let guard = ReadPathGuard::from_policy(policy, cwd.to_path_buf());
     let mut candidates_left = MAX_AMBIGUITY_CANDIDATES_PER_INPUT;
-    for line in input.lines() {
-        for mention in scan_mentions(line) {
+    for mut remaining in input.lines() {
+        while let Some(mention) = input.next_mention(remaining) {
+            let line = remaining;
+            remaining = &line[mention.span.end..];
             if ctx.cancel.is_cancelled() {
                 return result;
             }
-            let Some(resolved) = mention_path(cwd, &cwd_canon, &mention) else {
+            let Some(resolved) = mention_path(cwd, &mention) else {
                 continue;
             };
-            let Some(candidates) = ambiguity_candidates(line, &mention, candidates_left) else {
+            let Some(candidates) =
+                ambiguity_candidates(line, &mention, candidates_left, input.legacy)
+            else {
                 continue;
             };
-            let display = mention_display_path(cwd, &cwd_canon, &resolved);
             let canon = match guarded_native_path(&resolved, &cwd_canon, &guard) {
                 Ok(Some(canon)) => canon,
                 Ok(None) | Err(NativeProbeError::Unknown) => continue,
                 Err(NativeProbeError::Denied) => {
+                    let display = mention_display_path(cwd, &cwd_canon, &resolved);
                     result.skips.push((display, AttachSkip::Denied));
                     continue;
                 }
             };
-            let ambiguous = candidates.into_iter().any(|candidate| {
+            let ambiguity = candidates.into_iter().find_map(|(candidate, end)| {
                 candidates_left -= 1;
-                ctx.cancel.is_cancelled()
-                    || workspace_path(cwd, &cwd_canon, candidate).is_some_and(|path| {
-                        matches!(
-                            guarded_native_path(&path, &cwd_canon, &guard),
-                            Ok(Some(_)) | Err(NativeProbeError::Unknown)
-                        )
-                    })
+                if ctx.cancel.is_cancelled() {
+                    return Some(Ambiguity::Unverified);
+                }
+                let path = workspace_path(cwd, &cwd_canon, candidate)?;
+                match guarded_native_path(&path, &cwd_canon, &guard) {
+                    Ok(Some(_)) => Some(Ambiguity::Confirmed(end)),
+                    Err(NativeProbeError::Unknown) => Some(Ambiguity::Unverified),
+                    Ok(None) | Err(NativeProbeError::Denied) => None,
+                }
             });
-            if !ambiguous {
-                let read = read_native_mention(&cwd_canon, &canon, mention.lines, &ctx.cancel);
-                result.push(display, mention.lines, read, ctx, &resolved);
+            if let Some(ambiguity) = ambiguity {
+                if let Ambiguity::Confirmed(end) = ambiguity {
+                    remaining = &line[end..];
+                }
+                continue;
             }
+            let display_path = if resolved.starts_with(cwd) || resolved.starts_with(&cwd_canon) {
+                &resolved
+            } else {
+                &canon
+            };
+            let display = mention_display_path(cwd, &cwd_canon, display_path);
+            let read = read_native_mention(&cwd_canon, &canon, mention.lines, &ctx.cancel);
+            result.push(display, mention.lines, read, ctx, &resolved);
         }
     }
     result
 }
 
-fn mention_path(cwd: &Path, root: &Path, mention: &FileMention<'_>) -> Option<PathBuf> {
+fn mention_path(cwd: &Path, mention: &FileMention<'_>) -> Option<PathBuf> {
     if mention.lines == MentionLines::Invalid {
         return None;
     }
-    workspace_path(cwd, root, &mention.path)
+    checked_path(cwd, &mention.path)
 }
 
 fn mention_display_path(cwd: &Path, root: &Path, path: &Path) -> String {
@@ -264,11 +334,14 @@ fn mention_display_path(cwd: &Path, root: &Path, path: &Path) -> String {
 }
 
 fn workspace_path(cwd: &Path, root: &Path, raw: &str) -> Option<PathBuf> {
+    checked_path(cwd, raw).filter(|path| path.starts_with(cwd) || path.starts_with(root))
+}
+
+fn checked_path(cwd: &Path, raw: &str) -> Option<PathBuf> {
     if raw.is_empty() || has_parent_segment(raw) || raw.contains('\0') {
         return None;
     }
-    let path = resolve_path(cwd, raw);
-    (path.starts_with(cwd) || path.starts_with(root)).then_some(path)
+    Some(resolve_path(cwd, raw))
 }
 
 enum NativeProbeError {
@@ -310,13 +383,19 @@ fn native_probe<T>(result: io::Result<T>) -> Result<Option<T>, NativeProbeError>
     }
 }
 
+enum Ambiguity {
+    Confirmed(usize),
+    Unverified,
+}
+
 fn ambiguity_candidates<'a>(
     line: &'a str,
     mention: &FileMention<'_>,
     candidates_left: usize,
-) -> Option<Vec<&'a str>> {
+    legacy: bool,
+) -> Option<Vec<(&'a str, usize)>> {
     let end = mention.span.end;
-    if mention.quoted || end == line.len() {
+    if legacy || mention.quoted || end == line.len() {
         return Some(Vec::new());
     }
     let limit = candidates_left.min(MAX_AMBIGUITY_CANDIDATES_PER_MENTION);
@@ -326,13 +405,16 @@ fn ambiguity_candidates<'a>(
         .map(|(offset, _)| end + offset)
         .chain(std::iter::once(line.len()))
         .filter(|candidate_end| *candidate_end > end)
-        .map(|candidate_end| &line[start..candidate_end])
-        .filter(|candidate| !candidate.ends_with(char::is_whitespace))
-        .flat_map(|candidate| {
+        .map(|candidate_end| (&line[start..candidate_end], candidate_end))
+        .filter(|(candidate, _)| !candidate.ends_with(char::is_whitespace))
+        .flat_map(|(candidate, candidate_end)| {
             let ranged_path = candidate
                 .rsplit_once(':')
                 .and_then(|(path, suffix)| parse_line_suffix(suffix).is_some().then_some(path));
-            [Some(candidate), ranged_path].into_iter().flatten()
+            [Some(candidate), ranged_path]
+                .into_iter()
+                .flatten()
+                .map(move |path| (path, candidate_end))
         })
         .take(limit + 1)
         .collect();
@@ -340,15 +422,15 @@ fn ambiguity_candidates<'a>(
     (candidates.len() <= limit).then_some(candidates)
 }
 
-async fn ambiguous_logical(
-    candidates: &[&str],
+async fn logical_ambiguity(
+    candidates: &[(&str, usize)],
     candidates_left: &mut usize,
     ctx: &tools::ToolContext,
-) -> bool {
-    for candidate in candidates {
+) -> Option<Ambiguity> {
+    for &(candidate, end) in candidates {
         *candidates_left -= 1;
         if ctx.cancel.is_cancelled() {
-            return true;
+            return Some(Ambiguity::Unverified);
         }
         let Some(path) = workspace_path(&ctx.cwd, &ctx.cwd, candidate) else {
             continue;
@@ -362,12 +444,13 @@ async fn ambiguous_logical(
         }
         match ctx.read_text_snapshot(&path).await {
             Ok(tools::TextSnapshot::Missing) => {}
+            Ok(tools::TextSnapshot::Present { .. }) => return Some(Ambiguity::Confirmed(end)),
             Err(error) if error.kind() == tools::BackendErrorKind::NotFound => {}
             // A backend error can leave existence unknown even when its kind is Denied.
-            _ => return true,
+            _ => return Some(Ambiguity::Unverified),
         }
     }
-    false
+    None
 }
 
 impl AttachResult {
@@ -624,6 +707,45 @@ mod tests {
     }
 
     #[test]
+    fn native_ambiguity_consumes_only_the_confirmed_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, body) in [
+            ("design", "short prefix"),
+            ("design @draft.txt", "longer path"),
+            ("draft.txt", "consumed mention"),
+            ("other.txt", "independent text"),
+        ] {
+            std::fs::write(dir.path().join(path), body).unwrap();
+        }
+        let result = attach_mentions(dir.path(), &allow_policy(), "@design @draft.txt @other.txt");
+        assert_only_independent_read(&result, "independent text");
+    }
+
+    #[tokio::test]
+    async fn logical_ambiguity_consumes_only_the_confirmed_extension() {
+        let backend = std::sync::Arc::new(MentionBackend::new(Ok(mention_snapshot("longer path"))));
+        let ctx = logical_mention_context(backend, false);
+        let input = MentionInput::from_fragment("@notes @independent.txt @other.txt", 0, &[]);
+        let result = attach_logical(&input, &ctx).await;
+        assert_only_independent_read(&result, "other text");
+    }
+
+    fn assert_only_independent_read(result: &AttachResult, text: &str) {
+        assert_eq!(
+            result.blocks,
+            [format!(
+                "<attached_file path=\"other.txt\">\n{text}\n</attached_file>"
+            )]
+        );
+        assert!(matches!(
+            result.reads.as_slice(),
+            [AttachedFileRead { evidence: FileReadEvidence::Read { key, digest, covered_range: Some(range), .. }, .. }]
+                if key.path().ends_with("other.txt") && digest == &tools::file_read_digest(text)
+                    && range == &(1..=1)
+        ));
+    }
+
+    #[test]
     fn invalid_range_on_longer_bare_path_never_attaches_the_prefix() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("docs")).unwrap();
@@ -826,6 +948,7 @@ mod tests {
                 Some("independent.txt") => Ok(mention_snapshot("independent text")),
                 Some("other.txt") => Ok(mention_snapshot("other text")),
                 Some("notes notes.md") => self.longer_snapshot.clone(),
+                Some("notes @independent.txt") => self.longer_snapshot.clone(),
                 _ => Ok(tools::TextSnapshot::Missing),
             }
         }
@@ -1066,6 +1189,29 @@ mod tests {
             provider_attachments,
             [(r"a\b.rs", "backslash file"), ("a/b.rs", "nested file")]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_workspace_alias_attaches_with_canonical_relative_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let alias = dir.path().join("workspace-alias");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let path = alias.join(r"a\b.txt");
+        std::fs::write(&path, "workspace file").unwrap();
+        let input = protocol::file_mention::encode_quoted_mention(path.to_str().unwrap(), "");
+        let result = attach_mentions(&root.canonicalize().unwrap(), &allow_policy(), &input);
+        assert_eq!(
+            result.blocks,
+            ["<attached_file path=\"a\\b.txt\">\nworkspace file\n</attached_file>"]
+        );
+        assert!(matches!(
+            result.reads.as_slice(),
+            [AttachedFileRead { evidence: FileReadEvidence::Read { key, digest, .. }, .. }]
+                if key.path() == path.canonicalize().unwrap() && digest == &tools::file_read_digest("workspace file")
+        ));
     }
 
     #[cfg(unix)]

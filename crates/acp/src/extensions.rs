@@ -135,7 +135,7 @@ pub async fn steer(
     let key = running.expect("checked");
     cell.enqueue_follow_up(
         request.text,
-        FollowUpRoute::StrictSteer {
+        FollowUpRoute::ClientSteer {
             expected_target: key,
         },
     )

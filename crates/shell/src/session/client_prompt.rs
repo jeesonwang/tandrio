@@ -12,6 +12,7 @@ pub struct ClientSubmission {
     meta: ClientMessageMeta,
     turn_cancel: Option<tokio_util::sync::CancellationToken>,
     user_authored_text: Option<String>,
+    legacy_file_mentions: bool,
 }
 
 impl ClientSubmission {
@@ -21,6 +22,7 @@ impl ClientSubmission {
             meta,
             turn_cancel: None,
             user_authored_text: None,
+            legacy_file_mentions: false,
         }
     }
 
@@ -28,6 +30,26 @@ impl ClientSubmission {
     pub fn with_user_authored_text(mut self, text: impl Into<String>) -> Self {
         self.user_authored_text = Some(text.into());
         self
+    }
+
+    pub fn with_legacy_file_mentions(mut self) -> Self {
+        self.legacy_file_mentions = true;
+        self
+    }
+
+    pub(super) fn mention_source(&self, text: &str) -> super::commands::MentionSource {
+        use super::commands::MentionSource;
+        if self.legacy_file_mentions {
+            MentionSource::LegacyClient {
+                authored: self
+                    .user_authored_text
+                    .as_ref()
+                    .filter(|authored| *authored != text)
+                    .cloned(),
+            }
+        } else {
+            MentionSource::Disabled
+        }
     }
 
     /// Carry the original client turn cancellation through queued actor work.
