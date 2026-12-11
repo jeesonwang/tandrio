@@ -448,6 +448,18 @@ fn fail_known(compacted: bool, reason: String) -> ModelSwitchError {
     }
 }
 
+fn is_confirmed_pre_write_chat_error(err: &chat::ChatError) -> bool {
+    matches!(
+        err,
+        chat::ChatError::OversizedJsonlItem { .. }
+            | chat::ChatError::PreconditionRejected
+            | chat::ChatError::SizeExceeded
+            | chat::ChatError::ConcurrentMutation
+            | chat::ChatError::ContentBudgetExceeded
+            | chat::ChatError::WriterActive
+    )
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy)]
 enum SwitchPauseStage {
@@ -540,6 +552,7 @@ impl super::actor::SessionActor {
         let released = release.notified();
         tokio::pin!(released);
         let chat_gate_held = matches!(stage, SwitchPauseStage::InsideCommitGateBeforeDecision);
+        let mut task_events_open = true;
         loop {
             if nested.cancel.is_cancelled() || nested.shutting_down || respond_closed.is_closed() {
                 break;
@@ -566,9 +579,10 @@ impl super::actor::SessionActor {
                         self.handle_switch_nested_command(nested, cmd, fork_snapshots, true).await;
                     }
                 }
-                task_event = self.task_event_rx.recv() => {
-                    if let Some(event) = task_event {
-                        self.handle_task_event_sync(event);
+                task_event = self.task_event_rx.recv(), if task_events_open => {
+                    match task_event {
+                        Some(event) => self.handle_task_event_sync(event),
+                        None => task_events_open = false,
                     }
                 }
                 _ = &mut released => {
@@ -597,7 +611,7 @@ impl super::actor::SessionActor {
             }));
             return false;
         }
-        if self.route_switch_busy() || self.nested_operation_active {
+        if self.switch_recovery_busy() {
             let _ = respond_to.send(Err(ModelSwitchError::ModelUnchanged {
                 reason: super::actor::EXTENSION_BUSY.into(),
             }));
@@ -632,6 +646,7 @@ impl super::actor::SessionActor {
 
         let start_config_revision = self.current_config_revision();
         let start_extension_epoch = self.turn_ctx.extensions.epoch();
+        let start_extension_generation = self.turn_ctx.extensions.generation();
         let start_old_route = self.turn_ctx.route_name.clone();
         let start_old_scope = self.turn_ctx.provider_scope.clone();
         let start_target_endpoint = target.endpoint.clone();
@@ -662,6 +677,7 @@ impl super::actor::SessionActor {
                 target_scope,
                 start_config_revision,
                 start_extension_epoch,
+                start_extension_generation,
                 &start_old_route,
                 &start_old_scope,
                 &start_target_endpoint,
@@ -709,6 +725,7 @@ impl super::actor::SessionActor {
         target_scope: ProviderScope,
         start_config_revision: u64,
         start_extension_epoch: u64,
+        start_extension_generation: u64,
         start_old_route: &str,
         start_old_scope: &ProviderScope,
         start_target_endpoint: &EndpointUpdate,
@@ -717,7 +734,7 @@ impl super::actor::SessionActor {
         fork_snapshots: &mut Vec<tokio::sync::oneshot::Sender<Result<super::ForkSnapshot, String>>>,
         respond_to: &mut tokio::sync::oneshot::Sender<Result<ModelSwitchSuccess, ModelSwitchError>>,
     ) -> Result<ModelSwitchSuccess, ModelSwitchError> {
-        let discovered = self.lookup_discovered_windows(&target.route_name, &target.model_id);
+        let discovered = self.lookup_discovered_windows(&target);
         let preflight_budget = resolve_target_budget(&target.endpoint, discovered);
 
         let mut compacted = false;
@@ -738,17 +755,14 @@ impl super::actor::SessionActor {
                 let (context, _ledger) =
                     match self.turn_ctx.chat.model_context_usage_snapshot().await {
                         Ok(snap) => snap,
-                        Err(
-                            err @ (chat::ChatError::ActorClosed
-                            | chat::ChatError::PersistenceFailed(_)),
-                        ) => {
-                            self.turn_ctx.sampling_blocked = true;
-                            return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                        Err(err) if is_confirmed_pre_write_chat_error(&err) => {
+                            return Err(ModelSwitchError::ModelUnchanged {
                                 reason: err.to_string(),
                             });
                         }
                         Err(err) => {
-                            return Err(ModelSwitchError::ModelUnchanged {
+                            self.turn_ctx.sampling_blocked = true;
+                            return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
                                 reason: err.to_string(),
                             });
                         }
@@ -828,12 +842,14 @@ impl super::actor::SessionActor {
                                 },
                             );
                             tokio::pin!(work);
+                            let mut task_events_open = true;
                             loop {
                                 tokio::select! {
                                     result = &mut work => break result,
-                                    task_event = self.task_event_rx.recv() => {
-                                        if let Some(event) = task_event {
-                                            self.handle_task_event_sync(event);
+                                    task_event = self.task_event_rx.recv(), if task_events_open => {
+                                        match task_event {
+                                            Some(event) => self.handle_task_event_sync(event),
+                                            None => task_events_open = false,
                                         }
                                     }
                                     cmd = self.mailbox.recv(), if !nested.shutting_down => {
@@ -879,13 +895,7 @@ impl super::actor::SessionActor {
                                     ),
                                 });
                             }
-                            Err(
-                                err @ (chat::ChatError::SizeExceeded
-                                | chat::ChatError::ConcurrentMutation
-                                | chat::ChatError::PreconditionRejected
-                                | chat::ChatError::ContentBudgetExceeded
-                                | chat::ChatError::WriterActive),
-                            ) => {
+                            Err(err) if is_confirmed_pre_write_chat_error(&err) => {
                                 return Err(ModelSwitchError::ModelUnchanged {
                                     reason: err.to_string(),
                                 });
@@ -925,6 +935,7 @@ impl super::actor::SessionActor {
             .cloned();
         let drifted = self.current_config_revision() != start_config_revision
             || self.turn_ctx.extensions.epoch() != start_extension_epoch
+            || self.turn_ctx.extensions.generation() != start_extension_generation
             || self.turn_ctx.route_name != start_old_route
             || self.turn_ctx.provider_scope != *start_old_scope
             || self.unavailable_providers().contains(&target.route_name)
@@ -938,7 +949,7 @@ impl super::actor::SessionActor {
             ));
         }
 
-        let discovered = self.lookup_discovered_windows(&target.route_name, &target.model_id);
+        let discovered = self.lookup_discovered_windows(&target);
         let final_budget = match resolve_target_budget(&target.endpoint, discovered) {
             TargetBudgetResolution::InvalidConfig => {
                 return Err(fail_known(
@@ -972,18 +983,18 @@ impl super::actor::SessionActor {
 
         let staged = match self.turn_ctx.chat.prepare_route_usage(saved).await {
             Ok(staged) => staged,
-            Err(err @ (chat::ChatError::ActorClosed | chat::ChatError::PersistenceFailed(_))) => {
+            Err(err) if is_confirmed_pre_write_chat_error(&err) => {
+                return Err(fail_known(
+                    compacted,
+                    "route usage snapshot unavailable".into(),
+                ));
+            }
+            Err(err) => {
                 self.route_publication_unconfirmed = true;
                 self.turn_ctx.sampling_blocked = true;
                 return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
                     reason: err.to_string(),
                 });
-            }
-            Err(_) => {
-                return Err(fail_known(
-                    compacted,
-                    "route usage snapshot unavailable".into(),
-                ));
             }
         };
 
@@ -1053,13 +1064,21 @@ impl super::actor::SessionActor {
             Err(chat::ChatError::PreconditionRejected) => {
                 return Err(fail_known(compacted, "cancelled".into()));
             }
-            Err(err) => {
+            Err(err) if is_confirmed_pre_write_chat_error(&err) => {
                 return Err(fail_known(compacted, format!("route save failed: {err}")));
+            }
+            Err(_) => {
+                self.route_publication_unconfirmed = true;
+                self.turn_ctx.sampling_blocked = true;
+                return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                    reason: "route save unconfirmed".into(),
+                });
             }
         };
 
         let commit_result = {
             tokio::pin!(committed);
+            let mut task_events_open = true;
             loop {
                 tokio::select! {
                     res = &mut committed => {
@@ -1067,9 +1086,10 @@ impl super::actor::SessionActor {
                             .map_err(|_| chat::ChatError::ActorClosed)
                             .and_then(|inner| inner);
                     }
-                    task_event = self.task_event_rx.recv() => {
-                        if let Some(event) = task_event {
-                            self.handle_task_event_sync(event);
+                    task_event = self.task_event_rx.recv(), if task_events_open => {
+                        match task_event {
+                            Some(event) => self.handle_task_event_sync(event),
+                            None => task_events_open = false,
                         }
                     }
                     cmd = self.mailbox.recv(), if !nested.shutting_down => {
@@ -1080,15 +1100,15 @@ impl super::actor::SessionActor {
         };
         match commit_result {
             Ok(()) => {}
-            Err(chat::ChatError::ActorClosed | chat::ChatError::PersistenceFailed(_)) => {
+            Err(err) if is_confirmed_pre_write_chat_error(&err) => {
+                return Err(fail_known(compacted, "route save failed".into()));
+            }
+            Err(_) => {
                 self.route_publication_unconfirmed = true;
                 self.turn_ctx.sampling_blocked = true;
                 return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
                     reason: "route save unconfirmed".into(),
                 });
-            }
-            Err(_) => {
-                return Err(fail_known(compacted, "route save failed".into()));
             }
         }
 
@@ -1103,6 +1123,7 @@ impl super::actor::SessionActor {
             }
             Err(sampler::EndpointUpdateFailure::Rejected(_)) => {
                 if append_route && self.append_config_route(previous).await.is_err() {
+                    self.route_publication_unconfirmed = true;
                     self.turn_ctx.sampling_blocked = true;
                     return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
                         reason: "route rollback unconfirmed".into(),

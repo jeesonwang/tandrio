@@ -189,6 +189,41 @@ pub struct TurnTestHooks {
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DiscoveredRouteEndpointKey {
+    pub route_name: String,
+    pub model_id: String,
+    pub base_url: String,
+    pub api_backend: protocol::ApiBackend,
+    pub models_url: Option<String>,
+}
+
+impl DiscoveredRouteEndpointKey {
+    pub(crate) fn from_endpoint(
+        route_name: impl Into<String>,
+        model_id: impl Into<String>,
+        endpoint: &sampler::EndpointUpdate,
+    ) -> Self {
+        Self {
+            route_name: route_name.into(),
+            model_id: model_id.into(),
+            base_url: endpoint.base_url.clone(),
+            api_backend: endpoint.api_backend,
+            models_url: endpoint.models_url.clone(),
+        }
+    }
+
+    pub(crate) fn from_route(route: &RouteSnapshot) -> Self {
+        Self::from_endpoint(&route.route_name, &route.model_id, &route.endpoint)
+    }
+
+    pub(crate) fn matches_endpoint(&self, endpoint: &sampler::EndpointUpdate) -> bool {
+        self.base_url == endpoint.base_url
+            && self.api_backend == endpoint.api_backend
+            && self.models_url == endpoint.models_url
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
 pub(crate) struct ActorTestHooks {

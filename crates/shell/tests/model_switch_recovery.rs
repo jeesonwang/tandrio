@@ -896,6 +896,89 @@ async fn switch_uses_cached_discovered_window_without_network_call() {
         .expect("switch back to alpha must succeed with Compacted");
     assert_eq!(outcome.fit_status, ModelSwitchFitStatus::Compacted);
 
+    // Replacing alpha's base_url while alpha's old discovered window (4_000) is still live in
+    // sampler must not reuse the old endpoint's discovered window.
+    push_turns(&h.chat, 6, 4_000).await;
+    let alpha_v2_server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse("never")))
+        .expect(0)
+        .mount(&alpha_v2_server)
+        .await;
+    let alpha_v2 = make_route(
+        "alpha",
+        make_endpoint(
+            ApiBackend::ChatCompletions,
+            "alpha-model",
+            &format!("{}/v1", alpha_v2_server.uri()),
+            sampler::DEFAULT_CONTEXT_WINDOW,
+            false,
+            sampler::DEFAULT_MAX_COMPLETION_TOKENS,
+            false,
+            true,
+        ),
+    );
+    h.handle
+        .replace_routes(
+            vec![alpha_v2.clone(), beta_route.clone()],
+            ThinkingLevel::Medium,
+        )
+        .await
+        .unwrap();
+    let updated_active = h
+        .handle
+        .switch_model_with_recovery("alpha", "alpha-model")
+        .await
+        .expect("updated base_url on active route must ignore old sampler discovered windows");
+    assert_eq!(
+        updated_active.fit_status,
+        ModelSwitchFitStatus::SkippedUnknownWindow
+    );
+    assert_eq!(h.sampler.current_endpoint(), alpha_v2.endpoint);
+
+    // Same isolation when another route is active and catalog replaces alpha's base_url.
+    h.handle
+        .switch_model_with_recovery("beta", "beta-model")
+        .await
+        .expect("switch to beta before catalog endpoint replacement");
+    let alpha_v3_server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse("never")))
+        .expect(0)
+        .mount(&alpha_v3_server)
+        .await;
+    let alpha_v3 = make_route(
+        "alpha",
+        make_endpoint(
+            ApiBackend::ChatCompletions,
+            "alpha-model",
+            &format!("{}/v1", alpha_v3_server.uri()),
+            sampler::DEFAULT_CONTEXT_WINDOW,
+            false,
+            sampler::DEFAULT_MAX_COMPLETION_TOKENS,
+            false,
+            true,
+        ),
+    );
+    h.handle
+        .replace_routes(vec![alpha_v3.clone(), beta_route], ThinkingLevel::Medium)
+        .await
+        .unwrap();
+    let switched_v3 = h
+        .handle
+        .switch_model_with_recovery("alpha", "alpha-model")
+        .await
+        .expect("switch to replaced base_url from another route must not reuse old cached window");
+    assert_eq!(
+        switched_v3.fit_status,
+        ModelSwitchFitStatus::SkippedUnknownWindow
+    );
+    assert_eq!(h.sampler.current_endpoint(), alpha_v3.endpoint);
+    assert_eq!(alpha_v2_server.received_requests().await.unwrap().len(), 0);
+    assert_eq!(alpha_v3_server.received_requests().await.unwrap().len(), 0);
+
     h.handle.shutdown().await.unwrap();
 }
 
@@ -2561,6 +2644,103 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
         let blocked_turn = submit_prompt(&handle, "p-blocked-comp", "hello").await;
         assert!(matches!(blocked_turn, TurnOutcome::Error { .. }));
         handle.shutdown().await.unwrap();
+    }
+
+    // Fault 6: v3/v4 session short append IO failure (ChatError::Io) during RouteItem commit ->
+    // UnconfirmedSamplingBlocked, sampling_blocked == true, and queued prompt remains paused.
+    {
+        let old_route = make_route(
+            "old",
+            make_endpoint(
+                ApiBackend::ChatCompletions,
+                "old-model",
+                "https://old.invalid/v1",
+                64_000,
+                true,
+                1_024,
+                true,
+                true,
+            ),
+        );
+        let mid_route = make_route(
+            "mid",
+            make_endpoint(
+                ApiBackend::ChatCompletions,
+                "mid-model",
+                "https://mid.invalid/v1",
+                64_000,
+                true,
+                1_024,
+                true,
+                true,
+            ),
+        );
+        let target_route = make_route(
+            "target",
+            make_endpoint(
+                ApiBackend::ChatCompletions,
+                "target-model",
+                "https://target.invalid/v1",
+                64_000,
+                true,
+                1_024,
+                true,
+                true,
+            ),
+        );
+        let h = spawn_harness(vec![old_route.clone(), mid_route, target_route], old_route).await;
+        // First route switch upgrades JSONL to SchemaV3/V4 so next RouteItem append uses persistence.append.
+        h.handle
+            .switch_model_with_recovery("mid", "mid-model")
+            .await
+            .unwrap();
+
+        let paused = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        h.handle.set_model_switch_test_pause(Some(
+            ModelSwitchTestPause::InsideCommitGateBeforeDecision {
+                started: Arc::clone(&paused),
+                release: Arc::clone(&release),
+            },
+        ));
+        let switch_rx = h
+            .handle
+            .start_switch_model_with_recovery("target", "target-model")
+            .unwrap();
+        timeout(Duration::from_secs(3), paused.notified())
+            .await
+            .expect("inside commit gate before short append fault");
+
+        let (q_tx, mut q_rx) = oneshot::channel();
+        h.handle.send(SessionCommand::Prompt {
+            prompt_id: "q-short-append".into(),
+            text: "queued-during-short-append".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: q_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        persist_fault::fail_short_append_for(h.handle.session_path());
+        release.notify_one();
+
+        let err = timeout(Duration::from_secs(3), switch_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("short append IO error on v3/v4 route save must block sampling");
+        assert!(matches!(
+            err,
+            ModelSwitchError::UnconfirmedSamplingBlocked { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            q_rx.try_recv().is_err(),
+            "queued prompt must stay paused when short append sets sampling_blocked"
+        );
+        let blocked_turn = submit_prompt(&h.handle, "p-blocked-short", "hello").await;
+        assert!(matches!(blocked_turn, TurnOutcome::Error { .. }));
+        h.handle.shutdown().await.unwrap();
     }
 }
 

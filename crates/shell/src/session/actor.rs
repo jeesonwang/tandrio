@@ -220,8 +220,9 @@ pub(crate) struct SessionActor {
     pub(super) holding_release: Option<String>,
     /// True while a nested `poll_rewind`, `run_manual_compact`, or `run_switch_model_with_recovery` event loop is active.
     pub(super) nested_operation_active: bool,
-    /// Cached `/models`-discovered `(context_window, max_completion_tokens)` per `(route_name, model_id)`.
-    pub(super) discovered_route_windows: HashMap<(String, String), (Option<u64>, Option<u32>)>,
+    /// Cached `/models`-discovered `(context_window, max_completion_tokens)` keyed by route + endpoint identity.
+    pub(super) discovered_route_windows:
+        HashMap<super::DiscoveredRouteEndpointKey, (Option<u64>, Option<u32>)>,
     /// Prompt id of a local command that must finish writing before the next sampler starts.
     local_hold: Option<String>,
     local_finish: Option<LocalFinish>,
@@ -5568,47 +5569,67 @@ impl SessionActor {
         old_routes: &[RouteSnapshot],
         replaced_providers: Option<&std::collections::BTreeSet<String>>,
     ) {
-        let active_key = (
-            self.turn_ctx.route_name.clone(),
-            self.turn_ctx.provider_scope.model.clone(),
-        );
-        let active_endpoint = self.turn_ctx.sampler.current_endpoint();
-        self.discovered_route_windows
-            .retain(|(route_name, model_id), _| {
-                if let Some(providers) = replaced_providers {
-                    if !providers.contains(route_name) {
-                        return true;
-                    }
+        self.discovered_route_windows.retain(|key, _| {
+            if let Some(providers) = replaced_providers {
+                if !providers.contains(&key.route_name) {
+                    return true;
                 }
-                let Some(new_route) = self
-                    .turn_ctx
-                    .routes
-                    .iter()
-                    .find(|r| r.route_name == *route_name && r.model_id == *model_id)
-                else {
-                    return false;
-                };
-                let old_endpoint = old_routes
-                    .iter()
-                    .find(|r| r.route_name == *route_name && r.model_id == *model_id)
-                    .map(|r| &r.endpoint)
-                    .or_else(|| {
-                        (active_key.0 == *route_name && active_key.1 == *model_id)
-                            .then_some(&active_endpoint)
+            }
+            self.turn_ctx.routes.iter().any(|r| {
+                r.route_name == key.route_name
+                    && r.model_id == key.model_id
+                    && key.matches_endpoint(&r.endpoint)
+            })
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let active_key = (
+                self.turn_ctx.route_name.clone(),
+                self.turn_ctx.provider_scope.model.clone(),
+            );
+            let active_endpoint = self.turn_ctx.sampler.current_endpoint();
+            self.test_hooks
+                .test_discovered_window_overrides
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|(route_name, model_id), _| {
+                    if let Some(providers) = replaced_providers {
+                        if !providers.contains(route_name) {
+                            return true;
+                        }
+                    }
+                    let Some(new_route) = self
+                        .turn_ctx
+                        .routes
+                        .iter()
+                        .find(|r| r.route_name == *route_name && r.model_id == *model_id)
+                    else {
+                        return false;
+                    };
+                    let old_endpoint = old_routes
+                        .iter()
+                        .find(|r| r.route_name == *route_name && r.model_id == *model_id)
+                        .map(|r| &r.endpoint)
+                        .or_else(|| {
+                            (active_key.0 == *route_name && active_key.1 == *model_id)
+                                .then_some(&active_endpoint)
+                        })
+                        .or_else(|| {
+                            self.turn_ctx
+                                .startup_route
+                                .as_ref()
+                                .filter(|r| r.route_name == *route_name && r.model_id == *model_id)
+                                .map(|r| &r.endpoint)
+                        });
+                    old_endpoint.is_some_and(|old| {
+                        old.base_url == new_route.endpoint.base_url
+                            && old.api_backend == new_route.endpoint.api_backend
+                            && old.models_url == new_route.endpoint.models_url
                     })
-                    .or_else(|| {
-                        self.turn_ctx
-                            .startup_route
-                            .as_ref()
-                            .filter(|r| r.route_name == *route_name && r.model_id == *model_id)
-                            .map(|r| &r.endpoint)
-                    });
-                old_endpoint.is_some_and(|old| {
-                    old.base_url == new_route.endpoint.base_url
-                        && old.api_backend == new_route.endpoint.api_backend
-                        && old.models_url == new_route.endpoint.models_url
-                })
-            });
+                });
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = old_routes;
     }
 
     async fn replace_route_catalog(
@@ -6702,6 +6723,14 @@ impl SessionActor {
             || self.has_reload_in_flight()
     }
 
+    pub(super) fn switch_recovery_busy(&self) -> bool {
+        self.route_switch_busy()
+            || self.nested_operation_active
+            || self.holding_release.is_some()
+            || self.local_hold.is_some()
+            || self.extension_op.is_some()
+    }
+
     fn stored_thinking(&self) -> Option<protocol::ThinkingLevel> {
         *self
             .turn_ctx
@@ -6736,9 +6765,14 @@ impl SessionActor {
         if w.is_none() && o.is_none() {
             return;
         }
-        let key = (
-            self.turn_ctx.route_name.clone(),
-            self.turn_ctx.provider_scope.model.clone(),
+        let current_endpoint = self.turn_ctx.sampler.current_endpoint();
+        if current_endpoint.model != self.turn_ctx.provider_scope.model {
+            return;
+        }
+        let key = super::DiscoveredRouteEndpointKey::from_endpoint(
+            &self.turn_ctx.route_name,
+            &self.turn_ctx.provider_scope.model,
+            &current_endpoint,
         );
         let entry = self
             .discovered_route_windows
@@ -6754,27 +6788,29 @@ impl SessionActor {
 
     pub(super) fn lookup_discovered_windows(
         &mut self,
-        route_name: &str,
-        model_id: &str,
+        target: &RouteSnapshot,
     ) -> (Option<u64>, Option<u32>) {
         self.record_live_discovered_windows();
-        let key = (route_name.to_string(), model_id.to_string());
         #[cfg(any(test, feature = "test-support"))]
         if let Some(&override_windows) = self
             .test_hooks
             .test_discovered_window_overrides
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&key)
+            .get(&(target.route_name.clone(), target.model_id.clone()))
         {
             return override_windows;
         }
+        let key = super::DiscoveredRouteEndpointKey::from_route(target);
         let mut cached = self
             .discovered_route_windows
             .get(&key)
             .copied()
             .unwrap_or((None, None));
-        if self.turn_ctx.route_name == route_name && self.turn_ctx.provider_scope.model == model_id
+        let current_endpoint = self.turn_ctx.sampler.current_endpoint();
+        if self.turn_ctx.route_name == target.route_name
+            && self.turn_ctx.provider_scope.model == target.model_id
+            && key.matches_endpoint(&current_endpoint)
         {
             let live = self.turn_ctx.sampler.discovered_windows();
             cached.0 = live.0.filter(|&w| w > 0).or(cached.0);
@@ -12856,5 +12892,130 @@ mod tests {
             !emitted_queued_steer.load(std::sync::atomic::Ordering::SeqCst),
             "StrictSteer must never emit PromptQueued"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switch_model_with_recovery_rejects_holds_extension_op_and_generation_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("switch-busy-holds.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "test-route",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+        let mut target_ep = actor.turn_ctx.sampler.current_endpoint();
+        target_ep.model = "target-model".into();
+        target_ep.base_url = "https://target.invalid/v1".into();
+        target_ep.context_window = 64_000;
+        target_ep.context_window_overridden = true;
+        target_ep.max_completion_tokens = 1_024;
+        target_ep.max_completion_tokens_overridden = true;
+        actor.turn_ctx.routes.push(crate::RouteSnapshot {
+            route_name: "target".into(),
+            model_id: "target-model".into(),
+            parallel_tool_calls: target_ep.parallel_tool_calls,
+            endpoint: target_ep,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map: BTreeMap::new(),
+        });
+
+        // 1. holding_release -> busy
+        actor.holding_release = Some("turn-held".into());
+        let (tx1, rx1) = oneshot::channel();
+        assert!(
+            !actor
+                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx1)
+                .await
+        );
+        assert_eq!(
+            rx1.await.unwrap(),
+            Err(super::super::ModelSwitchError::ModelUnchanged {
+                reason: super::EXTENSION_BUSY.into()
+            })
+        );
+        actor.holding_release = None;
+
+        // 2. local_hold -> busy
+        actor.local_hold = Some("local-held".into());
+        let (tx2, rx2) = oneshot::channel();
+        assert!(
+            !actor
+                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx2)
+                .await
+        );
+        assert_eq!(
+            rx2.await.unwrap(),
+            Err(super::super::ModelSwitchError::ModelUnchanged {
+                reason: super::EXTENSION_BUSY.into()
+            })
+        );
+        actor.local_hold = None;
+
+        // 3. extension_op -> busy
+        let (ext_tx, _ext_rx) = oneshot::channel();
+        actor.extension_op = Some(super::InFlightExtension {
+            operation_id: "op-1".into(),
+            epoch: 0,
+            generation: 0,
+            kind: super::super::ExtensionOperationKind::Reload,
+            cancel: CancellationToken::new(),
+            join: tokio::spawn(async {}),
+            respond_to: Some(ext_tx),
+        });
+        let (tx3, rx3) = oneshot::channel();
+        assert!(
+            !actor
+                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx3)
+                .await
+        );
+        assert_eq!(
+            rx3.await.unwrap(),
+            Err(super::super::ModelSwitchError::ModelUnchanged {
+                reason: super::EXTENSION_BUSY.into()
+            })
+        );
+        actor.extension_op = None;
+
+        // 4. Mid-switch extensions.generation() change (without epoch change) rejects before RouteItem commit.
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *actor.test_hooks.model_switch_test_pause.lock().unwrap() = Some(
+            super::super::ModelSwitchTestPause::AfterCompactBeforeRouteCommit {
+                started: Arc::clone(&paused),
+                release: Arc::clone(&release),
+            },
+        );
+        let extensions = actor.turn_ctx.extensions.clone();
+        let next_gen = extensions.generation().saturating_add(1);
+        let pause_task = tokio::spawn({
+            let paused = Arc::clone(&paused);
+            let release = Arc::clone(&release);
+            async move {
+                paused.notified().await;
+                extensions.commit_completion(super::super::ExtensionServerStatus::Ready, next_gen);
+                release.notify_one();
+            }
+        });
+        let (tx4, rx4) = oneshot::channel();
+        assert!(
+            !actor
+                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx4)
+                .await
+        );
+        pause_task.await.unwrap();
+        assert_eq!(
+            rx4.await.unwrap(),
+            Err(super::super::ModelSwitchError::ModelUnchanged {
+                reason: "target configuration changed during model switch".into()
+            })
+        );
+
+        actor.shutdown_session().await;
     }
 }
