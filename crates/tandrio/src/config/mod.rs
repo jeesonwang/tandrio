@@ -29,8 +29,9 @@ pub use providers::{
     load_process_catalog, load_provider_catalog, ProviderCatalog, ProviderDefinition,
 };
 pub use schema::{
-    print_config_error, AppConfig, ConfigDiagnostic, ConfigError, FollowUpBehavior, RunEditCards,
-    ShowTimestamps, ThemePreference,
+    emit_startup_config_diagnostic, print_config_error, sanitize_config_diagnostic, AppConfig,
+    ConfigDiagnostic, ConfigError, ConfigLocation, ConfigValueOrigin, FollowUpBehavior,
+    RunEditCards, ShowTimestamps, StartupConfigDiagnostic, ThemePreference,
 };
 pub use write::{
     read_startup_model, write_config_atomic, write_follow_up_behavior, write_model_thinking_level,
@@ -122,13 +123,22 @@ fn read_startup_document(
     read: impl FnOnce(&Path) -> std::io::Result<String>,
 ) -> Result<(ConfigDocument, Option<&Path>), ConfigError> {
     match read(path) {
-        Ok(text) => Ok((ConfigDocument::parse(Some(&text))?, Some(path))),
+        Ok(text) => Ok((
+            ConfigDocument::parse_with_path(Some(&text), Some(path))?,
+            Some(path),
+        )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             Ok((ConfigDocument::parse(None)?, None))
         }
-        Err(_) => Err(ConfigError::StartupFailed(
-            "configuration file is unavailable".into(),
-        )),
+        Err(_) => Err(
+            ConfigError::StartupFailed("configuration file is unavailable".into()).with_origin(
+                ConfigValueOrigin::File(ConfigLocation {
+                    path: path.to_path_buf(),
+                    line: 1,
+                    column: 1,
+                }),
+            ),
+        ),
     }
 }
 
@@ -138,9 +148,16 @@ pub fn load_config_from_path(
     env: &EnvSnapshot,
     path: &Path,
 ) -> Result<AppConfig, ConfigError> {
-    let text =
-        std::fs::read_to_string(path).map_err(|err| ConfigError::StartupFailed(err.to_string()))?;
-    let doc = ConfigDocument::parse(Some(&text))?;
+    let text = std::fs::read_to_string(path).map_err(|err| {
+        ConfigError::StartupFailed(sanitize_config_diagnostic(&err.to_string())).with_origin(
+            ConfigValueOrigin::File(ConfigLocation {
+                path: path.to_path_buf(),
+                line: 1,
+                column: 1,
+            }),
+        )
+    })?;
+    let doc = ConfigDocument::parse_with_path(Some(&text), Some(path))?;
     load_with_source(cli, env, &doc, path.parent(), Some(path))
 }
 
@@ -208,7 +225,7 @@ pub(crate) fn load_config_with_dir_with_policy(
     policy: CredentialPolicy,
 ) -> Result<AppConfig, ConfigError> {
     let doc = ConfigDocument::parse(file)?;
-    load_app_document(cli, env, &doc, config_dir, policy)
+    load_app_document(cli, env, &doc, config_dir, policy).map_err(ConfigError::into_legacy_root)
 }
 
 /// Load application settings from an existing configuration snapshot.
@@ -477,5 +494,59 @@ mod tests {
         assert_eq!(reads, 1);
         assert_eq!(app.model, "first");
         assert_eq!(acp.limits.frame_bytes, 201_326_592);
+    }
+
+    #[test]
+    fn startup_acp_loader_handles_missing_corrupt_and_unreadable_files() {
+        use clap::Parser;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let cli = Cli::parse_from(["tandrio", "--acp"]);
+
+        // Missing file succeeds as empty config and creates nothing.
+        let (app, _acp) = load_startup_config_with_acp_using(
+            &cli,
+            &EnvSnapshot::default(),
+            state_dir.path(),
+            |_| Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        )
+        .expect("missing config should succeed");
+        assert!(app.api_key.is_none());
+
+        // Corrupt file returns InvalidData with path + span + sanitized message.
+        let cfg_path = config_path(state_dir.path());
+        let err = load_startup_config_with_acp_using(
+            &cli,
+            &EnvSnapshot::default(),
+            state_dir.path(),
+            |_| Ok("model = \"gpt-5\"\napi_key = \"sk-secret-sentinel-987654\n".into()),
+        )
+        .unwrap_err();
+        assert!(err.is_invalid_toml());
+        assert_eq!(err.io_error_kind(), std::io::ErrorKind::InvalidData);
+        let Some(ConfigValueOrigin::File(loc)) = err.origin() else {
+            panic!("expected File origin, got {err:?}");
+        };
+        assert_eq!(loc.path, cfg_path);
+        assert_eq!(loc.line, 2);
+        assert!(!err.to_string().contains("sk-secret-sentinel-987654"));
+
+        // PermissionDenied must fail rather than falling back to empty config.
+        let io_err = load_startup_config_with_acp_using(
+            &cli,
+            &EnvSnapshot::default(),
+            state_dir.path(),
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        )
+        .unwrap_err();
+        assert!(matches!(io_err.root(), ConfigError::StartupFailed(_)));
+        assert_eq!(
+            io_err.origin(),
+            Some(&ConfigValueOrigin::File(ConfigLocation {
+                path: cfg_path,
+                line: 1,
+                column: 1,
+            }))
+        );
     }
 }

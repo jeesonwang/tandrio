@@ -3875,3 +3875,400 @@ async fn config_flag_outside_acp_login_exits_2_before_loading_config() {
         );
     }
 }
+
+#[tokio::test]
+async fn missing_default_config_starts_with_empty_file_in_tui_headless_and_acp() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_tandrio");
+
+    // 1. In-process startup loaders treat missing default config as empty.
+    let tui_home = tempfile::tempdir().unwrap();
+    let tui_cfg = load_startup_config(&empty_cli(), &key_env(), Some(tui_home.path()))
+        .expect("missing TUI config should load defaults with env api_key");
+    assert_eq!(tui_cfg.api_key.as_deref(), Some("test-key"));
+    assert!(!config_path(tui_home.path()).exists());
+
+    let mut headless_cli = empty_cli();
+    headless_cli.print = true;
+    headless_cli.prompt = Some("hi".into());
+    let headless_cfg = load_startup_config(&headless_cli, &key_env(), Some(tui_home.path()))
+        .expect("missing -p config should load defaults with env api_key");
+    assert_eq!(headless_cfg.api_key.as_deref(), Some("test-key"));
+    assert!(!config_path(tui_home.path()).exists());
+
+    let acp_home = tempfile::tempdir().unwrap();
+    let acp_cli = Cli::try_parse_from([
+        "tandrio",
+        "--acp",
+        "--acp-state-dir",
+        acp_home.path().to_str().unwrap(),
+    ])
+    .unwrap();
+    let acp_cfg = load_startup_config(&acp_cli, &EnvSnapshot::default(), Some(acp_home.path()))
+        .expect("missing ACP config should succeed even without api key");
+    assert!(acp_cfg.api_key.is_none());
+    assert!(!config_path(acp_home.path()).exists());
+
+    // 2. TUI binary passes config load with empty home and reaches TTY requirement.
+    let tui_out = Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", tui_home.path())
+        .env("TANDRIO_API_KEY", "test-key")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tui binary");
+    let tui_stderr = String::from_utf8_lossy(&tui_out.stderr);
+    assert!(
+        tui_stderr.contains("requires a TTY"),
+        "expected TUI to pass empty config load and hit TTY check, got: {tui_stderr}"
+    );
+    assert!(!config_path(tui_home.path()).exists());
+
+    // 3. Headless (-p) binary runs a real turn against mock HTTP endpoint with missing config file.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            tokio::select! {
+                _ = &mut done_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = sock.read(&mut buf).await else { return };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        if first_line.starts_with("GET ") && first_line.contains("/models") {
+                            let body = r#"{"data":[{"id":"gpt-5"}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+    let headless_out = tokio::task::spawn_blocking({
+        let home = tui_home.path().to_path_buf();
+        let url = mock_url.clone();
+        move || {
+            Command::new(bin)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", &home)
+                .env("TANDRIO_API_KEY", "test-key")
+                .args(["-p", "hi", "--base-url", &url])
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn headless binary")
+        }
+    })
+    .await
+    .unwrap();
+    let _ = done_tx.send(());
+    serve.await.unwrap();
+    assert!(
+        headless_out.status.success(),
+        "headless -p with missing config failed: {}",
+        String::from_utf8_lossy(&headless_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&headless_out.stdout).contains("ok"));
+    assert!(!config_path(tui_home.path()).exists());
+
+    // 4. ACP binary initializes cleanly with missing config file.
+    let mut acp_child = Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", acp_home.path())
+        .args(["--acp", "--acp-state-dir"])
+        .arg(acp_home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn acp binary");
+    {
+        let stdin = acp_child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": 1, "clientCapabilities": {"auth": {"terminal": true}}}
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let mut stdout_reader = BufReader::new(acp_child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout_reader.read_line(&mut line).unwrap();
+    let init_resp: serde_json::Value =
+        serde_json::from_str(&line).expect("valid ACP JSON response");
+    assert!(init_resp.get("result").is_some(), "{init_resp}");
+    drop(acp_child.stdin.take());
+    let acp_status = acp_child.wait().unwrap();
+    assert!(acp_status.success(), "acp exited with {acp_status}");
+    assert!(!config_path(acp_home.path()).exists());
+}
+
+#[test]
+fn corrupt_toml_returns_invalid_data_preserves_file_and_redacts_secret_sentinel() {
+    use std::io::ErrorKind;
+    use std::process::{Command, Stdio};
+
+    let home = tempfile::tempdir().unwrap();
+    let cfg_path = config_path(home.path());
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    let raw_bytes = b"model = \"gpt-5\"\napi_key = \"sk-secret-sentinel-987654\n";
+    std::fs::write(&cfg_path, raw_bytes).unwrap();
+
+    // 1. In-process load_startup_config and load_config_from_path checks.
+    for err in [
+        load_startup_config(&empty_cli(), &key_env(), Some(home.path())).unwrap_err(),
+        tandrio::load_config_from_path(&empty_cli(), &key_env(), &cfg_path).unwrap_err(),
+    ] {
+        assert!(err.is_invalid_toml(), "{err:?}");
+        assert_eq!(err.io_error_kind(), ErrorKind::InvalidData);
+        let Some(tandrio::ConfigValueOrigin::File(loc)) = err.origin() else {
+            panic!("expected File origin, got {err:?}");
+        };
+        assert_eq!(loc.path, cfg_path);
+        assert_eq!(loc.line, 2);
+        assert!(loc.column >= 1);
+
+        let diag = err.startup_diagnostic();
+        let single = diag.format_single_line();
+        assert!(
+            single.starts_with(&format!(
+                "{}:{}:{}: ",
+                cfg_path.display(),
+                loc.line,
+                loc.column
+            )),
+            "unexpected diagnostic line: {single}"
+        );
+        assert!(!single.contains('\n'), "{single}");
+        assert!(!single.contains("sk-secret-sentinel-987654"), "{single}");
+    }
+
+    // Missing span falls back to 1:1.
+    let no_span_err = ConfigError::InvalidTomlDetail {
+        message: "syntax error".into(),
+    }
+    .with_origin(tandrio::ConfigValueOrigin::File(tandrio::ConfigLocation {
+        path: cfg_path.clone(),
+        line: 1,
+        column: 1,
+    }));
+    assert!(no_span_err
+        .startup_diagnostic()
+        .format_single_line()
+        .starts_with(&format!("{}:1:1: ", cfg_path.display())));
+
+    // 2. Subprocess checks across TUI, -p, and ACP.
+    let bin = env!("CARGO_BIN_EXE_tandrio");
+    let state_arg = home.path().to_str().unwrap();
+    let cases: [Vec<&str>; 3] = [
+        vec![],
+        vec!["-p", "hello"],
+        vec!["--acp", "--acp-state-dir", state_arg],
+    ];
+    for args in &cases {
+        let out = Command::new(bin)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home.path())
+            .env("TANDRIO_API_KEY", "sk-env-unused-sentinel")
+            .stdin(Stdio::null())
+            .args(args)
+            .output()
+            .expect("spawn tandrio binary");
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "stdout must stay empty for {args:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "stderr must be strictly single-line for {args:?}, got:\n{stderr}"
+        );
+        let line = lines[0];
+        let expected_prefix = format!("{}:2:", cfg_path.display());
+        assert!(
+            line.starts_with(&expected_prefix),
+            "stderr must start with {expected_prefix} for {args:?}, got: {line}"
+        );
+        assert!(
+            !line.contains("sk-secret-sentinel-987654"),
+            "secret leaked in {args:?}: {line}"
+        );
+        assert!(
+            !line.contains("api_key = \"sk-"),
+            "raw TOML excerpt leaked in {args:?}: {line}"
+        );
+        assert!(
+            !stderr.contains("TOML parse error at line"),
+            "raw parser chain leaked in {args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("Example ~/.tandrio/config.toml:"),
+            "example TOML block must be omitted in {args:?}: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&cfg_path).unwrap(),
+            raw_bytes,
+            "corrupt config file must remain untouched for {args:?}"
+        );
+        let dir_entries: Vec<_> = std::fs::read_dir(cfg_path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            dir_entries,
+            vec!["config.toml".to_string()],
+            "no backup files may be created for {args:?}: {dir_entries:?}"
+        );
+    }
+}
+
+#[test]
+fn startup_diagnostic_works_with_and_without_tracing_subscriber() {
+    use std::sync::{Arc, Mutex};
+
+    let home = tempfile::tempdir().unwrap();
+    let cfg_path = config_path(home.path());
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, "api_key = \"sk-secret-sentinel-987654\n").unwrap();
+    let err = load_startup_config(&empty_cli(), &key_env(), Some(home.path())).unwrap_err();
+
+    // 1. Without tracing subscriber: writes single sanitized line to stderr.
+    for acp in [false, true] {
+        let mut stderr = Vec::new();
+        tandrio::emit_startup_config_diagnostic(&err, acp, &mut stderr);
+        let text = String::from_utf8(stderr).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "acp={acp}: {text}");
+        assert!(lines[0].starts_with(&format!("{}:1:", cfg_path.display())));
+        assert!(!text.contains("sk-secret-sentinel-987654"));
+        assert!(!text.contains("Example ~/.tandrio/config.toml:"));
+    }
+
+    // 2. With installed startup tracing subscriber: records redacted error event AND writes single line to stderr.
+    #[derive(Clone, Default)]
+    struct StartupCapture(Arc<Mutex<Vec<(tracing::Level, String, String)>>>);
+    struct FieldCollector(String);
+    impl tracing::field::Visit for FieldCollector {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(&mut self.0, " {}={:?}", field.name(), value);
+        }
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            use std::fmt::Write;
+            let _ = write!(&mut self.0, " {}={}", field.name(), value);
+        }
+    }
+    impl tracing::Subscriber for StartupCapture {
+        fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+            meta.target() == "tandrio::startup"
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = FieldCollector(String::new());
+            event.record(&mut collector);
+            self.0.lock().unwrap().push((
+                *event.metadata().level(),
+                event.metadata().target().to_string(),
+                collector.0,
+            ));
+        }
+    }
+
+    let capture = StartupCapture::default();
+    let mut stderr = Vec::new();
+    tracing::subscriber::with_default(capture.clone(), || {
+        tandrio::emit_startup_config_diagnostic(&err, false, &mut stderr);
+    });
+    let stderr_text = String::from_utf8(stderr).unwrap();
+    assert_eq!(stderr_text.lines().count(), 1, "{stderr_text}");
+    assert!(stderr_text.starts_with(&format!("{}:1:", cfg_path.display())));
+    assert!(!stderr_text.contains("sk-secret-sentinel-987654"));
+
+    let events = capture.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, tracing::Level::ERROR);
+    assert_eq!(events[0].1, "tandrio::startup");
+    assert!(
+        events[0].2.contains(&cfg_path.display().to_string()),
+        "{:?}",
+        events[0].2
+    );
+    assert!(
+        !events[0].2.contains("sk-secret-sentinel-987654"),
+        "{:?}",
+        events[0].2
+    );
+
+    // 3. MissingApiKey keeps standalone guidance for acp == false and emits single safe line for acp == true.
+    let mut standalone_missing = Vec::new();
+    tandrio::emit_startup_config_diagnostic(
+        &ConfigError::MissingApiKey,
+        false,
+        &mut standalone_missing,
+    );
+    let standalone_text = String::from_utf8(standalone_missing).unwrap();
+    assert!(
+        standalone_text.contains("Set TANDRIO_API_KEY"),
+        "{standalone_text}"
+    );
+
+    let mut acp_missing = Vec::new();
+    tandrio::emit_startup_config_diagnostic(&ConfigError::MissingApiKey, true, &mut acp_missing);
+    let acp_text = String::from_utf8(acp_missing).unwrap();
+    assert_eq!(acp_text.lines().count(), 1, "{acp_text}");
+    assert!(!acp_text.contains("Set TANDRIO_API_KEY"), "{acp_text}");
+    assert!(
+        !acp_text.contains("Example ~/.tandrio/config.toml:"),
+        "{acp_text}"
+    );
+
+    // 4. Sanitizer strips quotes, URL userinfo, Bearer/sk- tokens, key assignments, and multiline excerpts.
+    let dirty = "TOML parse error at line 2, column 11\n  |\n2 | api_key = \"sk-secret-sentinel-987654\"\n  |           ^\ninvalid value: string \"literal-secret\" with Bearer my-bearer-tok at https://alice:hunter2@api.example.com/v1?api_key=qsecret\nexpected `\"`";
+    let clean = tandrio::sanitize_config_diagnostic(dirty);
+    assert!(!clean.contains('\n'), "{clean}");
+    assert!(!clean.contains("sk-secret-sentinel-987654"), "{clean}");
+    assert!(!clean.contains("literal-secret"), "{clean}");
+    assert!(!clean.contains("my-bearer-tok"), "{clean}");
+    assert!(!clean.contains("hunter2"), "{clean}");
+    assert!(!clean.contains("qsecret"), "{clean}");
+    assert!(!clean.contains("2 |"), "{clean}");
+    assert!(clean.contains("expected `\"`"), "{clean}");
+}

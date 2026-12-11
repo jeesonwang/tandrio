@@ -49,14 +49,16 @@ pub use cli::{
     LaunchPlan, ResumeError,
 };
 pub use config::{
-    config_path, load_acp_config, load_config, load_config_from_path, load_config_with_dir,
-    load_model_catalog, load_provider_catalog, load_startup_config, print_config_error,
-    read_startup_model, resolve_model_token, session_policy_from_app_config, write_config_atomic,
+    config_path, emit_startup_config_diagnostic, load_acp_config, load_config,
+    load_config_from_path, load_config_with_dir, load_model_catalog, load_provider_catalog,
+    load_startup_config, print_config_error, read_startup_model, resolve_model_token,
+    sanitize_config_diagnostic, session_policy_from_app_config, write_config_atomic,
     write_follow_up_behavior, write_skills_disabled, write_top_level_string, write_top_level_u8,
-    AcpConfig, AppConfig, ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot,
-    FollowUpBehavior, HelperBinding, ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad,
-    ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition, ResolvedModel,
-    RunEditCards, ShowTimestamps, SkillsDisabledError, ThemePreference, WorkspaceProfileConfig,
+    AcpConfig, AppConfig, ConfigDiagnostic, ConfigError, ConfigLocation, ConfigValueOrigin,
+    ConfigWriteError, EnvSnapshot, FollowUpBehavior, HelperBinding, ModelCapabilities,
+    ModelCatalogEntry, ModelCatalogLoad, ModelTokenError, ProcessEndpointInputs, ProviderCatalog,
+    ProviderDefinition, ResolvedModel, RunEditCards, ShowTimestamps, SkillsDisabledError,
+    StartupConfigDiagnostic, ThemePreference, WorkspaceProfileConfig,
 };
 pub use headless::{
     merge_stdin_prompt, run_headless, run_headless_exit, run_headless_with_event_observer,
@@ -413,7 +415,7 @@ async fn run_with_tracing(
     let cfg = match load_startup_config(&cli, &env, home.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
-            print_config_error(&err);
+            emit_startup_config_diagnostic(&err, false, &mut io::stderr().lock());
             return ProcessExit::Code(2);
         }
     };
@@ -466,7 +468,7 @@ async fn run_with_tracing(
                 .with_skill_roots(skill_user_dir, skill_home, config_dir)
         }
         Err(err) => {
-            print_config_error(&err);
+            emit_startup_config_diagnostic(&err, false, &mut io::stderr().lock());
             return ProcessExit::Code(2);
         }
     };

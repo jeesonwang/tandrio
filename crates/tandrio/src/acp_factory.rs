@@ -38,8 +38,8 @@ use crate::cli::{
     acp_conflict, config_flag_conflict, permission_conflict, permission_mode_from_cli, Cli,
 };
 use crate::config::{
-    load_startup_config_with_acp, session_policy_for_workspace, AppConfig, EnvSnapshot,
-    HelperBinding, WorkspaceProfileConfig,
+    emit_startup_config_diagnostic, load_startup_config_with_acp, session_policy_for_workspace,
+    AppConfig, EnvSnapshot, HelperBinding, WorkspaceProfileConfig,
 };
 #[cfg(test)]
 use crate::load_startup_config;
@@ -852,7 +852,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
     let (cfg, acp_cfg) = match load_startup_config_with_acp(&cli, &env, &state_dir) {
         Ok(config) => config,
         Err(error) => {
-            print_acp_config_error(&error);
+            emit_startup_config_diagnostic(&error, true, &mut std::io::stderr().lock());
             return 2;
         }
     };
@@ -860,7 +860,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
     let profile = match acp_cfg.active() {
         Ok(profile) => profile.clone(),
         Err(error) => {
-            print_acp_config_error(&error);
+            emit_startup_config_diagnostic(&error, true, &mut std::io::stderr().lock());
             return 2;
         }
     };
@@ -1319,30 +1319,6 @@ fn process_alive(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn process_alive(_pid: u32) -> bool {
     false
-}
-
-// Startup has no parsed secret inventory yet: emit categories, never parser sources.
-fn print_acp_config_error(error: &crate::config::ConfigError) {
-    use crate::config::ConfigError;
-    let category = match error {
-        ConfigError::InvalidToml => "invalid TOML",
-        ConfigError::BadBaseUrl(_) => "invalid base_url",
-        ConfigError::BadModelsUrl(_) => "invalid models_url",
-        ConfigError::BadApi(_) => "invalid API backend",
-        ConfigError::BadAuthScheme(_) => "invalid authentication scheme",
-        ConfigError::BadHeader(_) => "invalid header",
-        ConfigError::MissingApiKey => "missing credentials",
-        ConfigError::BadPermissionRule(_) => "invalid permission rule",
-        ConfigError::BadWritableRoot(_) => "invalid writable root",
-        ConfigError::BadSubagentConfig(_) => "invalid subagent configuration",
-        ConfigError::BadToolsConfig(_) => "invalid tools configuration",
-        ConfigError::UnknownModel(_) | ConfigError::AmbiguousModel { .. } => {
-            "invalid model selection"
-        }
-        ConfigError::BadAcp(_) => "invalid ACP settings",
-        ConfigError::StartupFailed(_) => "configuration unavailable",
-    };
-    eprintln!("invalid ACP configuration: {category}");
 }
 
 #[cfg(test)]
