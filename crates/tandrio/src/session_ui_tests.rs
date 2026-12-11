@@ -17284,3 +17284,450 @@ async fn guidance_denial_dispatches_next_turn_in_same_session_ahead_of_queued_pr
         recorded[1].items
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interactive_and_scoped_child_permission_guidance_continues_from_parent_view_and_isolates_grants(
+) {
+    use std::collections::VecDeque;
+
+    struct ToggleTrustSource {
+        trust: Mutex<shell::WorkspaceTrust>,
+    }
+
+    #[async_trait::async_trait]
+    impl shell::WorkspaceTrustSource for ToggleTrustSource {
+        async fn resolve(&self, _ws: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            *self.trust.lock().unwrap()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let policy = tools::SessionPolicy {
+        writable_roots: vec![cwd.clone()],
+        ..Default::default()
+    };
+
+    struct NoopResolver;
+
+    #[async_trait::async_trait]
+    impl shell::ChildConfigResolver for NoopResolver {
+        async fn resolve(
+            &self,
+            _saved: &shell::PersistedChildConfig,
+        ) -> Result<shell::ChildSessionConfig, shell::ReloadConfigError> {
+            Err(shell::ReloadConfigError::SourceMissing)
+        }
+    }
+
+    let trust_source = Arc::new(ToggleTrustSource {
+        trust: Mutex::new(shell::WorkspaceTrust::Trusted),
+    });
+
+    let route = shell::RouteSnapshot {
+        route_name: "test".into(),
+        model_id: "gpt-5".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "http://127.0.0.1:1".into(),
+            api_key: Some("test-key".into()),
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::Bearer,
+            headers: Vec::new(),
+            header_values: Default::default(),
+            query_params: Vec::new(),
+            model: "gpt-5".into(),
+            context_window: 64_000,
+            max_completion_tokens: 4_096,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: Some(true),
+            parallel_tool_calls_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
+            include_stream_options: true,
+            accepts_images: true,
+        },
+        parallel_tool_calls: Some(true),
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: std::collections::BTreeMap::new(),
+    };
+    let origin_provider = shell::ProviderOrigin {
+        config_ref: shell::ConfigRef {
+            source: shell::ConfigSourceRef::Builtin {
+                name: "test".into(),
+                version: "1".into(),
+            },
+            selector: "test".into(),
+            revision: "builtin-v1".into(),
+        },
+        credential_refs: vec![shell::CredentialRef::Env {
+            name: "TEST_API_KEY".into(),
+        }],
+    };
+    let mut origins = shell::SubagentOrigins::default();
+    origins.providers.insert("test".into(), origin_provider);
+
+    let child_scripts = Arc::new(Mutex::new(VecDeque::from([
+        // 1. worker: standard write -> c -> untrusted once write -> c -> completed
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "w1",
+                        "write_file",
+                        &serde_json::json!({ "path": "child_a.txt", "content": "a" }).to_string(),
+                    )],
+                ),
+            }]),
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "w2",
+                        "write_file",
+                        &serde_json::json!({ "path": "child_b.txt", "content": "b" }).to_string(),
+                    )],
+                ),
+            }]),
+            completed_text("TANDRIO_CHILD_GUIDED_DONE"),
+        ],
+        // 2. iso_a: two writes to iso.txt -> AllowSession grants only iso_a
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "ia-1",
+                        "write_file",
+                        &serde_json::json!({ "path": "iso.txt", "content": "a1" }).to_string(),
+                    )],
+                ),
+            }]),
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "ia-2",
+                        "write_file",
+                        &serde_json::json!({ "path": "iso.txt", "content": "a2" }).to_string(),
+                    )],
+                ),
+            }]),
+            completed_text("ISO_A_DONE"),
+        ],
+        // 3. iso_b: must prompt separately
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "ib-1",
+                        "write_file",
+                        &serde_json::json!({ "path": "iso.txt", "content": "b1" }).to_string(),
+                    )],
+                ),
+            }]),
+            completed_text("ISO_B_DONE"),
+        ],
+        // 4. stale_a: write stale.txt -> interrupted before respond_standard(AllowSession)
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "sa-1",
+                        "write_file",
+                        &serde_json::json!({ "path": "stale.txt", "content": "s1" }).to_string(),
+                    )],
+                ),
+            }]),
+            completed_text("STALE_DONE"),
+        ],
+    ])));
+
+    let spawn_resp = |id: &str, task_name: &str, msg: &str| {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    id,
+                    "spawn_agent",
+                    &serde_json::json!({
+                        "task_name": task_name,
+                        "message": msg,
+                        "agent_type": "default",
+                        "fork_turns": "none"
+                    })
+                    .to_string(),
+                )],
+            ),
+        }])
+    };
+    let (root_sampler, _root_probe) = scripted_handle(vec![
+        spawn_resp("sp-w", "worker", "guided task"),
+        completed_text("worker-spawned"),
+        completed_text("root-drained"),
+        spawn_resp("sp-ia", "iso_a", "iso a"),
+        completed_text("iso-a-spawned"),
+        spawn_resp("sp-ib", "iso_b", "iso b"),
+        completed_text("iso-b-spawned"),
+        spawn_resp("sp-sa", "stale_a", "stale a"),
+        completed_text("stale-a-spawned"),
+    ]);
+    let (interactive_perm, mut asks_rx) = InteractivePermission::pair();
+    let scoped_root_perm = interactive_perm.scoped_for_session();
+
+    let scripts_for_factory = Arc::clone(&child_scripts);
+    let wiring = test_wiring()
+        .with_active_route(route.clone())
+        .with_route_catalog(vec![route], protocol::ThinkingLevel::Medium)
+        .with_subagent_origins(origins)
+        .with_role_catalog(agent::RoleCatalog::builtin())
+        .with_policy(policy)
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_child_config_resolver(Arc::new(NoopResolver))
+        .with_workspace_trust_source(
+            Arc::clone(&trust_source) as Arc<dyn shell::WorkspaceTrustSource>
+        )
+        .with_child_sampler_factory(move |cfg| {
+            let batch = scripts_for_factory
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![completed_text("fallback")]);
+            let (sampler, _) = sampler::scripted_handle_with_limits(
+                batch,
+                cfg.route.endpoint.context_window,
+                cfg.route.endpoint.max_completion_tokens,
+            );
+            sampler
+        })
+        .with_sampler_override(root_sampler);
+
+    let root_handle = AgentHost::new_session(
+        cwd.clone(),
+        test_sampler_config(),
+        Arc::clone(&scoped_root_perm),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    let ctrl = root_handle.agent_control().unwrap();
+
+    // 1. Root spawns child worker; UI stays on parent view while child emits standard ask then Once ask.
+    let spawn_w = root_handle.submit_prompt("spawn worker".into()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_w.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let worker_sid = ctrl
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.canonical_path == "/root/worker")
+        .expect("worker snapshot")
+        .session_id;
+
+    let ask1 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .expect("child standard ask")
+        .unwrap();
+    assert!(ask1.is_child_ask());
+    assert!(!ask1.is_once());
+    assert!(ask1.has_active_turn());
+    assert_eq!(ask1.source_agent_path(), Some("/root/worker"));
+    assert_eq!(ask1.source_session_id(), Some(worker_sid.as_str()));
+    assert!(!ask1.matches_session(&root_handle.session_id(), None));
+
+    *trust_source.trust.lock().unwrap() = shell::WorkspaceTrust::Untrusted;
+    assert!(ask1.respond_with_guidance("avoid child_a.txt; write child_b.txt".into()));
+
+    // Parent must NOT receive any early PermissionDenied TurnResult while child runs guidance.
+    sleep(Duration::from_millis(60)).await;
+    let early_items = root_handle.items().await.unwrap();
+    assert!(
+        !early_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::AgentMessage(m)
+                if m.kind == protocol::AgentMessageKind::TurnResult && m.sender_path == "/root/worker"
+        )),
+        "parent must not receive early PermissionDenied TurnResult: {early_items:?}"
+    );
+
+    let ask2 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .expect("child untrusted Once ask")
+        .unwrap();
+    assert!(ask2.is_child_ask());
+    assert!(ask2.is_once());
+    assert!(ask2.has_active_turn());
+    assert_eq!(ask2.source_agent_path(), Some("/root/worker"));
+    assert!(ask2.respond_with_guidance("do not write; summarize instead".into()));
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snaps = ctrl.snapshots().await.unwrap();
+            if snaps.iter().any(|s| {
+                s.canonical_path == "/root/worker" && s.status == tools::AgentStatus::Completed
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("child worker completes guidance turn");
+
+    let drained = root_handle
+        .submit_prompt("drain worker result".into())
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), drained.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let root_items = root_handle.items().await.unwrap();
+    let worker_results: Vec<String> = root_items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m)
+                if m.sender_path == "/root/worker"
+                    && m.kind == protocol::AgentMessageKind::TurnResult =>
+            {
+                Some(m.body.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        worker_results
+            .iter()
+            .any(|b| b.contains("TANDRIO_CHILD_GUIDED_DONE")),
+        "parent must receive final guided completion: {worker_results:?}"
+    );
+    assert!(
+        !worker_results
+            .iter()
+            .any(|b| b.to_ascii_lowercase().contains("permission")),
+        "parent must not receive premature PermissionDenied failure: {worker_results:?}"
+    );
+
+    // 2. Normal `a` (AllowSession) writes grant ONLY to child `/root/iso_a` (not root or sibling `/root/iso_b`).
+    *trust_source.trust.lock().unwrap() = shell::WorkspaceTrust::Trusted;
+    let spawn_ia = root_handle.submit_prompt("spawn iso_a".into()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_ia.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let ask_iso_a = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_iso_a.source_agent_path(), Some("/root/iso_a"));
+    assert_eq!(
+        ask_iso_a.respond_standard(PermissionDecision::AllowSession),
+        Ok(())
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snaps = ctrl.snapshots().await.unwrap();
+            if snaps.iter().any(|s| {
+                s.canonical_path == "/root/iso_a" && s.status == tools::AgentStatus::Completed
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("iso_a completed using isolated child AllowSession grant");
+    assert_eq!(std::fs::read_to_string(cwd.join("iso.txt")).unwrap(), "a2");
+    std::fs::remove_file(cwd.join("iso.txt")).unwrap();
+
+    let iso_grant = PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: cwd.join("iso.txt").to_string_lossy().into_owned(),
+    };
+    assert!(!interactive_perm.is_granted(&iso_grant));
+    assert!(!scoped_root_perm.is_granted(&iso_grant));
+
+    let spawn_ib = root_handle.submit_prompt("spawn iso_b".into()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_ib.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let ask_iso_b = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_iso_b.source_agent_path(), Some("/root/iso_b"));
+    assert_eq!(ask_iso_b.respond_standard(PermissionDecision::Deny), Ok(()));
+
+    // 3. Stale `a` (AllowSession sent AFTER child interrupt) fails cleanly and writes zero grants.
+    let spawn_sa = root_handle.submit_prompt("spawn stale_a".into()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_sa.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let ask_stale = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_stale.source_agent_path(), Some("/root/stale_a"));
+    ctrl.cancel_agent("/root/stale_a").await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snaps = ctrl.snapshots().await.unwrap();
+            if snaps.iter().any(|s| {
+                s.canonical_path == "/root/stale_a" && s.status == tools::AgentStatus::Interrupted
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stale_a interrupted");
+    assert_eq!(
+        ask_stale.respond_standard(PermissionDecision::AllowSession),
+        Err(PermissionDecision::AllowSession)
+    );
+    let stale_grant = PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: cwd.join("stale.txt").to_string_lossy().into_owned(),
+    };
+    assert!(!interactive_perm.is_granted(&stale_grant));
+    assert!(!scoped_root_perm.is_granted(&stale_grant));
+
+    root_handle.shutdown_tree_with_report().await.unwrap();
+}

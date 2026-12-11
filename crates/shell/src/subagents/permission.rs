@@ -808,4 +808,178 @@ mod commit_tests {
         assert_eq!(seen_once.source_agent_path.as_deref(), Some("/root/worker"));
         assert_eq!(seen_once.source_session_id.as_deref(), Some("sess-worker"));
     }
+
+    #[tokio::test]
+    async fn child_permission_reply_methods_wait_for_publication_and_cancel_while_waiting() {
+        use std::future::Future;
+        use std::sync::atomic::AtomicBool;
+        use std::task::Poll;
+        use tokio::sync::Notify;
+
+        struct GateReplyInner {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            called: Arc<AtomicUsize>,
+            cancel_on_release: AtomicBool,
+        }
+
+        #[async_trait]
+        impl PermissionHandle for GateReplyInner {
+            async fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<PermissionGrant>,
+            ) -> PermissionDecision {
+                PermissionDecision::Deny
+            }
+
+            async fn request_preview_reply(
+                &self,
+                _name: &str,
+                _preview: &PermissionPreview,
+                _grant: Option<PermissionGrant>,
+            ) -> tools::ApprovalReply<PermissionDecision> {
+                self.called.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                self.release.notified().await;
+                if self.cancel_on_release.load(Ordering::SeqCst) {
+                    tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
+                } else {
+                    tools::ApprovalReply::Decision(PermissionDecision::Allow)
+                }
+            }
+
+            async fn request_once_reply(
+                &self,
+                request: &tools::OnceApprovalRequest,
+            ) -> tools::ApprovalReply<tools::OnceApprovalReply> {
+                self.called.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                self.release.notified().await;
+                if self.cancel_on_release.load(Ordering::SeqCst) {
+                    tools::ApprovalReply::Decision(tools::OnceApprovalReply::Cancelled)
+                } else {
+                    tools::ApprovalReply::Decision(tools::OnceApprovalReply::Confirmed(
+                        tools::OnceApprovalReceipt::for_binding(&request.binding),
+                    ))
+                }
+            }
+
+            fn set_bypass(&self, _: bool) {}
+            fn bypass(&self) -> bool {
+                false
+            }
+            fn set_accept_edits(&self, _: bool) {}
+            fn accept_edits(&self) -> bool {
+                false
+            }
+            fn grant(&self, _: PermissionGrant) {}
+            fn is_granted(&self, _: &PermissionGrant) -> bool {
+                false
+            }
+        }
+
+        let called = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let inner = Arc::new(GateReplyInner {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            called: Arc::clone(&called),
+            cancel_on_release: AtomicBool::new(false),
+        });
+        let waiter_counter = Arc::new(AtomicUsize::new(0));
+        let child = Arc::new(ChildPermissionHandle::new(
+            Arc::clone(&inner) as Arc<dyn PermissionHandle>,
+            "/root/unpublished-reply".into(),
+            "sess-unpub-reply".into(),
+            Some(Arc::clone(&waiter_counter)),
+        ));
+        let owner = ExecutionOwner {
+            session_id: "sess-unpub-reply".into(),
+            executor_id: Some("sess-unpub-reply".into()),
+            turn_id: Some("turn-unpub".into()),
+        };
+
+        // 1. Unpublished `request_preview_reply` and `request_once_reply` block on publication,
+        // track waiting counter, and when cancelled (dropped) before publication never reach inner.
+        child.hold_child_permissions();
+        let preview = PermissionPreview::new("Write to `a.txt`", "write");
+        let once_req = tools::OnceApprovalRequest {
+            tool_name: "write_file".into(),
+            binding: tools::OnceApprovalBinding::new(owner, "call-unpub", [4; 32]),
+            preview: PermissionPreview::new("Write to `b.txt`", "write"),
+            reason: tools::OnceApprovalReason::UntrustedWorkspace,
+        };
+        let mut preview_fut = Box::pin(child.request_preview_reply("write_file", &preview, None));
+        let mut once_fut = Box::pin(child.request_once_reply(&once_req));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(preview_fut.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(once_fut.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        assert_eq!(child.child_permission_waiters_for_test(), 2);
+        assert_eq!(waiter_counter.load(Ordering::SeqCst), 0);
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+
+        drop(preview_fut);
+        drop(once_fut);
+        assert_eq!(child.child_permission_waiters_for_test(), 0);
+        assert_eq!(waiter_counter.load(Ordering::SeqCst), 0);
+
+        // Releasing publication after cancel/drop must not deliver the abandoned asks.
+        child.release_child_permissions();
+        tokio::task::yield_now().await;
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+
+        // 2. Published `request_preview_reply` & `request_once_reply` return Cancelled when inner
+        // cancels while waiting, and decrement waiting counter cleanly.
+        inner.cancel_on_release.store(true, Ordering::SeqCst);
+        let child_prev_live = Arc::clone(&child);
+        let preview_live_task = tokio::spawn(async move {
+            child_prev_live
+                .request_preview_reply("write_file", &preview, None)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("published preview ask must enter inner");
+        assert_eq!(waiter_counter.load(Ordering::SeqCst), 1);
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        release.notify_waiters();
+        let preview_live_reply =
+            tokio::time::timeout(std::time::Duration::from_secs(2), preview_live_task)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            preview_live_reply,
+            tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
+        );
+        assert_eq!(waiter_counter.load(Ordering::SeqCst), 0);
+
+        let child_once_live = Arc::clone(&child);
+        let once_live_task =
+            tokio::spawn(async move { child_once_live.request_once_reply(&once_req).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("published once ask must enter inner");
+        assert_eq!(waiter_counter.load(Ordering::SeqCst), 1);
+        assert_eq!(called.load(Ordering::SeqCst), 2);
+        release.notify_waiters();
+        let once_live_reply =
+            tokio::time::timeout(std::time::Duration::from_secs(2), once_live_task)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            once_live_reply,
+            tools::ApprovalReply::Decision(tools::OnceApprovalReply::Cancelled)
+        ));
+        assert_eq!(waiter_counter.load(Ordering::SeqCst), 0);
+    }
 }

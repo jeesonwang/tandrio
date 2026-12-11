@@ -3341,6 +3341,7 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
         after_persist: None,
         after_empty_lease: None,
         after_usage: Some(usage_started.clone()),
+        after_config_commit: None,
         resume: usage_release.clone(),
     }));
     r.gate().pause();
@@ -3587,6 +3588,7 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
         after_persist: None,
         after_empty_lease: None,
         after_usage: Some(usage_started.clone()),
+        after_config_commit: None,
         resume: usage_release.clone(),
     }));
     r.gate().pause();

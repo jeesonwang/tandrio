@@ -4879,6 +4879,7 @@ mod tests {
             after_persist: None,
             after_empty_lease: Some(Arc::clone(&empty_lease_hit)),
             after_usage: None,
+            after_config_commit: None,
             resume: Arc::clone(&empty_lease_resume),
         }));
 

@@ -591,6 +591,7 @@ async fn submit_during_running_cancel_is_cancelled() {
         after_persist: None,
         after_empty_lease: Some(pause_at.clone()),
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut ev = handle.subscribe().unwrap();
@@ -681,6 +682,7 @@ async fn submit_during_cancel_completion_is_cancelled() {
         after_persist: None,
         after_empty_lease: None,
         after_usage: Some(after_usage.clone()),
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -765,6 +767,7 @@ async fn submit_after_exit_begins_is_shutdown() {
         after_persist: None,
         after_empty_lease: None,
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut ev = handle.subscribe().unwrap();

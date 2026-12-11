@@ -2928,7 +2928,7 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     );
 
     let f = HostFixture::new(
-        vec![],
+        vec![completed("root-drained")],
         vec![(
             "default",
             vec![
@@ -3335,6 +3335,7 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
             after_persist: None,
             after_empty_lease: Some(Arc::clone(&empty_hit)),
             after_usage: None,
+            after_config_commit: None,
             resume: Arc::clone(&empty_rel),
         }),
     );
@@ -4697,7 +4698,7 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     );
 
     let f = HostFixture::new(
-        vec![],
+        vec![completed("root-drained")],
         vec![(
             "default",
             vec![
@@ -8920,4 +8921,639 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_jso
     );
 
     root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_guidance_handoff_continues_in_child_without_early_parent_failure_and_isolates_grants(
+) {
+    #[derive(Debug)]
+    enum ChildAskPayload {
+        Standard {
+            agent_path: Option<String>,
+            session_id: Option<String>,
+            reply: oneshot::Sender<tools::ApprovalReply<PermissionDecision>>,
+        },
+        Once {
+            agent_path: Option<String>,
+            session_id: Option<String>,
+            allows_reusable: bool,
+            reason: tools::OnceApprovalReason,
+            reply: oneshot::Sender<tools::ApprovalReply<tools::OnceApprovalReply>>,
+        },
+    }
+
+    struct InteractiveChildReplyPerm {
+        inner: AtomicPermission,
+        asks_tx: tokio::sync::mpsc::UnboundedSender<ChildAskPayload>,
+        preview_seen: Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl PermissionHandle for InteractiveChildReplyPerm {
+        async fn request(
+            &self,
+            _name: &str,
+            _summary: &str,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            PermissionDecision::Deny
+        }
+
+        async fn request_preview(
+            &self,
+            _name: &str,
+            preview: &PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            self.preview_seen
+                .lock()
+                .unwrap()
+                .push(preview.source_agent_path.clone());
+            PermissionDecision::Deny
+        }
+
+        async fn request_preview_reply(
+            &self,
+            _name: &str,
+            preview: &PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> tools::ApprovalReply<PermissionDecision> {
+            self.preview_seen
+                .lock()
+                .unwrap()
+                .push(preview.source_agent_path.clone());
+            let (tx, rx) = oneshot::channel();
+            if self
+                .asks_tx
+                .send(ChildAskPayload::Standard {
+                    agent_path: preview.source_agent_path.clone(),
+                    session_id: preview.source_session_id.clone(),
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return tools::ApprovalReply::Decision(PermissionDecision::Cancelled);
+            }
+            rx.await.unwrap_or(tools::ApprovalReply::Decision(
+                PermissionDecision::Cancelled,
+            ))
+        }
+
+        async fn request_once_reply(
+            &self,
+            request: &tools::OnceApprovalRequest,
+        ) -> tools::ApprovalReply<tools::OnceApprovalReply> {
+            self.preview_seen
+                .lock()
+                .unwrap()
+                .push(request.preview.source_agent_path.clone());
+            let (tx, rx) = oneshot::channel();
+            let allows_reusable = request
+                .host_preview()
+                .is_none_or(|p| p.requirement.allows_reusable());
+            if self
+                .asks_tx
+                .send(ChildAskPayload::Once {
+                    agent_path: request.preview.source_agent_path.clone(),
+                    session_id: request.preview.source_session_id.clone(),
+                    allows_reusable,
+                    reason: request.reason,
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return tools::ApprovalReply::Decision(tools::OnceApprovalReply::Cancelled);
+            }
+            rx.await.unwrap_or(tools::ApprovalReply::Decision(
+                tools::OnceApprovalReply::Cancelled,
+            ))
+        }
+
+        fn set_bypass(&self, on: bool) {
+            self.inner.set_bypass(on);
+        }
+        fn bypass(&self) -> bool {
+            self.inner.bypass()
+        }
+        fn set_accept_edits(&self, on: bool) {
+            self.inner.set_accept_edits(on);
+        }
+        fn accept_edits(&self) -> bool {
+            self.inner.accept_edits()
+        }
+        fn grant(&self, grant: PermissionGrant) {
+            self.inner.grant(grant);
+        }
+        fn is_granted(&self, grant: &PermissionGrant) -> bool {
+            self.inner.is_granted(grant)
+        }
+    }
+
+    struct ToggleTrustSource {
+        trust: Mutex<shell::WorkspaceTrust>,
+    }
+
+    #[async_trait]
+    impl shell::WorkspaceTrustSource for ToggleTrustSource {
+        async fn resolve(&self, _ws: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            *self.trust.lock().unwrap()
+        }
+    }
+
+    let (asks_tx, mut asks_rx) = tokio::sync::mpsc::unbounded_channel();
+    let perm = Arc::new(InteractiveChildReplyPerm {
+        inner: AtomicPermission::deny_by_default(),
+        asks_tx,
+        preview_seen: Mutex::new(Vec::new()),
+    });
+    let trust_source = Arc::new(ToggleTrustSource {
+        trust: Mutex::new(shell::WorkspaceTrust::Trusted),
+    });
+    let trust_for_wiring = Arc::clone(&trust_source);
+
+    let f = HostFixture::new(
+        vec![completed("root-drained")],
+        vec![(
+            "default",
+            vec![
+                // 1. /root/guided_worker: Turn 1 standard write -> c -> Turn 2 untrusted Once write -> c -> Turn 3 complete -> Turn 4 followup
+                vec![
+                    calls_response(vec![tool_call(
+                        "gw-1",
+                        "write_file",
+                        json!({"path": "guided_a.txt", "content": "v1"}),
+                    )]),
+                    calls_response(vec![tool_call(
+                        "gw-2",
+                        "write_file",
+                        json!({"path": "guided_b.txt", "content": "v2"}),
+                    )]),
+                    completed("CHILD_GUIDANCE_COMPLETED"),
+                    completed("CHILD_FOLLOWUP_AFTER_GUIDANCE"),
+                ],
+                // 2. /root/iso_a: two writes to iso.txt -> AllowSession caches locally only in iso_a
+                vec![
+                    calls_response(vec![tool_call(
+                        "ia-1",
+                        "write_file",
+                        json!({"path": "iso.txt", "content": "from-a-1"}),
+                    )]),
+                    calls_response(vec![tool_call(
+                        "ia-2",
+                        "write_file",
+                        json!({"path": "iso.txt", "content": "from-a-2"}),
+                    )]),
+                    completed("ISO_A_DONE"),
+                ],
+                // 3. /root/iso_b: must NOT inherit iso_a's AllowSession
+                vec![
+                    calls_response(vec![tool_call(
+                        "ib-1",
+                        "write_file",
+                        json!({"path": "iso.txt", "content": "from-b-1"}),
+                    )]),
+                    completed("ISO_B_DONE"),
+                ],
+                // 4. /root/stale_a: writes stale.txt, interrupted BEFORE AllowSession returns, then resumed -> must re-prompt
+                vec![
+                    calls_response(vec![tool_call(
+                        "sa-1",
+                        "write_file",
+                        json!({"path": "stale.txt", "content": "stale"}),
+                    )]),
+                    calls_response(vec![tool_call(
+                        "sa-2",
+                        "write_file",
+                        json!({"path": "stale.txt", "content": "re-asked"}),
+                    )]),
+                    completed("STALE_A_REASKED_DONE"),
+                ],
+            ],
+        )],
+        Arc::clone(&perm) as Arc<dyn PermissionHandle>,
+        move |wiring, cwd| {
+            let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.to_path_buf(), vec![])
+                .unwrap();
+            let policy = marker_policy(cwd.to_path_buf());
+            let lock = FileOpLock::new();
+            let files = Arc::new(tools::NativeFileBackend::new(
+                ws.clone(),
+                policy.clone(),
+                lock.clone(),
+            ));
+            wiring
+                .with_policy(policy)
+                .with_file_op_lock(lock)
+                .with_backends(
+                    ws,
+                    shell::ToolBackends {
+                        files: files.clone(),
+                        commands: Arc::new(tools::NativeCommandBackend::new()),
+                        discovery_files: files,
+                    },
+                )
+                .with_workspace_trust_source(trust_for_wiring)
+        },
+    )
+    .await;
+
+    f.root_handle.begin_idle_checkpoint_for_test(1);
+    let ctrl = f.control();
+    let cancel = CancellationToken::new();
+
+    // Part 1: Child standard `c` + untrusted `Once` `c` while caller waits in parent view;
+    // child keeps running, does NOT deliver premature PermissionDenied failure to parent,
+    // completes guidance turn, and then chains queued follow-up.
+    let _spawn_res = ctrl
+        .spawn_agent(
+            "guided_worker",
+            "write guided output".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            None,
+            "sp-guided",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let worker_sid = snap_by_path(ctrl.as_ref(), "/root/guided_worker")
+        .await
+        .session_id;
+
+    let ask1 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .expect("standard child ask timeout")
+        .unwrap();
+    let reply1 = match ask1 {
+        ChildAskPayload::Standard {
+            agent_path,
+            session_id,
+            reply,
+        } => {
+            assert_eq!(agent_path.as_deref(), Some("/root/guided_worker"));
+            assert_eq!(session_id.as_deref(), Some(worker_sid.as_str()));
+            reply
+        }
+        other => panic!("expected Standard ask, got {other:?}"),
+    };
+
+    // Enqueue a parent follow-up BEFORE pressing `c`; guidance MUST run first, follow-up second.
+    ctrl.send_agent_message(
+        "/root/guided_worker",
+        "followup after guidance".into(),
+        AgentMessageMode::Queue,
+        None,
+        "msg-guided-followup",
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    // Flip workspace trust to Untrusted so the guided turn's write hits OnceApprovalReason::UntrustedWorkspace.
+    *trust_source.trust.lock().unwrap() = shell::WorkspaceTrust::Untrusted;
+    reply1
+        .send(tools::ApprovalReply::DenyWithGuidance(
+            "avoid guided_a.txt; try guided_b.txt".into(),
+        ))
+        .unwrap();
+
+    // Ensure no premature PermissionDenied TurnResult reached parent inbox while child runs guidance.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let early_parent_items = f.root_chat.items().await.unwrap();
+    assert!(
+        !early_parent_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::AgentMessage(m)
+                if m.kind == AgentMessageKind::TurnResult && m.sender_path == "/root/guided_worker"
+        )),
+        "child c guidance must not report early PermissionDenied TurnResult to parent: {early_parent_items:?}"
+    );
+
+    let ask2 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .expect("untrusted once child ask timeout")
+        .unwrap();
+    let reply2 = match ask2 {
+        ChildAskPayload::Once {
+            agent_path,
+            session_id,
+            allows_reusable,
+            reason,
+            reply,
+        } => {
+            assert_eq!(agent_path.as_deref(), Some("/root/guided_worker"));
+            assert_eq!(session_id.as_deref(), Some(worker_sid.as_str()));
+            assert!(!allows_reusable);
+            assert!(matches!(
+                reason,
+                tools::OnceApprovalReason::UntrustedWorkspace
+            ));
+            reply
+        }
+        other => panic!("expected Once ask, got {other:?}"),
+    };
+    reply2
+        .send(tools::ApprovalReply::DenyWithGuidance(
+            "summarize findings instead of writing files".into(),
+        ))
+        .unwrap();
+
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/guided_worker",
+        AgentStatus::Completed,
+        "CHILD_FOLLOWUP_AFTER_GUIDANCE",
+    )
+    .await;
+
+    let worker_snap = snap_by_path(ctrl.as_ref(), "/root/guided_worker").await;
+    let worker_history = read_jsonl_items(Path::new(worker_snap.session_path.as_deref().unwrap()));
+    let worker_user_texts: Vec<String> = worker_history
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::User(u) => Some(u.content.clone()),
+            _ => None,
+        })
+        .collect();
+    let pos_g1 = worker_user_texts
+        .iter()
+        .position(|t| t == "avoid guided_a.txt; try guided_b.txt")
+        .expect("first guidance prompt recorded in child history");
+    let pos_g2 = worker_user_texts
+        .iter()
+        .position(|t| t == "summarize findings instead of writing files")
+        .expect("second guidance prompt recorded in child history");
+    assert!(
+        pos_g1 < pos_g2,
+        "second guidance must follow first: {worker_user_texts:?}"
+    );
+    assert!(
+        !f.cwd.join("guided_a.txt").exists() && !f.cwd.join("guided_b.txt").exists(),
+        "denied guided writes must not execute"
+    );
+
+    let drained_root =
+        prompt_outcome(&f.root_handle, "p-drain-guided", "drain child results").await;
+    assert!(matches!(drained_root, TurnOutcome::Completed { .. }));
+    let root_items = f.root_chat.items().await.unwrap();
+    let results_from_worker: Vec<String> = root_items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m)
+                if m.sender_path == "/root/guided_worker"
+                    && m.kind == AgentMessageKind::TurnResult =>
+            {
+                Some(m.body.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        results_from_worker
+            .iter()
+            .any(|b| b.contains("CHILD_GUIDANCE_COMPLETED"))
+            && results_from_worker
+                .iter()
+                .any(|b| b.contains("CHILD_FOLLOWUP_AFTER_GUIDANCE"))
+            && !results_from_worker
+                .iter()
+                .any(|b| b.to_ascii_lowercase().contains("permission")),
+        "parent must receive completed guidance + followup results with zero premature PermissionDenied failures: {results_from_worker:?}"
+    );
+
+    // Part 2: `a` (AllowSession) in Trusted workspace writes grant ONLY to `/root/iso_a`
+    // (NOT root and NOT `/root/iso_b`).
+    *trust_source.trust.lock().unwrap() = shell::WorkspaceTrust::Trusted;
+    f.root_handle.begin_idle_checkpoint_for_test(4);
+    ctrl.spawn_agent(
+        "iso_a",
+        "write twice".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "sp-iso-a",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let ask_iso_a = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ask_iso_a {
+        ChildAskPayload::Standard {
+            agent_path, reply, ..
+        } => {
+            assert_eq!(agent_path.as_deref(), Some("/root/iso_a"));
+            reply
+                .send(tools::ApprovalReply::Decision(
+                    PermissionDecision::AllowSession,
+                ))
+                .unwrap();
+        }
+        other => panic!("expected Standard ask for iso_a, got {other:?}"),
+    }
+    wait_for_status(ctrl.as_ref(), "/root/iso_a", AgentStatus::Completed).await;
+    assert_eq!(
+        std::fs::read_to_string(f.cwd.join("iso.txt")).unwrap(),
+        "from-a-2"
+    );
+    std::fs::remove_file(f.cwd.join("iso.txt")).unwrap();
+    assert!(
+        !perm.is_granted(&PermissionGrant::Path {
+            tool: "write_file".into(),
+            path: f.cwd.join("iso.txt").to_string_lossy().into_owned(),
+        }),
+        "child AllowSession grant must never leak into parent PermissionHandle"
+    );
+
+    ctrl.spawn_agent(
+        "iso_b",
+        "must prompt separately".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "sp-iso-b",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let ask_iso_b = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match ask_iso_b {
+        ChildAskPayload::Standard {
+            agent_path, reply, ..
+        } => {
+            assert_eq!(agent_path.as_deref(), Some("/root/iso_b"));
+            reply
+                .send(tools::ApprovalReply::Decision(PermissionDecision::Deny))
+                .unwrap();
+        }
+        other => panic!("expected Standard ask for iso_b, got {other:?}"),
+    }
+    wait_for_status(ctrl.as_ref(), "/root/iso_b", AgentStatus::Interrupted).await;
+
+    // Part 3: Stale / cancelled `a` (AllowSession sent AFTER child interrupt) must NOT write a grant;
+    // resuming `stale_a` must prompt again.
+    ctrl.spawn_agent(
+        "stale_a",
+        "will be interrupted".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "sp-stale-a",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let ask_stale_1 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_reply_1 = match ask_stale_1 {
+        ChildAskPayload::Standard {
+            agent_path, reply, ..
+        } => {
+            assert_eq!(agent_path.as_deref(), Some("/root/stale_a"));
+            reply
+        }
+        other => panic!("expected Standard ask for stale_a, got {other:?}"),
+    };
+    ctrl.interrupt_agent("/root/stale_a", None, "int-stale-a", &cancel)
+        .await
+        .unwrap();
+    wait_for_status(ctrl.as_ref(), "/root/stale_a", AgentStatus::Interrupted).await;
+    let _ = stale_reply_1.send(tools::ApprovalReply::Decision(
+        PermissionDecision::AllowSession,
+    ));
+    ctrl.send_agent_message(
+        "/root/stale_a",
+        "retry stale write".into(),
+        AgentMessageMode::Queue,
+        None,
+        "msg-stale-retry",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let ask_stale_2 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .expect("resumed stale_a must re-prompt because cancelled AllowSession wrote no grant")
+        .unwrap();
+    match ask_stale_2 {
+        ChildAskPayload::Standard {
+            agent_path, reply, ..
+        } => {
+            assert_eq!(agent_path.as_deref(), Some("/root/stale_a"));
+            reply
+                .send(tools::ApprovalReply::Decision(PermissionDecision::Allow))
+                .unwrap();
+        }
+        other => panic!("expected Standard ask on stale_a retry, got {other:?}"),
+    }
+    wait_for_status(ctrl.as_ref(), "/root/stale_a", AgentStatus::Completed).await;
+
+    f.root_handle.shutdown_tree_with_report().await.unwrap();
+
+    // Part 4: Unpublished child waiting on publication cancels cleanly without emitting asks to parent.
+    let (unpub_tx, mut unpub_rx) = tokio::sync::mpsc::unbounded_channel();
+    let unpub_perm = Arc::new(InteractiveChildReplyPerm {
+        inner: AtomicPermission::deny_by_default(),
+        asks_tx: unpub_tx,
+        preview_seen: Mutex::new(Vec::new()),
+    });
+    let gf_unpub = GatedTreeFixture::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![
+            vec![completed("lead-ok")],
+            vec![
+                calls_response(vec![tool_call(
+                    "unpub-w",
+                    "write_file",
+                    json!({"path": "unpub.txt", "content": "u"}),
+                )]),
+                completed("unpub-done"),
+            ],
+        ],
+        Arc::clone(&unpub_perm) as Arc<dyn PermissionHandle>,
+    )
+    .await;
+    let mgr = Arc::new(gf_unpub.manager);
+    let g_ctrl = root_control(&mgr) as Arc<dyn AgentControl>;
+    g_ctrl
+        .spawn_agent(
+            "lead",
+            "spawn unpublished child".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            None,
+            "sp-lead",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(g_ctrl.as_ref(), "/root/lead", AgentStatus::Completed).await;
+    let lead_sid = snap_by_path(g_ctrl.as_ref(), "/root/lead").await.session_id;
+    let lead_ctrl = mgr.control_for_session(&lead_sid).unwrap();
+
+    let unpub_gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    mgr.set_test_gate(Some(unpub_gate.clone()));
+    let spawn_unpub = tokio::spawn({
+        let ctrl_c = Arc::clone(&lead_ctrl);
+        let c = cancel.clone();
+        async move {
+            ctrl_c
+                .spawn_agent(
+                    "unpub_grand",
+                    "unpublished grandchild write".into(),
+                    None,
+                    Some(ForkTurns::None),
+                    None,
+                    None,
+                    None,
+                    "sp-unpub",
+                    &c,
+                )
+                .await
+        }
+    });
+    unpub_gate.entered.notified().await;
+    mgr.set_test_gate(None);
+    // Wait briefly for grandchild turn to enter ChildPermissionHandle::wait_child_publication,
+    // then terminate /root/lead before SpawnPause::AfterAcceptBeforeCommit releases.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        unpub_rx.try_recv().is_err(),
+        "unpublished child must not deliver permission ask to parent"
+    );
+    mgr.terminate_agent("/root/lead").await.unwrap();
+    unpub_gate.release.notify_waiters();
+    let spawn_unpub_res = timeout(Duration::from_secs(5), spawn_unpub)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(spawn_unpub_res, Err(SubagentError::ShuttingDown)),
+        "unpublished child spawn must abort cleanly on caller termination: {spawn_unpub_res:?}"
+    );
+    let _ = mgr.shutdown_descendants().await;
+    let _ = gf_unpub.root_handle.shutdown().await;
+    assert!(
+        unpub_rx.try_recv().is_err(),
+        "cancelled unpublished child waiter must never leak ask to parent"
+    );
 }

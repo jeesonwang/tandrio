@@ -17416,6 +17416,7 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
             after_persist: None,
             after_empty_lease: Some(Arc::clone(&t1_empty_hit)),
             after_usage: None,
+            after_config_commit: None,
             resume: Arc::clone(&t1_empty_resume),
         }),
     );
@@ -17498,6 +17499,7 @@ async fn human_steer_race_on_ended_turn_opens_human_turn_or_steers_chained_inbox
             after_persist: None,
             after_empty_lease: Some(Arc::clone(&t2_empty_hit)),
             after_usage: None,
+            after_config_commit: None,
             resume: Arc::clone(&t2_empty_resume),
         }),
     );
@@ -17650,6 +17652,7 @@ async fn concurrent_terminate_agent_does_not_deadlock_while_human_steer_waits_on
             after_persist: None,
             after_empty_lease: Some(Arc::clone(&t1_empty_hit)),
             after_usage: None,
+            after_config_commit: None,
             resume: Arc::clone(&t1_empty_resume),
         }),
     );

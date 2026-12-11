@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::client_prompt::ClientSubmission;
 use super::commands::{
-    merge_pending_transition, FollowUpRoute, HostSubagentSkillMeta, PendingTurnTransition,
-    RestoredQueueItem, SteerLease, SteerPayload, SteerResolveReason, TurnKey,
+    merge_pending_transition, FollowUpRoute, GuidanceHandoff, HostSubagentSkillMeta,
+    PendingTurnTransition, RestoredQueueItem, SteerLease, SteerPayload, SteerResolveReason,
+    TurnKey,
 };
 use super::compact::{
     compact_chat, format_unconfirmed, CompactFailKind, CompactOutcome, SessionOperationGuard,
@@ -26,6 +27,8 @@ use super::route_bind::{
     thinking_for_snapshot, RouteBind, RouteMemoryState,
 };
 use super::steer::{await_inject_pause, InjectPausePoint};
+#[cfg(any(test, feature = "test-support"))]
+use super::steer::{await_inject_pause_slot, has_inject_pause};
 use super::turn::{spawn_turn_supervisor, CoreTurnPhase, TurnCancel, TurnFinished, TurnStart};
 #[cfg(any(test, feature = "test-support"))]
 use super::{ActorTestHooks, SubagentAcceptSendHold};
@@ -3110,13 +3113,6 @@ impl SessionActor {
                 return false;
             }
         }
-        if let Ok(mut turn) = self.turn_ctx.current_turn_id.lock() {
-            *turn = Some(prompt_id.clone());
-        }
-        self.turn_ctx
-            .pending_approval_guidance
-            .begin_turn(&self.turn_ctx.execution_owner_for_turn(&prompt_id));
-        self.active_turn_for_drop = Some(prompt_id.clone());
         if let Some(taint) = &self.turn_ctx.caller_taint {
             taint.note_turn_started(&prompt_id, !is_synthetic_wake || is_root_bg_wake);
         }
@@ -3161,6 +3157,13 @@ impl SessionActor {
         is_synthetic_wake: bool,
         execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> bool {
+        if let Ok(mut turn) = self.turn_ctx.current_turn_id.lock() {
+            *turn = Some(prompt_id.clone());
+        }
+        self.turn_ctx
+            .pending_approval_guidance
+            .begin_turn(&self.turn_ctx.execution_owner_for_turn(&prompt_id));
+        self.active_turn_for_drop = Some(prompt_id.clone());
         let key = TurnKey {
             prompt_id: prompt_id.clone(),
             generation,
@@ -4418,36 +4421,55 @@ impl SessionActor {
         guidance_text: String,
         old_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
         pause_queue: bool,
+        handoff: Option<(String, SubagentTurnOpts)>,
     ) -> bool {
-        let guidance_prompt_id = uuid::Uuid::now_v7().to_string();
+        let (guidance_prompt_id, mut opts) = match handoff {
+            Some((turn_id, opts)) => (turn_id, opts),
+            None => (
+                uuid::Uuid::now_v7().to_string(),
+                SubagentTurnOpts::default(),
+            ),
+        };
+        let has_host_permit = opts.execution_permit.is_some();
         let request = TurnRequest::Prompt {
             text: guidance_text,
             image_spans: Vec::new(),
         };
-        let queue_prepared = match self
+        let prepared = match self
             .prepare_queue_change(Some((&guidance_prompt_id, &request, false, false)), false)
         {
-            Ok(prepared) => prepared,
-            Err(()) => {
-                drop(old_permit);
-                self.finish_worker(settled_prompt_id, !pause_queue).await;
-                self.publish_queue_state();
-                return false;
+            Ok(queue_prepared) => {
+                match self.turn_ctx.events.prepare_completion(&guidance_prompt_id) {
+                    Ok(completion) => Some((queue_prepared, completion)),
+                    Err(()) => None,
+                }
             }
+            Err(()) => None,
         };
-        let completion = match self.turn_ctx.events.prepare_completion(&guidance_prompt_id) {
-            Ok(prepared) => prepared,
-            Err(()) => {
-                drop(old_permit);
-                self.finish_worker(settled_prompt_id, !pause_queue).await;
-                self.publish_queue_state();
-                return false;
+        let Some((queue_prepared, completion)) = prepared else {
+            drop(opts.execution_permit.take());
+            if has_host_permit {
+                let outcome = TurnOutcome::Error {
+                    message: "content budget exceeded".into(),
+                };
+                self.notify_unspawned_admitted_turn_end(
+                    &request,
+                    true,
+                    &guidance_prompt_id,
+                    &outcome,
+                );
             }
+            drop(old_permit);
+            self.finish_worker(settled_prompt_id, !pause_queue).await;
+            self.publish_queue_state();
+            return false;
         };
         completion.commit();
         self.commit_queue_change(queue_prepared);
         let (dummy_tx, _) = oneshot::channel();
-        if self.turn_ctx.events.is_reliable() && !self.released_turns.remove(&settled_prompt_id) {
+        let reliable = self.turn_ctx.events.is_reliable();
+        let already_released = reliable && self.released_turns.remove(&settled_prompt_id);
+        if reliable && !already_released {
             let _ = self.publish_queued_notice(&guidance_prompt_id, &request);
             self.queued.push_front(QueuedPrompt {
                 prompt_id: guidance_prompt_id.clone(),
@@ -4460,7 +4482,7 @@ impl SessionActor {
                 persisted_prompt_index: None,
                 local_only: false,
                 release_to_turn: false,
-                execution_permit: None,
+                execution_permit: opts.execution_permit.take(),
                 strict_steer: false,
                 skill: None,
             });
@@ -4471,9 +4493,14 @@ impl SessionActor {
             return false;
         }
         self.drain_task_events();
-        let started = self.start_turn(guidance_prompt_id, request, dummy_tx).await;
+        let started = self
+            .start_turn_with_opts(guidance_prompt_id, request, dummy_tx, opts)
+            .await;
         drop(old_permit);
         if !started && self.running.is_none() {
+            if already_released {
+                self.released_turns.insert(settled_prompt_id.clone());
+            }
             self.finish_worker(settled_prompt_id, !pause_queue).await;
         }
         self.publish_queue_state();
@@ -4642,8 +4669,20 @@ impl SessionActor {
                 PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => true,
             };
         self.emit_turn_ended_hook(&run.prompt_id, &outcome);
+        let guidance_handoff = if guidance_prompt.is_some() {
+            match &self.turn_ctx.inbox_drainer {
+                Some(drainer) => drainer.on_turn_denied_with_guidance(&run.prompt_id),
+                None => GuidanceHandoff::NotNeeded,
+            }
+        } else {
+            GuidanceHandoff::NotNeeded
+        };
         let chained_next = self.turn_ctx.inbox_drainer.as_ref().and_then(|drainer| {
-            drainer.on_turn_finished_and_claim_next(&run.prompt_id, &outcome, allow_chain)
+            if matches!(guidance_handoff, GuidanceHandoff::Handoff(_)) {
+                None
+            } else {
+                drainer.on_turn_finished_and_claim_next(&run.prompt_id, &outcome, allow_chain)
+            }
         });
         if self.active_turn_for_drop.as_deref() == Some(run.prompt_id.as_str()) {
             self.active_turn_for_drop = None;
@@ -4653,19 +4692,53 @@ impl SessionActor {
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete
         ) || self.exit_after_transition
         {
+            if let GuidanceHandoff::Handoff(next) = guidance_handoff {
+                let shutdown_outcome = TurnOutcome::Cancelled;
+                self.notify_unspawned_admitted_turn_end(
+                    &TurnRequest::Prompt {
+                        text: String::new(),
+                        image_spans: Vec::new(),
+                    },
+                    next.execution_permit.is_some(),
+                    &next.turn_id,
+                    &shutdown_outcome,
+                );
+                drop(next.execution_permit);
+            }
             drop(old_permit);
             return self.shutdown_session().await;
         }
         self.flush_pending_skills_reload();
         if let Some(guidance_text) = guidance_prompt {
-            return self
-                .dispatch_approval_guidance(
-                    run.prompt_id.clone(),
-                    guidance_text,
-                    old_permit,
-                    pause_queue,
-                )
-                .await;
+            match guidance_handoff {
+                GuidanceHandoff::Handoff(next) => {
+                    let opts = SubagentTurnOpts {
+                        execution_permit: next.execution_permit,
+                        skill: None,
+                    };
+                    return self
+                        .dispatch_approval_guidance(
+                            run.prompt_id.clone(),
+                            guidance_text,
+                            old_permit,
+                            pause_queue,
+                            Some((next.turn_id, opts)),
+                        )
+                        .await;
+                }
+                GuidanceHandoff::NotNeeded => {
+                    return self
+                        .dispatch_approval_guidance(
+                            run.prompt_id.clone(),
+                            guidance_text,
+                            old_permit,
+                            pause_queue,
+                            None,
+                        )
+                        .await;
+                }
+                GuidanceHandoff::Blocked => {}
+            }
         }
         if let Some(next) = chained_next {
             let turn_id = next.turn_id.clone();
@@ -6692,9 +6765,35 @@ impl SessionActor {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    async fn await_config_commit_inject_pause(&mut self) {
+        if !has_inject_pause(
+            &self.turn_ctx.test_hooks.inject_pause,
+            InjectPausePoint::ConfigCommit,
+        ) {
+            return;
+        }
+        let inject_pause = Arc::clone(&self.turn_ctx.test_hooks.inject_pause);
+        let pause = await_inject_pause_slot(&inject_pause, InjectPausePoint::ConfigCommit);
+        tokio::pin!(pause);
+        loop {
+            tokio::select! {
+                _ = &mut pause => break,
+                command = self.mailbox.recv() => match command {
+                    Some(command) => self.config_io_control(command),
+                    None => break,
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    async fn await_config_commit_inject_pause(&mut self) {}
+
     async fn commit_pending_config(&mut self) {
         let previous_phase = self.phase;
         self.phase = CoreTurnPhase::CommittingConfig;
+        self.await_config_commit_inject_pause().await;
         loop {
             self.collect_safe_config_commands().await;
             let Some(pending) = self.config_queue.pop_front() else {
@@ -12829,6 +12928,7 @@ mod tests {
                 after_lease: None,
                 after_persist: None,
                 after_usage: Some(Arc::clone(&usage_hit)),
+                after_config_commit: None,
                 resume: Arc::clone(&usage_resume),
             });
 
@@ -13054,6 +13154,7 @@ mod tests {
                 after_lease: None,
                 after_persist: None,
                 after_usage: Some(Arc::clone(&usage_hit)),
+                after_config_commit: None,
                 resume: Arc::clone(&usage_resume),
             });
             let guidance_slot = Arc::clone(&actor.turn_ctx.pending_approval_guidance);
@@ -13092,6 +13193,26 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), t1_started.notified())
                 .await
                 .unwrap();
+            let mut q_keep_rx = if matches!(
+                case,
+                ControlCase::CancelDropFalse | ControlCase::CancelDropTrue
+            ) {
+                let (q_tx, q_rx) = oneshot::channel();
+                cmd_tx
+                    .send(SessionCommand::Prompt {
+                        prompt_id: "q-keep".into(),
+                        text: "must stay queued".into(),
+                        image_spans: vec![],
+                        route: FollowUpRoute::Queue,
+                        respond_to: q_tx,
+                        accepted_to: None,
+                        client_submission: None,
+                    })
+                    .unwrap();
+                Some(q_rx)
+            } else {
+                None
+            };
             if matches!(case, ControlCase::CompletedNonDenied) {
                 let _ = guidance_slot.record(&old_owner, "stale guidance".into());
             }
@@ -13132,6 +13253,30 @@ mod tests {
                     assert!(thresh_after_rx.await.is_ok());
                     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                     assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+                    let mut q_rx = q_keep_rx.take().expect("queued prompt receiver");
+                    if drop_q {
+                        assert_eq!(
+                            tokio::time::timeout(std::time::Duration::from_secs(2), q_rx)
+                                .await
+                                .unwrap()
+                                .unwrap(),
+                            TurnOutcome::Cancelled
+                        );
+                    } else {
+                        assert!(
+                            matches!(q_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+                            "Cancel(drop_queue=false) must keep queued prompt pending without dropping or consuming it as guidance"
+                        );
+                        let items = chat.items().await.unwrap();
+                        assert!(
+                            !items.iter().any(|item| matches!(
+                                item,
+                                protocol::ConversationItem::User(u)
+                                    if u.content == "must stay queued" || u.content == "guided fix"
+                            )),
+                            "neither queued prompt nor blocked guidance may run: {items:?}"
+                        );
+                    }
                     let _ = cmd_tx.send(SessionCommand::Shutdown);
                 }
                 ControlCase::CancelTurnOld => {
@@ -13235,5 +13380,684 @@ mod tests {
             }
             let _ = chat.shutdown_history().await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_guidance_obeys_config_io_controls_during_config_commit() {
+        struct ScriptedGuidancePerm {
+            inner: tools::AtomicPermission,
+            reply: Mutex<Option<tools::ApprovalReply<tools::PermissionDecision>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl tools::PermissionHandle for ScriptedGuidancePerm {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::PermissionDecision {
+                tools::PermissionDecision::Deny
+            }
+
+            async fn request_preview_reply(
+                &self,
+                _name: &str,
+                _preview: &tools::PermissionPreview,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::ApprovalReply<tools::PermissionDecision> {
+                self.reply
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or(tools::ApprovalReply::Decision(
+                        tools::PermissionDecision::Deny,
+                    ))
+            }
+
+            fn set_bypass(&self, on: bool) {
+                self.inner.set_bypass(on);
+            }
+            fn bypass(&self) -> bool {
+                self.inner.bypass()
+            }
+            fn set_accept_edits(&self, on: bool) {
+                self.inner.set_accept_edits(on);
+            }
+            fn accept_edits(&self) -> bool {
+                self.inner.accept_edits()
+            }
+            fn grant(&self, grant: tools::PermissionGrant) {
+                self.inner.grant(grant);
+            }
+            fn is_granted(&self, grant: &tools::PermissionGrant) -> bool {
+                self.inner.is_granted(grant)
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum CommitControlCase {
+            CancelDropFalse,
+            CancelTurnOld,
+        }
+
+        for case in [
+            CommitControlCase::CancelDropFalse,
+            CommitControlCase::CancelTurnOld,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            let jsonl = cwd.join("config-commit-controls.jsonl");
+            let write_target = cwd.join("blocked.txt");
+
+            let t1_started = Arc::new(tokio::sync::Notify::new());
+            let t1_release = Arc::new(tokio::sync::Notify::new());
+            let commit_hit = Arc::new(tokio::sync::Notify::new());
+            let commit_resume = Arc::new(tokio::sync::Notify::new());
+
+            let (mut actor, cmd_tx, _rewind, probe, mut ev_rx) = build_actor_for_test(
+                jsonl,
+                cwd.clone(),
+                Vec::new(),
+                "p1",
+                SubagentOrigins::default(),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                vec![
+                    sampler::ScriptedResponse::Gated {
+                        started: Arc::clone(&t1_started),
+                        release: Arc::clone(&t1_release),
+                        events: vec![sampler::SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: protocol::ConversationResponse::assistant(
+                                "",
+                                vec![protocol::ToolCall {
+                                    id: "call-write".into(),
+                                    name: "write_file".into(),
+                                    arguments: serde_json::json!({
+                                        "path": write_target.to_string_lossy(),
+                                        "content": "blocked"
+                                    })
+                                    .to_string(),
+                                }],
+                            ),
+                        }],
+                    },
+                    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("unexpected", vec![]),
+                    }]),
+                ],
+            );
+            actor.turn_ctx.permission = Arc::new(ScriptedGuidancePerm {
+                inner: tools::AtomicPermission::deny_by_default(),
+                reply: Mutex::new(Some(tools::ApprovalReply::DenyWithGuidance(
+                    "guided fix".into(),
+                ))),
+            });
+            actor.turn_ctx.policy.writable_roots = vec![cwd.clone()];
+            let pause_slot = Arc::clone(&actor.turn_ctx.test_hooks.inject_pause);
+            *pause_slot.lock().unwrap() = Some(super::super::InjectTestPause {
+                after_empty_lease: None,
+                after_lease: None,
+                after_persist: None,
+                after_usage: None,
+                after_config_commit: Some(Arc::clone(&commit_hit)),
+                resume: Arc::clone(&commit_resume),
+            });
+            let chat = actor.turn_ctx.chat.clone();
+            let drain_task = tokio::spawn(async move {
+                while ev_rx.recv().await.is_some() {
+                    ev_rx.finish_write();
+                }
+            });
+            let actor_task = tokio::spawn(actor.run());
+
+            let (res1_tx, res1_rx) = oneshot::channel();
+            cmd_tx
+                .send(SessionCommand::Prompt {
+                    prompt_id: "turn-old".into(),
+                    text: "run turn-old".into(),
+                    image_spans: vec![],
+                    route: FollowUpRoute::Queue,
+                    respond_to: res1_tx,
+                    accepted_to: None,
+                    client_submission: None,
+                })
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), t1_started.notified())
+                .await
+                .unwrap();
+
+            let (q_tx, mut q_rx) = oneshot::channel();
+            if matches!(case, CommitControlCase::CancelDropFalse) {
+                cmd_tx
+                    .send(SessionCommand::Prompt {
+                        prompt_id: "q-commit".into(),
+                        text: "queued during config commit".into(),
+                        image_spans: vec![],
+                        route: FollowUpRoute::Queue,
+                        respond_to: q_tx,
+                        accepted_to: None,
+                        client_submission: None,
+                    })
+                    .unwrap();
+            } else {
+                drop(q_tx);
+            }
+
+            t1_release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), commit_hit.notified())
+                .await
+                .unwrap();
+            *pause_slot.lock().unwrap() = None;
+
+            match case {
+                CommitControlCase::CancelDropFalse => {
+                    let (cancel_tx, cancel_rx) = oneshot::channel();
+                    cmd_tx
+                        .send(SessionCommand::Cancel {
+                            drop_queue: false,
+                            quiet_drop: false,
+                            respond_to: cancel_tx,
+                        })
+                        .unwrap();
+                    let (read_tx, read_rx) = oneshot::channel();
+                    cmd_tx
+                        .send(SessionCommand::ReadConfig {
+                            respond_to: read_tx,
+                        })
+                        .unwrap();
+                    assert!(read_rx.await.is_ok());
+                    commit_resume.notify_one();
+                    assert_eq!(res1_rx.await.unwrap(), TurnOutcome::PermissionDenied);
+                    assert!(cancel_rx.await.is_ok());
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+                    assert!(matches!(
+                        q_rx.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                }
+                CommitControlCase::CancelTurnOld => {
+                    let (ct_tx, ct_rx) = oneshot::channel();
+                    cmd_tx
+                        .send(SessionCommand::CancelTurn {
+                            expected_turn_id: Some("turn-old".into()),
+                            respond_to: ct_tx,
+                        })
+                        .unwrap();
+                    let (read_tx, read_rx) = oneshot::channel();
+                    cmd_tx
+                        .send(SessionCommand::ReadConfig {
+                            respond_to: read_tx,
+                        })
+                        .unwrap();
+                    assert!(read_rx.await.is_ok());
+                    commit_resume.notify_one();
+                    assert_eq!(res1_rx.await.unwrap(), TurnOutcome::PermissionDenied);
+                    assert_eq!(ct_rx.await.unwrap(), tools::HostCancelOutcome::StaleOrIdle);
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+                }
+            }
+
+            let _ = cmd_tx.send(SessionCommand::Shutdown);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), actor_task).await;
+            let _ = drain_task.await;
+            let _ = chat.shutdown_history().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ask_user_resume_restores_approval_guidance_owner_for_tool_approvals() {
+        use std::collections::VecDeque;
+
+        struct ScriptedAskResumePerm {
+            inner: tools::AtomicPermission,
+            preview_replies: Mutex<VecDeque<tools::ApprovalReply<tools::PermissionDecision>>>,
+            once_replies: Mutex<VecDeque<tools::ApprovalReply<tools::OnceApprovalReply>>>,
+            asks: std::sync::atomic::AtomicUsize,
+            once_asks: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl tools::PermissionHandle for ScriptedAskResumePerm {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::PermissionDecision {
+                tools::PermissionDecision::Deny
+            }
+
+            async fn request_preview_reply(
+                &self,
+                _name: &str,
+                _preview: &tools::PermissionPreview,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::ApprovalReply<tools::PermissionDecision> {
+                self.asks.fetch_add(1, Ordering::SeqCst);
+                self.preview_replies.lock().unwrap().pop_front().unwrap_or(
+                    tools::ApprovalReply::Decision(tools::PermissionDecision::Deny),
+                )
+            }
+
+            async fn request_once_reply(
+                &self,
+                _request: &tools::OnceApprovalRequest,
+            ) -> tools::ApprovalReply<tools::OnceApprovalReply> {
+                self.once_asks.fetch_add(1, Ordering::SeqCst);
+                self.once_replies.lock().unwrap().pop_front().unwrap_or(
+                    tools::ApprovalReply::Decision(tools::OnceApprovalReply::Denied),
+                )
+            }
+
+            fn set_bypass(&self, on: bool) {
+                self.inner.set_bypass(on);
+            }
+            fn bypass(&self) -> bool {
+                self.inner.bypass()
+            }
+            fn set_accept_edits(&self, on: bool) {
+                self.inner.set_accept_edits(on);
+            }
+            fn accept_edits(&self) -> bool {
+                self.inner.accept_edits()
+            }
+            fn grant(&self, grant: tools::PermissionGrant) {
+                self.inner.grant(grant);
+            }
+            fn is_granted(&self, grant: &tools::PermissionGrant) -> bool {
+                self.inner.is_granted(grant)
+            }
+        }
+
+        struct ToggleTrustSource {
+            trust: Mutex<crate::host::WorkspaceTrust>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::host::WorkspaceTrustSource for ToggleTrustSource {
+            async fn resolve(
+                &self,
+                _ws: &protocol::WorkspaceIdentity,
+            ) -> crate::host::WorkspaceTrust {
+                *self.trust.lock().unwrap()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let jsonl = cwd.join("ask-resume-approval.jsonl");
+        let target_a = cwd.join("a.txt");
+        let target_b = cwd.join("b.txt");
+        let target_c = cwd.join("c.txt");
+        let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+        let trust_src = Arc::new(ToggleTrustSource {
+            trust: Mutex::new(crate::host::WorkspaceTrust::Trusted),
+        });
+
+        let write_call = |id: &str, path: &std::path::Path, content: &str| protocol::ToolCall {
+            id: id.into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": path.to_string_lossy(),
+                "content": content
+            })
+            .to_string(),
+        };
+        let ask_call = |id: &str, q: &str| protocol::ToolCall {
+            id: id.into(),
+            name: "ask_user".into(),
+            arguments: serde_json::json!({ "question": q }).to_string(),
+        };
+
+        let (mut actor, cmd_tx, _rewind, _probe, mut ev_rx) = build_actor_for_test(
+            jsonl,
+            cwd.clone(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![
+                // Turn 1: ask_user -> sets actor_managed = true and clears active_owner on WaitingUser.
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "",
+                        vec![ask_call("ask-1", "first?")],
+                    ),
+                }]),
+                // Turn 2 (resumed via start_waiting_answer_with_opts): writes a.txt (Allow) and
+                // b.txt (AllowSession) and then re-writes b.txt (granted without re-prompting!),
+                // then triggers ask_user #2.
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "",
+                        vec![write_call("w-allow", &target_a, "from-y")],
+                    ),
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "",
+                        vec![write_call("w-sess-1", &target_b, "from-a-1")],
+                    ),
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "",
+                        vec![write_call("w-sess-2", &target_b, "from-a-2")],
+                    ),
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "",
+                        vec![ask_call("ask-2", "untrusted?")],
+                    ),
+                }]),
+                // Turn 4 (resumed while Untrusted): triggers Once request -> c guidance!
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "",
+                        vec![write_call("w-once-c", &target_c, "blocked")],
+                    ),
+                }]),
+                // Turn 5 (dispatched from c guidance inside resumed WaitingUser turn): finishes cleanly.
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "resumed-guided-ok",
+                        vec![],
+                    ),
+                }]),
+            ],
+        );
+
+        let perm = Arc::new(ScriptedAskResumePerm {
+            inner: tools::AtomicPermission::deny_by_default(),
+            preview_replies: Mutex::new(VecDeque::from([
+                tools::ApprovalReply::Decision(tools::PermissionDecision::Allow),
+                tools::ApprovalReply::Decision(tools::PermissionDecision::AllowSession),
+            ])),
+            once_replies: Mutex::new(VecDeque::from([tools::ApprovalReply::DenyWithGuidance(
+                "skip writing in untrusted workspace".into(),
+            )])),
+            asks: std::sync::atomic::AtomicUsize::new(0),
+            once_asks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        actor.turn_ctx.permission = Arc::clone(&perm) as Arc<dyn tools::PermissionHandle>;
+        actor.turn_ctx.policy.writable_roots = vec![cwd.clone()];
+        actor.turn_ctx.workspace = Some(ws);
+        actor.turn_ctx.workspace_trust_source = Some(Arc::clone(&trust_src) as _);
+
+        let chat = actor.turn_ctx.chat.clone();
+        let drain_task = tokio::spawn(async move {
+            while ev_rx.recv().await.is_some() {
+                ev_rx.finish_write();
+            }
+        });
+        let actor_task = tokio::spawn(actor.run());
+
+        let (t1_tx, t1_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "t-ask-1".into(),
+                text: "start ask".into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to: t1_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            t1_rx.await.unwrap(),
+            TurnOutcome::WaitingUser { .. }
+        ));
+
+        let (t2_tx, t2_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "t-resume-trusted".into(),
+                text: "answer 1".into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to: t2_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            t2_rx.await.unwrap(),
+            TurnOutcome::WaitingUser { .. }
+        ));
+        assert_eq!(perm.asks.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read_to_string(&target_a).unwrap(), "from-y");
+        assert_eq!(std::fs::read_to_string(&target_b).unwrap(), "from-a-2");
+
+        *trust_src.trust.lock().unwrap() = crate::host::WorkspaceTrust::Untrusted;
+        let (t3_tx, t3_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "t-resume-untrusted".into(),
+                text: "answer 2".into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to: t3_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        assert_eq!(
+            t3_rx.await.unwrap(),
+            TurnOutcome::PermissionDenied,
+            "resumed ask_user turn must accept Once c guidance instead of converting it to Cancelled"
+        );
+        assert_eq!(perm.once_asks.load(Ordering::SeqCst), 1);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let items = chat.items().await.unwrap();
+                if items.iter().any(|item| {
+                    matches!(
+                        item,
+                        protocol::ConversationItem::Assistant(a) if a.content == "resumed-guided-ok"
+                    )
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("guidance turn dispatched from resumed ask_user turn must complete");
+
+        let _ = cmd_tx.send(SessionCommand::Shutdown);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), actor_task).await;
+        let _ = drain_task.await;
+        let _ = chat.shutdown_history().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_approval_guidance_reliable_start_failure_re_inserts_release_token() {
+        struct ReliableGuidancePerm;
+
+        #[async_trait::async_trait]
+        impl tools::PermissionHandle for ReliableGuidancePerm {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::PermissionDecision {
+                tools::PermissionDecision::Deny
+            }
+
+            async fn request_preview_reply(
+                &self,
+                _name: &str,
+                _preview: &tools::PermissionPreview,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::ApprovalReply<tools::PermissionDecision> {
+                tools::ApprovalReply::DenyWithGuidance("retry via prompt".into())
+            }
+
+            fn set_bypass(&self, _on: bool) {}
+            fn bypass(&self) -> bool {
+                false
+            }
+            fn set_accept_edits(&self, _on: bool) {}
+            fn accept_edits(&self) -> bool {
+                false
+            }
+            fn grant(&self, _grant: tools::PermissionGrant) {}
+            fn is_granted(&self, _grant: &tools::PermissionGrant) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let write_target = cwd.join("blocked.txt");
+        let budget = protocol::ContentBudget::new(64 * 1024, 8 * 1024 * 1024);
+        let chat = chat::ChatStateHandle::spawn_with_environment_budget(
+            cwd.join("reliable-guidance.jsonl"),
+            "sys".into(),
+            None,
+            Some(budget.clone()),
+        )
+        .await
+        .unwrap();
+
+        let t1_started = Arc::new(tokio::sync::Notify::new());
+        let t1_release = Arc::new(tokio::sync::Notify::new());
+        let usage_hit = Arc::new(tokio::sync::Notify::new());
+        let usage_resume = Arc::new(tokio::sync::Notify::new());
+
+        let (sampler, probe) = sampler::scripted_handle(vec![
+            sampler::ScriptedResponse::Gated {
+                started: Arc::clone(&t1_started),
+                release: Arc::clone(&t1_release),
+                events: vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "",
+                        vec![protocol::ToolCall {
+                            id: "call-write".into(),
+                            name: "write_file".into(),
+                            arguments: serde_json::json!({
+                                "path": write_target.to_string_lossy(),
+                                "content": "x"
+                            })
+                            .to_string(),
+                        }],
+                    ),
+                }],
+            },
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("recovered-ok", vec![]),
+            }]),
+        ]);
+
+        let scope =
+            protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "p1", "gpt-5");
+        let policy = tools::SessionPolicy {
+            writable_roots: vec![cwd.clone()],
+            ..Default::default()
+        };
+        let handle = crate::AgentHost::new_session_with_handles(
+            cwd,
+            sampler,
+            chat.clone(),
+            Arc::new(ReliableGuidancePerm),
+            crate::SessionWiring::new(scope)
+                .with_policy(policy)
+                .with_delivery_policy(crate::EventDeliveryPolicy::Reliable(budget)),
+        );
+        let mut events = handle.subscribe().unwrap();
+        let drain_task = tokio::spawn(async move {
+            while events.recv().await.is_some() {
+                events.finish_write();
+            }
+        });
+
+        handle.set_inject_test_pause(Some(super::super::InjectTestPause {
+            after_empty_lease: None,
+            after_lease: None,
+            after_persist: None,
+            after_usage: Some(Arc::clone(&usage_hit)),
+            after_config_commit: None,
+            resume: Arc::clone(&usage_resume),
+        }));
+
+        let (res1_tx, res1_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "turn-old".into(),
+            text: "trigger guidance".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to: res1_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), t1_started.notified())
+            .await
+            .unwrap();
+        t1_release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), usage_hit.notified())
+            .await
+            .unwrap();
+
+        // Deliver ReleaseTurn BEFORE dispatch_approval_guidance runs, then force guidance
+        // start_turn to fail admission so `!started` falls back to `finish_worker`.
+        handle.send(SessionCommand::ReleaseTurn {
+            prompt_id: "turn-old".into(),
+        });
+        let block_next = Arc::new(AtomicBool::new(true));
+        let block_flag = Arc::clone(&block_next);
+        *handle.hub().turn_admission.lock().unwrap() = Some(Arc::new(move |_| {
+            if block_flag.swap(false, Ordering::SeqCst) {
+                Err("admission failed for guidance".into())
+            } else {
+                Ok(())
+            }
+        }));
+
+        handle.set_inject_test_pause(None);
+        usage_resume.notify_one();
+        assert_eq!(res1_rx.await.unwrap(), TurnOutcome::PermissionDenied);
+
+        // If `released_turns` was NOT re-inserted before `finish_worker`, `holding_release`
+        // would stay stuck forever and the follow-up turn would never start.
+        let (res2_tx, res2_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "turn-after".into(),
+            text: "recovered prompt".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to: res2_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        let out2 = tokio::time::timeout(std::time::Duration::from_secs(5), res2_rx)
+            .await
+            .expect("follow-up prompt must not wedge in holding_release")
+            .unwrap();
+        assert!(matches!(out2, TurnOutcome::Completed { .. }), "{out2:?}");
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        drop(handle);
+        let _ = drain_task.await;
     }
 }

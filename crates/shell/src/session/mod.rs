@@ -51,10 +51,10 @@ pub use client_prompt::ClientSubmission;
 pub use commands::LocalAcceptedSnapshot;
 pub use commands::{
     merge_pending_transition, AgentInboxDrainer, ExtensionOperationKind, FollowUpRoute,
-    ForkSnapshot, LiveRouteConfig, NextAgentTurn, PendingTurnTransition, RestoredQueueItem,
-    RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot,
-    SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey, TurnOutcome,
-    TurnPreparation, TurnRequest,
+    ForkSnapshot, GuidanceHandoff, LiveRouteConfig, NextAgentTurn, PendingTurnTransition,
+    RestoredQueueItem, RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding,
+    RouteSnapshot, SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey,
+    TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub(crate) use commands::{HostSubagentSkillMeta, STEER_TARGET_ENDED};
 #[cfg(any(test, feature = "test-support"))]

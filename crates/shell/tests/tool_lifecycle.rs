@@ -3049,3 +3049,295 @@ async fn guidance_preview_and_once_paths_record_first_non_empty_and_validate_own
     assert_eq!(cancel_ctx.pending_approval_guidance.take(&owner), None);
     chat3.shutdown_history().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guidance_batch_rejection_harvests_started_keeps_plain_n_empty_and_rejects_cancelled_allow_session(
+) {
+    struct GatedReplyPerm {
+        inner: AtomicPermission,
+        reply: Mutex<Option<tools::ApprovalReply<PermissionDecision>>>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        asks: AtomicUsize,
+        grants_recorded: AtomicUsize,
+    }
+
+    impl GatedReplyPerm {
+        fn new(
+            reply: tools::ApprovalReply<PermissionDecision>,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner: AtomicPermission::deny_by_default(),
+                reply: Mutex::new(Some(reply)),
+                entered,
+                release,
+                asks: AtomicUsize::new(0),
+                grants_recorded: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PermissionHandle for GatedReplyPerm {
+        async fn request(
+            &self,
+            _name: &str,
+            _summary: &str,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            PermissionDecision::Deny
+        }
+
+        async fn request_preview(
+            &self,
+            _name: &str,
+            _preview: &tools::PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            PermissionDecision::Deny
+        }
+
+        async fn request_preview_reply(
+            &self,
+            _name: &str,
+            _preview: &tools::PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> tools::ApprovalReply<PermissionDecision> {
+            self.asks.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            self.reply
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(tools::ApprovalReply::Decision(PermissionDecision::Deny))
+        }
+
+        fn set_bypass(&self, on: bool) {
+            self.inner.set_bypass(on);
+        }
+        fn bypass(&self) -> bool {
+            self.inner.bypass()
+        }
+        fn set_accept_edits(&self, on: bool) {
+            self.inner.set_accept_edits(on);
+        }
+        fn accept_edits(&self) -> bool {
+            self.inner.accept_edits()
+        }
+        fn grant(&self, grant: PermissionGrant) {
+            self.grants_recorded.fetch_add(1, Ordering::SeqCst);
+            self.inner.grant(grant);
+        }
+        fn is_granted(&self, grant: &PermissionGrant) -> bool {
+            self.inner.is_granted(grant)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let existing = cwd.join("existing.txt");
+    let target_a = cwd.join("a.txt");
+    let target_b = cwd.join("b.txt");
+    std::fs::write(&existing, "started-harvested").unwrap();
+    let owner = protocol::ExecutionOwner {
+        session_id: "sess-batch".into(),
+        executor_id: Some("sess-batch".into()),
+        turn_id: Some("turn-batch".into()),
+    };
+
+    // 1. Mixed parallel batch: 1 already-started read_file + 1 pending 'c' write_file + 1 unstarted write_file.
+    let entered1 = Arc::new(Notify::new());
+    let release1 = Arc::new(Notify::new());
+    let perm1 = GatedReplyPerm::new(
+        tools::ApprovalReply::DenyWithGuidance("use alternative file".into()),
+        Arc::clone(&entered1),
+        Arc::clone(&release1),
+    );
+    let mut policy1 = empty_policy();
+    policy1.writable_roots = vec![cwd.clone()];
+    let (mut ctx1, chat1, mut rx1) = turn_ctx(
+        cwd.clone(),
+        perm1.clone(),
+        policy1,
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    ctx1.executor_session_id = "sess-batch".into();
+    *ctx1.current_turn_id.lock().unwrap() = Some("turn-batch".into());
+    ctx1.pending_approval_guidance.begin_turn(&owner);
+
+    let cancel1 = CancellationToken::new();
+    let calls = vec![
+        tool_call(
+            "call-started",
+            "read_file",
+            &serde_json::json!({ "target_file": existing.to_string_lossy() }).to_string(),
+        ),
+        tool_call(
+            "call-c",
+            "write_file",
+            &serde_json::json!({ "path": target_a.to_string_lossy(), "content": "a" }).to_string(),
+        ),
+        tool_call(
+            "call-unstarted",
+            "write_file",
+            &serde_json::json!({ "path": target_b.to_string_lossy(), "content": "b" }).to_string(),
+        ),
+    ];
+    let ctx1_run = ctx1.clone();
+    let cancel1_run = cancel1.clone();
+    let exec = tokio::spawn(async move {
+        execute_tool_calls(calls, &ctx1_run, &cancel1_run, &ctx1_run.bridge.snapshot()).await
+    });
+
+    timeout(Duration::from_secs(2), entered1.notified())
+        .await
+        .expect("call-c must enter permission ask");
+    let mut events = Vec::new();
+    recv_until(&mut rx1, &mut events, |ev| {
+        matches!(
+            ev,
+            SessionEvent::ToolFinished {
+                call_id,
+                outcome: InvocationOutcome::Succeeded,
+                ..
+            } if call_id == "call-started"
+        )
+    })
+    .await;
+    release1.notify_one();
+
+    let batch1 = timeout(Duration::from_secs(2), exec)
+        .await
+        .expect("batch1 finished")
+        .unwrap();
+    assert!(matches!(
+        batch1,
+        ToolBatch::Stop(TurnOutcome::PermissionDenied)
+    ));
+    assert_eq!(perm1.asks.load(Ordering::SeqCst), 1);
+    assert!(!target_b.exists(), "unstarted call-b must not execute");
+    assert_eq!(
+        ctx1.pending_approval_guidance.take(&owner).as_deref(),
+        Some("use alternative file")
+    );
+    let items = chat1.items().await.unwrap();
+    assert!(
+        items.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(r)
+                if r.tool_call_id == "call-started"
+                    && r.ok == Some(true)
+                    && r.content.contains("started-harvested")
+        )),
+        "started call-started result must be harvested into chat history: {items:?}"
+    );
+    assert!(
+        items.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(r) if r.tool_call_id == "call-c" && r.ok == Some(false)
+        )),
+        "denied call-c must record failure result: {items:?}"
+    );
+    assert!(
+        items.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(r)
+                if r.tool_call_id == "call-unstarted" && r.ok == Some(false)
+        )),
+        "unstarted call-unstarted must be rejected without execution: {items:?}"
+    );
+    chat1.shutdown_history().await.unwrap();
+
+    // 2. Plain `n` (`PermissionDecision::Deny`) leaves zero guidance.
+    let entered2 = Arc::new(Notify::new());
+    let release2 = Arc::new(Notify::new());
+    release2.notify_one();
+    let perm2 = GatedReplyPerm::new(
+        tools::ApprovalReply::Decision(PermissionDecision::Deny),
+        entered2,
+        release2,
+    );
+    let mut policy2 = empty_policy();
+    policy2.writable_roots = vec![cwd.clone()];
+    let (mut ctx2, chat2, _rx2) =
+        turn_ctx(cwd.clone(), perm2, policy2, Arc::new(ToolBridge::mvp())).await;
+    ctx2.executor_session_id = "sess-batch".into();
+    *ctx2.current_turn_id.lock().unwrap() = Some("turn-batch".into());
+    ctx2.pending_approval_guidance.begin_turn(&owner);
+    let batch2 = execute_tool_calls(
+        vec![tool_call(
+            "call-plain-n",
+            "write_file",
+            &serde_json::json!({ "path": target_a.to_string_lossy(), "content": "n" }).to_string(),
+        )],
+        &ctx2,
+        &CancellationToken::new(),
+        &ctx2.bridge.snapshot(),
+    )
+    .await;
+    assert!(matches!(
+        batch2,
+        ToolBatch::Stop(TurnOutcome::PermissionDenied)
+    ));
+    assert_eq!(ctx2.pending_approval_guidance.take(&owner), None);
+    chat2.shutdown_history().await.unwrap();
+
+    // 3. Cancelled / expired `a` (`AllowSession`) must NEVER write a grant.
+    let entered3 = Arc::new(Notify::new());
+    let release3 = Arc::new(Notify::new());
+    let perm3 = GatedReplyPerm::new(
+        tools::ApprovalReply::Decision(PermissionDecision::AllowSession),
+        Arc::clone(&entered3),
+        Arc::clone(&release3),
+    );
+    let mut policy3 = empty_policy();
+    policy3.writable_roots = vec![cwd.clone()];
+    let (mut ctx3, chat3, _rx3) = turn_ctx(
+        cwd.clone(),
+        perm3.clone(),
+        policy3,
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    ctx3.executor_session_id = "sess-batch".into();
+    *ctx3.current_turn_id.lock().unwrap() = Some("turn-batch".into());
+    ctx3.pending_approval_guidance.begin_turn(&owner);
+    let cancel3 = CancellationToken::new();
+    let ctx3_run = ctx3.clone();
+    let cancel3_run = cancel3.clone();
+    let target_a_str = target_a.to_string_lossy().into_owned();
+    let target_a_move = target_a_str.clone();
+    let exec3 = tokio::spawn(async move {
+        execute_tool_calls(
+            vec![tool_call(
+                "call-stale-a",
+                "write_file",
+                &serde_json::json!({ "path": target_a_move, "content": "a" }).to_string(),
+            )],
+            &ctx3_run,
+            &cancel3_run,
+            &ctx3_run.bridge.snapshot(),
+        )
+        .await
+    });
+    timeout(Duration::from_secs(2), entered3.notified())
+        .await
+        .expect("call-stale-a must enter permission ask");
+    cancel3.cancel();
+    release3.notify_one();
+    let batch3 = timeout(Duration::from_secs(2), exec3)
+        .await
+        .expect("batch3 finished")
+        .unwrap();
+    assert!(matches!(batch3, ToolBatch::Stop(TurnOutcome::Cancelled)));
+    assert_eq!(perm3.grants_recorded.load(Ordering::SeqCst), 0);
+    assert!(!perm3.is_granted(&PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: target_a_str,
+    }));
+    chat3.shutdown_history().await.unwrap();
+}
