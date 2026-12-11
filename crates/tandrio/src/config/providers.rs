@@ -9,10 +9,10 @@ use crate::cli::Cli;
 use super::env::{env_nonempty, first_nonempty, nonempty};
 use super::models::{model_entries, parse_default_thinking_level, synthesis_model_id};
 use super::prompt_cache::merge_cache_overrides;
-use super::schema::FileConfig;
+use super::schema::{merge_origins, FileConfig};
 use super::{
-    parse_provider_models, resolve_catalog_cache, ConfigDocument, ConfigError, EnvSnapshot,
-    ModelCapabilities, ModelFileEntry,
+    parse_provider_models, resolve_catalog_cache, ConfigDocument, ConfigError, ConfigValueOrigin,
+    EnvSnapshot, ModelCapabilities, ModelFileEntry,
 };
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -171,6 +171,7 @@ pub(crate) fn load_process_catalog_with_policy(
 ) -> Result<ProviderCatalog, ConfigError> {
     let doc = ConfigDocument::parse(file_text)?;
     load_process_catalog_document(&doc, cli, env, policy, selected_provider)
+        .map_err(ConfigError::into_legacy_root)
 }
 
 /// Build the process catalog using an already parsed document.
@@ -197,18 +198,14 @@ pub(crate) fn load_process_catalog_document(
     file.provider = doc.top_level_text("provider").map(str::to_owned);
     file.model = doc.top_level_text("model").map(str::to_owned);
     let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
-    let mut catalog =
-        load_provider_catalog_with_key(doc, &implicit_model_id, env.api_key.as_deref(), policy)?;
-    apply_process_endpoint(
-        &mut catalog,
-        &file,
-        cli,
-        env,
-        has_providers,
+    let mut build = load_provider_catalog_with_key_and_failures(
+        doc,
         &implicit_model_id,
+        env.api_key.as_deref(),
         policy,
     )?;
-    let rejected = resolve_catalog_cache(&mut catalog);
+    apply_process_endpoint_with_doc(doc, &mut build, &file, cli, env, &implicit_model_id, policy)?;
+    let rejected = resolve_catalog_cache(&mut build.catalog);
     if let Some(selected) = selected_provider {
         if let Some((_, error)) = rejected
             .into_iter()
@@ -217,30 +214,52 @@ pub(crate) fn load_process_catalog_document(
             return Err(error);
         }
     }
-    if catalog.providers.is_empty() {
-        return Err(empty_catalog_error(&catalog.warnings));
+    if build.catalog.providers.is_empty() {
+        return Err(catalog_empty_error_with_origin(
+            doc,
+            &build.catalog.warnings,
+            &build.failures,
+        ));
     }
-    Ok(catalog)
+    Ok(build.catalog)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn load_provider_catalog_with_key(
     doc: &ConfigDocument,
     implicit_model_id: &str,
     implicit_env_key: Option<&str>,
     policy: CredentialPolicy,
 ) -> Result<ProviderCatalog, ConfigError> {
+    load_provider_catalog_with_key_and_failures(doc, implicit_model_id, implicit_env_key, policy)
+        .map(|build| build.catalog)
+}
+
+pub(super) struct CatalogBuild {
+    pub(super) catalog: ProviderCatalog,
+    pub(super) failures: Vec<CatalogFailure>,
+}
+
+pub(super) fn load_provider_catalog_with_key_and_failures(
+    doc: &ConfigDocument,
+    implicit_model_id: &str,
+    implicit_env_key: Option<&str>,
+    policy: CredentialPolicy,
+) -> Result<CatalogBuild, ConfigError> {
     let source = doc.source();
     let synthesize_default = source.get("providers").is_none() || has_connection_key(source);
     let projection = doc.catalog_projection()?;
+    let mut failures = Vec::new();
     let mut catalog = assemble_catalog(
         projection.file.clone(),
         synthesize_default,
         implicit_model_id,
         implicit_env_key,
         policy,
+        &mut failures,
     );
     catalog.warnings.extend_from_slice(&projection.warnings);
-    Ok(catalog)
+    Ok(CatalogBuild { catalog, failures })
 }
 
 /// A bad typed field drops that provider or model.
@@ -407,12 +426,23 @@ pub(super) fn has_connection_key(doc: &toml_edit::ImDocument<String>) -> bool {
     CONNECTION_KEYS.iter().any(|key| doc.get(key).is_some())
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct CatalogFailure {
+    pub(super) error: ConfigError,
+    pub(super) route_name: String,
+    pub(super) source_index: Option<usize>,
+    pub(super) field_key: Option<String>,
+    pub(super) sub_key: Option<String>,
+    pub(super) priority: u8,
+}
+
 fn assemble_catalog(
     file: CatalogFile,
     synthesize_default: bool,
     implicit_model_id: &str,
     implicit_env_key: Option<&str>,
     policy: CredentialPolicy,
+    failures: &mut Vec<CatalogFailure>,
 ) -> ProviderCatalog {
     let mut warnings = Vec::new();
     let default_thinking_level =
@@ -422,6 +452,7 @@ fn assemble_catalog(
     if synthesize_default {
         let parts = ProviderParts {
             route_name: "default".to_string(),
+            source_index: None,
             cache: PromptCacheOverrides {
                 prompt_cache: None,
                 ..file.cache
@@ -445,6 +476,7 @@ fn assemble_catalog(
             implicit_model_id,
             implicit_env_key,
             &mut warnings,
+            Some(failures),
             policy,
         ) {
             providers.push(provider);
@@ -452,12 +484,20 @@ fn assemble_catalog(
     }
     let mut seen = BTreeSet::new();
     for provider in file.providers {
-        if !accept_provider_id(&provider.id, &mut seen, &mut warnings) {
+        let source_index = provider.source_index;
+        if !accept_provider_id(
+            &provider.id,
+            source_index,
+            &mut seen,
+            &mut warnings,
+            failures,
+        ) {
             continue;
         }
         let route_name = provider.id;
         let parts = ProviderParts {
             route_name,
+            source_index: Some(source_index),
             cache: provider.cache,
             implicit: false,
             api: provider.api,
@@ -473,9 +513,14 @@ fn assemble_catalog(
             include_stream_options: provider.include_stream_options,
             models: provider.models,
         };
-        if let Some(built) =
-            assemble_provider(parts, implicit_model_id, None, &mut warnings, policy)
-        {
+        if let Some(built) = assemble_provider(
+            parts,
+            implicit_model_id,
+            None,
+            &mut warnings,
+            Some(failures),
+            policy,
+        ) {
             providers.push(built);
         }
     }
@@ -492,6 +537,7 @@ fn assemble_catalog(
 struct ProviderParts {
     cache: PromptCacheOverrides,
     route_name: String,
+    source_index: Option<usize>,
     implicit: bool,
     api: Option<String>,
     base_url: Option<String>,
@@ -507,21 +553,41 @@ struct ProviderParts {
     models: Vec<ModelFileEntry>,
 }
 
-fn accept_provider_id(id: &str, seen: &mut BTreeSet<String>, warnings: &mut Vec<String>) -> bool {
+fn accept_provider_id(
+    id: &str,
+    source_index: usize,
+    seen: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+    failures: &mut Vec<CatalogFailure>,
+) -> bool {
+    let record = |failures: &mut Vec<CatalogFailure>| {
+        failures.push(CatalogFailure {
+            error: ConfigError::StartupFailed("no usable model".to_string()),
+            route_name: id.to_string(),
+            source_index: Some(source_index),
+            field_key: Some("id".to_string()),
+            sub_key: None,
+            priority: 7,
+        });
+    };
     if id.is_empty() {
         warnings.push("provider id is empty".to_string());
+        record(failures);
         return false;
     }
     if id.contains('/') || id.chars().any(char::is_whitespace) {
         warnings.push(format!("invalid provider id: {id}"));
+        record(failures);
         return false;
     }
     if id == "default" {
         warnings.push("provider id default is reserved".to_string());
+        record(failures);
         return false;
     }
     if !seen.insert(id.to_string()) {
         warnings.push(format!("duplicate provider id: {id}"));
+        record(failures);
         return false;
     }
     true
@@ -532,14 +598,39 @@ fn assemble_provider(
     implicit_model_id: &str,
     implicit_env_key: Option<&str>,
     warnings: &mut Vec<String>,
+    mut failures: Option<&mut Vec<CatalogFailure>>,
     policy: CredentialPolicy,
 ) -> Option<ProviderDefinition> {
     let route_name = parts.route_name;
+    let source_index = parts.source_index;
+    let push_failure = |failures: &mut Option<&mut Vec<CatalogFailure>>,
+                        error: ConfigError,
+                        field_key: Option<&str>,
+                        sub_key: Option<&str>,
+                        priority: u8| {
+        if let Some(list) = failures.as_deref_mut() {
+            list.push(CatalogFailure {
+                error,
+                route_name: route_name.clone(),
+                source_index,
+                field_key: field_key.map(str::to_string),
+                sub_key: sub_key.map(str::to_string),
+                priority,
+            });
+        }
+    };
     let api = match parts.api.as_deref().and_then(|raw| nonempty(Some(raw))) {
         Some(raw) => match raw.parse::<ApiBackend>() {
             Ok(api) => api,
             Err(_) => {
                 warnings.push(format!("unknown api: {raw}"));
+                push_failure(
+                    &mut failures,
+                    ConfigError::BadApi(raw),
+                    Some("api"),
+                    None,
+                    0,
+                );
                 return None;
             }
         },
@@ -554,6 +645,13 @@ fn assemble_provider(
             Ok(auth) => auth,
             Err(_) => {
                 warnings.push(format!("unknown auth_scheme: {raw}"));
+                push_failure(
+                    &mut failures,
+                    ConfigError::BadAuthScheme(raw),
+                    Some("auth_scheme"),
+                    None,
+                    1,
+                );
                 return None;
             }
         },
@@ -563,13 +661,28 @@ fn assemble_provider(
         Some(url) => {
             if validate_http_url(&url).is_err() {
                 warnings.push(format!("invalid base_url: {url}"));
+                push_failure(
+                    &mut failures,
+                    ConfigError::BadBaseUrl(url),
+                    Some("base_url"),
+                    None,
+                    2,
+                );
                 return None;
             }
             url
         }
         None if parts.implicit => DEFAULT_BASE_URL.to_string(),
         None => {
-            warnings.push(format!("missing base_url for provider {route_name}"));
+            let msg = format!("missing base_url for provider {route_name}");
+            warnings.push(msg.clone());
+            push_failure(
+                &mut failures,
+                ConfigError::StartupFailed(msg),
+                None,
+                None,
+                6,
+            );
             return None;
         }
     };
@@ -577,6 +690,13 @@ fn assemble_provider(
         Some(url) => {
             if validate_http_url(&url).is_err() {
                 warnings.push(format!("invalid models_url: {url}"));
+                push_failure(
+                    &mut failures,
+                    ConfigError::BadModelsUrl(url),
+                    Some("models_url"),
+                    None,
+                    3,
+                );
                 return None;
             }
             Some(url)
@@ -594,18 +714,37 @@ fn assemble_provider(
     );
     if policy.requires_credentials() && auth != AuthScheme::None && api_key.is_none() {
         warnings.push(format!("missing api key for provider {route_name}"));
+        push_failure(
+            &mut failures,
+            ConfigError::MissingApiKey,
+            parts
+                .auth_scheme
+                .as_deref()
+                .and_then(|raw| nonempty(Some(raw)))
+                .map(|_| "auth_scheme"),
+            None,
+            5,
+        );
         return None;
     }
-    let headers = match headers_from_map(&parts.headers) {
+    let headers = match validate_headers_with_key(&parts.headers) {
         Ok(headers) => headers,
-        Err(ConfigError::BadHeader(detail)) => {
+        Err((bad_key, ConfigError::BadHeader(detail))) => {
             warnings.push(format!(
                 "invalid header for provider {route_name}: {detail}"
             ));
+            push_failure(
+                &mut failures,
+                ConfigError::BadHeader(detail),
+                Some("headers"),
+                Some(&bad_key),
+                4,
+            );
             return None;
         }
-        Err(err) => {
+        Err((_, err)) => {
             warnings.push(err.to_string());
+            push_failure(&mut failures, err, Some("headers"), None, 4);
             return None;
         }
     };
@@ -620,7 +759,15 @@ fn assemble_provider(
         warnings,
     );
     if models.is_empty() {
-        warnings.push(format!("provider {route_name} has no valid models"));
+        let msg = format!("provider {route_name} has no valid models");
+        warnings.push(msg.clone());
+        push_failure(
+            &mut failures,
+            ConfigError::StartupFailed(msg),
+            Some("models"),
+            None,
+            6,
+        );
         return None;
     }
     Some(ProviderDefinition {
@@ -725,6 +872,89 @@ fn warning_suffix(warnings: &[String], prefix: &str) -> Option<String> {
         .find_map(|warning| warning.strip_prefix(prefix).map(str::to_string))
 }
 
+pub(super) fn provider_location_origin(
+    doc: &ConfigDocument,
+    route_name: &str,
+    source_index: Option<usize>,
+    sub_path: &[&str],
+) -> Option<ConfigValueOrigin> {
+    if route_name == "default" {
+        if sub_path.is_empty() {
+            return None;
+        }
+        if sub_path.len() > 1 {
+            return doc.first_file_origin(&[sub_path, &[sub_path[0]]]);
+        }
+        return doc.file_origin(sub_path);
+    }
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(idx) = source_index {
+        keys.push(idx.to_string());
+    }
+    if !route_name.is_empty() && !keys.iter().any(|k| k == route_name) {
+        keys.push(route_name.to_string());
+    }
+    for key in &keys {
+        let mut path = vec!["providers", key.as_str()];
+        path.extend_from_slice(sub_path);
+        if let Some(origin) = doc.file_origin(&path) {
+            return Some(origin);
+        }
+    }
+    if sub_path.len() > 1 {
+        for key in &keys {
+            if let Some(origin) = doc.file_origin(&["providers", key.as_str(), sub_path[0]]) {
+                return Some(origin);
+            }
+        }
+    }
+    for key in &keys {
+        if let Some(origin) = doc.file_origin(&["providers", key.as_str()]) {
+            return Some(origin);
+        }
+    }
+    doc.file_origin(&["providers"])
+}
+
+fn origin_for_catalog_failure(
+    doc: &ConfigDocument,
+    failure: &CatalogFailure,
+) -> Option<ConfigValueOrigin> {
+    if failure.route_name == "default" {
+        if matches!(failure.error, ConfigError::MissingApiKey) {
+            return doc.file_origin(&["auth_scheme"]).map(|file_origin| {
+                ConfigValueOrigin::Merged(vec![
+                    file_origin,
+                    ConfigValueOrigin::Env("TANDRIO_API_KEY"),
+                ])
+            });
+        }
+        return match (failure.field_key.as_deref(), failure.sub_key.as_deref()) {
+            (Some(field), Some(sub)) => doc.first_file_origin(&[&[field, sub], &[field]]),
+            (Some(field), None) => doc.file_origin(&[field]),
+            (None, _) => None,
+        };
+    }
+    let sub: Vec<&str> = match (failure.field_key.as_deref(), failure.sub_key.as_deref()) {
+        (Some(field), Some(sub)) => vec![field, sub],
+        (Some(field), None) => vec![field],
+        (None, _) => Vec::new(),
+    };
+    provider_location_origin(doc, &failure.route_name, failure.source_index, &sub)
+}
+
+pub(super) fn catalog_empty_error_with_origin(
+    doc: &ConfigDocument,
+    warnings: &[String],
+    failures: &[CatalogFailure],
+) -> ConfigError {
+    if let Some(best) = failures.iter().min_by_key(|f| f.priority) {
+        let origin = origin_for_catalog_failure(doc, best);
+        return best.error.clone().with_optional_origin(origin);
+    }
+    empty_catalog_error(warnings).with_optional_origin(doc.file_origin(&["providers"]))
+}
+
 pub(super) fn empty_catalog_error(warnings: &[String]) -> ConfigError {
     if let Some(api) = warning_suffix(warnings, "unknown api: ") {
         return ConfigError::BadApi(api);
@@ -782,18 +1012,19 @@ fn file_config_from_catalog(file: &CatalogFile) -> FileConfig {
     }
 }
 
-pub(super) fn apply_process_endpoint(
-    catalog: &mut ProviderCatalog,
+pub(super) fn apply_process_endpoint_with_doc(
+    doc: &ConfigDocument,
+    build: &mut CatalogBuild,
     file: &FileConfig,
     cli: &Cli,
     env: &EnvSnapshot,
-    has_providers: bool,
     implicit_model_id: &str,
     policy: CredentialPolicy,
 ) -> Result<bool, ConfigError> {
-    if has_providers {
+    if doc.source().get("providers").is_some() {
         return apply_provider_endpoint_overrides(
-            catalog,
+            &mut build.catalog,
+            &mut build.failures,
             file,
             cli,
             env,
@@ -801,37 +1032,55 @@ pub(super) fn apply_process_endpoint(
             policy,
         );
     }
-    let legacy = resolve_legacy_endpoint(cli, env, file, policy)?;
-    let has_default = catalog
+    let legacy = resolve_legacy_endpoint(doc, cli, env, file, policy)?;
+    let has_default = build
+        .catalog
         .providers
         .iter()
         .any(|provider| provider.route_name == "default");
     if !has_default {
-        rebuild_legacy_default(catalog, file, &legacy, implicit_model_id, policy)?;
+        rebuild_legacy_default(
+            doc,
+            &mut build.catalog,
+            file,
+            &legacy,
+            implicit_model_id,
+            policy,
+        )?;
     }
-    align_legacy_default(catalog, &legacy)?;
+    align_legacy_default(doc, &mut build.catalog, &build.failures, &legacy)?;
     Ok(false)
 }
 
 fn resolve_legacy_endpoint(
+    doc: &ConfigDocument,
     cli: &Cli,
     env: &EnvSnapshot,
     file: &FileConfig,
     policy: CredentialPolicy,
 ) -> Result<LegacyEndpoint, ConfigError> {
+    let cli_api = nonempty(cli.api.as_deref());
     let api_raw = first_nonempty([cli.api.as_deref(), file.api.as_deref()]);
     let api = match api_raw {
-        Some(raw) => raw
-            .parse()
-            .map_err(|_| ConfigError::BadApi(raw.to_string()))?,
+        Some(raw) => raw.parse().map_err(|_| {
+            let origin = if cli_api.is_some() {
+                Some(ConfigValueOrigin::Cli("--api"))
+            } else {
+                doc.file_origin(&["api"])
+            };
+            ConfigError::BadApi(raw).with_optional_origin(origin)
+        })?,
         None => ApiBackend::ChatCompletions,
     };
     let auth = match file.auth_scheme.as_deref() {
-        Some(raw) => raw
-            .parse()
-            .map_err(|_| ConfigError::BadAuthScheme(raw.to_string()))?,
+        Some(raw) => raw.parse().map_err(|_| {
+            ConfigError::BadAuthScheme(raw.to_string())
+                .with_optional_origin(doc.file_origin(&["auth_scheme"]))
+        })?,
         None => default_auth_scheme(api),
     };
+    let cli_base = nonempty(cli.base_url.as_deref());
+    let env_base = nonempty(env.base_url.as_deref());
     let base_url = first_nonempty([
         cli.base_url.as_deref(),
         env.base_url.as_deref(),
@@ -839,20 +1088,36 @@ fn resolve_legacy_endpoint(
     ])
     .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
     if validate_http_url(&base_url).is_err() {
-        return Err(ConfigError::BadBaseUrl(base_url));
+        let origin = if cli_base.is_some() {
+            Some(ConfigValueOrigin::Cli("--base-url"))
+        } else if env_base.is_some() {
+            Some(ConfigValueOrigin::Env("TANDRIO_BASE_URL"))
+        } else {
+            doc.file_origin(&["base_url"])
+        };
+        return Err(ConfigError::BadBaseUrl(base_url).with_optional_origin(origin));
     }
     let api_key = first_nonempty([env.api_key.as_deref(), file.api_key.as_deref()]);
     if policy.requires_credentials() && auth != AuthScheme::None && api_key.is_none() {
-        return Err(ConfigError::MissingApiKey);
+        let origin = doc.file_origin(&["auth_scheme"]).and_then(|file_origin| {
+            merge_origins([
+                Some(file_origin),
+                Some(ConfigValueOrigin::Env("TANDRIO_API_KEY")),
+            ])
+        });
+        return Err(ConfigError::MissingApiKey.with_optional_origin(origin));
     }
-    let _headers = headers_from_map(&file.headers)?;
+    let _headers = validate_headers_with_key(&file.headers).map_err(|(bad_key, err)| {
+        err.with_optional_origin(doc.first_file_origin(&[&["headers", &bad_key], &["headers"]]))
+    })?;
     if let Some(models_url) = file
         .models_url
         .as_deref()
         .and_then(|url| nonempty(Some(url)))
     {
         if validate_http_url(&models_url).is_err() {
-            return Err(ConfigError::BadModelsUrl(models_url));
+            return Err(ConfigError::BadModelsUrl(models_url)
+                .with_optional_origin(doc.file_origin(&["models_url"])));
         }
     }
     Ok(LegacyEndpoint {
@@ -864,7 +1129,9 @@ fn resolve_legacy_endpoint(
 }
 
 fn align_legacy_default(
+    doc: &ConfigDocument,
     catalog: &mut ProviderCatalog,
+    failures: &[CatalogFailure],
     legacy: &LegacyEndpoint,
 ) -> Result<(), ConfigError> {
     let Some(index) = catalog
@@ -872,7 +1139,11 @@ fn align_legacy_default(
         .iter()
         .position(|provider| provider.route_name == "default")
     else {
-        return Err(empty_catalog_error(&catalog.warnings));
+        return Err(catalog_empty_error_with_origin(
+            doc,
+            &catalog.warnings,
+            failures,
+        ));
     };
     let provider = &mut catalog.providers[index];
     // Catalog keys prefer an inline file key. Without [[providers]], env still wins.
@@ -886,6 +1157,7 @@ fn align_legacy_default(
 /// Rebuild implicit `default` with the endpoint that won. A losing file `api` or
 /// `base_url` may already have dropped it and left a warning.
 fn rebuild_legacy_default(
+    doc: &ConfigDocument,
     catalog: &mut ProviderCatalog,
     file: &FileConfig,
     legacy: &LegacyEndpoint,
@@ -894,6 +1166,7 @@ fn rebuild_legacy_default(
 ) -> Result<(), ConfigError> {
     let parts = ProviderParts {
         route_name: "default".to_string(),
+        source_index: None,
         cache: PromptCacheOverrides {
             prompt_cache: None,
             ..file.cache.clone()
@@ -913,11 +1186,13 @@ fn rebuild_legacy_default(
         models: file.models.clone(),
     };
     let mut rebuild_warnings = Vec::new();
+    let mut rebuild_failures = Vec::new();
     let built = assemble_provider(
         parts,
         implicit_model_id,
         legacy.api_key.as_deref(),
         &mut rebuild_warnings,
+        Some(&mut rebuild_failures),
         policy,
     );
     for warning in rebuild_warnings.iter() {
@@ -929,11 +1204,16 @@ fn rebuild_legacy_default(
         catalog.providers.insert(0, provider);
         return Ok(());
     }
-    Err(empty_catalog_error(&rebuild_warnings))
+    Err(catalog_empty_error_with_origin(
+        doc,
+        &rebuild_warnings,
+        &rebuild_failures,
+    ))
 }
 
 fn apply_provider_endpoint_overrides(
     catalog: &mut ProviderCatalog,
+    failures: &mut Vec<CatalogFailure>,
     file: &FileConfig,
     cli: &Cli,
     env: &EnvSnapshot,
@@ -942,17 +1222,23 @@ fn apply_provider_endpoint_overrides(
 ) -> Result<bool, ConfigError> {
     let api_override = match nonempty(cli.api.as_deref()) {
         Some(raw) => {
-            let api = raw
-                .parse::<ApiBackend>()
-                .map_err(|_| ConfigError::BadApi(raw))?;
+            let api = raw.parse::<ApiBackend>().map_err(|_| {
+                ConfigError::BadApi(raw).with_origin(ConfigValueOrigin::Cli("--api"))
+            })?;
             Some(api)
         }
         None => None,
     };
+    let cli_base = nonempty(cli.base_url.as_deref());
     let base_override = first_nonempty([cli.base_url.as_deref(), env.base_url.as_deref()]);
     if let Some(url) = base_override.as_deref() {
         if validate_http_url(url).is_err() {
-            return Err(ConfigError::BadBaseUrl(url.to_string()));
+            let origin = if cli_base.is_some() {
+                ConfigValueOrigin::Cli("--base-url")
+            } else {
+                ConfigValueOrigin::Env("TANDRIO_BASE_URL")
+            };
+            return Err(ConfigError::BadBaseUrl(url.to_string()).with_origin(origin));
         }
     }
     let wants_endpoint = api_override.is_some() || base_override.is_some();
@@ -986,6 +1272,18 @@ fn apply_provider_endpoint_overrides(
             catalog
                 .warnings
                 .push("missing api key for provider default".to_string());
+            failures.push(CatalogFailure {
+                error: ConfigError::MissingApiKey,
+                route_name: "default".to_string(),
+                source_index: None,
+                field_key: file
+                    .auth_scheme
+                    .as_deref()
+                    .and_then(|raw| nonempty(Some(raw)))
+                    .map(|_| "auth_scheme".to_string()),
+                sub_key: None,
+                priority: 5,
+            });
             return Ok(false);
         }
         return Ok(wants_endpoint);
@@ -999,6 +1297,7 @@ fn apply_provider_endpoint_overrides(
     };
     let parts = ProviderParts {
         route_name: "default".to_string(),
+        source_index: None,
         cache: PromptCacheOverrides {
             prompt_cache: None,
             ..file.cache.clone()
@@ -1024,6 +1323,7 @@ fn apply_provider_endpoint_overrides(
         implicit_model_id,
         env_key.as_deref(),
         &mut warnings,
+        Some(failures),
         policy,
     );
     catalog.warnings = warnings;
@@ -1034,17 +1334,24 @@ fn apply_provider_endpoint_overrides(
     Ok(false)
 }
 
+pub(super) fn validate_headers_with_key(
+    map: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, (String, ConfigError)> {
+    let mut headers = Vec::with_capacity(map.len());
+    for (name, value) in map {
+        validate_header(name, "")
+            .map_err(|detail| (name.clone(), ConfigError::BadHeader(detail)))?;
+        upsert_header(&mut headers, name.clone(), value.clone());
+    }
+    Ok(headers)
+}
+
 /// Validate header names by `BTreeMap` key order, keeping the last case-insensitive
 /// entry and its raw string value without expanding environment variables or commands.
 pub(crate) fn headers_from_map(
     map: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, String)>, ConfigError> {
-    let mut headers = Vec::with_capacity(map.len());
-    for (name, value) in map {
-        validate_header(name, "").map_err(ConfigError::BadHeader)?;
-        upsert_header(&mut headers, name.clone(), value.clone());
-    }
-    Ok(headers)
+    validate_headers_with_key(map).map_err(|(_, err)| err)
 }
 
 /// Merge provider-level and model-level raw headers; `overlay` overrides

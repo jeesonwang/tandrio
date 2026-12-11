@@ -6,7 +6,7 @@ use tools::{
     PermissionRule, SessionPolicy,
 };
 
-use super::{AppConfig, ConfigError};
+use super::{AppConfig, ConfigError, ConfigValueOrigin};
 
 #[derive(Default, Deserialize)]
 pub(super) struct PermissionFileConfig {
@@ -59,8 +59,10 @@ pub(crate) fn session_policy_for_workspace(
         rules.extend(default_sensitive_rules());
     }
     rules.extend(cfg.permission_rules.clone());
-    let policy = PermissionPolicy::compile(&rules)
-        .map_err(|e| ConfigError::BadPermissionRule(e.to_string()))?;
+    let policy = PermissionPolicy::compile(&rules).map_err(|e| {
+        ConfigError::BadPermissionRule(e.to_string())
+            .with_optional_origin(cfg.permission_rules_origin.clone())
+    })?;
     let policy = if remote {
         policy.with_remote_paths()
     } else {
@@ -79,7 +81,11 @@ pub(crate) fn session_policy_for_workspace(
             })
             .collect()
     } else {
-        resolve_writable_roots(cwd, &cfg.writable_roots)?
+        resolve_writable_roots_with_origin(
+            cwd,
+            &cfg.writable_roots,
+            cfg.writable_roots_origin.as_ref(),
+        )?
     };
     let bash_enforcement = if cfg.bash_requires_sandbox {
         BashEnforcement::RequireSandbox
@@ -99,6 +105,14 @@ pub(crate) fn resolve_writable_roots(
     cwd: &Path,
     roots: &[PathBuf],
 ) -> Result<Vec<PathBuf>, ConfigError> {
+    resolve_writable_roots_with_origin(cwd, roots, None)
+}
+
+fn resolve_writable_roots_with_origin(
+    cwd: &Path,
+    roots: &[PathBuf],
+    origin: Option<&ConfigValueOrigin>,
+) -> Result<Vec<PathBuf>, ConfigError> {
     let cwd = canonicalize_nearest_existing(cwd)
         .map_err(|err| ConfigError::BadWritableRoot(format!("cwd {}: {err}", cwd.display())))?;
     roots
@@ -109,8 +123,10 @@ pub(crate) fn resolve_writable_roots(
             } else {
                 cwd.join(root)
             };
-            canonicalize_nearest_existing(&resolved)
-                .map_err(|err| ConfigError::BadWritableRoot(format!("{}: {err}", root.display())))
+            canonicalize_nearest_existing(&resolved).map_err(|err| {
+                ConfigError::BadWritableRoot(format!("{}: {err}", root.display()))
+                    .with_optional_origin(origin.cloned())
+            })
         })
         .collect()
 }

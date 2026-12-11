@@ -4272,3 +4272,192 @@ fn startup_diagnostic_works_with_and_without_tracing_subscriber() {
     assert!(!clean.contains("2 |"), "{clean}");
     assert!(clean.contains("expected `\"`"), "{clean}");
 }
+
+#[test]
+fn post_merge_validation_locates_toml_field_env_cli_and_combined_origins() {
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_tandrio");
+
+    // 1. File `base_url` on line 4 -> `{path}:4:{col}:` and redacts URL credentials in stderr.
+    let home1 = tempfile::tempdir().unwrap();
+    let path1 = config_path(home1.path());
+    std::fs::create_dir_all(path1.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path1,
+        concat!(
+            "# line 1\n",
+            "api_key = \"sk-valid\"\n",
+            "model = \"gpt-5\"\n",
+            "base_url = \"ftp://alice:cli-url-sentinel-111@bad.example/v1\"\n",
+        ),
+    )
+    .unwrap();
+    let out1 = Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home1.path())
+        .args(["-p", "hi"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio");
+    assert_eq!(out1.status.code(), Some(2));
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        stderr1.starts_with(&format!("{}:4:1: ", path1.display())),
+        "{stderr1}"
+    );
+    assert!(!stderr1.contains("cli-url-sentinel-111"), "{stderr1}");
+
+    // 2. `TANDRIO_BASE_URL` overrides file `base_url` -> `env TANDRIO_BASE_URL`.
+    let home2 = tempfile::tempdir().unwrap();
+    let path2 = config_path(home2.path());
+    std::fs::create_dir_all(path2.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path2,
+        "api_key = \"sk-valid\"\nbase_url = \"https://good.example/v1\"\n",
+    )
+    .unwrap();
+    let out2 = Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home2.path())
+        .env(
+            "TANDRIO_BASE_URL",
+            "ftp://bob:env-sentinel-222@bad.example/v1",
+        )
+        .args(["-p", "hi"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio");
+    assert_eq!(out2.status.code(), Some(2));
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(stderr2.starts_with("env TANDRIO_BASE_URL: "), "{stderr2}");
+    assert!(!stderr2.contains(&path2.display().to_string()), "{stderr2}");
+    assert!(!stderr2.contains("env-sentinel-222"), "{stderr2}");
+
+    // 3. `--api bogus` -> `cli --api`.
+    let out3 = Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home2.path())
+        .args(["-p", "hi", "--api", "bogus"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio");
+    assert_eq!(out3.status.code(), Some(2));
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(stderr3.starts_with("cli --api: "), "{stderr3}");
+
+    // 4. Valid TOML `providers` + `--model nonexistent/foo` -> merged citing `cli --model` and `{path}:{line}:{col}`.
+    let home4 = tempfile::tempdir().unwrap();
+    let path4 = config_path(home4.path());
+    std::fs::create_dir_all(path4.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path4,
+        concat!(
+            "# line 1\n",
+            "[[providers]]\n",
+            "id = \"openai\"\n",
+            "base_url = \"https://openai.example/v1\"\n",
+            "api_key = \"k\"\n",
+            "\n",
+            "[[providers.models]]\n",
+            "id = \"gpt-5\"\n",
+        ),
+    )
+    .unwrap();
+    let out4 = Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home4.path())
+        .args(["-p", "hi", "--model", "nonexistent/foo"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio");
+    assert_eq!(out4.status.code(), Some(2));
+    let stderr4 = String::from_utf8_lossy(&out4.stderr);
+    assert!(stderr4.contains("cli --model"), "{stderr4}");
+    assert!(
+        stderr4.contains(&format!("{}:2:", path4.display())),
+        "{stderr4}"
+    );
+
+    // 5. Invalid `[acp]` field in ACP startup -> `{path}:{line}:{col}`.
+    let acp_home = tempfile::tempdir().unwrap();
+    let acp_path = config_path(acp_home.path());
+    std::fs::create_dir_all(acp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &acp_path,
+        concat!(
+            "auth_scheme = \"none\"\n",
+            "\n",
+            "[acp.limits]\n",
+            "frame_bytes = 0\n",
+        ),
+    )
+    .unwrap();
+    let out5 = Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", acp_home.path())
+        .args(["--acp", "--acp-state-dir"])
+        .arg(acp_home.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio acp");
+    assert_eq!(out5.status.code(), Some(2));
+    let stderr5 = String::from_utf8_lossy(&out5.stderr);
+    assert!(
+        stderr5.starts_with(&format!("{}:4:1: ", acp_path.display())),
+        "{stderr5}"
+    );
+
+    // 6. Error values containing credential sentinels (bad header, bad models_url, URL user:pass) are redacted,
+    //    and file-configured `auth_scheme = "bearer"` without TANDRIO_API_KEY reports merged origin.
+    let home6 = tempfile::tempdir().unwrap();
+    let path6 = config_path(home6.path());
+    std::fs::create_dir_all(path6.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path6,
+        concat!(
+            "api_key = \"k\"\n",
+            "[headers]\n",
+            "\"bad name sk-hdr-sentinel-666\" = \"Bearer sk-hdr-val-777\"\n",
+        ),
+    )
+    .unwrap();
+    let out6 = Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home6.path())
+        .args(["-p", "hi"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio bad header");
+    assert_eq!(out6.status.code(), Some(2));
+    let stderr6 = String::from_utf8_lossy(&out6.stderr);
+    assert!(
+        stderr6.starts_with(&format!("{}:3:", path6.display())),
+        "{stderr6}"
+    );
+    assert!(!stderr6.contains("sk-hdr-sentinel-666"), "{stderr6}");
+    assert!(!stderr6.contains("sk-hdr-val-777"), "{stderr6}");
+
+    std::fs::write(&path6, "model = \"gpt-5\"\nauth_scheme = \"bearer\"\n").unwrap();
+    let out7 = Command::new(bin)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home6.path())
+        .args(["-p", "hi"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio missing key");
+    assert_eq!(out7.status.code(), Some(2));
+    let stderr7 = String::from_utf8_lossy(&out7.stderr);
+    assert!(
+        stderr7.contains(&format!("{}:2:1", path6.display())),
+        "{stderr7}"
+    );
+    assert!(stderr7.contains("env TANDRIO_API_KEY"), "{stderr7}");
+}

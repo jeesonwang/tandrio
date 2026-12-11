@@ -446,7 +446,7 @@ impl SelectedSource {
 }
 
 fn config_error(error: ConfigError) -> AuthError {
-    match error {
+    match error.root() {
         ConfigError::MissingApiKey => AuthError::AuthRequired,
         _ => AuthError::InvalidConfiguration,
     }

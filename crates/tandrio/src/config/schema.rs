@@ -64,6 +64,8 @@ pub struct AppConfig {
     pub tools: tools::ToolsConfig,
     pub small_model: Option<shell::RouteSnapshot>,
     pub(crate) subagent_origins: SubagentOrigins,
+    pub(crate) permission_rules_origin: Option<ConfigValueOrigin>,
+    pub(crate) writable_roots_origin: Option<ConfigValueOrigin>,
 }
 
 impl PartialEq for AppConfig {
@@ -115,6 +117,8 @@ impl PartialEq for AppConfig {
             && self.tools == other.tools
             && route_snapshots_eq(self.small_model.as_ref(), other.small_model.as_ref())
             && self.subagent_origins == other.subagent_origins
+            && self.permission_rules_origin == other.permission_rules_origin
+            && self.writable_roots_origin == other.writable_roots_origin
     }
 }
 
@@ -291,6 +295,47 @@ pub struct StartupConfigDiagnostic {
     pub message: String,
 }
 
+fn format_origin_part(origin: &ConfigValueOrigin) -> String {
+    match origin {
+        ConfigValueOrigin::File(loc) => loc.to_string(),
+        ConfigValueOrigin::Env(name) => format!("env {name}"),
+        ConfigValueOrigin::Cli(flag) => format!("cli {flag}"),
+        ConfigValueOrigin::Merged(origins) => origins
+            .iter()
+            .map(format_origin_part)
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+pub(crate) fn merge_origins(
+    origins: impl IntoIterator<Item = Option<ConfigValueOrigin>>,
+) -> Option<ConfigValueOrigin> {
+    let mut flat = Vec::new();
+    fn push_unique(target: &mut Vec<ConfigValueOrigin>, origin: ConfigValueOrigin) {
+        match origin {
+            ConfigValueOrigin::Merged(nested) => {
+                for item in nested {
+                    push_unique(target, item);
+                }
+            }
+            other => {
+                if !target.contains(&other) {
+                    target.push(other);
+                }
+            }
+        }
+    }
+    for item in origins.into_iter().flatten() {
+        push_unique(&mut flat, item);
+    }
+    match flat.len() {
+        0 => None,
+        1 => flat.into_iter().next(),
+        _ => Some(ConfigValueOrigin::Merged(flat)),
+    }
+}
+
 impl StartupConfigDiagnostic {
     pub fn format_single_line(&self) -> String {
         let msg = collapse_single_line(&self.message);
@@ -306,7 +351,7 @@ impl StartupConfigDiagnostic {
                 } else {
                     let joined = origins
                         .iter()
-                        .map(ToString::to_string)
+                        .map(format_origin_part)
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("merged ({joined}): {msg}")
@@ -329,15 +374,15 @@ fn format_invalid_toml_detail(message: &str) -> String {
 pub enum ConfigError {
     #[error("missing API key")]
     MissingApiKey,
-    #[error("invalid base_url: {0}")]
+    #[error("invalid base_url: {}", sanitize_config_diagnostic(.0))]
     BadBaseUrl(String),
-    #[error("invalid models_url: {0}")]
+    #[error("invalid models_url: {}", sanitize_config_diagnostic(.0))]
     BadModelsUrl(String),
     #[error("unknown api: {0}")]
     BadApi(String),
     #[error("unknown auth_scheme: {0}")]
     BadAuthScheme(String),
-    #[error("invalid header: {0}")]
+    #[error("invalid header: {}", sanitize_config_diagnostic(.0))]
     BadHeader(String),
     #[error("invalid permission rule: {0}")]
     BadPermissionRule(String),
@@ -357,7 +402,7 @@ pub enum ConfigError {
     AmbiguousModel { token: String, choices: String },
     #[error("{0}")]
     StartupFailed(String),
-    #[error("invalid ACP configuration: {0}")]
+    #[error("invalid ACP configuration: {}", sanitize_config_diagnostic(.0))]
     BadAcp(String),
     #[error("{origin}: {error}")]
     Located {
@@ -374,6 +419,13 @@ impl ConfigError {
                 error: Box::new(other),
                 origin,
             },
+        }
+    }
+
+    pub(crate) fn with_optional_origin(self, origin: Option<ConfigValueOrigin>) -> Self {
+        match origin {
+            Some(origin) => self.with_origin(origin),
+            None => self,
         }
     }
 
@@ -529,22 +581,29 @@ struct ToolsFileConfig {
 }
 
 pub(super) fn parse_tools_config(
+    doc: &super::ConfigDocument,
     raw: Option<toml::Value>,
 ) -> Result<tools::ToolsConfig, ConfigError> {
     let raw = match raw {
         None => ToolsFileConfig::default(),
-        Some(value) => ToolsFileConfig::deserialize(value)
-            .map_err(|err| ConfigError::BadToolsConfig(err.to_string()))?,
+        Some(value) => ToolsFileConfig::deserialize(value).map_err(|err| {
+            ConfigError::BadToolsConfig(err.to_string())
+                .with_optional_origin(locate_tools_deserialize_origin(doc))
+        })?,
     };
     let mode = match raw.mode.as_deref() {
-        Some(value) => tools::ToolsLoadMode::parse(value).map_err(ConfigError::BadToolsConfig)?,
+        Some(value) => tools::ToolsLoadMode::parse(value).map_err(|msg| {
+            ConfigError::BadToolsConfig(msg)
+                .with_optional_origin(doc.first_file_origin(&[&["tools", "mode"], &["tools"]]))
+        })?,
         None => tools::ToolsLoadMode::Auto,
     };
     if let Some(eager) = &raw.eager {
         if eager.iter().any(|tool| tool.trim().is_empty()) {
             return Err(ConfigError::BadToolsConfig(
                 "tools.eager contains an empty tool name".into(),
-            ));
+            )
+            .with_optional_origin(doc.first_file_origin(&[&["tools", "eager"], &["tools"]])));
         }
     }
     let mut config = tools::ToolsConfig::default().with_mode(mode);
@@ -552,6 +611,41 @@ pub(super) fn parse_tools_config(
         config = config.with_eager(eager);
     }
     Ok(config.normalized())
+}
+
+fn locate_tools_deserialize_origin(doc: &super::ConfigDocument) -> Option<ConfigValueOrigin> {
+    if let Some(table) = doc
+        .source()
+        .get("tools")
+        .and_then(toml_edit::Item::as_table_like)
+    {
+        if let Some((unknown_key, _)) = table
+            .iter()
+            .find(|(key, _)| !matches!(*key, "mode" | "eager"))
+        {
+            if let Some(origin) = doc.file_origin(&["tools", unknown_key]) {
+                return Some(origin);
+            }
+        }
+        if let Some(mode_item) = table.get("mode") {
+            if !mode_item.is_str() {
+                if let Some(origin) = doc.file_origin(&["tools", "mode"]) {
+                    return Some(origin);
+                }
+            }
+        }
+        if let Some(eager_item) = table.get("eager") {
+            let valid = eager_item
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(toml_edit::Value::is_str));
+            if !valid {
+                if let Some(origin) = doc.file_origin(&["tools", "eager"]) {
+                    return Some(origin);
+                }
+            }
+        }
+    }
+    doc.file_origin(&["tools"])
 }
 
 const REDACTED: &str = "<redacted>";

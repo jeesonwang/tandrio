@@ -73,7 +73,6 @@ impl ConfigDocument {
         &self.source
     }
 
-    #[allow(dead_code)] // Consumed by Task 2b post-merge origin tracing.
     pub(crate) fn source_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
     }
@@ -91,13 +90,20 @@ impl ConfigDocument {
         })
     }
 
-    #[allow(dead_code)] // Consumed by Task 2b post-merge origin tracing.
     pub(crate) fn field_location(&self, key_path: &[&str]) -> Option<ConfigLocation> {
         if self.source_path.is_none() || key_path.is_empty() {
             return None;
         }
         let span = field_spans::find_table_path_span(self.source.as_table(), key_path)?;
         self.location_for_span(span)
+    }
+
+    pub(crate) fn file_origin(&self, key_path: &[&str]) -> Option<ConfigValueOrigin> {
+        self.field_location(key_path).map(ConfigValueOrigin::File)
+    }
+
+    pub(crate) fn first_file_origin(&self, candidates: &[&[&str]]) -> Option<ConfigValueOrigin> {
+        candidates.iter().find_map(|path| self.file_origin(path))
     }
 
     pub(crate) fn decode<T: DeserializeOwned>(&self) -> Result<T, ConfigError> {
@@ -185,7 +191,6 @@ fn line_col_from_starts(raw: &str, line_starts: &[usize], byte_offset: usize) ->
     (line_idx + 1, col)
 }
 
-#[allow(dead_code)] // Helper tree for ConfigDocument::field_location (Task 2b).
 mod field_spans {
     use super::*;
 

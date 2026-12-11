@@ -47,7 +47,8 @@ pub(crate) use models::{
 };
 pub(crate) use policy::{resolve_writable_roots, session_policy_for_workspace};
 pub(crate) use prompt_cache::{
-    resolve_catalog_cache, resolve_prompt_cache, route_cache_diagnostic,
+    resolve_catalog_cache, resolve_catalog_cache_detailed, resolve_prompt_cache,
+    resolve_prompt_cache_detailed, route_cache_diagnostic, PromptCacheFailureKind,
 };
 pub(crate) use providers::{
     available_provider_count, catalog_is_implicit_only, headers_from_map,
@@ -63,12 +64,12 @@ use env::nonempty;
 use mcp_servers::parse_mcp_servers;
 use models::{resolve_startup, startup_thinking_level, startup_windows, synthesis_model_id};
 use providers::{
-    apply_process_endpoint, configured_provider_ids, empty_catalog_error, has_connection_key,
-    load_provider_catalog_with_key,
+    apply_process_endpoint_with_doc, catalog_empty_error_with_origin, configured_provider_ids,
+    has_connection_key, load_provider_catalog_with_key_and_failures, provider_location_origin,
 };
 use schema::{
-    parse_file, parse_follow_up_behavior, parse_run_edit_cards, parse_show_timestamps, parse_theme,
-    parse_tools_config,
+    merge_origins, parse_file, parse_follow_up_behavior, parse_run_edit_cards,
+    parse_show_timestamps, parse_theme, parse_tools_config,
 };
 use small_model::{resolve_small_model, sanitize_small_model_warning_ident};
 use subagents::{ephemeral_origins, parse_subagents_config};
@@ -88,11 +89,11 @@ pub fn load_startup_config(
 ) -> Result<AppConfig, ConfigError> {
     let Some(home) = home else {
         let doc = ConfigDocument::parse(None)?;
-        return load_with_source(cli, env, &doc, None, None);
+        return load_with_source(cli, env, &doc, None);
     };
     let path = config_path(home);
-    let (doc, source_path) = read_startup_document(&path, |path| std::fs::read_to_string(path))?;
-    load_with_source(cli, env, &doc, path.parent(), source_path)
+    let doc = read_startup_document(&path, |path| std::fs::read_to_string(path))?;
+    load_with_source(cli, env, &doc, path.parent())
 }
 
 /// Load application and ACP settings from a single read of the startup file.
@@ -112,8 +113,8 @@ fn load_startup_config_with_acp_using(
 ) -> Result<(AppConfig, AcpConfig), ConfigError> {
     let path = config_path(state_dir);
     let config_dir = path.parent();
-    let (doc, source_path) = read_startup_document(&path, read)?;
-    let app = load_with_source(cli, env, &doc, config_dir, source_path)?;
+    let doc = read_startup_document(&path, read)?;
+    let app = load_with_source(cli, env, &doc, config_dir)?;
     let acp = load_acp_document(&doc, state_dir, config_dir)?;
     Ok((app, acp))
 }
@@ -121,15 +122,10 @@ fn load_startup_config_with_acp_using(
 fn read_startup_document(
     path: &Path,
     read: impl FnOnce(&Path) -> std::io::Result<String>,
-) -> Result<(ConfigDocument, Option<&Path>), ConfigError> {
+) -> Result<ConfigDocument, ConfigError> {
     match read(path) {
-        Ok(text) => Ok((
-            ConfigDocument::parse_with_path(Some(&text), Some(path))?,
-            Some(path),
-        )),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Ok((ConfigDocument::parse(None)?, None))
-        }
+        Ok(text) => ConfigDocument::parse_with_path(Some(&text), Some(path)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => ConfigDocument::parse(None),
         Err(_) => Err(
             ConfigError::StartupFailed("configuration file is unavailable".into()).with_origin(
                 ConfigValueOrigin::File(ConfigLocation {
@@ -158,7 +154,7 @@ pub fn load_config_from_path(
         )
     })?;
     let doc = ConfigDocument::parse_with_path(Some(&text), Some(path))?;
-    load_with_source(cli, env, &doc, path.parent(), Some(path))
+    load_with_source(cli, env, &doc, path.parent())
 }
 
 fn load_with_source(
@@ -166,7 +162,6 @@ fn load_with_source(
     env: &EnvSnapshot,
     doc: &ConfigDocument,
     config_dir: Option<&Path>,
-    source_path: Option<&Path>,
 ) -> Result<AppConfig, ConfigError> {
     let policy = if cli.acp {
         CredentialPolicy::AllowMissingCredentials
@@ -174,7 +169,7 @@ fn load_with_source(
         CredentialPolicy::RequireCredentials
     };
     let mut cfg = load_app_document(cli, env, doc, config_dir, policy)?;
-    if let Some(path) = source_path {
+    if let Some(path) = doc.source_path() {
         let sources = ConfigSources::new(doc);
         cfg.subagent_origins = shell::SubagentOrigins {
             providers: sources.provider_origins(Some(path), &cfg.catalog, env, cli),
@@ -251,25 +246,36 @@ pub(crate) fn load_app_document(
     route_names.extend(configured_ids.iter().cloned());
     let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
 
-    let mut catalog =
-        load_provider_catalog_with_key(doc, &implicit_model_id, env.api_key.as_deref(), policy)?;
-    let applied = apply_process_endpoint(
-        &mut catalog,
+    let mut build = load_provider_catalog_with_key_and_failures(
+        doc,
+        &implicit_model_id,
+        env.api_key.as_deref(),
+        policy,
+    )?;
+    let applied = apply_process_endpoint_with_doc(
+        doc,
+        &mut build,
         &file,
         cli,
         env,
-        has_providers,
         &implicit_model_id,
         policy,
     )?;
+    let mut catalog = build.catalog;
+    let failures = build.failures;
     if catalog.providers.is_empty() {
-        return Err(empty_catalog_error(&catalog.warnings));
+        return Err(catalog_empty_error_with_origin(
+            doc,
+            &catalog.warnings,
+            &failures,
+        ));
     }
 
     // Preserve an explicitly selected invalid model's error. Otherwise the
     // implicit provider would re-synthesize the same id after catalog pruning.
     let selection = |catalog: &ProviderCatalog| {
         resolve_startup(
+            doc,
             catalog,
             cli,
             env,
@@ -278,20 +284,42 @@ pub(crate) fn load_app_document(
             &implicit_model_id,
         )
     };
-    let original = selection(&catalog).ok().map(|s| (s.route_name, s.model.id));
-    let mut rejected = resolve_catalog_cache(&mut catalog);
-    if let Some(error) = original.and_then(|key| rejected.remove(&key)) {
-        return Err(error);
+    let original = selection(&catalog)
+        .ok()
+        .map(|s| (s.route_name, s.model.id, s.model.prompt_cache_overrides));
+    let mut rejected = resolve_catalog_cache_detailed(&mut catalog);
+    if let Some((route_name, model_id, overrides)) = original {
+        if let Some((kind, error)) = rejected.remove(&(route_name.clone(), model_id.clone())) {
+            return Err(attach_prompt_cache_origin(
+                doc,
+                cli,
+                env,
+                PromptCacheErrorRoute {
+                    route_name: &route_name,
+                    model_id: &model_id,
+                    breakpoints_auto: overrides.supports_prompt_cache_breakpoints.is_none(),
+                },
+                kind,
+                error,
+            ));
+        }
     }
     if catalog.providers.is_empty() {
-        return Err(empty_catalog_error(&catalog.warnings));
+        return Err(catalog_empty_error_with_origin(
+            doc,
+            &catalog.warnings,
+            &failures,
+        ));
     }
     let mut selection = selection(&catalog)?;
     let provider = catalog
         .providers
         .iter()
         .find(|p| p.route_name == selection.route_name)
-        .ok_or_else(|| ConfigError::UnknownModel(selection.route_name.clone()))?;
+        .ok_or_else(|| {
+            ConfigError::UnknownModel(selection.route_name.clone())
+                .with_optional_origin(doc.file_origin(&["provider"]))
+        })?;
     if !provider
         .models
         .iter()
@@ -301,14 +329,32 @@ pub(crate) fn load_app_document(
         // preferences. Every listed model was already resolved above.
         selection.model.prompt_cache_overrides = provider.prompt_cache_overrides.clone();
         let mut warnings = Vec::new();
-        selection.model.prompt_cache = resolve_prompt_cache(
+        selection.model.prompt_cache = resolve_prompt_cache_detailed(
             catalog.prompt_cache_enabled,
             &selection.model.prompt_cache_overrides,
             provider.api,
             &provider.base_url,
             &selection.model.id,
             &mut warnings,
-        )?;
+        )
+        .map_err(|(kind, error)| {
+            attach_prompt_cache_origin(
+                doc,
+                cli,
+                env,
+                PromptCacheErrorRoute {
+                    route_name: &selection.route_name,
+                    model_id: &selection.model.id,
+                    breakpoints_auto: selection
+                        .model
+                        .prompt_cache_overrides
+                        .supports_prompt_cache_breakpoints
+                        .is_none(),
+                },
+                kind,
+                error,
+            )
+        })?;
         catalog.warnings.extend(warnings.iter().map(|warning| {
             route_cache_diagnostic(
                 &sampler::EndpointRedactor::from_endpoint_parts(
@@ -371,10 +417,20 @@ pub(crate) fn load_app_document(
         .and_then(|table| table.get("roles"))
         .and_then(toml_edit::Item::as_table_like);
     let (max_resident_subagents, wait_bounds, role_catalog) =
-        parse_subagents_config(file.subagents, role_source, source.raw())?;
-    let tools = parse_tools_config(file.tools)?;
+        parse_subagents_config(doc, file.subagents, role_source)?;
+    let tools = parse_tools_config(doc, file.tools)?;
     let small_model = resolve_small_model(file.small_model, &mut catalog);
     let subagent_origins = ephemeral_origins(&catalog, &mcp_servers);
+    let permission_rules_origin = if file.permission.rules.is_empty() {
+        None
+    } else {
+        doc.first_file_origin(&[&["permission", "rules"], &["permission"]])
+    };
+    let writable_roots_origin = if file.workspace.writable_roots.is_empty() {
+        None
+    } else {
+        doc.first_file_origin(&[&["workspace", "writable_roots"], &["workspace"]])
+    };
 
     Ok(AppConfig {
         prompt_cache: selection.model.prompt_cache,
@@ -424,7 +480,138 @@ pub(crate) fn load_app_document(
         tools,
         small_model,
         subagent_origins,
+        permission_rules_origin,
+        writable_roots_origin,
     })
+}
+
+fn cache_field_origin(
+    doc: &ConfigDocument,
+    route_name: &str,
+    source_index: Option<usize>,
+    model_id: &str,
+    field: &str,
+) -> Option<ConfigValueOrigin> {
+    if route_name == "default" {
+        return doc.first_file_origin(&[&["models", model_id, field], &[field]]);
+    }
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(idx) = source_index {
+        keys.push(idx.to_string());
+    }
+    if !route_name.is_empty() && !keys.iter().any(|k| k == route_name) {
+        keys.push(route_name.to_string());
+    }
+    for key in &keys {
+        if let Some(origin) =
+            doc.file_origin(&["providers", key.as_str(), "models", model_id, field])
+        {
+            return Some(origin);
+        }
+    }
+    for key in &keys {
+        if let Some(origin) = doc.file_origin(&["providers", key.as_str(), field]) {
+            return Some(origin);
+        }
+    }
+    None
+}
+
+struct PromptCacheErrorRoute<'a> {
+    route_name: &'a str,
+    model_id: &'a str,
+    breakpoints_auto: bool,
+}
+
+fn attach_prompt_cache_origin(
+    doc: &ConfigDocument,
+    cli: &Cli,
+    env: &EnvSnapshot,
+    route: PromptCacheErrorRoute<'_>,
+    kind: PromptCacheFailureKind,
+    error: ConfigError,
+) -> ConfigError {
+    let PromptCacheErrorRoute {
+        route_name,
+        model_id,
+        breakpoints_auto,
+    } = route;
+    let source_index = doc
+        .catalog_projection()
+        .ok()
+        .and_then(|proj| proj.file.provider_source_index(route_name));
+    let base_url_origin = if route_name == "default" {
+        if nonempty(cli.base_url.as_deref()).is_some() {
+            Some(ConfigValueOrigin::Cli("--base-url"))
+        } else if nonempty(env.base_url.as_deref()).is_some() {
+            Some(ConfigValueOrigin::Env("TANDRIO_BASE_URL"))
+        } else {
+            doc.file_origin(&["base_url"])
+        }
+    } else {
+        provider_location_origin(doc, route_name, source_index, &["base_url"])
+    };
+    let api_origin = if route_name == "default" {
+        if nonempty(cli.api.as_deref()).is_some() {
+            Some(ConfigValueOrigin::Cli("--api"))
+        } else {
+            doc.file_origin(&["api"])
+        }
+    } else {
+        provider_location_origin(doc, route_name, source_index, &["api"])
+    };
+    let model_origin = if nonempty(cli.model.as_deref()).is_some() {
+        Some(ConfigValueOrigin::Cli("--model"))
+    } else if nonempty(env.model.as_deref()).is_some() {
+        Some(ConfigValueOrigin::Env("TANDRIO_MODEL"))
+    } else if route_name == "default" {
+        doc.first_file_origin(&[&["model"], &["models", model_id]])
+    } else {
+        doc.file_origin(&["model"]).or_else(|| {
+            provider_location_origin(doc, route_name, source_index, &["models", model_id])
+        })
+    };
+
+    let origin = match kind {
+        PromptCacheFailureKind::InvalidEndpoint => base_url_origin,
+        PromptCacheFailureKind::BadSessionHeader => cache_field_origin(
+            doc,
+            route_name,
+            source_index,
+            model_id,
+            "prompt_cache_session_header",
+        ),
+        PromptCacheFailureKind::UnsupportedMode => {
+            let mode_origin =
+                cache_field_origin(doc, route_name, source_index, model_id, "prompt_cache_mode");
+            let bp_origin = cache_field_origin(
+                doc,
+                route_name,
+                source_index,
+                model_id,
+                "supports_prompt_cache_breakpoints",
+            );
+            merge_origins([
+                mode_origin,
+                bp_origin,
+                breakpoints_auto.then_some(base_url_origin).flatten(),
+                breakpoints_auto.then_some(model_origin).flatten(),
+            ])
+        }
+        PromptCacheFailureKind::UnsupportedTtl => {
+            let ttl_origin =
+                cache_field_origin(doc, route_name, source_index, model_id, "prompt_cache_ttl");
+            let bp_origin = cache_field_origin(
+                doc,
+                route_name,
+                source_index,
+                model_id,
+                "supports_prompt_cache_breakpoints",
+            );
+            merge_origins([ttl_origin, api_origin, base_url_origin, bp_origin])
+        }
+    };
+    error.with_optional_origin(origin)
 }
 
 #[cfg(test)]
@@ -548,5 +735,560 @@ mod tests {
                 column: 1,
             }))
         );
+    }
+
+    #[test]
+    fn post_merge_validation_locates_toml_field_env_cli_and_combined_origins() {
+        use clap::Parser;
+
+        // 1. Invalid `base_url` in TOML line 4 -> `{path}:4:{col}:` and redacts URL credentials.
+        let home1 = tempfile::tempdir().unwrap();
+        let path1 = config_path(home1.path());
+        std::fs::create_dir_all(path1.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path1,
+            concat!(
+                "# line 1\n",
+                "api_key = \"sk-valid-test\"\n",
+                "model = \"gpt-5\"\n",
+                "base_url = \"ftp://alice:url-secret-sentinel-111@bad.example/v1\"\n",
+            ),
+        )
+        .unwrap();
+        let err1 = load_startup_config(
+            &Cli::parse_from(["tandrio"]),
+            &EnvSnapshot::default(),
+            Some(home1.path()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err1.root(), ConfigError::BadBaseUrl(_)),
+            "{err1:?}"
+        );
+        let Some(ConfigValueOrigin::File(loc1)) = err1.origin() else {
+            panic!("expected File origin for TOML base_url, got {err1:?}");
+        };
+        assert_eq!(loc1.path, path1);
+        assert_eq!(loc1.line, 4);
+        assert_eq!(loc1.column, 1);
+        let diag1 = err1.startup_diagnostic().format_single_line();
+        assert!(
+            diag1.starts_with(&format!("{}:4:{}: ", path1.display(), loc1.column)),
+            "{diag1}"
+        );
+        assert!(!diag1.contains("url-secret-sentinel-111"), "{diag1}");
+        assert!(
+            !err1.to_string().contains("url-secret-sentinel-111"),
+            "{err1}"
+        );
+
+        // 2. Invalid `base_url` via `TANDRIO_BASE_URL` -> `env TANDRIO_BASE_URL` (not file line).
+        let home2 = tempfile::tempdir().unwrap();
+        let path2 = config_path(home2.path());
+        std::fs::create_dir_all(path2.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path2,
+            "api_key = \"sk-valid-test\"\nbase_url = \"https://valid.example/v1\"\n",
+        )
+        .unwrap();
+        let env2 = EnvSnapshot {
+            base_url: Some("ftp://bob:env-url-sentinel-222@bad-env.example/v1".into()),
+            ..Default::default()
+        };
+        let err2 = load_startup_config(&Cli::parse_from(["tandrio"]), &env2, Some(home2.path()))
+            .unwrap_err();
+        assert!(
+            matches!(err2.root(), ConfigError::BadBaseUrl(_)),
+            "{err2:?}"
+        );
+        assert_eq!(
+            err2.origin(),
+            Some(&ConfigValueOrigin::Env("TANDRIO_BASE_URL"))
+        );
+        let diag2 = err2.startup_diagnostic().format_single_line();
+        assert!(diag2.starts_with("env TANDRIO_BASE_URL: "), "{diag2}");
+        assert!(!diag2.contains(&path2.display().to_string()), "{diag2}");
+        assert!(!diag2.contains("env-url-sentinel-222"), "{diag2}");
+
+        // 3. Invalid `api` via `--api bogus` -> `cli --api`.
+        let err3 = load_startup_config(
+            &Cli::parse_from(["tandrio", "--api", "bogus"]),
+            &EnvSnapshot {
+                api_key: Some("k".into()),
+                ..Default::default()
+            },
+            Some(home2.path()),
+        )
+        .unwrap_err();
+        assert!(matches!(err3.root(), ConfigError::BadApi(_)), "{err3:?}");
+        assert_eq!(err3.origin(), Some(&ConfigValueOrigin::Cli("--api")));
+        let diag3 = err3.startup_diagnostic().format_single_line();
+        assert!(diag3.starts_with("cli --api: "), "{diag3}");
+        assert!(diag3.contains("bogus"), "{diag3}");
+
+        // 4. Valid TOML `providers` + `--model nonexistent/foo` -> Merged([Cli("--model"), File(providers)]).
+        let home4 = tempfile::tempdir().unwrap();
+        let path4 = config_path(home4.path());
+        std::fs::create_dir_all(path4.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path4,
+            concat!(
+                "# line 1\n",
+                "# line 2\n",
+                "[[providers]]\n",
+                "id = \"openai\"\n",
+                "base_url = \"https://openai.example/v1\"\n",
+                "api_key = \"k\"\n",
+                "\n",
+                "[[providers.models]]\n",
+                "id = \"gpt-5\"\n",
+            ),
+        )
+        .unwrap();
+        let err4 = load_startup_config(
+            &Cli::parse_from(["tandrio", "--model", "nonexistent/foo"]),
+            &EnvSnapshot::default(),
+            Some(home4.path()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err4.root(), ConfigError::UnknownModel(_)),
+            "{err4:?}"
+        );
+        let Some(ConfigValueOrigin::Merged(origins4)) = err4.origin() else {
+            panic!("expected Merged origin for --model + providers, got {err4:?}");
+        };
+        assert!(
+            origins4.contains(&ConfigValueOrigin::Cli("--model")),
+            "{origins4:?}"
+        );
+        let providers_loc = origins4
+            .iter()
+            .find_map(|o| match o {
+                ConfigValueOrigin::File(loc) => Some(loc),
+                _ => None,
+            })
+            .expect("expected File origin for providers");
+        assert_eq!(providers_loc.path, path4);
+        assert_eq!(providers_loc.line, 3);
+        let diag4 = err4.startup_diagnostic().format_single_line();
+        assert!(diag4.contains("cli --model"), "{diag4}");
+        assert!(
+            diag4.contains(&format!("{}:3:{}", path4.display(), providers_loc.column)),
+            "{diag4}"
+        );
+
+        // 5. Invalid `[acp]` field in ACP startup -> exact `{path}:{line}:{col}` in ACP config file.
+        let state5 = tempfile::tempdir().unwrap();
+        let path5 = config_path(state5.path());
+        std::fs::create_dir_all(path5.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path5,
+            concat!(
+                "auth_scheme = \"none\"\n",
+                "\n",
+                "[acp.limits]\n",
+                "frame_bytes = 0\n",
+            ),
+        )
+        .unwrap();
+        let err5 = load_startup_config_with_acp(
+            &Cli::parse_from(["tandrio", "--acp"]),
+            &EnvSnapshot::default(),
+            state5.path(),
+        )
+        .unwrap_err();
+        assert!(matches!(err5.root(), ConfigError::BadAcp(_)), "{err5:?}");
+        let Some(ConfigValueOrigin::File(loc5)) = err5.origin() else {
+            panic!("expected File origin for invalid [acp] limit, got {err5:?}");
+        };
+        assert_eq!(loc5.path, path5);
+        assert_eq!(loc5.line, 4);
+        assert_eq!(loc5.column, 1);
+        let diag5 = err5.startup_diagnostic().format_single_line();
+        assert!(
+            diag5.starts_with(&format!("{}:4:1: ", path5.display())),
+            "{diag5}"
+        );
+
+        // 6. Error values containing credential sentinels (bad header, URL user:pass, BadAcp) are redacted.
+        let home6 = tempfile::tempdir().unwrap();
+        let path6 = config_path(home6.path());
+        std::fs::create_dir_all(path6.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path6,
+            concat!(
+                "api_key = \"k\"\n",
+                "[headers]\n",
+                "\"bad name sk-hdr-sentinel-666\" = \"Bearer sk-hdr-val-777\"\n",
+            ),
+        )
+        .unwrap();
+        let err6 = load_startup_config(
+            &Cli::parse_from(["tandrio"]),
+            &EnvSnapshot::default(),
+            Some(home6.path()),
+        )
+        .unwrap_err();
+        assert!(matches!(err6.root(), ConfigError::BadHeader(_)), "{err6:?}");
+        let Some(ConfigValueOrigin::File(loc6)) = err6.origin() else {
+            panic!("expected File origin for BadHeader, got {err6:?}");
+        };
+        assert_eq!(loc6.path, path6);
+        assert_eq!(loc6.line, 3);
+        let diag6 = err6.startup_diagnostic().format_single_line();
+        assert!(
+            diag6.starts_with(&format!("{}:3:", path6.display())),
+            "{diag6}"
+        );
+        assert!(!diag6.contains("sk-hdr-sentinel-666"), "{diag6}");
+        assert!(!diag6.contains("sk-hdr-val-777"), "{diag6}");
+        assert!(!err6.to_string().contains("sk-hdr-sentinel-666"), "{err6}");
+
+        for (err, sentinel) in [
+            (
+                ConfigError::BadBaseUrl("ftp://user:base-pass-sentinel@bad.example/v1".into()),
+                "base-pass-sentinel",
+            ),
+            (
+                ConfigError::BadModelsUrl(
+                    "ftp://user:models-pass-sentinel@bad.example/models".into(),
+                ),
+                "models-pass-sentinel",
+            ),
+            (
+                ConfigError::BadHeader("Bearer sk-raw-header-sentinel".into()),
+                "sk-raw-header-sentinel",
+            ),
+            (
+                ConfigError::BadAcp("endpoint https://user:acp-pass-sentinel@bad.example".into()),
+                "acp-pass-sentinel",
+            ),
+        ] {
+            assert!(!err.to_string().contains(sentinel), "{err}");
+            let diag = err.startup_diagnostic().format_single_line();
+            assert!(!diag.contains(sentinel), "{diag}");
+        }
+    }
+
+    #[test]
+    fn post_merge_validation_covers_all_table_origins_and_merged_cases() {
+        use clap::Parser;
+
+        let load_text = |text: &str, cli: &Cli, env: &EnvSnapshot| {
+            let home = tempfile::tempdir().unwrap();
+            let path = config_path(home.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let res = load_startup_config(cli, env, Some(home.path()));
+            (home, path, res)
+        };
+        let empty = Cli::parse_from(["tandrio"]);
+
+        // Named provider BadBaseUrl, BadModelsUrl, BadApi, BadAuthScheme, BadHeader, MissingApiKey
+        let (_h, path, err) = load_text(
+            "[[providers]]\nid = \"relay\"\napi = \"bogus\"\nbase_url = \"https://relay.example/v1\"\napi_key = \"k\"\n[[providers.models]]\nid = \"m\"\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(matches!(err.root(), ConfigError::BadApi(_)), "{err:?}");
+        assert_eq!(
+            err.origin(),
+            Some(&ConfigValueOrigin::File(ConfigLocation {
+                path,
+                line: 3,
+                column: 1
+            }))
+        );
+
+        let (_h, path, err) = load_text(
+            "[[providers]]\nid = \"relay\"\nauth_scheme = \"magic\"\nbase_url = \"https://relay.example/v1\"\napi_key = \"k\"\n[[providers.models]]\nid = \"m\"\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(
+            matches!(err.root(), ConfigError::BadAuthScheme(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.origin(),
+            Some(&ConfigValueOrigin::File(ConfigLocation {
+                path,
+                line: 3,
+                column: 1
+            }))
+        );
+
+        let (_h, path, err) = load_text(
+            "[[providers]]\nid = \"relay\"\nbase_url = \"https://relay.example/v1\"\nmodels_url = \"ftp://user:sec@bad.example/models\"\napi_key = \"k\"\n[[providers.models]]\nid = \"m\"\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(
+            matches!(err.root(), ConfigError::BadModelsUrl(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.origin(),
+            Some(&ConfigValueOrigin::File(ConfigLocation {
+                path,
+                line: 4,
+                column: 1
+            }))
+        );
+        assert!(!err
+            .startup_diagnostic()
+            .format_single_line()
+            .contains("sec"));
+
+        let (_h, path, err) = load_text(
+            "[[providers]]\nid = \"relay\"\nbase_url = \"https://relay.example/v1\"\napi_key = \"k\"\n[providers.headers]\n\"bad hdr\" = \"1\"\n[[providers.models]]\nid = \"m\"\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(matches!(err.root(), ConfigError::BadHeader(_)), "{err:?}");
+        assert_eq!(
+            err.origin(),
+            Some(&ConfigValueOrigin::File(ConfigLocation {
+                path,
+                line: 6,
+                column: 1
+            }))
+        );
+
+        // MissingApiKey: top-level explicit auth_scheme without TANDRIO_API_KEY -> Merged([File(auth_scheme), Env(TANDRIO_API_KEY)])
+        let (_h, path, err) = load_text(
+            "model = \"gpt-5\"\nauth_scheme = \"bearer\"\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(matches!(err.root(), ConfigError::MissingApiKey), "{err:?}");
+        assert_eq!(
+            err.origin(),
+            Some(&ConfigValueOrigin::Merged(vec![
+                ConfigValueOrigin::File(ConfigLocation {
+                    path,
+                    line: 2,
+                    column: 1
+                }),
+                ConfigValueOrigin::Env("TANDRIO_API_KEY"),
+            ]))
+        );
+
+        // MissingApiKey: named provider without key -> File(provider)
+        let (_h, path, err) = load_text(
+            "[[providers]]\nid = \"relay\"\nbase_url = \"https://relay.example/v1\"\n[[providers.models]]\nid = \"m\"\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(matches!(err.root(), ConfigError::MissingApiKey), "{err:?}");
+        let Some(ConfigValueOrigin::File(loc)) = err.origin() else {
+            panic!("expected File origin, got {err:?}");
+        };
+        assert_eq!(loc.path, path);
+        assert_eq!(loc.line, 1);
+
+        // Env TANDRIO_MODEL mismatch + [[providers]] -> Merged([Env(TANDRIO_MODEL), File(providers)])
+        let (_h, path, err) = load_text(
+            "# c\n[[providers]]\nid = \"relay\"\nbase_url = \"https://relay.example/v1\"\napi_key = \"k\"\n[[providers.models]]\nid = \"m\"\n",
+            &empty,
+            &EnvSnapshot {
+                model: Some("relay/missing".into()),
+                ..Default::default()
+            },
+        );
+        let err = err.unwrap_err();
+        assert!(
+            matches!(err.root(), ConfigError::UnknownModel(_)),
+            "{err:?}"
+        );
+        let Some(ConfigValueOrigin::Merged(origins)) = err.origin() else {
+            panic!("expected Merged origin, got {err:?}");
+        };
+        assert!(origins.contains(&ConfigValueOrigin::Env("TANDRIO_MODEL")));
+        assert!(origins
+            .iter()
+            .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == path && l.line == 2)));
+
+        // AmbiguousModel via CLI --model + [[providers]] -> Merged
+        let (_h, path, err) = load_text(
+            "[[providers]]\nid = \"a\"\nbase_url = \"https://a.example/v1\"\napi_key = \"k\"\n[[providers.models]]\nid = \"shared\"\n[[providers]]\nid = \"b\"\nbase_url = \"https://b.example/v1\"\napi_key = \"k\"\n[[providers.models]]\nid = \"shared\"\n",
+            &Cli::parse_from(["tandrio", "--model", "shared"]),
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(
+            matches!(err.root(), ConfigError::AmbiguousModel { .. }),
+            "{err:?}"
+        );
+        let Some(ConfigValueOrigin::Merged(origins)) = err.origin() else {
+            panic!("expected Merged origin, got {err:?}");
+        };
+        assert!(origins.contains(&ConfigValueOrigin::Cli("--model")));
+        assert!(origins
+            .iter()
+            .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == path && l.line == 1)));
+
+        // BadSubagentConfig & BadToolsConfig locate exact lines
+        let (_h, path, err) = load_text(
+            "api_key = \"k\"\n[subagents]\nwait_min_ms = 0\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(
+            matches!(err.root(), ConfigError::BadSubagentConfig(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.origin(),
+            Some(&ConfigValueOrigin::File(ConfigLocation {
+                path,
+                line: 3,
+                column: 1
+            }))
+        );
+
+        let (_h, path, err) = load_text(
+            "api_key = \"k\"\n[tools]\nmode = \"bogus\"\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(
+            matches!(err.root(), ConfigError::BadToolsConfig(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.origin(),
+            Some(&ConfigValueOrigin::File(ConfigLocation {
+                path,
+                line: 3,
+                column: 1
+            }))
+        );
+
+        // BadPermissionRule & BadWritableRoot preserve file origin via AppConfig
+        let (_h, path, cfg) = load_text(
+            "api_key = \"k\"\n[permission]\nrules = [{ action = \"deny\", tool = \"read\", pattern = \"[\" }]\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let cfg = cfg.unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let err = session_policy_from_app_config(&cfg, cwd.path()).unwrap_err();
+        assert!(
+            matches!(err.root(), ConfigError::BadPermissionRule(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.origin(),
+            Some(&ConfigValueOrigin::File(ConfigLocation {
+                path,
+                line: 3,
+                column: 1
+            }))
+        );
+
+        let blocker = cwd.path().join("regular_file");
+        std::fs::write(&blocker, "x").unwrap();
+        let (_h, path, cfg) = load_text(
+            "api_key = \"k\"\n[workspace]\nwritable_roots = [\"regular_file/child\"]\n",
+            &empty,
+            &EnvSnapshot::default(),
+        );
+        let cfg = cfg.unwrap();
+        let err = session_policy_from_app_config(&cfg, cwd.path()).unwrap_err();
+        assert!(
+            matches!(err.root(), ConfigError::BadWritableRoot(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.origin(),
+            Some(&ConfigValueOrigin::File(ConfigLocation {
+                path,
+                line: 3,
+                column: 1
+            }))
+        );
+
+        // Merged prompt_cache_ttl + base_url + --api chat_completions -> Merged([File(...), Cli("--api"), ...])
+        let (_h, path, err) = load_text(
+            "api_key = \"k\"\nbase_url = \"https://east.openai.azure.com/v1\"\nmodel = \"gpt-5.6\"\nprompt_cache_ttl = \"12h\"\n",
+            &Cli::parse_from(["tandrio", "--api", "chat_completions"]),
+            &EnvSnapshot::default(),
+        );
+        let err = err.unwrap_err();
+        assert!(
+            matches!(err.root(), ConfigError::StartupFailed(_)),
+            "{err:?}"
+        );
+        let Some(ConfigValueOrigin::Merged(origins)) = err.origin() else {
+            panic!("expected Merged origin, got {err:?}");
+        };
+        assert!(origins.contains(&ConfigValueOrigin::Cli("--api")));
+        assert!(origins
+            .iter()
+            .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == path && l.line == 2)));
+        assert!(origins
+            .iter()
+            .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == path && l.line == 4)));
+
+        // ACP active_profile mismatch + decode error + single read check
+        let state = tempfile::tempdir().unwrap();
+        let acp_path = config_path(state.path());
+        std::fs::create_dir_all(acp_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &acp_path,
+            "auth_scheme = \"none\"\n[acp]\nactive_profile = \"missing\"\n[[acp.workspace_profiles]]\nname = \"local\"\nnamespace = \"native\"\n",
+        )
+        .unwrap();
+        let mut reads = 0usize;
+        let err = load_startup_config_with_acp_using(
+            &Cli::parse_from(["tandrio", "--acp"]),
+            &EnvSnapshot::default(),
+            state.path(),
+            |p| {
+                reads += 1;
+                std::fs::read_to_string(p)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(reads, 1);
+        assert!(matches!(err.root(), ConfigError::BadAcp(_)), "{err:?}");
+        let Some(ConfigValueOrigin::Merged(origins)) = err.origin() else {
+            panic!("expected Merged origin for ACP active_profile, got {err:?}");
+        };
+        assert!(origins
+            .iter()
+            .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == acp_path && l.line == 3)));
+        assert!(origins
+            .iter()
+            .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == acp_path && l.line == 4)));
+
+        // ACP decode error (unknown field) locates exact line in config file
+        std::fs::write(
+            &acp_path,
+            "auth_scheme = \"none\"\n[acp]\nunknown_acp_field = true\n",
+        )
+        .unwrap();
+        let err = load_startup_config_with_acp(
+            &Cli::parse_from(["tandrio", "--acp"]),
+            &EnvSnapshot::default(),
+            state.path(),
+        )
+        .unwrap_err();
+        assert!(matches!(err.root(), ConfigError::BadAcp(_)), "{err:?}");
+        let Some(ConfigValueOrigin::File(loc)) = err.origin() else {
+            panic!("expected File origin for ACP decode error, got {err:?}");
+        };
+        assert_eq!(loc.path, acp_path);
+        assert_eq!(loc.line, 3);
     }
 }
