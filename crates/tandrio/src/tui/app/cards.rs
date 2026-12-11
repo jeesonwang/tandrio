@@ -24,7 +24,6 @@ impl TuiView {
         slash_open: bool,
         slash_entries: &[SlashEntryView],
         mention_open: bool,
-        mention_hits: &[(String, Vec<usize>)],
     ) -> CardPresentation {
         let mut card_layout = None;
         let mut card_title = String::new();
@@ -367,23 +366,26 @@ impl TuiView {
             ));
             card_selected = Some(selected);
         } else if mention_open && screen.card.height > 0 {
-            let n = mention_hits.len();
+            let n = self.mention_hits.len();
             let selected = self.input.mention_index(n);
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Files".to_string();
-            card_body_lines = if mention_hits.is_empty() {
+            card_body_lines = if self.mention_hits.is_empty() {
+                let label = if self.mention_searching {
+                    "Searching…"
+                } else {
+                    "No matching files"
+                };
                 vec![Line::from(Span::styled(
-                    "no files",
+                    label,
                     Style::default().fg(rgb(DIM)),
                 ))]
             } else {
-                mention_hits
+                self.mention_hits
                     .iter()
                     .enumerate()
-                    .map(|(i, (path, indices))| {
-                        mention_row(path, indices, i == selected, content_w)
-                    })
+                    .map(|(i, hit)| mention_row(&hit.path, &hit.indices, i == selected, content_w))
                     .collect()
             };
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
@@ -401,7 +403,7 @@ impl TuiView {
                 0,
                 scroll,
             ));
-            card_selected = (!mention_hits.is_empty()).then_some(selected);
+            card_selected = (!self.mention_hits.is_empty()).then_some(selected);
         }
 
         CardPresentation {

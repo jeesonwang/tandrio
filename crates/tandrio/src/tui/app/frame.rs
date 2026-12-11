@@ -56,21 +56,13 @@ impl TuiView {
         } else {
             Vec::new()
         };
-        let mention_hits: Vec<(String, Vec<usize>)> = if mention_open {
-            self.ranked_mentions()
-                .into_iter()
-                .map(|hit| (hit.path.to_string(), hit.indices))
-                .collect()
-        } else {
-            Vec::new()
-        };
         let completion_limit = if self.height <= 20 {
             self.height.saturating_sub(9).clamp(1, 5) as usize
         } else {
             MAX_BODY_ROWS
         };
         let mention_rows = if mention_open {
-            mention_hits.len().max(1).min(completion_limit)
+            self.mention_hits.len().max(1).min(completion_limit)
         } else {
             0
         };
@@ -288,7 +280,6 @@ impl TuiView {
             slash_open,
             &slash_entries,
             mention_open,
-            &mention_hits,
         );
 
         let QueuePresentation {

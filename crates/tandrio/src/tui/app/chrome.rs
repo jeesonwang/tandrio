@@ -443,8 +443,8 @@ impl TuiView {
         } else if slash_open {
             ActionHints::new("↑/↓ select · Tab complete · Esc close", "↑/↓ · Tab · Esc")
         } else if mention_open {
-            if self.filtered_mentions().is_empty() {
-                if self.replace_pending || self.focus != Focus::Input {
+            if self.mention_hits.is_empty() {
+                if self.mention_searching || self.replace_pending || self.focus != Focus::Input {
                     ActionHints::single("Esc close")
                 } else {
                     ActionHints::new("Enter submit · Esc close", "Enter submit · Esc")

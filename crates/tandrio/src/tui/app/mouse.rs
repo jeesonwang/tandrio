@@ -560,10 +560,7 @@ impl TuiView {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
-                        let n = self.filtered_mentions().len();
-                        self.input.select_mention(idx, n);
-                        self.complete_selected_mention();
-                        self.dirty = true;
+                        self.complete_clicked_mention(idx);
                     }
                 }
                 return None;
