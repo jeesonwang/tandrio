@@ -133,6 +133,7 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_responses(&req).unwrap();
     let input = body["input"].as_array().unwrap();
@@ -190,6 +191,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
@@ -226,6 +228,7 @@ fn empty_id_only_reasoning_is_skipped() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();

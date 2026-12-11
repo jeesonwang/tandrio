@@ -19,27 +19,28 @@ pub(crate) struct ModelCapabilities {
 }
 
 #[cfg(test)]
-pub(crate) async fn apply_discovered_model_capabilities(config: &mut SamplerConfig) {
-    apply_discovered_model_capabilities_with_client(config, &crate::client::sampling_client())
-        .await;
+pub(crate) async fn apply_discovered_model_capabilities(
+    config: &mut SamplerConfig,
+) -> ModelCapabilities {
+    apply_discovered_model_capabilities_with_client(config, &crate::client::sampling_client()).await
 }
 
 pub(crate) async fn apply_discovered_model_capabilities_with_client(
     config: &mut SamplerConfig,
     client: &SamplingHttpClient,
-) {
+) -> ModelCapabilities {
     if !config.model_discovery {
-        return;
+        return ModelCapabilities::default();
     }
     if config.context_window_overridden
         && config.max_completion_tokens_overridden
         && config.parallel_tool_calls_overridden
     {
-        return;
+        return ModelCapabilities::default();
     }
 
     let Some(capabilities) = fetch_model_capabilities(config, client).await else {
-        return;
+        return ModelCapabilities::default();
     };
     if !config.context_window_overridden {
         if let Some(context_window) = capabilities.context_window {
@@ -56,6 +57,7 @@ pub(crate) async fn apply_discovered_model_capabilities_with_client(
             config.parallel_tool_calls = Some(parallel);
         }
     }
+    capabilities
 }
 
 async fn fetch_model_capabilities(

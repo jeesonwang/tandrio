@@ -214,6 +214,7 @@ fn reasoning_signature_replays_as_thinking_block() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -252,6 +253,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -285,6 +287,7 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -325,6 +328,7 @@ fn unsigned_thinking_replays_as_text_before_the_answer() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -372,6 +376,7 @@ fn redacted_thinking_replays_before_tool_use() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -417,6 +422,7 @@ fn foreign_redacted_thinking_is_not_leaked() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -489,6 +495,7 @@ fn reasoning_merges_into_assistant_before_tool_results() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -542,6 +549,7 @@ fn user_images_encode_as_content_parts() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_messages(&req).unwrap();
     let content = body["messages"][0]["content"].as_array().unwrap();

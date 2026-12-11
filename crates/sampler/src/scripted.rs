@@ -138,6 +138,8 @@ fn scripted_handle_inner(
     let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
         context_window,
         max_completion_tokens,
+        context_window_overridden: true,
+        max_completion_tokens_overridden: true,
         ..SamplerRuntimeConfig::default()
     }));
     let (windows_tx, _) = tokio::sync::watch::channel((context_window, max_completion_tokens));
@@ -307,6 +309,11 @@ async fn scripted_actor(
                     let mut runtime = lock_runtime(&runtime);
                     runtime.context_window = update.context_window;
                     runtime.max_completion_tokens = update.max_completion_tokens;
+                    runtime.context_window_overridden = update.context_window_overridden;
+                    runtime.max_completion_tokens_overridden =
+                        update.max_completion_tokens_overridden;
+                    runtime.discovered_context_window = None;
+                    runtime.discovered_max_completion_tokens = None;
                     runtime.parallel_tool_calls = update.parallel_tool_calls;
                 }
                 publish_model_windows(

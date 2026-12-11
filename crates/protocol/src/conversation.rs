@@ -631,6 +631,9 @@ pub struct ConversationRequest {
     /// Caller-requested sampling temperature. Not part of persisted JSONL.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub temperature: Option<Temperature>,
+    /// Optional per-request output token cap. Not part of persisted JSONL.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub max_output_tokens: Option<u32>,
 }
 
 impl ConversationRequest {
@@ -661,6 +664,7 @@ impl ConversationRequest {
             reasoning: ReasoningRequest::Omit,
             parallel_tool_calls: None,
             temperature: None,
+            max_output_tokens: None,
         }
     }
 
