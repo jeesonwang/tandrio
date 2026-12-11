@@ -57,6 +57,7 @@ pub use images::{image_dir_for, SessionImageStore, StagedImages};
 #[cfg(any(test, feature = "test-support"))]
 pub use lease::{arm_writer_pause_for_test, WriterPause, WriterPauseGate};
 pub use lease::{session_write_lock_path, SessionWriteLease};
+pub use model_context::omit_excluded_turns;
 #[cfg(any(test, feature = "test-support"))]
 pub use persist::fault as persist_fault;
 pub use persist::{
@@ -148,6 +149,7 @@ pub struct CompactCommitBudget {
 /// that survived the commit, not a scan of user or reminder text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedCompaction {
+    pub applied: bool,
     pub is_v4: bool,
     pub excluded_prompt_indexes: std::collections::BTreeSet<u64>,
     pub epoch: u64,

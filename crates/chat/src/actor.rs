@@ -4292,6 +4292,7 @@ async fn commit_compact(
     // Both possible return allocations and their claims are admitted before
     // the first rewrite. The confirmed branch only moves its prepared result.
     let committed_receipt = CommittedCompaction {
+        applied: true,
         is_v4: persistence.is_v4(),
         excluded_prompt_indexes: Default::default(),
         epoch: next_epoch,
@@ -4299,6 +4300,7 @@ async fn commit_compact(
         retained_summary: retained_compaction_summary(&next),
     };
     let unchanged_receipt = CommittedCompaction {
+        applied: false,
         is_v4: persistence.is_v4(),
         excluded_prompt_indexes: Default::default(),
         epoch: *history_epoch,
@@ -4503,6 +4505,79 @@ mod tests {
             .unwrap()
             .request;
         assert_eq!(built.image_root, None);
+    }
+
+    #[tokio::test]
+    async fn commit_compact_sets_applied_true_and_errors_on_rewrite_faults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compact-applied.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("u1".into(), 1)
+            .await
+            .unwrap();
+        chat.push_assistant(protocol::AssistantItem {
+            content: "a1".into(),
+            tool_calls: Vec::new(),
+            created_at: None,
+            display: None,
+            phase: None,
+            responses_tool_ids_paired: None,
+        })
+        .await
+        .unwrap();
+        chat.push_indexed_user_message("u2".into(), 2)
+            .await
+            .unwrap();
+
+        let snap = chat.snapshot_for_compact().await.unwrap();
+        let candidate = vec![
+            protocol::ConversationItem::system("sys"),
+            protocol::ConversationItem::indexed_user("u2", 2),
+            protocol::ConversationItem::SystemReminder(protocol::SystemReminderItem {
+                content: format!("{}summary body", crate::CONTINUATION_PREFIX),
+                compaction_summary: true,
+            }),
+        ];
+        let budget = || crate::CompactCommitBudget {
+            context_window: 100_000,
+            estimate: std::sync::Arc::new(|_| 100),
+        };
+        let receipt = chat
+            .commit_compact(snap.clone(), candidate.clone(), budget())
+            .await
+            .expect("normal commit_compact must succeed");
+        assert!(receipt.applied);
+        assert!(receipt.epoch > snap.history_epoch);
+
+        // Pre-rename fault fails before commit without advancing epoch or mutating items.
+        let snap_pre = chat.snapshot_for_compact().await.unwrap();
+        let items_before_pre = chat.items().await.unwrap();
+        crate::persist::fault::fail_atomic_replace_for(path.clone());
+        let pre_err = chat
+            .commit_compact(snap_pre.clone(), candidate.clone(), budget())
+            .await
+            .expect_err("pre-rename rewrite fault must return Err");
+        assert!(
+            matches!(pre_err, ChatError::PersistenceFailed(_)),
+            "{pre_err:?}"
+        );
+        assert_eq!(chat.history_epoch().await.unwrap(), snap_pre.history_epoch);
+        assert_eq!(chat.items().await.unwrap(), items_before_pre);
+
+        // Post-rename double reopen failure surfaces Err(PersistenceFailed(_)).
+        let snap_reopen = chat.snapshot_for_compact().await.unwrap();
+        crate::persist::fault::fail_reopen_after_rewrite_for(path.clone());
+        crate::persist::fault::fail_reopen_after_rewrite_for(path);
+        let reopen_err = chat
+            .commit_compact(snap_reopen, candidate, budget())
+            .await
+            .expect_err("double post-rename reopen failure must return Err");
+        assert!(
+            matches!(reopen_err, ChatError::PersistenceFailed(_)),
+            "{reopen_err:?}"
+        );
     }
 }
 

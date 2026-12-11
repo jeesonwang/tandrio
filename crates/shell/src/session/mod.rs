@@ -23,6 +23,7 @@ pub use processing::{
 pub(crate) mod file_read_history;
 mod handle;
 mod mentions;
+mod model_switch;
 pub(crate) mod reload;
 mod rewind_cmd;
 pub mod rewind_state;
@@ -85,6 +86,7 @@ pub use handle::{
     ActorExitProbe, ClientPromptReceipts, SessionHandle, SubagentHostHandle, SubmittedOperation,
     SubmittedPrompt, SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
 };
+pub use model_switch::{ModelSwitchError, ModelSwitchFitStatus, ModelSwitchSuccess};
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
