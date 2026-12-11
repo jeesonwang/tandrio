@@ -19395,14 +19395,21 @@ mod resume_live_source_tests {
         release.notify_one();
 
         timeout(Duration::from_secs(3), async {
-            while turn_ended.load(Ordering::SeqCst) < 1 {
+            loop {
+                let done = turn_ended.load(Ordering::SeqCst) >= 1;
+                let cleared = shared_tui
+                    .lock()
+                    .unwrap()
+                    .bound_changes_parent_name
+                    .is_none();
+                if done && cleared {
+                    break;
+                }
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("turn should finish");
-
-        let cleared_name = shared_tui.lock().unwrap().bound_changes_parent_name.clone();
+        .expect("turn should finish and clear stale parent name");
 
         input_tx.send(InputEvent::Line("/exit".into())).unwrap();
         let code = timeout(Duration::from_secs(3), ui)
@@ -19410,6 +19417,6 @@ mod resume_live_source_tests {
             .expect("ui should finish")
             .expect("ui task");
         assert_eq!(code, 0);
-        assert_eq!(cleared_name, None);
+        assert_eq!(shared_tui.lock().unwrap().bound_changes_parent_name, None);
     }
 }

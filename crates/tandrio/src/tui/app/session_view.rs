@@ -208,7 +208,7 @@ impl TuiView {
         self.overlays.status = None;
         self.overlays.subagents = None;
         self.overlays.close(OverlayKind::Agents);
-        self.overlays.changes = None;
+        self.overlays.close(OverlayKind::Changes);
         self.overlays.model = None;
         self.overlays.effort = None;
         self.overlays.fork = None;
