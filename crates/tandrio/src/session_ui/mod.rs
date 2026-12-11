@@ -68,9 +68,10 @@ pub(crate) use overlay_build::{
     cached_skill, copy_overlay_from_items, entry_from_scan_meta, finish_skills_reload,
     handle_model_command, model_overlay_from, open_mcps_overlay, open_session_picker,
     open_skills_overlay, preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay,
-    reload_model_catalog, rename_overlay_from, resume_picker_entries, rewind_picks_from_items,
-    rewind_preview, show_rewind_report, skills_overlay_items, status_overlay_from,
-    toggle_skill_enabled, try_invoke_skill, SkillReloadContext, SkillToggleContext,
+    reload_model_catalog, rename_overlay_from, resolve_parent_session_name, resume_picker_entries,
+    rewind_picks_from_items, rewind_preview, show_rewind_report, skills_overlay_items,
+    status_overlay_from, toggle_skill_enabled, try_invoke_skill, SkillReloadContext,
+    SkillToggleContext,
 };
 pub(crate) use overlay_build::{is_removed_skill_slash, unknown_skill_parts};
 pub(crate) use runtime::RouteMemory;

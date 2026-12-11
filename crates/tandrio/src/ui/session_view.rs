@@ -118,6 +118,9 @@ pub trait SessionView: Send {
     fn set_changes(&mut self, snapshot: &tools::TurnDiffSnapshot) {
         let _ = snapshot;
     }
+    fn set_changes_parent_name(&mut self, name: Option<&str>) {
+        let _ = name;
+    }
     fn needs_running_task_poll(&self) -> bool {
         false
     }

@@ -429,6 +429,9 @@ impl<V: SessionView> SessionView for RecordingView<V> {
             .push(snapshot.clone());
         self.inner.set_changes(snapshot);
     }
+    fn set_changes_parent_name(&mut self, name: Option<&str>) {
+        self.inner.set_changes_parent_name(name);
+    }
     fn bind_rail_tasks(&mut self, session_id: &str, generation: u64) {
         self.inner.bind_rail_tasks(session_id, generation);
     }
@@ -15215,6 +15218,9 @@ impl SessionView for SharedTuiView {
     fn set_changes(&mut self, snapshot: &tools::TurnDiffSnapshot) {
         self.0.lock().unwrap().set_changes(snapshot);
     }
+    fn set_changes_parent_name(&mut self, name: Option<&str>) {
+        self.0.lock().unwrap().set_changes_parent_name(name);
+    }
     fn needs_running_task_poll(&self) -> bool {
         self.0.lock().unwrap().needs_running_task_poll()
     }
@@ -18704,5 +18710,382 @@ mod resume_live_source_tests {
         let entry =
             crate::session_ui::entry_from_scan_meta(missing, meta, std::time::SystemTime::now());
         assert!(entry.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changes_turn_id_tracking_parent_name_and_stale_rejection() {
+        use crate::session_ui::resolve_parent_session_name;
+        use crate::tui::ChangesTurnScope;
+        use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffSnapshot};
+
+        // 1-6: Turn ID state machine, reverse-order events, stale snapshot rejection, and bind_changes reset.
+        let mut view = TuiView::headless_for_test(90, 24);
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::None);
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.bound_changes_parent_name, None);
+
+        view.bind_changes("parent-1");
+        view.set_changes_parent_name(Some("Stale title"));
+        assert_eq!(
+            view.bound_changes_parent_name.as_deref(),
+            Some("Stale title")
+        );
+
+        // Turn 1 starts, completes with Ready snapshot, then ends.
+        view.apply_event(&SessionEvent::PromptStarted {
+            prompt_id: "turn-1".into(),
+            text: "First task".into(),
+            skill_name: None,
+        });
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+        assert!(view.changes_loading_for_new_turn());
+
+        let turn1_snap = TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-1".into()),
+            revision: 2,
+            availability: ChangesAvailability::Ready,
+            files: vec![FileChangeSnapshot {
+                path: "src/lib.rs".into(),
+                status: FileChangeStatus::Modified,
+                additions: Some(4),
+                deletions: Some(1),
+            }],
+        };
+        view.set_changes(&turn1_snap);
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+
+        view.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "turn-1".into(),
+            outcome: TurnOutcome::Completed {
+                final_text: "done".into(),
+            },
+        });
+        assert_eq!(
+            view.changes_turn_scope(),
+            ChangesTurnScope::LastCompletedTurn
+        );
+        assert!(!view.changes_loading_for_new_turn());
+
+        // Turn 2 starts before turn-2 snapshot arrives -> loading becomes true while scope is CurrentTurn.
+        view.apply_event(&SessionEvent::PromptStarted {
+            prompt_id: "turn-2".into(),
+            text: "Second task".into(),
+            skill_name: None,
+        });
+        assert!(view.changes_loading_for_new_turn());
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+
+        // Turn 2 snapshot arrives -> loading becomes false.
+        view.set_changes(&TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-2".into()),
+            revision: 3,
+            availability: ChangesAvailability::Ready,
+            files: Vec::new(),
+        });
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+
+        // Error also clears active_parent_turn_id back to LastCompletedTurn.
+        view.apply_event(&SessionEvent::Error {
+            message: "transient".into(),
+        });
+        assert_eq!(
+            view.changes_turn_scope(),
+            ChangesTurnScope::LastCompletedTurn
+        );
+        assert!(!view.changes_loading_for_new_turn());
+
+        // Reverse order: turn-3 snapshot arrives before BackgroundWakeStarted { turn_id: "turn-3" }.
+        view.set_changes(&TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-3".into()),
+            revision: 4,
+            availability: ChangesAvailability::Ready,
+            files: Vec::new(),
+        });
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(
+            view.changes_turn_scope(),
+            ChangesTurnScope::LastCompletedTurn
+        );
+        view.apply_event(&SessionEvent::BackgroundWakeStarted {
+            turn_id: "turn-3".into(),
+            task_ids: vec!["task-1".into()],
+        });
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+
+        // Stale snapshot rejection: lower revision or mismatched parent_session_id is dropped.
+        view.set_changes(&TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-1".into()),
+            revision: 2,
+            availability: ChangesAvailability::Unavailable,
+            files: Vec::new(),
+        });
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+        assert!(!view.changes_loading_for_new_turn());
+        view.set_changes(&TurnDiffSnapshot {
+            parent_session_id: "other-parent".into(),
+            turn_id: Some("other-turn".into()),
+            revision: 99,
+            availability: ChangesAvailability::Unavailable,
+            files: Vec::new(),
+        });
+        assert!(!view.changes_loading_for_new_turn());
+
+        // Switching session via bind_changes resets active_parent_turn_id, changes to Loading, and parent name.
+        view.bind_changes("parent-2");
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::None);
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.bound_changes_parent_name, None);
+
+        // 7a: resolve_parent_session_name priority: manual rename > first valid user turn > None.
+        let env_item = ConversationItem::user(format!(
+            "{}\n  <cwd>/tmp</cwd>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let image_only_user = ConversationItem::User(protocol::UserItem {
+            client_message: None,
+            content: "  \n ".into(),
+            images: vec![ImageRef::path("img.png")],
+            prompt_index: None,
+            skill_invocation: None,
+            created_at: None,
+            interjection: false,
+            user_authored_text: None,
+        });
+        assert_eq!(
+            resolve_parent_session_name(&[
+                ConversationItem::system("sys"),
+                env_item.clone(),
+                ConversationItem::user("   \t\n "),
+                image_only_user.clone(),
+            ]),
+            None
+        );
+
+        let long_prompt = format!("  {}  ", "a".repeat(chat::SESSION_PREVIEW_TITLE_CHARS + 10));
+        assert_eq!(
+            resolve_parent_session_name(&[
+                ConversationItem::system("sys"),
+                env_item.clone(),
+                image_only_user.clone(),
+                ConversationItem::user(long_prompt),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: Some(protocol::SessionCreationSource::Interactive),
+                }),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: Some("Auto generated".into()),
+                    manual: false,
+                    creation_source: None,
+                }),
+            ]),
+            Some("a".repeat(chat::SESSION_PREVIEW_TITLE_CHARS))
+        );
+
+        assert_eq!(
+            resolve_parent_session_name(&[
+                ConversationItem::user("Fix login bug"),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: Some("  Release prep  ".into()),
+                    manual: true,
+                    creation_source: None,
+                }),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: Some(protocol::SessionCreationSource::Interactive),
+                }),
+            ]),
+            Some("Release prep".into())
+        );
+
+        assert_eq!(
+            resolve_parent_session_name(&[
+                ConversationItem::user("Fix login bug"),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: Some("Release prep".into()),
+                    manual: true,
+                    creation_source: None,
+                }),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: None,
+                }),
+            ]),
+            Some("Fix login bug".into())
+        );
+
+        // 7b: Live session loop updates bound_changes_parent_name on first user turn, /rename, and /rename --reset,
+        // and routes /changes and /changes extra cleanly.
+        let (handle, _cwd) = spawn_scripted(
+            vec![completed_text("ok")],
+            Arc::new(AtomicPermission::deny_by_default()),
+        )
+        .await;
+        let events = handle.subscribe().unwrap();
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+        let shared_tui = Arc::new(Mutex::new(TuiView::headless_for_test(90, 24)));
+        let mut view = RecordingView::with_inner(SharedTuiView(Arc::clone(&shared_tui)));
+        let systems = view.systems.clone();
+        let turn_ended = view.turn_ended.clone();
+
+        let ui = tokio::spawn(async move {
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                factory,
+                &mut view,
+            )
+            .await
+        });
+
+        assert_eq!(shared_tui.lock().unwrap().bound_changes_parent_name, None);
+
+        input_tx
+            .send(InputEvent::Line("  Fix   login\nbug  ".into()))
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            while turn_ended.load(Ordering::SeqCst) < 1 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first turn should complete");
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .bound_changes_parent_name
+                .as_deref(),
+            Some("Fix login bug")
+        );
+
+        input_tx
+            .send(InputEvent::Line("/rename Release prep".into()))
+            .unwrap();
+        wait_for_recorded(&systems, "renamed").await;
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .bound_changes_parent_name
+                .as_deref(),
+            Some("Release prep")
+        );
+
+        input_tx
+            .send(InputEvent::Line("/rename --reset".into()))
+            .unwrap();
+        wait_for_recorded(&systems, "title reset").await;
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .bound_changes_parent_name
+                .as_deref(),
+            Some("Fix login bug")
+        );
+
+        input_tx
+            .send(InputEvent::Line("/changes extra".into()))
+            .unwrap();
+        wait_for_recorded(&systems, "invalid usage for /changes; usage: /changes").await;
+
+        input_tx.send(InputEvent::Line("/changes".into())).unwrap();
+        wait_for_recorded(&systems, "No recorded changes this turn").await;
+
+        input_tx.send(InputEvent::OpenChanges).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .filter(|line| line.as_str() == "No recorded changes this turn")
+                .count()
+                < 2
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("InputEvent::OpenChanges must route to open_changes_overlay_or_text");
+
+        // Subagent composer /changes and /changes extra handling.
+        {
+            let mut tui = shared_tui.lock().unwrap();
+            tui.set_subagents(&[tools::AgentSnapshot {
+                root_session_id: "root".into(),
+                session_id: "child-1".into(),
+                parent_session_id: "root".into(),
+                canonical_path: "/root/child-1".into(),
+                task_name: "worker".into(),
+                role_name: "default".into(),
+                status: tools::AgentStatus::Running,
+                resident: true,
+                resumable: true,
+                last_turn_id: None,
+                active_turn_id: None,
+                message: None,
+                result_truncated: false,
+                session_path: None,
+                reload_failure: None,
+                task_line: None,
+                activity_name: None,
+                activity_summary: None,
+                segment_started_at: None,
+            }]);
+            assert!(!tui.overlay_open(OverlayKind::Changes));
+            tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+            let _ = tui.handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::from(KeyCode::Enter),
+            ));
+            let _ = tui.draw();
+            assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+
+            tui.set_input("/changes extra");
+            let bad = tui.handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ));
+            assert!(bad.is_none());
+            assert_eq!(tui.input_text(), "/changes extra");
+            assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+            assert_eq!(
+                tui.toast.as_ref().map(|t| t.text.as_str()),
+                Some("Usage: /changes")
+            );
+
+            tui.set_input("/changes");
+            let open = tui.handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ));
+            assert_eq!(open, Some(InputEvent::OpenChanges));
+            assert!(tui.input_is_empty());
+            assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+        }
+
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        let code = timeout(Duration::from_secs(3), ui)
+            .await
+            .expect("ui should finish")
+            .expect("ui task");
+        assert_eq!(code, 0);
     }
 }

@@ -10,8 +10,9 @@ use shell::SessionCommand;
 
 use super::commands::apply_setting_cycle;
 use super::overlay_build::{
-    ephemeral_info, handle_subagent_copy_command, session_operation_error, start_mcp_reconnect,
-    start_skills_reload, toggle_skill_enabled, SkillToggleContext,
+    ephemeral_info, handle_subagent_copy_command, open_changes_overlay_or_text,
+    session_operation_error, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
+    SkillToggleContext,
 };
 use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime, SubagentCancelResult, SubagentSubmitResult};
@@ -614,6 +615,10 @@ impl SessionRuntime {
             }
             InputEvent::CycleSetting(id) => {
                 apply_setting_cycle(self, id, view);
+                None
+            }
+            InputEvent::OpenChanges => {
+                open_changes_overlay_or_text(&self.handle, view);
                 None
             }
             InputEvent::OpenTasks => {

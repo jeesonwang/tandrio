@@ -20,6 +20,8 @@ impl TuiView {
     pub(crate) fn bind_changes(&mut self, session_id: &str) {
         self.changes_generation = self.changes_generation.saturating_add(1);
         self.bound_changes_session = session_id.to_string();
+        self.active_parent_turn_id = None;
+        self.bound_changes_parent_name = None;
         self.changes = tools::TurnDiffSnapshot {
             parent_session_id: session_id.to_string(),
             turn_id: None,
@@ -28,6 +30,24 @@ impl TuiView {
             files: Vec::new(),
         };
         self.dirty = true;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn changes_loading_for_new_turn(&self) -> bool {
+        self.active_parent_turn_id
+            .as_deref()
+            .is_some_and(|id| self.changes.turn_id.as_deref() != Some(id))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn changes_turn_scope(&self) -> ChangesTurnScope {
+        if self.active_parent_turn_id.is_some() {
+            ChangesTurnScope::CurrentTurn
+        } else if self.changes.turn_id.is_some() {
+            ChangesTurnScope::LastCompletedTurn
+        } else {
+            ChangesTurnScope::None
+        }
     }
 
     #[cfg(test)]
@@ -219,6 +239,18 @@ impl SessionView for TuiView {
         }
         if matches!(event, SessionEvent::TurnEnded { .. }) {
             self.branch_cache.request_refresh();
+        }
+        match event {
+            SessionEvent::PromptStarted { prompt_id, .. } => {
+                self.active_parent_turn_id = Some(prompt_id.clone());
+            }
+            SessionEvent::BackgroundWakeStarted { turn_id, .. } => {
+                self.active_parent_turn_id = Some(turn_id.clone());
+            }
+            SessionEvent::TurnEnded { .. } | SessionEvent::Error { .. } => {
+                self.active_parent_turn_id = None;
+            }
+            _ => {}
         }
         if let SessionEvent::TodosUpdated {
             items, generation, ..
@@ -646,6 +678,17 @@ impl SessionView for TuiView {
         TuiView::set_changes(self, snapshot);
     }
 
+    fn set_changes_parent_name(&mut self, name: Option<&str>) {
+        let next = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        if self.bound_changes_parent_name != next {
+            self.bound_changes_parent_name = next;
+            self.dirty = true;
+        }
+    }
+
     fn needs_running_task_poll(&self) -> bool {
         !self.running.is_empty()
     }
@@ -695,6 +738,8 @@ impl SessionView for TuiView {
             self.close_modal();
         }
         self.root_session_id.clear();
+        self.active_parent_turn_id = None;
+        self.bound_changes_parent_name = None;
         self.active_spawned_foreground_bashes.clear();
         self.subagent_view_stack.clear();
         self.subagent_mirrors.clear();

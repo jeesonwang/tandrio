@@ -260,6 +260,14 @@ impl TuiTerminal {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangesTurnScope {
+    CurrentTurn,
+    LastCompletedTurn,
+    None,
+}
+
 pub struct TuiView {
     terminal: TuiTerminal,
     entered: bool,
@@ -290,6 +298,8 @@ pub struct TuiView {
     subagents: Vec<tools::AgentSnapshot>,
     changes: tools::TurnDiffSnapshot,
     bound_changes_session: String,
+    pub(crate) bound_changes_parent_name: Option<String>,
+    active_parent_turn_id: Option<String>,
     changes_generation: u64,
     running: Vec<tools::RunningTaskSnapshot>,
     pub(crate) rail_task_snapshot: Option<crate::ui::RailTaskSnapshot>,
@@ -476,6 +486,8 @@ impl TuiView {
             subagents: Vec::new(),
             changes: empty_turn_diff(),
             bound_changes_session: String::new(),
+            bound_changes_parent_name: None,
+            active_parent_turn_id: None,
             changes_generation: 0,
             running: Vec::new(),
             rail_task_snapshot: None,

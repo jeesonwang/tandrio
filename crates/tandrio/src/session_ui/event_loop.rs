@@ -23,8 +23,9 @@ use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 use super::commands::send_prompt;
 use super::overlay_build::{
     current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
-    notify_user, refresh_mcps_overlay, session_operation_error, show_rewind_report,
-    sync_skills_cache_and_view, SkillReloadContext,
+    notify_user, refresh_mcps_overlay, resolve_parent_session_name, session_operation_error,
+    show_rewind_report, sync_changes_parent_name, sync_changes_parent_name_for_prompt_started,
+    sync_changes_parent_name_from_items, sync_skills_cache_and_view, SkillReloadContext,
 };
 use super::rail_tasks::RailTaskRefresh;
 use super::runtime::{
@@ -458,8 +459,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         #[cfg(test)]
         resume_scan_hooks: None,
     };
-    if let Ok(items) = rt.handle.items().await {
-        rt.seed_completed_tasks(&items);
+    let initial_items = rt.handle.items().await.ok();
+    if let Some(items) = initial_items.as_deref() {
+        rt.seed_completed_tasks(items);
     }
     rt.sync_status_from_live();
     let mut rail_tasks = RailTaskRefresh::default();
@@ -516,6 +518,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     let mut changes_rx = rt.handle.subscribe_turn_diff();
     let mut changes_open = true;
     publish_bound_changes(view, &rt.handle, &mut changes_rx);
+    if let Some(items) = initial_items.as_deref() {
+        sync_changes_parent_name_from_items(items, view);
+    }
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
@@ -593,8 +598,12 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             let _ = tx.send(());
                         }
                     }
-                    if matches!(event, SessionEvent::PromptStarted { .. }) {
+                    if let SessionEvent::PromptStarted { text, .. } = &event {
                         rt.images_omitted_noted = false;
+                        sync_changes_parent_name_for_prompt_started(&rt.handle, text, view).await;
+                    }
+                    if let SessionEvent::PromptSteered { text, .. } = &event {
+                        sync_changes_parent_name_for_prompt_started(&rt.handle, text, view).await;
                     }
                     if matches!(event, SessionEvent::ImagesOmitted) && !rt.images_omitted_noted {
                         rt.images_omitted_noted = true;
@@ -664,6 +673,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         };
                         tracing::info!(target: "tandrio::prompt_cache", kind = "prompt_finished",
                             session_id = rt.handle.session_id().as_str(), status);
+                        if !matches!(rt.after_cancel, AfterCancel::Exit(_)) {
+                            if let Ok(items) = rt.handle.items().await {
+                                if let Some(name) = resolve_parent_session_name(&items) {
+                                    view.set_changes_parent_name(Some(&name));
+                                }
+                            }
+                        }
                         // The actor sends TurnEnded before the restore oneshot.
                         // An empty receiver must stay so this arm does not splice.
                         match take_turn_ended_restore(&mut rt.cancel_wait) {
@@ -941,7 +957,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         if report.message == "rewound" {
                             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
                             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
-                            view.replace_items(&rt.handle.items().await.unwrap_or_default());
+                            let items = rt.handle.items().await.unwrap_or_default();
+                            view.replace_items(&items);
+                            sync_changes_parent_name_from_items(&items, view);
                             refresh_route_chrome(&mut rt, view);
                             if let Some(prompt) = report.prompt_text.as_deref() {
                                 view.set_input(prompt);
@@ -1042,8 +1060,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                         rt.echoed.clear();
                         rt.reported_completed_tasks.clear();
-                        if let Ok(items) = rt.handle.items().await {
-                            rt.seed_completed_tasks(&items);
+                        let replaced_items = rt.handle.items().await.ok();
+                        if let Some(items) = replaced_items.as_deref() {
+                            rt.seed_completed_tasks(items);
                         }
                         rt.running_key = None;
                         rt.status.used_tokens = None;
@@ -1059,6 +1078,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         changes_rx = rt.handle.subscribe_turn_diff();
                         changes_open = true;
                         publish_bound_changes(view, &rt.handle, &mut changes_rx);
+                        if let Some(items) = replaced_items.as_deref() {
+                            sync_changes_parent_name_from_items(items, view);
+                        }
                         match post_replace {
                             PostReplaceAction::None => {}
                             PostReplaceAction::Forked {
@@ -1089,6 +1111,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                             view,
                                             &format!("failed to name forked session: {err}"),
                                         );
+                                    } else {
+                                        sync_changes_parent_name(&rt.handle, view).await;
                                     }
                                 }
                                 let notice = if into_worktree {

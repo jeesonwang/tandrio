@@ -9,7 +9,10 @@ use crate::config::{
     write_top_level_string, write_top_level_u8, ConfigDocument, ConfigWriteError, CredentialPolicy,
     FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog, DEFAULT_MODEL,
 };
-use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
+use crate::input::{
+    parse_input, parse_tui_changes_command, split_continuation, ParsedInput, SlashCommand,
+    TuiChangesCommand, SKILL_GONE,
+};
 use crate::permission_ui::InteractivePermission;
 use crate::settings_menu::{
     cycle, startup_choices, startup_selection, SettingId, SettingsSnapshot,
@@ -26,11 +29,11 @@ use tools::PermissionDecision;
 use super::overlay_build::{
     cached_skill, ephemeral_info, handle_copy_command, handle_effort_command, handle_model_command,
     handle_queue_command, handle_rename_command, handle_status_command, is_removed_skill_slash,
-    mcp_tools_map, model_notice, open_agents_overlay_or_text, open_mcps_overlay,
-    open_session_picker, open_skills_overlay, open_subagents_overlay_or_text, open_tasks_overlay,
-    rewind_picks_from_items, session_operation_error, show_help, start_mcp_reconnect,
-    start_resources_reload, start_skills_reload, sync_skills_cache_and_view, try_invoke_skill,
-    unknown_skill_parts,
+    mcp_tools_map, model_notice, open_agents_overlay_or_text, open_changes_overlay_or_text,
+    open_mcps_overlay, open_session_picker, open_skills_overlay, open_subagents_overlay_or_text,
+    open_tasks_overlay, rewind_picks_from_items, session_operation_error, show_help,
+    start_mcp_reconnect, start_resources_reload, start_skills_reload, sync_skills_cache_and_view,
+    try_invoke_skill, unknown_skill_parts,
 };
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
@@ -475,6 +478,16 @@ impl SessionRuntime {
             Some(buf) => format!("{buf}\n{line}"),
             None => line,
         };
+
+        if let Some(cmd) = parse_tui_changes_command(&text) {
+            match cmd {
+                TuiChangesCommand::Open => open_changes_overlay_or_text(&self.handle, view),
+                TuiChangesCommand::InvalidUsage => {
+                    session_operation_error(view, "invalid usage for /changes; usage: /changes");
+                }
+            }
+            return None;
+        }
 
         match parse_input(&text) {
             ParsedInput::Empty => {}

@@ -129,6 +129,7 @@ pub enum InputEvent {
     },
     CyclePermission,
     CycleSetting(SettingId),
+    OpenChanges,
     OpenTasks,
     TasksSelectPage {
         owner_session_id: Option<String>,

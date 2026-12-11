@@ -198,6 +198,7 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
+                OverlayOpen::Changes => OverlayAck::Unhosted,
             },
             OverlayCommand::Refresh(refresh) => {
                 let hosted = match &refresh {
@@ -329,6 +330,7 @@ impl TuiView {
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }
+                    OverlayKind::Changes => {}
                 }
                 if kind != OverlayKind::Queue {
                     self.sync_queue_card_slot();

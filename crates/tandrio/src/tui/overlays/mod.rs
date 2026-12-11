@@ -278,6 +278,7 @@ impl OverlayHost {
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
             }
+            OverlayOpen::Changes => OverlayAck::Unhosted,
         }
     }
 
@@ -363,6 +364,7 @@ impl OverlayHost {
             OverlayKind::Delete => self.delete = None,
             OverlayKind::Settings => self.settings = None,
             OverlayKind::Tasks => self.tasks = None,
+            OverlayKind::Changes => {}
         }
         if matches!(
             kind,
@@ -487,6 +489,7 @@ impl OverlayHost {
             OverlayKind::Delete => self.delete.is_some(),
             OverlayKind::Settings => self.settings.is_some(),
             OverlayKind::Tasks => self.tasks.is_some(),
+            OverlayKind::Changes => false,
         }
     }
 
