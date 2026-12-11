@@ -607,6 +607,31 @@ fn estimate_candidate_request_tokens(
     estimate_request_token_budget(&request).input_tokens()
 }
 
+fn estimate_candidate_request_tokens_excluding(
+    items: &[ConversationItem],
+    excluded: Option<&BTreeSet<u64>>,
+    tool_defs: &[protocol::ToolSpec],
+    extension_context: &str,
+    provider_scope: &ProviderScope,
+    accepts_images: bool,
+) -> u64 {
+    let visible;
+    let items = match excluded {
+        Some(excluded) if !excluded.is_empty() => {
+            visible = chat::omit_excluded_turns(items, excluded);
+            &visible
+        }
+        _ => items,
+    };
+    estimate_candidate_request_tokens(
+        items,
+        tool_defs,
+        extension_context,
+        provider_scope,
+        accepts_images,
+    )
+}
+
 #[derive(Clone, Copy)]
 enum CompactInputStage {
     Verbatim,
@@ -1173,8 +1198,9 @@ async fn compact_full_replace(
             .map(|skeleton| {
                 let mut skeleton = chat::overlay_live_envelope(skeleton, &items);
                 protocol::apply_environment_context(&mut skeleton, live_environment.clone());
-                estimate_candidate_request_tokens(
+                estimate_candidate_request_tokens_excluding(
                     &skeleton,
+                    Some(&excluded),
                     &tool_defs,
                     extension_context,
                     spec.target_scope,
@@ -1202,8 +1228,9 @@ async fn compact_full_replace(
                 };
                 check_items = chat::overlay_live_envelope(check_items, &items);
                 protocol::apply_environment_context(&mut check_items, live_environment.clone());
-                let req_tokens = estimate_candidate_request_tokens(
+                let req_tokens = estimate_candidate_request_tokens_excluding(
                     &check_items,
+                    Some(&excluded),
                     &tool_defs,
                     extension_context,
                     spec.target_scope,
@@ -1239,6 +1266,7 @@ async fn compact_full_replace(
     let fit_scope = target_spec.map_or(&ctx.provider_scope, |spec| spec.target_scope);
     let fit_accepts_images =
         target_spec.map_or(ctx.accepts_images, |spec| spec.target_accepts_images);
+    let target_excluded = target_spec.map(|_| &excluded);
     let fitted = loop {
         let required_notices: Vec<ConversationItem> = last_turn_anchor_index(&items)
             .map(|index| &items[index + 1..])
@@ -1538,23 +1566,29 @@ async fn compact_full_replace(
             }
         };
         let mut fitted = new_items;
-        let assembled_request_tokens = estimate_candidate_request_tokens(
+        let assembled_request_tokens = estimate_candidate_request_tokens_excluding(
             &fitted,
+            target_excluded,
             &tool_defs,
             extension_context,
             fit_scope,
             fit_accepts_images,
         );
         if assembled_request_tokens > fit_budget {
-            fitted = shrink_assembled_history(
+            fitted = shrink_assembled_history_excluding(
                 fitted,
                 assembled_request_tokens,
                 fit_budget,
+                &tool_defs,
+                extension_context,
+                fit_scope,
                 fit_accepts_images,
+                target_excluded,
             );
         }
-        if estimate_candidate_request_tokens(
+        if estimate_candidate_request_tokens_excluding(
             &fitted,
+            target_excluded,
             &tool_defs,
             extension_context,
             fit_scope,
@@ -1570,11 +1604,13 @@ async fn compact_full_replace(
                     extension_context,
                     fit_scope,
                     fit_accepts_images,
+                    target_excluded,
                 );
             }
         }
-        if estimate_candidate_request_tokens(
+        if estimate_candidate_request_tokens_excluding(
             &fitted,
+            target_excluded,
             &tool_defs,
             extension_context,
             fit_scope,
@@ -1611,8 +1647,9 @@ async fn compact_full_replace(
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
-    let candidate_tokens = estimate_candidate_request_tokens(
+    let candidate_tokens = estimate_candidate_request_tokens_excluding(
         &fitted,
+        target_excluded,
         &tool_defs,
         extension_context,
         fit_scope,
@@ -1633,6 +1670,7 @@ async fn compact_full_replace(
     let tools_for_budget = tool_defs.clone();
     let extension_for_budget = extension_context.to_string();
     let scope = fit_scope.clone();
+    let excluded_for_budget = target_excluded.cloned();
     // An irreducible skeleton may still exceed the window for standard compaction.
     // Target-constrained compaction rejects overflow above and enforces strict target budget B.
     let budget = CompactCommitBudget {
@@ -1641,8 +1679,9 @@ async fn compact_full_replace(
             |spec| spec.target_budget_tokens,
         ),
         estimate: Arc::new(move |merged| {
-            estimate_candidate_request_tokens(
+            estimate_candidate_request_tokens_excluding(
                 merged,
+                excluded_for_budget.as_ref(),
                 &tools_for_budget,
                 &extension_for_budget,
                 &scope,
@@ -1689,8 +1728,9 @@ async fn compact_full_replace(
             drainer.on_messages_compacted(&compacted_agent_message_ids);
         }
     }
-    let request_tokens = estimate_candidate_request_tokens(
+    let request_tokens = estimate_candidate_request_tokens_excluding(
         &committed,
+        target_excluded,
         &tool_defs,
         extension_context,
         fit_scope,
@@ -2189,6 +2229,7 @@ fn fit_agents_md_compaction_reminder(
     extension_context: &str,
     scope: &ProviderScope,
     accepts_images: bool,
+    excluded: Option<&BTreeSet<u64>>,
 ) -> Vec<ConversationItem> {
     let Some(idx) = fitted.iter().position(|item| {
         matches!(
@@ -2203,8 +2244,9 @@ fn fit_agents_md_compaction_reminder(
     if let ConversationItem::SystemReminder(r) = &mut fitted[idx] {
         r.content = manifest_only;
     }
-    if estimate_candidate_request_tokens(
+    if estimate_candidate_request_tokens_excluding(
         &fitted,
+        excluded,
         tool_defs,
         extension_context,
         scope,
@@ -2224,8 +2266,9 @@ fn fit_agents_md_compaction_reminder(
         if let ConversationItem::SystemReminder(r) = &mut fitted[idx] {
             r.content = trimmed;
         }
-        if estimate_candidate_request_tokens(
+        if estimate_candidate_request_tokens_excluding(
             &fitted,
+            excluded,
             tool_defs,
             extension_context,
             scope,
@@ -2426,6 +2469,47 @@ fn lossy_input_budget(context_window: u64, tool_tokens: u64) -> u64 {
     (context_window.saturating_mul(7) / 10)
         .saturating_sub(tool_tokens)
         .max(1)
+}
+
+fn shrink_assembled_history_excluding(
+    mut fitted: Vec<ConversationItem>,
+    mut assembled_request_tokens: u64,
+    context_window: u64,
+    tool_defs: &[protocol::ToolSpec],
+    extension_context: &str,
+    scope: &ProviderScope,
+    accepts_images: bool,
+    excluded: Option<&BTreeSet<u64>>,
+) -> Vec<ConversationItem> {
+    if excluded.is_none_or(BTreeSet::is_empty) {
+        return shrink_assembled_history(
+            fitted,
+            assembled_request_tokens,
+            context_window,
+            accepts_images,
+        );
+    }
+    while assembled_request_tokens > context_window {
+        let next = shrink_assembled_history(
+            fitted.clone(),
+            assembled_request_tokens,
+            context_window,
+            accepts_images,
+        );
+        if next == fitted {
+            break;
+        }
+        fitted = next;
+        assembled_request_tokens = estimate_candidate_request_tokens_excluding(
+            &fitted,
+            excluded,
+            tool_defs,
+            extension_context,
+            scope,
+            accepts_images,
+        );
+    }
+    fitted
 }
 
 fn shrink_assembled_history(
@@ -6360,5 +6444,229 @@ mod tests {
             1,
             "target compaction must NEVER retry a second summary pass"
         );
+    }
+
+    #[tokio::test]
+    async fn target_compaction_excludes_excluded_last_turn_from_budget_and_preserves_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let current_scope = ProviderScope::new(ApiBackend::ChatCompletions, "old", "old-model");
+        let target_scope = ProviderScope::new(ApiBackend::ChatCompletions, "new", "new-model");
+        let cancel = CancellationToken::new();
+
+        // Subcase A: Last turn (p2) is excluded and much larger than target_budget_tokens.
+        // Target compaction must judge budget on visible target reading view, succeed,
+        // preserve p2 in persisted items + excluded_prompt_indexes, and pass verify_final_target_fit.
+        let chat_a = ChatStateHandle::spawn(dir.path().join("excl_a.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let p1 = chat_a.reserve_prompt_index().await.unwrap();
+        chat_a
+            .push_indexed_user_message("visible turn 1".into(), p1)
+            .await
+            .unwrap();
+        chat_a
+            .push_assistant(AssistantItem {
+                content: "reply 1".into(),
+                tool_calls: vec![],
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        let p2 = chat_a.reserve_prompt_index().await.unwrap();
+        chat_a
+            .push_indexed_user_message("E".repeat(12_000), p2)
+            .await
+            .unwrap();
+        chat_a.associate_prompt_id("turn-excl-a", p2).await.unwrap();
+        chat_a
+            .exclude_turn_from_model_context("turn-excl-a")
+            .await
+            .unwrap();
+
+        let summary_text = "valid summary ".repeat(40);
+        let (sampler_a, _probe_a) =
+            scripted_handle_with_limits(vec![completed_text(&summary_text)], 64_000, 4_096);
+        let (ctx_a, _rx_a) = target_test_ctx(
+            dir.path(),
+            "excl_a.jsonl",
+            chat_a.clone(),
+            sampler_a,
+            current_scope.clone(),
+        );
+        let tools_snap = ctx_a.extensions.turn_snapshot(&ctx_a.bridge).tools;
+        let tool_defs = tools_snap.definitions();
+        let live_env = resolve_live_environment(&ctx_a);
+        let visible_base_tokens = estimate_candidate_request_tokens(
+            &[
+                ConversationItem::system("sys"),
+                ConversationItem::user(live_env.clone()),
+            ],
+            &tool_defs,
+            "",
+            &target_scope,
+            false,
+        );
+        // Budget fits visible reading view, while excluded p2 alone is 3,000+ tokens larger.
+        let budget_a = visible_base_tokens + 400;
+        let out_a = compact_chat_for_target(
+            &ctx_a,
+            &cancel,
+            None,
+            &tools_snap,
+            "",
+            &AtomicBool::new(false),
+            None,
+            TargetCompactionSpec {
+                target_scope: &target_scope,
+                target_accepts_images: false,
+                target_budget_tokens: budget_a,
+                summary_token_cap: 300,
+                require_verbatim_current_scope: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(out_a, CompactOutcome::Compacted { .. }),
+            "excluded last turn must not inflate target budget and fail with Size"
+        );
+        let excluded_after_a = chat_a.excluded_prompt_indexes().await.unwrap();
+        assert!(
+            excluded_after_a.contains(&p2),
+            "commit_compact must preserve excluded prompt boundary: {excluded_after_a:?}"
+        );
+        let items_after_a = chat_a.items().await.unwrap();
+        assert!(super::super::model_switch::verify_final_target_fit(
+            &items_after_a,
+            &excluded_after_a,
+            &live_env,
+            "",
+            &tool_defs,
+            &target_scope,
+            false,
+            &current_scope,
+            budget_a,
+        )
+        .is_ok());
+
+        // Subcase B: Huge excluded turn p2 followed by an un-excluded interjection + AgentMessage notice.
+        // Visible tail + notice fits target_budget_tokens, so initial_tail & shrink must NOT drop
+        // or over-truncate the notice because of p2's excluded token weight.
+        let chat_b = ChatStateHandle::spawn(dir.path().join("excl_b.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let bp1 = chat_b.reserve_prompt_index().await.unwrap();
+        chat_b
+            .push_indexed_user_message("visible turn 1".into(), bp1)
+            .await
+            .unwrap();
+        chat_b
+            .push_assistant(AssistantItem {
+                content: "reply 1".into(),
+                tool_calls: vec![],
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        let bp2 = chat_b.reserve_prompt_index().await.unwrap();
+        chat_b
+            .push_indexed_user_message("E".repeat(12_000), bp2)
+            .await
+            .unwrap();
+        chat_b
+            .associate_prompt_id("turn-excl-b", bp2)
+            .await
+            .unwrap();
+        chat_b
+            .exclude_turn_from_model_context("turn-excl-b")
+            .await
+            .unwrap();
+        chat_b
+            .push_item(ConversationItem::interjection_user("keep steer"))
+            .await
+            .unwrap();
+        chat_b
+            .append_agent_message(protocol::AgentMessageDraft {
+                message_id: "msg-keep".into(),
+                sender_session_id: "s-sub".into(),
+                sender_path: "/sub".into(),
+                recipient_session_id: "s-root".into(),
+                recipient_path: "/root".into(),
+                kind: protocol::AgentMessageKind::TurnResult,
+                turn_id: Some("t-keep".into()),
+                status: Some(protocol::AgentTurnStatus::Completed),
+                body: "keep this notice".into(),
+                truncated: false,
+            })
+            .await
+            .unwrap();
+
+        let items_b_before = chat_b.items().await.unwrap();
+        let notice_b = items_b_before.last().unwrap().clone();
+        let visible_skeleton_b = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user(live_env.clone()),
+            ConversationItem::interjection_user("keep steer"),
+            notice_b,
+            ConversationItem::SystemReminder(protocol::SystemReminderItem {
+                content: format!("{CONTINUATION_PREFIX}{summary_text}"),
+                compaction_summary: true,
+            }),
+        ];
+        let budget_b = estimate_candidate_request_tokens(
+            &visible_skeleton_b,
+            &tool_defs,
+            "",
+            &target_scope,
+            false,
+        ) + 100;
+        let (sampler_b, probe_b) =
+            scripted_handle_with_limits(vec![completed_text(&summary_text)], 64_000, 4_096);
+        let (ctx_b, _rx_b) = target_test_ctx(
+            dir.path(),
+            "excl_b.jsonl",
+            chat_b.clone(),
+            sampler_b,
+            current_scope.clone(),
+        );
+        let out_b = compact_chat_for_target(
+            &ctx_b,
+            &cancel,
+            None,
+            &tools_snap,
+            "",
+            &AtomicBool::new(false),
+            None,
+            TargetCompactionSpec {
+                target_scope: &target_scope,
+                target_accepts_images: false,
+                target_budget_tokens: budget_b,
+                summary_token_cap: 300,
+                require_verbatim_current_scope: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out_b, CompactOutcome::Compacted { .. }));
+        assert_eq!(probe_b.captured_requests().len(), 1);
+        let items_after_b = chat_b.items().await.unwrap();
+        assert!(
+            items_after_b.iter().any(|item| matches!(
+                item,
+                ConversationItem::AgentMessage(msg) if msg.message_id == "msg-keep"
+            )),
+            "retained notice after excluded turn must not be dropped due to excluded token inflation"
+        );
+        assert!(chat_b
+            .excluded_prompt_indexes()
+            .await
+            .unwrap()
+            .contains(&bp2));
     }
 }
