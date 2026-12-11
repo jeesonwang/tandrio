@@ -624,6 +624,13 @@ pub enum SessionEvent {
     ForegroundBashCleared {
         call_id: String,
     },
+    EffectivePermissionModeChanged {
+        executor_session_id: String,
+        workspace: Option<protocol::WorkspaceIdentity>,
+        configured_mode: super::PermissionMode,
+        effective_mode: super::PermissionMode,
+        trust: crate::host::WorkspaceTrust,
+    },
 }
 
 impl SessionEvent {
@@ -1188,6 +1195,16 @@ struct DeliveryShared {
     stop_cause: Mutex<Option<StopCause>>,
     identity: Mutex<EventIdentity>,
     budget_failed: AtomicBool,
+    effective_permission: Mutex<Option<EffectivePermissionSnapshot>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct EffectivePermissionSnapshot {
+    executor_session_id: String,
+    workspace: Option<protocol::WorkspaceIdentity>,
+    configured_mode: super::PermissionMode,
+    effective_mode: super::PermissionMode,
+    trust: crate::host::WorkspaceTrust,
 }
 
 /// Origin metadata for one route refresh event, carried with the event itself.
@@ -1412,6 +1429,7 @@ fn session_event_channel_with_limit(
         stop_cause: Mutex::new(None),
         identity: Mutex::new(EventIdentity::new(String::new(), String::new())),
         budget_failed: AtomicBool::new(false),
+        effective_permission: Mutex::new(None),
     });
     (
         SessionEventSender {
@@ -1436,6 +1454,46 @@ fn session_event_channel_with_limit(
 }
 
 impl SessionEventSender {
+    pub(crate) fn publish_effective_permission_if_changed(
+        &self,
+        executor_session_id: &str,
+        workspace: Option<&protocol::WorkspaceIdentity>,
+        configured_mode: super::PermissionMode,
+        trust: crate::host::WorkspaceTrust,
+    ) -> super::PermissionMode {
+        let effective_mode = configured_mode.effective_for_trust(trust);
+        let next = EffectivePermissionSnapshot {
+            executor_session_id: executor_session_id.to_owned(),
+            workspace: workspace.cloned(),
+            configured_mode,
+            effective_mode,
+            trust,
+        };
+        let changed = {
+            let mut slot = self
+                .shared
+                .effective_permission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.as_ref() == Some(&next) {
+                false
+            } else {
+                *slot = Some(next);
+                true
+            }
+        };
+        if changed {
+            let _ = self.send(SessionEvent::EffectivePermissionModeChanged {
+                executor_session_id: executor_session_id.to_owned(),
+                workspace: workspace.cloned(),
+                configured_mode,
+                effective_mode,
+                trust,
+            });
+        }
+        effective_mode
+    }
+
     pub(crate) fn processing_admission(&self) -> Option<Arc<super::EventProcessingAdmission>> {
         match &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()) {
             EventDeliveryPolicy::ReliablePrepared(_, admission) => Some(admission.clone()),
@@ -3476,6 +3534,51 @@ impl SessionEventSender {
 }
 
 impl WeakSessionEventSender {
+    pub(crate) fn publish_effective_permission_if_changed(
+        &self,
+        executor_session_id: &str,
+        workspace: Option<&protocol::WorkspaceIdentity>,
+        configured_mode: super::PermissionMode,
+        trust: crate::host::WorkspaceTrust,
+    ) -> super::PermissionMode {
+        let Some(tx) = self.tx.upgrade() else {
+            return configured_mode.effective_for_trust(trust);
+        };
+        let policy = self
+            .shared
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let source = match policy {
+            EventDeliveryPolicy::ReliablePrepared(budget, _)
+            | EventDeliveryPolicy::ReliableCompletion(budget, _) => {
+                let Some(snapshot) = EventSourceAccess(Arc::downgrade(&self.shared))
+                    .snapshot(&budget)
+                    .ok()
+                else {
+                    return configured_mode.effective_for_trust(trust);
+                };
+                Some(snapshot)
+            }
+            _ => None,
+        };
+        let sender = SessionEventSender {
+            source,
+            invalid_scope: false,
+            tx,
+            pending_tool_output_cost: self.pending_tool_output_cost.clone(),
+            max_pending_tool_output_cost: self.max_pending_tool_output_cost,
+            shared: self.shared.clone(),
+        };
+        sender.publish_effective_permission_if_changed(
+            executor_session_id,
+            workspace,
+            configured_mode,
+            trust,
+        )
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn frozen_test_sender(&self) -> Option<SessionEventSender> {
         let policy = self
@@ -3966,7 +4069,8 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::InteractionClosed { .. }
         | SessionEvent::SubagentStatusChanged { .. }
         | SessionEvent::ForegroundBashSpawned { .. }
-        | SessionEvent::ForegroundBashCleared { .. } => true,
+        | SessionEvent::ForegroundBashCleared { .. }
+        | SessionEvent::EffectivePermissionModeChanged { .. } => true,
         // Prompt text, queue bodies, task notifications, and subagent status carry payload.
         // They are not exempted by labeling them control events.
         SessionEvent::TextDelta { .. }
@@ -4272,7 +4376,8 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::CompactionCompleted { .. }
         | SessionEvent::ImagesOmitted
         | SessionEvent::ForegroundBashSpawned { .. }
-        | SessionEvent::ForegroundBashCleared { .. } => return 0,
+        | SessionEvent::ForegroundBashCleared { .. }
+        | SessionEvent::EffectivePermissionModeChanged { .. } => return 0,
     };
     std::mem::size_of::<SessionEvent>().saturating_add(heap)
 }
@@ -4478,7 +4583,8 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::InteractionOpened { .. }
         | SessionEvent::InteractionClosed { .. }
         | SessionEvent::ForegroundBashSpawned { .. }
-        | SessionEvent::ForegroundBashCleared { .. } => 0,
+        | SessionEvent::ForegroundBashCleared { .. }
+        | SessionEvent::EffectivePermissionModeChanged { .. } => 0,
     }
 }
 

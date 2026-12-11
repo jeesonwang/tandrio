@@ -16,6 +16,7 @@ mod schema;
 mod small_model;
 mod source;
 mod subagents;
+mod workspace_trust;
 mod write;
 
 pub use acp::{load_acp_config, AcpConfig, HelperBinding, WorkspaceProfileConfig};
@@ -32,6 +33,7 @@ pub use schema::{
     print_config_error, AppConfig, ConfigDiagnostic, ConfigError, FollowUpBehavior, RunEditCards,
     ShowTimestamps, ThemePreference,
 };
+pub use workspace_trust::UserWorkspaceTrustSource;
 pub use write::{
     read_startup_model, write_config_atomic, write_follow_up_behavior, write_model_thinking_level,
     write_skills_disabled, write_startup_selection, write_top_level_string, write_top_level_u8,

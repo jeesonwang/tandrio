@@ -556,6 +556,8 @@ pub struct TurnCtx {
     pub request_surfaces: Arc<Mutex<ForkSurfaceSlot>>,
     /// Frozen inherited wire request surface when this session was spawned with `fork_turns = "all"`.
     pub inherited_fork_surface: Option<Arc<crate::subagents::ForkRequestSurface>>,
+    /// Optional workspace trust source checked on workspace binding and execution.
+    pub workspace_trust_source: Option<Arc<dyn crate::host::WorkspaceTrustSource>>,
 }
 
 const MAX_FORK_SURFACE_ENTRIES: usize = 128;
@@ -780,6 +782,49 @@ impl TurnCtx {
                 .tighten_with(&live.read().unwrap_or_else(|poisoned| poisoned.into_inner())),
             None => self.policy.clone(),
         }
+    }
+
+    /// Configured permission mode from atomic permission flags (independent of workspace trust).
+    pub fn configured_permission_mode(&self) -> PermissionMode {
+        PermissionMode::from_flags(
+            self.permission.bypass(),
+            self.permission.accept_edits(),
+            self.permission.auto_approve(),
+        )
+    }
+
+    /// Returns `true` when this session was wired with an explicit `WorkspaceTrustSource`.
+    pub fn has_workspace_trust_source(&self) -> bool {
+        self.workspace_trust_source.is_some()
+    }
+
+    /// Resolve workspace trust for the session's bound workspace identity.
+    pub async fn effective_workspace_trust(&self) -> crate::host::WorkspaceTrust {
+        let Some(source) = self.workspace_trust_source.as_ref() else {
+            return crate::host::WorkspaceTrust::Trusted;
+        };
+        let trust = match self.workspace.as_ref() {
+            Some(workspace) => source.resolve(workspace).await,
+            None => crate::host::WorkspaceTrust::Unknown,
+        };
+        let configured = self.configured_permission_mode();
+        self.events.publish_effective_permission_if_changed(
+            &self.executor_session_id,
+            self.workspace.as_ref(),
+            configured,
+            trust,
+        );
+        trust
+    }
+
+    /// Resolve trust and publish the effective permission mode event if changed.
+    pub(crate) async fn publish_effective_permission_mode(
+        &self,
+    ) -> (PermissionMode, PermissionMode, crate::host::WorkspaceTrust) {
+        let trust = self.effective_workspace_trust().await;
+        let configured = self.configured_permission_mode();
+        let effective = configured.effective_for_trust(trust);
+        (configured, effective, trust)
     }
 
     pub(crate) async fn emit_usage(&self) {

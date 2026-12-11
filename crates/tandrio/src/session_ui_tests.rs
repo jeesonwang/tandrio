@@ -377,6 +377,16 @@ impl<V: SessionView> SessionView for RecordingView<V> {
         self.inner
             .set_permission_mode(bypass, accept_edits, auto_approve);
     }
+    fn bind_permission_session(
+        &mut self,
+        session_id: &str,
+        workspace: Option<&protocol::WorkspaceIdentity>,
+    ) {
+        self.inner.bind_permission_session(session_id, workspace);
+    }
+    fn permission_view_session_id(&self) -> Option<String> {
+        self.inner.permission_view_session_id()
+    }
     fn set_cancelling(&mut self) {
         self.cancelling.fetch_add(1, Ordering::SeqCst);
         self.inner.set_cancelling();
@@ -796,6 +806,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             &test_wiring(),
             &test_sampler_config(),
         ),
+        effective_permission: Default::default(),
         in_flight_subagent_cancels: HashSet::new(),
         in_flight_subagent_submits: HashSet::new(),
         subagent_submit_tx,
@@ -14998,6 +15009,19 @@ impl SessionView for SharedTuiView {
             .unwrap()
             .set_permission_mode(bypass, accept_edits, auto_approve);
     }
+    fn bind_permission_session(
+        &mut self,
+        session_id: &str,
+        workspace: Option<&protocol::WorkspaceIdentity>,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .bind_permission_session(session_id, workspace);
+    }
+    fn permission_view_session_id(&self) -> Option<String> {
+        self.0.lock().unwrap().permission_view_session_id()
+    }
     fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
         self.0.lock().unwrap().set_follow_up_behavior(behavior);
     }
@@ -16757,4 +16781,361 @@ async fn subagent_review_copy_ignores_host_error_without_assistant_reply() {
         .await;
     assert!(!view.overlay_open(OverlayKind::Copy));
     assert!(view.toast.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades_on_barrier_revocation(
+) {
+    struct MutableTrustSource {
+        trust: Mutex<shell::WorkspaceTrust>,
+    }
+
+    #[async_trait::async_trait]
+    impl shell::WorkspaceTrustSource for MutableTrustSource {
+        async fn resolve(&self, _workspace: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            *self.trust.lock().unwrap()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let trust = Arc::new(MutableTrustSource {
+        trust: Mutex::new(shell::WorkspaceTrust::Untrusted),
+    });
+
+    // 1. Startup with `--bypass` flags in an Untrusted workspace renders status bar as `default`,
+    //    even while configured bypass flag remains preserved on InteractivePermission.
+    let (sampler, _probe) = scripted_handle(vec![]);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    permission.set_bypass(true);
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_permission_mode(shell::PermissionMode::Bypass)
+        .with_restore_persisted_permission_mode(false)
+        .with_workspace_trust_source(trust.clone())
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session(
+        cwd.clone(),
+        test_sampler_config(),
+        permission.clone(),
+        None,
+        wiring.clone(),
+    )
+    .await
+    .unwrap();
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui = {
+        let tui = Arc::clone(&tui);
+        tokio::spawn(async move {
+            let mut view = SharedTuiView(tui);
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                test_sampler_config(),
+                wiring,
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut view,
+            )
+            .await
+        })
+    };
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let text = {
+                let mut guard = tui.lock().unwrap();
+                let _ = guard.draw();
+                guard.test_backend().to_string()
+            };
+            if text.contains("default") && !text.contains("always-approve") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("untrusted bypass startup must render effective mode `default`");
+
+    // Mode cycle and /status must preserve effective `default` while untrusted.
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let text = {
+                let mut guard = tui.lock().unwrap();
+                let _ = guard.draw();
+                guard.test_backend().to_string()
+            };
+            if text.contains("permission")
+                && text.contains("default")
+                && !text.contains("always-approve")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("/status in untrusted workspace must show effective permission default");
+
+    // 2. Now test mid-flight barrier revocation: start Trusted in `--bypass`, hold file lock so tool_calls
+    //    pauses after preflight, revoke trust to Untrusted, release lock -> real TuiView status bar
+    //    must update to `default` and once-only card must omit `a` and reject `a`!
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let _ = timeout(Duration::from_secs(2), ui).await.unwrap();
+
+    trust
+        .trust
+        .lock()
+        .unwrap()
+        .clone_from(&shell::WorkspaceTrust::Trusted);
+    let target_file = cwd.join("barrier.txt");
+    let (sampler2, _probe2) = scripted_handle(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call-barrier".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": target_file.to_string_lossy(),
+                        "content": "barrier-content",
+                    })
+                    .to_string(),
+                }],
+            ),
+        }]),
+        completed_text("done"),
+    ]);
+    let (perm2, asks_rx2) = InteractivePermission::pair();
+    perm2.set_bypass(true);
+    let wiring2 = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions2"),
+        })
+        .with_permission_mode(shell::PermissionMode::Bypass)
+        .with_restore_persisted_permission_mode(false)
+        .with_workspace_trust_source(trust.clone())
+        .with_sampler_override(sampler2);
+    let handle2 = AgentHost::new_session(
+        cwd.clone(),
+        test_sampler_config(),
+        perm2.clone(),
+        None,
+        wiring2.clone(),
+    )
+    .await
+    .unwrap();
+    let bridge2 = handle2.tool_bridge().unwrap();
+    let held_lock = bridge2
+        .file_op_lock()
+        .reserve_write_path(&target_file.to_string_lossy())
+        .wait()
+        .await;
+    let events2 = handle2.subscribe().unwrap();
+    let (input_tx2, input_rx2) = mpsc::unbounded_channel();
+    let perm2_input = Arc::clone(&perm2);
+    let tui2 = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui2 = {
+        let tui2 = Arc::clone(&tui2);
+        tokio::spawn(async move {
+            let mut view = SharedTuiView(tui2);
+            run_session_loop_with_factory(
+                handle2,
+                events2,
+                perm2,
+                asks_rx2,
+                input_rx2,
+                None,
+                None,
+                test_sampler_config(),
+                wiring2,
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut view,
+            )
+            .await
+        })
+    };
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let text = {
+                let mut guard = tui2.lock().unwrap();
+                let _ = guard.draw();
+                guard.test_backend().to_string()
+            };
+            if text.contains("always-approve") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("trusted bypass startup must render always-approve");
+
+    input_tx2.send(InputEvent::Line("go".into())).unwrap();
+    // Wait a moment so preflight passes under Trusted while `held_lock` blocks execution.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    *trust.trust.lock().unwrap() = shell::WorkspaceTrust::Untrusted;
+    drop(held_lock);
+
+    // Real TuiView must now show `default` on status line AND present a once-only card omitting `a`!
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (rendered, is_once) = {
+                let mut guard = tui2.lock().unwrap();
+                let _ = guard.draw();
+                let rendered = guard.test_backend().to_string();
+                let is_once = guard
+                    .permission
+                    .as_ref()
+                    .is_some_and(|card| card.requirement == tools::PermissionRequirement::Once);
+                (rendered, is_once)
+            };
+            if is_once
+                && rendered.contains("default")
+                && !rendered.contains("Allow for session")
+                && !rendered.contains("Allow for this session")
+                && !rendered.contains("a allow for session")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("revoked trust after barrier must update TuiView status bar and once card");
+
+    // Pressing `a` on the once-only card must be rejected (card stays open), then `y` confirms once.
+    input_tx2.send(perm2_input.capture_line("a")).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        tui2.lock().unwrap().permission.is_some(),
+        "`a` must not resolve a once-only untrusted workspace card"
+    );
+    input_tx2.send(perm2_input.capture_line("y")).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !target_file.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("`y` once confirmation should allow single execution");
+
+    input_tx2.send(InputEvent::Line("/exit".into())).unwrap();
+    let _ = timeout(Duration::from_secs(2), ui2).await.unwrap();
+}
+
+#[test]
+fn effective_permission_mode_tracks_parent_child_switches_and_rejects_mismatched_workspace_events()
+{
+    let dir_parent = tempfile::tempdir().unwrap();
+    let dir_child = tempfile::tempdir().unwrap();
+    let ws_parent =
+        protocol::WorkspaceIdentity::new("native".into(), dir_parent.path().to_path_buf(), vec![])
+            .unwrap();
+    let ws_child =
+        protocol::WorkspaceIdentity::new("native".into(), dir_child.path().to_path_buf(), vec![])
+            .unwrap();
+    let ws_stale =
+        protocol::WorkspaceIdentity::new("native".into(), dir_child.path().join("other"), vec![])
+            .unwrap();
+
+    let mut view = TuiView::headless_for_test(100, 30);
+    view.bind_permission_session("root-1", Some(&ws_parent));
+    view.set_permission_mode(true, false, false);
+
+    // Mismatched workspace event targeting root-1 with `ws_stale` must be ignored.
+    view.apply_event(&SessionEvent::EffectivePermissionModeChanged {
+        executor_session_id: "root-1".into(),
+        workspace: Some(ws_stale.clone()),
+        configured_mode: shell::PermissionMode::Default,
+        effective_mode: shell::PermissionMode::Default,
+        trust: shell::WorkspaceTrust::Untrusted,
+    });
+    view.draw().unwrap();
+    assert!(
+        view.test_backend().to_string().contains("always-approve"),
+        "stale workspace-mismatched event must not overwrite root mode"
+    );
+
+    // Register subagent child in snapshot and mirror its EffectivePermissionModeChanged event (`Untrusted` -> Default).
+    view.set_subagents(&[test_subagent_snapshot(
+        "root-1",
+        "child-1",
+        "/root/worker",
+        tools::AgentStatus::Running,
+        None,
+    )]);
+    let child_corr = shell::AgentEventCorrelation {
+        root_session_id: "root-1".into(),
+        parent_session_id: Some("root-1".into()),
+        session_id: "child-1".into(),
+        agent_path: "/root/worker".into(),
+        turn_id: None,
+        tool_call_id: None,
+    };
+    view.apply_event(&SessionEvent::SubagentTranscript {
+        written: None,
+        source: None,
+        generation: 0,
+        agent_id: "child-1".into(),
+        correlation: child_corr.clone(),
+        event: Box::new(SessionEvent::EffectivePermissionModeChanged {
+            executor_session_id: "child-1".into(),
+            workspace: Some(ws_child),
+            configured_mode: shell::PermissionMode::Bypass,
+            effective_mode: shell::PermissionMode::Default,
+            trust: shell::WorkspaceTrust::Untrusted,
+        }),
+    });
+    // Mismatched workspace event targeting child-1 must also be rejected.
+    view.apply_event(&SessionEvent::SubagentTranscript {
+        written: None,
+        source: None,
+        generation: 0,
+        agent_id: "child-1".into(),
+        correlation: child_corr,
+        event: Box::new(SessionEvent::EffectivePermissionModeChanged {
+            executor_session_id: "child-1".into(),
+            workspace: Some(ws_stale),
+            configured_mode: shell::PermissionMode::Bypass,
+            effective_mode: shell::PermissionMode::Bypass,
+            trust: shell::WorkspaceTrust::Trusted,
+        }),
+    });
+
+    // Switching into child view must switch active permission mode to child's effective mode (`default`).
+    view.open_live_subagent("/root/worker".into());
+    view.draw().unwrap();
+    let child_painted = view.test_backend().to_string();
+    assert_eq!(
+        view.permission_mode_flags(),
+        (false, false, false),
+        "opening untrusted child view must clear parent bypass flags to default"
+    );
+    assert!(
+        !child_painted.contains("always-approve"),
+        "opening untrusted child view must not render parent `always-approve`: {child_painted}"
+    );
+
+    // Closing child view back to parent must restore parent's effective mode (`always-approve`).
+    view.close_subagent_view();
+    view.draw().unwrap();
+    let root_painted = view.test_backend().to_string();
+    assert_eq!(view.permission_mode_flags(), (true, false, false));
+    assert!(
+        root_painted.contains("always-approve"),
+        "returning to trusted parent view must restore parent's effective mode: {root_painted}"
+    );
 }

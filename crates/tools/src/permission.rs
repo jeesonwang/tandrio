@@ -377,6 +377,7 @@ impl fmt::Debug for OnceApprovalBinding {
 pub enum OnceApprovalReason {
     Dangerous(crate::DangerousShellKind),
     Unverifiable(crate::ShellAnalysisIssue),
+    UntrustedWorkspace,
 }
 
 impl OnceApprovalReason {
@@ -384,6 +385,7 @@ impl OnceApprovalReason {
         match self {
             Self::Dangerous(kind) => kind.message(),
             Self::Unverifiable(issue) => issue.message(),
+            Self::UntrustedWorkspace => "workspace is not trusted; once-only confirmation required",
         }
     }
 }

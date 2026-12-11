@@ -1054,6 +1054,16 @@ mod tests {
             self.inner
                 .set_permission_mode(bypass, accept_edits, auto_approve);
         }
+        fn bind_permission_session(
+            &mut self,
+            session_id: &str,
+            workspace: Option<&protocol::WorkspaceIdentity>,
+        ) {
+            self.inner.bind_permission_session(session_id, workspace);
+        }
+        fn permission_view_session_id(&self) -> Option<String> {
+            self.inner.permission_view_session_id()
+        }
         fn set_cancelling(&mut self) {
             self.inner.set_cancelling();
         }
@@ -2117,9 +2127,13 @@ id = "gpt-5"
             let assert_status = |status: &StatusSnapshot, expected| {
                 let mut output = ModelProbe::null();
                 let (permission, _) = InteractivePermission::pair();
-                overlay_build::handle_status_command(
+                overlay_build::handle_status_command_with_flags(
                     &handle,
-                    &permission,
+                    (
+                        permission.bypass(),
+                        permission.accept_edits(),
+                        permission.auto_approve(),
+                    ),
                     status,
                     FollowUpBehavior::Queue,
                     &mut output,
@@ -3341,6 +3355,16 @@ id = "gpt-5-mini"
                 self.inner
                     .set_permission_mode(bypass, accept_edits, auto_approve);
             }
+            fn bind_permission_session(
+                &mut self,
+                session_id: &str,
+                workspace: Option<&protocol::WorkspaceIdentity>,
+            ) {
+                self.inner.bind_permission_session(session_id, workspace);
+            }
+            fn permission_view_session_id(&self) -> Option<String> {
+                self.inner.permission_view_session_id()
+            }
             fn set_cancelling(&mut self) {
                 self.inner.set_cancelling();
             }
@@ -3798,6 +3822,7 @@ models = [{ id = "a-model" }]
         show_timestamps: ShowTimestamps::On,
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
         route_memory,
+        effective_permission: Default::default(),
         in_flight_subagent_cancels: std::collections::HashSet::new(),
         in_flight_subagent_submits: std::collections::HashSet::new(),
         subagent_submit_tx,

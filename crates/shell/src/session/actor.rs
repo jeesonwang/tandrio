@@ -6413,6 +6413,9 @@ impl SessionActor {
             self.fill_config_notification(&mut notification);
             notification.config().clone()
         });
+        if result.is_ok() && self.turn_ctx.has_workspace_trust_source() {
+            self.turn_ctx.publish_effective_permission_mode().await;
+        }
         let mut failure = None;
         if result.is_ok() && notification.send(&mut failure).is_err() {
             self.turn_ctx.sampling_blocked = true;
@@ -6502,6 +6505,9 @@ impl SessionActor {
                     match self.save_config_state(stored).await {
                         Ok(()) => {
                             apply_permission_mode(self.turn_ctx.permission.as_ref(), mode);
+                            if self.turn_ctx.has_workspace_trust_source() {
+                                self.turn_ctx.publish_effective_permission_mode().await;
+                            }
                             Ok(())
                         }
                         Err(error) => Err(error),
@@ -8579,6 +8585,9 @@ impl SessionActor {
         }
         // Resume restores the ledger from sidecar; header/status only paint after Usage.
         self.turn_ctx.emit_usage().await;
+        if self.turn_ctx.has_workspace_trust_source() {
+            self.turn_ctx.publish_effective_permission_mode().await;
+        }
         let mut windows = self.turn_ctx.sampler.model_windows();
         windows.borrow_and_update();
         self.note_runtime_windows(false);
@@ -10763,6 +10772,7 @@ mod tests {
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let mut actor = SessionActor::new(
             agent::PromptProfile::default(),
@@ -11023,6 +11033,7 @@ mod tests {
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let mut actor = SessionActor::new(
             agent::PromptProfile::default(),
@@ -11159,6 +11170,7 @@ mod tests {
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let mut actor = SessionActor::new(
             agent::PromptProfile::default(),
@@ -11352,6 +11364,7 @@ mod tests {
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let actor = SessionActor::new(
             agent::PromptProfile::default(),

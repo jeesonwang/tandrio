@@ -10,7 +10,6 @@ use crate::config::{
     FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog, DEFAULT_MODEL,
 };
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
-use crate::permission_ui::InteractivePermission;
 use crate::settings_menu::{
     cycle, startup_choices, startup_selection, SettingId, SettingsSnapshot,
 };
@@ -25,12 +24,12 @@ use tools::PermissionDecision;
 
 use super::overlay_build::{
     cached_skill, ephemeral_info, handle_copy_command, handle_effort_command, handle_model_command,
-    handle_queue_command, handle_rename_command, handle_status_command, is_removed_skill_slash,
-    mcp_tools_map, model_notice, open_agents_overlay_or_text, open_mcps_overlay,
-    open_session_picker, open_skills_overlay, open_subagents_overlay_or_text, open_tasks_overlay,
-    rewind_picks_from_items, session_operation_error, show_help, start_mcp_reconnect,
-    start_resources_reload, start_skills_reload, sync_skills_cache_and_view, try_invoke_skill,
-    unknown_skill_parts,
+    handle_queue_command, handle_rename_command, handle_status_command_with_flags,
+    is_removed_skill_slash, mcp_tools_map, model_notice, open_agents_overlay_or_text,
+    open_mcps_overlay, open_session_picker, open_skills_overlay, open_subagents_overlay_or_text,
+    open_tasks_overlay, rewind_picks_from_items, session_operation_error, show_help,
+    start_mcp_reconnect, start_resources_reload, start_skills_reload, sync_skills_cache_and_view,
+    try_invoke_skill, unknown_skill_parts,
 };
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
@@ -194,14 +193,6 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
     }
 }
 
-fn sync_permission_view(permission: &InteractivePermission, view: &mut dyn SessionView) {
-    view.set_permission_mode(
-        permission.bypass(),
-        permission.accept_edits(),
-        permission.auto_approve(),
-    );
-}
-
 pub(crate) fn apply_setting_cycle(
     rt: &mut SessionRuntime,
     id: SettingId,
@@ -215,19 +206,11 @@ pub(crate) fn apply_setting_cycle(
                 next.permission_accept_edits,
                 next.permission_auto,
             );
-            sync_permission_view(&rt.permission, view);
+            let eff = rt.sync_effective_permission_view(view);
             ephemeral_info(
                 view,
-                permission_cycle_notice(
-                    next.permission_bypass,
-                    next.permission_accept_edits,
-                    next.permission_auto,
-                ),
-                permission_cycle_kind(
-                    next.permission_bypass,
-                    next.permission_accept_edits,
-                    next.permission_auto,
-                ),
+                permission_cycle_notice(eff.0, eff.1, eff.2),
+                permission_cycle_kind(eff.0, eff.1, eff.2),
             );
             true
         }
@@ -422,7 +405,7 @@ impl SessionRuntime {
             ask.respond_once(allowed);
         } else if ask.respond_standard(decision).is_ok() && matches!(answer, "w" | "W") {
             self.permission.set_bypass(true);
-            sync_permission_view(&self.permission, view);
+            self.sync_effective_permission_view(view);
         }
         view.permission_resolved(allowed);
         super::session_ops::promote_permission_ask(self, view);
@@ -502,28 +485,28 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
                 self.permission.set_bypass(!self.permission.bypass());
-                sync_permission_view(&self.permission, view);
+                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
                 ephemeral_info(
                     view,
-                    permission_toggle_notice(true, self.permission.bypass()),
-                    permission_toggle_kind(true, self.permission.bypass()),
+                    permission_toggle_notice(true, eff.0),
+                    permission_toggle_kind(true, eff.0),
                 );
             }
             ParsedInput::Slash(SlashCommand::AcceptEdits) => {
                 self.permission
                     .set_accept_edits(!self.permission.accept_edits());
-                sync_permission_view(&self.permission, view);
+                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
                 ephemeral_info(
                     view,
-                    permission_toggle_notice(false, self.permission.accept_edits()),
-                    permission_toggle_kind(false, self.permission.accept_edits()),
+                    permission_toggle_notice(false, eff.1),
+                    permission_toggle_kind(false, eff.1),
                 );
             }
             ParsedInput::Slash(SlashCommand::Auto) => {
                 self.permission
                     .set_auto_approve(!self.permission.auto_approve());
-                sync_permission_view(&self.permission, view);
-                let auto_on = self.permission.auto_approve();
+                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
+                let auto_on = eff.2;
                 ephemeral_info(
                     view,
                     permission_auto_notice(auto_on),
@@ -806,9 +789,10 @@ impl SessionRuntime {
                 handle_copy_command(&self.handle, view).await;
             }
             ParsedInput::Slash(SlashCommand::Status) => {
-                handle_status_command(
+                let effective_flags = self.effective_permission_flags_for_status();
+                handle_status_command_with_flags(
                     &self.handle,
-                    &self.permission,
+                    effective_flags,
                     &self.status,
                     self.follow_up,
                     view,

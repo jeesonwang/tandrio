@@ -21,7 +21,8 @@ pub use extensions::{
 };
 pub use host::{
     AgentHost, ExtensionWiring, HostError, PromptStartupWiring, RouteWiring, RuntimeWiring,
-    SessionInheritance, SessionWiring, SubagentWiring, ToolBackends, WorkspaceWiring,
+    SessionInheritance, SessionWiring, SubagentWiring, ToolBackends, WorkspaceTrust,
+    WorkspaceTrustSource, WorkspaceWiring,
 };
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;

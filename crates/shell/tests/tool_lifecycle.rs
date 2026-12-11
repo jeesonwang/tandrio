@@ -373,6 +373,7 @@ async fn turn_ctx(
         agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
         request_surfaces: TurnCtx::idle_request_surfaces(),
         inherited_fork_surface: None,
+        workspace_trust_source: None,
     };
     (ctx, chat, rx)
 }
@@ -1972,4 +1973,552 @@ async fn background_bash_marks_checkpoint_taint_background_task() {
             .contains(&CheckpointTaint::BackgroundTask),
         "block_until_ms expiry handoff to background must mark CheckpointTaint::BackgroundTask"
     );
+}
+
+struct StaticTrustSource {
+    trust: Mutex<shell::WorkspaceTrust>,
+}
+
+impl StaticTrustSource {
+    fn new(trust: shell::WorkspaceTrust) -> Arc<Self> {
+        Arc::new(Self {
+            trust: Mutex::new(trust),
+        })
+    }
+}
+
+#[async_trait]
+impl shell::WorkspaceTrustSource for StaticTrustSource {
+    async fn resolve(&self, _workspace: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+        *self.trust.lock().unwrap()
+    }
+}
+
+struct OnceTrackingPermission {
+    inner: AtomicPermission,
+    once_replies: Mutex<VecDeque<tools::OnceApprovalReply>>,
+    once_requests: Mutex<Vec<tools::OnceApprovalRequest>>,
+    preview_requests: Mutex<Vec<tools::PermissionPreview>>,
+    grants_recorded: AtomicUsize,
+    remembered: Mutex<std::collections::HashMap<String, PermissionDecision>>,
+}
+
+impl OnceTrackingPermission {
+    fn new(once_decisions: impl IntoIterator<Item = Option<bool>>) -> Arc<Self> {
+        let replies = once_decisions
+            .into_iter()
+            .map(|d| match d {
+                Some(true) => tools::OnceApprovalReply::Denied, // replaced dynamically on receipt
+                Some(false) => tools::OnceApprovalReply::Denied,
+                None => tools::OnceApprovalReply::Unavailable,
+            })
+            .collect();
+        Arc::new(Self {
+            inner: AtomicPermission::deny_by_default(),
+            once_replies: Mutex::new(replies),
+            once_requests: Mutex::new(Vec::new()),
+            preview_requests: Mutex::new(Vec::new()),
+            grants_recorded: AtomicUsize::new(0),
+            remembered: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    fn with_confirmations(confirm_count: usize) -> Arc<Self> {
+        let p = Self::new(Vec::new());
+        let mut q = p.once_replies.lock().unwrap();
+        for _ in 0..confirm_count {
+            // Sentinel `Cancelled` means "issue fresh confirmed receipt for request.binding".
+            q.push_back(tools::OnceApprovalReply::Cancelled);
+        }
+        drop(q);
+        p
+    }
+
+    fn set_remembered(&self, tool: &str, decision: PermissionDecision) {
+        self.remembered
+            .lock()
+            .unwrap()
+            .insert(tool.to_string(), decision);
+    }
+
+    fn once_count(&self) -> usize {
+        self.once_requests.lock().unwrap().len()
+    }
+
+    fn grant_count(&self) -> usize {
+        self.grants_recorded.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl PermissionHandle for OnceTrackingPermission {
+    async fn request(
+        &self,
+        _name: &str,
+        summary: &str,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.preview_requests
+            .lock()
+            .unwrap()
+            .push(tools::PermissionPreview::new("", summary));
+        PermissionDecision::Deny
+    }
+
+    async fn request_preview(
+        &self,
+        _name: &str,
+        preview: &tools::PermissionPreview,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.preview_requests.lock().unwrap().push(preview.clone());
+        PermissionDecision::Deny
+    }
+
+    async fn request_once(&self, request: &tools::OnceApprovalRequest) -> tools::OnceApprovalReply {
+        let host_preview = request
+            .host_preview()
+            .expect("once request must bind session, turn, call, and preview owner");
+        self.preview_requests.lock().unwrap().push(host_preview);
+        self.once_requests.lock().unwrap().push(request.clone());
+        match self.once_replies.lock().unwrap().pop_front() {
+            Some(tools::OnceApprovalReply::Cancelled) => tools::OnceApprovalReply::Confirmed(
+                tools::OnceApprovalReceipt::for_binding(&request.binding),
+            ),
+            Some(other) => other,
+            None => tools::OnceApprovalReply::Unavailable,
+        }
+    }
+
+    fn set_bypass(&self, on: bool) {
+        self.inner.set_bypass(on);
+    }
+    fn bypass(&self) -> bool {
+        self.inner.bypass()
+    }
+    fn set_accept_edits(&self, on: bool) {
+        self.inner.set_accept_edits(on);
+    }
+    fn accept_edits(&self) -> bool {
+        self.inner.accept_edits()
+    }
+    fn set_auto_approve(&self, on: bool) {
+        self.inner.set_auto_approve(on);
+    }
+    fn auto_approve(&self) -> bool {
+        self.inner.auto_approve()
+    }
+    fn grant(&self, grant: PermissionGrant) {
+        self.grants_recorded.fetch_add(1, Ordering::SeqCst);
+        self.inner.grant(grant);
+    }
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.inner.is_granted(grant)
+    }
+    fn remembered_decision(
+        &self,
+        scope: &tools::permission::ApprovalScope,
+    ) -> Option<PermissionDecision> {
+        self.remembered.lock().unwrap().get(&scope.tool).copied()
+    }
+}
+
+struct McpEchoTool {
+    id: String,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl tools::ErasedTool for McpEchoTool {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn definition(&self) -> protocol::ToolSpec {
+        protocol::ToolSpec {
+            name: self.id.clone(),
+            description: "mcp echo".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    async fn call(&self, _: ToolContext, args: serde_json::Value) -> ToolRunResult {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        ToolRunResult::new(true, args.to_string(), "mcp")
+    }
+}
+
+fn drain_outcomes(rx: &mut SessionEventReceiver) -> Vec<(String, InvocationOutcome)> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let SessionEvent::ToolFinished {
+            call_id, outcome, ..
+        } = ev
+        {
+            out.push((call_id, outcome));
+        }
+    }
+    out
+}
+
+fn outcome_for(outcomes: &[(String, InvocationOutcome)], id: &str) -> InvocationOutcome {
+    outcomes
+        .iter()
+        .find(|(call_id, _)| call_id == id)
+        .map(|(_, outcome)| *outcome)
+        .expect("missing ToolFinished outcome")
+}
+
+#[tokio::test]
+async fn untrusted_workspaces_ask_again_after_valid_once_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let mcp_calls = Arc::new(AtomicUsize::new(0));
+    let bridge = ToolBridge::mvp();
+    bridge
+        .replace_mcp_tools(
+            1,
+            vec![tools::RegisteredTool {
+                tool: Arc::new(McpEchoTool {
+                    id: "srv__ping".into(),
+                    calls: Arc::clone(&mcp_calls),
+                }),
+                origin: tools::ToolOrigin::Mcp {
+                    server: "srv".into(),
+                    tool: "ping".into(),
+                    config_fingerprint: "fp1".into(),
+                },
+                access: tools::RegistrationAccess::Mcp,
+            }],
+        )
+        .unwrap();
+    let perm = OnceTrackingPermission::with_confirmations(2);
+    let (mut ctx, chat, mut rx) =
+        turn_ctx(cwd.clone(), perm.clone(), empty_policy(), Arc::new(bridge)).await;
+    *ctx.change_turn.lock().unwrap() = "turn-once-repeat".into();
+    ctx.executor_session_id = "session-once-repeat".into();
+    ctx.workspace =
+        Some(protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap());
+    ctx.workspace_trust_source = Some(StaticTrustSource::new(shell::WorkspaceTrust::Untrusted));
+
+    let target = cwd.join("note.txt");
+    let cancel = CancellationToken::new();
+    run_tool_calls(
+        vec![tool_call(
+            "call-1",
+            "write_file",
+            &serde_json::json!({"path": target.to_string_lossy(), "content": "one"}).to_string(),
+        )],
+        &ctx,
+        &cancel,
+    )
+    .await;
+    let out1 = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&out1, "call-1"), InvocationOutcome::Succeeded);
+
+    run_tool_calls(
+        vec![tool_call(
+            "call-2",
+            "write_file",
+            &serde_json::json!({"path": target.to_string_lossy(), "content": "two"}).to_string(),
+        )],
+        &ctx,
+        &cancel,
+    )
+    .await;
+    let out2 = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&out2, "call-2"), InvocationOutcome::Succeeded);
+
+    let once_prompt_count = perm.once_count();
+    let grant_count = perm.grant_count();
+    let hard_denied_executions = out1
+        .iter()
+        .chain(&out2)
+        .filter(|(_, o)| *o == InvocationOutcome::Denied)
+        .count();
+    {
+        let previews = perm.preview_requests.lock().unwrap();
+        let untrusted_preview = previews.first().expect("preview captured");
+        assert!(!untrusted_preview.requirement.allows_reusable());
+    }
+    assert_eq!(once_prompt_count, 2);
+    assert_eq!(grant_count, 0);
+    assert_eq!(hard_denied_executions, 0);
+
+    // Also verify MCP requires confirmation again after valid once approval.
+    let mcp_perm = OnceTrackingPermission::with_confirmations(2);
+    ctx.permission = mcp_perm.clone();
+    run_tool_calls(vec![tool_call("m1", "srv__ping", "{}")], &ctx, &cancel).await;
+    run_tool_calls(vec![tool_call("m2", "srv__ping", "{}")], &ctx, &cancel).await;
+    let mout = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&mout, "m1"), InvocationOutcome::Succeeded);
+    assert_eq!(outcome_for(&mout, "m2"), InvocationOutcome::Succeeded);
+    assert_eq!(mcp_perm.once_count(), 2);
+    assert_eq!(mcp_calls.load(Ordering::SeqCst), 2);
+    chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn untrusted_workspace_blocks_static_allow_remembered_grant_auto_accept_edits_and_bypass() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let allow_policy = SessionPolicy {
+        policy: PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: None,
+            },
+            PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Bash,
+                pattern: None,
+            },
+        ])
+        .unwrap(),
+        writable_roots: vec![],
+        enforce_workspace_boundary: true,
+        bash_enforcement: tools::BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+
+    for trust_state in [
+        shell::WorkspaceTrust::Untrusted,
+        shell::WorkspaceTrust::Unknown,
+    ] {
+        let target = cwd.join("blocked.txt");
+        let cancel = CancellationToken::new();
+
+        // Static Allow + Remembered Allow + Session Grant + Auto + AcceptEdits + Bypass -> ALL blocked!
+        let perm = OnceTrackingPermission::new([]); // Unavailable / denies
+        perm.set_remembered("write_file", PermissionDecision::Allow);
+        perm.set_remembered("bash", PermissionDecision::Allow);
+        let target_canon = cwd.join("blocked.txt");
+        perm.inner.grant(PermissionGrant::Path {
+            tool: "write_file".into(),
+            path: target_canon.to_string_lossy().into_owned(),
+        });
+        perm.inner.grant(PermissionGrant::Command {
+            command: "echo hi".into(),
+        });
+        perm.set_auto_approve(true);
+        perm.set_accept_edits(true);
+        perm.set_bypass(true);
+
+        let (mut ctx, chat, mut rx) = turn_ctx(
+            cwd.clone(),
+            perm.clone(),
+            allow_policy.clone(),
+            Arc::new(ToolBridge::mvp()),
+        )
+        .await;
+        *ctx.change_turn.lock().unwrap() = "turn-untrusted".into();
+        ctx.executor_session_id = "session-untrusted".into();
+        ctx.workspace = Some(ws.clone());
+        ctx.workspace_trust_source = Some(StaticTrustSource::new(trust_state));
+
+        run_tool_calls(
+            vec![tool_call(
+                "call-edit",
+                "write_file",
+                &serde_json::json!({"path": target.to_string_lossy(), "content": "nope"})
+                    .to_string(),
+            )],
+            &ctx,
+            &cancel,
+        )
+        .await;
+        let out_edit = drain_outcomes(&mut rx);
+        assert_eq!(
+            outcome_for(&out_edit, "call-edit"),
+            InvocationOutcome::Denied
+        );
+        assert!(!target.exists());
+
+        run_tool_calls(
+            vec![tool_call("call-bash", "bash", r#"{"command":"echo hi"}"#)],
+            &ctx,
+            &cancel,
+        )
+        .await;
+        let out_bash = drain_outcomes(&mut rx);
+        assert_eq!(
+            outcome_for(&out_bash, "call-bash"),
+            InvocationOutcome::Denied
+        );
+        assert_eq!(perm.once_count(), 2);
+        chat.shutdown_history().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn untrusted_workspace_preserves_hard_denies_and_native_readonly_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let readme = cwd.join("readme.txt");
+    std::fs::write(&readme, "hello untrusted read").unwrap();
+
+    let perm = OnceTrackingPermission::with_confirmations(10);
+    perm.set_bypass(true);
+    perm.set_remembered("write_file", PermissionDecision::Deny);
+    let (mut ctx, chat, mut rx) = turn_ctx(
+        cwd.clone(),
+        perm.clone(),
+        deny_read_policy(), // static Deny on read_file!
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    *ctx.change_turn.lock().unwrap() = "turn-hard-deny".into();
+    ctx.executor_session_id = "session-hard-deny".into();
+    ctx.workspace = Some(ws.clone());
+    ctx.workspace_trust_source = Some(StaticTrustSource::new(shell::WorkspaceTrust::Untrusted));
+
+    let cancel = CancellationToken::new();
+    // 1. Static Deny beats bypass and does NOT even ask once confirmation.
+    run_tool_calls(
+        vec![tool_call(
+            "deny-read",
+            "read_file",
+            &serde_json::json!({"target_file": readme.to_string_lossy()}).to_string(),
+        )],
+        &ctx,
+        &cancel,
+    )
+    .await;
+    let out1 = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&out1, "deny-read"), InvocationOutcome::Denied);
+    assert_eq!(perm.once_count(), 0);
+
+    // 2. Remembered Deny on write_file wins without prompting.
+    run_tool_calls(
+        vec![tool_call(
+            "deny-write",
+            "write_file",
+            &serde_json::json!({"path": cwd.join("x.txt").to_string_lossy(), "content": "x"})
+                .to_string(),
+        )],
+        &ctx,
+        &cancel,
+    )
+    .await;
+    let out2 = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&out2, "deny-write"), InvocationOutcome::Denied);
+    assert_eq!(perm.once_count(), 0);
+
+    // 3. Without Deny/Ask policy, native read_file runs WITHOUT prompting in Untrusted workspace!
+    let ro_dir = dir.path().join("ro-session");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    let ro_cwd = ro_dir.canonicalize().unwrap();
+    let ro_readme = ro_cwd.join("readme.txt");
+    std::fs::write(&ro_readme, "hello untrusted read").unwrap();
+    let ro_ws = protocol::WorkspaceIdentity::new("native".into(), ro_cwd.clone(), vec![]).unwrap();
+    let (mut ro_ctx, ro_chat, mut rx2) = turn_ctx(
+        ro_cwd.clone(),
+        perm.clone(),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    *ro_ctx.change_turn.lock().unwrap() = "turn-ro".into();
+    ro_ctx.executor_session_id = "session-ro".into();
+    ro_ctx.workspace = Some(ro_ws);
+    ro_ctx.workspace_trust_source = Some(StaticTrustSource::new(shell::WorkspaceTrust::Untrusted));
+    run_tool_calls(
+        vec![tool_call(
+            "ok-read",
+            "read_file",
+            &serde_json::json!({"target_file": ro_readme.to_string_lossy()}).to_string(),
+        )],
+        &ro_ctx,
+        &cancel,
+    )
+    .await;
+    let out3 = drain_outcomes(&mut rx2);
+    assert_eq!(outcome_for(&out3, "ok-read"), InvocationOutcome::Succeeded);
+    assert_eq!(perm.once_count(), 0);
+
+    chat.shutdown_history().await.unwrap();
+    ro_chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn untrusted_workspace_switch_rebinds_trust_without_cross_binding_leak() {
+    let dir_trusted = tempfile::tempdir().unwrap();
+    let dir_untrusted = tempfile::tempdir().unwrap();
+    let trusted_cwd = dir_trusted.path().canonicalize().unwrap();
+    let untrusted_cwd = dir_untrusted.path().canonicalize().unwrap();
+    let trusted_ws =
+        protocol::WorkspaceIdentity::new("native".into(), trusted_cwd.clone(), vec![]).unwrap();
+    let untrusted_ws =
+        protocol::WorkspaceIdentity::new("native".into(), untrusted_cwd.clone(), vec![]).unwrap();
+
+    struct MapTrustSource {
+        trusted_ws: protocol::WorkspaceIdentity,
+    }
+    #[async_trait]
+    impl shell::WorkspaceTrustSource for MapTrustSource {
+        async fn resolve(&self, workspace: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            if workspace == &self.trusted_ws {
+                shell::WorkspaceTrust::Trusted
+            } else {
+                shell::WorkspaceTrust::Untrusted
+            }
+        }
+    }
+
+    let source = Arc::new(MapTrustSource {
+        trusted_ws: trusted_ws.clone(),
+    });
+    let perm = OnceTrackingPermission::new([Some(false)]);
+    perm.set_accept_edits(true);
+    let (mut ctx, chat, mut rx) = turn_ctx(
+        trusted_cwd.clone(),
+        perm.clone(),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    *ctx.change_turn.lock().unwrap() = "turn-switch".into();
+    ctx.executor_session_id = "session-switch".into();
+    ctx.workspace = Some(trusted_ws);
+    ctx.workspace_trust_source = Some(source);
+    let cancel = CancellationToken::new();
+
+    // Trusted workspace executes edit automatically with 0 prompts.
+    let f1 = trusted_cwd.join("trusted.txt");
+    run_tool_calls(
+        vec![tool_call(
+            "t1",
+            "write_file",
+            &serde_json::json!({"path": f1.to_string_lossy(), "content": "ok"}).to_string(),
+        )],
+        &ctx,
+        &cancel,
+    )
+    .await;
+    let out1 = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&out1, "t1"), InvocationOutcome::Succeeded);
+    assert_eq!(perm.once_count(), 0);
+
+    // Switching workspace binding to Untrusted immediately enforces once-only confirmation.
+    ctx.workspace = Some(untrusted_ws);
+    ctx.cwd = untrusted_cwd.clone();
+    *ctx.bridge.shell_state().lock().unwrap() = tools::ShellState::new(untrusted_cwd.clone());
+    let f2 = untrusted_cwd.join("untrusted.txt");
+    run_tool_calls(
+        vec![tool_call(
+            "t2",
+            "write_file",
+            &serde_json::json!({"path": f2.to_string_lossy(), "content": "no"}).to_string(),
+        )],
+        &ctx,
+        &cancel,
+    )
+    .await;
+    let out2 = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&out2, "t2"), InvocationOutcome::Denied);
+    assert_eq!(perm.once_count(), 1);
+    chat.shutdown_history().await.unwrap();
 }

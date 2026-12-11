@@ -4305,6 +4305,7 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
 
         // 1a. Empty drain returns Empty and drops permit
@@ -4533,6 +4534,7 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let handle2 = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -4692,6 +4694,7 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let handle3 = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -4833,6 +4836,7 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5176,6 +5180,7 @@ mod tests {
                 agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
                 request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
                 inherited_fork_surface: None,
+                workspace_trust_source: None,
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();
@@ -5371,6 +5376,7 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5643,6 +5649,7 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5789,6 +5796,7 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),

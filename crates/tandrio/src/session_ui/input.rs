@@ -611,16 +611,19 @@ impl SessionRuntime {
                 );
                 self.permission
                     .apply_flags(bypass, accept_edits, auto_approve);
-                view.set_permission_mode(bypass, accept_edits, auto_approve);
+                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
                 ephemeral_info(
                     view,
-                    permission_cycle_notice(bypass, accept_edits, auto_approve),
-                    permission_cycle_kind(bypass, accept_edits, auto_approve),
+                    permission_cycle_notice(eff.0, eff.1, eff.2),
+                    permission_cycle_kind(eff.0, eff.1, eff.2),
                 );
                 None
             }
             InputEvent::CycleSetting(id) => {
                 apply_setting_cycle(self, id, view);
+                if matches!(id, crate::settings_menu::SettingId::Permission) {
+                    self.refresh_and_sync_effective_permission(view).await;
+                }
                 None
             }
             InputEvent::OpenTasks => {

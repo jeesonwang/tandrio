@@ -787,6 +787,7 @@ pub struct SessionHandle {
     discovery_files: Option<Arc<dyn tools::FileBackend>>,
     workspace: Option<protocol::WorkspaceIdentity>,
     authorized_workspace: Option<protocol::WorkspaceIdentity>,
+    workspace_trust_source: Option<Arc<dyn crate::host::WorkspaceTrustSource>>,
     /// Keeps a no-ledger subscription pending. A dropped sender would make
     /// `recv` ready forever and spin the session loop.
     changes_keepalive: Mutex<Vec<mpsc::UnboundedSender<tools::SessionChangesSnapshot>>>,
@@ -1188,6 +1189,7 @@ impl SessionHandle {
             discovery_files: None,
             workspace: None,
             authorized_workspace: None,
+            workspace_trust_source: None,
             tasks_coordinator: Arc::new(Mutex::new(super::SessionTaskCoordinator::new())),
             live_root_policy: None,
             caller_taint: None,
@@ -1244,6 +1246,14 @@ impl SessionHandle {
         workspace: protocol::WorkspaceIdentity,
     ) -> Self {
         self.authorized_workspace = Some(workspace);
+        self
+    }
+
+    pub(crate) fn with_workspace_trust_source(
+        mut self,
+        source: Option<Arc<dyn crate::host::WorkspaceTrustSource>>,
+    ) -> Self {
+        self.workspace_trust_source = source;
         self
     }
 
@@ -2278,6 +2288,57 @@ impl SessionHandle {
 
     pub fn session_id(&self) -> String {
         self.session_id.clone()
+    }
+
+    /// Bound logical workspace identity for this session, if confirmed.
+    pub fn workspace(&self) -> Option<&protocol::WorkspaceIdentity> {
+        self.authorized_workspace
+            .as_ref()
+            .or(self.workspace.as_ref())
+    }
+
+    /// Configured permission mode from the session's permission handle.
+    pub fn configured_permission_mode(&self) -> super::PermissionMode {
+        super::PermissionMode::from_flags(
+            self.permission.bypass(),
+            self.permission.accept_edits(),
+            self.permission.auto_approve(),
+        )
+    }
+
+    /// Resolve current workspace trust for this session's bound workspace.
+    pub async fn workspace_trust(&self) -> crate::host::WorkspaceTrust {
+        let Some(source) = self.workspace_trust_source.as_ref() else {
+            return crate::host::WorkspaceTrust::Trusted;
+        };
+        match self.workspace() {
+            Some(workspace) => source.resolve(workspace).await,
+            None => crate::host::WorkspaceTrust::Unknown,
+        }
+    }
+
+    /// Refresh trust and publish an effective permission mode event if the mode/trust changed.
+    pub async fn refresh_effective_permission_mode(
+        &self,
+    ) -> (
+        super::PermissionMode,
+        super::PermissionMode,
+        crate::host::WorkspaceTrust,
+    ) {
+        let trust = self.workspace_trust().await;
+        let configured = self.configured_permission_mode();
+        let effective = configured.effective_for_trust(trust);
+        if self.workspace_trust_source.is_some() {
+            if let Some(events) = self.events.as_ref() {
+                events.publish_effective_permission_if_changed(
+                    &self.session_id,
+                    self.workspace(),
+                    configured,
+                    trust,
+                );
+            }
+        }
+        (configured, effective, trust)
     }
 
     pub fn cwd(&self) -> PathBuf {

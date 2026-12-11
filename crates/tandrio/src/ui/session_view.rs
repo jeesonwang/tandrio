@@ -55,6 +55,16 @@ pub trait SessionView: Send {
     }
     fn permission_resolved(&mut self, allowed: bool);
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool);
+    fn bind_permission_session(
+        &mut self,
+        session_id: &str,
+        workspace: Option<&protocol::WorkspaceIdentity>,
+    ) {
+        let _ = (session_id, workspace);
+    }
+    fn permission_view_session_id(&self) -> Option<String> {
+        None
+    }
     fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
         let _ = behavior;
     }

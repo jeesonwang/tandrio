@@ -31,6 +31,86 @@ impl TuiView {
     }
 
     #[cfg(test)]
+    pub(crate) fn permission_mode_flags(&self) -> (bool, bool, bool) {
+        (self.bypass, self.accept_edits, self.auto_approve)
+    }
+
+    fn apply_displayed_permission_flags(&mut self, flags: (bool, bool, bool)) {
+        if (self.bypass, self.accept_edits, self.auto_approve) != flags {
+            self.bypass = flags.0;
+            self.accept_edits = flags.1;
+            self.auto_approve = flags.2;
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn note_effective_permission_mode(
+        &mut self,
+        executor_session_id: &str,
+        workspace: &Option<protocol::WorkspaceIdentity>,
+        effective_mode: shell::PermissionMode,
+        is_child: bool,
+    ) {
+        if !is_child
+            && !self.permission_root_session_id.is_empty()
+            && executor_session_id != self.permission_root_session_id
+        {
+            return;
+        }
+        if let Some(bound) = self.permission_session_bindings.get(executor_session_id) {
+            if bound != workspace {
+                return;
+            }
+        } else {
+            self.permission_session_bindings
+                .insert(executor_session_id.to_string(), workspace.clone());
+        }
+        self.permission_session_effective_modes.insert(
+            executor_session_id.to_string(),
+            PermissionModeBindingEntry {
+                workspace: workspace.clone(),
+                flags: effective_mode.flags(),
+            },
+        );
+        self.sync_active_permission_mode();
+    }
+
+    fn apply_recorded_permission_mode_for(&mut self, session_id: &str) -> bool {
+        let Some(entry) = self
+            .permission_session_effective_modes
+            .get(session_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if self
+            .permission_session_bindings
+            .get(session_id)
+            .is_none_or(|bound| bound == &entry.workspace)
+        {
+            self.apply_displayed_permission_flags(entry.flags);
+        }
+        true
+    }
+
+    pub(super) fn sync_active_permission_mode(&mut self) {
+        if let Some(child) = self.active_subagent_view() {
+            let child_sid = child.session_id.clone();
+            if !child_sid.is_empty() && self.apply_recorded_permission_mode_for(&child_sid) {
+                return;
+            }
+            if !self.permission_root_session_id.is_empty() {
+                self.apply_displayed_permission_flags((false, false, false));
+            }
+            return;
+        }
+        if !self.permission_root_session_id.is_empty() {
+            let root_sid = self.permission_root_session_id.clone();
+            self.apply_recorded_permission_mode_for(&root_sid);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn changes_generation(&self) -> u64 {
         self.changes_generation
     }
@@ -211,6 +291,21 @@ impl SessionView for TuiView {
         } = event
         {
             self.note_subagent_transcript(correlation, event);
+            return;
+        }
+        if let SessionEvent::EffectivePermissionModeChanged {
+            executor_session_id,
+            workspace,
+            effective_mode,
+            ..
+        } = event
+        {
+            self.note_effective_permission_mode(
+                executor_session_id,
+                workspace,
+                *effective_mode,
+                false,
+            );
             return;
         }
         if let SessionEvent::Notice { text } = event {
@@ -409,10 +504,64 @@ impl SessionView for TuiView {
     }
 
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
-        self.bypass = bypass;
-        self.accept_edits = accept_edits;
-        self.auto_approve = auto_approve;
-        self.dirty = true;
+        let flags = (bypass, accept_edits, auto_approve);
+        if !self.permission_root_session_id.is_empty() {
+            let root_sid = self.permission_root_session_id.clone();
+            let ws = self
+                .permission_session_bindings
+                .get(&root_sid)
+                .cloned()
+                .flatten();
+            self.permission_session_effective_modes.insert(
+                root_sid,
+                PermissionModeBindingEntry {
+                    workspace: ws,
+                    flags,
+                },
+            );
+            self.sync_active_permission_mode();
+        } else {
+            self.bypass = bypass;
+            self.accept_edits = accept_edits;
+            self.auto_approve = auto_approve;
+            self.dirty = true;
+        }
+    }
+
+    fn bind_permission_session(
+        &mut self,
+        session_id: &str,
+        workspace: Option<&protocol::WorkspaceIdentity>,
+    ) {
+        let next_ws = workspace.cloned();
+        if !self.permission_root_session_id.is_empty()
+            && self.permission_root_session_id != session_id
+        {
+            self.permission_session_bindings.clear();
+            self.permission_session_effective_modes.clear();
+        }
+        let ws_changed = self
+            .permission_session_bindings
+            .get(session_id)
+            .is_some_and(|prev| prev != &next_ws);
+        if ws_changed {
+            self.permission_session_effective_modes.remove(session_id);
+        }
+        self.permission_root_session_id = session_id.to_string();
+        self.permission_session_bindings
+            .insert(session_id.to_string(), next_ws);
+        if self.active_subagent_view().is_none() && ws_changed {
+            self.apply_displayed_permission_flags((false, false, false));
+        }
+        self.sync_active_permission_mode();
+    }
+
+    fn permission_view_session_id(&self) -> Option<String> {
+        if let Some(child) = self.active_subagent_view() {
+            return (!child.session_id.is_empty()).then(|| child.session_id.clone());
+        }
+        (!self.permission_root_session_id.is_empty())
+            .then(|| self.permission_root_session_id.clone())
     }
 
     fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {

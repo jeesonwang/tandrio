@@ -166,6 +166,7 @@ async fn loader_ctx(
         agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
         request_surfaces: TurnCtx::idle_request_surfaces(),
         inherited_fork_surface: None,
+        workspace_trust_source: None,
     };
     (ctx, chat, session_path, rx)
 }

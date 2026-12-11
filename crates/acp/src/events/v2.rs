@@ -707,7 +707,8 @@ impl V2Events {
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
             | SessionEvent::ForegroundBashSpawned { .. }
-            | SessionEvent::ForegroundBashCleared { .. } => {}
+            | SessionEvent::ForegroundBashCleared { .. }
+            | SessionEvent::EffectivePermissionModeChanged { .. } => {}
         }
         Ok(updates)
     }

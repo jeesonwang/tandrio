@@ -438,6 +438,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         show_timestamps,
         live_auto_compact_threshold,
         route_memory,
+        effective_permission: Default::default(),
         in_flight_subagent_cancels: HashSet::new(),
         in_flight_subagent_submits: HashSet::new(),
         subagent_submit_tx,
@@ -472,11 +473,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     view.set_header(branch.as_deref(), &rt.handle.cwd());
     view.set_context_window(rt.status.context_window);
     view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);
-    view.set_permission_mode(
-        rt.permission.bypass(),
-        rt.permission.accept_edits(),
-        rt.permission.auto_approve(),
-    );
+    rt.bind_and_sync_effective_permission(view).await;
     view.set_follow_up_behavior(rt.follow_up);
     view.set_theme(rt.theme);
     view.set_run_edit_cards(rt.run_edit);
@@ -540,6 +537,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     if rt.owns_rail_task_event(&event) {
                         rail_tasks.observe_task_event(&event);
                     }
+                    rt.apply_effective_permission_event(&event, view);
                     view.apply_event(&event);
                     rt.apply_task_lifecycle_event(&event, view).await;
                     if let SessionEvent::SubagentUpdated { snapshot } = &event {
@@ -1034,11 +1032,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rt.status.used_tokens = None;
                         rt.status.cache_usage = Default::default();
                         rt.status.effort_auto = rt.handle.effort_auto();
-                        view.set_permission_mode(
-                            rt.permission.bypass(),
-                            rt.permission.accept_edits(),
-                            rt.permission.auto_approve(),
-                        );
+                        rt.bind_and_sync_effective_permission(view).await;
                         refresh_route_chrome(&mut rt, view);
                         view.bind_subagent_reader(rt.handle.agent_control());
                         changes_rx = rt.handle.subscribe_turn_diff();

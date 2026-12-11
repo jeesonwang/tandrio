@@ -260,6 +260,12 @@ impl TuiTerminal {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PermissionModeBindingEntry {
+    workspace: Option<protocol::WorkspaceIdentity>,
+    flags: (bool, bool, bool),
+}
+
 pub struct TuiView {
     terminal: TuiTerminal,
     entered: bool,
@@ -378,6 +384,9 @@ pub struct TuiView {
     subagent_seen_resident: HashSet<String>,
     subagent_reloaded_needs_disk: HashSet<String>,
     pub(crate) root_session_id: String,
+    permission_root_session_id: String,
+    permission_session_bindings: HashMap<String, Option<protocol::WorkspaceIdentity>>,
+    permission_session_effective_modes: HashMap<String, PermissionModeBindingEntry>,
     pub(crate) subagent_view_stack: Vec<subagent_transcript::SubagentTranscriptView>,
     subagent_reader: Option<Arc<dyn tools::AgentControl>>,
     pub(crate) session_drafts: HashMap<String, VersionedDraft>,
@@ -551,6 +560,9 @@ impl TuiView {
             subagent_seen_resident: HashSet::new(),
             subagent_reloaded_needs_disk: HashSet::new(),
             root_session_id: String::new(),
+            permission_root_session_id: String::new(),
+            permission_session_bindings: HashMap::new(),
+            permission_session_effective_modes: HashMap::new(),
             prompt_history_directory: None,
             subagent_view_stack: Vec::new(),
             subagent_reader: None,

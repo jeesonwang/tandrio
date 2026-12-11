@@ -5,6 +5,7 @@ use protocol::{
     repaired_tool_arguments, unpack_responses_tool_id, ApiBackend, ConversationItem, ImageRef,
     InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem, WaitingUserControl,
 };
+use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -386,6 +387,7 @@ struct BashReadOnlyProof {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApprovalOrigin {
     ExplicitOrStatic,
+    ExplicitPrompt,
     AutoFastPath,
     AutoClassifier,
     TrustedOnce,
@@ -397,6 +399,143 @@ impl ApprovalOrigin {
             self,
             Self::AutoFastPath | Self::AutoClassifier | Self::TrustedOnce
         )
+    }
+}
+
+#[derive(Clone)]
+enum PhaseTrust<'a> {
+    Cached(&'a PhaseTrustCache),
+    Fresh,
+}
+
+impl<'a> PhaseTrust<'a> {
+    async fn resolve(&self, ctx: &TurnCtx) -> crate::host::WorkspaceTrust {
+        match self {
+            Self::Cached(cache) => cache.resolve(ctx).await,
+            Self::Fresh => ctx.effective_workspace_trust().await,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PhaseTrustCache {
+    session_id: String,
+    workspace: Option<protocol::WorkspaceIdentity>,
+    resolved: Arc<tokio::sync::OnceCell<crate::host::WorkspaceTrust>>,
+}
+
+impl PhaseTrustCache {
+    fn new(ctx: &TurnCtx) -> Self {
+        Self {
+            session_id: ctx.executor_session_id.clone(),
+            workspace: ctx.workspace.clone(),
+            resolved: Arc::new(tokio::sync::OnceCell::new()),
+        }
+    }
+
+    async fn resolve(&self, ctx: &TurnCtx) -> crate::host::WorkspaceTrust {
+        if self.session_id == ctx.executor_session_id && self.workspace == ctx.workspace {
+            *self
+                .resolved
+                .get_or_init(|| ctx.effective_workspace_trust())
+                .await
+        } else {
+            ctx.effective_workspace_trust().await
+        }
+    }
+}
+
+fn is_native_untrusted_allowed(
+    origin: &ToolOrigin,
+    tool_id: &str,
+    effective_name: &str,
+    evaluated: &PolicyEvaluation,
+) -> bool {
+    !matches!(evaluated.verdict, Some(PolicyVerdict::Ask(_)))
+        && matches!(origin, ToolOrigin::Builtin | ToolOrigin::SkillLoader)
+        && is_auto_allow(tool_id)
+        && tools::is_auto_safe_tool(tool_id)
+        && tools::is_auto_safe_tool(effective_name)
+}
+
+fn execution_owner_for_ctx(ctx: &TurnCtx) -> ExecutionOwner {
+    let turn_id = {
+        let change = ctx.change_turn.lock().expect("change turn").clone();
+        if !change.is_empty() {
+            change
+        } else {
+            ctx.current_turn_id
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .unwrap_or(change)
+        }
+    };
+    ExecutionOwner {
+        session_id: ctx.executor_session_id.clone(),
+        executor_id: Some(ctx.executor_session_id.clone()),
+        turn_id: Some(turn_id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn non_bash_execution_fingerprint(
+    owner: &ExecutionOwner,
+    workspace: Option<&protocol::WorkspaceIdentity>,
+    cwd: &std::path::Path,
+    effective_name: &str,
+    tool_id: &str,
+    origin: &ToolOrigin,
+    approved_target: Option<&std::path::Path>,
+    create_only: bool,
+    args: &serde_json::Value,
+    grant: Option<&tools::PermissionGrant>,
+    evaluated: &PolicyEvaluation,
+) -> [u8; 32] {
+    use std::fmt::Write as _;
+    struct HashWrite(Sha256);
+    impl std::fmt::Write for HashWrite {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.update(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut hasher = HashWrite(Sha256::new());
+    hasher.0.update(b"tandrio-once-tool-v1");
+    let _ = write!(
+        hasher,
+        "{:?}",
+        (
+            owner,
+            workspace,
+            cwd,
+            effective_name,
+            tool_id,
+            origin,
+            approved_target,
+            create_only,
+            args.to_string(),
+            grant,
+            &evaluated.verdict,
+            &evaluated.ask_matches,
+        )
+    );
+    hasher.0.finalize().into()
+}
+
+fn effective_shell_requirement(
+    base: ShellReviewRequirement,
+    trust: crate::host::WorkspaceTrust,
+) -> ShellReviewRequirement {
+    if trust.is_trusted() {
+        base
+    } else {
+        match base {
+            ShellReviewRequirement::HumanOnly(reason) => ShellReviewRequirement::HumanOnly(reason),
+            ShellReviewRequirement::Classifier | ShellReviewRequirement::None => {
+                ShellReviewRequirement::HumanOnly(tools::OnceApprovalReason::UntrustedWorkspace)
+            }
+        }
     }
 }
 
@@ -427,6 +566,7 @@ struct PreparedCall {
     display_id: String,
     call: ToolCall,
     effective_name: String,
+    tool_id: String,
     bridged_via_tool_call: bool,
     args: serde_json::Value,
     accesses: Vec<ToolAccess>,
@@ -435,6 +575,12 @@ struct PreparedCall {
     lock_key: MutationLockKey,
     bash_readonly_proof: Option<BashReadOnlyProof>,
     shell_approval: Option<Box<PreparedShellApproval>>,
+    once: Option<(
+        OnceApprovalReceipt,
+        OnceApprovalBinding,
+        crate::host::WorkspaceTrust,
+    )>,
+    once_grant: Option<tools::PermissionGrant>,
     origin: ToolOrigin,
     invocation: PreparedInvocation,
 }
@@ -444,6 +590,7 @@ struct PreparedShellApproval {
     once: Option<(OnceApprovalReceipt, OnceApprovalBinding)>,
     used_automatic_permission: bool,
     force_recheck: bool,
+    trust: crate::host::WorkspaceTrust,
 }
 
 struct ShellRecheck {
@@ -1558,6 +1705,7 @@ pub struct StreamToolDispatcher {
     done_tx: mpsc::UnboundedSender<Completion>,
     done_rx: Option<mpsc::UnboundedReceiver<Completion>>,
     running_handles: RunningHandles,
+    initial_trust: PhaseTrustCache,
 }
 
 #[derive(Clone)]
@@ -1604,6 +1752,8 @@ impl StreamToolDispatcher {
         let prepared_calls = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let running_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
 
+        let initial_trust = PhaseTrustCache::new(ctx);
+        let worker_trust = initial_trust.clone();
         let worker_ctx = ctx.clone();
         let worker_reads = reads.clone();
         let worker_reviewed = reviewed.clone();
@@ -1671,7 +1821,7 @@ impl StreamToolDispatcher {
                 });
                 let call_seq = worker_rejection.alloc_seq();
                 let outcome = {
-                    let preflight = preflight_one(
+                    let preflight = preflight_one_with_trust(
                         CallApprovalState::new(),
                         &call,
                         &display_id,
@@ -1683,6 +1833,7 @@ impl StreamToolDispatcher {
                         false,
                         ahead_mutation,
                         Some((&worker_rejection, call_seq)),
+                        PhaseTrust::Cached(&worker_trust),
                     );
                     tokio::pin!(preflight);
                     tokio::select! {
@@ -1762,6 +1913,7 @@ impl StreamToolDispatcher {
             done_tx,
             done_rx: Some(done_rx),
             running_handles,
+            initial_trust,
         }
     }
 
@@ -2060,6 +2212,7 @@ impl StreamToolDispatcher {
             reviewed: &self.reviewed,
             rejected: false,
             batch_rejection: self.batch_rejection.clone(),
+            initial_trust: self.initial_trust.clone(),
         };
 
         let end = coord
@@ -2105,7 +2258,11 @@ pub fn call_is_automatic_for_test(
     let reviewed = tools::ReviewedDeclarations::default();
     let admission = classify_call(call, ctx, tools, &reviewed, None)
         .map_err(|err| format!("{:?}: {}", err.outcome, err.content))?;
-    Ok(admission.automatic(ctx, &admission.effective_name))
+    Ok(admission.automatic(
+        ctx,
+        &admission.effective_name,
+        crate::host::WorkspaceTrust::Trusted,
+    ))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2242,6 +2399,7 @@ pub(crate) async fn execute_batch_with_reads(
             reviewed: &reviewed,
             rejected: false,
             batch_rejection: BatchRejection::new(cancel),
+            initial_trust: PhaseTrustCache::new(ctx),
         };
         for (index, call) in calls.iter().enumerate() {
             if !emit_prepared(ctx, call, tools, &reviewed, &coord.slots[index].display_id) {
@@ -2409,6 +2567,7 @@ struct Coordinator<'a> {
     reviewed: &'a tools::ReviewedDeclarations,
     rejected: bool,
     batch_rejection: BatchRejection,
+    initial_trust: PhaseTrustCache,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2544,6 +2703,7 @@ impl Coordinator<'_> {
             } {
                 return None;
             }
+            let mut phase_trust: Option<crate::host::WorkspaceTrust> = None;
             for (pos, &index) in pending.iter().enumerate() {
                 let current = &mut selected[index];
                 let Some((key, editor)) = current.edit_keys(self.ctx, tools, reads, self.reviewed)
@@ -2555,7 +2715,15 @@ impl Coordinator<'_> {
                 else {
                     break;
                 };
-                if !admission.automatic(self.ctx, &admission.effective_name) {
+                let trust = match phase_trust {
+                    Some(trust) => trust,
+                    None => {
+                        let resolved = self.initial_trust.resolve(self.ctx).await;
+                        phase_trust = Some(resolved);
+                        resolved
+                    }
+                };
+                if !admission.automatic(self.ctx, &admission.effective_name, trust) {
                     break;
                 }
                 self.slots[index].lock_key = key.clone();
@@ -2681,7 +2849,8 @@ impl Coordinator<'_> {
                             acc.max(next)
                         });
                         let batch_rejection = self.batch_rejection.clone();
-                        let preflight = preflight_one(
+                        let initial_trust = self.initial_trust.clone();
+                        let preflight = preflight_one_with_trust(
                             CallApprovalState::new(),
                             &current.call,
                             &display_id,
@@ -2693,6 +2862,7 @@ impl Coordinator<'_> {
                             current.automatic_only,
                             ahead_mutation,
                             Some((&batch_rejection, seq)),
+                            PhaseTrust::Cached(&initial_trust),
                         );
                         tokio::pin!(preflight);
                         loop {
@@ -3109,14 +3279,28 @@ struct CallAdmission {
 }
 
 impl CallAdmission {
-    fn automatic(&self, ctx: &TurnCtx, name: &str) -> bool {
+    fn automatic(&self, ctx: &TurnCtx, name: &str, trust: crate::host::WorkspaceTrust) -> bool {
         // Ahead-of-order execution requires a synchronous permission proof.
         // Even a static Bash Allow needs the async shell evidence first.
         !(self.registered.origin == ToolOrigin::Builtin && self.registered.tool.id() == "bash")
-            && self.automatic_origin(ctx, name).is_some()
+            && self.automatic_origin(ctx, name, trust).is_some()
     }
 
-    fn automatic_origin(&self, ctx: &TurnCtx, name: &str) -> Option<ApprovalOrigin> {
+    fn automatic_origin(
+        &self,
+        ctx: &TurnCtx,
+        name: &str,
+        trust: crate::host::WorkspaceTrust,
+    ) -> Option<ApprovalOrigin> {
+        if !trust.is_trusted() {
+            return is_native_untrusted_allowed(
+                &self.registered.origin,
+                self.registered.tool.id(),
+                name,
+                &self.evaluated,
+            )
+            .then_some(ApprovalOrigin::ExplicitOrStatic);
+        }
         let bypass = ctx.permission.bypass();
         if bypass {
             return Some(ApprovalOrigin::ExplicitOrStatic);
@@ -3233,15 +3417,95 @@ enum LiveAutoCheck {
     NeedsHumanPrompt,
 }
 
+async fn await_once_permission(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    display_id: &str,
+    request: &OnceApprovalRequest,
+) -> OnceApprovalReply {
+    let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
+        call_id: display_id.to_string(),
+        phase: InvocationPhase::AwaitingPermission,
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => OnceApprovalReply::Cancelled,
+        reply = ctx.permission.request_once(request) => {
+            if cancel.is_cancelled() {
+                OnceApprovalReply::Cancelled
+            } else {
+                reply
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_non_bash_once_confirmation(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    display_id: &str,
+    effective_name: &str,
+    tool_id: &str,
+    origin: &ToolOrigin,
+    approved_target: Option<&std::path::Path>,
+    create_only: bool,
+    args: &serde_json::Value,
+    grant: Option<&tools::PermissionGrant>,
+    evaluated: &PolicyEvaluation,
+    owner: ExecutionOwner,
+    preview: &tools::PermissionPreview,
+    trust: crate::host::WorkspaceTrust,
+) -> Result<
+    (
+        OnceApprovalReceipt,
+        OnceApprovalBinding,
+        crate::host::WorkspaceTrust,
+    ),
+    Preflight,
+> {
+    let fingerprint = non_bash_execution_fingerprint(
+        &owner,
+        ctx.workspace.as_ref(),
+        &ctx.cwd,
+        effective_name,
+        tool_id,
+        origin,
+        approved_target,
+        create_only,
+        args,
+        grant,
+        evaluated,
+    );
+    let binding = OnceApprovalBinding::new(owner, display_id, fingerprint);
+    let request = OnceApprovalRequest {
+        tool_name: effective_name.to_owned(),
+        binding: binding.clone(),
+        preview: preview.clone(),
+        reason: tools::OnceApprovalReason::UntrustedWorkspace,
+    };
+    match await_once_permission(ctx, cancel, display_id, &request).await {
+        OnceApprovalReply::Confirmed(receipt) => Ok((receipt, binding, trust)),
+        OnceApprovalReply::Cancelled => Err(Preflight::Cancelled),
+        OnceApprovalReply::Denied => Err(Preflight::Rejected {
+            tool_name: effective_name.to_owned(),
+            reason: None,
+        }),
+        OnceApprovalReply::Unavailable => Err(Preflight::Rejected {
+            tool_name: effective_name.to_owned(),
+            reason: Some("permission denied: one-time workspace confirmation is unavailable"),
+        }),
+    }
+}
+
 fn check_live_auto_or_explicit_permission(
     ctx: &TurnCtx,
     effective_name: &str,
     grant: Option<&tools::PermissionGrant>,
     evaluated: &PolicyEvaluation,
+    trust: crate::host::WorkspaceTrust,
+    native_origin: Option<(&ToolOrigin, &str)>,
 ) -> LiveAutoCheck {
-    if ctx.permission.bypass() {
-        return LiveAutoCheck::StillAllowed;
-    }
     let remembered = grant.and_then(|grant| {
         let scope = approval_scope(
             &ctx.executor_session_id,
@@ -3260,6 +3524,17 @@ fn check_live_auto_or_explicit_permission(
     if let Some(PolicyVerdict::Deny(reason)) = &evaluated.verdict {
         return LiveAutoCheck::ExplicitDenied(format!("permission denied: {reason}"));
     }
+    if !trust.is_trusted() {
+        if native_origin.is_some_and(|(origin, tool_id)| {
+            is_native_untrusted_allowed(origin, tool_id, effective_name, evaluated)
+        }) {
+            return LiveAutoCheck::StillAllowed;
+        }
+        return LiveAutoCheck::NeedsHumanPrompt;
+    }
+    if ctx.permission.bypass() {
+        return LiveAutoCheck::StillAllowed;
+    }
     if matches!(evaluated.verdict, Some(PolicyVerdict::Ask(_))) {
         return LiveAutoCheck::NeedsHumanPrompt;
     }
@@ -3274,19 +3549,48 @@ fn check_live_auto_or_explicit_permission(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_live_post_lock_permission(
     ctx: &TurnCtx,
     effective_name: &str,
     grant: Option<&tools::PermissionGrant>,
     evaluated: &PolicyEvaluation,
     approval_origin: ApprovalOrigin,
+    trust: crate::host::WorkspaceTrust,
+    origin: &ToolOrigin,
+    tool_id: &str,
 ) -> LiveAutoCheck {
-    match check_live_auto_or_explicit_permission(ctx, effective_name, grant, evaluated) {
+    let base = check_live_auto_or_explicit_permission(
+        ctx,
+        effective_name,
+        grant,
+        evaluated,
+        trust,
+        Some((origin, tool_id)),
+    );
+    if !trust.is_trusted() {
+        return base;
+    }
+    match base {
         LiveAutoCheck::NeedsHumanPrompt
             if approval_origin == ApprovalOrigin::AutoFastPath
                 && !matches!(evaluated.verdict, Some(PolicyVerdict::Ask(_)))
                 && (is_auto_allow(effective_name)
                     || (ctx.permission.accept_edits() && is_edit_tool(effective_name))) =>
+        {
+            LiveAutoCheck::StillAllowed
+        }
+        LiveAutoCheck::NeedsHumanPrompt
+            if approval_origin == ApprovalOrigin::ExplicitOrStatic
+                && !matches!(evaluated.verdict, Some(PolicyVerdict::Ask(_)))
+                && (is_auto_allow(effective_name)
+                    || (ctx.permission.accept_edits() && is_edit_tool(effective_name))) =>
+        {
+            LiveAutoCheck::StillAllowed
+        }
+        LiveAutoCheck::NeedsHumanPrompt
+            if approval_origin == ApprovalOrigin::ExplicitPrompt
+                && !matches!(evaluated.verdict, Some(PolicyVerdict::Ask(_))) =>
         {
             LiveAutoCheck::StillAllowed
         }
@@ -3808,20 +4112,24 @@ async fn preflight_shell_approval(
     read_only: bool,
     batch_pause: Option<(&BatchRejection, usize)>,
     cancel: &CancellationToken,
+    mut trust: crate::host::WorkspaceTrust,
 ) -> Result<PreparedShellApproval, Preflight> {
     let mut evidence = prepare_current_shell_approval(ctx, tool_ctx, args, read_only, cancel)
         .await
         .map_err(|failure| shell_failure_preflight("bash", failure))?;
     loop {
-        let ShellReviewRequirement::HumanOnly(reason) = evidence.requirement else {
+        let effective_req = effective_shell_requirement(evidence.requirement, trust);
+        let ShellReviewRequirement::HumanOnly(reason) = effective_req else {
             return Ok(PreparedShellApproval {
                 evidence,
                 once: None,
                 used_automatic_permission: false,
                 force_recheck: false,
+                trust,
             });
         };
 
+        let was_paused = batch_pause.is_some_and(|(batch, seq)| batch.is_paused_for(seq));
         match wait_before_human_prompt(batch_pause, cancel).await {
             PromptGate::Cancelled => return Err(Preflight::Cancelled),
             PromptGate::Rejected => {
@@ -3833,10 +4141,18 @@ async fn preflight_shell_approval(
             }
             PromptGate::Proceed => {}
         }
+        if was_paused {
+            let refreshed_trust = ctx.effective_workspace_trust().await;
+            if refreshed_trust != trust {
+                trust = refreshed_trust;
+                continue;
+            }
+        }
         if !evidence.inputs.still_current(ctx) {
             evidence = prepare_current_shell_approval(ctx, tool_ctx, args, read_only, cancel)
                 .await
                 .map_err(|failure| shell_failure_preflight("bash", failure))?;
+            trust = ctx.effective_workspace_trust().await;
             continue;
         }
         let _prompt = batch_pause.map(|(batch, seq)| batch.begin_prompt(seq));
@@ -3852,15 +4168,7 @@ async fn preflight_shell_approval(
                 preview: preview.clone(),
                 reason,
             };
-            let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
-                call_id: preview.call_id.clone(),
-                phase: InvocationPhase::AwaitingPermission,
-            });
-            let reply = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => OnceApprovalReply::Cancelled,
-                reply = ctx.permission.request_once(&request) => reply,
-            };
+            let reply = await_once_permission(ctx, cancel, &preview.call_id, &request).await;
             match reply {
                 OnceApprovalReply::Confirmed(receipt) => Some((receipt, request.binding)),
                 OnceApprovalReply::Cancelled => return Err(Preflight::Cancelled),
@@ -3874,25 +4182,34 @@ async fn preflight_shell_approval(
                     return Err(Preflight::Rejected {
                         tool_name: "bash".into(),
                         reason: Some(
-                            "permission denied: one-time shell confirmation is unavailable",
+                            if matches!(reason, tools::OnceApprovalReason::UntrustedWorkspace) {
+                                "permission denied: one-time workspace confirmation is unavailable"
+                            } else {
+                                "permission denied: one-time shell confirmation is unavailable"
+                            },
                         ),
                     })
                 }
             }
         };
-        if !matches!(evidence.evaluation.verdict, Some(PolicyVerdict::Ask(_))) {
+        if !trust.is_trusted()
+            || !matches!(evidence.evaluation.verdict, Some(PolicyVerdict::Ask(_)))
+        {
             return Ok(PreparedShellApproval {
                 evidence,
                 once,
                 used_automatic_permission: false,
                 force_recheck: false,
+                trust,
             });
         }
         let refreshed = prepare_current_shell_approval(ctx, tool_ctx, args, read_only, cancel)
             .await
             .map_err(|failure| shell_failure_preflight("bash", failure))?;
-        if refreshed.fingerprint != evidence.fingerprint {
+        let refreshed_trust = ctx.effective_workspace_trust().await;
+        if refreshed.fingerprint != evidence.fingerprint || refreshed_trust != trust {
             evidence = refreshed;
+            trust = refreshed_trust;
             continue;
         }
 
@@ -3925,20 +4242,54 @@ async fn preflight_shell_approval(
         let refreshed = prepare_current_shell_approval(ctx, tool_ctx, args, read_only, cancel)
             .await
             .map_err(|failure| shell_failure_preflight("bash", failure))?;
-        if refreshed.fingerprint == evidence.fingerprint {
+        let refreshed_trust = ctx.effective_workspace_trust().await;
+        if refreshed.fingerprint == evidence.fingerprint && refreshed_trust == trust {
             return Ok(PreparedShellApproval {
                 evidence: refreshed,
                 once,
                 used_automatic_permission: false,
                 force_recheck: false,
+                trust,
             });
         }
         evidence = refreshed;
+        trust = refreshed_trust;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn preflight_one(
+    approval_state: CallApprovalState,
+    call: &ToolCall,
+    display_id: &str,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    tools: &tools::ToolSnapshot,
+    reads: &BatchFileReads,
+    reviewed: &tools::ReviewedDeclarations,
+    automatic_only: bool,
+    ahead_mutation: AheadMutation,
+    batch_pause: Option<(&BatchRejection, usize)>,
+) -> Preflight {
+    preflight_one_with_trust(
+        approval_state,
+        call,
+        display_id,
+        ctx,
+        cancel,
+        tools,
+        reads,
+        reviewed,
+        automatic_only,
+        ahead_mutation,
+        batch_pause,
+        PhaseTrust::Fresh,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn preflight_one_with_trust(
     mut approval_state: CallApprovalState,
     call: &ToolCall,
     display_id: &str,
@@ -3950,6 +4301,7 @@ async fn preflight_one(
     automatic_only: bool,
     ahead_mutation: AheadMutation,
     batch_pause: Option<(&BatchRejection, usize)>,
+    phase_trust: PhaseTrust<'_>,
 ) -> Preflight {
     let published = tokio::select! {
         biased;
@@ -3968,7 +4320,8 @@ async fn preflight_one(
     // this edit in a fresh batch where a human decision can fence later calls.
     let builtin_bash = admission.registered.origin == ToolOrigin::Builtin
         && admission.registered.tool.id() == "bash";
-    if automatic_only && !admission.automatic(ctx, &effective_name) {
+    let mut trust = phase_trust.resolve(ctx).await;
+    if automatic_only && !admission.automatic(ctx, &effective_name, trust) {
         return Preflight::Ready(changed_automatic_permission(&effective_name));
     }
     let registered = &admission.registered;
@@ -4070,7 +4423,7 @@ async fn preflight_one(
         None
     };
     let mut shell_approval = if let Some((lock_key, _)) = &shell_lock {
-        let approve = || {
+        let approve = |phase_trust| {
             preflight_shell_approval(
                 ctx,
                 &tool_ctx,
@@ -4079,9 +4432,10 @@ async fn preflight_one(
                 *lock_key == MutationLockKey::SharedRead,
                 batch_pause,
                 cancel,
+                phase_trust,
             )
         };
-        let mut outcome = approve().await;
+        let mut outcome = approve(trust).await;
         if ahead_mutation != AheadMutation::None
             && matches!(&outcome, Err(Preflight::Ready(result)) if result.outcome == InvocationOutcome::Denied)
         {
@@ -4094,12 +4448,14 @@ async fn preflight_one(
                 _ = cancel.cancelled() => return Preflight::Cancelled,
                 guard = earlier_writes.wait() => drop(guard),
             }
-            outcome = approve().await;
+            trust = ctx.effective_workspace_trust().await;
+            outcome = approve(trust).await;
         }
         let approval = match outcome {
             Ok(approval) => approval,
             Err(outcome) => return outcome,
         };
+        trust = approval.trust;
         admission.evaluated = approval.evidence.evaluation.clone();
         if !admission.evaluated.ask_matches.is_empty() {
             admission.grant = None;
@@ -4112,12 +4468,13 @@ async fn preflight_one(
     let trusted_once = shell_approval
         .as_ref()
         .is_some_and(|approval| approval.once.is_some());
-    let force_classifier = shell_approval.as_ref().is_some_and(|approval| {
-        matches!(
-            approval.evidence.requirement,
-            ShellReviewRequirement::Classifier
-        )
-    });
+    let force_classifier = trust.is_trusted()
+        && shell_approval.as_ref().is_some_and(|approval| {
+            matches!(
+                approval.evidence.requirement,
+                ShellReviewRequirement::Classifier
+            )
+        });
     let classifier_ask = match &admission.evaluated.verdict {
         Some(PolicyVerdict::Ask(reason)) if force_classifier => {
             preview.classifier_reason = Some(reason.clone());
@@ -4128,18 +4485,89 @@ async fn preflight_one(
         _ => false,
     };
     let automatic_origin = (!force_classifier)
-        .then(|| admission.automatic_origin(ctx, &effective_name))
+        .then(|| admission.automatic_origin(ctx, &effective_name, trust))
         .flatten();
     if let Some(shell) = &mut shell_approval {
         shell.used_automatic_permission = !trusted_once && automatic_origin.is_some();
     }
     let mut approved_remote_target: Option<tools::PathIdentity> = None;
+    let mut preflight_once: Option<(
+        OnceApprovalReceipt,
+        OnceApprovalBinding,
+        crate::host::WorkspaceTrust,
+    )> = None;
     let (decision, approval_origin) = if trusted_once {
         (PermissionDecision::Allow, ApprovalOrigin::TrustedOnce)
     } else if let Some(origin) = automatic_origin {
         (PermissionDecision::Allow, origin)
     } else if automatic_only {
         return Preflight::Ready(changed_automatic_permission(&effective_name));
+    } else if !trust.is_trusted() {
+        let was_paused = batch_pause.is_some_and(|(batch, seq)| batch.is_paused_for(seq));
+        match wait_before_human_prompt(batch_pause, cancel).await {
+            PromptGate::Cancelled => return Preflight::Cancelled,
+            PromptGate::Rejected => {
+                return Preflight::Ready(
+                    ExecutedCall::terminal(
+                        &effective_name,
+                        InvocationOutcome::Skipped,
+                        skipped_after_rejection_message(&effective_name),
+                    )
+                    .with_mcp_identity(&registered.origin, args, false),
+                );
+            }
+            PromptGate::Proceed => {}
+        }
+        if was_paused {
+            trust = ctx.effective_workspace_trust().await;
+        }
+        if trust.is_trusted() {
+            if let Some(origin) = (!force_classifier)
+                .then(|| admission.automatic_origin(ctx, &effective_name, trust))
+                .flatten()
+            {
+                (PermissionDecision::Allow, origin)
+            } else {
+                (
+                    await_preview_permission(
+                        ctx,
+                        cancel,
+                        display_id,
+                        &effective_name,
+                        &preview,
+                        admission.grant.clone(),
+                    )
+                    .await,
+                    ApprovalOrigin::ExplicitPrompt,
+                )
+            }
+        } else {
+            let _prompt = batch_pause.map(|(batch, seq)| batch.begin_prompt(seq));
+            match request_non_bash_once_confirmation(
+                ctx,
+                cancel,
+                display_id,
+                &effective_name,
+                registered.tool.id(),
+                &registered.origin,
+                admission.approved_target.as_deref(),
+                create_only,
+                args,
+                admission.grant.as_ref(),
+                &admission.evaluated,
+                tool_ctx.execution_owner.clone(),
+                &preview,
+                trust,
+            )
+            .await
+            {
+                Ok(confirmed) => {
+                    preflight_once = Some(confirmed);
+                    (PermissionDecision::Allow, ApprovalOrigin::TrustedOnce)
+                }
+                Err(early) => return early,
+            }
+        }
     } else if force_classifier
         || (ctx.permission.auto_approve()
             && !ctx.permission.bypass()
@@ -4236,7 +4664,7 @@ async fn preflight_one(
                     admission.grant.clone(),
                 )
                 .await,
-                ApprovalOrigin::ExplicitOrStatic,
+                ApprovalOrigin::ExplicitPrompt,
             )
         } else {
             let mut projection = registered.tool.classifier_projection(args);
@@ -4359,11 +4787,14 @@ async fn preflight_one(
                         (PermissionDecision::Allow, ApprovalOrigin::AutoClassifier)
                     }
                     crate::aux_model::ApprovalVerdict::Allow => {
+                        let live_trust = ctx.effective_workspace_trust().await;
                         match check_live_auto_or_explicit_permission(
                             ctx,
                             &effective_name,
                             admission.grant.as_ref(),
                             &admission.evaluated,
+                            live_trust,
+                            Some((&registered.origin, registered.tool.id())),
                         ) {
                             LiveAutoCheck::StillAllowed => {
                                 (PermissionDecision::Allow, ApprovalOrigin::AutoClassifier)
@@ -4382,6 +4813,32 @@ async fn preflight_one(
                                     ),
                                 );
                             }
+                            LiveAutoCheck::NeedsHumanPrompt if !live_trust.is_trusted() => {
+                                match request_non_bash_once_confirmation(
+                                    ctx,
+                                    cancel,
+                                    display_id,
+                                    &effective_name,
+                                    registered.tool.id(),
+                                    &registered.origin,
+                                    admission.approved_target.as_deref(),
+                                    create_only,
+                                    args,
+                                    admission.grant.as_ref(),
+                                    &admission.evaluated,
+                                    tool_ctx.execution_owner.clone(),
+                                    &preview,
+                                    live_trust,
+                                )
+                                .await
+                                {
+                                    Ok(confirmed) => {
+                                        preflight_once = Some(confirmed);
+                                        (PermissionDecision::Allow, ApprovalOrigin::TrustedOnce)
+                                    }
+                                    Err(early) => return early,
+                                }
+                            }
                             LiveAutoCheck::NeedsHumanPrompt => (
                                 await_preview_permission(
                                     ctx,
@@ -4392,27 +4849,55 @@ async fn preflight_one(
                                     admission.grant.clone(),
                                 )
                                 .await,
-                                ApprovalOrigin::ExplicitOrStatic,
+                                ApprovalOrigin::ExplicitPrompt,
                             ),
                         }
                     }
                     crate::aux_model::ApprovalVerdict::Block { reason, .. } => {
+                        let live_trust = ctx.effective_workspace_trust().await;
                         let clean = sanitize_reason_or_default(&reason, "");
                         if !clean.is_empty() {
                             append_approval_reason(&mut preview, &clean);
                         }
-                        (
-                            await_preview_permission(
+                        if !live_trust.is_trusted() {
+                            match request_non_bash_once_confirmation(
                                 ctx,
                                 cancel,
                                 display_id,
                                 &effective_name,
+                                registered.tool.id(),
+                                &registered.origin,
+                                admission.approved_target.as_deref(),
+                                create_only,
+                                args,
+                                admission.grant.as_ref(),
+                                &admission.evaluated,
+                                tool_ctx.execution_owner.clone(),
                                 &preview,
-                                admission.grant.clone(),
+                                live_trust,
                             )
-                            .await,
-                            ApprovalOrigin::ExplicitOrStatic,
-                        )
+                            .await
+                            {
+                                Ok(confirmed) => {
+                                    preflight_once = Some(confirmed);
+                                    (PermissionDecision::Allow, ApprovalOrigin::TrustedOnce)
+                                }
+                                Err(early) => return early,
+                            }
+                        } else {
+                            (
+                                await_preview_permission(
+                                    ctx,
+                                    cancel,
+                                    display_id,
+                                    &effective_name,
+                                    &preview,
+                                    admission.grant.clone(),
+                                )
+                                .await,
+                                ApprovalOrigin::ExplicitPrompt,
+                            )
+                        }
                     }
                 }
             }
@@ -4442,7 +4927,7 @@ async fn preflight_one(
                 admission.grant.clone(),
             )
             .await,
-            ApprovalOrigin::ExplicitOrStatic,
+            ApprovalOrigin::ExplicitPrompt,
         )
     };
 
@@ -4458,9 +4943,12 @@ async fn preflight_one(
         approved_target,
         ..
     } = admission;
+    let tool_id = registered.tool.id().to_owned();
     match decision {
         PermissionDecision::Allow | PermissionDecision::AllowSession => {
-            if matches!(decision, PermissionDecision::AllowSession) {
+            if matches!(decision, PermissionDecision::AllowSession)
+                && approval_origin != ApprovalOrigin::TrustedOnce
+            {
                 if let Some(g) = grant.clone() {
                     ctx.permission.grant(g);
                 }
@@ -4477,12 +4965,18 @@ async fn preflight_one(
                     None,
                 )
             });
-            let (recheck_preview, recheck_grant) =
-                if !builtin_bash && approval_origin.requires_post_lock_recheck() {
-                    (Some(preview), grant)
+            let needs_post_lock_preview = !builtin_bash
+                && (approval_origin.requires_post_lock_recheck()
+                    || ctx.has_workspace_trust_source());
+            let (recheck_preview, recheck_grant, once_grant) = if needs_post_lock_preview {
+                if approval_origin == ApprovalOrigin::TrustedOnce {
+                    (Some(preview), None, grant)
                 } else {
-                    (None, None)
-                };
+                    (Some(preview), grant.clone(), grant)
+                }
+            } else {
+                (None, None, None)
+            };
             approval_state.origin = approval_origin;
             Preflight::Run(Box::new(PreparedCall {
                 automatic_only,
@@ -4498,8 +4992,11 @@ async fn preflight_one(
                 lock_key,
                 bash_readonly_proof,
                 shell_approval,
+                once: preflight_once,
+                once_grant,
                 call: call.clone(),
                 effective_name,
+                tool_id,
                 bridged_via_tool_call,
                 args,
                 accesses,
@@ -4637,6 +5134,7 @@ async fn execute_prepared_attempt(
         && matches!(prepared.origin, ToolOrigin::Builtin)
         && matches!(current_lock_key, MutationLockKey::SharedRead);
     let mut prompt_guard: Option<BatchPromptGuard> = None;
+    let mut lock_live_trust: Option<crate::host::WorkspaceTrust> = None;
     let lock_guard = loop {
         if cancel.is_cancelled() {
             return ExecutionAttempt::finished(cancelled_execution(
@@ -4775,6 +5273,8 @@ async fn execute_prepared_attempt(
             }
         }
         if let Some(shell) = prepared.shell_approval.as_mut() {
+            let live_trust = ctx.effective_workspace_trust().await;
+            lock_live_trust = Some(live_trust);
             let check_policy = operation_policy(ctx, false);
             let mut admission =
                 match classify_call(&retry.call, ctx, tools, &retry.reviewed, Some(check_policy)) {
@@ -4852,19 +5352,23 @@ async fn execute_prepared_attempt(
                 pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
                 continue;
             }
-            let still_automatic =
-                shell.used_automatic_permission && admission.automatic_origin(ctx, &name).is_some();
+            let still_automatic = shell.used_automatic_permission
+                && admission.automatic_origin(ctx, &name, live_trust).is_some();
             // In ordinary mode a live static or bypass authorization can be
             // evaluated entirely under this lock, including an upgrade from a
             // shared proof. No model decision or receipt is carried across it.
             let renewed_without_prompt = !shell.evidence.auto && !evidence.auto && still_automatic;
+            let trust_changed = shell.trust != live_trust;
             if shell.force_recheck
+                || trust_changed
                 || (evidence.fingerprint != shell.evidence.fingerprint && !renewed_without_prompt)
                 || (shell.used_automatic_permission && !still_automatic)
             {
+                drop(guard);
                 return ExecutionAttempt::RecheckShell(Box::new(retry));
             }
-            if let ShellReviewRequirement::HumanOnly(_) = evidence.requirement {
+            let effective_req = effective_shell_requirement(evidence.requirement, live_trust);
+            if let ShellReviewRequirement::HumanOnly(_) = effective_req {
                 let confirmed = shell.once.take().is_some_and(|(receipt, binding)| {
                     binding.execution_fingerprint == evidence.fingerprint
                         && binding.owner == tool_ctx.execution_owner
@@ -4897,10 +5401,12 @@ async fn execute_prepared_attempt(
             bound_shell = Some((admission.effective_policy, evidence));
             break guard;
         }
-        if !approval_origin.requires_post_lock_recheck() {
+        if !approval_origin.requires_post_lock_recheck() && !ctx.has_workspace_trust_source() {
             drop(prompt_guard.take());
             break guard;
         }
+        let live_trust = ctx.effective_workspace_trust().await;
+        lock_live_trust = Some(live_trust);
         let standalone = name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin);
         let check_policy = operation_policy(ctx, standalone);
         let (check_eval, denied) =
@@ -4914,13 +5420,98 @@ async fn execute_prepared_attempt(
                 ),
             );
         }
-        match check_live_post_lock_permission(
-            ctx,
-            &name,
-            prepared.recheck_grant.as_ref(),
-            &check_eval,
-            approval_origin,
-        ) {
+        let check = if approval_origin == ApprovalOrigin::TrustedOnce {
+            let deny_check = check_live_auto_or_explicit_permission(
+                ctx,
+                &name,
+                prepared
+                    .recheck_grant
+                    .as_ref()
+                    .or(prepared.once_grant.as_ref()),
+                &check_eval,
+                live_trust,
+                Some((&prepared.origin, &prepared.tool_id)),
+            );
+            if let LiveAutoCheck::ExplicitDenied(reason) = deny_check {
+                LiveAutoCheck::ExplicitDenied(reason)
+            } else {
+                let live_owner = execution_owner_for_ctx(ctx);
+                let live_fingerprint = non_bash_execution_fingerprint(
+                    &live_owner,
+                    ctx.workspace.as_ref(),
+                    &ctx.cwd,
+                    &name,
+                    &prepared.tool_id,
+                    &prepared.origin,
+                    prepared.approved_target.as_deref(),
+                    prepared.create_only,
+                    &prepared.args,
+                    prepared.once_grant.as_ref(),
+                    &check_eval,
+                );
+                match prepared.once.take() {
+                    Some((receipt, binding, prompt_trust)) => {
+                        let binding_valid = binding.execution_fingerprint == live_fingerprint
+                            && binding.owner == live_owner
+                            && binding.call_id == call_id;
+                        if binding_valid
+                            && (prompt_trust == live_trust || live_trust.is_trusted())
+                            && receipt.consume(&binding)
+                        {
+                            LiveAutoCheck::StillAllowed
+                        } else if binding_valid
+                            && prompt_trust != live_trust
+                            && !live_trust.is_trusted()
+                        {
+                            LiveAutoCheck::NeedsHumanPrompt
+                        } else {
+                            batch_rejection.mark_rejected(call_seq);
+                            drop(prompt_guard.take());
+                            return ExecutionAttempt::rejected(
+                                ExecutedCall::terminal(
+                                    &name,
+                                    InvocationOutcome::Denied,
+                                    "permission denied: invalid one-time confirmation",
+                                )
+                                .with_mcp_identity(
+                                    &prepared.origin,
+                                    &prepared.args,
+                                    false,
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        batch_rejection.mark_rejected(call_seq);
+                        drop(prompt_guard.take());
+                        return ExecutionAttempt::rejected(
+                            ExecutedCall::terminal(
+                                &name,
+                                InvocationOutcome::Denied,
+                                "permission denied: missing one-time confirmation",
+                            )
+                            .with_mcp_identity(
+                                &prepared.origin,
+                                &prepared.args,
+                                false,
+                            ),
+                        );
+                    }
+                }
+            }
+        } else {
+            check_live_post_lock_permission(
+                ctx,
+                &name,
+                prepared.recheck_grant.as_ref(),
+                &check_eval,
+                approval_origin,
+                live_trust,
+                &prepared.origin,
+                &prepared.tool_id,
+            )
+        };
+        match check {
             LiveAutoCheck::StillAllowed => {
                 latest_evaluated = check_eval;
                 drop(prompt_guard.take());
@@ -4958,6 +5549,102 @@ async fn execute_prepared_attempt(
                     );
                 };
                 let prompt_cancel = cancel.child_token();
+                if !live_trust.is_trusted() {
+                    let live_owner = execution_owner_for_ctx(ctx);
+                    let fingerprint = non_bash_execution_fingerprint(
+                        &live_owner,
+                        ctx.workspace.as_ref(),
+                        &ctx.cwd,
+                        &name,
+                        &prepared.tool_id,
+                        &prepared.origin,
+                        prepared.approved_target.as_deref(),
+                        prepared.create_only,
+                        &prepared.args,
+                        prepared.once_grant.as_ref(),
+                        &check_eval,
+                    );
+                    let binding = OnceApprovalBinding::new(live_owner, &call_id, fingerprint);
+                    let request = OnceApprovalRequest {
+                        tool_name: name.clone(),
+                        binding: binding.clone(),
+                        preview: preview.clone(),
+                        reason: tools::OnceApprovalReason::UntrustedWorkspace,
+                    };
+                    let reply = {
+                        let prompt = await_once_permission(ctx, &prompt_cancel, &call_id, &request);
+                        tokio::pin!(prompt);
+                        tokio::select! {
+                            reply = &mut prompt => reply,
+                            _ = batch_rejection.wait_rejected_for(call_seq) => {
+                                prompt_cancel.cancel();
+                                prompt.await
+                            }
+                        }
+                    };
+                    match reply {
+                        OnceApprovalReply::Confirmed(receipt) => {
+                            prepared.once = Some((receipt, binding, live_trust));
+                            if prepared.once_grant.is_none() {
+                                prepared.once_grant = prepared.recheck_grant.take();
+                            } else {
+                                prepared.recheck_grant = None;
+                            }
+                            approval_origin = ApprovalOrigin::TrustedOnce;
+                            latest_evaluated = check_eval;
+                            pending_lock =
+                                reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
+                        }
+                        OnceApprovalReply::Denied => {
+                            batch_rejection.mark_rejected(call_seq);
+                            drop(prompt_guard.take());
+                            return ExecutionAttempt::rejected(
+                                ExecutedCall::terminal(
+                                    &name,
+                                    InvocationOutcome::Denied,
+                                    user_rejected_message(&name),
+                                )
+                                .with_mcp_identity(
+                                    &prepared.origin,
+                                    &prepared.args,
+                                    false,
+                                ),
+                            );
+                        }
+                        OnceApprovalReply::Unavailable => {
+                            batch_rejection.mark_rejected(call_seq);
+                            drop(prompt_guard.take());
+                            return ExecutionAttempt::rejected(
+                                ExecutedCall::terminal(
+                                    &name,
+                                    InvocationOutcome::Denied,
+                                    "permission denied: one-time workspace confirmation is unavailable",
+                                )
+                                .with_mcp_identity(
+                                    &prepared.origin,
+                                    &prepared.args,
+                                    false,
+                                ),
+                            );
+                        }
+                        OnceApprovalReply::Cancelled => {
+                            drop(prompt_guard.take());
+                            if batch_rejection.is_rejected_for(call_seq) && !cancel.is_cancelled() {
+                                return ExecutionAttempt::finished(skipped_execution(
+                                    &name,
+                                    &prepared.origin,
+                                    &prepared.args,
+                                ));
+                            }
+                            return ExecutionAttempt::finished(cancelled_execution(
+                                &name,
+                                &prepared.origin,
+                                &prepared.args,
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 let decision = {
                     let prompt = await_preview_permission(
                         ctx,
@@ -4978,7 +5665,7 @@ async fn execute_prepared_attempt(
                 };
                 match decision {
                     PermissionDecision::Allow => {
-                        approval_origin = ApprovalOrigin::ExplicitOrStatic;
+                        approval_origin = ApprovalOrigin::ExplicitPrompt;
                         latest_evaluated = check_eval;
                         pending_lock =
                             reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
@@ -4987,7 +5674,7 @@ async fn execute_prepared_attempt(
                         if let Some(g) = prepared.recheck_grant.clone() {
                             ctx.permission.grant(g);
                         }
-                        approval_origin = ApprovalOrigin::ExplicitOrStatic;
+                        approval_origin = ApprovalOrigin::ExplicitPrompt;
                         latest_evaluated = check_eval;
                         pending_lock =
                             reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
@@ -5064,12 +5751,16 @@ async fn execute_prepared_attempt(
         } else if prepared.automatic_only {
             // Async preview and lock acquisition can outlive an automatic grant.
             // Use one fresh classification for authorization and exact read scopes.
+            let live_trust = match lock_live_trust {
+                Some(trust) => trust,
+                None => ctx.effective_workspace_trust().await,
+            };
             let admission =
                 match classify_call(&retry.call, ctx, tools, &retry.reviewed, create_policy) {
                     Ok(admission) => admission,
                     Err(result) => return ExecutionAttempt::finished(*result),
                 };
-            if !admission.automatic(ctx, &name) {
+            if !admission.automatic(ctx, &name, live_trust) {
                 return ExecutionAttempt::finished(changed_automatic_permission(&name));
             }
             (admission.effective_policy, admission.evaluated)
@@ -5929,16 +6620,11 @@ pub(crate) fn guarded_context(
     standalone_read: bool,
     reads: &BatchFileReads,
 ) -> ToolContext {
-    let turn_id = ctx.change_turn.lock().expect("change turn").clone();
     let mut context = ToolContext::new(ctx.cwd.clone(), cancel.clone())
         .with_file_reads(reads.mode, reads.state.clone())
         .with_output(output)
         .with_read_phase(phase)
-        .with_execution(ExecutionOwner {
-            session_id: ctx.executor_session_id.clone(),
-            executor_id: Some(ctx.executor_session_id.clone()),
-            turn_id: Some(turn_id),
-        })
+        .with_execution(execution_owner_for_ctx(ctx))
         .with_sandbox(SandboxRequirement::from_enforcement(
             effective_policy.bash_enforcement,
         ))
@@ -7140,6 +7826,7 @@ pub(super) mod tests {
             reviewed: ctx.bridge.reviewed_declarations(),
             rejected: false,
             batch_rejection: super::BatchRejection::new(&cancel),
+            initial_trust: super::PhaseTrustCache::new(&ctx),
         };
         {
             let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
@@ -7206,6 +7893,7 @@ pub(super) mod tests {
             reviewed: ctx.bridge.reviewed_declarations(),
             rejected: false,
             batch_rejection: super::BatchRejection::new(&unfit_cancel),
+            initial_trust: super::PhaseTrustCache::new(&ctx),
         };
         let started = tokio::time::Instant::now();
         unfit_coord.wait_remaining(&unfit_cancel, false).await;
@@ -7303,6 +7991,7 @@ pub(super) mod tests {
             reviewed: ctx.bridge.reviewed_declarations(),
             rejected: false,
             batch_rejection: super::BatchRejection::new(&cancel),
+            initial_trust: super::PhaseTrustCache::new(&ctx),
         };
         {
             let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
@@ -7357,6 +8046,7 @@ pub(super) mod tests {
             reviewed: ctx.bridge.reviewed_declarations(),
             rejected: false,
             batch_rejection: super::BatchRejection::new(&sync_cancel),
+            initial_trust: super::PhaseTrustCache::new(&ctx),
         };
         sync_coord.wait_remaining(&sync_cancel, false).await;
         assert!(ctx.events.budget_failed());
@@ -7380,7 +8070,7 @@ pub(super) mod tests {
 
     use std::collections::VecDeque;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
@@ -7754,6 +8444,7 @@ pub(super) mod tests {
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
         };
         (ctx, chat, rx)
     }
@@ -11900,7 +12591,9 @@ pub(super) mod tests {
                     &ctx,
                     "bash",
                     Some(&grant),
-                    &ask_eval
+                    &ask_eval,
+                    crate::host::WorkspaceTrust::Trusted,
+                    None,
                 ),
                 super::LiveAutoCheck::NeedsHumanPrompt,
                 "auto={auto}: PolicyVerdict::Ask must beat remembered Allow"
@@ -11910,7 +12603,9 @@ pub(super) mod tests {
                     &ctx,
                     "bash",
                     Some(&grant),
-                    &none_eval
+                    &none_eval,
+                    crate::host::WorkspaceTrust::Trusted,
+                    None,
                 ),
                 super::LiveAutoCheck::StillAllowed,
                 "auto={auto}: remembered Allow succeeds when no Ask/Deny verdict applies"
@@ -11920,7 +12615,9 @@ pub(super) mod tests {
                     &ctx,
                     "bash",
                     Some(&grant),
-                    &allow_eval
+                    &allow_eval,
+                    crate::host::WorkspaceTrust::Trusted,
+                    None,
                 ),
                 super::LiveAutoCheck::StillAllowed
             );
@@ -11929,7 +12626,9 @@ pub(super) mod tests {
                     &ctx,
                     "bash",
                     Some(&grant),
-                    &deny_eval
+                    &deny_eval,
+                    crate::host::WorkspaceTrust::Trusted,
+                    None,
                 ),
                 super::LiveAutoCheck::ExplicitDenied(_)
             ));
@@ -11947,7 +12646,9 @@ pub(super) mod tests {
                 &deny_ctx,
                 "bash",
                 Some(&grant),
-                &ask_eval
+                &ask_eval,
+                crate::host::WorkspaceTrust::Trusted,
+                None,
             ),
             super::LiveAutoCheck::ExplicitDenied(_)
         ));
@@ -12850,5 +13551,459 @@ pub(super) mod tests {
             "missing-provider/missing-model"
         );
         assert_eq!(parsed["cross_provider"], true);
+    }
+
+    struct CountingTrustSource {
+        trust: std::sync::Mutex<crate::host::WorkspaceTrust>,
+        calls: AtomicUsize,
+        seen_workspaces: std::sync::Mutex<Vec<protocol::WorkspaceIdentity>>,
+    }
+
+    impl CountingTrustSource {
+        fn new(initial: crate::host::WorkspaceTrust) -> Arc<Self> {
+            Arc::new(Self {
+                trust: std::sync::Mutex::new(initial),
+                calls: AtomicUsize::new(0),
+                seen_workspaces: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn set(&self, next: crate::host::WorkspaceTrust) {
+            *self.trust.lock().unwrap() = next;
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::host::WorkspaceTrustSource for CountingTrustSource {
+        async fn resolve(
+            &self,
+            workspace: &protocol::WorkspaceIdentity,
+        ) -> crate::host::WorkspaceTrust {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen_workspaces.lock().unwrap().push(workspace.clone());
+            *self.trust.lock().unwrap()
+        }
+    }
+
+    struct RecordingOncePermission {
+        inner: AtomicPermission,
+        once_requests: std::sync::Mutex<Vec<tools::OnceApprovalRequest>>,
+        once_replies: std::sync::Mutex<std::collections::VecDeque<bool>>,
+        preview_count: AtomicUsize,
+    }
+
+    impl RecordingOncePermission {
+        fn new(once_replies: impl IntoIterator<Item = bool>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: AtomicPermission::deny_by_default(),
+                once_requests: std::sync::Mutex::new(Vec::new()),
+                once_replies: std::sync::Mutex::new(once_replies.into_iter().collect()),
+                preview_count: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PermissionHandle for RecordingOncePermission {
+        async fn request(
+            &self,
+            _name: &str,
+            _summary: &str,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            self.preview_count.fetch_add(1, Ordering::SeqCst);
+            PermissionDecision::Deny
+        }
+
+        async fn request_preview(
+            &self,
+            _name: &str,
+            _preview: &tools::PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            self.preview_count.fetch_add(1, Ordering::SeqCst);
+            PermissionDecision::Deny
+        }
+
+        async fn request_once(
+            &self,
+            request: &tools::OnceApprovalRequest,
+        ) -> tools::OnceApprovalReply {
+            let preview = request
+                .host_preview()
+                .expect("once request must validate execution owner and call binding");
+            assert!(!preview.requirement.allows_reusable());
+            self.once_requests.lock().unwrap().push(request.clone());
+            match self.once_replies.lock().unwrap().pop_front() {
+                Some(true) => tools::OnceApprovalReply::Confirmed(
+                    tools::OnceApprovalReceipt::for_binding(&request.binding),
+                ),
+                Some(false) => tools::OnceApprovalReply::Denied,
+                None => tools::OnceApprovalReply::Unavailable,
+            }
+        }
+
+        fn set_bypass(&self, on: bool) {
+            self.inner.set_bypass(on);
+        }
+        fn bypass(&self) -> bool {
+            self.inner.bypass()
+        }
+        fn set_accept_edits(&self, on: bool) {
+            self.inner.set_accept_edits(on);
+        }
+        fn accept_edits(&self) -> bool {
+            self.inner.accept_edits()
+        }
+        fn set_auto_approve(&self, on: bool) {
+            self.inner.set_auto_approve(on);
+        }
+        fn auto_approve(&self) -> bool {
+            self.inner.auto_approve()
+        }
+        fn grant(&self, grant: PermissionGrant) {
+            self.inner.grant(grant);
+        }
+        fn is_granted(&self, grant: &PermissionGrant) -> bool {
+            self.inner.is_granted(grant)
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_trust_requires_bound_confirmation_after_execution_lock() {
+        use super::{
+            committed_reads, execute_prepared_attempt, ApprovalOrigin, BatchRejection,
+            CallApprovalState, ExecuteOutcome, ExecutionAttempt, MutationLockKey, PreparedCall,
+            PreparedInvocation,
+        };
+        use protocol::InvocationOutcome;
+
+        fn drain_outcomes(
+            rx: &mut SessionEventReceiver,
+        ) -> std::collections::HashMap<String, InvocationOutcome> {
+            let mut found = std::collections::HashMap::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let SessionEvent::ToolFinished {
+                    call_id, outcome, ..
+                } = ev
+                {
+                    found.insert(call_id, outcome);
+                }
+            }
+            found
+        }
+
+        fn drain_outcome(rx: &mut SessionEventReceiver, target_call_id: &str) -> InvocationOutcome {
+            drain_outcomes(rx)
+                .remove(target_call_id)
+                .expect("ToolFinished event for call")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+
+        // 1. Unconfirmed workspace identity (workspace = None) returns Unknown when trust source wired.
+        let trust = CountingTrustSource::new(crate::host::WorkspaceTrust::Trusted);
+        let perm = RecordingOncePermission::new([false, true, true]);
+        perm.set_bypass(true);
+        let (mut ctx, chat, mut rx) =
+            turn_ctx_with_events(cwd.clone(), perm.clone(), empty_policy()).await;
+        ctx.executor_session_id = "session-revoked-trust".into();
+        *ctx.change_turn.lock().unwrap() = "turn-1".into();
+        ctx.workspace_trust_source = Some(trust.clone());
+        assert_eq!(
+            ctx.effective_workspace_trust().await,
+            crate::host::WorkspaceTrust::Unknown
+        );
+        assert_eq!(trust.call_count(), 0);
+
+        let target_a = cwd.join("a.txt");
+        let target_b = cwd.join("b.txt");
+        std::fs::write(&target_a, "orig-a").unwrap();
+        std::fs::write(&target_b, "orig-b").unwrap();
+
+        // Native read_file remains allowed even when trust is Unknown.
+        let read_cancel = CancellationToken::new();
+        let read_snap = ctx.bridge.snapshot();
+        let _ = execute_tool_calls(
+            vec![
+                ToolCall {
+                    id: "prime-read-a".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({
+                        "target_file": target_a.to_string_lossy(),
+                    })
+                    .to_string(),
+                },
+                ToolCall {
+                    id: "prime-read-b".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({
+                        "target_file": target_b.to_string_lossy(),
+                    })
+                    .to_string(),
+                },
+            ],
+            &ctx,
+            &read_cancel,
+            &read_snap,
+        )
+        .await;
+        let prime_outcomes = drain_outcomes(&mut rx);
+        assert_eq!(
+            prime_outcomes.get("prime-read-a"),
+            Some(&InvocationOutcome::Succeeded)
+        );
+        assert_eq!(
+            prime_outcomes.get("prime-read-b"),
+            Some(&InvocationOutcome::Succeeded)
+        );
+
+        // 2. Bind workspace and start an edit call while Trusted under bypass.
+        ctx.workspace = Some(ws.clone());
+
+        let lock_guard = ctx
+            .bridge
+            .file_op_lock()
+            .reserve_write_path(&target_a.to_string_lossy())
+            .wait()
+            .await;
+
+        let cancel = CancellationToken::new();
+        let tools_snap = ctx.bridge.snapshot();
+        let batch_handle = tokio::spawn({
+            let ctx = ctx.clone();
+            let cancel = cancel.clone();
+            let path = target_a.to_string_lossy().into_owned();
+            async move {
+                execute_tool_calls(
+                    vec![ToolCall {
+                        id: "call-revoked-edit".into(),
+                        name: "write_file".into(),
+                        arguments: serde_json::json!({
+                            "path": path,
+                            "content": "revoked-write",
+                        })
+                        .to_string(),
+                    }],
+                    &ctx,
+                    &cancel,
+                    &tools_snap,
+                )
+                .await
+            }
+        });
+
+        timeout(Duration::from_secs(2), async {
+            while trust.call_count() < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("preflight read trust");
+        assert_eq!(trust.call_count(), 1, "initial phase must read trust once");
+        trust.set(crate::host::WorkspaceTrust::Untrusted);
+        drop(lock_guard);
+
+        let _batch = timeout(Duration::from_secs(3), batch_handle)
+            .await
+            .expect("batch finished")
+            .expect("join");
+        assert_eq!(
+            drain_outcome(&mut rx, "call-revoked-edit"),
+            InvocationOutcome::Denied
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_a).unwrap(),
+            "orig-a",
+            "denied post-lock once confirmation must not mutate file"
+        );
+        assert_eq!(
+            perm.once_requests.lock().unwrap().len(),
+            1,
+            "post-lock trust revocation must trigger bound once confirmation"
+        );
+        assert!(matches!(
+            perm.once_requests.lock().unwrap()[0].reason,
+            tools::OnceApprovalReason::UntrustedWorkspace
+        ));
+        assert_eq!(perm.preview_count.load(Ordering::SeqCst), 0);
+
+        // 3. Repeat with valid once confirmation after lock revocation -> succeeds once & does not record grant.
+        trust.set(crate::host::WorkspaceTrust::Trusted);
+        let lock_guard2 = ctx
+            .bridge
+            .file_op_lock()
+            .reserve_write_path(&target_b.to_string_lossy())
+            .wait()
+            .await;
+        let tools_snap2 = ctx.bridge.snapshot();
+        let prev_reads = trust.call_count();
+        let batch_handle2 = tokio::spawn({
+            let ctx = ctx.clone();
+            let cancel = cancel.clone();
+            let path = target_b.to_string_lossy().into_owned();
+            async move {
+                execute_tool_calls(
+                    vec![ToolCall {
+                        id: "call-revoked-allow-once".into(),
+                        name: "write_file".into(),
+                        arguments: serde_json::json!({
+                            "path": path,
+                            "content": "confirmed-once-write",
+                        })
+                        .to_string(),
+                    }],
+                    &ctx,
+                    &cancel,
+                    &tools_snap2,
+                )
+                .await
+            }
+        });
+        timeout(Duration::from_secs(2), async {
+            while trust.call_count() <= prev_reads {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("preflight2 read trust");
+        trust.set(crate::host::WorkspaceTrust::Untrusted);
+        drop(lock_guard2);
+        let _batch2 = timeout(Duration::from_secs(3), batch_handle2)
+            .await
+            .expect("batch2 finished")
+            .expect("join2");
+        assert_eq!(
+            drain_outcome(&mut rx, "call-revoked-allow-once"),
+            InvocationOutcome::Succeeded
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target_b).unwrap(),
+            "confirmed-once-write"
+        );
+
+        // 4. Parallel batch of two edits shares a SINGLE initial trust read while lock blocks post-lock checks.
+        let shared_lock = ctx.bridge.file_op_lock().reserve_shared_read().wait().await;
+        let parallel_trust = CountingTrustSource::new(crate::host::WorkspaceTrust::Trusted);
+        let mut p_ctx = ctx.clone();
+        p_ctx.workspace_trust_source = Some(parallel_trust.clone());
+        let parallel_perm = RecordingOncePermission::new([]);
+        parallel_perm.set_accept_edits(true);
+        p_ctx.permission = parallel_perm.clone();
+        let p_snap = p_ctx.bridge.snapshot();
+        let p_handle = tokio::spawn({
+            let p_ctx = p_ctx.clone();
+            let cancel = cancel.clone();
+            let p1 = cwd.join("p1.txt").to_string_lossy().into_owned();
+            let p2 = cwd.join("p2.txt").to_string_lossy().into_owned();
+            async move {
+                execute_tool_calls(
+                    vec![
+                        ToolCall {
+                            id: "p1".into(),
+                            name: "write_file".into(),
+                            arguments: serde_json::json!({"path": p1, "content": "1"}).to_string(),
+                        },
+                        ToolCall {
+                            id: "p2".into(),
+                            name: "write_file".into(),
+                            arguments: serde_json::json!({"path": p2, "content": "2"}).to_string(),
+                        },
+                    ],
+                    &p_ctx,
+                    &cancel,
+                    &p_snap,
+                )
+                .await
+            }
+        });
+        timeout(Duration::from_secs(2), async {
+            while parallel_trust.call_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("parallel batch resolved trust");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            parallel_trust.call_count(),
+            1,
+            "initial admission phase of parallel batch must read trust only once"
+        );
+        drop(shared_lock);
+        let _ = p_handle.await.unwrap();
+
+        // 5. Ahead-of-order `automatic_only` edit with Untrusted workspace must be rejected under lock without prompt.
+        let mut prepared_auto = PreparedCall {
+            automatic_only: true,
+            approval_state: CallApprovalState::new(),
+            recheck_preview: Some(tools::PermissionPreview::new("write_file", "auto edit")),
+            recheck_grant: None,
+            approved_target: None,
+            approved_remote_target: None,
+            create_only: true,
+            reads: committed_reads(&ctx),
+            reviewed: tools::ReviewedDeclarations::default(),
+            display_id: "auto-only-revoked".into(),
+            call: ToolCall {
+                id: "auto-only-revoked".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({
+                    "path": cwd.join("auto_revoked.txt").to_string_lossy(),
+                    "content": "should-not-write",
+                })
+                .to_string(),
+            },
+            effective_name: "write_file".into(),
+            tool_id: "write_file".into(),
+            bridged_via_tool_call: false,
+            args: serde_json::json!({
+                "path": cwd.join("auto_revoked.txt").to_string_lossy(),
+                "content": "should-not-write",
+            }),
+            accesses: vec![tools::ToolAccess::Edit(cwd.join("auto_revoked.txt"))],
+            summary: "auto edit".into(),
+            evaluated: tools::PolicyEvaluation::default(),
+            lock_key: MutationLockKey::Exclusive,
+            bash_readonly_proof: None,
+            shell_approval: None,
+            once: None,
+            once_grant: None,
+            origin: ToolOrigin::Builtin,
+            invocation: PreparedInvocation::ToolArgs(serde_json::json!({
+                "path": cwd.join("auto_revoked.txt").to_string_lossy(),
+                "content": "should-not-write",
+            })),
+        };
+        prepared_auto.approval_state.origin = ApprovalOrigin::AutoFastPath;
+        let auto_perm = RecordingOncePermission::new([true]);
+        auto_perm.set_accept_edits(true);
+        ctx.permission = auto_perm.clone();
+        trust.set(crate::host::WorkspaceTrust::Untrusted);
+        let auto_snap = ctx.bridge.snapshot();
+        let auto_attempt = execute_prepared_attempt(
+            &ctx,
+            prepared_auto,
+            None,
+            &cancel,
+            &BatchRejection::new(&cancel),
+            0,
+            &auto_snap,
+        )
+        .await;
+        match auto_attempt {
+            ExecutionAttempt::Complete(ExecuteOutcome::Finished(executed)) => {
+                assert_eq!(executed.outcome, InvocationOutcome::Denied);
+                assert_eq!(auto_perm.once_requests.lock().unwrap().len(), 0);
+            }
+            _ => panic!("automatic_only call must deny cleanly without AutoFastPath promotion when Untrusted"),
+        }
+        chat.shutdown_history().await.unwrap();
     }
 }

@@ -81,6 +81,7 @@ pub(crate) fn estimate_with_source(
                 | SessionEvent::TaskCompleted { .. }
                 | SessionEvent::ForegroundBashSpawned { .. }
                 | SessionEvent::ForegroundBashCleared { .. }
+                | SessionEvent::EffectivePermissionModeChanged { .. }
         )
     {
         return EventProcessingEstimate {

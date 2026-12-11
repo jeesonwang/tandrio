@@ -542,7 +542,8 @@ impl TranscriptModel {
             | SessionEvent::TaskCompleted { .. }
             | SessionEvent::BackgroundWakeStarted { .. }
             | SessionEvent::ForegroundBashSpawned { .. }
-            | SessionEvent::ForegroundBashCleared { .. } => {}
+            | SessionEvent::ForegroundBashCleared { .. }
+            | SessionEvent::EffectivePermissionModeChanged { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,

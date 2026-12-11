@@ -879,6 +879,18 @@ mod tests {
                 .set_permission_mode(bypass, accept_edits, auto_approve);
         }
 
+        fn bind_permission_session(
+            &mut self,
+            session_id: &str,
+            workspace: Option<&protocol::WorkspaceIdentity>,
+        ) {
+            self.inner.bind_permission_session(session_id, workspace);
+        }
+
+        fn permission_view_session_id(&self) -> Option<String> {
+            self.inner.permission_view_session_id()
+        }
+
         fn set_cancelling(&mut self) {
             self.inner.set_cancelling();
         }

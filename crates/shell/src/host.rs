@@ -59,6 +59,27 @@ pub struct ToolBackends {
     pub discovery_files: Arc<dyn FileBackend>,
 }
 
+/// Trust state resolved for an execution session's bound workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceTrust {
+    Trusted,
+    Untrusted,
+    Unknown,
+}
+
+impl WorkspaceTrust {
+    /// Returns `true` only when the workspace is explicitly trusted.
+    pub const fn is_trusted(self) -> bool {
+        matches!(self, Self::Trusted)
+    }
+}
+
+/// Asynchronous workspace trust source checked when binding and before execution.
+#[async_trait::async_trait]
+pub trait WorkspaceTrustSource: Send + Sync {
+    async fn resolve(&self, workspace: &WorkspaceIdentity) -> WorkspaceTrust;
+}
+
 #[derive(Clone)]
 pub struct SessionInheritance {
     pub workspace: WorkspaceIdentity,
@@ -147,6 +168,7 @@ pub struct WorkspaceWiring {
     file_op_lock: Option<FileOpLock>,
     workspace: Option<WorkspaceIdentity>,
     authorized_workspace: Option<WorkspaceIdentity>,
+    workspace_trust_source: Option<Arc<dyn WorkspaceTrustSource>>,
     backends: Option<ToolBackends>,
     native_shell_files: Option<Arc<NativeFileBackend>>,
     storage: Option<chat::SessionStorageLayout>,
@@ -163,6 +185,7 @@ impl Default for WorkspaceWiring {
             file_op_lock: None,
             workspace: None,
             authorized_workspace: None,
+            workspace_trust_source: None,
             backends: None,
             native_shell_files: None,
             storage: None,
@@ -371,6 +394,12 @@ impl SessionWiring {
 
     pub fn with_restore_persisted_permission_mode(mut self, restore: bool) -> Self {
         self.prompt.restore_persisted_permission_mode = restore;
+        self
+    }
+
+    /// Attach a workspace-trust source evaluated for local sessions and spawned children.
+    pub fn with_workspace_trust_source(mut self, source: Arc<dyn WorkspaceTrustSource>) -> Self {
+        self.workspace_config.workspace_trust_source = Some(source);
         self
     }
 
@@ -1118,6 +1147,7 @@ struct RuntimeAssemblySpec {
     extra_protected_skill_roots: Vec<PathBuf>,
     aux_model: AuxModelAssemblySpec,
     authorized_workspace: Option<WorkspaceIdentity>,
+    workspace_trust_source: Option<Arc<dyn WorkspaceTrustSource>>,
     provider_scope: ProviderScope,
     policy: SessionPolicy,
     max_turns: Option<u32>,
@@ -1293,6 +1323,7 @@ impl SessionRuntimeAssembler {
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: spec.inherited_fork_surface,
+            workspace_trust_source: spec.workspace_trust_source,
         };
         let prepared = session::prepare_session(
             spec.profile,
@@ -1664,6 +1695,7 @@ fn finish_session(
             sync_catalog_routes: false,
         },
         authorized_workspace: wiring.workspace_config.authorized_workspace,
+        workspace_trust_source: wiring.workspace_config.workspace_trust_source,
         provider_scope: boot.state.provider_scope,
         policy: wiring.workspace_config.policy,
         max_turns: boot.max_turns,
@@ -1897,6 +1929,7 @@ pub(crate) struct ChildSessionWiring {
     pub small_model: crate::aux_model::SmallModelRoute,
     pub aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
     pub role_catalog: Arc<std::sync::RwLock<RoleCatalog>>,
+    pub workspace_trust_source: Option<Arc<dyn WorkspaceTrustSource>>,
 }
 
 pub(crate) fn finish_child_session(
@@ -1983,6 +2016,7 @@ fn finish_child_session_inner(
         authorized_workspace: inherited
             .as_ref()
             .and_then(|item| item.authorized_workspace.clone()),
+        workspace_trust_source: child_wiring.workspace_trust_source,
         provider_scope,
         policy: config.policy,
         max_turns: Some(config.max_turns),
@@ -2784,6 +2818,9 @@ fn build_child_factory_from_wiring(
     }
     if let Some(make) = wiring.subagents.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));
+    }
+    if let Some(source) = wiring.workspace_config.workspace_trust_source.clone() {
+        factory = factory.with_workspace_trust_source(source);
     }
     attach_child_observer(factory, wiring)
 }
@@ -4588,6 +4625,7 @@ mod tests {
                 small_model: crate::aux_model::SmallModelRoute::Unconfigured,
                 aux_llm_client: None,
                 role_catalog: Arc::new(std::sync::RwLock::new(RoleCatalog::builtin())),
+                workspace_trust_source: None,
             },
         );
 
@@ -4693,6 +4731,7 @@ mod tests {
                 small_model: crate::aux_model::SmallModelRoute::Unconfigured,
                 aux_llm_client: None,
                 role_catalog: Arc::new(std::sync::RwLock::new(RoleCatalog::builtin())),
+                workspace_trust_source: None,
             },
         );
         assert_eq!(direct_child_perm.setter_counts(), (0, 0, 0));
@@ -4945,6 +4984,7 @@ mod tests {
                 small_model: crate::aux_model::SmallModelRoute::Unconfigured,
                 aux_llm_client: None,
                 role_catalog: Arc::new(std::sync::RwLock::new(RoleCatalog::builtin())),
+                workspace_trust_source: None,
             },
         );
 
@@ -5052,6 +5092,7 @@ mod tests {
                 small_model: crate::aux_model::SmallModelRoute::Unconfigured,
                 aux_llm_client: None,
                 role_catalog: Arc::new(std::sync::RwLock::new(RoleCatalog::builtin())),
+                workspace_trust_source: None,
             },
         );
         assert_eq!(

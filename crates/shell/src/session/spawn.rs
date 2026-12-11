@@ -110,7 +110,8 @@ pub(crate) fn prepare_session(
         turn_ctx.repo_root.clone(),
         turn_ctx.auto_title_enabled,
     )
-    .with_role_catalog(Arc::clone(&turn_ctx.role_catalog));
+    .with_role_catalog(Arc::clone(&turn_ctx.role_catalog))
+    .with_workspace_trust_source(turn_ctx.workspace_trust_source.clone());
     #[cfg(any(test, feature = "test-support"))]
     {
         handle = handle

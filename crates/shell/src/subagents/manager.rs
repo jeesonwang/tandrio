@@ -410,6 +410,7 @@ pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
             | SessionEvent::TurnEnded { .. }
+            | SessionEvent::EffectivePermissionModeChanged { .. }
     )
 }
 

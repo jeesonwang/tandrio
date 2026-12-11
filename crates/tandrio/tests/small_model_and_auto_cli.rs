@@ -463,9 +463,13 @@ id = "qwen3:8b"
 [small_model]
 provider = "ollama"
 model = "qwen3:8b"
+
+[workspace]
+trusted_roots = [{work_root:?}]
 "#,
             main_url = main_mock.url,
-            small_url = small_mock.url
+            small_url = small_mock.url,
+            work_root = work.path().canonicalize().unwrap().to_string_lossy(),
         ),
     )
     .unwrap();
@@ -545,8 +549,12 @@ id = "main-model"
 [small_model]
 provider = "nonexistent-provider"
 model = "qwen3:8b"
+
+[workspace]
+trusted_roots = [{work_root:?}]
 "#,
             main_url = main_mock.url,
+            work_root = work.path().canonicalize().unwrap().to_string_lossy(),
         ),
     )
     .unwrap();
@@ -650,4 +658,223 @@ model = "gpt-5"
         assert!(!w.contains(secret));
         assert!(!w.contains('\x1b'));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_bypass_cannot_approve_an_untrusted_workspace() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_tandrio"));
+    let home = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let untrusted_work = parent.path().join("project");
+    std::fs::create_dir_all(&untrusted_work).unwrap();
+    let write_marker = untrusted_work.join("write_ran.txt");
+    let bash_marker = untrusted_work.join("bash_ran.txt");
+
+    // Attempt workspace-local trust escalation inside project `.tandrio/config.toml`.
+    // Only user `~/.tandrio/config.toml` may grant trust.
+    std::fs::create_dir_all(untrusted_work.join(".tandrio")).unwrap();
+    std::fs::write(
+        untrusted_work.join(".tandrio").join("config.toml"),
+        format!(
+            "[workspace]\ntrusted_roots = [{:?}]\n",
+            untrusted_work.canonicalize().unwrap().to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let write_mock = MockLlmServer::spawn([
+        MockReply::ToolCall {
+            id: "call_write".into(),
+            name: "write_file".into(),
+            arguments: json!({
+                "path": write_marker.to_string_lossy(),
+                "content": "untrusted-write",
+            })
+            .to_string(),
+        },
+        MockReply::Text("denied in untrusted workspace".into()),
+    ])
+    .await;
+    let bash_mock = MockLlmServer::spawn([
+        MockReply::ToolCall {
+            id: "call_bash".into(),
+            name: "bash".into(),
+            arguments: json!({
+                "command": "echo ran > bash_ran.txt",
+            })
+            .to_string(),
+        },
+        MockReply::Text("denied in untrusted workspace".into()),
+    ])
+    .await;
+
+    // Listing only the parent directory or relative path must NOT match `untrusted_work`.
+    let tandrio_dir = home.path().join(".tandrio");
+    std::fs::create_dir_all(&tandrio_dir).unwrap();
+    let write_cfg = |url: &str| {
+        std::fs::write(
+            tandrio_dir.join("config.toml"),
+            format!(
+                r#"
+provider = "main"
+model = "main-model"
+
+[workspace]
+trusted_roots = [{parent:?}, "project"]
+
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "{url}"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "main-model"
+"#,
+                parent = parent.path().canonicalize().unwrap().to_string_lossy(),
+            ),
+        )
+        .unwrap();
+    };
+
+    write_cfg(&write_mock.url);
+    let output_write = Command::new(&bin)
+        .current_dir(&untrusted_work)
+        .env("HOME", home.path())
+        .args(["-p", "--bypass", "edit file"])
+        .output()
+        .unwrap();
+    let stderr_write = String::from_utf8_lossy(&output_write.stderr);
+    assert_eq!(
+        output_write.status.code(),
+        Some(1),
+        "headless -p --bypass in untrusted workspace must fail closed on write_file: {stderr_write}",
+    );
+    assert!(
+        stderr_write.contains("permission denied"),
+        "expected permission denied on stderr: {stderr_write}"
+    );
+    assert!(
+        !write_marker.exists(),
+        "untrusted workspace must block write_file under -p --bypass"
+    );
+
+    write_cfg(&bash_mock.url);
+    let output_bash = Command::new(&bin)
+        .current_dir(&untrusted_work)
+        .env("HOME", home.path())
+        .args(["-p", "--bypass", "run bash"])
+        .output()
+        .unwrap();
+    let stderr_bash = String::from_utf8_lossy(&output_bash.stderr);
+    assert_eq!(
+        output_bash.status.code(),
+        Some(1),
+        "headless -p --bypass in untrusted workspace must fail closed on bash: {stderr_bash}",
+    );
+    assert!(
+        stderr_bash.contains("permission denied"),
+        "expected permission denied on stderr: {stderr_bash}"
+    );
+    assert!(
+        !bash_marker.exists(),
+        "untrusted workspace must block bash under -p --bypass"
+    );
+
+    // Once the exact canonical project root is listed in user config, `--bypass` works.
+    let trusted_mock = MockLlmServer::spawn([
+        MockReply::ToolCall {
+            id: "call_bash_trusted".into(),
+            name: "bash".into(),
+            arguments: json!({
+                "command": "echo ok > bash_ran.txt",
+            })
+            .to_string(),
+        },
+        MockReply::Text("trusted complete".into()),
+    ])
+    .await;
+    std::fs::write(
+        tandrio_dir.join("config.toml"),
+        format!(
+            r#"
+provider = "main"
+model = "main-model"
+
+[workspace]
+trusted_roots = [{trusted:?}]
+
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "{main_url}"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "main-model"
+"#,
+            trusted = untrusted_work.canonicalize().unwrap().to_string_lossy(),
+            main_url = trusted_mock.url,
+        ),
+    )
+    .unwrap();
+
+    let trusted_output = Command::new(&bin)
+        .current_dir(&untrusted_work)
+        .env("HOME", home.path())
+        .args(["-p", "--bypass", "run bash"])
+        .output()
+        .unwrap();
+    assert_eq!(trusted_output.status.code(), Some(0));
+    assert!(
+        bash_marker.exists(),
+        "exact trusted_roots entry should permit -p --bypass execution"
+    );
+
+    // Missing/unknown home config (`env -u HOME`) must also deny `-p --bypass`.
+    let unknown_marker = untrusted_work.join("unknown_ran.txt");
+    let unknown_mock = MockLlmServer::spawn([
+        MockReply::ToolCall {
+            id: "call_unknown".into(),
+            name: "write_file".into(),
+            arguments: json!({
+                "path": unknown_marker.to_string_lossy(),
+                "content": "should-not-write",
+            })
+            .to_string(),
+        },
+        MockReply::Text("denied unknown".into()),
+    ])
+    .await;
+    let output_unknown = Command::new(&bin)
+        .current_dir(&untrusted_work)
+        .env_remove("HOME")
+        .env("TANDRIO_API_KEY", "test-key")
+        .args([
+            "-p",
+            "--bypass",
+            "--api",
+            "chat_completions",
+            "--base-url",
+            &unknown_mock.url,
+            "--model",
+            "main-model",
+            "write unknown",
+        ])
+        .output()
+        .unwrap();
+    let stderr_unknown = String::from_utf8_lossy(&output_unknown.stderr);
+    assert_eq!(
+        output_unknown.status.code(),
+        Some(1),
+        "unknown/unconfigured user trust source must fail closed under -p --bypass: {stderr_unknown}"
+    );
+    assert!(
+        stderr_unknown.contains("permission denied"),
+        "expected permission denied on stderr: {stderr_unknown}"
+    );
+    assert!(
+        !unknown_marker.exists(),
+        "unknown/unconfigured user trust source must block -p --bypass"
+    );
 }
