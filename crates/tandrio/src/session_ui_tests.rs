@@ -19088,4 +19088,111 @@ mod resume_live_source_tests {
             .expect("ui task");
         assert_eq!(code, 0);
     }
+
+    #[tokio::test]
+    async fn changes_shadows_user_skill_without_and_with_images_in_main_composer() {
+        let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+        let mut changes_skill = review_skill();
+        changes_skill.name = "changes".into();
+        changes_skill.description = "User changes skill".into();
+        rt.skills_cache = vec![changes_skill];
+        assert!(
+            crate::tui::skill_slash_entries(&rt.skills_cache).is_empty(),
+            "user skill named `changes` must be shadowed in slash entries"
+        );
+
+        let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+        view.hosted = true;
+
+        // Without images: main composer `/changes` routes to TUI `/changes` rather than the skill.
+        view.inner.input.insert_str("/changes");
+        let plain_event = view
+            .inner
+            .handle_crossterm(enter_key())
+            .expect("plain /changes submit");
+        assert_eq!(plain_event, InputEvent::Line("/changes".into()));
+        rt.dispatch_input(plain_event, &mut view).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes without images must not invoke the user `changes` skill"
+        );
+        assert!(
+            view.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == "Turn changes unavailable"),
+            "plain /changes should reach open_changes_overlay_or_text"
+        );
+
+        // With image attachment via ComposerSubmit: `/changes` rejects images and never invokes skill or model prompt.
+        view.inner.input.insert_str("/changes ");
+        assert!(view
+            .inner
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/a.png")));
+        let image_event = view
+            .inner
+            .handle_crossterm(enter_key())
+            .expect("image /changes submit");
+        assert!(matches!(
+            image_event,
+            InputEvent::ComposerSubmit(ref submission)
+                if submission.command_text == "/changes" && submission.image_spans.len() == 1
+        ));
+        rt.dispatch_input(image_event, &mut view).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes with image attachment must not invoke the `changes` skill or send a prompt"
+        );
+        assert!(
+            view.toasts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|toast| toast == "This command does not accept images"),
+            "toasts={:?}",
+            *view.toasts.lock().unwrap()
+        );
+
+        // With image attachment via SteerSubmit and extra args: still rejects images cleanly.
+        let mut tui = TuiView::headless_for_test(80, 24);
+        tui.input.insert_str("/changes extra ");
+        assert!(tui
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/b.png")));
+        let steer_event = tui
+            .handle_crossterm(ctrl_enter_key())
+            .expect("steer /changes submit");
+        assert!(matches!(steer_event, InputEvent::SteerSubmit));
+        rt.dispatch_input(steer_event, &mut tui).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes extra with image via SteerSubmit must not invoke skill or send prompt"
+        );
+        assert_eq!(
+            tui.toast.as_ref().map(|t| t.text.as_str()),
+            Some("This command does not accept images")
+        );
+
+        // Even when no `changes` skill is loaded, `/changes` with images rejects images instead of prompting the model.
+        rt.skills_cache.clear();
+        tui.toast = None;
+        tui.input.insert_str("/changes ");
+        assert!(tui
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/c.png")));
+        let no_skill_event = tui
+            .handle_crossterm(enter_key())
+            .expect("no-skill image /changes submit");
+        rt.dispatch_input(no_skill_event, &mut tui).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes with images must not fall through to send_image_prompt"
+        );
+        assert_eq!(
+            tui.toast.as_ref().map(|t| t.text.as_str()),
+            Some("This command does not accept images")
+        );
+    }
 }

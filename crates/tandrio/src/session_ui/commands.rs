@@ -998,6 +998,10 @@ impl SessionRuntime {
             image_spans,
             command_text,
         } = submission;
+        if parse_tui_changes_command(&command_text).is_some() {
+            ephemeral_info(view, "This command does not accept images", ToastKind::Info);
+            return None;
+        }
         match parse_input(&command_text) {
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
                 if self.reload_rx.is_some() {
