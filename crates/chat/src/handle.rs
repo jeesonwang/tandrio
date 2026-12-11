@@ -170,6 +170,7 @@ impl ChatStateHandle {
                 children: protocol::ForkTree::default(),
                 transactions,
                 target,
+                creation_source: None,
                 reply,
             })
             .map_err(|_| ChatError::ActorClosed)?;
@@ -203,12 +204,24 @@ impl ChatStateHandle {
         target: crate::SessionDescriptor,
         children: protocol::ForkTree,
     ) -> ChatResult<crate::ForkedSession> {
+        self.fork_with_children_with_source(transactions, target, children, None)
+            .await
+    }
+
+    pub async fn fork_with_children_with_source(
+        &self,
+        transactions: crate::SessionTransactions,
+        target: crate::SessionDescriptor,
+        children: protocol::ForkTree,
+        creation_source: Option<protocol::SessionCreationSource>,
+    ) -> ChatResult<crate::ForkedSession> {
         let (reply, receipt) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::ForkSession {
                 transactions,
                 target,
                 children,
+                creation_source,
                 reply,
             })
             .map_err(|_| ChatError::ActorClosed)?;
@@ -262,6 +275,23 @@ impl ChatStateHandle {
         environment: Option<String>,
         budget: Option<Arc<protocol::ContentBudget>>,
     ) -> ChatResult<Self> {
+        Self::spawn_with_environment_budget_and_source(
+            path,
+            initial_system,
+            environment,
+            budget,
+            None,
+        )
+        .await
+    }
+
+    pub async fn spawn_with_environment_budget_and_source(
+        path: PathBuf,
+        initial_system: String,
+        environment: Option<String>,
+        budget: Option<Arc<protocol::ContentBudget>>,
+        creation_source: Option<protocol::SessionCreationSource>,
+    ) -> ChatResult<Self> {
         let io_budget = persist::HistoryIoFunding::new(budget.clone());
         let bootstrap_workspace = budget
             .as_ref()
@@ -293,6 +323,15 @@ impl ChatStateHandle {
                                 Some(&environment),
                                 &items,
                             )?;
+                        }
+                        if let Some(source) = creation_source {
+                            let meta = ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                                title: None,
+                                manual: false,
+                                creation_source: Some(source),
+                            });
+                            persist::write_file_item(&path, &mut file, &meta, false).await?;
+                            items.push(meta);
                         }
                         crate::lease::pause_history_bootstrap(&path);
                         let persistence = actor::ChatPersistence::File {
@@ -2705,6 +2744,7 @@ mod tests {
             ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("renamed".into()),
                 manual: true,
+                creation_source: None,
             }),
         );
         chat.replace_items(skeleton).await.unwrap();
@@ -3531,6 +3571,7 @@ mod tests {
         chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: Some("Manual Title".into()),
             manual: true,
+            creation_source: None,
         }))
         .await
         .unwrap();
@@ -3565,6 +3606,7 @@ mod tests {
             .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: None,
                 manual: false,
+                creation_source: None,
             }))
             .await
             .unwrap();
@@ -3733,6 +3775,7 @@ mod tests {
         chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: None,
             manual: false,
+            creation_source: None,
         }))
         .await
         .unwrap();

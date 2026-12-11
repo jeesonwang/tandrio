@@ -149,6 +149,7 @@ pub(crate) enum ChatCommand {
         children: protocol::ForkTree,
         transactions: crate::SessionTransactions,
         target: crate::SessionDescriptor,
+        creation_source: Option<protocol::SessionCreationSource>,
         reply: oneshot::Sender<ChatResult<crate::ForkedSession>>,
     },
     CloseWriter {

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU8;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use mcp::McpServerInfo;
 use protocol::{ConversationItem, ThinkingLevel};
@@ -21,10 +23,401 @@ use crate::config::{
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::settings_menu::StartupWrite;
 use crate::tui::{model_status_label, SystemKind};
-use crate::ui::{OverlayCommand, OverlayKind, OverlayRefresh, PromptQueueView, SessionView};
+use crate::ui::{
+    OverlayCommand, OverlayKind, OverlayRefresh, PromptQueueView, ResumeOverlayUpdate,
+    ResumePreviewRequest, ResumeScanStatus, ResumeScanUpdate, SessionPickerEntry, SessionView,
+};
 
+use super::overlay_build::{
+    entry_from_scan_meta, report_unreadable_picker_sessions, session_operation_error,
+};
 use super::restore::RestoreCapture;
 use super::session_ops::{SessionFactory, SessionReplacePhase};
+
+pub(crate) const RESUME_SCAN_BATCH_SIZE: usize = 32;
+
+#[cfg(test)]
+pub(crate) trait ResumeScanTestHooks: Send + Sync {
+    fn batch_size(&self) -> Option<usize> {
+        None
+    }
+    fn on_scan_start(&self, _generation: u64, _dir: &Path) {}
+    fn on_scan_finish(&self, _generation: u64, _dir: &Path) {}
+    fn on_list_dir(&self, _dir: &Path) -> Option<std::io::Result<Vec<PathBuf>>> {
+        None
+    }
+    fn on_cancel_poll(&self, _generation: u64, _path: &Path) {}
+    fn on_before_inspect_candidate(
+        &self,
+        _generation: u64,
+        _path: &Path,
+        _should_cancel: &dyn Fn() -> bool,
+    ) {
+    }
+    fn on_after_inspect_candidate(&self, _generation: u64, _path: &Path, _cancelled: bool) {}
+    fn on_before_preview(&self, _request: &ResumePreviewRequest, _path: &Path) {}
+}
+
+pub(crate) struct ResumePreviewOutcome {
+    pub request: ResumePreviewRequest,
+    pub result: Result<Vec<chat::TranscriptPreviewLine>, String>,
+}
+
+pub(crate) struct ResumeScanWorkerEvent {
+    pub update: ResumeScanUpdate,
+    pub recovery_error: Option<String>,
+    pub entry_paths: Vec<(String, PathBuf)>,
+}
+
+struct ResumeScanJob {
+    generation: u64,
+    session_dir: PathBuf,
+    current_session: PathBuf,
+    #[cfg(test)]
+    hooks: Option<Arc<dyn ResumeScanTestHooks>>,
+}
+
+struct ResumeWorkerState {
+    pending: Option<ResumeScanJob>,
+    shutdown: bool,
+}
+
+pub(crate) struct ResumeScanWorker {
+    active_generation: Arc<AtomicU64>,
+    state: Arc<(Mutex<ResumeWorkerState>, Condvar)>,
+    tx: mpsc::UnboundedSender<ResumeScanWorkerEvent>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ResumeScanWorker {
+    pub(crate) fn new(tx: mpsc::UnboundedSender<ResumeScanWorkerEvent>) -> Self {
+        Self {
+            active_generation: Arc::new(AtomicU64::new(0)),
+            state: Arc::new((
+                Mutex::new(ResumeWorkerState {
+                    pending: None,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            tx,
+            thread: None,
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        if self.thread.is_some() {
+            return;
+        }
+        let active_generation = Arc::clone(&self.active_generation);
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        match std::thread::Builder::new()
+            .name("resume-scan-worker".into())
+            .spawn(move || resume_scan_worker_loop(active_generation, state, tx))
+        {
+            Ok(handle) => {
+                self.thread = Some(handle);
+            }
+            Err(err) => {
+                tracing::warn!("failed to spawn resume scan worker: {err}");
+            }
+        }
+    }
+
+    fn set_active_generation(&self, generation: u64) {
+        self.active_generation.store(generation, Ordering::Release);
+    }
+
+    fn submit(&mut self, job: ResumeScanJob) {
+        self.ensure_started();
+        let (lock, condvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.shutdown {
+            return;
+        }
+        if self.thread.is_none() {
+            let generation = job.generation;
+            let _ = self.tx.send(ResumeScanWorkerEvent {
+                update: ResumeScanUpdate {
+                    generation,
+                    status: ResumeScanStatus::DirectoryError(
+                        "failed to start resume scan worker".into(),
+                    ),
+                },
+                recovery_error: None,
+                entry_paths: Vec::new(),
+            });
+            return;
+        }
+        // Keep only the latest scan request when repeated opens occur.
+        guard.pending = Some(job);
+        condvar.notify_one();
+    }
+
+    fn cancel(&self) {
+        self.active_generation.store(0, Ordering::Release);
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        guard.pending = None;
+    }
+}
+
+impl Drop for ResumeScanWorker {
+    fn drop(&mut self) {
+        self.active_generation.store(0, Ordering::Release);
+        {
+            let (lock, condvar) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pending = None;
+            guard.shutdown = true;
+            condvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn resume_scan_worker_loop(
+    active_generation: Arc<AtomicU64>,
+    state: Arc<(Mutex<ResumeWorkerState>, Condvar)>,
+    tx: mpsc::UnboundedSender<ResumeScanWorkerEvent>,
+) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok();
+    loop {
+        let job = {
+            let (lock, condvar) = &*state;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            while guard.pending.is_none() && !guard.shutdown {
+                guard = condvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+            }
+            if guard.shutdown {
+                break;
+            }
+            guard.pending.take()
+        };
+        let Some(job) = job else {
+            continue;
+        };
+        if active_generation.load(Ordering::Acquire) != job.generation {
+            continue;
+        }
+        run_resume_scan_job(job, &active_generation, rt.as_ref(), &tx);
+    }
+}
+
+fn run_resume_scan_job(
+    job: ResumeScanJob,
+    active_generation: &AtomicU64,
+    rt: Option<&tokio::runtime::Runtime>,
+    tx: &mpsc::UnboundedSender<ResumeScanWorkerEvent>,
+) {
+    #[cfg(test)]
+    struct ScanHookGuard<'a> {
+        hooks: Option<&'a Arc<dyn ResumeScanTestHooks>>,
+        generation: u64,
+        dir: &'a Path,
+    }
+    #[cfg(test)]
+    impl Drop for ScanHookGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(hooks) = self.hooks {
+                hooks.on_scan_finish(self.generation, self.dir);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    if let Some(hooks) = job.hooks.as_ref() {
+        hooks.on_scan_start(job.generation, &job.session_dir);
+    }
+    #[cfg(test)]
+    let _hook_guard = ScanHookGuard {
+        hooks: job.hooks.as_ref(),
+        generation: job.generation,
+        dir: &job.session_dir,
+    };
+
+    let cancelled_now = || active_generation.load(Ordering::Acquire) != job.generation;
+    if cancelled_now() {
+        return;
+    }
+
+    let recovery_error = rt
+        .and_then(|runtime| {
+            runtime
+                .block_on(chat::recover_history_deletions(&job.session_dir))
+                .err()
+        })
+        .map(|err| format!("Cannot finish deleting session history: {err}"));
+    if cancelled_now() {
+        return;
+    }
+
+    #[cfg(test)]
+    let hook_paths = job
+        .hooks
+        .as_ref()
+        .and_then(|hooks| hooks.on_list_dir(&job.session_dir));
+    #[cfg(not(test))]
+    let hook_paths: Option<std::io::Result<Vec<PathBuf>>> = None;
+
+    let paths = match hook_paths {
+        Some(Ok(paths)) => {
+            if cancelled_now() {
+                return;
+            }
+            paths
+        }
+        Some(Err(err)) => {
+            if cancelled_now() {
+                return;
+            }
+            let _ = tx.send(ResumeScanWorkerEvent {
+                update: ResumeScanUpdate {
+                    generation: job.generation,
+                    status: ResumeScanStatus::DirectoryError(err.to_string()),
+                },
+                recovery_error,
+                entry_paths: Vec::new(),
+            });
+            return;
+        }
+        None => {
+            let mut list_cancel = || active_generation.load(Ordering::Acquire) != job.generation;
+            match chat::list_session_paths_cancellable(&job.session_dir, &mut list_cancel) {
+                Ok(chat::ScanOutcome::Completed(paths)) => paths,
+                Ok(chat::ScanOutcome::Cancelled) => return,
+                Err(err) => {
+                    if cancelled_now() {
+                        return;
+                    }
+                    let _ = tx.send(ResumeScanWorkerEvent {
+                        update: ResumeScanUpdate {
+                            generation: job.generation,
+                            status: ResumeScanStatus::DirectoryError(err.to_string()),
+                        },
+                        recovery_error,
+                        entry_paths: Vec::new(),
+                    });
+                    return;
+                }
+            }
+        }
+    };
+
+    #[cfg(test)]
+    let batch_size = job
+        .hooks
+        .as_ref()
+        .and_then(|hooks| hooks.batch_size())
+        .unwrap_or(RESUME_SCAN_BATCH_SIZE)
+        .max(1);
+    #[cfg(not(test))]
+    let batch_size = RESUME_SCAN_BATCH_SIZE;
+
+    let now = std::time::SystemTime::now();
+    let mut batch: Vec<SessionPickerEntry> = Vec::with_capacity(batch_size);
+    let mut entry_paths: Vec<(String, PathBuf)> = Vec::with_capacity(batch_size);
+    let mut unreadable = 0usize;
+
+    for path in paths
+        .into_iter()
+        .filter(|path| path != &job.current_session)
+    {
+        if cancelled_now() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hooks) = job.hooks.as_ref() {
+            let check = || active_generation.load(Ordering::Acquire) != job.generation;
+            hooks.on_before_inspect_candidate(job.generation, &path, &check);
+        }
+        if cancelled_now() {
+            return;
+        }
+        let outcome = {
+            let mut inspect_cancel = || {
+                #[cfg(test)]
+                if let Some(hooks) = job.hooks.as_ref() {
+                    hooks.on_cancel_poll(job.generation, &path);
+                }
+                active_generation.load(Ordering::Acquire) != job.generation
+            };
+            chat::inspect_resume_log_cancellable(&path, &mut inspect_cancel)
+        };
+        let was_cancelled = matches!(outcome, chat::ScanOutcome::Cancelled);
+        #[cfg(test)]
+        if let Some(hooks) = job.hooks.as_ref() {
+            hooks.on_after_inspect_candidate(job.generation, &path, was_cancelled);
+        }
+        if was_cancelled || cancelled_now() {
+            return;
+        }
+        let chat::ScanOutcome::Completed(eligibility) = outcome else {
+            return;
+        };
+        match eligibility {
+            chat::ResumeEligibility::Resumable(meta) => {
+                let Some(entry) = entry_from_scan_meta(path, meta, now) else {
+                    continue;
+                };
+                entry_paths.push((entry.session_id(), entry.path.clone()));
+                batch.push(entry);
+                if batch.len() >= batch_size {
+                    if cancelled_now() {
+                        return;
+                    }
+                    let _ = tx.send(ResumeScanWorkerEvent {
+                        update: ResumeScanUpdate {
+                            generation: job.generation,
+                            status: ResumeScanStatus::Batch(std::mem::take(&mut batch)),
+                        },
+                        recovery_error: None,
+                        entry_paths: std::mem::take(&mut entry_paths),
+                    });
+                }
+            }
+            chat::ResumeEligibility::NoValidUserTurn => {}
+            chat::ResumeEligibility::Unreadable(chat::ChatError::Io(err))
+                if err.kind() == std::io::ErrorKind::NotFound => {}
+            chat::ResumeEligibility::Unreadable(_) => {
+                unreadable += 1;
+            }
+        }
+    }
+
+    if cancelled_now() {
+        return;
+    }
+    if !batch.is_empty() {
+        let _ = tx.send(ResumeScanWorkerEvent {
+            update: ResumeScanUpdate {
+                generation: job.generation,
+                status: ResumeScanStatus::Batch(batch),
+            },
+            recovery_error: None,
+            entry_paths,
+        });
+    }
+    if cancelled_now() {
+        return;
+    }
+    let _ = tx.send(ResumeScanWorkerEvent {
+        update: ResumeScanUpdate {
+            generation: job.generation,
+            status: ResumeScanStatus::Finished { unreadable },
+        },
+        recovery_error,
+        entry_paths: Vec::new(),
+    });
+}
 
 pub(crate) struct CancelWait {
     pub rx: oneshot::Receiver<Vec<RestoredQueueItem>>,
@@ -365,9 +758,192 @@ pub(crate) struct SessionRuntime {
     pub subagent_submit_rx: mpsc::UnboundedReceiver<SubagentSubmitResult>,
     pub subagent_cancel_tx: mpsc::UnboundedSender<SubagentCancelResult>,
     pub subagent_cancel_rx: mpsc::UnboundedReceiver<SubagentCancelResult>,
+    pub resume_scan_generation: u64,
+    pub resume_overlay_active: bool,
+    pub resume_scanned_paths: BTreeMap<String, PathBuf>,
+    pub resume_scan_rx: mpsc::UnboundedReceiver<ResumeScanWorkerEvent>,
+    pub resume_preview_tx: mpsc::UnboundedSender<ResumePreviewOutcome>,
+    pub resume_preview_rx: mpsc::UnboundedReceiver<ResumePreviewOutcome>,
+    pub resume_worker: ResumeScanWorker,
+    #[cfg(test)]
+    pub resume_scan_hooks: Option<Arc<dyn ResumeScanTestHooks>>,
 }
 
 impl SessionRuntime {
+    #[cfg(test)]
+    pub(crate) fn set_resume_scan_test_hooks(
+        &mut self,
+        hooks: Option<Arc<dyn ResumeScanTestHooks>>,
+    ) {
+        self.resume_scan_hooks = hooks;
+    }
+
+    pub(crate) fn begin_resume_scan_generation(&mut self) -> u64 {
+        self.resume_overlay_active = false;
+        self.resume_worker.cancel();
+        self.resume_scan_generation = self.resume_scan_generation.saturating_add(1).max(1);
+        let gen_id = self.resume_scan_generation;
+        self.resume_scanned_paths.clear();
+        while self.resume_scan_rx.try_recv().is_ok() {}
+        while self.resume_preview_rx.try_recv().is_ok() {}
+        self.resume_worker.set_active_generation(gen_id);
+        gen_id
+    }
+
+    pub(crate) fn submit_resume_scan(
+        &mut self,
+        generation: u64,
+        session_dir: PathBuf,
+        current_session: PathBuf,
+    ) {
+        self.resume_worker.set_active_generation(generation);
+        self.resume_worker.submit(ResumeScanJob {
+            generation,
+            session_dir,
+            current_session,
+            #[cfg(test)]
+            hooks: self.resume_scan_hooks.clone(),
+        });
+    }
+
+    pub(crate) fn cancel_resume_scan(&mut self) {
+        self.resume_overlay_active = false;
+        self.resume_scan_generation = self.resume_scan_generation.saturating_add(1);
+        self.resume_scanned_paths.clear();
+        self.resume_worker.cancel();
+        while self.resume_scan_rx.try_recv().is_ok() {}
+        while self.resume_preview_rx.try_recv().is_ok() {}
+    }
+
+    pub(crate) fn sync_resume_overlay_open(&mut self, view: &dyn SessionView) {
+        if self.resume_overlay_active && !view.overlay_open(OverlayKind::Resume) {
+            self.cancel_resume_scan();
+        }
+    }
+
+    pub(crate) fn rescan_resume_picker(&mut self, view: &mut dyn SessionView) {
+        let overlay_open = view.overlay_open(OverlayKind::Resume);
+        if view.hosts_overlays() && !overlay_open {
+            self.cancel_resume_scan();
+            return;
+        }
+        let current = self.handle.session_path();
+        let gen_id = self.begin_resume_scan_generation();
+        self.resume_overlay_active = overlay_open;
+        let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+            ResumeOverlayUpdate::Reset {
+                generation: gen_id,
+                scanning: true,
+                entries: Vec::new(),
+            },
+        )));
+        if let Some(dir) = current.parent() {
+            self.submit_resume_scan(gen_id, dir.to_path_buf(), current);
+        } else {
+            self.handle_resume_scan_event(
+                ResumeScanWorkerEvent {
+                    update: ResumeScanUpdate {
+                        generation: gen_id,
+                        status: ResumeScanStatus::DirectoryError("no session directory".into()),
+                    },
+                    recovery_error: None,
+                    entry_paths: Vec::new(),
+                },
+                view,
+            );
+        }
+    }
+
+    pub(crate) fn handle_resume_scan_event(
+        &mut self,
+        ev: ResumeScanWorkerEvent,
+        view: &mut dyn SessionView,
+    ) {
+        self.sync_resume_overlay_open(view);
+        if ev.update.generation != self.resume_scan_generation {
+            return;
+        }
+        for (id, path) in ev.entry_paths {
+            self.resume_scanned_paths.insert(id, path);
+        }
+        let unreadable = match &ev.update.status {
+            ResumeScanStatus::Finished { unreadable } => Some(*unreadable),
+            _ => None,
+        };
+        let dir_err = match &ev.update.status {
+            ResumeScanStatus::DirectoryError(err) => Some(err.clone()),
+            _ => None,
+        };
+        let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+            ResumeOverlayUpdate::Scan(ev.update),
+        )));
+        if let Some(unreadable) = unreadable {
+            report_unreadable_picker_sessions(view, unreadable);
+        }
+        if let Some(err) = dir_err {
+            session_operation_error(view, &format!("Cannot read session history: {err}"));
+        }
+        if let Some(err) = ev.recovery_error {
+            session_operation_error(view, &err);
+        }
+    }
+
+    pub(crate) fn handle_resume_preview_event(
+        &mut self,
+        ev: ResumePreviewOutcome,
+        view: &mut dyn SessionView,
+    ) {
+        self.sync_resume_overlay_open(view);
+        if ev.request.generation != self.resume_scan_generation {
+            return;
+        }
+        let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+            ResumeOverlayUpdate::Preview {
+                request: ev.request,
+                result: ev.result,
+            },
+        )));
+    }
+
+    pub(crate) fn start_resume_preview(&mut self, request: ResumePreviewRequest) {
+        if request.generation != self.resume_scan_generation {
+            return;
+        }
+        let resolved = self
+            .resume_scanned_paths
+            .get(&request.session_id)
+            .cloned()
+            .or_else(|| {
+                if uuid::Uuid::parse_str(&request.session_id).is_ok() {
+                    self.handle
+                        .session_path()
+                        .parent()
+                        .map(|dir| dir.join(format!("{}.jsonl", request.session_id)))
+                        .filter(|path| path.is_file())
+                } else {
+                    None
+                }
+            });
+        let Some(path) = resolved else {
+            let _ = self.resume_preview_tx.send(ResumePreviewOutcome {
+                request,
+                result: Err("Could not load transcript preview".into()),
+            });
+            return;
+        };
+        let tx = self.resume_preview_tx.clone();
+        #[cfg(test)]
+        let hooks = self.resume_scan_hooks.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hooks) = hooks.as_ref() {
+                hooks.on_before_preview(&request, &path);
+            }
+            let result = chat::transcript_preview_from_tail(&path).map_err(|err| err.to_string());
+            let _ = tx.send(ResumePreviewOutcome { request, result });
+        });
+    }
+
     pub(crate) fn publish_presented_permission(&self, view: &dyn crate::ui::SessionView) {
         let id = self
             .active_ask

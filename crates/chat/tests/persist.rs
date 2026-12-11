@@ -1,6 +1,7 @@
 use chat::{
-    assemble_compacted_history, create_session_file, cwd_hash, image_dir_for, last_user_index,
-    list_session_paths, remove_session_artifacts, ChatStateHandle,
+    assemble_compacted_history, create_session_file, cwd_hash, image_dir_for, inspect_resume_log,
+    last_user_index, list_session_paths, remove_session_artifacts, session_manifest_path,
+    ChatError, ChatStateHandle, ResumeEligibility,
 };
 use protocol::conversation::messages::encode_messages;
 use protocol::{
@@ -525,6 +526,7 @@ async fn fill_missing_tool_results_skips_session_meta_between_assistant_and_resu
     let meta = serde_json::to_string(&ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("Busy rename".into()),
         manual: true,
+        creation_source: None,
     }))
     .unwrap();
     let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
@@ -934,4 +936,66 @@ async fn spawn_forked_preserves_unclosed_tools_until_first_build_request_fills_i
         .unwrap();
     assert_eq!(tr_positions.len(), 2);
     assert!(tr_positions.into_iter().all(|p| p < aborted_pos));
+}
+
+#[tokio::test]
+async fn resume_inspection_does_not_repair_or_modify_malformed_tail_before_formal_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tail.jsonl");
+    let header = "{\"schema_version\":2}";
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let user = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
+    let raw = format!("{header}\n{system}\n{user}\n{{ \"type\": \"user\"");
+    std::fs::write(&path, &raw).unwrap();
+
+    match inspect_resume_log(&path) {
+        ResumeEligibility::Resumable(meta) => assert_eq!(meta.title, "hi"),
+        other => panic!("expected Resumable, got {other:?}"),
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    assert!(!session_manifest_path(&path).exists());
+
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let items = chat.items().await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0], ConversationItem::system("sys"));
+    assert_eq!(items[1], ConversationItem::user("hi"));
+    chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_inspection_matches_v4_load_failure_after_valid_user_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v4_bad_binding.jsonl");
+    let wm = r#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":2}"#;
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let user = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
+    let assistant = serde_json::to_string(&ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .unwrap();
+    let batch = r#"{"type":"tool_batch_identity","version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","turn_id":"t1","executor_id":"e1","history_epoch":0,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"c1","selected":true,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:1","sequence":1}]}"#;
+    let bad_result = r#"{"type":"tool_result","tool_call_id":"c1","content":"ok","acp_identity":{"version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","assistant_offset":0,"raw_index":0,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:99","provider_call_id":"c1","source":"observed"}}"#;
+    let raw = format!(
+        "{{\"schema_version\":4}}\n{wm}\n{system}\n{user}\n{assistant}\n{batch}\n{bad_result}\n"
+    );
+    std::fs::write(&path, &raw).unwrap();
+
+    assert!(matches!(
+        inspect_resume_log(&path),
+        ResumeEligibility::Unreadable(ChatError::PersistenceFailed(_))
+    ));
+    let load_err = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(load_err, ChatError::PersistenceFailed(_)));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
 }

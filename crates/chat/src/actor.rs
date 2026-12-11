@@ -827,6 +827,7 @@ pub(crate) async fn run(
                 children,
                 transactions,
                 target,
+                creation_source,
                 reply,
             } => {
                 let result = async {
@@ -845,12 +846,13 @@ pub(crate) async fn run(
                     )?;
                     let transcript = persist::read_jsonl_transcript(path)?;
                     transactions
-                        .fork_prefix_tree(
+                        .fork_prefix_tree_with_creation_source(
                             path,
                             transcript.items,
                             transcript.skipped_raw_lines,
                             target,
                             children,
+                            creation_source,
                         )
                         .await
                 }
@@ -2304,7 +2306,10 @@ fn collect_auto_title_context(
 ) -> ChatResult<Option<crate::AutoTitleContext>> {
     let mut meta_count = 0usize;
     for item in items.iter() {
-        if matches!(item, ConversationItem::SessionMeta(_)) {
+        if matches!(
+            item,
+            ConversationItem::SessionMeta(meta) if !meta.is_creation_source_only()
+        ) {
             meta_count += 1;
         }
     }
@@ -2464,7 +2469,12 @@ async fn push_auto_title_if_unset(
     }
     let meta_count = items
         .iter()
-        .filter(|item| matches!(item, ConversationItem::SessionMeta(_)))
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::SessionMeta(meta) if !meta.is_creation_source_only()
+            )
+        })
         .count();
     if meta_count != expected_meta_count || meta_count > 0 {
         return Ok(false);
@@ -2473,6 +2483,7 @@ async fn push_auto_title_if_unset(
         ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: Some(title),
             manual: false,
+            creation_source: None,
         }),
         true,
     )?;
@@ -4860,6 +4871,7 @@ mod idle_native_display_identity_tests {
         chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: Some("old-title".into()),
             manual: true,
+            creation_source: None,
         }))
         .await
         .unwrap();
@@ -4947,6 +4959,7 @@ mod idle_native_display_identity_tests {
             ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("new-title".into()),
                 manual: true,
+                creation_source: None,
             }),
         ];
         rewind_items.extend(snap_turn1.items[3..].iter().cloned());

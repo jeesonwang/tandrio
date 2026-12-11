@@ -18,6 +18,8 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
         (
             OverlayKind::Resume,
             OverlayOpen::Resume {
+                generation: 1,
+                scanning: false,
                 entries: vec![picker_entry("/tmp/missing.jsonl", "session", "detail")],
             },
         ),

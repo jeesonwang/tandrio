@@ -172,6 +172,7 @@ fn session_meta_in_the_middle_is_not_encoded() {
             ConversationItem::SessionMeta(SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
+                creation_source: None,
             }),
             ConversationItem::assistant("ok", vec![]),
         ],
@@ -197,6 +198,7 @@ fn session_meta_between_tool_images_does_not_split_the_batch() {
         ConversationItem::SessionMeta(SessionMetaItem {
             title: Some("renamed".into()),
             manual: true,
+            creation_source: None,
         }),
         tool_item(
             "call_2",

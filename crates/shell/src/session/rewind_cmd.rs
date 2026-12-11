@@ -105,7 +105,8 @@ pub(crate) async fn run_rewind(
         ConversationItem::User(user) => (user.content.clone(), !user.images.is_empty()),
         _ => unreachable!("rewind target must point at a user item"),
     };
-    let new_items = items[..cut].to_vec();
+    let mut new_items = items[..cut].to_vec();
+    preserve_session_meta_across_rewind(&items, cut, &mut new_items);
     let remaining_points: Vec<_> = points
         .iter()
         .filter(|point| point.prompt_index < target)
@@ -161,6 +162,69 @@ pub(crate) async fn run_rewind(
         report.taints = advisory_taints;
     }
     report
+}
+
+fn preserve_session_meta_across_rewind(
+    items: &[ConversationItem],
+    cut: usize,
+    new_items: &mut Vec<ConversationItem>,
+) {
+    let latest_source = items.iter().rev().find_map(|item| match item {
+        ConversationItem::SessionMeta(meta) => meta.creation_source,
+        _ => None,
+    });
+    if let Some(source) = latest_source {
+        let kept_source = new_items.iter().rev().find_map(|item| match item {
+            ConversationItem::SessionMeta(meta) => meta.creation_source,
+            _ => None,
+        });
+        if kept_source != Some(source) {
+            new_items.push(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(source),
+            }));
+        }
+    }
+
+    let mut tail_title_state: Option<Option<String>> = None;
+    for item in &items[cut..] {
+        if let ConversationItem::SessionMeta(meta) = item {
+            if meta.is_creation_source_only() {
+                continue;
+            }
+            if meta.manual {
+                tail_title_state = Some(meta.title.clone());
+            } else if meta.title.is_none() {
+                tail_title_state = Some(None);
+            }
+        }
+    }
+    match tail_title_state {
+        Some(Some(title)) => {
+            new_items.push(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some(title),
+                manual: true,
+                creation_source: None,
+            }));
+        }
+        Some(None) => {
+            let had_prefix_title = new_items.iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::SessionMeta(meta) if !meta.is_creation_source_only()
+                )
+            });
+            if had_prefix_title {
+                new_items.push(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: None,
+                }));
+            }
+        }
+        None => {}
+    }
 }
 
 async fn commit_rewind(
@@ -531,5 +595,348 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rewind_preserves_post_cut_manual_rename_and_late_creation_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, chat) = super::super::tool_calls::tests::turn_ctx(
+            dir.path().into(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            tools::SessionPolicy::default(),
+        )
+        .await;
+        chat.push_indexed_user_message("turn one prompt".into(), 1)
+            .await
+            .unwrap();
+        pc_usage_rewind_sample(&chat, 50, 10).await;
+        // Seed .rewind_history sidecar before turn 2 so `.rewind_history` retention is also verified.
+        chat.capture_rewind_history(&chat.items().await.unwrap())
+            .await
+            .unwrap();
+        chat.push_indexed_user_message("turn two prompt".into(), 2)
+            .await
+            .unwrap();
+        pc_usage_rewind_sample(&chat, 40, 5).await;
+        // Write manual rename and creation_source AFTER cut (turn 2).
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("Post-cut manual".into()),
+            manual: true,
+            creation_source: None,
+        }))
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: None,
+            manual: false,
+            creation_source: Some(protocol::SessionCreationSource::Interactive),
+        }))
+        .await
+        .unwrap();
+
+        let path = chat.path();
+        std::fs::write(chat::rewind::rewind_points_path(&path), b"").unwrap();
+        let report = run_rewind(&ctx, Some(2), &CancellationToken::new()).await;
+        assert_eq!(report.message, "rewound", "{report:?}");
+        chat.shutdown_history().await.unwrap();
+
+        match chat::inspect_resume_log(&path) {
+            chat::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(meta.title, "Post-cut manual");
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive)
+                );
+            }
+            other => panic!("expected Resumable after rewind, got {other:?}"),
+        }
+
+        let reopened = chat::ChatStateHandle::load(path, "sys".into())
+            .await
+            .unwrap();
+        let live_items = reopened.items().await.unwrap();
+        assert!(live_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SessionMeta(meta)
+                if meta.title.as_deref() == Some("Post-cut manual") && meta.manual
+        )));
+        assert!(live_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SessionMeta(meta)
+                if meta.creation_source == Some(protocol::SessionCreationSource::Interactive)
+        )));
+        let rewind_arch = reopened.rewind_history().await.unwrap();
+        assert!(rewind_arch.iter().any(|item| matches!(
+            item,
+            ConversationItem::SessionMeta(meta)
+                if meta.title.as_deref() == Some("Post-cut manual") && meta.manual
+        )));
+        assert!(rewind_arch.iter().any(|item| matches!(
+            item,
+            ConversationItem::SessionMeta(meta)
+                if meta.creation_source == Some(protocol::SessionCreationSource::Interactive)
+        )));
+        reopened.shutdown_history().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewind_handles_post_cut_rename_reset_and_creation_source_override() {
+        // Subcase A: prefix title before cut + post-cut rename then `/rename --reset`
+        // + late creation_source override (Headless before cut -> Interactive after cut).
+        let dir_a = tempfile::tempdir().unwrap();
+        let (ctx_a, chat_a) = super::super::tool_calls::tests::turn_ctx(
+            dir_a.path().into(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            tools::SessionPolicy::default(),
+        )
+        .await;
+        chat_a
+            .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(protocol::SessionCreationSource::Headless),
+            }))
+            .await
+            .unwrap();
+        chat_a
+            .push_indexed_user_message("First visible prompt".into(), 1)
+            .await
+            .unwrap();
+        pc_usage_rewind_sample(&chat_a, 50, 10).await;
+        chat_a
+            .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("Prefix Title".into()),
+                manual: true,
+                creation_source: None,
+            }))
+            .await
+            .unwrap();
+        chat_a
+            .capture_rewind_history(&chat_a.items().await.unwrap())
+            .await
+            .unwrap();
+        chat_a
+            .push_indexed_user_message("Second prompt".into(), 2)
+            .await
+            .unwrap();
+        pc_usage_rewind_sample(&chat_a, 30, 5).await;
+        chat_a
+            .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("Ignored temporary".into()),
+                manual: true,
+                creation_source: None,
+            }))
+            .await
+            .unwrap();
+        chat_a
+            .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: None,
+            }))
+            .await
+            .unwrap();
+        chat_a
+            .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(protocol::SessionCreationSource::Interactive),
+            }))
+            .await
+            .unwrap();
+
+        let path_a = chat_a.path();
+        std::fs::write(chat::rewind::rewind_points_path(&path_a), b"").unwrap();
+        let report_a = run_rewind(&ctx_a, Some(2), &CancellationToken::new()).await;
+        assert_eq!(report_a.message, "rewound", "{report_a:?}");
+        chat_a.shutdown_history().await.unwrap();
+
+        match chat::inspect_resume_log(&path_a) {
+            chat::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(
+                    meta.title, "First visible prompt",
+                    "post-cut --reset must clear prefix title back to first user turn"
+                );
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive)
+                );
+            }
+            other => panic!("expected Resumable for subcase A, got {other:?}"),
+        }
+        let reopened_a = chat::ChatStateHandle::load(path_a, "sys".into())
+            .await
+            .unwrap();
+        assert!(!reopened_a.rewind_history().await.unwrap().is_empty());
+        reopened_a.shutdown_history().await.unwrap();
+
+        // Subcase B: no prefix title before cut + post-cut rename then `/rename --reset`.
+        let dir_b = tempfile::tempdir().unwrap();
+        let (ctx_b, chat_b) = super::super::tool_calls::tests::turn_ctx(
+            dir_b.path().into(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            tools::SessionPolicy::default(),
+        )
+        .await;
+        chat_b
+            .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(protocol::SessionCreationSource::Interactive),
+            }))
+            .await
+            .unwrap();
+        chat_b
+            .push_indexed_user_message("Clean first prompt".into(), 1)
+            .await
+            .unwrap();
+        pc_usage_rewind_sample(&chat_b, 50, 10).await;
+        chat_b
+            .push_indexed_user_message("Second prompt".into(), 2)
+            .await
+            .unwrap();
+        pc_usage_rewind_sample(&chat_b, 30, 5).await;
+        chat_b
+            .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("Transient".into()),
+                manual: true,
+                creation_source: None,
+            }))
+            .await
+            .unwrap();
+        chat_b
+            .push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: None,
+            }))
+            .await
+            .unwrap();
+
+        let path_b = chat_b.path();
+        std::fs::write(chat::rewind::rewind_points_path(&path_b), b"").unwrap();
+        let report_b = run_rewind(&ctx_b, Some(2), &CancellationToken::new()).await;
+        assert_eq!(report_b.message, "rewound", "{report_b:?}");
+        chat_b.shutdown_history().await.unwrap();
+
+        match chat::inspect_resume_log(&path_b) {
+            chat::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(meta.title, "Clean first prompt");
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive)
+                );
+            }
+            other => panic!("expected Resumable for subcase B, got {other:?}"),
+        }
+        let reopened_b = chat::ChatStateHandle::load(path_b, "sys".into())
+            .await
+            .unwrap();
+        let items_b = reopened_b.items().await.unwrap();
+        // `rewind_history()` overlays live SessionMeta before turn 1, so the hoisted
+        // `[Transient, reset]` pair remains before `cut` and cleanly resolves as reset.
+        let last_title_meta_b = items_b.iter().rev().find_map(|item| match item {
+            ConversationItem::SessionMeta(meta) if !meta.is_creation_source_only() => Some(meta),
+            _ => None,
+        });
+        assert!(
+            last_title_meta_b.is_some_and(|meta| meta.title.is_none() && !meta.manual),
+            "expected post-cut --reset to clear transient rename in {items_b:?}"
+        );
+        assert!(!reopened_b.rewind_history().await.unwrap().is_empty());
+        reopened_b.shutdown_history().await.unwrap();
+    }
+
+    #[test]
+    fn preserve_session_meta_across_rewind_covers_post_cut_branches() {
+        let source_only = |source| {
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(source),
+            })
+        };
+        let manual_title = |title: &str| {
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some(title.into()),
+                manual: true,
+                creation_source: None,
+            })
+        };
+        let reset_title = || {
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: None,
+            })
+        };
+
+        // 1. Late creation_source (prefix had none) + post-cut manual rename + trailing source_only.
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            ConversationItem::indexed_user("u2", 2),
+            manual_title("Post-cut manual"),
+            source_only(protocol::SessionCreationSource::Interactive),
+        ];
+        let cut = 2;
+        let mut new_items = items[..cut].to_vec();
+        preserve_session_meta_across_rewind(&items, cut, &mut new_items);
+        assert_eq!(
+            new_items,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::indexed_user("u1", 1),
+                source_only(protocol::SessionCreationSource::Interactive),
+                manual_title("Post-cut manual"),
+            ]
+        );
+
+        // 2. Prefix Headless overridden after cut + prefix title cleared by post-cut `--reset` (`had_prefix_title == true`).
+        let items = vec![
+            ConversationItem::system("sys"),
+            source_only(protocol::SessionCreationSource::Headless),
+            manual_title("Prefix title"),
+            ConversationItem::indexed_user("u1", 1),
+            ConversationItem::indexed_user("u2", 2),
+            manual_title("Temporary"),
+            reset_title(),
+            source_only(protocol::SessionCreationSource::Interactive),
+        ];
+        let cut = 4;
+        let mut new_items = items[..cut].to_vec();
+        preserve_session_meta_across_rewind(&items, cut, &mut new_items);
+        assert_eq!(
+            new_items,
+            vec![
+                ConversationItem::system("sys"),
+                source_only(protocol::SessionCreationSource::Headless),
+                manual_title("Prefix title"),
+                ConversationItem::indexed_user("u1", 1),
+                source_only(protocol::SessionCreationSource::Interactive),
+                reset_title(),
+            ]
+        );
+
+        // 3. No prefix title (only creation_source_only in prefix) + post-cut rename + `--reset` (`had_prefix_title == false`).
+        let items = vec![
+            ConversationItem::system("sys"),
+            source_only(protocol::SessionCreationSource::Interactive),
+            ConversationItem::indexed_user("u1", 1),
+            ConversationItem::indexed_user("u2", 2),
+            manual_title("Transient"),
+            reset_title(),
+        ];
+        let cut = 3;
+        let mut new_items = items[..cut].to_vec();
+        preserve_session_meta_across_rewind(&items, cut, &mut new_items);
+        assert_eq!(
+            new_items,
+            vec![
+                ConversationItem::system("sys"),
+                source_only(protocol::SessionCreationSource::Interactive),
+                ConversationItem::indexed_user("u1", 1),
+            ]
+        );
     }
 }

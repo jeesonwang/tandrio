@@ -36,7 +36,9 @@ use crate::ui::{
     SessionView, SkillsOverlayItem,
 };
 
-use super::runtime::{publish_model_footer, RouteMemory, StatusSnapshot};
+use super::runtime::{
+    publish_model_footer, ResumeScanWorkerEvent, RouteMemory, SessionRuntime, StatusSnapshot,
+};
 use super::session_ops::{reject_rewind_message, session_busy};
 
 #[cfg(test)]
@@ -1216,6 +1218,7 @@ pub(crate) async fn handle_rename_command(
             SessionMetaItem {
                 title: None,
                 manual: false,
+                creation_source: None,
             },
             "title reset",
             view,
@@ -1250,6 +1253,7 @@ pub(crate) async fn handle_rename_command(
         SessionMetaItem {
             title: Some(title),
             manual: true,
+            creation_source: None,
         },
         "renamed",
         view,
@@ -1363,54 +1367,95 @@ pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindRepo
     }
 }
 
+pub(crate) fn entry_from_scan_meta(
+    path: std::path::PathBuf,
+    meta: chat::SessionPickerMeta,
+    now: std::time::SystemTime,
+) -> Option<SessionPickerEntry> {
+    let modified = match std::fs::metadata(&path).and_then(|meta| meta.modified()) {
+        Ok(modified) => modified,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => now,
+    };
+    Some(SessionPickerEntry {
+        id: chat::session_file_id(&path),
+        created_at: meta.created_at,
+        git_branch: meta.git_branch,
+        creation_source: meta.creation_source,
+        path,
+        title: meta.title,
+        detail: chat::format_time_ago(modified, now),
+        modified,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerEntry>, String> {
     let dir = current
         .parent()
         .ok_or_else(|| "no session directory".to_string())?;
     let paths = chat::list_session_paths(dir).map_err(|err| err.to_string())?;
     let now = std::time::SystemTime::now();
-    Ok(paths
-        .into_iter()
-        .filter(|path| path != current)
-        .filter_map(|path| {
-            let meta = chat::session_picker_meta(&path)?;
-            let modified = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .unwrap_or(now);
-            Some(SessionPickerEntry {
-                id: chat::session_file_id(&path),
-                created_at: meta.created_at,
-                git_branch: meta.git_branch,
-                path,
-                title: meta.title,
-                detail: chat::format_time_ago(modified, now),
-                modified,
-            })
-        })
-        .collect())
-}
-
-pub(crate) async fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
-    let recovery = match current.parent() {
-        Some(dir) => chat::recover_history_deletions(dir).await,
-        None => Ok(()),
-    };
-    match resume_picker_entries(current) {
-        Ok(entries) => {
-            let is_empty = entries.is_empty();
-            let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Resume { entries }));
-            if is_empty && ack == OverlayAck::Unhosted {
-                view.system("no previous session to resume", SystemKind::Info);
-            }
-            if let Err(err) = recovery {
-                session_operation_error(
-                    view,
-                    &format!("Cannot finish deleting session history: {err}"),
-                );
+    let mut entries = Vec::new();
+    for path in paths.into_iter().filter(|path| path != current) {
+        if let chat::ResumeEligibility::Resumable(meta) = chat::inspect_resume_log(&path) {
+            if let Some(entry) = entry_from_scan_meta(path, meta, now) {
+                entries.push(entry);
             }
         }
-        Err(err) => session_operation_error(view, &format!("Cannot read session history: {err}")),
     }
+    Ok(entries)
+}
+
+pub(crate) fn report_unreadable_picker_sessions(view: &mut dyn SessionView, unreadable: usize) {
+    if unreadable == 0 {
+        return;
+    }
+    let noun = if unreadable == 1 {
+        "session"
+    } else {
+        "sessions"
+    };
+    session_operation_error(
+        view,
+        &format!("Skipped {unreadable} unreadable {noun} from session history."),
+    );
+}
+
+pub(crate) fn open_session_picker(
+    runtime: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+) -> bool {
+    let current = runtime.handle.session_path();
+    let generation = runtime.begin_resume_scan_generation();
+    let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation,
+        scanning: true,
+        entries: Vec::new(),
+    }));
+    if ack == OverlayAck::Unhosted {
+        runtime.cancel_resume_scan();
+        return false;
+    }
+    runtime.resume_overlay_active = true;
+    if let Some(dir) = current.parent() {
+        runtime.submit_resume_scan(generation, dir.to_path_buf(), current);
+    } else {
+        runtime.handle_resume_scan_event(
+            ResumeScanWorkerEvent {
+                update: crate::ui::ResumeScanUpdate {
+                    generation,
+                    status: crate::ui::ResumeScanStatus::DirectoryError(
+                        "no session directory".into(),
+                    ),
+                },
+                recovery_error: None,
+                entry_paths: Vec::new(),
+            },
+            view,
+        );
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

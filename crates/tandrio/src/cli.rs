@@ -173,7 +173,7 @@ pub fn lookup_resume_path(
                 Some(home) => {
                     let dir = chat::sessions_dir(home, cwd)
                         .map_err(|err| ResumeError::Lookup(err.to_string()))?;
-                    chat::latest_session_path(&dir)
+                    chat::latest_interactive_session_path(&dir)
                         .map_err(|err| ResumeError::Lookup(err.to_string()))?
                 }
                 None => None,

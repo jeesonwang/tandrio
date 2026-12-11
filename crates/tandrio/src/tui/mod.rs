@@ -249,9 +249,13 @@ mod tests {
         );
         v.system("dumped", SystemKind::Info);
         assert_eq!(
-            v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-                entries: Vec::new()
-            })),
+            v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+                crate::ui::ResumeOverlayUpdate::Reset {
+                    generation: 1,
+                    scanning: false,
+                    entries: Vec::new(),
+                },
+            ))),
             OverlayAck::Hosted
         );
         assert_eq!(

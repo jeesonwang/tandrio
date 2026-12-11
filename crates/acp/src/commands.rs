@@ -543,6 +543,7 @@ impl CommandExecutor {
                     protocol::SessionMetaItem {
                         title: None,
                         manual: false,
+                        creation_source: None,
                     },
                 ))
                 .await
@@ -562,6 +563,7 @@ impl CommandExecutor {
                 protocol::SessionMetaItem {
                     title: Some(title.clone()),
                     manual: true,
+                    creation_source: None,
                 },
             ))
             .await

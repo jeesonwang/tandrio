@@ -20,6 +20,16 @@ pub struct SessionPickerEntry {
     pub id: Option<String>,
     pub created_at: Option<SystemTime>,
     pub git_branch: Option<String>,
+    pub creation_source: Option<protocol::SessionCreationSource>,
+}
+
+impl SessionPickerEntry {
+    pub fn session_id(&self) -> String {
+        self.id
+            .clone()
+            .or_else(|| chat::session_file_id(&self.path))
+            .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

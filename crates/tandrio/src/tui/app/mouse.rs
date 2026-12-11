@@ -256,6 +256,24 @@ impl TuiView {
             self.close_modal();
             return None;
         }
+        if self.overlays.resume.is_some() {
+            if let Some([sessions_rect, headless_rect]) =
+                self.overlays.modal_chrome.resume_tab_rects
+            {
+                if sessions_rect.contains(pos) {
+                    self.overlays
+                        .switch_resume_page(crate::ui::ResumePage::Sessions);
+                    self.dirty = true;
+                    return None;
+                }
+                if headless_rect.contains(pos) {
+                    self.overlays
+                        .switch_resume_page(crate::ui::ResumePage::Headless);
+                    self.dirty = true;
+                    return None;
+                }
+            }
+        }
         if self
             .overlays
             .modal_chrome
@@ -284,6 +302,7 @@ impl TuiView {
                 let already_selected = self.overlays.modal_list.selected == idx;
                 self.overlays.modal_list.selected = idx;
                 self.overlays.modal_list.fresh = false;
+                self.overlays.sync_resume_selected_id();
                 if already_selected {
                     if let Some(group_id) = group_id {
                         toggle_fold(&mut self.overlays.modal_list, &group_id);

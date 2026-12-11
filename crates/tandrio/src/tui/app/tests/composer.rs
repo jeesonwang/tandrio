@@ -2570,6 +2570,8 @@ fn search_focus_owns_letters_and_enter_only_selects_results() {
     }
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     v.handle_crossterm(key('/'));

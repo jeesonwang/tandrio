@@ -1141,6 +1141,10 @@ pub fn overlay_live_envelope(
             _ => history.insert(0, system.clone()),
         }
     }
+    let history_creation_source = history.iter().rev().find_map(|item| match item {
+        ConversationItem::SessionMeta(meta) => meta.creation_source,
+        _ => None,
+    });
     history.retain(|item| {
         !item.is_environment_context()
             && !matches!(item, ConversationItem::SessionMeta(_))
@@ -1151,11 +1155,29 @@ pub fn overlay_live_envelope(
     {
         protocol::apply_environment_context(&mut history, env.content.clone());
     }
-    let metas: Vec<ConversationItem> = live
+    let mut metas: Vec<ConversationItem> = live
         .iter()
         .filter(|item| matches!(item, ConversationItem::SessionMeta(_)))
         .cloned()
         .collect();
+    if let Some(source) = history_creation_source {
+        let live_has_source = metas.iter().any(|item| {
+            matches!(
+                item,
+                ConversationItem::SessionMeta(meta) if meta.creation_source.is_some()
+            )
+        });
+        if !live_has_source {
+            metas.insert(
+                0,
+                ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: Some(source),
+                }),
+            );
+        }
+    }
     if !metas.is_empty() {
         let insert_at = history
             .iter()
@@ -1196,6 +1218,94 @@ pub fn overlay_live_envelope(
 mod tests {
     use super::*;
     use protocol::ToolCall;
+
+    #[test]
+    fn compact_and_rewind_preserve_creation_source_and_manual_rename_without_overwriting_title() {
+        let source_meta = ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: None,
+            manual: false,
+            creation_source: Some(protocol::SessionCreationSource::Interactive),
+        });
+        let rename_meta = ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("Manual title".into()),
+            manual: true,
+            creation_source: None,
+        });
+        let later_source_only = ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: None,
+            manual: false,
+            creation_source: Some(protocol::SessionCreationSource::Interactive),
+        });
+
+        let archive = vec![
+            ConversationItem::system("sys"),
+            source_meta.clone(),
+            ConversationItem::user("u1"),
+            ConversationItem::assistant("a1", Vec::new()),
+            rename_meta.clone(),
+        ];
+        let live = vec![
+            ConversationItem::system("sys"),
+            source_meta.clone(),
+            rename_meta.clone(),
+            later_source_only.clone(),
+            ConversationItem::user("u2"),
+            ConversationItem::assistant("a2", Vec::new()),
+        ];
+
+        let assembled = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("summary"),
+            ConversationItem::user("u2"),
+            ConversationItem::assistant("a2", Vec::new()),
+        ];
+        let compacted = overlay_live_envelope(assembled, &live);
+        let metas: Vec<_> = compacted
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => Some(meta.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            metas.iter().filter_map(|m| m.creation_source).next_back(),
+            Some(protocol::SessionCreationSource::Interactive)
+        );
+        assert_eq!(
+            metas
+                .iter()
+                .filter(|m| !m.is_creation_source_only())
+                .filter_map(|m| m.title.clone())
+                .next_back()
+                .as_deref(),
+            Some("Manual title")
+        );
+
+        let rewound = overlay_live_envelope(merge_rewind_history(&archive, &compacted), &compacted);
+        let rw_metas: Vec<_> = rewound
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => Some(meta.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rw_metas
+                .iter()
+                .filter_map(|m| m.creation_source)
+                .next_back(),
+            Some(protocol::SessionCreationSource::Interactive)
+        );
+        assert_eq!(
+            rw_metas
+                .iter()
+                .filter(|m| !m.is_creation_source_only())
+                .filter_map(|m| m.title.clone())
+                .next_back()
+                .as_deref(),
+            Some("Manual title")
+        );
+    }
 
     fn tool_pair(id: &str, out: impl AsRef<str>) -> (ConversationItem, ConversationItem) {
         (
@@ -1785,6 +1895,7 @@ mod tests {
             ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("old title".into()),
                 manual: true,
+                creation_source: None,
             }),
             ConversationItem::indexed_user("u1", 1),
             ConversationItem::indexed_user("u2", 2),
@@ -1795,6 +1906,7 @@ mod tests {
             ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("renamed".into()),
                 manual: true,
+                creation_source: None,
             }),
             ConversationItem::indexed_user("u2", 2),
             ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
@@ -2120,6 +2232,7 @@ mod tests {
             ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("title".into()),
                 manual: true,
+                creation_source: None,
             }),
             reasoning,
             ConversationItem::indexed_user("u1", 1),
@@ -2269,6 +2382,7 @@ mod tests {
         let meta = ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: Some("title".into()),
             manual: true,
+            creation_source: None,
         });
         let user = ConversationItem::indexed_user("last", 2);
         let (old_asst, old_tool) = tool_pair("old", "x".repeat(800));

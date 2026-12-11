@@ -122,6 +122,7 @@ pub struct ModalWindowState {
     pub popup_area: Option<Rect>,
     pub close_button_rect: Option<Rect>,
     pub search_bar_rect: Option<Rect>,
+    pub resume_tab_rects: Option<[Rect; 2]>,
     /// Checked against the current frame's geometry, including after a resize.
     pub pointer_position: Option<Position>,
 }
@@ -278,6 +279,7 @@ pub fn render_modal_window(
         state.popup_area = Some(area);
         state.close_button_rect = None;
         state.search_bar_rect = None;
+        state.resume_tab_rects = None;
         clear_overlay_area(buf, area);
         Block::default()
             .style(Style::default().bg(rgb(BACKGROUND)))
@@ -294,6 +296,7 @@ pub fn render_modal_window(
         return None;
     }
     state.search_bar_rect = None;
+    state.resume_tab_rects = None;
     state.popup_area = Some(modal_area);
     clear_overlay_area(buf, modal_area);
     Block::default()
@@ -877,7 +880,7 @@ fn mark_last_resume_tree_line(lines: &mut [Line<'static>]) {
 
 pub fn resume_expanded_detail_lines(
     entry: &SessionPickerEntry,
-    preview: Result<&[TranscriptPreviewLine], &str>,
+    preview: Option<Result<&[TranscriptPreviewLine], &str>>,
     width: usize,
     cwd: &Path,
     home: Option<&Path>,
@@ -909,7 +912,15 @@ pub fn resume_expanded_detail_lines(
     lines.push(resume_tree_text_line("Conversation:", resume_dim()));
     let wrap_w = width.saturating_sub(UnicodeWidthStr::width(RESUME_TREE));
     match preview {
-        Ok(messages) if !messages.is_empty() => {
+        None => {
+            for text in wrap_card_lines("Loading transcript preview…", wrap_w) {
+                lines.push(resume_tree_text_line(
+                    &text,
+                    resume_dim().add_modifier(Modifier::ITALIC),
+                ));
+            }
+        }
+        Some(Ok(messages)) if !messages.is_empty() => {
             let mut painted = 0usize;
             for message in messages {
                 let style = match message.speaker {
@@ -922,19 +933,23 @@ pub fn resume_expanded_detail_lines(
                 }
             }
             if painted == 0 {
+                for text in wrap_card_lines("No transcript preview available", wrap_w) {
+                    lines.push(resume_tree_text_line(
+                        &text,
+                        resume_dim().add_modifier(Modifier::ITALIC),
+                    ));
+                }
+            }
+        }
+        Some(Ok(_)) => {
+            for text in wrap_card_lines("No transcript preview available", wrap_w) {
                 lines.push(resume_tree_text_line(
-                    "No transcript preview available",
+                    &text,
                     resume_dim().add_modifier(Modifier::ITALIC),
                 ));
             }
         }
-        Ok(_) => {
-            lines.push(resume_tree_text_line(
-                "No transcript preview available",
-                resume_dim().add_modifier(Modifier::ITALIC),
-            ));
-        }
-        Err(_) => {
+        Some(Err(_)) => {
             for text in wrap_card_lines("Could not load transcript preview", wrap_w) {
                 lines.push(resume_tree_text_line(&text, resume_dim()));
             }
