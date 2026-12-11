@@ -3097,6 +3097,7 @@ mod tests {
             ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
+                creation_source: None,
             }),
             ConversationItem::user("last"),
         ];
@@ -4464,6 +4465,7 @@ mod tests {
         chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: Some("Old title".into()),
             manual: true,
+            creation_source: None,
         }))
         .await
         .unwrap();
@@ -4481,6 +4483,7 @@ mod tests {
         chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: Some("Fix picker wrap".into()),
             manual: true,
+            creation_source: None,
         }))
         .await
         .unwrap();
@@ -4574,6 +4577,7 @@ mod tests {
         chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: Some("Old title".into()),
             manual: true,
+            creation_source: None,
         }))
         .await
         .unwrap();
@@ -4589,6 +4593,7 @@ mod tests {
         chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
             title: Some("Renamed during compact".into()),
             manual: true,
+            creation_source: None,
         }))
         .await
         .unwrap();

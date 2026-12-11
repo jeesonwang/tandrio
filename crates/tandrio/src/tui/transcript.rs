@@ -5594,6 +5594,7 @@ mod tests {
             ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
+                creation_source: None,
             }),
             ConversationItem::assistant("ok", vec![]),
         ]);

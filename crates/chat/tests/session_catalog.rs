@@ -991,6 +991,7 @@ async fn resume_eligibility_matches_loader_for_legacy_malformed_and_v4_defects()
     let meta_rename = serde_json::to_vec(&ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("Screenshot review".into()),
         manual: true,
+        creation_source: None,
     }))
     .unwrap();
     write_raw_lines(
@@ -1015,6 +1016,7 @@ fn legacy_title_and_first_user_preview_keep_display_semantics() {
     let meta = serde_json::to_vec(&ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("Explicit title".into()),
         manual: true,
+        creation_source: None,
     }))
     .unwrap();
     let bad_v4 = br#"{"type":"tool_result","tool_call_id":"c1","content":"ok","acp_identity":123}"#;
@@ -1044,4 +1046,36 @@ fn legacy_title_and_first_user_preview_keep_display_semantics() {
         chat::first_user_preview(&path).as_deref(),
         Some("short prompt")
     );
+}
+
+#[test]
+fn inspect_resume_candidate_skips_headless_even_with_corrupt_trailing_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("headless_bad_tail.jsonl");
+    let wm = br#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#;
+    let sys = serde_json::to_vec(&ConversationItem::system("sys")).unwrap();
+    let meta = serde_json::to_vec(&ConversationItem::SessionMeta(SessionMetaItem {
+        title: None,
+        manual: false,
+        creation_source: Some(protocol::SessionCreationSource::Headless),
+    }))
+    .unwrap();
+    let bad_v4 = br#"{"type":"tool_result","tool_call_id":"c1","content":"ok","acp_identity":123}"#;
+    write_raw_lines(
+        &path,
+        &[b"{\"schema_version\":4}", wm, &sys, &meta, bad_v4],
+        b"\n",
+        true,
+    );
+
+    assert!(
+        chat::inspect_resume_candidate(&path, true).is_none(),
+        "CLI exclusion must skip a valid leading headless marker even if trailing records are corrupt"
+    );
+    assert!(matches!(
+        chat::inspect_resume_candidate(&path, false),
+        Some(ResumeEligibility::Unreadable(ChatError::PersistenceFailed(
+            _
+        )))
+    ));
 }

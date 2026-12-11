@@ -105,7 +105,8 @@ pub(crate) async fn run_rewind(
         ConversationItem::User(user) => (user.content.clone(), !user.images.is_empty()),
         _ => unreachable!("rewind target must point at a user item"),
     };
-    let new_items = items[..cut].to_vec();
+    let mut new_items = items[..cut].to_vec();
+    preserve_session_meta_across_rewind(&items, cut, &mut new_items);
     let remaining_points: Vec<_> = points
         .iter()
         .filter(|point| point.prompt_index < target)
@@ -161,6 +162,69 @@ pub(crate) async fn run_rewind(
         report.taints = advisory_taints;
     }
     report
+}
+
+fn preserve_session_meta_across_rewind(
+    items: &[ConversationItem],
+    cut: usize,
+    new_items: &mut Vec<ConversationItem>,
+) {
+    let latest_source = items.iter().rev().find_map(|item| match item {
+        ConversationItem::SessionMeta(meta) => meta.creation_source,
+        _ => None,
+    });
+    if let Some(source) = latest_source {
+        let kept_source = new_items.iter().rev().find_map(|item| match item {
+            ConversationItem::SessionMeta(meta) => meta.creation_source,
+            _ => None,
+        });
+        if kept_source != Some(source) {
+            new_items.push(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(source),
+            }));
+        }
+    }
+
+    let mut tail_title_state: Option<Option<String>> = None;
+    for item in &items[cut..] {
+        if let ConversationItem::SessionMeta(meta) = item {
+            if meta.is_creation_source_only() {
+                continue;
+            }
+            if meta.manual {
+                tail_title_state = Some(meta.title.clone());
+            } else if meta.title.is_none() {
+                tail_title_state = Some(None);
+            }
+        }
+    }
+    match tail_title_state {
+        Some(Some(title)) => {
+            new_items.push(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some(title),
+                manual: true,
+                creation_source: None,
+            }));
+        }
+        Some(None) => {
+            let had_prefix_title = new_items.iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::SessionMeta(meta) if !meta.is_creation_source_only()
+                )
+            });
+            if had_prefix_title {
+                new_items.push(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: None,
+                }));
+            }
+        }
+        None => {}
+    }
 }
 
 async fn commit_rewind(

@@ -555,6 +555,7 @@ mod tests {
                     id: None,
                     created_at: None,
                     git_branch: None,
+                    creation_source: None,
                 }],
             },
         ));
@@ -2974,6 +2975,7 @@ id = "gpt-5-mini"
             ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
+                creation_source: None,
             }),
             ConversationItem::indexed_user("second turn", 2),
         ];

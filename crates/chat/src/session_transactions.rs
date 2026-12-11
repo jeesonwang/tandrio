@@ -859,10 +859,23 @@ impl SessionTransactions {
     pub(crate) async fn fork_prefix_tree(
         &self,
         source: &Path,
+        items: Vec<ConversationItem>,
+        raw_lines: Vec<Vec<u8>>,
+        target: SessionDescriptor,
+        children: protocol::ForkTree,
+    ) -> ChatResult<ForkedSession> {
+        self.fork_prefix_tree_with_creation_source(source, items, raw_lines, target, children, None)
+            .await
+    }
+
+    pub(crate) async fn fork_prefix_tree_with_creation_source(
+        &self,
+        source: &Path,
         mut items: Vec<ConversationItem>,
         raw_lines: Vec<Vec<u8>>,
         target: SessionDescriptor,
         children: protocol::ForkTree,
+        creation_source: Option<protocol::SessionCreationSource>,
     ) -> ChatResult<ForkedSession> {
         let source_id = source
             .file_stem()
@@ -906,10 +919,10 @@ impl SessionTransactions {
         let mut published = false;
         let mut output_content = None;
         let prepared = async {
-            (display_ids, child_ids, identity_map)=prepare_history_copy(
+            (display_ids, child_ids, identity_map) = prepare_history_copy_with_creation_source(
                 HistoryCopyPaths { source, staged: &staged, path: &path },
                 ForkIds { source_id, target_id: &target.session_id },
-                &target.workspace, &mut items, &raw_lines, &plan,
+                &target.workspace, &mut items, &raw_lines, &plan, creation_source,
             ).await?;
             prepare_children(&children,&staged,&path,&target.workspace,&mut child_ids,&mut identity_map,&plan).await?;
             if let Some(budget)=&self.budget {
@@ -2034,6 +2047,7 @@ fn fork_journal(
     tool_batches: &mut [Option<crate::ToolBatchRecord>],
     tool_result_bindings: &mut [Option<crate::ToolResultBinding>],
     new_namespace: &str,
+    orig_archive_len: usize,
     archive_len: usize,
     plan: &ForkCopyPlan,
 ) -> ChatResult<ForkMappings> {
@@ -2603,17 +2617,30 @@ fn fork_journal(
     use sha2::{Digest, Sha256};
     let mut legacy = BTreeMap::new();
     let visible_old = crate::compact::overlay_live_envelope(
-        crate::compact::merge_rewind_history(&originals[..archive_len], &originals[archive_len..]),
-        &originals[archive_len..],
+        crate::compact::merge_rewind_history(
+            &originals[..orig_archive_len],
+            &originals[orig_archive_len..],
+        ),
+        &originals[orig_archive_len..],
     );
     let visible_new = crate::compact::overlay_live_envelope(
         crate::compact::merge_rewind_history(&items[..archive_len], &items[archive_len..]),
         &items[archive_len..],
     );
+    let old_non_meta: Vec<(usize, &ConversationItem)> = visible_old
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !matches!(item, ConversationItem::SessionMeta(_)))
+        .collect();
+    let new_non_meta: Vec<(usize, &ConversationItem)> = visible_new
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| !matches!(item, ConversationItem::SessionMeta(_)))
+        .collect();
     let mut native_assistants = BTreeMap::new();
     let mut native_turn = String::new();
     let mut ordinal = 0u64;
-    for (old, new) in visible_old.iter().zip(&visible_new) {
+    for ((_, old), (_, new)) in old_non_meta.iter().zip(&new_non_meta) {
         match old {
             ConversationItem::User(user) => {
                 native_turn = user
@@ -2638,14 +2665,14 @@ fn fork_journal(
             _ => {}
         }
     }
-    for (index, (old, new)) in visible_old.iter().zip(visible_new.iter()).enumerate() {
+    for ((old_index, old), (new_index, new)) in old_non_meta.iter().zip(&new_non_meta) {
         let mut roles = vec!["user".to_string(), "assistant".into(), "orphan-tool".into()];
         if let ConversationItem::Assistant(assistant) = old {
             roles.extend((0..assistant.tool_calls.len()).map(|i| format!("tool-{i}")));
         }
         for role in roles {
-            let before = format!("{index}:{role}:{}", serde_json::to_string(old)?);
-            let after = format!("{index}:{role}:{}", serde_json::to_string(new)?);
+            let before = format!("{old_index}:{role}:{}", serde_json::to_string(old)?);
+            let after = format!("{new_index}:{role}:{}", serde_json::to_string(new)?);
             legacy.insert(
                 format!("{:x}", Sha256::digest(before.as_bytes())),
                 format!("{:x}", Sha256::digest(after.as_bytes())),
@@ -2832,13 +2859,90 @@ fn fork_journal(
     Ok((displays, children, map))
 }
 
+fn envelope_insert_index(slice: &[ConversationItem]) -> usize {
+    if let Some(env_idx) = slice
+        .iter()
+        .position(ConversationItem::is_environment_context)
+    {
+        return env_idx + 1;
+    }
+    match slice.first() {
+        Some(ConversationItem::System(_)) => 1,
+        _ => 0,
+    }
+}
+
+fn stamp_creation_source_segment(
+    combined: &mut Vec<ConversationItem>,
+    batches: &mut Vec<Option<crate::ToolBatchRecord>>,
+    bindings: &mut Vec<Option<crate::ToolResultBinding>>,
+    start: usize,
+    len: usize,
+    source: protocol::SessionCreationSource,
+) -> usize {
+    let mut updated = false;
+    for item in &mut combined[start..start + len] {
+        if let ConversationItem::SessionMeta(meta) = item {
+            if meta.creation_source.is_some() {
+                meta.creation_source = Some(source);
+                updated = true;
+            }
+        }
+    }
+    if updated {
+        return 0;
+    }
+    let insert_at = start + envelope_insert_index(&combined[start..start + len]);
+    combined.insert(
+        insert_at,
+        ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: None,
+            manual: false,
+            creation_source: Some(source),
+        }),
+    );
+    batches.insert(insert_at, None);
+    bindings.insert(insert_at, None);
+    1
+}
+
+fn stamp_fork_creation_source(
+    combined: &mut Vec<ConversationItem>,
+    batches: &mut Vec<Option<crate::ToolBatchRecord>>,
+    bindings: &mut Vec<Option<crate::ToolResultBinding>>,
+    archive_len: &mut usize,
+    has_archive: bool,
+    source: protocol::SessionCreationSource,
+) {
+    if has_archive && *archive_len > 0 {
+        let delta =
+            stamp_creation_source_segment(combined, batches, bindings, 0, *archive_len, source);
+        *archive_len += delta;
+    }
+    let live_len = combined.len().saturating_sub(*archive_len);
+    stamp_creation_source_segment(combined, batches, bindings, *archive_len, live_len, source);
+}
+
 async fn prepare_history_copy(
     paths: HistoryCopyPaths<'_>,
     ids: ForkIds<'_>,
     workspace: &protocol::WorkspaceIdentity,
-    items: &mut [ConversationItem],
+    items: &mut Vec<ConversationItem>,
     raw_lines: &[Vec<u8>],
     plan: &ForkCopyPlan,
+) -> ChatResult<ForkMappings> {
+    prepare_history_copy_with_creation_source(paths, ids, workspace, items, raw_lines, plan, None)
+        .await
+}
+
+async fn prepare_history_copy_with_creation_source(
+    paths: HistoryCopyPaths<'_>,
+    ids: ForkIds<'_>,
+    workspace: &protocol::WorkspaceIdentity,
+    items: &mut Vec<ConversationItem>,
+    raw_lines: &[Vec<u8>],
+    plan: &ForkCopyPlan,
+    creation_source: Option<protocol::SessionCreationSource>,
 ) -> ChatResult<ForkMappings> {
     let HistoryCopyPaths {
         source,
@@ -2856,7 +2960,8 @@ async fn prepare_history_copy(
         Err(ChatError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let archive_len = archive.as_ref().map_or(0, |archive| archive.items.len());
+    let orig_archive_len = archive.as_ref().map_or(0, |archive| archive.items.len());
+    let mut archive_len = orig_archive_len;
     let mut combined = archive
         .as_ref()
         .map(|archive| archive.items.clone())
@@ -2877,7 +2982,7 @@ async fn prepare_history_copy(
             .tool_result_bindings
             .iter()
             .any(Option::is_some);
-    if source_transcript.items == items {
+    if source_transcript.items == *items {
         combined_batches.extend(source_transcript.tool_batches.clone());
         combined_bindings.extend(source_transcript.tool_result_bindings.clone());
     } else if source_has_v4 {
@@ -2941,8 +3046,18 @@ async fn prepare_history_copy(
         combined_bindings.resize_with(combined.len(), || None);
     }
     let output_items = items;
+    let originals = combined.clone();
+    if let Some(source) = creation_source {
+        stamp_fork_creation_source(
+            &mut combined,
+            &mut combined_batches,
+            &mut combined_bindings,
+            &mut archive_len,
+            archive.as_ref().is_some_and(|a| !a.items.is_empty()),
+            source,
+        );
+    }
     let items = combined.as_mut_slice();
-    let originals = items.to_vec();
     // Only committed references are copied; orphaned staging files and
     // unreferenced client material never become branch attachments.
     let mut image_names = BTreeSet::new();
@@ -3049,10 +3164,11 @@ async fn prepare_history_copy(
         &mut combined_batches,
         &mut combined_bindings,
         &new_namespace,
+        orig_archive_len,
         archive_len,
         plan,
     )?;
-    output_items.clone_from_slice(&items[archive_len..]);
+    *output_items = items[archive_len..].to_vec();
     let target_watermark = source_transcript.watermark.as_ref().map(|wm| {
         let mut cloned = wm.clone();
         cloned.namespace = new_namespace.clone();
@@ -3969,6 +4085,164 @@ mod task21_bounded_read_tests {
             forked_id_row["batch_id"].as_str(),
             Some(dst_batch.batch_id.as_str()),
             "forked .identity row must remap batch_id: {forked_id_row}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_prefix_tree_stamps_creation_source_and_preserves_title_and_v4_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.jsonl");
+        let dst = dir.path().join("dst.jsonl");
+        let staged = dir.path().join("dst.staged");
+        let chat = crate::ChatStateHandle::spawn(src.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: None,
+            manual: false,
+            creation_source: Some(protocol::SessionCreationSource::Headless),
+        }))
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::user("turn 1"))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("Kept manual title".into()),
+            manual: true,
+            creation_source: None,
+        }))
+        .await
+        .unwrap();
+        let snap = chat.snapshot_for_compact().await.unwrap();
+        let committed = chat
+            .commit_sample_with_batch(
+                crate::RequestAnchor {
+                    history_epoch: snap.history_epoch,
+                    item_count: snap.items.len() as u64,
+                    notice_seq: snap.notice_seq,
+                },
+                vec![ConversationItem::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    }],
+                )],
+                protocol::TokenUsage::default(),
+                "",
+                None,
+                Some(crate::ToolBatchRequest {
+                    mode: crate::ToolBatchMode::Normal,
+                    turn_id: "p1".into(),
+                    executor_id: "exec".into(),
+                    session_id: "src".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let src_batch = committed.tool_batch.unwrap();
+        let old_display_id = src_batch.entries[0].display_id.clone().unwrap();
+        chat.push_tool_result_with_binding(
+            protocol::ToolResultItem {
+                ok: Some(true),
+                tool_call_id: "c1".into(),
+                content: "ok".into(),
+                images: vec![],
+                display: None,
+                outcome: None,
+                control: None,
+            },
+            Some(crate::ToolResultBinding {
+                version: crate::TOOL_RESULT_BINDING_VERSION,
+                batch_id: src_batch.batch_id.clone(),
+                assistant_offset: 0,
+                raw_index: 0,
+                display_id: old_display_id,
+                provider_call_id: "c1".into(),
+                source: crate::ToolResultSource::Observed,
+            }),
+        )
+        .await
+        .unwrap();
+        chat.shutdown_history().await.unwrap();
+
+        let archive_items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(protocol::SessionCreationSource::Headless),
+            }),
+            ConversationItem::user("old turn"),
+        ];
+        crate::persist::write_jsonl_file_atomic_keeping_raw_v4(
+            &crate::persist::rewind_history_path(&src),
+            &archive_items,
+            &[],
+            crate::persist::V4WriteView {
+                version_floor: crate::JSONL_SCHEMA_VERSION,
+                watermark: Some(&crate::IdentityWatermark {
+                    version: crate::IDENTITY_WATERMARK_VERSION,
+                    namespace: "0123456789abcdef0123456789abcdef".into(),
+                    history_epoch: 0,
+                    next_sequence: 1,
+                }),
+                tool_batches: &vec![None; archive_items.len()],
+                tool_result_bindings: &vec![None; archive_items.len()],
+            },
+        )
+        .await
+        .unwrap();
+
+        let src_transcript = crate::persist::read_jsonl_transcript(&src).unwrap();
+        let mut items = src_transcript.items.clone();
+        let plan = ForkCopyPlan::new(&src, &dst, &protocol::ForkTree::default(), None).unwrap();
+        let workspace =
+            protocol::WorkspaceIdentity::new("test".into(), dir.path().to_path_buf(), vec![])
+                .unwrap();
+        prepare_history_copy_with_creation_source(
+            HistoryCopyPaths {
+                source: &src,
+                staged: &staged,
+                path: &dst,
+            },
+            ForkIds {
+                source_id: "src",
+                target_id: "dst",
+            },
+            &workspace,
+            &mut items,
+            &[],
+            &plan,
+            Some(protocol::SessionCreationSource::Interactive),
+        )
+        .await
+        .unwrap();
+
+        match crate::inspect_resume_log(&staged) {
+            crate::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive)
+                );
+                assert_eq!(meta.title, "Kept manual title");
+            }
+            other => panic!("expected staged fork Resumable, got {other:?}"),
+        }
+        let rewind_arch = crate::persist::load_rewind_history(&staged);
+        let arch_sources: Vec<_> = rewind_arch
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => meta.creation_source,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            arch_sources,
+            vec![protocol::SessionCreationSource::Interactive],
+            "copied rewind archive must also stamp Interactive"
         );
     }
 }

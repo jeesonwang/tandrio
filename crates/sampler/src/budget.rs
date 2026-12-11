@@ -528,6 +528,7 @@ mod tests {
                 ConversationItem::SessionMeta(protocol::SessionMetaItem {
                     title: Some("title".into()),
                     manual: true,
+                    creation_source: None,
                 }),
                 ConversationItem::Route(protocol::RouteItem {
                     provider: "provider".into(),

@@ -107,6 +107,33 @@ pub fn latest_session_path(dir: &Path) -> io::Result<Option<PathBuf>> {
         .find(|path| crate::session_preview::first_user_preview(path).is_some()))
 }
 
+/// Returns the newest interactive or legacy root session path in `dir` that passes
+/// strict resume inspection for bare `--resume`, skipping `headless` and `NoValidUserTurn` logs.
+///
+/// Unreadable interactive/legacy candidates fail closed with an explicit `--resume <id>` error,
+/// while logs deleted concurrently during enumeration are ignored.
+pub fn latest_interactive_session_path(dir: &Path) -> crate::ChatResult<Option<PathBuf>> {
+    for path in list_session_paths(dir)? {
+        match crate::inspect_resume_candidate(&path, true) {
+            None | Some(crate::ResumeEligibility::NoValidUserTurn) => continue,
+            Some(crate::ResumeEligibility::Resumable(_)) => return Ok(Some(path)),
+            Some(crate::ResumeEligibility::Unreadable(crate::ChatError::Io(err)))
+                if err.kind() == io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Some(crate::ResumeEligibility::Unreadable(err)) => {
+                let id =
+                    crate::session_file_id(&path).unwrap_or_else(|| path.display().to_string());
+                return Err(crate::ChatError::PersistenceFailed(format!(
+                    "latest interactive session `{id}` is unreadable ({err}); pass `--resume <id>` to select a specific session"
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Human relative time for session picker rows.
 pub fn format_time_ago(modified: SystemTime, now: SystemTime) -> String {
     let Ok(elapsed) = now.duration_since(modified) else {
@@ -206,6 +233,60 @@ fn select_latest(entries: impl IntoIterator<Item = (PathBuf, SystemTime)>) -> Op
 mod tests {
     use std::collections::VecDeque;
     use std::path::PathBuf;
+
+    #[test]
+    fn latest_interactive_session_path_excludes_headless_and_reports_unreadable_interactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let (_, inter) = super::create_session_file(dir.path()).unwrap();
+        let (_, head) = super::create_session_file(dir.path()).unwrap();
+        let inter_lines = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&protocol::ConversationItem::system("sys")).unwrap(),
+            serde_json::to_string(&protocol::ConversationItem::SessionMeta(
+                protocol::SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: Some(protocol::SessionCreationSource::Interactive),
+                }
+            ))
+            .unwrap(),
+            serde_json::to_string(&protocol::ConversationItem::user("interactive")).unwrap(),
+        );
+        let head_lines = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&protocol::ConversationItem::system("sys")).unwrap(),
+            serde_json::to_string(&protocol::ConversationItem::SessionMeta(
+                protocol::SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: Some(protocol::SessionCreationSource::Headless),
+                }
+            ))
+            .unwrap(),
+            serde_json::to_string(&protocol::ConversationItem::user("headless")).unwrap(),
+        );
+        std::fs::write(&inter, inter_lines).unwrap();
+        std::fs::write(&head, head_lines).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&inter)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&head)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(10))
+            .unwrap();
+
+        assert_eq!(
+            super::latest_interactive_session_path(dir.path()).unwrap(),
+            Some(inter)
+        );
+    }
     use std::time::{Duration, UNIX_EPOCH};
 
     use uuid::Uuid;

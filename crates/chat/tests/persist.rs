@@ -526,6 +526,7 @@ async fn fill_missing_tool_results_skips_session_meta_between_assistant_and_resu
     let meta = serde_json::to_string(&ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("Busy rename".into()),
         manual: true,
+        creation_source: None,
     }))
     .unwrap();
     let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();

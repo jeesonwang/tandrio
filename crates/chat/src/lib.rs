@@ -73,14 +73,16 @@ pub use projection::{
 };
 pub use protocol::UsageCompleteness;
 pub use session_id::{
-    create_session, create_session_file, cwd_hash, format_time_ago, latest_session_path,
-    list_session_paths, sessions_dir, workspace_hash, SessionStorageLayout,
+    create_session, create_session_file, cwd_hash, format_time_ago,
+    latest_interactive_session_path, latest_session_path, list_session_paths, sessions_dir,
+    workspace_hash, SessionStorageLayout,
 };
 pub use session_preview::{
-    conversation_has_user_turn, conversation_is_unused, first_user_preview, inspect_resume_log,
-    session_file_id, session_picker_meta, session_picker_title, transcript_preview_from_tail,
-    ResumeEligibility, SessionPickerMeta, TranscriptPreviewLine, TranscriptSpeaker,
-    SESSION_PREVIEW_TITLE_CHARS, TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
+    conversation_has_user_turn, conversation_is_unused, first_user_preview,
+    inspect_resume_candidate, inspect_resume_log, session_file_id, session_picker_meta,
+    session_picker_title, transcript_preview_from_tail, ResumeEligibility, SessionPickerMeta,
+    TranscriptPreviewLine, TranscriptSpeaker, SESSION_PREVIEW_TITLE_CHARS,
+    TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
 };
 pub use usage::{
     attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,

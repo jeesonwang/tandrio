@@ -1065,6 +1065,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                             protocol::SessionMetaItem {
                                                 title: Some(truncated),
                                                 manual: true,
+                                                creation_source: None,
                                             },
                                         ))
                                         .await

@@ -3686,6 +3686,7 @@ mod tests {
             serde_json::to_string(&ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("Busy rename".into()),
                 manual: true,
+                creation_source: None,
             }))
             .unwrap();
         let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();

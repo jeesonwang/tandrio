@@ -515,6 +515,7 @@ async fn subagent_notice_survives_commit_rules() {
     chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
         title: Some("kept-title".into()),
         manual: true,
+        creation_source: None,
     }))
     .await
     .unwrap();
@@ -1491,6 +1492,7 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
     let meta = ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("child title".into()),
         manual: true,
+        creation_source: None,
     });
     let fork_boundary = ConversationItem::system_reminder(
         "<fork_context source=\"/root\">parent handoff</fork_context>",
@@ -1893,6 +1895,7 @@ fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_conti
     let meta = ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("worker session".into()),
         manual: false,
+        creation_source: None,
     });
     let fork_boundary = ConversationItem::system_reminder(
         "<fork_context agent_path=\"/root/worker\" session_id=\"sess-child\" role=\"worker\">\n\
@@ -2051,6 +2054,7 @@ fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
     let meta = ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("grandchild".into()),
         manual: false,
+        creation_source: None,
     });
     let gc_fork_boundary = ConversationItem::system_reminder(
         "<fork_context agent_path=\"/root/build/gc\" session_id=\"grandchild-1\" role=\"worker\">\n\
@@ -2156,6 +2160,7 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
     let meta = ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("child".into()),
         manual: false,
+        creation_source: None,
     });
     let fork_boundary = ConversationItem::system_reminder(
         "<fork_context agent_path=\"/root/worker\" session_id=\"sess-child\" role=\"worker\">\n\
@@ -2499,6 +2504,7 @@ fn mixed_user_then_agent_message_multi_compaction_preserves_all_turns() {
     let meta = ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("mixed session".into()),
         manual: false,
+        creation_source: None,
     });
     let mut u1 = ConversationItem::user("user turn 1");
     if let ConversationItem::User(u) = &mut u1 {
@@ -2599,6 +2605,7 @@ fn merge_rewind_history_mixed_compact_then_new_user_preserves_intermediate_agent
     let meta = ConversationItem::SessionMeta(SessionMetaItem {
         title: Some("mixed".into()),
         manual: false,
+        creation_source: None,
     });
     let mut u1 = ConversationItem::user("user 1");
     if let ConversationItem::User(u) = &mut u1 {

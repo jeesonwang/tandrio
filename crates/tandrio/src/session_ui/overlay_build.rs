@@ -1216,6 +1216,7 @@ pub(crate) async fn handle_rename_command(
             SessionMetaItem {
                 title: None,
                 manual: false,
+                creation_source: None,
             },
             "title reset",
             view,
@@ -1250,6 +1251,7 @@ pub(crate) async fn handle_rename_command(
         SessionMetaItem {
             title: Some(title),
             manual: true,
+            creation_source: None,
         },
         "renamed",
         view,
@@ -1363,31 +1365,68 @@ pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindRepo
     }
 }
 
-pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerEntry>, String> {
+pub(crate) struct ResumePickerScan {
+    pub(crate) entries: Vec<SessionPickerEntry>,
+    pub(crate) unreadable: usize,
+}
+
+pub(crate) fn scan_resume_picker_entries(current: &Path) -> Result<ResumePickerScan, String> {
     let dir = current
         .parent()
         .ok_or_else(|| "no session directory".to_string())?;
     let paths = chat::list_session_paths(dir).map_err(|err| err.to_string())?;
     let now = std::time::SystemTime::now();
-    Ok(paths
-        .into_iter()
-        .filter(|path| path != current)
-        .filter_map(|path| {
-            let meta = chat::session_picker_meta(&path)?;
-            let modified = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .unwrap_or(now);
-            Some(SessionPickerEntry {
-                id: chat::session_file_id(&path),
-                created_at: meta.created_at,
-                git_branch: meta.git_branch,
-                path,
-                title: meta.title,
-                detail: chat::format_time_ago(modified, now),
-                modified,
-            })
-        })
-        .collect())
+    let mut entries = Vec::new();
+    let mut unreadable = 0usize;
+    for path in paths.into_iter().filter(|path| path != current) {
+        match chat::inspect_resume_log(&path) {
+            chat::ResumeEligibility::Resumable(meta) => {
+                let modified = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(now);
+                entries.push(SessionPickerEntry {
+                    id: chat::session_file_id(&path),
+                    created_at: meta.created_at,
+                    git_branch: meta.git_branch,
+                    creation_source: meta.creation_source,
+                    path,
+                    title: meta.title,
+                    detail: chat::format_time_ago(modified, now),
+                    modified,
+                });
+            }
+            chat::ResumeEligibility::NoValidUserTurn => {}
+            chat::ResumeEligibility::Unreadable(chat::ChatError::Io(err))
+                if err.kind() == std::io::ErrorKind::NotFound => {}
+            chat::ResumeEligibility::Unreadable(_) => {
+                unreadable += 1;
+            }
+        }
+    }
+    Ok(ResumePickerScan {
+        entries,
+        unreadable,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerEntry>, String> {
+    scan_resume_picker_entries(current).map(|scan| scan.entries)
+}
+
+pub(crate) fn report_unreadable_picker_sessions(view: &mut dyn SessionView, unreadable: usize) {
+    if unreadable == 0 {
+        return;
+    }
+    let noun = if unreadable == 1 {
+        "session"
+    } else {
+        "sessions"
+    };
+    session_operation_error(
+        view,
+        &format!("Skipped {unreadable} unreadable {noun} from session history."),
+    );
 }
 
 pub(crate) async fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
@@ -1395,13 +1434,16 @@ pub(crate) async fn open_session_picker(view: &mut dyn SessionView, current: &Pa
         Some(dir) => chat::recover_history_deletions(dir).await,
         None => Ok(()),
     };
-    match resume_picker_entries(current) {
-        Ok(entries) => {
-            let is_empty = entries.is_empty();
-            let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Resume { entries }));
+    match scan_resume_picker_entries(current) {
+        Ok(scan) => {
+            let is_empty = scan.entries.is_empty();
+            let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+                entries: scan.entries,
+            }));
             if is_empty && ack == OverlayAck::Unhosted {
                 view.system("no previous session to resume", SystemKind::Info);
             }
+            report_unreadable_picker_sessions(view, scan.unreadable);
             if let Err(err) = recovery {
                 session_operation_error(
                     view,

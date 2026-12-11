@@ -20,6 +20,7 @@ pub struct SessionPickerEntry {
     pub id: Option<String>,
     pub created_at: Option<SystemTime>,
     pub git_branch: Option<String>,
+    pub creation_source: Option<protocol::SessionCreationSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

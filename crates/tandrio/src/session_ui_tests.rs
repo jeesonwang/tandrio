@@ -1529,6 +1529,7 @@ async fn rename_title_appends_session_meta_and_reports_plain_text() {
         Some(SessionMetaItem {
             title: Some("Fix picker wrap".into()),
             manual: true,
+            creation_source: None,
         })
     );
 
@@ -1565,6 +1566,7 @@ async fn rename_reset_appends_null_title() {
         Some(SessionMetaItem {
             title: None,
             manual: false,
+            creation_source: None,
         })
     );
 
@@ -1688,6 +1690,7 @@ async fn rename_is_allowed_while_busy() {
         Some(SessionMetaItem {
             title: Some("Fix picker wrap".into()),
             manual: true,
+            creation_source: None,
         })
     );
     assert!(
@@ -16757,4 +16760,714 @@ async fn subagent_review_copy_ignores_host_error_without_assistant_reply() {
         .await;
     assert!(!view.overlay_open(OverlayKind::Copy));
     assert!(view.toast.is_some());
+}
+
+mod resume_live_source_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    fn set_mtime(path: &std::path::Path, time: SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    fn write_picker_session(
+        path: &std::path::Path,
+        namespace: &str,
+        creation_source: Option<protocol::SessionCreationSource>,
+        users: &[protocol::UserItem],
+        metas: &[SessionMetaItem],
+        append_corrupt: Option<&[u8]>,
+    ) {
+        let header = format!(r#"{{"schema_version":{}}}"#, chat::JSONL_SCHEMA_VERSION);
+        let watermark = serde_json::json!({
+            "type": "identity_watermark",
+            "version": 1,
+            "namespace": namespace,
+            "history_epoch": 0,
+            "next_sequence": 1,
+        });
+        let sys = ConversationItem::system("sys");
+        let mut file = std::fs::File::create(path).unwrap();
+        writeln!(file, "{header}").unwrap();
+        writeln!(file, "{}", serde_json::to_string(&watermark).unwrap()).unwrap();
+        writeln!(file, "{}", serde_json::to_string(&sys).unwrap()).unwrap();
+        if let Some(source) = creation_source {
+            let meta = ConversationItem::SessionMeta(SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(source),
+            });
+            writeln!(file, "{}", serde_json::to_string(&meta).unwrap()).unwrap();
+        }
+        for user in users {
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&ConversationItem::User(user.clone())).unwrap()
+            )
+            .unwrap();
+        }
+        for meta in metas {
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&ConversationItem::SessionMeta(meta.clone())).unwrap()
+            )
+            .unwrap();
+        }
+        if let Some(bad) = append_corrupt {
+            file.write_all(bad).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.sync_all().unwrap();
+    }
+
+    fn plain_user(text: &str) -> protocol::UserItem {
+        let ConversationItem::User(user) = ConversationItem::user(text) else {
+            unreachable!();
+        };
+        user
+    }
+
+    fn image_only_user() -> protocol::UserItem {
+        let ConversationItem::User(mut user) = ConversationItem::user("") else {
+            unreachable!();
+        };
+        user.images.push(ImageRef::path("screenshot.png"));
+        user
+    }
+
+    #[test]
+    fn resume_picker_entries_live_filters_long_image_sources_and_tiebreak() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir
+            .path()
+            .join("99999999-0000-7000-8000-000000000001.jsonl");
+        write_picker_session(
+            &current,
+            "00000000000000000000000000000000",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("current session")],
+            &[],
+            None,
+        );
+
+        let long_path = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000010.jsonl");
+        let long_prompt = "long-picker-prompt-".repeat(4 * 1024);
+        assert!(long_prompt.len() > 64 * 1024);
+        write_picker_session(
+            &long_path,
+            "11111111111111111111111111111111",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user(&long_prompt)],
+            &[],
+            None,
+        );
+
+        let img_path = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000020.jsonl");
+        write_picker_session(
+            &img_path,
+            "22222222222222222222222222222222",
+            None,
+            &[image_only_user()],
+            &[],
+            None,
+        );
+
+        let empty_path = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000030.jsonl");
+        write_picker_session(
+            &empty_path,
+            "33333333333333333333333333333333",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[],
+            &[],
+            None,
+        );
+
+        let headless_path = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000040.jsonl");
+        write_picker_session(
+            &headless_path,
+            "44444444444444444444444444444444",
+            Some(protocol::SessionCreationSource::Headless),
+            &[plain_user("headless session")],
+            &[],
+            None,
+        );
+
+        let unreadable_path = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000050.jsonl");
+        write_picker_session(
+            &unreadable_path,
+            "55555555555555555555555555555555",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("bad v4")],
+            &[],
+            Some(
+                br#"{"type":"tool_result","tool_call_id":"c1","content":"ok","acp_identity":123}"#,
+            ),
+        );
+
+        let tie_a = dir
+            .path()
+            .join("17000000-0000-7000-8000-00000000006a.jsonl");
+        let tie_b = dir
+            .path()
+            .join("17000000-0000-7000-8000-00000000006b.jsonl");
+        write_picker_session(
+            &tie_a,
+            "66666666666666666666666666666666",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("tie a")],
+            &[],
+            None,
+        );
+        write_picker_session(
+            &tie_b,
+            "77777777777777777777777777777777",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("tie b")],
+            &[],
+            None,
+        );
+
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_mtime(&long_path, base);
+        set_mtime(&img_path, base + Duration::from_secs(10));
+        set_mtime(&empty_path, base + Duration::from_secs(20));
+        set_mtime(&headless_path, base + Duration::from_secs(30));
+        set_mtime(&unreadable_path, base + Duration::from_secs(40));
+        set_mtime(&tie_a, base + Duration::from_secs(50));
+        set_mtime(&tie_b, base + Duration::from_secs(50));
+        set_mtime(&current, base + Duration::from_secs(60));
+
+        let entries = resume_picker_entries(&current).unwrap();
+        let ordered: Vec<_> = entries
+            .iter()
+            .map(|e| (&e.path, e.title.as_str(), e.creation_source))
+            .collect();
+        assert_eq!(ordered.len(), 5, "entries={entries:?}");
+        assert_eq!(ordered[0].0, &tie_b);
+        assert_eq!(ordered[0].1, "tie b");
+        assert_eq!(
+            ordered[0].2,
+            Some(protocol::SessionCreationSource::Interactive)
+        );
+
+        assert_eq!(ordered[1].0, &tie_a);
+        assert_eq!(ordered[1].1, "tie a");
+
+        assert_eq!(ordered[2].0, &headless_path);
+        assert_eq!(ordered[2].1, "headless session");
+        assert_eq!(
+            ordered[2].2,
+            Some(protocol::SessionCreationSource::Headless)
+        );
+
+        assert_eq!(ordered[3].0, &img_path);
+        assert_eq!(ordered[3].1, "Untitled session");
+        assert_eq!(ordered[3].2, None);
+
+        assert_eq!(ordered[4].0, &long_path);
+        assert!(ordered[4].1.starts_with("long-picker-prompt-"));
+        assert_eq!(
+            ordered[4].2,
+            Some(protocol::SessionCreationSource::Interactive)
+        );
+    }
+
+    #[tokio::test]
+    async fn picker_reports_partial_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000099.jsonl");
+        write_picker_session(
+            &current,
+            "88888888888888888888888888888888",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("current")],
+            &[],
+            None,
+        );
+        let older_valid = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000001.jsonl");
+        write_picker_session(
+            &older_valid,
+            "99999999999999999999999999999999",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("valid older session")],
+            &[],
+            None,
+        );
+        let newest_corrupt = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000002.jsonl");
+        write_picker_session(
+            &newest_corrupt,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("corrupt newer")],
+            &[],
+            Some(br#"{"type":"user","content":"torn"#),
+        );
+
+        let mut view = RecordingView::new();
+        open_session_picker(&mut view, &current).await;
+        let pickers = view.session_pickers.lock().unwrap();
+        let entries = pickers.last().unwrap().as_ref().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, older_valid);
+
+        let systems = view.systems.lock().unwrap();
+        assert!(
+            systems
+                .iter()
+                .any(|line| line.contains("1") && line.contains("unreadable")),
+            "expected partial history warning in systems: {systems:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reopening_resume_picker_reads_current_session_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000099.jsonl");
+        let target = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000010.jsonl");
+        write_picker_session(
+            &current,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("current")],
+            &[],
+            None,
+        );
+        write_picker_session(
+            &target,
+            "cccccccccccccccccccccccccccccccc",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("initial prompt")],
+            &[],
+            None,
+        );
+        let manifest_path = dir.path().join(".manifest.json");
+        let manifest_bytes = br#"{"version":1,"sessions":[]}"#;
+        std::fs::write(&manifest_path, manifest_bytes).unwrap();
+
+        let first = resume_picker_entries(&current).unwrap();
+        assert_eq!(first[0].title, "initial prompt");
+
+        // Rewrite / compact the same filename with a second prompt and manual rename.
+        write_picker_session(
+            &target,
+            "cccccccccccccccccccccccccccccccc",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("rewritten second prompt")],
+            &[SessionMetaItem {
+                title: Some("Manual title".into()),
+                manual: true,
+                creation_source: None,
+            }],
+            None,
+        );
+
+        let mut view = RecordingView::new();
+        open_session_picker(&mut view, &current).await;
+        let pickers = view.session_pickers.lock().unwrap();
+        let second = pickers.last().unwrap().as_ref().unwrap();
+        assert_eq!(second[0].path, target);
+        assert_eq!(second[0].title, "Manual title");
+        assert_eq!(
+            second[0].creation_source,
+            Some(protocol::SessionCreationSource::Interactive)
+        );
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interactive_fork_sets_its_own_creation_source() {
+        let cwd_dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+        let storage_dir = tempfile::tempdir().unwrap();
+        let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+
+        // Case A: Headless session with compacted rewind archive + manual title, resumed in TUI and forked.
+        let headless_summary =
+            format!("<summary>\ncompact summary {}\n</summary>", "x".repeat(520));
+        let (headless_sampler, _) = scripted_handle(vec![
+            completed_text("answer one"),
+            completed_text("answer two"),
+            completed_text(&headless_summary),
+        ]);
+        let headless_wiring = test_wiring()
+            .with_storage(chat::SessionStorageLayout {
+                root: storage_root.clone(),
+            })
+            .with_interaction_mode(agent::InteractionMode::Headless)
+            .with_session_creation_source(protocol::SessionCreationSource::Headless)
+            .with_sampler_override(headless_sampler);
+        let headless = AgentHost::new_session_with_max_turns(
+            cwd.clone(),
+            test_sampler_config(),
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            None,
+            headless_wiring,
+        )
+        .await
+        .unwrap();
+        let source_path = headless.session_path();
+        assert!(matches!(
+            prompt_and_wait_fork_helper(&headless, "p1", "turn 1").await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert!(matches!(
+            prompt_and_wait_fork_helper(&headless, "p2", "turn 2").await,
+            TurnOutcome::Completed { .. }
+        ));
+        headless
+            .push_item(ConversationItem::SessionMeta(SessionMetaItem {
+                title: Some("Headless Manual Title".into()),
+                manual: true,
+                creation_source: None,
+            }))
+            .await
+            .unwrap();
+        let (compact_tx, compact_rx) = oneshot::channel();
+        headless.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: compact_tx,
+        });
+        assert!(timeout(Duration::from_secs(5), compact_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap());
+        headless.shutdown().await.unwrap();
+        headless.shutdown_history().await.unwrap();
+        drop(headless);
+
+        let fork_summary = format!(
+            "<summary>\nfork compact summary {}\n</summary>",
+            "y".repeat(520)
+        );
+        let (resume_sampler, _) = scripted_handle(vec![]);
+        let resume_wiring = test_wiring()
+            .with_storage(chat::SessionStorageLayout {
+                root: storage_root.clone(),
+            })
+            .with_session_creation_source(protocol::SessionCreationSource::Interactive)
+            .with_sampler_override(resume_sampler);
+        let (tui_sampler, _) = scripted_handle(vec![
+            completed_text("fork answer three"),
+            completed_text(&fork_summary),
+        ]);
+        let mut factory_wiring = test_wiring()
+            .with_storage(chat::SessionStorageLayout {
+                root: storage_root.clone(),
+            })
+            .with_session_creation_source(protocol::SessionCreationSource::Interactive)
+            .with_sampler_override(tui_sampler);
+        let sampler = test_sampler_config();
+        let route_memory = crate::session_ui::RouteMemory::install(&mut factory_wiring, &sampler);
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+        let factory = crate::session_ui::host_session_factory(
+            cwd.clone(),
+            route_memory,
+            permission.clone(),
+            None,
+            factory_wiring,
+            live,
+            Vec::new(),
+        );
+        let resumed_handle = AgentHost::new_session_with_max_turns(
+            cwd.clone(),
+            sampler.clone(),
+            Arc::new(AtomicPermission::allow_all()),
+            Some(source_path.clone()),
+            None,
+            resume_wiring.clone(),
+        )
+        .await
+        .unwrap();
+        let events = resumed_handle.subscribe().unwrap();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let mut view = RecordingView::new();
+        let bound_changes = view.bound_changes.clone();
+        let turn_ended = view.turn_ended.clone();
+        let systems = view.systems.clone();
+        let ui = tokio::spawn(async move {
+            run_session_loop_with_factory(
+                resumed_handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                sampler,
+                resume_wiring,
+                factory,
+                &mut view,
+            )
+            .await
+        });
+
+        let before_fork_source_bytes = std::fs::read(&source_path).unwrap();
+        input_tx.send(InputEvent::Line("/fork".into())).unwrap();
+        wait_fork_cond(
+            || bound_changes.lock().unwrap().len() >= 2,
+            "interactive fork completes",
+        )
+        .await;
+        let fork_id = bound_changes.lock().unwrap().last().unwrap().clone();
+        let fork_path = source_path
+            .parent()
+            .unwrap()
+            .join(format!("{fork_id}.jsonl"));
+        assert_ne!(fork_path, source_path);
+
+        // Forking leaves source log completely untouched and preserves its Headless source.
+        assert_eq!(
+            std::fs::read(&source_path).unwrap(),
+            before_fork_source_bytes
+        );
+        let source_meta_sources: Vec<_> = std::fs::read_to_string(&source_path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<ConversationItem>(line).ok())
+            .filter_map(|item| match item {
+                ConversationItem::SessionMeta(meta) => meta.creation_source,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            source_meta_sources,
+            vec![protocol::SessionCreationSource::Headless]
+        );
+        match chat::inspect_resume_log(&fork_path) {
+            chat::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive),
+                    "forked session must stamp Interactive immediately"
+                );
+                assert_eq!(meta.title, "Headless Manual Title");
+            }
+            other => panic!("expected forked log to be Resumable, got {other:?}"),
+        }
+
+        let sessions_dir = source_path.parent().unwrap();
+        assert_eq!(
+            chat::latest_interactive_session_path(sessions_dir)
+                .unwrap()
+                .as_ref(),
+            Some(&fork_path)
+        );
+        let picker_entries = resume_picker_entries(&source_path).unwrap();
+        assert!(picker_entries.iter().any(|e| {
+            e.path == fork_path
+                && e.creation_source == Some(protocol::SessionCreationSource::Interactive)
+                && e.title == "Headless Manual Title"
+        }));
+
+        // Exercise rename, compact, and rewind on the forked session.
+        input_tx
+            .send(InputEvent::Line("/rename Fork Renamed".into()))
+            .unwrap();
+        wait_fork_cond(
+            || systems.lock().unwrap().iter().any(|s| s == "renamed"),
+            "fork rename finishes",
+        )
+        .await;
+        input_tx
+            .send(InputEvent::Line("turn three".into()))
+            .unwrap();
+        wait_fork_cond(
+            || turn_ended.load(Ordering::SeqCst) >= 1,
+            "fork turn finishes",
+        )
+        .await;
+        input_tx.send(InputEvent::Line("/compact".into())).unwrap();
+        wait_fork_cond(
+            || {
+                std::fs::read_to_string(&fork_path)
+                    .map(|text| text.contains("fork compact summary"))
+                    .unwrap_or(false)
+            },
+            "fork compact finishes",
+        )
+        .await;
+        // Let event_loop drain compact_rx before sending RewindConfirm.
+        sleep(Duration::from_millis(100)).await;
+        input_tx
+            .send(InputEvent::RewindConfirm { target: 2 })
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if systems.lock().unwrap().iter().any(|s| s == "rewound") {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for fork rewind; systems={:?}",
+                    systems.lock().unwrap()
+                );
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        match chat::inspect_resume_log(&fork_path) {
+            chat::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive),
+                    "forked session must retain Interactive after rename, compact, and rewind"
+                );
+                assert_eq!(meta.title, "Fork Renamed");
+            }
+            other => panic!("expected Resumable after rename/compact/rewind, got {other:?}"),
+        }
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(10), ui).await.unwrap().unwrap(),
+            0
+        );
+        let reopened_fork = ChatStateHandle::load(fork_path.clone(), "sys".into())
+            .await
+            .expect("forked v4 history must reload and validate cleanly");
+        reopened_fork.shutdown_history().await.unwrap();
+
+        // Case B: Forking from a legacy session missing creation_source stamps Interactive on the fork.
+        let (_, legacy_path) = chat::create_session_file(sessions_dir).unwrap();
+        write_picker_session(
+            &legacy_path,
+            "dddddddddddddddddddddddddddddddd",
+            None,
+            &[plain_user("legacy source prompt")],
+            &[],
+            None,
+        );
+        let (legacy_sampler, _) = scripted_handle(vec![]);
+        let mut legacy_wiring = test_wiring()
+            .with_storage(chat::SessionStorageLayout { root: storage_root })
+            .with_session_creation_source(protocol::SessionCreationSource::Interactive)
+            .with_sampler_override(legacy_sampler);
+        let sampler2 = test_sampler_config();
+        let route_memory2 = crate::session_ui::RouteMemory::install(&mut legacy_wiring, &sampler2);
+        let (perm2, asks2) = InteractivePermission::pair();
+        let live2 = Arc::new(AtomicU8::new(sampler2.auto_compact_threshold_percent));
+        let factory2 = crate::session_ui::host_session_factory(
+            cwd.clone(),
+            route_memory2,
+            perm2.clone(),
+            None,
+            legacy_wiring.clone(),
+            live2,
+            Vec::new(),
+        );
+        let legacy_handle = AgentHost::new_session_with_max_turns(
+            cwd,
+            sampler2.clone(),
+            Arc::new(AtomicPermission::allow_all()),
+            Some(legacy_path.clone()),
+            None,
+            legacy_wiring.clone(),
+        )
+        .await
+        .unwrap();
+        let before_fork_legacy_bytes = std::fs::read(&legacy_path).unwrap();
+        let events2 = legacy_handle.subscribe().unwrap();
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let mut view2 = RecordingView::new();
+        let bound2 = view2.bound_changes.clone();
+        let ui2 = tokio::spawn(async move {
+            run_session_loop_with_factory(
+                legacy_handle,
+                events2,
+                perm2,
+                asks2,
+                rx2,
+                None,
+                None,
+                sampler2,
+                legacy_wiring,
+                factory2,
+                &mut view2,
+            )
+            .await
+        });
+
+        tx2.send(InputEvent::Line("/fork".into())).unwrap();
+        wait_fork_cond(
+            || bound2.lock().unwrap().len() >= 2,
+            "legacy fork completes",
+        )
+        .await;
+        let legacy_fork_id = bound2.lock().unwrap().last().unwrap().clone();
+        let legacy_fork = sessions_dir.join(format!("{legacy_fork_id}.jsonl"));
+        assert_eq!(
+            std::fs::read(&legacy_path).unwrap(),
+            before_fork_legacy_bytes
+        );
+        match chat::inspect_resume_log(&legacy_path) {
+            chat::ResumeEligibility::Resumable(meta) => assert_eq!(meta.creation_source, None),
+            other => panic!("expected legacy source untouched, got {other:?}"),
+        }
+        match chat::inspect_resume_log(&legacy_fork) {
+            chat::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive)
+                );
+                assert_eq!(meta.title, "legacy source prompt");
+            }
+            other => panic!("expected legacy fork Resumable, got {other:?}"),
+        }
+        tx2.send(InputEvent::Line("/exit".into())).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(10), ui2)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    async fn prompt_and_wait_fork_helper(
+        handle: &SessionHandle,
+        prompt_id: &str,
+        text: &str,
+    ) -> TurnOutcome {
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
+            prompt_id: prompt_id.into(),
+            text: text.into(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx,
+            image_spans: Vec::new(),
+        });
+        timeout(Duration::from_secs(8), rx).await.unwrap().unwrap()
+    }
 }

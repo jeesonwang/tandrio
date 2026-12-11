@@ -858,7 +858,13 @@ async fn execute_fork_replace(
         src_cwd,
         layout,
         factory,
-        |transactions, target| fork_handle.fork_history_detailed(transactions, target),
+        |transactions, target| {
+            fork_handle.fork_history_detailed_with_source(
+                transactions,
+                target,
+                Some(protocol::SessionCreationSource::Interactive),
+            )
+        },
     )
     .await
 }

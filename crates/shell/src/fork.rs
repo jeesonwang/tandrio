@@ -47,6 +47,16 @@ impl ForkHandle {
         transactions: chat::SessionTransactions,
         target: chat::SessionDescriptor,
     ) -> Result<chat::ForkedSession, ForkHistoryError> {
+        self.fork_history_detailed_with_source(transactions, target, None)
+            .await
+    }
+
+    pub async fn fork_history_detailed_with_source(
+        self,
+        transactions: chat::SessionTransactions,
+        target: chat::SessionDescriptor,
+        creation_source: Option<protocol::SessionCreationSource>,
+    ) -> Result<chat::ForkedSession, ForkHistoryError> {
         let budget = transactions.content_budget();
         let children = match &self.children {
             Some(children) => {
@@ -76,7 +86,7 @@ impl ForkHandle {
                 confirmed_unpublished: true,
             })?;
         self.chat
-            .fork_with_children(transactions, target, children)
+            .fork_with_children_with_source(transactions, target, children, creation_source)
             .await
             .map_err(|e| ForkHistoryError {
                 published: e.is_fork_published(),

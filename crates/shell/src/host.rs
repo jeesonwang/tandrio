@@ -88,6 +88,7 @@ pub struct PromptStartupWiring {
     pub prompt_base: SystemPromptBase,
     pub include_agents_md: bool,
     pub restore_persisted_permission_mode: bool,
+    pub session_creation_source: Option<protocol::SessionCreationSource>,
 }
 
 impl Default for PromptStartupWiring {
@@ -98,6 +99,7 @@ impl Default for PromptStartupWiring {
             prompt_base: SystemPromptBase::Builtin,
             include_agents_md: true,
             restore_persisted_permission_mode: true,
+            session_creation_source: None,
         }
     }
 }
@@ -327,6 +329,11 @@ impl SessionWiring {
 
     pub fn with_interaction_mode(mut self, mode: agent::InteractionMode) -> Self {
         self.prompt.interaction_mode = mode;
+        self
+    }
+
+    pub fn with_session_creation_source(mut self, source: protocol::SessionCreationSource) -> Self {
+        self.prompt.session_creation_source = Some(source);
         self
     }
 
@@ -2249,11 +2256,12 @@ impl AgentHost {
                     chat::ensure_private_session_dir(&dir)?;
                     chat::create_session_file(&dir)?.1
                 };
-                ChatStateHandle::spawn_with_environment_budget(
+                ChatStateHandle::spawn_with_environment_budget_and_source(
                     path,
                     built.bundle.system_prompt.clone(),
                     Some(built.bundle.environment_context.clone()),
                     wiring.runtime.delivery_policy.budget().cloned(),
+                    wiring.prompt.session_creation_source,
                 )
                 .await?
             }

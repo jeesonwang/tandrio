@@ -10,8 +10,9 @@ use shell::SessionCommand;
 
 use super::commands::apply_setting_cycle;
 use super::overlay_build::{
-    ephemeral_info, handle_subagent_copy_command, resume_picker_entries, session_operation_error,
-    start_mcp_reconnect, start_skills_reload, toggle_skill_enabled, SkillToggleContext,
+    ephemeral_info, handle_subagent_copy_command, report_unreadable_picker_sessions,
+    scan_resume_picker_entries, session_operation_error, start_mcp_reconnect, start_skills_reload,
+    toggle_skill_enabled, SkillToggleContext,
 };
 use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime, SubagentCancelResult, SubagentSubmitResult};
@@ -404,12 +405,13 @@ impl SessionRuntime {
                             "session already deleted"
                         };
                         ephemeral_info(view, notice, ToastKind::Info);
-                        match resume_picker_entries(&current) {
-                            Ok(entries) => {
+                        match scan_resume_picker_entries(&current) {
+                            Ok(scan) => {
                                 let _ =
                                     view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-                                        entries,
+                                        entries: scan.entries,
                                     }));
+                                report_unreadable_picker_sessions(view, scan.unreadable);
                             }
                             Err(err) => session_operation_error(
                                 view,

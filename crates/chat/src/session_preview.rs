@@ -34,6 +34,7 @@ pub struct SessionPickerMeta {
     pub title: String,
     pub created_at: Option<SystemTime>,
     pub git_branch: Option<String>,
+    pub creation_source: Option<protocol::SessionCreationSource>,
 }
 
 /// Strict resume eligibility derived from the formal transcript reader and V4 validator.
@@ -53,6 +54,30 @@ pub fn inspect_resume_log(path: &Path) -> ResumeEligibility {
     }
 }
 
+/// Inspects a session log as a CLI or UI resume candidate.
+///
+/// Returns `None` when `exclude_headless` is `true` and a valid preceding
+/// `headless` creation source record is encountered before any unreadable data.
+pub fn inspect_resume_candidate(path: &Path, exclude_headless: bool) -> Option<ResumeEligibility> {
+    if !exclude_headless {
+        return Some(inspect_resume_log(path));
+    }
+    let mut sink = ResumeInspectSink {
+        exclude_headless: true,
+        ..ResumeInspectSink::default()
+    };
+    match visit_history_records(path, JSONL_SCHEMA_VERSION, &mut sink) {
+        Ok(()) => {
+            if sink.excluded_headless {
+                None
+            } else {
+                Some(sink.into_eligibility(path))
+            }
+        }
+        Err(error) => Some(ResumeEligibility::Unreadable(error)),
+    }
+}
+
 struct ResumeInspectSink {
     version: u32,
     has_watermark: bool,
@@ -62,6 +87,9 @@ struct ResumeInspectSink {
     has_valid_user_turn: bool,
     first_user_summary: Option<String>,
     last_meta_title: Option<Option<String>>,
+    creation_source: Option<protocol::SessionCreationSource>,
+    exclude_headless: bool,
+    excluded_headless: bool,
     identity_items: Vec<IdentityItemProjection>,
     tool_batches: Vec<Option<crate::ToolBatchRecord>>,
     tool_result_bindings: Vec<Option<crate::ToolResultBinding>>,
@@ -78,6 +106,9 @@ impl Default for ResumeInspectSink {
             has_valid_user_turn: false,
             first_user_summary: None,
             last_meta_title: None,
+            creation_source: None,
+            exclude_headless: false,
+            excluded_headless: false,
             identity_items: Vec::new(),
             tool_batches: Vec::new(),
             tool_result_bindings: Vec::new(),
@@ -107,7 +138,16 @@ impl ResumeInspectSink {
                 }
             }
             ConversationItem::SessionMeta(meta) => {
-                self.last_meta_title = Some(title_from_session_meta(meta));
+                if let Some(source) = meta.creation_source {
+                    self.creation_source = Some(source);
+                    if self.exclude_headless && source == protocol::SessionCreationSource::Headless
+                    {
+                        self.excluded_headless = true;
+                    }
+                }
+                if !meta.is_creation_source_only() {
+                    self.last_meta_title = Some(title_from_session_meta(meta));
+                }
             }
             _ => {}
         }
@@ -133,6 +173,7 @@ impl ResumeInspectSink {
             title,
             created_at,
             git_branch: self.git_branch,
+            creation_source: self.creation_source,
         })
     }
 }
@@ -167,6 +208,9 @@ impl HistoryRecordSink for ResumeInspectSink {
                     self.tool_result_bindings.push(tool_result_binding);
                 }
                 self.observe_item(&item);
+                if self.excluded_headless {
+                    return Ok(ControlFlow::Break(()));
+                }
             }
         }
         Ok(ControlFlow::Continue(()))
@@ -228,7 +272,9 @@ pub fn session_picker_title(path: &Path) -> Option<String> {
             first_user = user_turn_title(&item);
         }
         if let ConversationItem::SessionMeta(meta) = item {
-            last_meta_title = Some(title_from_session_meta(&meta));
+            if !meta.is_creation_source_only() {
+                last_meta_title = Some(title_from_session_meta(&meta));
+            }
         }
         true
     })?;
@@ -250,6 +296,7 @@ pub fn session_picker_meta(path: &Path) -> Option<SessionPickerMeta> {
     let mut last_meta_title: Option<Option<String>> = None;
     let mut created_at_raw: Option<Option<String>> = None;
     let mut git_branch: Option<String> = None;
+    let mut creation_source: Option<protocol::SessionCreationSource> = None;
     let mut saw_env = false;
     scan_conversation_items(path, None, |item| {
         if item.is_environment_context() {
@@ -270,7 +317,12 @@ pub fn session_picker_meta(path: &Path) -> Option<SessionPickerMeta> {
             first_user = user_turn_title(&item);
         }
         if let ConversationItem::SessionMeta(meta) = item {
-            last_meta_title = Some(title_from_session_meta(&meta));
+            if let Some(source) = meta.creation_source {
+                creation_source = Some(source);
+            }
+            if !meta.is_creation_source_only() {
+                last_meta_title = Some(title_from_session_meta(&meta));
+            }
         }
         true
     })?;
@@ -288,6 +340,7 @@ pub fn session_picker_meta(path: &Path) -> Option<SessionPickerMeta> {
         title,
         created_at,
         git_branch,
+        creation_source,
     })
 }
 
@@ -507,6 +560,40 @@ fn title_from_user(user: &UserItem) -> Option<String> {
 mod tests {
     use std::io::Write;
 
+    #[test]
+    fn creation_source_only_meta_does_not_overwrite_manual_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source_after_title.jsonl");
+        let lines = [
+            serde_json::to_string(&ConversationItem::system("sys")).unwrap(),
+            serde_json::to_string(&ConversationItem::user("first user turn")).unwrap(),
+            serde_json::to_string(&ConversationItem::SessionMeta(SessionMetaItem {
+                title: Some("Kept manual title".into()),
+                manual: true,
+                creation_source: None,
+            }))
+            .unwrap(),
+            serde_json::to_string(&ConversationItem::SessionMeta(SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(protocol::SessionCreationSource::Interactive),
+            }))
+            .unwrap(),
+        ];
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        match super::inspect_resume_log(&path) {
+            super::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(meta.title, "Kept manual title");
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive)
+                );
+            }
+            other => panic!("expected Resumable, got {other:?}"),
+        }
+    }
+
     use protocol::{ConversationItem, ImageRef, SessionMetaItem, UserItem};
 
     use super::{
@@ -695,6 +782,7 @@ mod tests {
         ConversationItem::SessionMeta(SessionMetaItem {
             title: title.map(str::to_string),
             manual,
+            creation_source: None,
         })
     }
 
