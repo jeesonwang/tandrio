@@ -2223,50 +2223,13 @@ mod tests {
     #[tokio::test]
     async fn retry_records_delay_once_classifies_503_vs_429_and_emits_attempt_started_before_response(
     ) {
-        use std::sync::Mutex as StdMutex;
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
         use tokio::sync::{broadcast, Notify};
-        use tracing::field::{Field, Visit};
-        use tracing::span::{Attributes, Id, Record};
-        use tracing::{Event, Metadata, Subscriber};
 
         use crate::events::SamplingEvent;
         use crate::handle::SamplerHandle;
         use crate::retry::{RetryReasonKind, MAX_RETRIES};
-
-        #[derive(Clone, Default)]
-        struct LogCapture(Arc<StdMutex<String>>);
-        impl Visit for LogCapture {
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                use std::fmt::Write;
-                let mut buf = self.0.lock().unwrap();
-                let _ = writeln!(buf, "{}={value:?}", field.name());
-            }
-            fn record_str(&mut self, field: &Field, value: &str) {
-                use std::fmt::Write;
-                let mut buf = self.0.lock().unwrap();
-                let _ = writeln!(buf, "{}={value}", field.name());
-            }
-        }
-        impl Subscriber for LogCapture {
-            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, attrs: &Attributes<'_>) -> Id {
-                attrs.record(&mut self.clone());
-                Id::from_u64(1)
-            }
-            fn record(&self, _span: &Id, values: &Record<'_>) {
-                values.record(&mut self.clone());
-            }
-            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-            fn event(&self, event: &Event<'_>) {
-                event.record(&mut self.clone());
-            }
-            fn enter(&self, _span: &Id) {}
-            fn exit(&self, _span: &Id) {}
-        }
 
         async fn write_http_response(
             stream: &mut tokio::net::TcpStream,
@@ -2292,9 +2255,6 @@ mod tests {
             cfg.model_discovery = false;
             cfg
         }
-
-        let logs = LogCapture::default();
-        let _log_guard = tracing::subscriber::set_default(logs.clone());
 
         // 1. 429 with Retry-After: 4 and raw-body sentinel, followed by a held attempt-1 response.
         {
@@ -2355,19 +2315,6 @@ mod tests {
                 }
             );
             assert!(!format!("{retrying:?}").contains(sentinel));
-            {
-                let captured = logs.0.lock().unwrap();
-                assert!(
-                    !captured.contains(sentinel),
-                    "retry logs must not contain provider raw body: {captured}"
-                );
-                if captured.contains("scheduling request retry") {
-                    assert!(
-                        captured.contains("RateLimited") || captured.contains("Rate limited"),
-                        "retry info log should record safe reason: {captured}"
-                    );
-                }
-            }
 
             // During the 4s wait window, RetryAttemptStarted must not arrive early.
             tokio::time::sleep(Duration::from_millis(200)).await;

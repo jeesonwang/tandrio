@@ -744,6 +744,7 @@ impl SessionView for TuiView {
         }
         self.root_session_id.clear();
         self.active_parent_turn_id = None;
+        self.turn_status.clear();
         self.bound_changes_parent_name = None;
         self.active_spawned_foreground_bashes.clear();
         self.subagent_view_stack.clear();
