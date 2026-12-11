@@ -277,6 +277,7 @@ pub(crate) enum SamplerCommand {
         request: RequestPayload,
         token_estimate: RequestTokenEstimate,
         config: SamplerConfig,
+        discovered_windows: (Option<u64>, Option<u32>),
         permit: Arc<PermitSnapshot>,
         endpoint_generation: u64,
     },
@@ -480,11 +481,12 @@ pub(crate) fn spawn_model_discovery(
         let discovered_windows =
             if let Some((access, permit)) = access.as_ref().zip(permit.as_ref()) {
                 let endpoint_generation = config.generation;
-                config = access
+                let (resolved, discovered) = access
                     .resolve_config(permit.snapshot.clone(), &client)
                     .await;
+                config = resolved;
                 config.generation = endpoint_generation;
-                (None, None)
+                discovered
             } else {
                 let capabilities = crate::models::apply_discovered_model_capabilities_with_client(
                     &mut config,

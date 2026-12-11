@@ -220,17 +220,30 @@ struct WindowResolution {
 struct ResolvedWindows {
     context: u64,
     output: u32,
+    discovered_context: Option<u64>,
+    discovered_output: Option<u32>,
 }
 impl ResolvedWindows {
-    fn from_config(config: &SamplerConfig) -> Self {
+    fn from_config(config: &SamplerConfig, capabilities: crate::models::ModelCapabilities) -> Self {
         Self {
             context: config.context_window,
             output: config.max_completion_tokens,
+            discovered_context: (!config.context_window_overridden)
+                .then_some(capabilities.context_window)
+                .flatten()
+                .filter(|&w| w > 0),
+            discovered_output: (!config.max_completion_tokens_overridden)
+                .then_some(capabilities.max_completion_tokens)
+                .flatten()
+                .filter(|&m| m > 0),
         }
     }
     fn apply(self, config: &mut SamplerConfig) {
         config.context_window = self.context;
         config.max_completion_tokens = self.output;
+    }
+    fn discovered(self) -> (Option<u64>, Option<u32>) {
+        (self.discovered_context, self.discovered_output)
     }
 }
 impl WindowResolution {
@@ -340,10 +353,10 @@ impl GuardedAccess {
         &self,
         snapshot: Arc<PermitSnapshot>,
         client: &crate::client::SamplingHttpClient,
-    ) -> SamplerConfig {
+    ) -> (SamplerConfig, (Option<u64>, Option<u32>)) {
         let mut config = snapshot.config.clone();
         let Some(state) = snapshot.windows.as_ref() else {
-            return config;
+            return (config, (None, None));
         };
         // Subscribe before inspecting/claiming so cancelled-leader wakeups
         // cannot be lost between the state check and the async wait.
@@ -351,7 +364,7 @@ impl GuardedAccess {
         loop {
             if let Some(windows) = *ready.borrow_and_update() {
                 windows.apply(&mut config);
-                return config;
+                return (config, windows.discovered());
             }
             if state
                 .started
@@ -361,17 +374,22 @@ impl GuardedAccess {
                 let _leader = ResolutionLeader {
                     state: state.clone(),
                 };
+                let mut capabilities = crate::models::ModelCapabilities::default();
                 if !self.stop.is_cancelled() && self.current_snapshot(&snapshot) {
                     tokio::select! {
                         _ = self.stop.cancelled() => {},
-                        _ = tokio::time::timeout(std::time::Duration::from_secs(3),
-                            crate::models::apply_discovered_model_capabilities_with_client(&mut config, client)) => {},
+                        res = tokio::time::timeout(std::time::Duration::from_secs(3),
+                            crate::models::apply_discovered_model_capabilities_with_client(&mut config, client)) => {
+                            if let Ok(caps) = res {
+                                capabilities = caps;
+                            }
+                        },
                     }
                 }
                 // Only a completed attempt (including bounded network/timeout
                 // fallback) becomes final. Single-request cancellation drops
                 // the leader above and leaves this generation retryable.
-                state.finish(ResolvedWindows::from_config(&config));
+                state.finish(ResolvedWindows::from_config(&config, capabilities));
             } else if ready.changed().await.is_err() {
                 unreachable!("window state owns sender");
             }

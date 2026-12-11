@@ -173,6 +173,7 @@ pub async fn run(
                 request,
                 token_estimate,
                 config: resolved,
+                discovered_windows,
                 permit,
                 endpoint_generation,
             } => {
@@ -190,7 +191,12 @@ pub async fn run(
                                 && current.provider_scope == resolved.provider_scope
                             {
                                 install_guarded_windows(current, &resolved);
-                                sync_runtime(&runtime, &windows_tx, current);
+                                sync_runtime_discovery(
+                                    &runtime,
+                                    &windows_tx,
+                                    current,
+                                    discovered_windows,
+                                );
                             }
                         }
                     }
@@ -414,15 +420,16 @@ fn spawn_guarded_resolution(
             biased;
             _ = cancel.cancelled() => None,
             _ = access.stop.cancelled() => None,
-            config = access.resolve_config(permit.clone(), &client) => Some(config),
+            resolved = access.resolve_config(permit.clone(), &client) => Some(resolved),
         };
-        if let Some(config) = resolved {
+        if let Some((config, discovered_windows)) = resolved {
             let _ = cmd_tx.send(SamplerCommand::GuardedReady {
                 cache_limit,
                 request_id,
                 request,
                 token_estimate,
                 config,
+                discovered_windows,
                 permit,
                 endpoint_generation,
             });
@@ -471,20 +478,6 @@ pub(crate) fn config_from_endpoint_update(
         generation,
         provider_scope,
     })
-}
-
-fn sync_runtime(
-    runtime: &Mutex<SamplerRuntimeConfig>,
-    windows_tx: &tokio::sync::watch::Sender<(u64, u32)>,
-    config: &SamplerConfig,
-) {
-    let mut runtime = lock_runtime(runtime);
-    sync_runtime_fields(&mut runtime, config);
-    publish_model_windows(
-        windows_tx,
-        config.context_window,
-        config.max_completion_tokens,
-    );
 }
 
 fn sync_runtime_endpoint(
