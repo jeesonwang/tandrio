@@ -26,9 +26,9 @@ use chat::{
 use protocol::{
     encode_chat_completions, messages::encode_messages, responses::encode_responses,
     AgentMessageItem, AgentMessageKind, ApiBackend, AuthScheme, BackgroundTaskNoticeEntry,
-    BackgroundTaskNoticeItem, BackgroundTaskNoticeStatus, ConversationItem, ConversationRequest,
-    ConversationResponse, InvocationOutcome, ProviderScope, ThinkingLevel, TokenUsage, ToolCall,
-    UsageCompleteness,
+    BackgroundTaskNoticeItem, BackgroundTaskNoticeStatus, ContentBudget, ConversationItem,
+    ConversationRequest, ConversationResponse, InvocationOutcome, ProviderScope, ThinkingLevel,
+    TokenUsage, ToolCall, UsageCompleteness,
 };
 use sampler::{
     scripted_handle, scripted_handle_with_limits, EndpointUpdate, SamplerConfig, SamplingEvent,
@@ -39,11 +39,12 @@ use shell::session::{InjectTestPause, ShutdownTestHold};
 use shell::{
     definition_fingerprint, root_control, AgentHost, AgentInboxDrainer, AgentInboxDrainerSlot,
     AgentTreeManager, AgentTreeManagerConfig, ChildConfigResolver, ChildSessionConfig,
-    ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, FollowUpRoute,
-    PersistedChildConfig, PersistedRouteSettings, ProviderOrigin, ReloadConfigError, RewindReport,
-    RouteSnapshot, SessionCommand, SessionEvent, SessionHandle, SessionWiring, SpawnPause,
-    SpawnTestGate, SubagentBoot, SubagentOrigins, SubagentStore, TurnEffectKind, TurnEffectState,
-    TurnOutcome, WaitTestHooks,
+    ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, EventDeliveryPolicy,
+    EventProcessingAdmission, EventProcessingEstimate, FollowUpRoute, PersistedChildConfig,
+    PersistedRouteSettings, ProviderOrigin, ReloadConfigError, RewindReport, RouteSnapshot,
+    SessionCommand, SessionEvent, SessionHandle, SessionWiring, SpawnPause, SpawnTestGate,
+    SubagentBoot, SubagentOrigins, SubagentStore, SubagentWriteStatus, TurnEffectKind,
+    TurnEffectState, TurnOutcome, WaitTestHooks,
 };
 use tokio::sync::{oneshot, Barrier, Notify};
 use tokio::time::timeout;
@@ -1027,6 +1028,7 @@ struct GatedTreeFixture {
     _dir: tempfile::TempDir,
     cwd: PathBuf,
     root_path: PathBuf,
+    root_chat: ChatStateHandle,
     root_probe: ScriptedProbe,
     root_handle: Arc<SessionHandle>,
     manager: AgentTreeManager,
@@ -1034,6 +1036,15 @@ struct GatedTreeFixture {
     child_probes: Arc<Mutex<Vec<ScriptedProbe>>>,
     observed_children: Arc<Mutex<Vec<ObservedChildInfo>>>,
     child_shutdown_holds: Arc<Mutex<VecDeque<ShutdownTestHold>>>,
+    _drain_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for GatedTreeFixture {
+    fn drop(&mut self) {
+        if let Some(task) = self._drain_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl GatedTreeFixture {
@@ -1044,16 +1055,82 @@ impl GatedTreeFixture {
         child_scripts: Vec<Vec<ScriptedResponse>>,
         permission: Arc<dyn PermissionHandle>,
     ) -> Self {
+        Self::new_with_wiring(
+            max_resident,
+            wait_bounds,
+            root_scripts,
+            child_scripts,
+            permission,
+            None,
+            |w, _| w,
+        )
+        .await
+    }
+
+    async fn new_reliable(
+        max_resident: usize,
+        wait_bounds: WaitBounds,
+        root_scripts: Vec<ScriptedResponse>,
+        child_scripts: Vec<Vec<ScriptedResponse>>,
+        permission: Arc<dyn PermissionHandle>,
+    ) -> Self {
+        let budget = ContentBudget::new(4096, 8 * 1024 * 1024);
+        let processing =
+            EventProcessingAdmission::new(Arc::clone(&budget), |ev, _| EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: if matches!(ev, SessionEvent::HistoryPosition { .. }) {
+                    0
+                } else {
+                    2048
+                },
+                retained_growth: 0,
+            })
+            .unwrap();
+        let policy = EventDeliveryPolicy::ReliablePrepared(Arc::clone(&budget), processing);
+        Self::new_with_wiring(
+            max_resident,
+            wait_bounds,
+            root_scripts,
+            child_scripts,
+            permission,
+            Some(policy),
+            |w, _| w,
+        )
+        .await
+    }
+
+    async fn new_with_wiring(
+        max_resident: usize,
+        wait_bounds: WaitBounds,
+        root_scripts: Vec<ScriptedResponse>,
+        child_scripts: Vec<Vec<ScriptedResponse>>,
+        permission: Arc<dyn PermissionHandle>,
+        delivery_policy: Option<EventDeliveryPolicy>,
+        wiring_fn: impl FnOnce(SessionWiring, &Path) -> SessionWiring,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_path_buf();
         let root_path = cwd.join("gated-root.jsonl");
-        let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
+        let root_chat = match delivery_policy
+            .as_ref()
+            .and_then(EventDeliveryPolicy::budget)
+        {
+            Some(budget) => ChatStateHandle::spawn_with_environment_budget(
+                root_path.clone(),
+                "sys".into(),
+                None,
+                Some(Arc::clone(budget)),
+            )
             .await
-            .unwrap();
+            .unwrap(),
+            None => ChatStateHandle::spawn(root_path.clone(), "sys".into())
+                .await
+                .unwrap(),
+        };
         let (root_sampler, root_probe) = scripted_handle(root_scripts);
         let root_drainer_slot = AgentInboxDrainerSlot::new();
         let route = plain_route("startup", "startup-model", 64_000, true);
-        let wiring = SessionWiring::new(ProviderScope::new(
+        let mut base_wiring = SessionWiring::new(ProviderScope::new(
             ApiBackend::ChatCompletions,
             "startup",
             "startup-model",
@@ -1066,11 +1143,15 @@ impl GatedTreeFixture {
         .with_wait_bounds(wait_bounds)
         .with_max_resident_subagents(max_resident)
         .with_inbox_drainer(Arc::clone(&root_drainer_slot) as Arc<dyn AgentInboxDrainer>);
+        if let Some(policy) = &delivery_policy {
+            base_wiring = base_wiring.with_delivery_policy(policy.clone());
+        }
+        let wiring = wiring_fn(base_wiring, &cwd);
 
         let root_handle = Arc::new(AgentHost::new_session_with_handles_and_max_turns(
             cwd.clone(),
             root_sampler,
-            root_chat,
+            root_chat.clone(),
             Arc::clone(&permission),
             wiring,
             Some(100),
@@ -1086,7 +1167,7 @@ impl GatedTreeFixture {
         let child_shutdown_holds = Arc::new(Mutex::new(VecDeque::new()));
         let holds_f = Arc::clone(&child_shutdown_holds);
 
-        let factory = ChildSessionFactory::new(permission, store_dir)
+        let mut factory = ChildSessionFactory::new(permission, store_dir)
             .with_sampler_factory(move |cfg| {
                 let batch = script_queue
                     .lock()
@@ -1113,6 +1194,9 @@ impl GatedTreeFixture {
                     tasks: child.tasks(),
                 });
             });
+        if let Some(policy) = &delivery_policy {
+            factory = factory.with_delivery(policy.clone());
+        }
 
         let resolver = ConfigurableResolver::ok();
         let boot = SubagentBoot::empty(store);
@@ -1131,11 +1215,45 @@ impl GatedTreeFixture {
         );
         root_drainer_slot.bind(manager.drainer_for_session(&root_handle.session_id()));
         root_handle.begin_idle_checkpoint_for_test(1);
+        let drain_task = if delivery_policy.is_some() {
+            let mut root_rx = root_handle.subscribe().unwrap();
+            let root_cmd = Arc::clone(&root_handle);
+            Some(tokio::spawn(async move {
+                while let Some(ev) = root_rx.recv().await {
+                    let release_id = match &ev {
+                        SessionEvent::TurnEnded { prompt_id, .. }
+                        | SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } => {
+                            Some(prompt_id.clone())
+                        }
+                        _ => None,
+                    };
+                    match &ev {
+                        SessionEvent::OutputBarrier { receipt } => receipt.confirm(),
+                        SessionEvent::SubagentTranscript {
+                            written: Some(receipt),
+                            ..
+                        } => receipt.confirm(SubagentWriteStatus::Written),
+                        _ => {}
+                    }
+                    if let Some(tok) = root_rx.last_write_token() {
+                        root_rx.finish_write_token(tok);
+                    } else {
+                        root_rx.finish_write();
+                    }
+                    if let Some(prompt_id) = release_id {
+                        root_cmd.send(SessionCommand::ReleaseTurn { prompt_id });
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         Self {
             _dir: dir,
             cwd,
             root_path,
+            root_chat,
             root_probe,
             root_handle,
             manager,
@@ -1143,6 +1261,7 @@ impl GatedTreeFixture {
             child_probes,
             observed_children,
             child_shutdown_holds,
+            _drain_task: drain_task,
         }
     }
 
@@ -9490,7 +9609,7 @@ async fn subagent_guidance_handoff_continues_in_child_without_early_parent_failu
         Arc::clone(&unpub_perm) as Arc<dyn PermissionHandle>,
     )
     .await;
-    let mgr = Arc::new(gf_unpub.manager);
+    let mgr = Arc::new(gf_unpub.manager.clone());
     let g_ctrl = root_control(&mgr) as Arc<dyn AgentControl>;
     g_ctrl
         .spawn_agent(
@@ -9556,4 +9675,392 @@ async fn subagent_guidance_handoff_continues_in_child_without_early_parent_failu
         unpub_rx.try_recv().is_err(),
         "cancelled unpublished child waiter must never leak ask to parent"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_guidance_handoff_survives_turn_ended_race_with_reliable_completion() {
+    struct GuidanceAskPerm {
+        inner: AtomicPermission,
+        asks_tx: tokio::sync::mpsc::UnboundedSender<(
+            Option<String>,
+            oneshot::Sender<tools::ApprovalReply<PermissionDecision>>,
+        )>,
+    }
+
+    #[async_trait]
+    impl PermissionHandle for GuidanceAskPerm {
+        async fn request(
+            &self,
+            _name: &str,
+            _summary: &str,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            PermissionDecision::Deny
+        }
+        async fn request_preview_reply(
+            &self,
+            _name: &str,
+            preview: &PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> tools::ApprovalReply<PermissionDecision> {
+            let (tx, rx) = oneshot::channel();
+            if self
+                .asks_tx
+                .send((preview.source_agent_path.clone(), tx))
+                .is_err()
+            {
+                return tools::ApprovalReply::Decision(PermissionDecision::Cancelled);
+            }
+            rx.await.unwrap_or(tools::ApprovalReply::Decision(
+                PermissionDecision::Cancelled,
+            ))
+        }
+        fn set_bypass(&self, on: bool) {
+            self.inner.set_bypass(on);
+        }
+        fn bypass(&self) -> bool {
+            self.inner.bypass()
+        }
+        fn set_accept_edits(&self, on: bool) {
+            self.inner.set_accept_edits(on);
+        }
+        fn accept_edits(&self) -> bool {
+            self.inner.accept_edits()
+        }
+        fn grant(&self, grant: PermissionGrant) {
+            self.inner.grant(grant);
+        }
+        fn is_granted(&self, grant: &PermissionGrant) -> bool {
+            self.inner.is_granted(grant)
+        }
+    }
+
+    let (asks_tx, mut asks_rx) = tokio::sync::mpsc::unbounded_channel();
+    let perm = Arc::new(GuidanceAskPerm {
+        inner: AtomicPermission::deny_by_default(),
+        asks_tx,
+    });
+    let mut child_scripts = Vec::new();
+    for idx in 0..6 {
+        child_scripts.push(vec![
+            calls_response(vec![tool_call(
+                &format!("rw-{idx}"),
+                "write_file",
+                json!({"path": format!("race_{idx}.txt"), "content": "nope"}),
+            )]),
+            completed(&format!("RACE_GUIDANCE_DONE_{idx}")),
+        ]);
+    }
+    let gf = GatedTreeFixture::new_reliable(
+        4,
+        WaitBounds::default(),
+        vec![completed("root-race-drained")],
+        child_scripts,
+        perm,
+    )
+    .await;
+    let ctrl = gf.control();
+    let cancel = CancellationToken::new();
+
+    // Trial 0: park handle_child_event at terminal_route_gate when TurnEnded(PermissionDenied) fires.
+    // ReliableCompletion sends ReleaseTurn only AFTER route_turn_terminal_shared, so parking here
+    // forces both handle_child_event concurrency AND proves TurnEnded(PermissionDenied) is classified
+    // as Duplicate without setting Interrupted or reporting early failure to parent.
+    let term_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    gf.manager.set_terminal_route_gate(Some(term_gate.clone()));
+    ctrl.spawn_agent(
+        "racer0",
+        "denied write 0".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "sp-racer-0",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let (path0, reply0) = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(path0.as_deref(), Some("/root/racer0"));
+    reply0
+        .send(tools::ApprovalReply::DenyWithGuidance(
+            "switch away from race_0.txt".into(),
+        ))
+        .unwrap();
+    wait_until(
+        "handle_child_event reached route_turn_terminal_shared",
+        || term_gate.entered_count.load(Ordering::SeqCst) >= 1,
+    )
+    .await;
+    // Even before terminal_route_gate unparks, child remains Running with active guidance turn.
+    assert_eq!(
+        snap_by_path(ctrl.as_ref(), "/root/racer0").await.status,
+        AgentStatus::Running
+    );
+    gf.manager.set_terminal_route_gate(None);
+    term_gate.release.notify_waiters();
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/racer0",
+        AgentStatus::Completed,
+        "RACE_GUIDANCE_DONE_0",
+    )
+    .await;
+
+    // Trials 1..6: unparked multi-thread concurrent c handoffs verifying zero premature PermissionDenied.
+    for idx in 1..6 {
+        let name = format!("racer{idx}");
+        let path = format!("/root/{name}");
+        ctrl.spawn_agent(
+            &name,
+            format!("denied write {idx}"),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            None,
+            &format!("sp-racer-{idx}"),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let (ask_path, reply) = timeout(Duration::from_secs(5), asks_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ask_path.as_deref(), Some(path.as_str()));
+        reply
+            .send(tools::ApprovalReply::DenyWithGuidance(format!(
+                "switch away from race_{idx}.txt"
+            )))
+            .unwrap();
+        wait_for_settled_message(
+            ctrl.as_ref(),
+            &path,
+            AgentStatus::Completed,
+            &format!("RACE_GUIDANCE_DONE_{idx}"),
+        )
+        .await;
+    }
+
+    let root_out = prompt_outcome(&gf.root_handle, "p-drain-race", "drain race results").await;
+    assert!(matches!(root_out, TurnOutcome::Completed { .. }));
+    let root_items = gf.root_chat.items().await.unwrap();
+    let premature_failures: Vec<_> = root_items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::AgentMessage(m)
+                    if m.kind == AgentMessageKind::TurnResult
+                        && m.body.to_ascii_lowercase().contains("permission")
+            )
+        })
+        .collect();
+    assert!(
+        premature_failures.is_empty(),
+        "no child guidance handoff may ever emit an early PermissionDenied TurnResult: {premature_failures:?}"
+    );
+    let _ = gf.manager.shutdown_descendants().await;
+    let _ = gf.root_handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reliable_completion_child_cancel_during_holding_release_settles_without_executing_guidance(
+) {
+    struct GuidanceOnceAskPerm {
+        inner: AtomicPermission,
+        asks_tx: tokio::sync::mpsc::UnboundedSender<(
+            Option<String>,
+            oneshot::Sender<tools::ApprovalReply<PermissionDecision>>,
+        )>,
+    }
+
+    #[async_trait]
+    impl PermissionHandle for GuidanceOnceAskPerm {
+        async fn request(
+            &self,
+            _name: &str,
+            _summary: &str,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            PermissionDecision::Deny
+        }
+        async fn request_preview_reply(
+            &self,
+            _name: &str,
+            preview: &PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> tools::ApprovalReply<PermissionDecision> {
+            let (tx, rx) = oneshot::channel();
+            if self
+                .asks_tx
+                .send((preview.source_agent_path.clone(), tx))
+                .is_err()
+            {
+                return tools::ApprovalReply::Decision(PermissionDecision::Cancelled);
+            }
+            rx.await.unwrap_or(tools::ApprovalReply::Decision(
+                PermissionDecision::Cancelled,
+            ))
+        }
+        fn set_bypass(&self, on: bool) {
+            self.inner.set_bypass(on);
+        }
+        fn bypass(&self) -> bool {
+            self.inner.bypass()
+        }
+        fn set_accept_edits(&self, on: bool) {
+            self.inner.set_accept_edits(on);
+        }
+        fn accept_edits(&self) -> bool {
+            self.inner.accept_edits()
+        }
+        fn grant(&self, grant: PermissionGrant) {
+            self.inner.grant(grant);
+        }
+        fn is_granted(&self, grant: &PermissionGrant) -> bool {
+            self.inner.is_granted(grant)
+        }
+    }
+
+    let (asks_tx, mut asks_rx) = tokio::sync::mpsc::unbounded_channel();
+    let perm = Arc::new(GuidanceOnceAskPerm {
+        inner: AtomicPermission::deny_by_default(),
+        asks_tx,
+    });
+    let gf = GatedTreeFixture::new_reliable(
+        2,
+        WaitBounds::default(),
+        vec![completed("root-ok")],
+        vec![vec![
+            calls_response(vec![tool_call(
+                "rc-w1",
+                "write_file",
+                json!({"path": "cancel_held.txt", "content": "nope"}),
+            )]),
+            // Would run if the cancelled guidance turn were ever started after ReleaseTurn!
+            completed("SHOULD_NOT_RUN_CANCELLED_GUIDANCE"),
+            completed("POST_CANCEL_FOLLOWUP_OK"),
+        ]],
+        perm,
+    )
+    .await;
+    let ctrl = gf.control();
+    let cancel = CancellationToken::new();
+
+    ctrl.spawn_agent(
+        "held_worker",
+        "initial write".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "sp-held",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let (ask_path, reply1) = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_path.as_deref(), Some("/root/held_worker"));
+
+    // Park handle_child_event BEFORE ReleaseTurn(old_turn) is sent so child enters holding_release
+    // with synthetic guidance queued on top of ReliableCompletion.
+    let term_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    gf.manager.set_terminal_route_gate(Some(term_gate.clone()));
+    reply1
+        .send(tools::ApprovalReply::DenyWithGuidance(
+            "guidance that must be cancelled during holding_release".into(),
+        ))
+        .unwrap();
+    wait_until(
+        "child TurnEnded reached handle_child_event before ReleaseTurn",
+        || term_gate.entered_count.load(Ordering::SeqCst) >= 1,
+    )
+    .await;
+    // Yield briefly so SessionActor completes `finish_worker` -> `holding_release = Some(old_turn)`.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let probe = gf.child_probes.lock().unwrap()[0].clone();
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "guided turn must still be parked in holding_release before ReleaseTurn"
+    );
+
+    // Interrupt child BEFORE ReleaseTurn arrives (`SessionCommand::Cancel { drop_queue: false }`).
+    // Must complete promptly via turn_settled (no wedge) and clear active_turn_id / ExecutionPool!
+    timeout(
+        Duration::from_secs(5),
+        ctrl.interrupt_agent("/root/held_worker", None, "int-held", &cancel),
+    )
+    .await
+    .expect("interrupt_agent during ReliableCompletion holding_release must not deadlock")
+    .unwrap();
+
+    let snap_after_cancel = snap_by_path(ctrl.as_ref(), "/root/held_worker").await;
+    assert_eq!(snap_after_cancel.status, AgentStatus::Interrupted);
+    assert_eq!(
+        gf.manager
+            .snapshot(&snap_after_cancel.session_id)
+            .unwrap()
+            .active_turn_id,
+        None
+    );
+    assert!(
+        !gf.manager.has_open_agents(),
+        "held guidance permit must be settled and tree must report no open agents"
+    );
+
+    // Now release handle_child_event -> ReleaseTurn(old_turn) arrives at SessionActor.
+    // The cancelled guidance MUST NOT start (`submits` stays 1).
+    gf.manager.set_terminal_route_gate(None);
+    term_gate.release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "ReleaseTurn after Cancel(drop_queue=false) must NOT start cancelled guidance turn"
+    );
+
+    // Sending a subsequent follow-up still works cleanly, and child script index 1 (`SHOULD_NOT_RUN...`)
+    // is only reached by this follow-up (meaning no spurious model call fired for the cancelled guidance).
+    ctrl.send_agent_message(
+        "/root/held_worker",
+        "post-cancel prompt".into(),
+        AgentMessageMode::Queue,
+        None,
+        "msg-post-cancel",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_status(ctrl.as_ref(), "/root/held_worker", AgentStatus::Completed).await;
+    let reqs = probe.captured_requests();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "only turn 1 + post-cancel prompt must sample"
+    );
+    let saw_cancelled_text = reqs.iter().any(|req| {
+        req.items.iter().any(|item| match item {
+            ConversationItem::User(u) => u
+                .content
+                .contains("guidance that must be cancelled during holding_release"),
+            _ => false,
+        })
+    });
+    assert!(
+        !saw_cancelled_text,
+        "cancelled approval guidance text must NEVER reach model sampler: {reqs:?}"
+    );
+    let _ = gf.manager.shutdown_descendants().await;
+    let _ = gf.root_handle.shutdown().await;
 }

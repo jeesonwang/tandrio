@@ -111,6 +111,8 @@ struct QueuedPrompt {
     execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
     strict_steer: bool,
     skill: Option<HostSubagentSkillMeta>,
+    /// Synthetic follow-up guidance prompt queued when approval selects `c`.
+    is_approval_guidance: bool,
 }
 
 #[derive(Default)]
@@ -974,6 +976,7 @@ impl SessionActor {
             execution_permit: None,
             strict_steer: false,
             skill: None,
+            is_approval_guidance: false,
         };
         if self.sampler_gate_closed() {
             self.enqueue_queued(queued);
@@ -1120,6 +1123,7 @@ impl SessionActor {
                 execution_permit: None,
                 strict_steer: false,
                 skill: None,
+                is_approval_guidance: false,
             });
             return;
         }
@@ -1323,6 +1327,7 @@ impl SessionActor {
                 execution_permit: None,
                 strict_steer,
                 skill: None,
+                is_approval_guidance: false,
             };
             if deferred_release {
                 queued.local_only = true;
@@ -1773,6 +1778,7 @@ impl SessionActor {
                             execution_permit: queued.execution_permit,
                             strict_steer: queued.strict_steer,
                             skill: queued.skill,
+                            is_approval_guidance: queued.is_approval_guidance,
                         });
                         let _ = self
                             .turn_ctx
@@ -2204,7 +2210,7 @@ impl SessionActor {
     fn complete_queued(&mut self, mut queued: QueuedPrompt, outcome: TurnOutcome) {
         let accepted = queued.persisted_prompt_index.is_some()
             || (queued.client_submission.is_none() && queued.accepted_to.is_none());
-        if accepted && is_user_queued(&queued) {
+        if accepted && (is_user_queued(&queued) || queued.is_approval_guidance) {
             self.complete_before_start(&queued.prompt_id, &outcome);
         }
         if queued.persisted_prompt_index.is_none() {
@@ -2237,6 +2243,37 @@ impl SessionActor {
                 });
         }
         self.settle_dropped_queued_turn(queued, outcome);
+    }
+
+    fn has_pending_approval_guidance(&self, only_prompt_id: Option<&str>) -> bool {
+        self.queued.iter().any(|entry| {
+            entry.is_approval_guidance && only_prompt_id.is_none_or(|id| entry.prompt_id == id)
+        })
+    }
+
+    /// Cancels unstarted synthetic approval-guidance entries in `self.queued`
+    /// while preserving all user-queued and agent-wake entries.
+    fn cancel_pending_approval_guidance_entries(&mut self, only_prompt_id: Option<&str>) -> bool {
+        let mut cancelled = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.queued.len());
+        while let Some(entry) = self.queued.pop_front() {
+            let matches =
+                entry.is_approval_guidance && only_prompt_id.is_none_or(|id| entry.prompt_id == id);
+            if matches {
+                if self.release_selected.as_deref() == Some(entry.prompt_id.as_str()) {
+                    self.release_selected = None;
+                }
+                cancelled.push(entry);
+            } else {
+                remaining.push_back(entry);
+            }
+        }
+        self.queued = remaining;
+        let removed_any = !cancelled.is_empty();
+        for entry in cancelled {
+            self.complete_queued(entry, TurnOutcome::Cancelled);
+        }
+        removed_any
     }
 
     fn complete_before_start(&self, prompt_id: &str, outcome: &TurnOutcome) {
@@ -2322,10 +2359,10 @@ impl SessionActor {
         let drained: Vec<_> = self.queued.drain(..).collect();
         let mut restored = Vec::with_capacity(drained.len());
         for mut queued in drained {
+            let accepted = queued.persisted_prompt_index.is_some()
+                || (queued.client_submission.is_none() && queued.accepted_to.is_none());
             if is_user_queued(&queued) {
-                if queued.persisted_prompt_index.is_some()
-                    || (queued.client_submission.is_none() && queued.accepted_to.is_none())
-                {
+                if accepted {
                     self.complete_before_start(&queued.prompt_id, &TurnOutcome::Cancelled);
                 }
                 restored.push(RestoredQueueItem {
@@ -2333,6 +2370,8 @@ impl SessionActor {
                     text: queued_text(&queued),
                     image_spans: queued_image_spans(&queued),
                 });
+            } else if queued.is_approval_guidance && accepted {
+                self.complete_before_start(&queued.prompt_id, &TurnOutcome::Cancelled);
             }
             if queued.persisted_prompt_index.is_none() {
                 let rejection = queued.client_submission.take().map_or(
@@ -3746,6 +3785,7 @@ impl SessionActor {
             execution_permit: opts.execution_permit,
             strict_steer,
             skill: opts.skill,
+            is_approval_guidance: false,
         };
         if prompt.inject_target.is_some() {
             let index = self.steer_insert_index();
@@ -4129,6 +4169,7 @@ impl SessionActor {
                 Some(LocalFinish::Published) => {}
                 None => self.local_hold = None,
             }
+            self.cancel_pending_approval_guidance_entries(None);
             if drop_queue {
                 self.begin_cancel_episode(quiet_drop);
                 self.drain_cancel_episode(quiet_drop);
@@ -4175,6 +4216,9 @@ impl SessionActor {
             self.publish_queue_state();
         }
         if !drop_queue && !self.has_active_lease_for_running() {
+            if self.cancel_pending_approval_guidance_entries(None) {
+                self.publish_queue_state();
+            }
             if let Some(key) = self.running.as_ref().map(|run| run.key.clone()) {
                 self.clear_target(&key, false);
             }
@@ -4195,7 +4239,21 @@ impl SessionActor {
             return;
         }
         let Some(current_prompt_id) = self.running.as_ref().map(|run| run.prompt_id.clone()) else {
-            let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
+            let target = expected_turn_id.as_deref();
+            if self.has_pending_approval_guidance(target) {
+                self.coordinator
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_auto_wake_suppressed(true);
+                if self.holding_release.is_some() {
+                    self.release_starts_queue = self.turn_ctx.resume_queue_after_cancel;
+                }
+                self.cancel_pending_approval_guidance_entries(target);
+                self.publish_queue_state();
+                let _ = respond_to.send(tools::HostCancelOutcome::Confirmed);
+            } else {
+                let _ = respond_to.send(tools::HostCancelOutcome::StaleOrIdle);
+            }
             return;
         };
         if expected_turn_id
@@ -4301,13 +4359,13 @@ impl SessionActor {
         self.complete_running_turn().await
     }
 
-    fn settle_boundary_controls_and_take_guidance(
+    fn take_boundary_guidance_and_collect_controls(
         &mut self,
         settled_prompt_id: &str,
         settled_owner: &protocol::ExecutionOwner,
         pending: &PendingTurnTransition,
         outcome: &TurnOutcome,
-    ) -> (Option<String>, bool, bool) {
+    ) -> (Vec<SessionCommand>, Option<String>, bool, bool) {
         let mut block_guidance = self.settlement_cancel.is_some()
             || self.exit_after_transition
             || self.shutdown_finished
@@ -4337,23 +4395,20 @@ impl SessionActor {
                 Err(_) => break,
             }
         }
+        let mut controls = Vec::new();
         for command in boundary {
             match command {
-                SessionCommand::Cancel {
-                    drop_queue,
-                    quiet_drop,
-                    respond_to,
-                } => {
+                SessionCommand::Cancel { drop_queue, .. } => {
                     block_guidance = true;
                     cancel_seen_at_settlement = true;
                     if drop_queue {
                         drop_queue_from_cancel = true;
                     }
-                    self.handle_cancel(drop_queue, quiet_drop, respond_to);
+                    controls.push(command);
                 }
                 SessionCommand::CancelTurn {
-                    expected_turn_id,
-                    respond_to,
+                    ref expected_turn_id,
+                    ..
                 } => {
                     let matches_settled = expected_turn_id
                         .as_deref()
@@ -4367,38 +4422,14 @@ impl SessionActor {
                             .set_auto_wake_suppressed(true);
                         self.queue_edit_hold = None;
                     }
-                    self.handle_cancel_turn(expected_turn_id, respond_to);
+                    controls.push(command);
                 }
-                SessionCommand::Shutdown => {
+                SessionCommand::Shutdown
+                | SessionCommand::ConfirmShutdown { .. }
+                | SessionCommand::ConfirmShutdownWithReport { .. }
+                | SessionCommand::Delete { .. } => {
                     block_guidance = true;
-                    self.exit_after_transition = true;
-                    self.turn_ctx.bridge.tasks.close_admissions();
-                    self.fail_queue(TurnOutcome::Cancelled);
-                }
-                SessionCommand::ConfirmShutdown { respond_to } => {
-                    block_guidance = true;
-                    self.exit_after_transition = true;
-                    self.turn_ctx.bridge.tasks.close_admissions();
-                    self.note_shutdown_reply(respond_to);
-                    self.fail_queue(TurnOutcome::Cancelled);
-                }
-                SessionCommand::ConfirmShutdownWithReport { respond_to } => {
-                    block_guidance = true;
-                    self.exit_after_transition = true;
-                    self.turn_ctx.bridge.tasks.close_admissions();
-                    self.note_shutdown_with_report_reply(respond_to);
-                    self.fail_queue(TurnOutcome::Cancelled);
-                }
-                SessionCommand::Delete { respond_to } => {
-                    block_guidance = true;
-                    self.exit_after_transition = true;
-                    self.turn_ctx.bridge.tasks.close_admissions();
-                    if self.delete_reply.is_none() {
-                        self.delete_reply = Some(respond_to);
-                    } else {
-                        let _ = respond_to.send(Err("session delete already in progress".into()));
-                    }
-                    self.fail_queue(TurnOutcome::Cancelled);
+                    controls.push(command);
                 }
                 other => self.deferred.push_back(other),
             }
@@ -4412,7 +4443,60 @@ impl SessionActor {
                 .clear_turn(settled_owner);
             None
         };
-        (guidance, cancel_seen_at_settlement, drop_queue_from_cancel)
+        (
+            controls,
+            guidance,
+            cancel_seen_at_settlement,
+            drop_queue_from_cancel,
+        )
+    }
+
+    fn apply_boundary_controls(&mut self, controls: Vec<SessionCommand>) {
+        for command in controls {
+            match command {
+                SessionCommand::Cancel {
+                    drop_queue,
+                    quiet_drop,
+                    respond_to,
+                } => {
+                    self.handle_cancel(drop_queue, quiet_drop, respond_to);
+                }
+                SessionCommand::CancelTurn {
+                    expected_turn_id,
+                    respond_to,
+                } => {
+                    self.handle_cancel_turn(expected_turn_id, respond_to);
+                }
+                SessionCommand::Shutdown => {
+                    self.exit_after_transition = true;
+                    self.turn_ctx.bridge.tasks.close_admissions();
+                    self.fail_queue(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    self.exit_after_transition = true;
+                    self.turn_ctx.bridge.tasks.close_admissions();
+                    self.note_shutdown_reply(respond_to);
+                    self.fail_queue(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                    self.exit_after_transition = true;
+                    self.turn_ctx.bridge.tasks.close_admissions();
+                    self.note_shutdown_with_report_reply(respond_to);
+                    self.fail_queue(TurnOutcome::Cancelled);
+                }
+                SessionCommand::Delete { respond_to } => {
+                    self.exit_after_transition = true;
+                    self.turn_ctx.bridge.tasks.close_admissions();
+                    if self.delete_reply.is_none() {
+                        self.delete_reply = Some(respond_to);
+                    } else {
+                        let _ = respond_to.send(Err("session delete already in progress".into()));
+                    }
+                    self.fail_queue(TurnOutcome::Cancelled);
+                }
+                _ => {}
+            }
+        }
     }
 
     async fn dispatch_approval_guidance(
@@ -4485,6 +4569,7 @@ impl SessionActor {
                 execution_permit: opts.execution_permit.take(),
                 strict_steer: false,
                 skill: None,
+                is_approval_guidance: true,
             });
             self.release_selected = Some(guidance_prompt_id);
             drop(old_permit);
@@ -4618,6 +4703,24 @@ impl SessionActor {
         }
         self.commit_pending_config().await;
         self.committing_prompt = None;
+        let (boundary_controls, guidance_prompt, cancel_seen_at_settlement, drop_queue_from_cancel) =
+            self.take_boundary_guidance_and_collect_controls(
+                &run.prompt_id,
+                &settled_owner,
+                &pending,
+                &outcome,
+            );
+        // Perform child-session turn handoff atomically BEFORE publishing `TurnEnded` so
+        // `handle_child_event` -> `route_turn_terminal_shared` cannot race ahead and deliver
+        // an early `PermissionDenied` failure to the parent.
+        let guidance_handoff = if guidance_prompt.is_some() {
+            match &self.turn_ctx.inbox_drainer {
+                Some(drainer) => drainer.on_turn_denied_with_guidance(&run.prompt_id),
+                None => GuidanceHandoff::NotNeeded,
+            }
+        } else {
+            GuidanceHandoff::NotNeeded
+        };
         self.emit_stopped(&run.prompt_id, &outcome);
         let _ = self
             .turn_ctx
@@ -4645,13 +4748,7 @@ impl SessionActor {
             &mut run.turn_cancel_acks,
             turn_cancel_outcome,
         );
-        let (guidance_prompt, cancel_seen_at_settlement, drop_queue_from_cancel) = self
-            .settle_boundary_controls_and_take_guidance(
-                &run.prompt_id,
-                &settled_owner,
-                &pending,
-                &outcome,
-            );
+        self.apply_boundary_controls(boundary_controls);
         let allow_chain = guidance_prompt.is_none()
             && !self.exit_after_transition
             && !self.turn_ctx.sampling_blocked
@@ -4669,14 +4766,6 @@ impl SessionActor {
                 PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => true,
             };
         self.emit_turn_ended_hook(&run.prompt_id, &outcome);
-        let guidance_handoff = if guidance_prompt.is_some() {
-            match &self.turn_ctx.inbox_drainer {
-                Some(drainer) => drainer.on_turn_denied_with_guidance(&run.prompt_id),
-                None => GuidanceHandoff::NotNeeded,
-            }
-        } else {
-            GuidanceHandoff::NotNeeded
-        };
         let chained_next = self.turn_ctx.inbox_drainer.as_ref().and_then(|drainer| {
             if matches!(guidance_handoff, GuidanceHandoff::Handoff(_)) {
                 None
@@ -7843,6 +7932,7 @@ impl SessionActor {
             .unwrap()
             .set_auto_wake_suppressed(true);
         self.release_selected = None;
+        self.cancel_pending_approval_guidance_entries(None);
         if let Some(LocalFinish::Pending(local_cancel)) = &self.local_finish {
             local_cancel.cancel();
         }
@@ -9893,7 +9983,7 @@ fn is_user_queued_request(request: &TurnRequest) -> bool {
 }
 
 fn is_user_queued(prompt: &QueuedPrompt) -> bool {
-    is_user_queued_request(&prompt.request)
+    !prompt.is_approval_guidance && is_user_queued_request(&prompt.request)
 }
 
 fn queued_text(prompt: &QueuedPrompt) -> String {
@@ -10152,7 +10242,10 @@ impl Drop for SessionActor {
         }
         let remaining: Vec<_> = self.queued.drain(..).collect();
         for queued in remaining {
-            if matches!(queued.request, TurnRequest::AgentWake { .. }) {
+            if matches!(queued.request, TurnRequest::AgentWake { .. })
+                || queued.is_approval_guidance
+                || queued.execution_permit.is_some()
+            {
                 self.settle_dropped_queued_turn(
                     queued,
                     TurnOutcome::Error {
@@ -10205,6 +10298,7 @@ mod tests {
                 execution_permit: None,
                 strict_steer: false,
                 skill: None,
+                is_approval_guidance: false,
             },
             QueuedPrompt {
                 prompt_id: "C".into(),
@@ -10225,6 +10319,7 @@ mod tests {
                 execution_permit: None,
                 strict_steer: false,
                 skill: None,
+                is_approval_guidance: false,
             },
         ]);
         let views: Vec<_> = queued.iter().map(queued_prompt_view).collect();
@@ -12230,6 +12325,7 @@ mod tests {
             execution_permit: None,
             strict_steer: false,
             skill: None,
+            is_approval_guidance: false,
         });
         let epoch = actor.epoch;
         actor.cancel_resources_reload(true);
@@ -14059,5 +14155,846 @@ mod tests {
         handle.shutdown_history().await.unwrap();
         drop(handle);
         let _ = drain_task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_guidance_handoff_precedes_turn_ended_event_and_post_settled_hook() {
+        struct EventOrderSpyDrainer {
+            ev_rx: Mutex<super::super::SessionEventReceiver>,
+            log: Arc<Mutex<Vec<String>>>,
+            handoff_turn_id: Option<String>,
+        }
+
+        impl EventOrderSpyDrainer {
+            fn drain_events_into_log(&self, label: &str) {
+                let mut rx = self.ev_rx.lock().unwrap();
+                while let Ok(ev) = rx.try_recv() {
+                    rx.finish_write();
+                    if let SessionEvent::TurnEnded { prompt_id, outcome } = ev {
+                        self.log
+                            .lock()
+                            .unwrap()
+                            .push(format!("{label}:TurnEnded({prompt_id}:{outcome:?})"));
+                    }
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl super::super::AgentInboxDrainer for EventOrderSpyDrainer {
+            async fn drain_ready(
+                &self,
+                _for_running_turn: bool,
+                _close_if_empty: bool,
+                _turn_id: &str,
+            ) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn on_sampling_submitted(&self, _message_ids: &[String]) {}
+            fn on_turn_finished_and_claim_next(
+                &self,
+                finished_turn_id: &str,
+                outcome: &TurnOutcome,
+                allow_chain: bool,
+            ) -> Option<super::super::NextAgentTurn> {
+                self.drain_events_into_log("before_finished_claim");
+                self.log.lock().unwrap().push(format!(
+                    "on_turn_finished_and_claim_next({finished_turn_id}:{outcome:?}:allow_chain={allow_chain})"
+                ));
+                None
+            }
+            fn on_turn_denied_with_guidance(&self, finished_turn_id: &str) -> GuidanceHandoff {
+                self.drain_events_into_log("before_handoff");
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("on_turn_denied_with_guidance({finished_turn_id})"));
+                match &self.handoff_turn_id {
+                    Some(next_id) => GuidanceHandoff::Handoff(super::super::NextAgentTurn {
+                        turn_id: next_id.clone(),
+                        origin_message_id: None,
+                        execution_permit: None,
+                    }),
+                    None => GuidanceHandoff::NotNeeded,
+                }
+            }
+        }
+
+        struct ScriptedReplyPerm {
+            inner: tools::AtomicPermission,
+            reply: Mutex<Option<tools::ApprovalReply<tools::PermissionDecision>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl tools::PermissionHandle for ScriptedReplyPerm {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::PermissionDecision {
+                tools::PermissionDecision::Deny
+            }
+            async fn request_preview_reply(
+                &self,
+                _name: &str,
+                _preview: &tools::PermissionPreview,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::ApprovalReply<tools::PermissionDecision> {
+                self.reply
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or(tools::ApprovalReply::Decision(
+                        tools::PermissionDecision::Deny,
+                    ))
+            }
+            fn set_bypass(&self, on: bool) {
+                self.inner.set_bypass(on);
+            }
+            fn bypass(&self) -> bool {
+                self.inner.bypass()
+            }
+            fn set_accept_edits(&self, on: bool) {
+                self.inner.set_accept_edits(on);
+            }
+            fn accept_edits(&self) -> bool {
+                self.inner.accept_edits()
+            }
+            fn grant(&self, grant: tools::PermissionGrant) {
+                self.inner.grant(grant);
+            }
+            fn is_granted(&self, grant: &tools::PermissionGrant) -> bool {
+                self.inner.is_granted(grant)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let write_target = cwd.join("race-order.txt");
+        let scripts = vec![
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "call-1".into(),
+                        name: "write_file".into(),
+                        arguments: serde_json::json!({
+                            "path": write_target.to_string_lossy(),
+                            "content": "v1"
+                        })
+                        .to_string(),
+                    }],
+                ),
+            }]),
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("guided-ok", vec![]),
+            }]),
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "call-2".into(),
+                        name: "write_file".into(),
+                        arguments: serde_json::json!({
+                            "path": write_target.to_string_lossy(),
+                            "content": "v2"
+                        })
+                        .to_string(),
+                    }],
+                ),
+            }]),
+        ];
+        let (mut actor, cmd_tx, _rewind, _probe, ev_rx) = build_actor_for_test(
+            cwd.join("race-order.jsonl"),
+            cwd.clone(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            scripts,
+        );
+        actor.turn_ctx.policy = tools::SessionPolicy {
+            writable_roots: vec![cwd.clone()],
+            ..Default::default()
+        };
+        actor.turn_ctx.permission = Arc::new(ScriptedReplyPerm {
+            inner: tools::AtomicPermission::deny_by_default(),
+            reply: Mutex::new(Some(tools::ApprovalReply::DenyWithGuidance(
+                "try a different path".into(),
+            ))),
+        });
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let drainer = Arc::new(EventOrderSpyDrainer {
+            ev_rx: Mutex::new(ev_rx),
+            log: Arc::clone(&log),
+            handoff_turn_id: Some("turn-guided-next".into()),
+        });
+        actor.turn_ctx.inbox_drainer =
+            Some(Arc::clone(&drainer) as Arc<dyn super::super::AgentInboxDrainer>);
+        let actor_task = tokio::spawn(actor.run());
+
+        // Turn 1: PermissionDenied + `c` guidance must hand off BEFORE `TurnEnded` is sent.
+        let (r1_tx, r1_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "turn-denied-1".into(),
+                text: "run turn 1".into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to: r1_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), r1_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            TurnOutcome::PermissionDenied
+        );
+        // Wait briefly for Turn 2 (`turn-guided-next`) to settle and emit its completion claim.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                drainer.drain_events_into_log("settled");
+                if log.lock().unwrap().iter().any(|entry| {
+                    entry.contains("on_turn_finished_and_claim_next(turn-guided-next:")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("guided handoff turn must finish");
+
+        // Turn 3: Plain Deny (no guidance) must still emit TurnEnded BEFORE on_turn_finished_and_claim_next.
+        let (r3_tx, r3_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "turn-plain-deny".into(),
+                text: "run turn 3".into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to: r3_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), r3_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            TurnOutcome::PermissionDenied
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.contains("on_turn_finished_and_claim_next(turn-plain-deny:"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("plain deny claim must run");
+
+        let events_log = log.lock().unwrap().clone();
+        let handoff_idx = events_log
+            .iter()
+            .position(|e| e == "on_turn_denied_with_guidance(turn-denied-1)")
+            .expect("handoff callback must run");
+        let t1_ended_idx = events_log
+            .iter()
+            .position(|e| e.contains("TurnEnded(turn-denied-1:PermissionDenied)"))
+            .expect("turn-denied-1 TurnEnded must be emitted");
+        assert!(
+            handoff_idx < t1_ended_idx,
+            "on_turn_denied_with_guidance MUST run strictly BEFORE TurnEnded(turn-denied-1) is sent: {events_log:?}"
+        );
+        assert!(
+            !events_log
+                .iter()
+                .any(|e| e.starts_with("on_turn_finished_and_claim_next(turn-denied-1:")),
+            "handed-off denied turn must skip on_turn_finished_and_claim_next: {events_log:?}"
+        );
+        assert!(
+            events_log
+                .iter()
+                .any(|e| e == "before_finished_claim:TurnEnded(turn-plain-deny:PermissionDenied)"),
+            "non-guidance TurnEnded must precede on_turn_finished_and_claim_next: {events_log:?}"
+        );
+
+        let _ = cmd_tx.send(SessionCommand::Shutdown);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), actor_task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approval_guidance_holding_release_cancel_and_cancel_turn_preserve_user_queue() {
+        struct PermitDropFlag(Arc<AtomicBool>);
+        impl Drop for PermitDropFlag {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        struct ScriptedReliablePerm {
+            inner: tools::AtomicPermission,
+            replies: Mutex<VecDeque<tools::ApprovalReply<tools::PermissionDecision>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl tools::PermissionHandle for ScriptedReliablePerm {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::PermissionDecision {
+                tools::PermissionDecision::Deny
+            }
+            async fn request_preview_reply(
+                &self,
+                _name: &str,
+                _preview: &tools::PermissionPreview,
+                _grant: Option<tools::PermissionGrant>,
+            ) -> tools::ApprovalReply<tools::PermissionDecision> {
+                self.replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(tools::ApprovalReply::Decision(
+                        tools::PermissionDecision::Deny,
+                    ))
+            }
+            fn set_bypass(&self, on: bool) {
+                self.inner.set_bypass(on);
+            }
+            fn bypass(&self) -> bool {
+                self.inner.bypass()
+            }
+            fn set_accept_edits(&self, on: bool) {
+                self.inner.set_accept_edits(on);
+            }
+            fn accept_edits(&self) -> bool {
+                self.inner.accept_edits()
+            }
+            fn grant(&self, grant: tools::PermissionGrant) {
+                self.inner.grant(grant);
+            }
+            fn is_granted(&self, grant: &tools::PermissionGrant) -> bool {
+                self.inner.is_granted(grant)
+            }
+        }
+
+        struct HandoffDrainer {
+            next_ids: Mutex<VecDeque<String>>,
+            permit_alive: Arc<AtomicBool>,
+            finished: Mutex<Vec<(String, TurnOutcome, bool)>>,
+            settled_notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl super::super::AgentInboxDrainer for HandoffDrainer {
+            async fn drain_ready(
+                &self,
+                _for_running_turn: bool,
+                _close_if_empty: bool,
+                _turn_id: &str,
+            ) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn on_sampling_submitted(&self, _message_ids: &[String]) {}
+            fn on_turn_finished_and_claim_next(
+                &self,
+                finished_turn_id: &str,
+                outcome: &TurnOutcome,
+                allow_chain: bool,
+            ) -> Option<super::super::NextAgentTurn> {
+                self.finished.lock().unwrap().push((
+                    finished_turn_id.to_string(),
+                    outcome.clone(),
+                    allow_chain,
+                ));
+                self.settled_notify.notify_waiters();
+                None
+            }
+            fn on_turn_denied_with_guidance(&self, _finished_turn_id: &str) -> GuidanceHandoff {
+                let turn_id = self.next_ids.lock().unwrap().pop_front().unwrap();
+                self.permit_alive.store(true, Ordering::SeqCst);
+                GuidanceHandoff::Handoff(super::super::NextAgentTurn {
+                    turn_id,
+                    origin_message_id: None,
+                    execution_permit: Some(Arc::new(PermitDropFlag(Arc::clone(
+                        &self.permit_alive,
+                    )))),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let write_target = cwd.join("held-release.txt");
+        let t1_started = Arc::new(tokio::sync::Notify::new());
+        let t1_release = Arc::new(tokio::sync::Notify::new());
+        let t2_started = Arc::new(tokio::sync::Notify::new());
+        let t2_release = Arc::new(tokio::sync::Notify::new());
+        let deny_call_gated =
+            |id: &str, started: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify>| {
+                sampler::ScriptedResponse::Gated {
+                    started,
+                    release,
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant(
+                            "",
+                            vec![protocol::ToolCall {
+                                id: id.into(),
+                                name: "write_file".into(),
+                                arguments: serde_json::json!({
+                                    "path": write_target.to_string_lossy(),
+                                    "content": "blocked"
+                                })
+                                .to_string(),
+                            }],
+                        ),
+                    }],
+                }
+            };
+        let scripts = vec![
+            deny_call_gated("call-1", Arc::clone(&t1_started), Arc::clone(&t1_release)),
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("user-q1-done", vec![]),
+            }]),
+            deny_call_gated("call-2", Arc::clone(&t2_started), Arc::clone(&t2_release)),
+            sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("user-q2-done", vec![]),
+            }]),
+        ];
+        let budget = protocol::ContentBudget::new(64 * 1024, 8 * 1024 * 1024);
+        let jsonl = cwd.join("holding-cancel.jsonl");
+        let (mut actor, cmd_tx, _rewind, probe, mut ev_rx) = build_actor_for_test(
+            jsonl.clone(),
+            cwd.clone(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            scripts,
+        );
+        let old_chat = actor.turn_ctx.chat.clone();
+        old_chat.shutdown_history().await.unwrap();
+        actor.turn_ctx.chat = chat::ChatStateHandle::spawn_with_environment_budget(
+            jsonl,
+            "sys".into(),
+            None,
+            Some(budget.clone()),
+        )
+        .await
+        .unwrap();
+        actor.turn_ctx.policy = tools::SessionPolicy {
+            writable_roots: vec![cwd.clone()],
+            ..Default::default()
+        };
+        actor
+            .turn_ctx
+            .sampler
+            .set_content_budget(Some(Arc::clone(&budget)));
+        actor.turn_ctx.events.bind_identity(
+            "holding-cancel",
+            "holding-cancel",
+            &actor.turn_ctx.chat.path(),
+            0,
+        );
+        actor.turn_ctx.executor_session_id = "holding-cancel".into();
+        actor.turn_ctx.events = actor
+            .turn_ctx
+            .events
+            .clone()
+            .with_policy(crate::EventDeliveryPolicy::Reliable(budget));
+        actor.turn_ctx.resume_queue_after_cancel = true;
+        actor.turn_ctx.permission = Arc::new(ScriptedReliablePerm {
+            inner: tools::AtomicPermission::deny_by_default(),
+            replies: Mutex::new(VecDeque::from([
+                tools::ApprovalReply::DenyWithGuidance("cancelled guidance 1".into()),
+                tools::ApprovalReply::DenyWithGuidance("cancelled guidance 2".into()),
+            ])),
+        });
+        let permit_alive = Arc::new(AtomicBool::new(false));
+        let settled_notify = Arc::new(tokio::sync::Notify::new());
+        let drainer = Arc::new(HandoffDrainer {
+            next_ids: Mutex::new(VecDeque::from([
+                "guidance-1".to_string(),
+                "guidance-2".to_string(),
+            ])),
+            permit_alive: Arc::clone(&permit_alive),
+            finished: Mutex::new(Vec::new()),
+            settled_notify: Arc::clone(&settled_notify),
+        });
+        actor.turn_ctx.inbox_drainer =
+            Some(Arc::clone(&drainer) as Arc<dyn super::super::AgentInboxDrainer>);
+        let actor_task = tokio::spawn(actor.run());
+
+        // Part A: `Cancel { drop_queue: false }` while parked in `holding_release`.
+        let (r1_tx, r1_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "turn-1".into(),
+                text: "first denied turn".into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to: r1_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), t1_started.notified())
+            .await
+            .unwrap();
+        let (q1_tx, q1_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "user-q1".into(),
+                text: "preserve user q1".into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to: q1_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        t1_release.notify_one();
+
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), r1_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            TurnOutcome::PermissionDenied
+        );
+
+        let mut latest_queue = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut saw_ended = false;
+            let mut saw_queued = false;
+            while !(saw_ended && saw_queued) {
+                let ev = ev_rx.recv().await.unwrap();
+                match &ev {
+                    SessionEvent::TurnEnded { prompt_id, .. } if prompt_id == "turn-1" => {
+                        saw_ended = true;
+                    }
+                    SessionEvent::PromptQueued { prompt_id, .. } if prompt_id == "guidance-1" => {
+                        saw_queued = true;
+                    }
+                    SessionEvent::PromptQueueState { queued, .. } => {
+                        latest_queue = queued.iter().map(|q| q.prompt_id.clone()).collect();
+                    }
+                    _ => {}
+                }
+                ev_rx.finish_write();
+            }
+        })
+        .await
+        .expect("must enter holding_release with guidance-1 queued");
+        assert!(permit_alive.load(Ordering::SeqCst));
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+
+        let (c1_tx, c1_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Cancel {
+                drop_queue: false,
+                quiet_drop: false,
+                respond_to: c1_tx,
+            })
+            .unwrap();
+        let restored1 = tokio::time::timeout(std::time::Duration::from_secs(5), c1_rx)
+            .await
+            .expect("Cancel during holding_release must ack promptly")
+            .unwrap();
+        assert!(restored1.is_empty());
+        assert!(
+            !permit_alive.load(Ordering::SeqCst),
+            "Cancel during holding_release must drop synthetic guidance execution permit"
+        );
+        assert!(
+            drainer
+                .finished
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, out, allow)| id == "guidance-1"
+                    && *out == TurnOutcome::Cancelled
+                    && !*allow),
+            "Cancel during holding_release must notify drainer for guidance-1: {:?}",
+            drainer.finished.lock().unwrap()
+        );
+
+        // Drain PromptCompletedBeforeStart & PromptQueueState before releasing `turn-1`.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut saw_before_start = false;
+            while !saw_before_start {
+                let ev = ev_rx.recv().await.unwrap();
+                match &ev {
+                    SessionEvent::PromptCompletedBeforeStart {
+                        prompt_id,
+                        outcome: TurnOutcome::Cancelled,
+                        ..
+                    } if prompt_id == "guidance-1" => {
+                        saw_before_start = true;
+                    }
+                    SessionEvent::PromptQueueState { queued, .. } => {
+                        latest_queue = queued.iter().map(|q| q.prompt_id.clone()).collect();
+                    }
+                    _ => {}
+                }
+                ev_rx.finish_write();
+            }
+        })
+        .await
+        .expect("guidance-1 must emit PromptCompletedBeforeStart(Cancelled)");
+        assert_eq!(latest_queue, vec!["user-q1".to_string()]);
+
+        cmd_tx
+            .send(SessionCommand::ReleaseTurn {
+                prompt_id: "turn-1".into(),
+            })
+            .unwrap();
+        // Wait for user-q1 to finish without auto-releasing turn-2 yet.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut q1_ended = false;
+            while !q1_ended {
+                let ev = ev_rx.recv().await.unwrap();
+                if let SessionEvent::TurnEnded { prompt_id, .. } = &ev {
+                    if prompt_id == "user-q1" {
+                        q1_ended = true;
+                    }
+                }
+                if let Some(tok) = ev_rx.last_write_token() {
+                    ev_rx.finish_write_token(tok);
+                } else {
+                    ev_rx.finish_write();
+                }
+            }
+        })
+        .await
+        .expect("user-q1 TurnEnded");
+
+        let out_q1 = tokio::time::timeout(std::time::Duration::from_secs(5), q1_rx)
+            .await
+            .expect("user-q1 must run after ReleaseTurn when resume_queue_after_cancel=true")
+            .unwrap();
+        assert_eq!(
+            out_q1,
+            TurnOutcome::Completed {
+                final_text: "user-q1-done".into()
+            }
+        );
+        cmd_tx
+            .send(SessionCommand::ReleaseTurn {
+                prompt_id: "user-q1".into(),
+            })
+            .unwrap();
+
+        // Part B: `CancelTurn { expected_turn_id: Some("guidance-2") }` while parked in `holding_release`.
+        let (r2_tx, r2_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "turn-2".into(),
+                text: "second denied turn".into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to: r2_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), t2_started.notified())
+            .await
+            .unwrap();
+        let (q2_tx, q2_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "user-q2".into(),
+                text: "preserve user q2".into(),
+                image_spans: vec![],
+                route: FollowUpRoute::Queue,
+                respond_to: q2_tx,
+                accepted_to: None,
+                client_submission: None,
+            })
+            .unwrap();
+        t2_release.notify_one();
+
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), r2_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            TurnOutcome::PermissionDenied
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut saw_ended = false;
+            let mut saw_queued = false;
+            while !(saw_ended && saw_queued) {
+                let ev = ev_rx.recv().await.unwrap();
+                match &ev {
+                    SessionEvent::TurnEnded { prompt_id, .. } if prompt_id == "turn-2" => {
+                        saw_ended = true;
+                    }
+                    SessionEvent::PromptQueued { prompt_id, .. } if prompt_id == "guidance-2" => {
+                        saw_queued = true;
+                    }
+                    SessionEvent::PromptQueueState { queued, .. } => {
+                        latest_queue = queued.iter().map(|q| q.prompt_id.clone()).collect();
+                    }
+                    _ => {}
+                }
+                if let Some(tok) = ev_rx.last_write_token() {
+                    ev_rx.finish_write_token(tok);
+                } else {
+                    ev_rx.finish_write();
+                }
+            }
+        })
+        .await
+        .expect("must enter holding_release with guidance-2 queued");
+        assert!(permit_alive.load(Ordering::SeqCst));
+
+        // Stale CancelTurn IDs while idle in holding_release must still return StaleOrIdle.
+        let (stale_tx, stale_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::CancelTurn {
+                expected_turn_id: Some("turn-2".into()),
+                respond_to: stale_tx,
+            })
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), stale_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            tools::HostCancelOutcome::StaleOrIdle
+        );
+
+        let (ct_tx, ct_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::CancelTurn {
+                expected_turn_id: Some("guidance-2".into()),
+                respond_to: ct_tx,
+            })
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), ct_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            tools::HostCancelOutcome::Confirmed
+        );
+        assert!(
+            !permit_alive.load(Ordering::SeqCst),
+            "CancelTurn on queued guidance-2 during holding_release must release permit"
+        );
+        assert!(
+            drainer
+                .finished
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, out, allow)| id == "guidance-2"
+                    && *out == TurnOutcome::Cancelled
+                    && !*allow),
+            "CancelTurn on guidance-2 must notify drainer: {:?}",
+            drainer.finished.lock().unwrap()
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut saw_before_start = false;
+            while !saw_before_start {
+                let ev = ev_rx.recv().await.unwrap();
+                match &ev {
+                    SessionEvent::PromptCompletedBeforeStart {
+                        prompt_id,
+                        outcome: TurnOutcome::Cancelled,
+                        ..
+                    } if prompt_id == "guidance-2" => {
+                        saw_before_start = true;
+                    }
+                    SessionEvent::PromptQueueState { queued, .. } => {
+                        latest_queue = queued.iter().map(|q| q.prompt_id.clone()).collect();
+                    }
+                    _ => {}
+                }
+                if let Some(tok) = ev_rx.last_write_token() {
+                    ev_rx.finish_write_token(tok);
+                } else {
+                    ev_rx.finish_write();
+                }
+            }
+        })
+        .await
+        .expect("guidance-2 must emit PromptCompletedBeforeStart(Cancelled)");
+        assert_eq!(latest_queue, vec!["user-q2".to_string()]);
+
+        cmd_tx
+            .send(SessionCommand::ReleaseTurn {
+                prompt_id: "turn-2".into(),
+            })
+            .unwrap();
+        let drain_bg = tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                if let Some(tok) = ev_rx.last_write_token() {
+                    ev_rx.finish_write_token(tok);
+                } else {
+                    ev_rx.finish_write();
+                }
+                if let SessionEvent::TurnEnded { prompt_id, .. } = ev {
+                    let _ = cmd_tx.send(SessionCommand::ReleaseTurn { prompt_id });
+                }
+            }
+            cmd_tx
+        });
+        let out_q2 = tokio::time::timeout(std::time::Duration::from_secs(5), q2_rx)
+            .await
+            .expect("user-q2 must run after ReleaseTurn when resume_queue_after_cancel=true")
+            .unwrap();
+        assert_eq!(
+            out_q2,
+            TurnOutcome::Completed {
+                final_text: "user-q2-done".into()
+            }
+        );
+
+        let all_reqs = probe.captured_requests();
+        assert_eq!(all_reqs.len(), 4);
+        let saw_cancelled_guidance = all_reqs.iter().any(|req| {
+            req.items.iter().any(|item| match item {
+                protocol::ConversationItem::User(u) => {
+                    u.content.contains("cancelled guidance 1")
+                        || u.content.contains("cancelled guidance 2")
+                }
+                _ => false,
+            })
+        });
+        assert!(
+            !saw_cancelled_guidance,
+            "cancelled approval guidance must NEVER execute after ReleaseTurn: {all_reqs:?}"
+        );
+
+        drain_bg.abort();
+        let _ = drain_bg.await;
+        drop(actor_task);
     }
 }
