@@ -166,11 +166,12 @@ impl TuiView {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.rail_press {
-                    self.handle_rail_control_release(Position::new(mouse.column, mouse.row));
+                    let event =
+                        self.handle_rail_control_release(Position::new(mouse.column, mouse.row));
                     self.rail_press = false;
                     self.pointer_dragged = false;
                     self.header_toggle_arm = None;
-                    return None;
+                    return event;
                 }
                 if self.modal_pointer_capture {
                     self.modal_pointer_capture = false;
@@ -381,6 +382,17 @@ impl TuiView {
             return true;
         }
         self.overlays.modal_list.detail_scroll = 0;
+        if self.overlays.changes.is_some() {
+            let (visible_rows, total_rows) = self.changes_viewport_metrics();
+            changes_overlay::scroll_by(
+                self.overlays.changes.as_mut().unwrap(),
+                dir,
+                visible_rows,
+                total_rows,
+            );
+            self.dirty = true;
+            return true;
+        }
         if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
             || self.overlays.settings.is_some()

@@ -39,6 +39,7 @@ pub(crate) enum RailTodoMode {
 pub(crate) enum RailControl {
     ToggleGroup(RailGroupKind),
     ToggleFilter(RailGroupKind),
+    OpenChanges,
 }
 
 /// One logical group and its final, content-relative layout. Rows are never clipped
@@ -202,6 +203,7 @@ pub(crate) struct RailFrame {
     pub separate_blocks: bool,
     pub todo_rows: u16,
     pub todo_area: Rect,
+    pub changes_area: Rect,
 }
 
 pub(crate) struct RailInput<'a> {
@@ -352,12 +354,15 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
             } else {
                 Rect::default()
             };
-            if let Some(changes) = changes {
-                y = y
-                    .saturating_add(changes.height() as u16)
-                    .saturating_add(gap);
+            let changes_area = if let Some(changes) = changes {
+                let height = changes.height() as u16;
+                let rect = Rect::new(0, y, RAIL_CONTENT_COLS as u16, height);
+                y = y.saturating_add(height).saturating_add(gap);
                 blocks.push(RailBlock::Changes(changes));
-            }
+                rect
+            } else {
+                Rect::default()
+            };
             if let Some(mut plan) = running.take() {
                 plan.place(y, task_height);
                 blocks.push(RailBlock::Running(plan));
@@ -375,6 +380,7 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
                 separate_blocks: blanks && pieces > 1,
                 todo_rows,
                 todo_area,
+                changes_area,
             };
         }
         let agent_min = subagents
@@ -445,6 +451,7 @@ fn closed_frame(wants_todo: bool) -> RailFrame {
         separate_blocks: false,
         todo_rows: 0,
         todo_area: Rect::default(),
+        changes_area: Rect::default(),
     }
 }
 
@@ -1006,5 +1013,43 @@ mod tests {
         assert_eq!(subagent_lines(&restored).len(), 3);
         let preferred = show(15, &subagents, &todos, true, &changes, &running);
         assert_eq!(preferred.todo, RailTodoMode::Summary);
+    }
+
+    #[test]
+    fn rail_changes_records_relative_changes_area() {
+        let subagents = vec![agent(
+            "agent-1",
+            AgentStatus::Running,
+            Some("parent task"),
+            None,
+            None,
+            None,
+        )];
+        let changes_ready = changes(
+            ChangesAvailability::Ready,
+            vec![file("only.rs", FileChangeStatus::Added, Some(3), Some(1))],
+        );
+        let roomy = show(20, &subagents, &[], false, &changes_ready, &[]);
+        // Subagents takes rows 0..3, blank gap row 3, bordered changes badge rows 4..7.
+        assert_eq!(
+            roomy.changes_area,
+            ratatui::layout::Rect::new(0, 4, RAIL_CONTENT_COLS as u16, 3)
+        );
+
+        let compact = show(1, &[], &[], false, &changes_ready, &[]);
+        assert_eq!(
+            compact.changes_area,
+            ratatui::layout::Rect::new(0, 0, RAIL_CONTENT_COLS as u16, 1)
+        );
+
+        let loading = changes(ChangesAvailability::Loading, Vec::new());
+        let loading_frame = show(10, &[], &[], false, &loading, &[]);
+        assert_eq!(
+            loading_frame.changes_area,
+            ratatui::layout::Rect::new(0, 0, RAIL_CONTENT_COLS as u16, 1)
+        );
+
+        let empty = show(20, &subagents, &[], false, &empty_changes(), &[]);
+        assert_eq!(empty.changes_area, ratatui::layout::Rect::default());
     }
 }

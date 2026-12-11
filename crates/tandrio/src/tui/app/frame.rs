@@ -1,6 +1,8 @@
 use super::super::card::ScreenLayout;
 use super::super::rail::activity::RailGroupKind;
-use super::super::rail::{plan_rail, RailBlock, RailChanges, RailFrame, RailInput, RailTodoMode};
+use super::super::rail::{
+    plan_rail, RailBlock, RailChanges, RailControl, RailFrame, RailInput, RailTodoMode,
+};
 use super::super::TodoPalette;
 use super::activity_rail::{paint_activity_group, placed, RailActivityPaint};
 use super::cards::CardPresentation;
@@ -442,6 +444,13 @@ impl TuiView {
         };
 
         let modal_notice = self.toast.as_ref().filter(|_| modal_toast);
+        let changes_loading_new_turn = self.changes_loading_for_new_turn();
+        let changes_turn_scope = self.changes_turn_scope();
+        let changes_in_subagent = !self.subagent_view_stack.is_empty();
+        let changes_snapshot = &self.changes;
+        let changes_parent_id = self.bound_changes_session.as_str();
+        let changes_parent_name = self.bound_changes_parent_name.as_deref();
+        let changes_state = self.overlays.changes.as_mut().filter(|_| !hide_modals);
         let agents_state = self.overlays.agents.as_mut().filter(|_| !hide_modals);
         let prompt_history = self
             .overlays
@@ -747,6 +756,21 @@ impl TuiView {
                             }
                         }
                     }
+                }
+                if let Some(state) = changes_state {
+                    changes_overlay::render(
+                        f,
+                        chrome,
+                        state,
+                        changes_overlay::ChangesRenderContext {
+                            snapshot: changes_snapshot,
+                            loading_new_turn: changes_loading_new_turn,
+                            turn_scope: changes_turn_scope,
+                            parent_session_id: changes_parent_id,
+                            parent_session_name: changes_parent_name,
+                            in_subagent: changes_in_subagent,
+                        },
+                    );
                 }
                 if let Some(mut toast_line) = draw_toast {
                     let mut area = toast_a;
@@ -1116,7 +1140,13 @@ fn rail_content_lines(
                 paint.lists.extend(group.lists);
                 paint.running_cells.extend(group.running_cells);
             }
-            RailPiece::Changes(changes) => paint_changes(&mut rows, *changes, width),
+            RailPiece::Changes(changes) => {
+                paint_changes(&mut rows, *changes, width);
+                let rect = placed(frame.changes_area, rail_content_rect(rail));
+                if rect.width > 0 && rect.height > 0 {
+                    paint.controls.push((RailControl::OpenChanges, rect));
+                }
+            }
             RailPiece::Todo => {
                 let lines = match frame.todo {
                     RailTodoMode::Summary => render_todo_summary(todos, width, palette),

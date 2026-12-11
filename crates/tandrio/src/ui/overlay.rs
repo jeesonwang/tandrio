@@ -31,7 +31,6 @@ pub enum OverlayKind {
     Delete,
     Settings,
     Tasks,
-    #[cfg_attr(not(test), allow(dead_code))]
     Changes,
 }
 

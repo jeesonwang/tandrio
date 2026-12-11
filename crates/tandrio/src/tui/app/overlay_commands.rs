@@ -198,7 +198,14 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
-                OverlayOpen::Changes => OverlayAck::Unhosted,
+                OverlayOpen::Changes => {
+                    self.cancel_esc_arm();
+                    let ack = self.overlays.open(OverlayOpen::Changes);
+                    self.dismiss_peer_modals(OverlayKind::Changes);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
             },
             OverlayCommand::Refresh(refresh) => {
                 let hosted = match &refresh {
@@ -330,7 +337,12 @@ impl TuiView {
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }
-                    OverlayKind::Changes => {}
+                    OverlayKind::Changes => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Changes);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
                 }
                 if kind != OverlayKind::Queue {
                     self.sync_queue_card_slot();

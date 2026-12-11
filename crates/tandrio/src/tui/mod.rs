@@ -29,7 +29,6 @@ mod tool_renderers;
 mod transcript;
 mod turn_status;
 mod wrap;
-#[cfg_attr(not(test), allow(unused_imports))]
 pub use app::ChangesTurnScope;
 pub use app::TuiView;
 pub(crate) use clipboard::prewarm_image_pasteboard;

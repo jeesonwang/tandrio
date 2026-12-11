@@ -42,6 +42,7 @@ impl TuiView {
             || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()
+            || self.overlays.changes.is_some()
             || self.overlays.queue_focused()
             || self.slash_card_open()
             || (self.mention_card_open()

@@ -19010,23 +19010,48 @@ mod resume_live_source_tests {
         wait_for_recorded(&systems, "invalid usage for /changes; usage: /changes").await;
 
         input_tx.send(InputEvent::Line("/changes".into())).unwrap();
-        wait_for_recorded(&systems, "No recorded changes this turn").await;
+        timeout(Duration::from_secs(2), async {
+            while !shared_tui
+                .lock()
+                .unwrap()
+                .overlay_open(OverlayKind::Changes)
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("/changes must host OverlayKind::Changes on TuiView");
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .overlay(OverlayCommand::Close(OverlayKind::Changes)),
+            OverlayAck::Hosted
+        );
+        assert!(!shared_tui
+            .lock()
+            .unwrap()
+            .overlay_open(OverlayKind::Changes));
 
         input_tx.send(InputEvent::OpenChanges).unwrap();
         timeout(Duration::from_secs(2), async {
-            while systems
+            while !shared_tui
                 .lock()
-                .expect("systems")
-                .iter()
-                .filter(|line| line.as_str() == "No recorded changes this turn")
-                .count()
-                < 2
+                .unwrap()
+                .overlay_open(OverlayKind::Changes)
             {
                 sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .expect("InputEvent::OpenChanges must route to open_changes_overlay_or_text");
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .overlay(OverlayCommand::Close(OverlayKind::Changes)),
+            OverlayAck::Hosted
+        );
 
         // Subagent composer /changes and /changes extra handling.
         {
@@ -19117,12 +19142,26 @@ mod resume_live_source_tests {
             "/changes without images must not invoke the user `changes` skill"
         );
         assert!(
-            view.systems
+            view.overlay_open(OverlayKind::Changes),
+            "plain /changes should host OverlayKind::Changes"
+        );
+        assert_eq!(
+            view.overlay(OverlayCommand::Close(OverlayKind::Changes)),
+            OverlayAck::Hosted
+        );
+
+        // Unhosted view still falls back to system text summary.
+        let mut null_view = RecordingView::new();
+        rt.dispatch_input(InputEvent::Line("/changes".into()), &mut null_view)
+            .await;
+        assert!(
+            null_view
+                .systems
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|line| line == "Turn changes unavailable"),
-            "plain /changes should reach open_changes_overlay_or_text"
+            "unhosted /changes should fall back to text summary"
         );
 
         // With image attachment via ComposerSubmit: `/changes` rejects images and never invokes skill or model prompt.

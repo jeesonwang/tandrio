@@ -179,10 +179,25 @@ impl TuiView {
             || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()
+            || self.overlays.changes.is_some()
             || queue_was_focused
         {
             self.cancel_esc_arm();
             self.sync_subagents_overlay();
+            if self.overlays.changes.is_some() {
+                let (visible_rows, total_rows) = self.changes_viewport_metrics();
+                let page_step = visible_rows.max(1) as i32;
+                let action = changes_overlay::handle_key(
+                    self.overlays.changes.as_mut().unwrap(),
+                    key,
+                    page_step,
+                    total_rows,
+                );
+                if action == changes_overlay::ChangesKeyAction::Close {
+                    self.close_modal();
+                }
+                return None;
+            }
             if self.overlays.subagents.is_some()
                 && key.code == KeyCode::Enter
                 && key.modifiers.is_empty()
@@ -448,6 +463,7 @@ impl TuiView {
         self.overlays.rename = None;
         self.overlays.settings = None;
         self.overlays.tasks = None;
+        self.overlays.changes = None;
         self.overlays.mcps = None;
         self.overlays.skills = None;
         self.overlays.resume = None;

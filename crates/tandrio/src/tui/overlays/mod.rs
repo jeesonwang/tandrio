@@ -1,3 +1,4 @@
+pub(crate) mod changes;
 pub(crate) mod copy;
 pub(crate) mod delete;
 pub(crate) mod effort;
@@ -34,6 +35,7 @@ use crate::tui::clipboard::CopyKind;
 use crate::ui::{InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh};
 use shell::QueuedPromptView;
 
+pub(crate) use changes::ChangesState;
 pub(crate) use copy::CopyState;
 pub(crate) use delete::DeleteState;
 pub(crate) use effort::EffortState;
@@ -98,6 +100,7 @@ pub(crate) struct OverlayHost {
     pub delete: Option<DeleteState>,
     pub settings: Option<SettingsSnapshot>,
     pub tasks: Option<TasksState>,
+    pub changes: Option<ChangesState>,
     pub modal_list: ModalListState,
     pub modal_chrome: ModalWindowState,
     clipboard_copy: Option<(CopyKind, String)>,
@@ -130,6 +133,7 @@ impl Default for OverlayHost {
             delete: None,
             settings: None,
             tasks: None,
+            changes: None,
             modal_list: ModalListState::new(),
             modal_chrome: ModalWindowState::new(),
             clipboard_copy: None,
@@ -278,7 +282,12 @@ impl OverlayHost {
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
             }
-            OverlayOpen::Changes => OverlayAck::Unhosted,
+            OverlayOpen::Changes => {
+                self.changes = Some(ChangesState::default());
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
         }
     }
 
@@ -364,7 +373,7 @@ impl OverlayHost {
             OverlayKind::Delete => self.delete = None,
             OverlayKind::Settings => self.settings = None,
             OverlayKind::Tasks => self.tasks = None,
-            OverlayKind::Changes => {}
+            OverlayKind::Changes => self.changes = None,
         }
         if matches!(
             kind,
@@ -375,6 +384,7 @@ impl OverlayHost {
                 | OverlayKind::Agents
                 | OverlayKind::Settings
                 | OverlayKind::Tasks
+                | OverlayKind::Changes
         ) {
             self.modal_list = ModalListState::new();
             self.modal_chrome = ModalWindowState::new();
@@ -401,6 +411,7 @@ impl OverlayHost {
         self.delete = None;
         self.settings = None;
         self.tasks = None;
+        self.changes = None;
         self.modal_list = ModalListState::new();
         self.modal_chrome = ModalWindowState::new();
     }
@@ -489,7 +500,7 @@ impl OverlayHost {
             OverlayKind::Delete => self.delete.is_some(),
             OverlayKind::Settings => self.settings.is_some(),
             OverlayKind::Tasks => self.tasks.is_some(),
-            OverlayKind::Changes => false,
+            OverlayKind::Changes => self.changes.is_some(),
         }
     }
 
@@ -902,6 +913,9 @@ impl OverlayHost {
         }
         if keep != OverlayKind::Tasks {
             self.tasks = None;
+        }
+        if keep != OverlayKind::Changes {
+            self.changes = None;
         }
         self.copy = None;
         self.status = None;

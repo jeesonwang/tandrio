@@ -32,14 +32,12 @@ impl TuiView {
         self.dirty = true;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn changes_loading_for_new_turn(&self) -> bool {
         self.active_parent_turn_id
             .as_deref()
             .is_some_and(|id| self.changes.turn_id.as_deref() != Some(id))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn changes_turn_scope(&self) -> ChangesTurnScope {
         if self.active_parent_turn_id.is_some() {
             ChangesTurnScope::CurrentTurn
@@ -48,6 +46,19 @@ impl TuiView {
         } else {
             ChangesTurnScope::None
         }
+    }
+
+    pub(super) fn changes_viewport_metrics(&self) -> (usize, usize) {
+        let area = self.overlay_area_for(self.geometry.rail_area);
+        let ctx = changes_overlay::ChangesRenderContext {
+            snapshot: &self.changes,
+            loading_new_turn: self.changes_loading_for_new_turn(),
+            turn_scope: self.changes_turn_scope(),
+            parent_session_id: &self.bound_changes_session,
+            parent_session_name: self.bound_changes_parent_name.as_deref(),
+            in_subagent: !self.subagent_view_stack.is_empty(),
+        };
+        changes_overlay::viewport_metrics(area, &ctx)
     }
 
     #[cfg(test)]
@@ -70,7 +81,8 @@ impl TuiView {
         if snapshot == &self.changes {
             return;
         }
-        let paint_changed = changes_paint_key(&self.changes) != changes_paint_key(snapshot);
+        let paint_changed = changes_paint_key(&self.changes) != changes_paint_key(snapshot)
+            || self.overlays.changes.is_some();
         self.changes = snapshot.clone();
         if paint_changed {
             self.dirty = true;

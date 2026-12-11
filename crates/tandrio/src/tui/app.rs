@@ -80,13 +80,13 @@ use super::file_mentions::{
 use super::input_box::{image_paths_from_paste, input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
 use super::overlays::{
-    copy as copy_overlay, delete as delete_overlay, effort as effort_overlay, fork as fork_overlay,
-    help as help_overlay, mcps as mcps_overlay, model as model_overlay,
-    overlay_blocks_modified_char, permission as permission_overlay, queue as queue_overlay,
-    rename as rename_overlay, resume as resume_overlay, rewind as rewind_overlay,
-    settings as settings_overlay, skills as skills_overlay, status as status_overlay,
-    subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx, OverlayHost, OverlayLayout,
-    QueueState, RewindState,
+    changes as changes_overlay, copy as copy_overlay, delete as delete_overlay,
+    effort as effort_overlay, fork as fork_overlay, help as help_overlay, mcps as mcps_overlay,
+    model as model_overlay, overlay_blocks_modified_char, permission as permission_overlay,
+    queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
+    rewind as rewind_overlay, settings as settings_overlay, skills as skills_overlay,
+    status as status_overlay, subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx,
+    OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -260,7 +260,6 @@ impl TuiTerminal {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangesTurnScope {
     CurrentTurn,
@@ -727,6 +726,7 @@ impl TuiView {
             || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()
+            || self.overlays.changes.is_some()
             || self.overlays.queue_painted()
         {
             return false;
