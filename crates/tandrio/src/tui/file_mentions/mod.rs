@@ -1,11 +1,32 @@
 use std::borrow::Cow;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use protocol::file_mention::{parse_line_suffix, parse_quoted_path, MentionLines};
+
+pub(crate) mod cache;
+#[cfg(test)]
+mod perf_tests;
+pub(crate) mod search;
+
+#[allow(unused_imports, dead_code)]
+// Consumed by background worker & TUI completion in Tasks 2-3.
+pub(crate) use cache::{CachedDirScan, DirCacheKey, MentionDirCache};
+#[allow(unused_imports, dead_code)]
+// Consumed by background worker & TUI completion in Tasks 2-3.
+pub(crate) use search::{
+    list_shallow_dir_entries, rank_bounded_mentions, MentionRankSignals, OwnedMentionHit,
+};
+
+#[allow(dead_code)] // Consumed by Task 2 background search worker.
+pub(crate) const DEEP_SEARCH_TIMEOUT: Duration = Duration::from_millis(1500);
+#[allow(dead_code)] // Consumed by Task 2/3 candidate capping.
+pub(crate) const MAX_MENTION_CANDIDATES: usize = 25;
+pub(crate) const DIR_CACHE_TTL: Duration = Duration::from_secs(2);
+pub(crate) const MAX_DIR_CACHE_ENTRIES: usize = 100;
 
 const MAX_MENTION_FILES: usize = 5000;
 const GIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -69,47 +90,170 @@ pub(crate) fn rank_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<M
     hits.into_iter().map(|(_, _, hit)| hit).collect()
 }
 
-fn fuzzy_match(path: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
-    let hay: Vec<char> = path.chars().collect();
-    let mut indices = Vec::with_capacity(needle.chars().count());
-    let mut pos = 0;
-    for want in needle.chars() {
-        let found = hay[pos..]
-            .iter()
-            .position(|got| got.eq_ignore_ascii_case(&want))?;
-        let idx = pos + found;
-        indices.push(idx);
-        pos = idx + 1;
+pub(crate) fn fuzzy_match(path: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
+    fuzzy_match_impl(path, needle, true)
+}
+
+pub(crate) fn fuzzy_match_score(path: &str, needle: &str) -> Option<i32> {
+    fuzzy_match_impl(path, needle, false).map(|(score, _)| score)
+}
+
+fn fuzzy_match_impl(path: &str, needle: &str, collect_indices: bool) -> Option<(i32, Vec<usize>)> {
+    if needle.is_empty() {
+        return Some((32 - path.chars().count() as i32, Vec::new()));
     }
-    let basename_start = path
-        .rfind('/')
-        .map(|byte| path[..byte + 1].chars().count())
-        .unwrap_or(0);
+
+    let basename_byte = path.rfind('/');
+    let mut needle_chars = needle.chars();
+    let mut want = needle_chars.next();
+    let mut prev_char: Option<char> = None;
+    let mut prev_match_idx: Option<usize> = None;
     let mut score = 0i32;
-    let mut prev = None;
-    for &idx in &indices {
-        if prev == Some(idx.saturating_sub(1)) {
-            score += 16;
-        } else {
-            score += 1;
+    let mut all_in_basename = true;
+    let mut total_chars = 0usize;
+    let mut indices = if collect_indices {
+        Vec::with_capacity(needle.chars().count())
+    } else {
+        Vec::new()
+    };
+
+    for (char_idx, (byte_pos, got)) in path.char_indices().enumerate() {
+        if let Some(w) = want {
+            if got.eq_ignore_ascii_case(&w) {
+                if collect_indices {
+                    indices.push(char_idx);
+                }
+                if prev_match_idx == Some(char_idx.saturating_sub(1)) {
+                    score += 16;
+                } else {
+                    score += 1;
+                }
+                let at_boundary = char_idx == 0
+                    || prev_char.is_some_and(|ch| matches!(ch, '/' | '_' | '-' | '.'));
+                if at_boundary {
+                    score += 8;
+                }
+                let in_basename = basename_byte.is_none_or(|b| byte_pos > b);
+                if in_basename {
+                    score += 4;
+                } else {
+                    all_in_basename = false;
+                }
+                prev_match_idx = Some(char_idx);
+                want = needle_chars.next();
+                if want.is_none() {
+                    total_chars = char_idx + 1 + path[byte_pos + got.len_utf8()..].chars().count();
+                    break;
+                }
+            }
         }
-        let at_boundary = idx == 0
-            || hay
-                .get(idx - 1)
-                .is_some_and(|ch| matches!(ch, '/' | '_' | '-' | '.'));
-        if at_boundary {
-            score += 8;
-        }
-        if idx >= basename_start {
-            score += 4;
-        }
-        prev = Some(idx);
+        prev_char = Some(got);
+        total_chars = char_idx + 1;
     }
-    if indices.iter().all(|&idx| idx >= basename_start) {
+
+    if want.is_some() {
+        return None;
+    }
+    if all_in_basename {
         score += 32;
     }
-    score -= hay.len() as i32;
+    score -= total_chars as i32;
     Some((score, indices))
+}
+
+#[allow(dead_code)] // Consumed by Task 2/3 prefix-scoped search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MentionScope {
+    pub dir_prefix: String,
+    pub dir_path: PathBuf,
+    pub local_needle: String,
+    pub normalized_needle: String,
+    pub escaped_workspace: bool,
+}
+
+fn decode_mention_scope_input(raw_needle: &str) -> Cow<'_, str> {
+    let trimmed = mention_filter_needle(raw_needle);
+    if let Some(contents) = trimmed.strip_prefix('"') {
+        if let Some((path, _)) = parse_quoted_path(contents) {
+            return path;
+        }
+    }
+    Cow::Borrowed(trimmed)
+}
+
+fn has_workspace_escape(decoded: &str) -> bool {
+    if decoded.starts_with('/') || decoded.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\'))
+    {
+        return true;
+    }
+    if decoded.split('/').any(|seg| seg == "..") {
+        return true;
+    }
+    #[cfg(windows)]
+    if Path::new(decoded).components().any(|c| {
+        matches!(
+            c,
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir
+        )
+    }) {
+        return true;
+    }
+    false
+}
+
+/// Parses a raw `@` mention query into a workspace-bounded directory scope.
+#[allow(dead_code)] // Consumed by Task 2/3 prefix-scoped search.
+pub(crate) fn parse_mention_scope(workspace_root: &Path, raw_needle: &str) -> MentionScope {
+    let decoded = decode_mention_scope_input(raw_needle);
+    if has_workspace_escape(&decoded) {
+        return MentionScope {
+            dir_prefix: String::new(),
+            dir_path: PathBuf::new(),
+            local_needle: String::new(),
+            normalized_needle: String::new(),
+            escaped_workspace: true,
+        };
+    }
+
+    let (dir_prefix, local_needle) = if let Some((raw_dir, raw_local)) = decoded.rsplit_once('/') {
+        let normalized_dir = raw_dir
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        (normalized_dir, raw_local.to_string())
+    } else {
+        (String::new(), decoded.into_owned())
+    };
+
+    let normalized_needle = if dir_prefix.is_empty() {
+        local_needle.clone()
+    } else {
+        format!("{dir_prefix}/{local_needle}")
+    };
+
+    let dir_path = if dir_prefix.is_empty() {
+        workspace_root.to_path_buf()
+    } else {
+        dir_prefix
+            .split('/')
+            .fold(workspace_root.to_path_buf(), |acc, seg| acc.join(seg))
+    };
+
+    MentionScope {
+        dir_prefix,
+        dir_path,
+        local_needle,
+        normalized_needle,
+        escaped_workspace: false,
+    }
 }
 
 pub fn mention_filter_needle(text: &str) -> &str {
@@ -674,5 +818,156 @@ mod tests {
         assert!(mention_chip_parts("src/main.rs").is_empty());
         assert_eq!(mention_filter_needle("@src/a.rs:10-50"), "src/a.rs");
         assert_eq!(mention_chip_parts("@@foo"), vec![("@", At), ("@foo", Path)]);
+    }
+
+    #[test]
+    fn parse_mention_scope_extracts_prefix_and_rejects_escape() {
+        let root = Path::new("/tmp/workspace");
+
+        let s = parse_mention_scope(root, "@foo");
+        assert_eq!(s.dir_prefix, "");
+        assert_eq!(s.dir_path, root);
+        assert_eq!(s.local_needle, "foo");
+        assert_eq!(s.normalized_needle, "foo");
+        assert!(!s.escaped_workspace);
+
+        let s = parse_mention_scope(root, "@src/ui/card");
+        assert_eq!(s.dir_prefix, "src/ui");
+        assert_eq!(s.dir_path, root.join("src").join("ui"));
+        assert_eq!(s.local_needle, "card");
+        assert_eq!(s.normalized_needle, "src/ui/card");
+        assert!(!s.escaped_workspace);
+
+        let s = parse_mention_scope(root, "@./src/");
+        assert_eq!(s.dir_prefix, "src");
+        assert_eq!(s.dir_path, root.join("src"));
+        assert_eq!(s.local_needle, "");
+        assert_eq!(s.normalized_needle, "src/");
+        assert!(!s.escaped_workspace);
+
+        let s = parse_mention_scope(root, "@./foo");
+        assert_eq!(s.dir_prefix, "");
+        assert_eq!(s.dir_path, root);
+        assert_eq!(s.local_needle, "foo");
+        assert_eq!(s.normalized_needle, "foo");
+        assert!(!s.escaped_workspace);
+
+        let s = parse_mention_scope(root, r#"@"docs/sub dir/note""#);
+        assert_eq!(s.dir_prefix, "docs/sub dir");
+        assert_eq!(s.dir_path, root.join("docs").join("sub dir"));
+        assert_eq!(s.local_needle, "note");
+        assert_eq!(s.normalized_needle, "docs/sub dir/note");
+        assert!(!s.escaped_workspace);
+
+        let s = parse_mention_scope(root, r#"@"docs/sub dir/note":L3-L8"#);
+        assert_eq!(s.dir_prefix, "docs/sub dir");
+        assert_eq!(s.local_needle, "note");
+        assert_eq!(s.normalized_needle, "docs/sub dir/note");
+        assert!(!s.escaped_workspace);
+
+        let s = parse_mention_scope(root, r#"@"docs/\"plan\"/note":3-8"#);
+        assert_eq!(s.dir_prefix, r#"docs/"plan""#);
+        assert_eq!(s.local_needle, "note");
+        assert_eq!(s.normalized_needle, r#"docs/"plan"/note"#);
+        assert!(!s.escaped_workspace);
+
+        let s = parse_mention_scope(root, "@.");
+        assert_eq!(s.dir_prefix, "");
+        assert_eq!(s.local_needle, ".");
+        assert_eq!(s.normalized_needle, ".");
+        assert!(!s.escaped_workspace);
+
+        let s = parse_mention_scope(root, "@./");
+        assert_eq!(s.dir_prefix, "");
+        assert_eq!(s.local_needle, "");
+        assert_eq!(s.normalized_needle, "");
+        assert!(!s.escaped_workspace);
+
+        let s = parse_mention_scope(root, r"@a\b.rs");
+        assert_eq!(s.dir_prefix, "");
+        assert_eq!(s.local_needle, r"a\b.rs");
+        assert_eq!(s.normalized_needle, r"a\b.rs");
+        assert!(!s.escaped_workspace);
+
+        for escaped in [
+            "@../outside/a",
+            "@./../outside/a",
+            "@src/../../outside",
+            "@src/..",
+            "@/etc/passwd",
+            "@C:/Windows/System32",
+            r"@C:\Windows\System32",
+            r"@\\server\share\file",
+        ] {
+            let s = parse_mention_scope(root, escaped);
+            assert!(s.escaped_workspace, "expected escape for {escaped}: {s:?}");
+        }
+    }
+
+    #[test]
+    fn fuzzy_match_matches_reference_scoring_and_indices() {
+        fn reference_fuzzy_match(path: &str, needle: &str) -> Option<(i32, Vec<usize>)> {
+            let hay: Vec<char> = path.chars().collect();
+            let mut indices = Vec::with_capacity(needle.chars().count());
+            let mut pos = 0;
+            for want in needle.chars() {
+                let found = hay[pos..]
+                    .iter()
+                    .position(|got| got.eq_ignore_ascii_case(&want))?;
+                let idx = pos + found;
+                indices.push(idx);
+                pos = idx + 1;
+            }
+            let basename_start = path
+                .rfind('/')
+                .map(|byte| path[..byte + 1].chars().count())
+                .unwrap_or(0);
+            let mut score = 0i32;
+            let mut prev = None;
+            for &idx in &indices {
+                if prev == Some(idx.saturating_sub(1)) {
+                    score += 16;
+                } else {
+                    score += 1;
+                }
+                let at_boundary = idx == 0
+                    || hay
+                        .get(idx - 1)
+                        .is_some_and(|ch| matches!(ch, '/' | '_' | '-' | '.'));
+                if at_boundary {
+                    score += 8;
+                }
+                if idx >= basename_start {
+                    score += 4;
+                }
+                prev = Some(idx);
+            }
+            if indices.iter().all(|&idx| idx >= basename_start) {
+                score += 32;
+            }
+            score -= hay.len() as i32;
+            Some((score, indices))
+        }
+
+        let cases = [
+            ("src/Main.rs", "mn"),
+            ("src/Main.rs", "main"),
+            ("src/Main.rs", ""),
+            ("a/中文/设计 notes.rs", "设n"),
+            ("a/中文/设计 notes.rs", "a设s"),
+            ("main.rs", "main"),
+            ("ab.rs", "ab"),
+            ("a/x/b/y.rs", "ab"),
+            ("missing.rs", "xyz"),
+        ];
+        for (path, needle) in cases {
+            let expected = reference_fuzzy_match(path, needle);
+            assert_eq!(fuzzy_match(path, needle), expected, "{path:?} / {needle:?}");
+            assert_eq!(
+                fuzzy_match_score(path, needle),
+                expected.map(|(s, _)| s),
+                "score mismatch for {path:?} / {needle:?}"
+            );
+        }
     }
 }
