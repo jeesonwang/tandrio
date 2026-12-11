@@ -881,3 +881,136 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_broken_pipe_terminates_via_sigpipe_after_cleanup() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn collect_jsonl_files(root: &std::path::Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_jsonl_files(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                out.push(p);
+            }
+        }
+    }
+
+    let server = MockServer::start().await;
+    let chunk = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "delta": { "content": "final broken-pipe reply" },
+            "finish_reason": "stop"
+        }]
+    });
+    Mock::given(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+
+    let write_cfg = |home: &std::path::Path| {
+        let config_dir = home.join(".tandrio");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='test-key'\nmodel_discovery=false\n",
+                server.uri()
+            ),
+        )
+        .unwrap();
+        config_dir
+    };
+
+    // 1. Direct binary spawn with closed stdout pipe -> signal(SIGPIPE) after session JSONL commit.
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let config_dir = write_cfg(home.path());
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_tandrio"));
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home.path())
+        .env("TANDRIO_HOME", &config_dir)
+        .current_dir(workspace.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(["-p", "hi"]);
+    let mut child = cmd.spawn().expect("spawn tandrio");
+    drop(child.stdout.take());
+    let output = timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("tandrio timed out")
+        .expect("wait_with_output");
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGPIPE),
+        "expected SIGPIPE termination, status={:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), None);
+
+    let mut jsonl_files = Vec::new();
+    collect_jsonl_files(home.path(), &mut jsonl_files);
+    assert!(
+        !jsonl_files.is_empty(),
+        "expected persisted session JSONL under {}",
+        home.path().display()
+    );
+    let committed = jsonl_files.iter().any(|p| {
+        std::fs::read_to_string(p)
+            .map(|text| text.contains("final broken-pipe reply"))
+            .unwrap_or(false)
+    });
+    assert!(
+        committed,
+        "session JSONL must contain committed assistant reply before SIGPIPE exit"
+    );
+
+    // 2. Shell wrapper (`sh -c`) observes exit status 141 when stdout pipe closes.
+    let home_sh = tempfile::tempdir().unwrap();
+    let workspace_sh = tempfile::tempdir().unwrap();
+    let config_dir_sh = write_cfg(home_sh.path());
+    let mut sh_cmd = tokio::process::Command::new("sh");
+    sh_cmd
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home_sh.path())
+        .env("TANDRIO_HOME", &config_dir_sh)
+        .current_dir(workspace_sh.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args([
+            "-c",
+            r#""$1" -p hi; exit $?"#,
+            "sh",
+            env!("CARGO_BIN_EXE_tandrio"),
+        ]);
+    let mut sh_child = sh_cmd.spawn().expect("spawn sh wrapper");
+    drop(sh_child.stdout.take());
+    let sh_output = timeout(Duration::from_secs(30), sh_child.wait_with_output())
+        .await
+        .expect("sh wrapper timed out")
+        .expect("sh wait_with_output");
+    assert_eq!(
+        sh_output.status.code(),
+        Some(141),
+        "sh wrapper must observe exit code 141, status={:?}, stderr={}",
+        sh_output.status,
+        String::from_utf8_lossy(&sh_output.stderr)
+    );
+}

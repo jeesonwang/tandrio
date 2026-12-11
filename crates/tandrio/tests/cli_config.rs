@@ -3792,3 +3792,86 @@ mod resume_source_and_eligibility_tests {
         resumed.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn config_flag_outside_acp_login_exits_2_before_loading_config() {
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join(".tandrio");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(config_dir.join("config.toml"), "not = [valid = toml\n").unwrap();
+
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("bad.toml"), "broken = [\n").unwrap();
+
+    let uncreated_state_dir = work.path().join("uncreated_acp_state");
+    let uncreated_state_str = uncreated_state_dir.to_str().unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_tandrio");
+    let cases: [Vec<&str>; 5] = [
+        vec!["--config", "bad.toml"],
+        vec!["-p", "hi", "--config", "bad.toml"],
+        vec!["--acp", "--config", "bad.toml"],
+        vec![
+            "--acp-state-dir",
+            uncreated_state_str,
+            "--config",
+            "bad.toml",
+        ],
+        vec![
+            "--acp",
+            "--acp-state-dir",
+            uncreated_state_str,
+            "--config",
+            "bad.toml",
+        ],
+    ];
+
+    for args in &cases {
+        let output = std::process::Command::new(bin)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home.path())
+            .env("TANDRIO_HOME", &config_dir)
+            .current_dir(work.path())
+            .stdin(std::process::Stdio::null())
+            .args(args)
+            .output()
+            .expect("spawn tandrio binary");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, stderr: {stderr}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "expected empty stdout for {args:?}, got: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr.contains("--config") && stderr.contains("--acp-login"),
+            "stderr for {args:?} must mention --config and --acp-login, got: {stderr}"
+        );
+        let lower = stderr.to_ascii_lowercase();
+        assert!(
+            !lower.contains("toml") && !lower.contains("parse"),
+            "stderr for {args:?} must fail before parsing TOML config, got: {stderr}"
+        );
+        assert!(
+            !uncreated_state_dir.exists(),
+            "ACP state dir must not be created when --config is rejected for {args:?}"
+        );
+    }
+
+    for args in &cases {
+        let mut argv = vec!["tandrio"];
+        argv.extend(args.iter().copied());
+        let cli = Cli::try_parse_from(argv).expect("parse cli args");
+        let code = run(cli, EnvSnapshot::default(), Some(home.path().to_path_buf())).await;
+        assert_eq!(code, 2, "run() must exit 2 for {args:?}");
+        assert!(
+            !uncreated_state_dir.exists(),
+            "run() must not create ACP state dir for {args:?}"
+        );
+    }
+}

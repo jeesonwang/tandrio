@@ -34,7 +34,9 @@ use tracing::span::{Attributes, Record};
 use tracing::{Id, Metadata, Subscriber};
 
 use crate::acp_auth::AppCredentialSource;
-use crate::cli::{acp_conflict, permission_conflict, permission_mode_from_cli, Cli};
+use crate::cli::{
+    acp_conflict, config_flag_conflict, permission_conflict, permission_mode_from_cli, Cli,
+};
 use crate::config::{
     load_startup_config_with_acp, session_policy_for_workspace, AppConfig, EnvSnapshot,
     HelperBinding, WorkspaceProfileConfig,
@@ -821,6 +823,10 @@ async fn bind_workspace(
 
 pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>) -> i32 {
     if let Some(message) = permission_conflict(&cli) {
+        eprintln!("{message}");
+        return 2;
+    }
+    if let Some(message) = config_flag_conflict(&cli) {
         eprintln!("{message}");
         return 2;
     }
@@ -2947,4 +2953,27 @@ fn pc_observe_trace_field_redaction() {
         visitor.record_str(&field("input_tokens"), "sensitive");
         assert_eq!(visitor.fields, " prompt_cache_key=<redacted> api_key=<redacted> auth_header=<redacted> input_tokens=<redacted>");
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn run_acp_rejects_config_flag_before_creating_state_dir() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let uncreated = dir.path().join("must-not-exist");
+    let cli = Cli::try_parse_from([
+        "tandrio",
+        "--acp",
+        "--acp-state-dir",
+        uncreated.to_str().unwrap(),
+        "--config",
+        "bad.toml",
+    ])
+    .unwrap();
+    let code = run_acp(cli, EnvSnapshot::default(), None).await;
+    assert_eq!(code, 2);
+    assert!(
+        !uncreated.exists(),
+        "run_acp must reject --config before creating state_dir"
+    );
 }
