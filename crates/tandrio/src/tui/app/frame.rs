@@ -311,6 +311,10 @@ impl TuiView {
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
         debug_assert!(screen.heights_sum() <= self.height);
+        let permission_guidance_active = self
+            .permission
+            .as_ref()
+            .is_some_and(|state| state.guidance_active);
         let permission_resize_needed =
             self.permission.is_some() && !permission_overlay::context_visible(self);
         let draw_card = card_layout.clone();
@@ -668,7 +672,12 @@ impl TuiView {
                                 layout.outer
                             };
                             let w = hint_area.width as usize;
-                            let hint = truncate_cols("Resize · Esc deny", w);
+                            let text = if permission_guidance_active {
+                                "Resize · Esc back"
+                            } else {
+                                "Resize · Esc deny"
+                            };
+                            let hint = truncate_cols(text, w);
                             let pad =
                                 " ".repeat(w.saturating_sub(UnicodeWidthStr::width(hint.as_str())));
                             f.render_widget(

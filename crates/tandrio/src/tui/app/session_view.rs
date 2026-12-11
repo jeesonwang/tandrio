@@ -452,6 +452,7 @@ impl SessionView for TuiView {
         }
         state.guidance_active = active;
         state.hovered = None;
+        self.permission_text_selection = None;
         self.permission_press = None;
         self.last_permission_click = None;
         self.dirty = true;

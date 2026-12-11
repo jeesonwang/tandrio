@@ -2954,3 +2954,226 @@ async fn narrow_20x6_and_20x7_permission_cards_preserve_header_and_scroll() {
     rt2.active_ask.take().unwrap().cancel();
     assert_eq!(req2.await, tools::PermissionDecision::Cancelled);
 }
+
+#[tokio::test]
+async fn narrow_guidance_resize_header_shows_esc_back_and_escapes_to_options() {
+    use crate::session_ui::{queue_permission_ask, TerminalEventCapture};
+    use tools::PermissionGrant;
+
+    let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
+    let mut rt = crate::session_ui_tests::test_runtime();
+    rt.permission = host.clone();
+    let mut view = TuiView::headless_for_test(60, 16);
+
+    let owner = protocol::ExecutionOwner {
+        session_id: "root".into(),
+        turn_id: Some("turn-narrow-guidance".into()),
+        executor_id: Some("root".into()),
+    };
+    let grant = PermissionGrant::Command {
+        command: "echo narrow guidance".into(),
+    };
+    let mut preview = tools::PermissionPreview::new("narrow-g", "echo narrow guidance");
+    preview.execution_owner = Some(owner);
+    let mut req = Box::pin(tools::PermissionHandle::request_preview(
+        &*host,
+        "bash",
+        &preview,
+        Some(grant),
+    ));
+    let ask = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut req => panic!("must prompt"),
+    };
+    let prompt_id = ask.prompt_id;
+
+    queue_permission_ask(&mut rt, &mut view, ask);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+
+    let mut terminal = TerminalEventCapture::default();
+    let open = terminal
+        .capture(key('c'), Some(prompt_id))
+        .route(&rt, &mut view)
+        .expect("c opens guidance editor");
+    rt.dispatch_input(open, &mut view).await;
+    view.draw().unwrap();
+    assert!(view.permission.as_ref().is_some_and(|p| p.guidance_active));
+    assert!(buffer_has(&view, "Esc back"));
+
+    view.test_backend_mut().resize(34, 6);
+    view.handle_crossterm(Event::Resize(34, 6));
+    view.draw().unwrap();
+    assert!(!permission_overlay::context_visible(&view));
+    assert!(
+        buffer_has(&view, "Resize · Esc back"),
+        "narrow guidance header must show `Resize · Esc back`:\n{}",
+        view.test_backend()
+    );
+    assert!(
+        !buffer_has(&view, "Esc deny"),
+        "narrow guidance header must not show `Esc deny`:\n{}",
+        view.test_backend()
+    );
+
+    view.test_backend_mut().resize(18, 10);
+    view.handle_crossterm(Event::Resize(18, 10));
+    view.draw().unwrap();
+    assert!(!permission_overlay::context_visible(&view));
+    assert!(buffer_has(&view, "Resize"));
+    assert!(
+        !buffer_has(&view, "Esc deny"),
+        "18x10 guidance header must not show `Esc deny`:\n{}",
+        view.test_backend()
+    );
+
+    let esc = terminal
+        .capture(key_code(KeyCode::Esc), Some(prompt_id))
+        .route(&rt, &mut view)
+        .expect("Esc returns from guidance editor");
+    rt.dispatch_input(esc, &mut view).await;
+    view.draw().unwrap();
+    assert!(
+        view.permission.as_ref().is_some_and(|p| !p.guidance_active),
+        "Esc in narrow guidance mode must return to options without denying"
+    );
+    assert_eq!(rt.active_ask.as_ref().map(|a| a.prompt_id), Some(prompt_id));
+
+    view.test_backend_mut().resize(34, 6);
+    view.handle_crossterm(Event::Resize(34, 6));
+    view.draw().unwrap();
+    assert!(
+        buffer_has(&view, "Resize · Esc deny"),
+        "leaving guidance must restore `Resize · Esc deny` on narrow card:\n{}",
+        view.test_backend()
+    );
+
+    rt.active_ask.take().unwrap().cancel();
+    assert_eq!(req.await, tools::PermissionDecision::Cancelled);
+}
+
+#[tokio::test]
+async fn collapsed_clipped_summary_displays_session_approval_scope() {
+    use crate::session_ui::queue_permission_ask;
+    use tools::PermissionGrant;
+
+    let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
+    let mut rt = crate::session_ui_tests::test_runtime();
+    rt.permission = host.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+
+    let grant = PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: "target.rs".into(),
+    };
+    let mut preview = tools::PermissionPreview::new(
+        "clipped-summary-1",
+        "context line 1\ncontext line 2\ncontext line 3\ncontext line 4\nwrite_file target.rs",
+    );
+    preview.display = Some(tools::ToolDisplayData::PermissionDetails(
+        "single-line detail".into(),
+    ));
+    let mut req = Box::pin(tools::PermissionHandle::request_preview(
+        &*host,
+        "write_file",
+        &preview,
+        Some(grant),
+    ));
+    let ask = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut req => panic!("must prompt"),
+    };
+    queue_permission_ask(&mut rt, &mut view, ask);
+    view.draw().unwrap();
+
+    assert!(
+        buffer_has(&view, "Ctrl-F"),
+        "summary exceeding collapsed budget must show expand hint:\n{}",
+        view.test_backend()
+    );
+    assert!(
+        buffer_has(&view, "Session approval: write_file target.rs"),
+        "collapsed card with clipped summary target path must display Session approval:\n{}",
+        view.test_backend()
+    );
+
+    assert!(view
+        .handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL))
+        .is_none());
+    view.draw().unwrap();
+    assert!(buffer_has(&view, "Session approval: write_file target.rs"));
+
+    rt.active_ask.take().unwrap().cancel();
+    assert_eq!(req.await, tools::PermissionDecision::Cancelled);
+}
+
+#[tokio::test]
+async fn toggling_permission_guidance_clears_active_text_selection() {
+    use crate::session_ui::{queue_permission_ask, TerminalEventCapture};
+    use tools::PermissionGrant;
+
+    let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
+    let mut rt = crate::session_ui_tests::test_runtime();
+    rt.permission = host.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+
+    let owner = protocol::ExecutionOwner {
+        session_id: "root".into(),
+        turn_id: Some("turn-sel-clear".into()),
+        executor_id: Some("root".into()),
+    };
+    let mut preview = tools::PermissionPreview::new("sel-clear", "echo alpha beta gamma");
+    preview.execution_owner = Some(owner);
+    let mut req = Box::pin(tools::PermissionHandle::request_preview(
+        &*host,
+        "bash",
+        &preview,
+        Some(PermissionGrant::Command {
+            command: "echo alpha beta gamma".into(),
+        }),
+    ));
+    let ask = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut req => panic!("must prompt"),
+    };
+    let prompt_id = ask.prompt_id;
+
+    queue_permission_ask(&mut rt, &mut view, ask);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+
+    let body = view.geometry.card_layout.as_ref().unwrap().body;
+    select_permission_body(&mut view, body.x, body.x + 5, body.y);
+    assert!(view.permission_text_selection.is_some());
+
+    let mut terminal = TerminalEventCapture::default();
+    let open = terminal
+        .capture(key('c'), Some(prompt_id))
+        .route(&rt, &mut view)
+        .expect("c opens guidance");
+    rt.dispatch_input(open, &mut view).await;
+    assert!(view.permission.as_ref().is_some_and(|p| p.guidance_active));
+    assert!(
+        view.permission_text_selection.is_none(),
+        "entering guidance must clear stale permission_text_selection"
+    );
+
+    view.draw().unwrap();
+    let body2 = view.geometry.card_layout.as_ref().unwrap().body;
+    select_permission_body(&mut view, body2.x, body2.x + 5, body2.y);
+    assert!(view.permission_text_selection.is_some());
+
+    let esc = terminal
+        .capture(key_code(KeyCode::Esc), Some(prompt_id))
+        .route(&rt, &mut view)
+        .expect("Esc closes guidance");
+    rt.dispatch_input(esc, &mut view).await;
+    assert!(view.permission.as_ref().is_some_and(|p| !p.guidance_active));
+    assert!(
+        view.permission_text_selection.is_none(),
+        "exiting guidance must clear stale permission_text_selection"
+    );
+
+    rt.active_ask.take().unwrap().cancel();
+    assert_eq!(req.await, tools::PermissionDecision::Cancelled);
+}

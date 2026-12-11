@@ -16845,6 +16845,8 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
         async fn wait_for_calls(&self, min_calls: usize) {
             loop {
                 let notified = self.resolved.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.call_count() >= min_calls {
                     return;
                 }

@@ -40,6 +40,7 @@ fn emit_choice_event(view: &mut TuiView, choice: PermissionChoice) -> Option<Inp
         if let Some(state) = view.permission.as_mut().filter(|s| s.can_guide) {
             state.guidance_active = true;
             state.hovered = None;
+            view.permission_text_selection = None;
             return None;
         }
     }
@@ -97,6 +98,7 @@ fn handle_guidance_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> 
                 if let Some(state) = view.permission.as_mut() {
                     state.guidance_active = false;
                 }
+                view.permission_text_selection = None;
                 None
             }
         }
@@ -880,12 +882,12 @@ fn body_rows_with_joiners(
                 .min(description_rows.len())
         };
         let detail_keep = COLLAPSED_BODY - desc_keep;
-        let command_truncated = detail_keep < total_details;
+        let collapsed_truncated = desc_keep < description_rows.len() || detail_keep < total_details;
         prefix_rows.extend(description_rows.into_iter().take(desc_keep));
         prefix_rows.extend(detail_rows.into_iter().take(detail_keep));
         if state.can_allow_session {
             if let Some(label) = state.grant_label.as_deref() {
-                if !non_mcp_scope_clearly_shown(state, label, command_truncated, width) {
+                if !non_mcp_scope_clearly_shown(state, label, collapsed_truncated, width) {
                     prefix_rows.extend(scope_rows(label, width));
                 }
             }
