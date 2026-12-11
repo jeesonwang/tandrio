@@ -465,9 +465,11 @@ fn expand_selected(state: &mut ResumeState, modal_list: &ModalListState) -> Opti
         return None;
     }
     state.expanded = Some(entry.path.clone());
-    if state.transcript_cache.contains_key(&entry.path) {
+    if matches!(state.transcript_cache.get(&entry.path), Some(Ok(_))) {
+        state.active_preview_request = None;
         return None;
     }
+    state.transcript_cache.remove(&entry.path);
     state.next_preview_request_id = state.next_preview_request_id.saturating_add(1);
     let request = ResumePreviewRequest {
         generation: state.generation,
@@ -762,7 +764,13 @@ pub(crate) fn apply_update(
             if !state.apply_scan(scan_update) {
                 return false;
             }
-            if state.directory_error.is_some() || state.page_entries().is_empty() {
+            if state.directory_error.is_some() {
+                state.query.clear();
+                *modal_list = ModalListState::new();
+                *modal_chrome = ModalWindowState::new();
+                return true;
+            }
+            if state.page_entries().is_empty() {
                 *modal_chrome = ModalWindowState::new();
                 modal_list.selected = 0;
                 modal_list.scroll = 0;
@@ -1052,7 +1060,7 @@ fn render_status_modal(
     sizing.max_height = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .saturating_add(5)
-        .clamp(7, 10);
+        .max(7);
     let cfg = ModalWindowConfig {
         title: "Resume session",
         shortcuts: RESUME_EMPTY_SHORTCUTS,

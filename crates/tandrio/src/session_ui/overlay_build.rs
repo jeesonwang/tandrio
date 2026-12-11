@@ -1371,11 +1371,13 @@ pub(crate) fn entry_from_scan_meta(
     path: std::path::PathBuf,
     meta: chat::SessionPickerMeta,
     now: std::time::SystemTime,
-) -> SessionPickerEntry {
-    let modified = std::fs::metadata(&path)
-        .and_then(|meta| meta.modified())
-        .unwrap_or(now);
-    SessionPickerEntry {
+) -> Option<SessionPickerEntry> {
+    let modified = match std::fs::metadata(&path).and_then(|meta| meta.modified()) {
+        Ok(modified) => modified,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => now,
+    };
+    Some(SessionPickerEntry {
         id: chat::session_file_id(&path),
         created_at: meta.created_at,
         git_branch: meta.git_branch,
@@ -1384,7 +1386,7 @@ pub(crate) fn entry_from_scan_meta(
         title: meta.title,
         detail: chat::format_time_ago(modified, now),
         modified,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1397,7 +1399,9 @@ pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerE
     let mut entries = Vec::new();
     for path in paths.into_iter().filter(|path| path != current) {
         if let chat::ResumeEligibility::Resumable(meta) = chat::inspect_resume_log(&path) {
-            entries.push(entry_from_scan_meta(path, meta, now));
+            if let Some(entry) = entry_from_scan_meta(path, meta, now) {
+                entries.push(entry);
+            }
         }
     }
     Ok(entries)

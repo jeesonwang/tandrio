@@ -365,7 +365,9 @@ fn run_resume_scan_job(
         };
         match eligibility {
             chat::ResumeEligibility::Resumable(meta) => {
-                let entry = entry_from_scan_meta(path, meta, now);
+                let Some(entry) = entry_from_scan_meta(path, meta, now) else {
+                    continue;
+                };
                 entry_paths.push((entry.session_id(), entry.path.clone()));
                 batch.push(entry);
                 if batch.len() >= batch_size {
@@ -820,11 +822,14 @@ impl SessionRuntime {
     }
 
     pub(crate) fn rescan_resume_picker(&mut self, view: &mut dyn SessionView) {
-        let was_active = view.overlay_open(OverlayKind::Resume);
-        self.cancel_resume_scan();
+        let overlay_open = view.overlay_open(OverlayKind::Resume);
+        if view.hosts_overlays() && !overlay_open {
+            self.cancel_resume_scan();
+            return;
+        }
         let current = self.handle.session_path();
         let gen_id = self.begin_resume_scan_generation();
-        self.resume_overlay_active = was_active;
+        self.resume_overlay_active = overlay_open;
         let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
             ResumeOverlayUpdate::Reset {
                 generation: gen_id,

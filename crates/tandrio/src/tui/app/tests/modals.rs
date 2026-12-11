@@ -5758,3 +5758,131 @@ fn resume_modal_directory_error_is_distinct_from_empty_and_unreadable() {
     assert!(!buffer_has(&v, "No sessions"));
     assert!(!buffer_has(&v, "Scanning sessions…"));
 }
+
+#[test]
+fn resume_preview_error_retries_after_collapse_and_reexpand() {
+    use crate::ui::ResumeOverlayUpdate;
+
+    let mut entry = picker_entry(
+        "/tmp/17000000-0000-7000-8000-000000000021.jsonl",
+        "Retryable preview",
+        "1m ago",
+    );
+    entry.id = Some("17000000-0000-7000-8000-000000000021".into());
+
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
+        entries: vec![entry],
+    }));
+
+    let Some(InputEvent::LoadResumePreview(req1)) = v.handle_crossterm(key_code(KeyCode::Right))
+    else {
+        panic!("first Right must request transcript preview");
+    };
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        ResumeOverlayUpdate::Preview {
+            request: req1,
+            result: Err("transient read error".into()),
+        },
+    )));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Could not load transcript preview"),
+        "{}",
+        v.test_backend()
+    );
+
+    // Collapsing and re-expanding retries failed preview instead of sticking on cached Err.
+    assert!(v.handle_crossterm(key_code(KeyCode::Left)).is_none());
+    let Some(InputEvent::LoadResumePreview(req2)) = v.handle_crossterm(key_code(KeyCode::Right))
+    else {
+        panic!("re-expanding after Err must emit a fresh LoadResumePreview");
+    };
+    assert_eq!(req2.request_id, 2);
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Loading transcript preview…"),
+        "{}",
+        v.test_backend()
+    );
+
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        ResumeOverlayUpdate::Preview {
+            request: req2,
+            result: Ok(vec![chat::TranscriptPreviewLine {
+                speaker: chat::TranscriptSpeaker::User,
+                text: "Recovered preview line".into(),
+            }]),
+        },
+    )));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Recovered preview line"),
+        "{}",
+        v.test_backend()
+    );
+
+    // Collapsing and re-expanding after Ok hits cache and keeps active_preview_request cleared.
+    assert!(v.handle_crossterm(key_code(KeyCode::Left)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(v
+        .overlays
+        .resume
+        .as_ref()
+        .unwrap()
+        .active_preview_request
+        .is_none());
+}
+
+#[test]
+fn resume_directory_error_clears_active_search_and_wraps_on_narrow_tall_pane() {
+    use crate::ui::{ResumeScanStatus, ResumeScanUpdate};
+
+    let mut entry = picker_entry(
+        "/tmp/17000000-0000-7000-8000-000000000022.jsonl",
+        "Alpha session",
+        "1m ago",
+    );
+    entry.id = Some("17000000-0000-7000-8000-000000000022".into());
+
+    let mut v = TuiView::headless_for_test(36, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: true,
+        entries: vec![entry],
+    }));
+    assert!(v.handle_crossterm(key('/')).is_none());
+    assert!(v.handle_crossterm(key('a')).is_none());
+    assert!(v.overlays.modal_list.search_active);
+
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Scan(ResumeScanUpdate {
+            generation: 1,
+            status: ResumeScanStatus::DirectoryError(
+                "permission denied while reading the sessions directory on disk".into(),
+            ),
+        }),
+    )));
+
+    assert!(!v.overlays.modal_list.search_active);
+    assert_eq!(v.overlays.modal_list.query, "");
+    assert_eq!(v.overlays.resume.as_ref().unwrap().query, "");
+
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Could not read sessions"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(
+        !buffer_has(&v, "Resize to read all details."),
+        "{}",
+        v.test_backend()
+    );
+
+    // Single Esc closes immediately instead of requiring a hidden-search dismissal first.
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!v.overlay_open(OverlayKind::Resume));
+}

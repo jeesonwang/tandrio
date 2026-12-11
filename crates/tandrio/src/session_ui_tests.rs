@@ -18624,4 +18624,85 @@ mod resume_live_source_tests {
         ));
         assert_eq!(view.input_text(), "draft kept");
     }
+
+    #[tokio::test]
+    async fn rescan_resume_picker_skips_scan_when_overlay_is_closed() {
+        use crate::session_ui::ResumeScanTestHooks;
+
+        struct CountScansHook {
+            starts: AtomicUsize,
+        }
+
+        impl ResumeScanTestHooks for CountScansHook {
+            fn on_scan_start(&self, _generation: u64, _dir: &std::path::Path) {
+                self.starts.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000001.jsonl");
+        let corrupt = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000002.jsonl");
+        write_picker_session(
+            &current,
+            "00000000000000000000000000000000",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("current")],
+            &[],
+            None,
+        );
+        std::fs::write(&corrupt, "{\"schema_version\":4}\nnot-json\n").unwrap();
+
+        let hook = Arc::new(CountScansHook {
+            starts: AtomicUsize::new(0),
+        });
+        let mut rt = runtime_at(&current);
+        rt.set_resume_scan_test_hooks(Some(hook.clone()));
+        let mut view = TuiView::headless_for_test(90, 24);
+        assert!(open_session_picker(&mut rt, &mut view));
+        assert!(view.overlay_open(OverlayKind::Resume));
+
+        // User closes the Resume overlay before a delete completes and invokes rescan.
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+            ))
+            .is_none());
+        assert!(!view.overlay_open(OverlayKind::Resume));
+
+        let starts_before = hook.starts.load(Ordering::SeqCst);
+        let gen_before = rt.resume_scan_generation;
+        rt.rescan_resume_picker(&mut view);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(ev) = rt.resume_scan_rx.try_recv() {
+            rt.handle_resume_scan_event(ev, &mut view);
+        }
+
+        assert_eq!(hook.starts.load(Ordering::SeqCst), starts_before);
+        assert_eq!(rt.resume_scan_generation, gen_before.saturating_add(1));
+        assert!(!rt.resume_overlay_active);
+        assert!(!view.overlay_open(OverlayKind::Resume));
+        view.draw().unwrap();
+        assert!(!view.test_backend().to_string().contains("unreadable"));
+    }
+
+    #[test]
+    fn entry_from_scan_meta_returns_none_for_vanished_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000099.jsonl");
+        let meta = chat::SessionPickerMeta {
+            title: "Vanished session".into(),
+            created_at: None,
+            git_branch: None,
+            creation_source: Some(protocol::SessionCreationSource::Interactive),
+        };
+        let entry =
+            crate::session_ui::entry_from_scan_meta(missing, meta, std::time::SystemTime::now());
+        assert!(entry.is_none());
+    }
 }
