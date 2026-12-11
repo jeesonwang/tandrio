@@ -6256,3 +6256,45 @@ fn changes_panel_formats_sorted_rows_states_scroll_and_esc() {
     assert_eq!(narrow.input.cursor(), cursor_before);
     assert!(narrow.composer_has_focus());
 }
+
+#[test]
+fn set_permission_ask_and_preview_close_changes_overlay() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    assert!(v.overlay_open(OverlayKind::Changes));
+    assert!(v.overlays.changes.is_some());
+
+    v.set_permission_ask(Some(("bash", "echo hi")));
+    assert!(
+        !v.overlay_open(OverlayKind::Changes) && v.overlays.changes.is_none(),
+        "permission ask must close the changes overlay"
+    );
+    v.set_permission_ask(None);
+    v.draw().unwrap();
+    assert!(
+        !v.overlay_open(OverlayKind::Changes) && !buffer_has(&v, "Changes this turn"),
+        "changes overlay must remain closed after resolving permission ask"
+    );
+
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    assert!(v.overlay_open(OverlayKind::Changes));
+    assert!(v.overlays.changes.is_some());
+
+    v.set_permission_preview("edit_file", &edit_permission_preview("src/main.rs"));
+    assert!(
+        !v.overlay_open(OverlayKind::Changes) && v.overlays.changes.is_none(),
+        "permission preview must close the changes overlay"
+    );
+    v.draw().unwrap();
+    assert!(v.permission.is_some());
+    assert!(
+        !v.overlay_open(OverlayKind::Changes) && !buffer_has(&v, "Changes this turn"),
+        "changes overlay must not render over permission preview"
+    );
+}

@@ -198,6 +198,23 @@ impl TuiView {
     fn rail_animation_active(&self) -> bool {
         self.rail_frame_valid && !self.modal_card_open() && !self.rail_running_cells.is_empty()
     }
+
+    fn dismiss_overlays_for_permission(&mut self) {
+        self.invalidate_rail_frame();
+        self.overlays.help = None;
+        self.overlays.prompt_history = None;
+        self.overlays.settings = None;
+        self.overlays.copy = None;
+        self.overlays.status = None;
+        self.overlays.subagents = None;
+        self.overlays.close(OverlayKind::Agents);
+        self.overlays.changes = None;
+        self.overlays.model = None;
+        self.overlays.effort = None;
+        self.overlays.fork = None;
+        self.overlays.rename = None;
+        self.overlays.yield_queue();
+    }
 }
 
 fn upsert_subagent(rows: &mut Vec<tools::AgentSnapshot>, snapshot: tools::AgentSnapshot) {
@@ -329,19 +346,7 @@ impl SessionView for TuiView {
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
         self.cancel_esc_arm();
         if ask.is_some() {
-            self.invalidate_rail_frame();
-            self.overlays.help = None;
-            self.overlays.prompt_history = None;
-            self.overlays.settings = None;
-            self.overlays.copy = None;
-            self.overlays.status = None;
-            self.overlays.subagents = None;
-            self.overlays.close(OverlayKind::Agents);
-            self.overlays.model = None;
-            self.overlays.effort = None;
-            self.overlays.fork = None;
-            self.overlays.rename = None;
-            self.overlays.yield_queue();
+            self.dismiss_overlays_for_permission();
         }
         permission_overlay::clear_state(self);
         match ask {
@@ -364,19 +369,7 @@ impl SessionView for TuiView {
 
     fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
         self.cancel_esc_arm();
-        self.invalidate_rail_frame();
-        self.overlays.help = None;
-        self.overlays.prompt_history = None;
-        self.overlays.settings = None;
-        self.overlays.copy = None;
-        self.overlays.status = None;
-        self.overlays.subagents = None;
-        self.overlays.close(OverlayKind::Agents);
-        self.overlays.model = None;
-        self.overlays.effort = None;
-        self.overlays.fork = None;
-        self.overlays.rename = None;
-        self.overlays.yield_queue();
+        self.dismiss_overlays_for_permission();
         permission_overlay::clear_state(self);
         let source_agent = preview
             .source_agent_path

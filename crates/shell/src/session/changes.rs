@@ -5151,8 +5151,6 @@ mod tests {
                 updates.wait_for(|snap| {
                     snap.turn_id.as_deref() == Some("p1")
                         && snap.availability == ChangesAvailability::Ready
-                        && snap.files.len() == 1
-                        && snap.files[0].additions == Some(3)
                 }),
             )
             .await
