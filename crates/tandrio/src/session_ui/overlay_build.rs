@@ -1728,12 +1728,12 @@ fn format_turn_changes_summary(snapshot: &tools::TurnDiffSnapshot) -> Vec<String
                 } else {
                     file.additions.zip(file.deletions)
                 };
+                let clean_path = crate::tui::sanitize_single_line_display(&file.path);
                 match counts {
                     Some((added, deleted)) => lines.push(format!(
-                        "  {status:<8}  {}  +{added} \u{2212}{deleted}",
-                        file.path
+                        "  {status:<8}  {clean_path}  +{added} \u{2212}{deleted}",
                     )),
-                    None => lines.push(format!("  {status:<8}  {}", file.path)),
+                    None => lines.push(format!("  {status:<8}  {clean_path}")),
                 }
             }
             lines
@@ -2087,4 +2087,41 @@ pub(crate) fn toggle_skill_enabled(
     }
     let submitted = handle.submit_set_skill_enabled(canonical.clone(), !enabled);
     *skill_toggle_rx = Some(submitted.completion);
+}
+
+#[cfg(test)]
+mod changes_summary_tests {
+    use super::format_turn_changes_summary;
+    use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffSnapshot};
+
+    #[test]
+    fn format_turn_changes_summary_folds_control_whitespace() {
+        let snapshot = TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-1".into()),
+            revision: 1,
+            availability: ChangesAvailability::Ready,
+            files: vec![
+                FileChangeSnapshot {
+                    path: "docs/\rnotes\t2.md".into(),
+                    status: FileChangeStatus::Added,
+                    additions: None,
+                    deletions: None,
+                },
+                FileChangeSnapshot {
+                    path: "src/\tfoo\nbar\r1.rs".into(),
+                    status: FileChangeStatus::Modified,
+                    additions: Some(3),
+                    deletions: Some(1),
+                },
+            ],
+        };
+
+        let lines = format_turn_changes_summary(&snapshot);
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains('\n') && !line.contains('\r') && !line.contains('\t')));
+        assert!(lines.contains(&"  Added     docs/ notes 2.md".to_string()));
+        assert!(lines.contains(&"  Modified  src/ foo bar 1.rs  +3 \u{2212}1".to_string()));
+    }
 }

@@ -35,6 +35,7 @@ pub(crate) use clipboard::prewarm_image_pasteboard;
 pub use git_header::*;
 pub use input_box::*;
 pub use markdown::*;
+pub(crate) use overlays::changes::sanitize_single_line_display;
 pub(crate) use rail::changes_snapshot_applies;
 pub use render::*;
 pub use scrollback::{AnchorPoint, ContentRegion, Focus, ScrollAnchor};

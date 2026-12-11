@@ -19234,4 +19234,182 @@ mod resume_live_source_tests {
             Some("This command does not accept images")
         );
     }
+
+    #[tokio::test]
+    async fn changes_with_images_rejected_in_focused_subagent_composer() {
+        let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+        let mut changes_skill = review_skill();
+        changes_skill.name = "changes".into();
+        changes_skill.description = "User changes skill".into();
+        rt.skills_cache = vec![changes_skill];
+
+        let mut tui = TuiView::headless_for_test(90, 24);
+        tui.set_skill_slash_entries(&crate::tui::skill_slash_entries(&rt.skills_cache));
+        tui.set_subagents(&[tools::AgentSnapshot {
+            root_session_id: "root".into(),
+            session_id: "child-1".into(),
+            parent_session_id: "root".into(),
+            canonical_path: "/root/child-1".into(),
+            task_name: "worker".into(),
+            role_name: "default".into(),
+            status: tools::AgentStatus::Running,
+            resident: true,
+            resumable: true,
+            last_turn_id: None,
+            active_turn_id: None,
+            message: None,
+            result_truncated: false,
+            session_path: None,
+            reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+        }]);
+        tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        assert!(tui.handle_crossterm(enter_key()).is_none());
+        tui.draw().unwrap();
+        assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+        assert!(tui.composer_has_focus());
+
+        tui.set_input("/changes ");
+        assert!(tui
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/subagent-changes.png")));
+        let draft_before = tui.input_text();
+        let cursor_before = tui.input.cursor();
+
+        // Enter submit in focused subagent composer routes through submit_subagent_composer.
+        let event = tui.handle_crossterm(enter_key());
+        assert!(event.is_none(), "expected None, got {event:?}");
+        assert_eq!(
+            tui.toast.as_ref().map(|t| t.text.as_str()),
+            Some("This command does not accept images")
+        );
+        assert_eq!(tui.input_text(), draft_before);
+        assert_eq!(tui.input.cursor(), cursor_before);
+        assert_eq!(tui.input.image_spans().len(), 1);
+        assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+        assert!(tui.composer_has_focus());
+        assert!(!tui.overlay_open(OverlayKind::Changes));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes with image in subagent composer must not dispatch a skill or prompt request"
+        );
+
+        // Ctrl+Enter (steer path) with extra args and image also rejects via submit_subagent_composer.
+        tui.toast = None;
+        tui.set_input("/changes extra ");
+        assert!(tui
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/subagent-changes-2.png")));
+        let steer_draft = tui.input_text();
+        let steer_cursor = tui.input.cursor();
+        let steer_event = tui.handle_crossterm(ctrl_enter_key());
+        assert!(steer_event.is_none(), "expected None, got {steer_event:?}");
+        assert_eq!(
+            tui.toast.as_ref().map(|t| t.text.as_str()),
+            Some("This command does not accept images")
+        );
+        assert_eq!(tui.input_text(), steer_draft);
+        assert_eq!(tui.input.cursor(), steer_cursor);
+        assert_eq!(tui.input.image_spans().len(), 1);
+        assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+        assert!(tui.composer_has_focus());
+        assert!(!tui.overlay_open(OverlayKind::Changes));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Plain `/changes` without images emits InputEvent::OpenChanges and clears draft.
+        tui.set_input("/changes");
+        let open_event = tui.handle_crossterm(enter_key());
+        assert_eq!(open_event, Some(InputEvent::OpenChanges));
+        assert!(tui.input_is_empty());
+        assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changes_turn_ended_clears_stale_parent_name_when_items_have_no_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handle = spawn_image_session(
+            dir.path(),
+            vec![ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("ok", vec![]),
+                }],
+            }],
+        )
+        .await;
+        let events = handle.subscribe().unwrap();
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+        let shared_tui = Arc::new(Mutex::new(TuiView::headless_for_test(90, 24)));
+        let mut view = RecordingView::with_inner(SharedTuiView(Arc::clone(&shared_tui)));
+        let turn_ended = view.turn_ended.clone();
+
+        let ui = tokio::spawn(async move {
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                factory,
+                &mut view,
+            )
+            .await
+        });
+
+        let submit = InputEvent::ComposerSubmit(crate::ui::Submission {
+            text: "   ".into(),
+            image_spans: vec![protocol::ImageSpan {
+                id: "img-1".into(),
+                start: 0,
+                end: 0,
+                placeholder: String::new(),
+                image: protocol::ImageRef::path("/tmp/turn-ended-only.png"),
+            }],
+            command_text: String::new(),
+        });
+        input_tx.send(submit).unwrap();
+
+        timeout(Duration::from_secs(3), started.notified())
+            .await
+            .expect("turn should start");
+
+        // Inject a stale parent session name while the image-only turn is running;
+        // TurnEnded must reset it back to None via sync_changes_parent_name_from_items.
+        shared_tui
+            .lock()
+            .unwrap()
+            .set_changes_parent_name(Some("Stale fallback"));
+        release.notify_one();
+
+        timeout(Duration::from_secs(3), async {
+            while turn_ended.load(Ordering::SeqCst) < 1 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("turn should finish");
+
+        let cleared_name = shared_tui.lock().unwrap().bound_changes_parent_name.clone();
+
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        let code = timeout(Duration::from_secs(3), ui)
+            .await
+            .expect("ui should finish")
+            .expect("ui task");
+        assert_eq!(code, 0);
+        assert_eq!(cleared_name, None);
+    }
 }

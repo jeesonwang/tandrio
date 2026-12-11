@@ -63,7 +63,7 @@ impl TuiView {
         !self.card_slot_occupied()
     }
 
-    pub(super) fn composer_has_focus(&self) -> bool {
+    pub(crate) fn composer_has_focus(&self) -> bool {
         self.focus == Focus::Input && !self.modal_overlay_open()
     }
 

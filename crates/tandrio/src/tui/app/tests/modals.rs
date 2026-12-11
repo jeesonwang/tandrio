@@ -6209,6 +6209,7 @@ fn changes_panel_formats_sorted_rows_states_scroll_and_esc() {
             .is_none());
     }
     narrow.draw().unwrap();
+    let rendered_before_wheel = buffer_text(&narrow);
     assert!(
         buffer_has(&narrow, "src/file_24.rs"),
         "{}",
@@ -6226,6 +6227,26 @@ fn changes_panel_formats_sorted_rows_states_scroll_and_esc() {
         }))
         .is_none());
     assert!(narrow.overlays.changes.as_ref().unwrap().scroll < scroll_before_wheel);
+    assert!(
+        narrow.dirty,
+        "mouse wheel scroll must mark changes modal dirty"
+    );
+    narrow.draw().unwrap();
+    let top_visible = format!(
+        "src/file_{:02}.rs",
+        narrow.overlays.changes.as_ref().unwrap().scroll
+    );
+    assert!(
+        buffer_has(&narrow, &top_visible),
+        "{}",
+        narrow.test_backend()
+    );
+    assert!(
+        !buffer_has(&narrow, "src/file_24.rs"),
+        "{}",
+        narrow.test_backend()
+    );
+    assert_ne!(buffer_text(&narrow), rendered_before_wheel);
 
     // Esc closes while restoring draft & cursor position
     assert!(narrow.handle_crossterm(key_code(KeyCode::Esc)).is_none());
@@ -6255,6 +6276,77 @@ fn changes_panel_formats_sorted_rows_states_scroll_and_esc() {
     assert_eq!(narrow.input_text(), "keep this draft");
     assert_eq!(narrow.input.cursor(), cursor_before);
     assert!(narrow.composer_has_focus());
+}
+
+#[test]
+fn changes_panel_narrow_truncates_long_paths_and_ultra_narrow_omits_counts() {
+    use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffSnapshot};
+
+    let mut narrow = TuiView::headless_for_test(52, 18);
+    narrow.bind_changes("parent-narrow");
+    narrow.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-narrow".into(),
+        turn_id: Some("turn-n".into()),
+        revision: 1,
+        availability: ChangesAvailability::Ready,
+        files: vec![FileChangeSnapshot {
+            path: "crates/tandrio/src/tui/overlays/very_long_component_name_for_narrow_modal.rs"
+                .into(),
+            status: FileChangeStatus::Modified,
+            additions: Some(123),
+            deletions: Some(45),
+        }],
+    });
+    assert_eq!(
+        narrow.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    narrow.draw().unwrap();
+    let row = find_row(&narrow, "Modified").expect("modified row in narrow modal");
+    let line = buffer_row(&narrow, row);
+    assert!(line.contains("Modified  crates/tandrio/src/"), "{line}");
+    assert!(line.contains('\u{2026}'), "{line}");
+    assert!(
+        line.contains("  +123 \u{2212}45  \u{2502}"),
+        "counts must stay right-aligned inside border: {line}"
+    );
+    assert!(
+        !buffer_has(&narrow, "narrow_modal.rs"),
+        "{}",
+        narrow.test_backend()
+    );
+
+    // Ultra-narrow modal (width 24 -> content width 18 -> remaining 10 <= 2 + counts_w + 1)
+    // omits +a -d counts and shows only the truncated path.
+    let mut ultra = TuiView::headless_for_test(24, 18);
+    ultra.bind_changes("parent-ultra");
+    ultra.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-ultra".into(),
+        turn_id: Some("turn-u".into()),
+        revision: 1,
+        availability: ChangesAvailability::Ready,
+        files: vec![FileChangeSnapshot {
+            path: "src/very/long/nested/component_path.rs".into(),
+            status: FileChangeStatus::Modified,
+            additions: Some(12),
+            deletions: Some(3),
+        }],
+    });
+    assert_eq!(
+        ultra.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    ultra.draw().unwrap();
+    assert!(
+        buffer_has(&ultra, "Modified  src/ver\u{2026}"),
+        "{}",
+        ultra.test_backend()
+    );
+    assert!(
+        !buffer_has(&ultra, "+12") && !buffer_has(&ultra, "\u{2212}3"),
+        "ultra-narrow fallback must omit diff counts:\n{}",
+        ultra.test_backend()
+    );
 }
 
 #[test]

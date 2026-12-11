@@ -23,8 +23,8 @@ use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 use super::commands::send_prompt;
 use super::overlay_build::{
     current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
-    notify_user, refresh_mcps_overlay, resolve_parent_session_name, session_operation_error,
-    show_rewind_report, sync_changes_parent_name, sync_changes_parent_name_for_prompt_started,
+    notify_user, refresh_mcps_overlay, session_operation_error, show_rewind_report,
+    sync_changes_parent_name, sync_changes_parent_name_for_prompt_started,
     sync_changes_parent_name_from_items, sync_skills_cache_and_view, SkillReloadContext,
 };
 use super::rail_tasks::RailTaskRefresh;
@@ -675,9 +675,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             session_id = rt.handle.session_id().as_str(), status);
                         if !matches!(rt.after_cancel, AfterCancel::Exit(_)) {
                             if let Ok(items) = rt.handle.items().await {
-                                if let Some(name) = resolve_parent_session_name(&items) {
-                                    view.set_changes_parent_name(Some(&name));
-                                }
+                                sync_changes_parent_name_from_items(&items, view);
                             }
                         }
                         // The actor sends TurnEnded before the restore oneshot.
