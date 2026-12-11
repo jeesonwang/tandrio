@@ -1761,6 +1761,7 @@ pub(crate) async fn run(
                 budget,
                 reply,
             } => {
+                let excluded_indexes = boundary.applicable_indexes(&items, history_epoch);
                 let mut result = commit_compact(
                     &mut persistence,
                     &mut items,
@@ -1775,6 +1776,7 @@ pub(crate) async fn run(
                     snapshot,
                     candidate,
                     budget,
+                    &excluded_indexes,
                 )
                 .await;
                 if let Ok(receipt) = &mut result {
@@ -3747,6 +3749,7 @@ fn merge_compact_candidate(
     snapshot: &[ConversationItem],
     mut candidate: Vec<ConversationItem>,
     live: &[ConversationItem],
+    excluded_indexes: &std::collections::BTreeSet<u64>,
 ) -> Vec<ConversationItem> {
     let suffix = &live[snapshot.len()..];
     let mut metas: Vec<ConversationItem> = snapshot
@@ -3784,19 +3787,51 @@ fn merge_compact_candidate(
             _ => {}
         }
     }
+    let mut new_notices = Vec::new();
     for item in suffix {
         match item {
             ConversationItem::BackgroundTaskNotice(notice) => {
                 if seen_seq.insert(notice.notice_seq) {
-                    candidate.push(item.clone());
+                    new_notices.push(item.clone());
                 }
             }
             ConversationItem::AgentMessage(msg) => {
                 if seen_seq.insert(msg.notice_seq) {
-                    candidate.push(item.clone());
+                    new_notices.push(item.clone());
                 }
             }
             _ => {}
+        }
+    }
+    if !new_notices.is_empty() {
+        let after_last_visible = candidate
+            .iter()
+            .rposition(|item| {
+                matches!(
+                    item,
+                    ConversationItem::User(user)
+                        if !user
+                            .prompt_index
+                            .is_some_and(|index| excluded_indexes.contains(&index))
+                )
+            })
+            .map_or(0, |index| index + 1);
+        let trailing_excluded_start = candidate[after_last_visible..]
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    ConversationItem::User(user)
+                        if user
+                            .prompt_index
+                            .is_some_and(|index| excluded_indexes.contains(&index))
+                )
+            })
+            .map(|rel| after_last_visible + rel);
+        if let Some(pos) = trailing_excluded_start {
+            candidate.splice(pos..pos, new_notices);
+        } else {
+            candidate.extend(new_notices);
         }
     }
     let route = suffix
@@ -4268,6 +4303,7 @@ async fn commit_compact(
     snapshot_value: CompactSnapshot,
     candidate: Vec<ConversationItem>,
     budget: CompactCommitBudget,
+    excluded_indexes: &std::collections::BTreeSet<u64>,
 ) -> ChatResult<CommittedCompaction> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
@@ -4276,7 +4312,7 @@ async fn commit_compact(
     {
         return Err(ChatError::ConcurrentMutation);
     }
-    let merged = merge_compact_candidate(&snapshot_value.items, candidate, items);
+    let merged = merge_compact_candidate(&snapshot_value.items, candidate, items, excluded_indexes);
     if (budget.estimate)(&merged) > budget.context_window {
         return Err(ChatError::SizeExceeded);
     }
@@ -4578,6 +4614,170 @@ mod tests {
             matches!(reopen_err, ChatError::PersistenceFailed(_)),
             "{reopen_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn commit_compact_splices_concurrent_notices_before_trailing_excluded_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compact-concurrent-notices.jsonl");
+        let chat = ChatStateHandle::spawn(path, "sys".into()).await.unwrap();
+
+        let p1 = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("u1".into(), p1)
+            .await
+            .unwrap();
+        chat.push_assistant(protocol::AssistantItem {
+            content: "a1".into(),
+            tool_calls: Vec::new(),
+            created_at: None,
+            display: None,
+            phase: None,
+            responses_tool_ids_paired: None,
+        })
+        .await
+        .unwrap();
+
+        let p2 = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("u2".into(), p2)
+            .await
+            .unwrap();
+        chat.push_assistant(protocol::AssistantItem {
+            content: "a2".into(),
+            tool_calls: Vec::new(),
+            created_at: None,
+            display: None,
+            phase: None,
+            responses_tool_ids_paired: None,
+        })
+        .await
+        .unwrap();
+
+        let p3 = chat.reserve_prompt_index().await.unwrap();
+        chat.push_indexed_user_message("u3-excl".into(), p3)
+            .await
+            .unwrap();
+        chat.push_assistant(protocol::AssistantItem {
+            content: "a3-excl".into(),
+            tool_calls: Vec::new(),
+            created_at: None,
+            display: None,
+            phase: None,
+            responses_tool_ids_paired: None,
+        })
+        .await
+        .unwrap();
+        chat.associate_prompt_id("turn-p3", p3).await.unwrap();
+        chat.exclude_turn_from_model_context("turn-p3")
+            .await
+            .unwrap();
+
+        let snap = chat.snapshot_for_compact().await.unwrap();
+        let candidate = vec![
+            protocol::ConversationItem::system("sys"),
+            protocol::ConversationItem::SystemReminder(protocol::SystemReminderItem {
+                content: format!("{}summary body", crate::CONTINUATION_PREFIX),
+                compaction_summary: true,
+            }),
+            protocol::ConversationItem::indexed_user("u2", p2),
+            protocol::ConversationItem::assistant("a2", vec![]),
+            protocol::ConversationItem::indexed_user("u3-excl", p3),
+            protocol::ConversationItem::assistant("a3-excl", vec![]),
+        ];
+
+        // Concurrent BackgroundTaskNotice and AgentMessage arrive after snapshot_for_compact.
+        chat.append_background_task_notice(protocol::BackgroundTaskNoticeDraft {
+            delivery_id: "bg-concurrent".into(),
+            entries: Vec::new(),
+            remaining_pending: 0,
+            summary: format!("concurrent bg {}", "b".repeat(400)),
+        })
+        .await
+        .unwrap();
+        chat.append_agent_message(protocol::AgentMessageDraft {
+            message_id: "agent-concurrent".into(),
+            sender_session_id: "sess-worker".into(),
+            sender_path: "/root/worker".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("t-1".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: format!("concurrent agent {}", "c".repeat(400)),
+            truncated: false,
+        })
+        .await
+        .unwrap();
+
+        let excluded_set = std::collections::BTreeSet::from([p3]);
+        let baseline_visible_tokens = crate::usage::estimate_items_tokens(
+            &crate::omit_excluded_turns(&candidate, &excluded_set),
+        );
+        let excluded_for_strict = excluded_set.clone();
+        let strict_budget = crate::CompactCommitBudget {
+            context_window: baseline_visible_tokens,
+            estimate: std::sync::Arc::new(move |merged| {
+                let visible = crate::omit_excluded_turns(merged, &excluded_for_strict);
+                crate::usage::estimate_items_tokens(&visible)
+            }),
+        };
+        let overflow_err = chat
+            .commit_compact(snap.clone(), candidate.clone(), strict_budget)
+            .await
+            .expect_err("concurrent notices before trailing excluded turn must be counted against strict budget");
+        assert!(
+            matches!(overflow_err, ChatError::SizeExceeded),
+            "expected SizeExceeded, got {overflow_err:?}"
+        );
+
+        let excluded_for_accept = excluded_set.clone();
+        let generous_budget = crate::CompactCommitBudget {
+            context_window: 100_000,
+            estimate: std::sync::Arc::new(move |merged| {
+                let visible = crate::omit_excluded_turns(merged, &excluded_for_accept);
+                crate::usage::estimate_items_tokens(&visible)
+            }),
+        };
+        let receipt = chat
+            .commit_compact(snap, candidate, generous_budget)
+            .await
+            .expect("commit_compact must succeed when budget covers concurrent notices");
+        assert!(receipt.applied);
+        assert_eq!(receipt.excluded_prompt_indexes, excluded_set);
+
+        let bg_pos = receipt
+            .items
+            .iter()
+            .position(|item| matches!(item, protocol::ConversationItem::BackgroundTaskNotice(n) if n.delivery_id == "bg-concurrent"))
+            .expect("concurrent background notice in committed items");
+        let agent_pos = receipt
+            .items
+            .iter()
+            .position(|item| matches!(item, protocol::ConversationItem::AgentMessage(m) if m.message_id == "agent-concurrent"))
+            .expect("concurrent agent message in committed items");
+        let excl_pos = receipt
+            .items
+            .iter()
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(p3)))
+            .expect("trailing excluded turn in committed items");
+        assert!(
+            bg_pos < agent_pos && agent_pos < excl_pos,
+            "concurrent notices must preserve order and appear before trailing excluded user turn (bg={bg_pos}, agent={agent_pos}, excl={excl_pos})"
+        );
+
+        let visible = chat.model_context_items().await.unwrap();
+        assert!(visible.iter().any(|item| matches!(
+            item,
+            protocol::ConversationItem::BackgroundTaskNotice(n) if n.delivery_id == "bg-concurrent"
+        )));
+        assert!(visible.iter().any(|item| matches!(
+            item,
+            protocol::ConversationItem::AgentMessage(m) if m.message_id == "agent-concurrent"
+        )));
+        assert!(visible.iter().all(|item| match item {
+            protocol::ConversationItem::User(u) => u.prompt_index != Some(p3),
+            protocol::ConversationItem::Assistant(a) => a.content != "a3-excl",
+            _ => true,
+        }));
     }
 }
 

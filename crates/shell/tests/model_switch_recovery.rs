@@ -3752,6 +3752,308 @@ async fn switch_with_excluded_last_turn_anchors_compaction_on_last_visible_turn(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switch_with_excluded_last_turn_handles_concurrent_notices_before_compaction_commit() {
+    // 1. Concurrent notice within strict target budget B arrives during BeforeCompactionCommit
+    //    while last turn is excluded -> spliced ahead of excluded turn and sent to target model.
+    {
+        let old_server = MockServer::builder().start().await;
+        let target_server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("<summary_request>"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(chat_sse(&summary_body("excl-concurrent-small", 30))),
+            )
+            .expect(1)
+            .mount(&old_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse("on-small-target")))
+            .expect(1)
+            .mount(&target_server)
+            .await;
+
+        let old_route = make_route(
+            "old",
+            make_endpoint(
+                ApiBackend::ChatCompletions,
+                "old-model",
+                &format!("{}/v1", old_server.uri()),
+                (64_000, true),
+                (1_024, true),
+                true,
+            ),
+        );
+        let small_route = make_route(
+            "small",
+            make_endpoint(
+                ApiBackend::ChatCompletions,
+                "small-model",
+                &format!("{}/v1", target_server.uri()),
+                (1_500, true),
+                (300, true),
+                true,
+            ),
+        );
+        let h = spawn_harness(vec![old_route.clone(), small_route], old_route).await;
+
+        let p1 = h.chat.reserve_prompt_index().await.unwrap();
+        h.chat
+            .push_indexed_user_message(format!("older turn 1: {}", "o".repeat(3_000)), p1)
+            .await
+            .unwrap();
+        h.chat
+            .push_assistant(AssistantItem {
+                content: format!("older reply 1: {}", "a".repeat(3_000)),
+                tool_calls: Vec::new(),
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        let p2 = h.chat.reserve_prompt_index().await.unwrap();
+        h.chat
+            .push_indexed_user_message(format!("last visible prompt: {}", "v".repeat(200)), p2)
+            .await
+            .unwrap();
+        h.chat
+            .push_assistant(AssistantItem {
+                content: format!("last visible reply: {}", "r".repeat(200)),
+                tool_calls: Vec::new(),
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        let p3 = h.chat.reserve_prompt_index().await.unwrap();
+        h.chat
+            .push_indexed_user_message(format!("excluded last prompt: {}", "e".repeat(4_000)), p3)
+            .await
+            .unwrap();
+        h.chat
+            .push_assistant(AssistantItem {
+                content: format!("excluded last reply: {}", "x".repeat(4_000)),
+                tool_calls: Vec::new(),
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        h.chat.associate_prompt_id("turn-p3", p3).await.unwrap();
+        h.chat
+            .exclude_turn_from_model_context("turn-p3")
+            .await
+            .unwrap();
+
+        let paused = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        h.handle
+            .set_model_switch_test_pause(Some(ModelSwitchTestPause::BeforeCompactionCommit {
+                started: Arc::clone(&paused),
+                release: Arc::clone(&release),
+            }));
+        let switch_rx = h
+            .handle
+            .start_switch_model_with_recovery("small", "small-model")
+            .unwrap();
+        timeout(Duration::from_secs(3), paused.notified())
+            .await
+            .expect("paused before compaction commit");
+
+        h.chat
+            .append_background_task_notice(BackgroundTaskNoticeDraft {
+                delivery_id: "bg-concurrent-small".into(),
+                entries: Vec::new(),
+                remaining_pending: 0,
+                summary: "concurrent bg task notice visible post-switch".into(),
+            })
+            .await
+            .unwrap();
+        release.notify_one();
+
+        let res = timeout(Duration::from_secs(5), switch_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            res,
+            Ok(ModelSwitchSuccess {
+                route_name: "small".into(),
+                model_id: "small-model".into(),
+                fit_status: ModelSwitchFitStatus::Compacted,
+            })
+        );
+
+        let visible = h.chat.model_context_items().await.unwrap();
+        assert!(visible.iter().any(|item| matches!(
+            item,
+            ConversationItem::BackgroundTaskNotice(n) if n.delivery_id == "bg-concurrent-small"
+        )));
+
+        let outcome = submit_prompt(&h.handle, "follow-after-concurrent", "follow up").await;
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                final_text: "on-small-target".into()
+            }
+        );
+        let target_reqs = target_server.received_requests().await.unwrap();
+        assert_eq!(target_reqs.len(), 1);
+        let body = String::from_utf8_lossy(&target_reqs[0].body);
+        assert!(body.contains("concurrent bg task notice visible post-switch"));
+        assert!(!body.contains("excluded last prompt"));
+        h.handle.shutdown().await.unwrap();
+    }
+
+    // 2. Oversized concurrent notice arriving during BeforeCompactionCommit while last turn is
+    //    excluded must be counted against strict target budget B and rejected at commit_compact.
+    {
+        let old_server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("<summary_request>"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(chat_sse(&summary_body("excl-concurrent-overflow", 30))),
+            )
+            .expect(1)
+            .mount(&old_server)
+            .await;
+
+        let old_route = make_route(
+            "old",
+            make_endpoint(
+                ApiBackend::ChatCompletions,
+                "old-model",
+                &format!("{}/v1", old_server.uri()),
+                (64_000, true),
+                (1_024, true),
+                true,
+            ),
+        );
+        let small_route = make_route(
+            "small",
+            make_endpoint(
+                ApiBackend::ChatCompletions,
+                "small-model",
+                "https://target.invalid/v1",
+                (1_500, true),
+                (300, true),
+                true,
+            ),
+        );
+        let h = spawn_harness(vec![old_route.clone(), small_route], old_route.clone()).await;
+
+        let p1 = h.chat.reserve_prompt_index().await.unwrap();
+        h.chat
+            .push_indexed_user_message(format!("older turn 1: {}", "o".repeat(3_000)), p1)
+            .await
+            .unwrap();
+        h.chat
+            .push_assistant(AssistantItem {
+                content: format!("older reply 1: {}", "a".repeat(3_000)),
+                tool_calls: Vec::new(),
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        let p2 = h.chat.reserve_prompt_index().await.unwrap();
+        h.chat
+            .push_indexed_user_message(format!("last visible prompt: {}", "v".repeat(200)), p2)
+            .await
+            .unwrap();
+        h.chat
+            .push_assistant(AssistantItem {
+                content: format!("last visible reply: {}", "r".repeat(200)),
+                tool_calls: Vec::new(),
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        let p3 = h.chat.reserve_prompt_index().await.unwrap();
+        h.chat
+            .push_indexed_user_message(format!("excluded last prompt: {}", "e".repeat(4_000)), p3)
+            .await
+            .unwrap();
+        h.chat
+            .push_assistant(AssistantItem {
+                content: format!("excluded last reply: {}", "x".repeat(4_000)),
+                tool_calls: Vec::new(),
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        h.chat.associate_prompt_id("turn-p3", p3).await.unwrap();
+        h.chat
+            .exclude_turn_from_model_context("turn-p3")
+            .await
+            .unwrap();
+
+        let epoch_before = h.chat.history_epoch().await.unwrap();
+        let paused = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        h.handle
+            .set_model_switch_test_pause(Some(ModelSwitchTestPause::BeforeCompactionCommit {
+                started: Arc::clone(&paused),
+                release: Arc::clone(&release),
+            }));
+        let switch_rx = h
+            .handle
+            .start_switch_model_with_recovery("small", "small-model")
+            .unwrap();
+        timeout(Duration::from_secs(3), paused.notified())
+            .await
+            .expect("paused before compaction commit");
+
+        h.chat
+            .append_background_task_notice(BackgroundTaskNoticeDraft {
+                delivery_id: "bg-concurrent-huge".into(),
+                entries: Vec::new(),
+                remaining_pending: 0,
+                summary: format!("late huge concurrent notice {}", "n".repeat(12_000)),
+            })
+            .await
+            .unwrap();
+        release.notify_one();
+
+        let res = timeout(Duration::from_secs(5), switch_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(res, Err(ModelSwitchError::ModelUnchanged { .. })),
+            "overflowing concurrent notice must fail commit_compact with ModelUnchanged, got {res:?}"
+        );
+        assert_eq!(h.chat.history_epoch().await.unwrap(), epoch_before);
+        assert!(route_items(&h.handle).await.is_empty());
+        assert_eq!(h.sampler.current_endpoint(), old_route.endpoint);
+        let items = h.chat.items().await.unwrap();
+        assert!(items.iter().any(|i| matches!(
+            i,
+            ConversationItem::BackgroundTaskNotice(n) if n.delivery_id == "bg-concurrent-huge"
+        )));
+        h.handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_discovery_promotes_unknown_window_to_direct_fit() {
     let server = MockServer::builder().start().await;
     let old_route = make_route(

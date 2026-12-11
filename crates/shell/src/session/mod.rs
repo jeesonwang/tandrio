@@ -187,6 +187,7 @@ pub struct SubagentAcceptSendHold {
 pub struct TurnTestHooks {
     pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
+    pub model_switch_test_pause: Arc<Mutex<Option<ModelSwitchTestPause>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -408,6 +408,10 @@ pub(crate) fn verify_final_target_fit(
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 pub enum ModelSwitchTestPause {
+    BeforeCompactionCommit {
+        started: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    },
     AfterCompactBeforeRouteCommit {
         started: std::sync::Arc<tokio::sync::Notify>,
         release: std::sync::Arc<tokio::sync::Notify>,
@@ -534,7 +538,7 @@ impl super::actor::SessionActor {
                         ModelSwitchTestPause::AfterCompactBeforeRouteCommit { started, release }
                         | ModelSwitchTestPause::InsideCommitGateBeforeDecision { started, release },
                     ) => Some((started, release)),
-                    None => None,
+                    None | Some(ModelSwitchTestPause::BeforeCompactionCommit { .. }) => None,
                 },
                 _ => None,
             }

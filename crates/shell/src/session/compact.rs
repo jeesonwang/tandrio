@@ -1249,6 +1249,41 @@ fn partition_target_excluded_tail(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+async fn await_before_compaction_commit_pause(ctx: &TurnCtx, cancel: &CancellationToken) {
+    let pair = {
+        let mut slot = ctx
+            .test_hooks
+            .model_switch_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(
+            slot.as_ref(),
+            Some(super::ModelSwitchTestPause::BeforeCompactionCommit { .. })
+        ) {
+            match slot.take() {
+                Some(super::ModelSwitchTestPause::BeforeCompactionCommit { started, release }) => {
+                    Some((started, release))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    let Some((started, release)) = pair else {
+        return;
+    };
+    started.notify_one();
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = release.notified() => {}
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+async fn await_before_compaction_commit_pause(_ctx: &TurnCtx, _cancel: &CancellationToken) {}
+
 async fn compact_full_replace(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
@@ -1322,14 +1357,14 @@ async fn compact_full_replace(
         accepts_images: fit_accepts_images,
         excluded: target_excluded,
     };
+    let visible_items = target_partition
+        .as_ref()
+        .map_or(items.as_ref(), |p| p.visible_items.as_slice());
     let mut cached_agents_plan: Option<Option<CompactionAgentPlan>> = None;
     let mut cached_extra_reminders: Option<Vec<String>> = None;
     let mut retained_notices: BTreeSet<u64> = if let Some(spec) = target_spec {
-        let agents_plan = build_compaction_agents_plan(ctx, &items, cancel).await;
+        let agents_plan = build_compaction_agents_plan(ctx, visible_items, cancel).await;
         let extra_reminders = compact_skeleton_reminders(ctx, agents_plan.as_ref()).await;
-        let visible_items = target_partition
-            .as_ref()
-            .map_or(items.as_ref(), |p| p.visible_items.as_slice());
         let target_tail_items = strip_non_target_replayable(visible_items, spec.target_scope);
         let initial_tail = if let Some(anchor) = last_turn_anchor_index(&target_tail_items) {
             let skeleton_tokens = assemble_compacted_history_with(
@@ -1393,9 +1428,7 @@ async fn compact_full_replace(
             .filter_map(|item| item_notice_seq(&item))
             .collect()
     };
-    let anchor_items = target_partition
-        .as_ref()
-        .map_or(items.as_ref(), |p| p.visible_items.as_slice());
+    let anchor_items = visible_items;
     let fitted = loop {
         let required_notices: Vec<ConversationItem> = last_turn_anchor_index(anchor_items)
             .map(|index| &anchor_items[index + 1..])
@@ -1635,7 +1668,8 @@ async fn compact_full_replace(
         };
 
         if cached_agents_plan.is_none() {
-            cached_agents_plan = Some(build_compaction_agents_plan(ctx, &items, cancel).await);
+            cached_agents_plan =
+                Some(build_compaction_agents_plan(ctx, visible_items, cancel).await);
         }
         let agents_plan = cached_agents_plan.as_ref().and_then(|plan| plan.as_ref());
         let extra_reminders = match cached_extra_reminders.take() {
@@ -1777,6 +1811,10 @@ async fn compact_full_replace(
             )
         }),
     };
+    await_before_compaction_commit_pause(ctx, cancel).await;
+    if cancel.is_cancelled() {
+        return Ok(CompactOutcome::Cancelled);
+    }
     let mut reads_ready = ctx.bridge.file_read_initialization().lock().await;
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
