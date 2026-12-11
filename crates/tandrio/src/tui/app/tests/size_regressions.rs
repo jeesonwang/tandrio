@@ -30,9 +30,10 @@ fn size_permission_blocks_approval_when_rail_collapse_hides_command() {
     for event in [
         key('1'),
         key('2'),
-        key('3'),
+        key('4'),
         key('y'),
         key('a'),
+        key('c'),
         key('w'),
         key_enter(),
     ] {

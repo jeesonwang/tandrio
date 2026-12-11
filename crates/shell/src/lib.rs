@@ -21,7 +21,8 @@ pub use extensions::{
 };
 pub use host::{
     AgentHost, ExtensionWiring, HostError, PromptStartupWiring, RouteWiring, RuntimeWiring,
-    SessionInheritance, SessionWiring, SubagentWiring, ToolBackends, WorkspaceWiring,
+    SessionInheritance, SessionWiring, SubagentWiring, ToolBackends, WorkspaceTrust,
+    WorkspaceTrustSource, WorkspaceWiring,
 };
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
@@ -34,18 +35,19 @@ pub use session::{
     CompactionTerminal, DeleteError, DeliveryProof, DeliveryProofKind, DeliveryState,
     EventDeliveryPolicy, EventPresentation, EventProcessingAdmission, EventProcessingEstimate,
     EventRetainedOwner, EventWriteToken, ExtensionOperationKind, ExtensionOps,
-    ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, ModelSwitchError,
-    ModelSwitchFitStatus, ModelSwitchSuccess, NextAgentTurn, OutputBarrierReceipt,
-    PendingTurnTransition, PermissionMode, PresentationAssociation, PresentationSource,
-    QueuePreviews, QueuedKind, QueuedPromptView, RestoredQueueItem, RewindReport, RewindState,
-    RouteSnapshot, RunningTurn, SessionCommand, SessionConfigChange, SessionEvent,
-    SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation,
-    SessionTaskCoordinator, SessionTaskRecord, SharedSamplerEvents, SteerLease, SteerPayload,
-    SteerResolveReason, StopCause, SubagentHostHandle, SubagentWriteReceipt, SubagentWriteStatus,
-    SubmittedOperation, SubmittedResourcesReload, SubmittedSkill, SubscribeError,
-    TreeCleanupCoordinator, TurnCtx, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
-    COMPACTION_TERMINAL_UNDELIVERED, CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED, INTERJECTION_NOTE,
-    SUBAGENT_FOLLOWUP_NOTE, SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
+    ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, GuidanceHandoff,
+    ModelSwitchError, ModelSwitchFitStatus, ModelSwitchSuccess, NextAgentTurn,
+    OutputBarrierReceipt, PendingApprovalGuidance, PendingTurnTransition, PermissionMode,
+    PresentationAssociation, PresentationSource, QueuePreviews, QueuedKind, QueuedPromptView,
+    RestoredQueueItem, RewindReport, RewindState, RouteSnapshot, RunningTurn, SessionCommand,
+    SessionConfigChange, SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle,
+    SessionOperation, SessionTaskCoordinator, SessionTaskRecord, SharedSamplerEvents, SteerLease,
+    SteerPayload, SteerResolveReason, StopCause, SubagentHostHandle, SubagentWriteReceipt,
+    SubagentWriteStatus, SubmittedOperation, SubmittedResourcesReload, SubmittedSkill,
+    SubscribeError, TreeCleanupCoordinator, TurnCtx, TurnKey, TurnOutcome, TurnPreparation,
+    TurnRequest, COMPACTION_TERMINAL_UNDELIVERED, CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED,
+    INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE, SUMMARY_BUDGET_RESERVE_TOKENS,
+    UNFINISHED_TASKS_REMINDER,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use session::{

@@ -44,21 +44,26 @@ pub use acp_login::{
     save_provider_key, LoginRequest, TERMINAL_LOGIN_ARG,
 };
 pub use cli::{
-    acp_conflict, launch_plan, login_conflict, lookup_resume_path, permission_conflict,
-    permission_mode_from_cli, resolve_resume_path, resolve_session_id, Cli, LaunchPlan,
-    ResumeError,
+    acp_conflict, config_flag_conflict, launch_plan, login_conflict, lookup_resume_path,
+    permission_conflict, permission_mode_from_cli, resolve_resume_path, resolve_session_id, Cli,
+    LaunchPlan, ResumeError,
 };
 pub use config::{
-    config_path, load_acp_config, load_config, load_config_from_path, load_config_with_dir,
-    load_model_catalog, load_provider_catalog, load_startup_config, print_config_error,
-    read_startup_model, resolve_model_token, session_policy_from_app_config, write_config_atomic,
+    config_path, emit_startup_config_diagnostic, load_acp_config, load_config,
+    load_config_from_path, load_config_with_dir, load_model_catalog, load_provider_catalog,
+    load_startup_config, print_config_error, read_startup_model, resolve_model_token,
+    sanitize_config_diagnostic, session_policy_from_app_config, write_config_atomic,
     write_follow_up_behavior, write_skills_disabled, write_top_level_string, write_top_level_u8,
-    AcpConfig, AppConfig, ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot,
-    FollowUpBehavior, HelperBinding, ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad,
-    ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition, ResolvedModel,
-    RunEditCards, ShowTimestamps, SkillsDisabledError, ThemePreference, WorkspaceProfileConfig,
+    AcpConfig, AppConfig, ConfigDiagnostic, ConfigError, ConfigLocation, ConfigValueOrigin,
+    ConfigWriteError, EnvSnapshot, FollowUpBehavior, HelperBinding, ModelCapabilities,
+    ModelCatalogEntry, ModelCatalogLoad, ModelTokenError, ProcessEndpointInputs, ProviderCatalog,
+    ProviderDefinition, ResolvedModel, RunEditCards, ShowTimestamps, SkillsDisabledError,
+    StartupConfigDiagnostic, ThemePreference, WorkspaceProfileConfig,
 };
-pub use headless::{merge_stdin_prompt, run_headless, run_headless_with_event_observer};
+pub use headless::{
+    merge_stdin_prompt, run_headless, run_headless_exit, run_headless_with_event_observer,
+    run_headless_with_event_observer_exit, HeadlessExit,
+};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};
@@ -348,13 +353,35 @@ fn print_mcp_diagnostics(diagnostics: &[ConfigDiagnostic]) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessExit {
+    Code(i32),
+    Sigpipe,
+}
+
+impl ProcessExit {
+    pub fn into_exit_code(self) -> i32 {
+        match self {
+            Self::Code(code) => code,
+            Self::Sigpipe => 1,
+        }
+    }
+}
+
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
 pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
-    run_with_tracing(cli, env, home, false).await
+    run_with_tracing(cli, env, home, false)
+        .await
+        .into_exit_code()
 }
 
 /// Run the standalone binary with opt-in stderr diagnostics.
 pub async fn run_standalone(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
+    run_standalone_exit(cli, env, home).await.into_exit_code()
+}
+
+/// Run the standalone binary and report whether `-p` terminated on a broken stdout pipe.
+pub async fn run_standalone_exit(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> ProcessExit {
     run_with_tracing(cli, env, home, true).await
 }
 
@@ -363,20 +390,24 @@ async fn run_with_tracing(
     env: EnvSnapshot,
     home: Option<PathBuf>,
     standalone: bool,
-) -> i32 {
+) -> ProcessExit {
     if let Some(message) = permission_conflict(&cli) {
         eprintln!("{message}");
-        return 2;
+        return ProcessExit::Code(2);
+    }
+    if let Some(message) = config_flag_conflict(&cli) {
+        eprintln!("{message}");
+        return ProcessExit::Code(2);
     }
     if let Some(message) = login_conflict(&cli) {
         eprintln!("{message}");
-        return 2;
+        return ProcessExit::Code(2);
     }
     if cli.acp_login {
-        return acp_login::run_public_login(&cli);
+        return ProcessExit::Code(acp_login::run_public_login(&cli));
     }
     if cli.acp || cli.acp_state_dir.is_some() {
-        return acp_factory::run_acp(cli, env, home).await;
+        return ProcessExit::Code(acp_factory::run_acp(cli, env, home).await);
     }
     let config_dir = home
         .as_ref()
@@ -384,8 +415,8 @@ async fn run_with_tracing(
     let cfg = match load_startup_config(&cli, &env, home.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
-            print_config_error(&err);
-            return 2;
+            emit_startup_config_diagnostic(&err, false, &mut io::stderr().lock());
+            return ProcessExit::Code(2);
         }
     };
     if standalone {
@@ -397,7 +428,7 @@ async fn run_with_tracing(
         Ok(cwd) => cwd,
         Err(err) => {
             eprintln!("{err}");
-            return 2;
+            return ProcessExit::Code(2);
         }
     };
 
@@ -405,11 +436,11 @@ async fn run_with_tracing(
         Ok(path) => path,
         Err(ResumeError::NotFound) => {
             eprintln!("no session to resume in this directory");
-            return 2;
+            return ProcessExit::Code(2);
         }
         Err(err) => {
             eprintln!("{err}");
-            return 2;
+            return ProcessExit::Code(2);
         }
     };
     let plan = LaunchPlan {
@@ -422,7 +453,7 @@ async fn run_with_tracing(
             Ok(scope) => scope,
             Err(err) => {
                 eprintln!("{err}");
-                return 2;
+                return ProcessExit::Code(2);
             }
         };
     let wiring = match session_wiring_from_app_config(&cfg, &cwd, provider_scope.clone()) {
@@ -432,13 +463,17 @@ async fn run_with_tracing(
                 Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
                 _ => skill_home.as_ref().map(|dir| dir.join(".tandrio")),
             };
+            let trust_source = Arc::new(config::UserWorkspaceTrustSource::new(
+                home.as_deref().map(config_path),
+            ));
             wiring
                 .with_permission_mode(permission_mode_from_cli(&cli))
+                .with_workspace_trust_source(trust_source)
                 .with_skill_roots(skill_user_dir, skill_home, config_dir)
         }
         Err(err) => {
-            print_config_error(&err);
-            return 2;
+            emit_startup_config_diagnostic(&err, false, &mut io::stderr().lock());
+            return ProcessExit::Code(2);
         }
     };
     let sampler = SamplerConfig {
@@ -474,12 +509,12 @@ async fn run_with_tracing(
             io::stdout().is_terminal(),
         ) {
             eprintln!("tandrio interactive UI requires a TTY; use -p");
-            return 2;
+            return ProcessExit::Code(2);
         }
         let (permission, asks) = InteractivePermission::pair();
         apply_cli_permission_flags(permission.as_ref(), &cli);
         let endpoint_inputs = config::ProcessEndpointInputs::from_startup(&cli, &env);
-        return run_session_ui_with_options(
+        let code = run_session_ui_with_options(
             cwd,
             sampler,
             permission,
@@ -501,13 +536,14 @@ async fn run_with_tracing(
             },
         )
         .await;
+        return ProcessExit::Code(code);
     }
 
     let prompt = match read_merged_prompt(cli.prompt.clone()) {
         Ok(prompt) => prompt,
         Err(err) => {
             eprintln!("{err}");
-            return 2;
+            return ProcessExit::Code(2);
         }
     };
     for warning in &cfg.catalog.warnings {
@@ -538,11 +574,14 @@ async fn run_with_tracing(
         Ok(handle) => {
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
-            run_headless(handle, prompt, &mut stdout, &mut stderr, interrupt).await
+            match run_headless_exit(handle, prompt, &mut stdout, &mut stderr, interrupt).await {
+                HeadlessExit::Code(code) => ProcessExit::Code(code),
+                HeadlessExit::BrokenPipe => ProcessExit::Sigpipe,
+            }
         }
         Err(err) => {
             eprintln!("{err}");
-            2
+            ProcessExit::Code(2)
         }
     }
 }

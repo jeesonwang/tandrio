@@ -388,22 +388,22 @@ impl TuiView {
 
     pub(super) fn handle_mention_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         self.sync_mention_list();
-        let n = self.filtered_mentions().len();
+        let n = self.mention_hits.len();
         match key.code {
             KeyCode::PageUp => {
-                self.input.move_mention(-self.overlay_page_step(), n);
+                self.move_mention_selection(-self.overlay_page_step());
                 None
             }
             KeyCode::PageDown => {
-                self.input.move_mention(self.overlay_page_step(), n);
+                self.move_mention_selection(self.overlay_page_step());
                 None
             }
             KeyCode::Up => {
-                self.input.move_mention(-1, n);
+                self.move_mention_selection(-1);
                 None
             }
             KeyCode::Down => {
-                self.input.move_mention(1, n);
+                self.move_mention_selection(1);
                 None
             }
             KeyCode::Tab => {
@@ -439,6 +439,7 @@ impl TuiView {
                 self.complete_selected_mention();
                 None
             }
+            KeyCode::Enter if self.mention_searching && self.focus == Focus::Input => None,
             _ => self.handle_key(key),
         }
     }

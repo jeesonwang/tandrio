@@ -73,9 +73,11 @@ use super::card::{
     MAX_BODY_ROWS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
+#[cfg(test)]
+use super::file_mentions::MentionWorkerHooks;
 use super::file_mentions::{
-    filter_mention_files, list_mention_files, mention_chip_parts, rank_mention_files,
-    MentionChipPart, MentionHit,
+    mention_chip_parts, parse_mention_scope, ComposerTarget, MentionChipPart, MentionQuery,
+    MentionSearchEngine, MentionSearchPhase, OwnedMentionHit,
 };
 use super::input_box::{image_paths_from_paste, input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
@@ -260,6 +262,12 @@ impl TuiTerminal {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PermissionModeBindingEntry {
+    workspace: Option<protocol::WorkspaceIdentity>,
+    flags: (bool, bool, bool),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangesTurnScope {
     CurrentTurn,
@@ -317,10 +325,19 @@ pub struct TuiView {
     rail_layout_suppressed: bool,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
-    mention_list: Option<Vec<String>>,
-    mention_truncation_toasted: bool,
+    mention_engine: MentionSearchEngine,
+    mention_query_id: u64,
+    mention_walk_scope: Option<(PathBuf, String, ComposerTarget)>,
+    mention_active_query: Option<(PathBuf, ComposerTarget, (usize, usize), String)>,
+    mention_walk_generation: u64,
+    pub(in crate::tui) mention_hits: Vec<OwnedMentionHit>,
+    pub(in crate::tui) mention_searching: bool,
+    mention_selected_path: Option<String>,
+    recent_session_files: HashSet<String>,
     #[cfg(test)]
-    mention_list_stub: Option<(Vec<String>, bool)>,
+    mention_auto_drain_for_test: bool,
+    #[cfg(test)]
+    mention_stub_dir: Option<Arc<tempfile::TempDir>>,
     pub(crate) follow: bool,
     scroll: usize,
     focus: Focus,
@@ -352,6 +369,7 @@ pub struct TuiView {
     pub(crate) geometry: FrameGeometry,
     pub(crate) last_permission_click: Option<(Instant, usize)>,
     pub(crate) permission_press: Option<usize>,
+    pub(crate) suppressed_permission_repeats: HashSet<KeyCode>,
     pub(crate) toast: Option<Toast>,
     notifications: VecDeque<(String, ToastKind)>,
     pending_esc: Option<PendingEsc>,
@@ -387,6 +405,9 @@ pub struct TuiView {
     subagent_seen_resident: HashSet<String>,
     subagent_reloaded_needs_disk: HashSet<String>,
     pub(crate) root_session_id: String,
+    permission_root_session_id: String,
+    permission_session_bindings: HashMap<String, Option<protocol::WorkspaceIdentity>>,
+    permission_session_effective_modes: HashMap<String, PermissionModeBindingEntry>,
     pub(crate) subagent_view_stack: Vec<subagent_transcript::SubagentTranscriptView>,
     subagent_reader: Option<Arc<dyn tools::AgentControl>>,
     pub(crate) session_drafts: HashMap<String, VersionedDraft>,
@@ -398,6 +419,8 @@ pub struct TuiView {
     exit_warnings: Vec<String>,
     #[cfg(test)]
     draw_count: usize,
+    #[cfg(test)]
+    waiting_for_execution_calls: Vec<String>,
 }
 
 impl TuiView {
@@ -450,7 +473,9 @@ impl TuiView {
     pub fn headless_for_test(width: u16, height: u16) -> Self {
         let backend = TestBackend::new(width, height);
         let terminal = Terminal::new(backend).expect("test terminal");
-        Self::new(TuiTerminal::Test(terminal, false), false, width, height)
+        let mut view = Self::new(TuiTerminal::Test(terminal, false), false, width, height);
+        view.mention_auto_drain_for_test = true;
+        view
     }
 
     fn new(terminal: TuiTerminal, entered: bool, width: u16, height: u16) -> Self {
@@ -501,10 +526,19 @@ impl TuiView {
             rail_layout_suppressed: false,
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
-            mention_list: None,
-            mention_truncation_toasted: false,
+            mention_engine: MentionSearchEngine::new(),
+            mention_query_id: 0,
+            mention_walk_scope: None,
+            mention_active_query: None,
+            mention_walk_generation: 0,
+            mention_hits: Vec::new(),
+            mention_searching: false,
+            mention_selected_path: None,
+            recent_session_files: HashSet::new(),
             #[cfg(test)]
-            mention_list_stub: None,
+            mention_auto_drain_for_test: false,
+            #[cfg(test)]
+            mention_stub_dir: None,
             follow: true,
             scroll: 0,
             focus: Focus::Input,
@@ -534,6 +568,7 @@ impl TuiView {
             geometry: FrameGeometry::new(width, height),
             last_permission_click: None,
             permission_press: None,
+            suppressed_permission_repeats: HashSet::new(),
             toast: None,
             notifications: VecDeque::new(),
             pending_esc: None,
@@ -562,6 +597,9 @@ impl TuiView {
             subagent_seen_resident: HashSet::new(),
             subagent_reloaded_needs_disk: HashSet::new(),
             root_session_id: String::new(),
+            permission_root_session_id: String::new(),
+            permission_session_bindings: HashMap::new(),
+            permission_session_effective_modes: HashMap::new(),
             prompt_history_directory: None,
             subagent_view_stack: Vec::new(),
             subagent_reader: None,
@@ -574,6 +612,8 @@ impl TuiView {
             exit_warnings: Vec::new(),
             #[cfg(test)]
             draw_count: 0,
+            #[cfg(test)]
+            waiting_for_execution_calls: Vec::new(),
         }
     }
 

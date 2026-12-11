@@ -27,12 +27,13 @@ pub fn steer_reminder(note: &str) -> String {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct InjectTestPause {
     pub after_lease: Option<Arc<Notify>>,
     pub after_persist: Option<Arc<Notify>>,
     pub after_empty_lease: Option<Arc<Notify>>,
     pub after_usage: Option<Arc<Notify>>,
+    pub after_config_commit: Option<Arc<Notify>>,
     pub resume: Arc<Notify>,
 }
 
@@ -42,12 +43,31 @@ pub(crate) enum InjectPausePoint {
     Lease,
     Persist,
     Usage,
+    ConfigCommit,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) async fn await_inject_pause(ctx: &TurnCtx, point: InjectPausePoint) {
+pub(crate) fn has_inject_pause(
+    slot: &std::sync::Mutex<Option<InjectTestPause>>,
+    point: InjectPausePoint,
+) -> bool {
+    let guard = slot.lock().expect("inject pause");
+    guard.as_ref().is_some_and(|pause| match point {
+        InjectPausePoint::EmptyLease => pause.after_empty_lease.is_some(),
+        InjectPausePoint::Lease => pause.after_lease.is_some(),
+        InjectPausePoint::Persist => pause.after_persist.is_some(),
+        InjectPausePoint::Usage => pause.after_usage.is_some(),
+        InjectPausePoint::ConfigCommit => pause.after_config_commit.is_some(),
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn await_inject_pause_slot(
+    slot: &std::sync::Mutex<Option<InjectTestPause>>,
+    point: InjectPausePoint,
+) {
     let (started, resume) = {
-        let guard = ctx.test_hooks.inject_pause.lock().expect("inject pause");
+        let guard = slot.lock().expect("inject pause");
         match guard.as_ref() {
             Some(pause) => {
                 let target = match point {
@@ -55,6 +75,7 @@ pub(crate) async fn await_inject_pause(ctx: &TurnCtx, point: InjectPausePoint) {
                     InjectPausePoint::Lease => &pause.after_lease,
                     InjectPausePoint::Persist => &pause.after_persist,
                     InjectPausePoint::Usage => &pause.after_usage,
+                    InjectPausePoint::ConfigCommit => &pause.after_config_commit,
                 };
                 (target.clone(), Some(pause.resume.clone()))
             }
@@ -68,6 +89,11 @@ pub(crate) async fn await_inject_pause(ctx: &TurnCtx, point: InjectPausePoint) {
     if let Some(resume) = resume {
         resume.notified().await;
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn await_inject_pause(ctx: &TurnCtx, point: InjectPausePoint) {
+    await_inject_pause_slot(&ctx.test_hooks.inject_pause, point).await;
 }
 
 #[cfg(not(any(test, feature = "test-support")))]

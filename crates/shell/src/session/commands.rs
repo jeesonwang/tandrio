@@ -26,6 +26,21 @@ pub struct NextAgentTurn {
     pub execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
+/// Result of coordinating a `PermissionDenied` turn with pending approval guidance
+/// against an [`AgentInboxDrainer`].
+pub enum GuidanceHandoff {
+    /// Session has no managed child turn handoff (root session or bare test drainer);
+    /// settle normally with `allow_chain = false` and dispatch guidance locally.
+    NotNeeded,
+    /// Managed child turn was atomically handed off to the returned admitted turn;
+    /// skip `on_turn_finished_and_claim_next` for the settled turn and run guidance
+    /// under the returned `turn_id` and `execution_permit`.
+    Handoff(NextAgentTurn),
+    /// Managed child session is stopping, closed, shutting down, or unready;
+    /// settle the denied turn normally and drop guidance.
+    Blocked,
+}
+
 #[async_trait]
 pub trait AgentInboxDrainer: Send + Sync {
     async fn drain_ready(
@@ -51,6 +66,12 @@ pub trait AgentInboxDrainer: Send + Sync {
         outcome: &TurnOutcome,
         allow_chain: bool,
     ) -> Option<NextAgentTurn>;
+    /// Atomically hands off a `PermissionDenied` child turn carrying approval guidance (`c`)
+    /// to a continuation turn inside the same child session without reporting an early
+    /// failure to the parent session.
+    fn on_turn_denied_with_guidance(&self, _finished_turn_id: &str) -> GuidanceHandoff {
+        GuidanceHandoff::NotNeeded
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -1,6 +1,6 @@
 use ratatui::text::Line;
 
-use super::super::card::ScreenLayout;
+use super::super::card::{PermissionOptionRenderRow, ScreenLayout};
 use super::super::slash::SlashEntryView;
 use super::*;
 
@@ -10,8 +10,8 @@ pub(super) struct CardPresentation {
     pub(super) header_lines: Vec<String>,
     pub(super) body_lines: Vec<Line<'static>>,
     pub(super) footer_lines: Vec<Line<'static>>,
+    pub(super) permission_footer_rows: Vec<PermissionOptionRenderRow>,
     pub(super) selected: Option<usize>,
-    pub(super) hovered: Option<usize>,
     pub(super) is_permission: bool,
     pub(super) scrollbar: Option<(usize, usize)>,
 }
@@ -24,30 +24,39 @@ impl TuiView {
         slash_open: bool,
         slash_entries: &[SlashEntryView],
         mention_open: bool,
-        mention_hits: &[(String, Vec<usize>)],
     ) -> CardPresentation {
         let mut card_layout = None;
         let mut card_title = String::new();
         let mut card_header_lines = Vec::new();
         let mut card_body_lines = Vec::new();
         let mut card_footer_lines = Vec::new();
+        let mut card_permission_footer_rows = Vec::new();
         let mut card_selected = None;
-        let mut card_hovered = None;
         let mut card_is_permission = false;
         let mut card_scrollbar = None;
         if let Some(state) = self.permission.as_ref().filter(|_| screen.card.height > 0) {
             let perm_inner = permission_content_width(screen.card.width as usize);
             card_header_lines = vec![state.header_tool_line()];
             card_body_lines = permission_overlay::body_rows(state, perm_inner);
+            card_permission_footer_rows = state.footer_rows(perm_inner);
+            let footer_owners: Vec<usize> = card_permission_footer_rows
+                .iter()
+                .map(|row| row.option_index)
+                .collect();
+            let layout_selected = if state.guidance_active {
+                1
+            } else {
+                state.selected
+            };
             card_selected = Some(state.selected);
-            card_hovered = state.hovered;
             let layout = layout_permission_card(
                 screen.card,
                 2,
                 card_body_lines.len(),
-                state.option_count() as u16,
+                &footer_owners,
                 state.body_scroll,
-                state.selected,
+                layout_selected,
+                !state.guidance_active,
             );
             if let Some(state) = self.permission.as_mut() {
                 let vis = layout.body.height as usize;
@@ -357,23 +366,26 @@ impl TuiView {
             ));
             card_selected = Some(selected);
         } else if mention_open && screen.card.height > 0 {
-            let n = mention_hits.len();
+            let n = self.mention_hits.len();
             let selected = self.input.mention_index(n);
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Files".to_string();
-            card_body_lines = if mention_hits.is_empty() {
+            card_body_lines = if self.mention_hits.is_empty() {
+                let label = if self.mention_searching {
+                    "Searching…"
+                } else {
+                    "No matching files"
+                };
                 vec![Line::from(Span::styled(
-                    "no files",
+                    label,
                     Style::default().fg(rgb(DIM)),
                 ))]
             } else {
-                mention_hits
+                self.mention_hits
                     .iter()
                     .enumerate()
-                    .map(|(i, (path, indices))| {
-                        mention_row(path, indices, i == selected, content_w)
-                    })
+                    .map(|(i, hit)| mention_row(&hit.path, &hit.indices, i == selected, content_w))
                     .collect()
             };
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
@@ -391,7 +403,7 @@ impl TuiView {
                 0,
                 scroll,
             ));
-            card_selected = (!mention_hits.is_empty()).then_some(selected);
+            card_selected = (!self.mention_hits.is_empty()).then_some(selected);
         }
 
         CardPresentation {
@@ -400,8 +412,8 @@ impl TuiView {
             header_lines: card_header_lines,
             body_lines: card_body_lines,
             footer_lines: card_footer_lines,
+            permission_footer_rows: card_permission_footer_rows,
             selected: card_selected,
-            hovered: card_hovered,
             is_permission: card_is_permission,
             scrollbar: card_scrollbar,
         }

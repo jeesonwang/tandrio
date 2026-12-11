@@ -23,6 +23,7 @@ use crate::config::{
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
 };
+#[cfg(test)]
 use crate::permission_ui::InteractivePermission;
 use crate::route_snapshots_from_catalog;
 use crate::tui::{
@@ -460,9 +461,9 @@ pub(crate) fn open_agents_overlay_or_text(handle: &SessionHandle, view: &mut dyn
     }
 }
 
-pub(crate) fn handle_status_command(
+pub(crate) fn handle_status_command_with_flags(
     handle: &SessionHandle,
-    permission: &InteractivePermission,
+    permission_flags: (bool, bool, bool),
     snapshot: &StatusSnapshot,
     follow_up: FollowUpBehavior,
     view: &mut dyn SessionView,
@@ -476,9 +477,9 @@ pub(crate) fn handle_status_command(
         &thinking,
         input,
         snapshot.max_completion_tokens,
-        permission.bypass(),
-        permission.accept_edits(),
-        permission.auto_approve(),
+        permission_flags.0,
+        permission_flags.1,
+        permission_flags.2,
         snapshot.used_tokens,
         snapshot.context_window,
         snapshot.auto_compact_threshold_percent,

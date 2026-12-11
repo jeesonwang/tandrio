@@ -516,6 +516,7 @@ impl TranscriptModel {
                 self.live_tool_start = EntryId(self.next_entry_id);
             }
             SessionEvent::ToolCallWriting { .. }
+            | SessionEvent::RetryAttemptStarted { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptStarted { .. }
             | SessionEvent::PromptSteered { .. }
@@ -542,7 +543,8 @@ impl TranscriptModel {
             | SessionEvent::TaskCompleted { .. }
             | SessionEvent::BackgroundWakeStarted { .. }
             | SessionEvent::ForegroundBashSpawned { .. }
-            | SessionEvent::ForegroundBashCleared { .. } => {}
+            | SessionEvent::ForegroundBashCleared { .. }
+            | SessionEvent::EffectivePermissionModeChanged { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,
@@ -7301,7 +7303,17 @@ mod tests {
     fn zero_output_retry_stream_started_does_not_create_empty_bubble() {
         let mut t = TranscriptModel::default();
         t.apply_event(&SessionEvent::StreamStarted, now(), tick());
-        t.apply_event(&SessionEvent::Retrying { attempt: 1 }, now(), tick());
+        t.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 1,
+                max_retries: 2,
+                delay: std::time::Duration::from_secs(1),
+                reason: sampler::RetryReasonKind::TransientError,
+            },
+            now(),
+            tick(),
+        );
         t.apply_event(&SessionEvent::StreamStarted, now(), tick());
         t.apply_event(
             &SessionEvent::TextDelta { text: "ok".into() },
@@ -7345,7 +7357,17 @@ mod tests {
             tick(),
         );
         t.apply_event(&SessionEvent::StreamStarted, now(), tick());
-        t.apply_event(&SessionEvent::Retrying { attempt: 1 }, now(), tick());
+        t.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 1,
+                max_retries: 2,
+                delay: std::time::Duration::from_secs(1),
+                reason: sampler::RetryReasonKind::TransientError,
+            },
+            now(),
+            tick(),
+        );
         t.apply_event(&SessionEvent::StreamStarted, now(), tick());
         t.apply_event(
             &SessionEvent::TextDelta {

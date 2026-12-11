@@ -2533,12 +2533,38 @@ fn handle_sample_event(
             SessionEvent::ToolCallWriting { tool_index, name },
             Vec::new(),
         ),
-        SamplingEvent::Retrying { attempt, .. } => deliver_session(
+        SamplingEvent::Retrying {
+            request_id: event_request_id,
+            attempt,
+            max_retries,
+            delay,
+            reason,
+        } => deliver_session(
             events,
             sampler,
             cancel,
             request_id,
-            SessionEvent::Retrying { attempt },
+            SessionEvent::Retrying {
+                request_id: event_request_id,
+                attempt,
+                max_retries,
+                delay,
+                reason,
+            },
+            Vec::new(),
+        ),
+        SamplingEvent::RetryAttemptStarted {
+            request_id: event_request_id,
+            attempt,
+        } => deliver_session(
+            events,
+            sampler,
+            cancel,
+            request_id,
+            SessionEvent::RetryAttemptStarted {
+                request_id: event_request_id,
+                attempt,
+            },
             Vec::new(),
         ),
         SamplingEvent::ToolCallReady { .. } => None,
@@ -2612,6 +2638,7 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
         | SamplingEvent::ToolCallDelta { request_id, .. }
         | SamplingEvent::ToolCallReady { request_id, .. }
         | SamplingEvent::Retrying { request_id, .. }
+        | SamplingEvent::RetryAttemptStarted { request_id, .. }
         | SamplingEvent::Completed { request_id, .. }
         | SamplingEvent::Error { request_id, .. } => request_id,
     }
@@ -4321,6 +4348,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
 
         // 1a. Empty drain returns Empty and drops permit
@@ -4549,6 +4578,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle2 = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -4708,6 +4739,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle3 = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -4849,6 +4882,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -4887,6 +4922,7 @@ mod tests {
             after_persist: None,
             after_empty_lease: Some(Arc::clone(&empty_lease_hit)),
             after_usage: None,
+            after_config_commit: None,
             resume: Arc::clone(&empty_lease_resume),
         }));
 
@@ -5192,6 +5228,9 @@ mod tests {
                 agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
                 request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
                 inherited_fork_surface: None,
+                workspace_trust_source: None,
+                pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(
+                ),
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();
@@ -5387,6 +5426,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5659,6 +5700,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5805,6 +5848,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),

@@ -30,8 +30,8 @@ use crate::headers::{resolve_request_headers, ResolvedRequestHeaders};
 use crate::provider_error::{normalize_provider_error, truncate_provider_error_body};
 use crate::redact::ErrorRedactor;
 use crate::retry::{
-    backoff_ms, classify_stream_payload, classify_with_retry_hint, to_error, RetryClass,
-    MAX_RETRIES,
+    backoff_ms, classify_http_retry_reason, classify_stream_payload, classify_stream_retry_reason,
+    classify_with_retry_hint, to_error, RetryClass, RetryReasonKind, MAX_RETRIES,
 };
 use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator};
 use crate::stream::messages::MessagesAccumulator;
@@ -708,12 +708,17 @@ impl Terminal {
 pub(crate) enum AttemptOutcome {
     Success(ConversationResponse),
     Retry {
-        reason: String,
+        reason: RetryReasonKind,
         retry_after_ms: Option<u64>,
         final_error: SamplingError,
     },
     Fatal(SamplingError),
     Cancelled,
+}
+
+struct RetryWaitState {
+    delay: Duration,
+    started_at: tokio::time::Instant,
 }
 
 pub(crate) enum StreamSession {
@@ -1030,7 +1035,19 @@ async fn run_request(
         sent: MessagesCacheFormat::Disabled,
         accepted_directly: false,
     };
+    let mut retry_wait: Option<RetryWaitState> = None;
     for attempt in 0..=MAX_RETRIES {
+        if attempt > 0 {
+            retry_wait.take();
+            if cancel.is_cancelled() {
+                terminal.error(SamplingError::Cancelled);
+                return;
+            }
+            let _ = event_tx.send(SamplingEvent::RetryAttemptStarted {
+                request_id: request_id.clone(),
+                attempt,
+            });
+        }
         // No provider error or retry text crosses the event boundary raw.
         let outcome = do_attempt(
             &config,
@@ -1087,20 +1104,36 @@ async fn run_request(
                     terminal.error(final_error);
                     return;
                 }
+                let delay = Duration::from_millis(backoff_ms(attempt, retry_after_ms));
+                let state = retry_wait.insert(RetryWaitState {
+                    delay,
+                    started_at: tokio::time::Instant::now(),
+                });
+                let scheduled_attempt = attempt + 1;
+                tracing::info!(
+                    request_id = %request_id,
+                    attempt = scheduled_attempt,
+                    max_retries = MAX_RETRIES,
+                    delay_ms = state.delay.as_millis() as u64,
+                    reason = ?reason,
+                    label = reason.display_label(),
+                    "scheduling request retry"
+                );
                 let _ = event_tx.send(SamplingEvent::Retrying {
                     request_id: request_id.clone(),
-                    attempt: attempt + 1,
-                    reason: crate::provider_error::truncate_provider_error_body(
-                        &redactor.text(&reason),
-                    ),
+                    attempt: scheduled_attempt,
+                    max_retries: MAX_RETRIES,
+                    delay: state.delay,
+                    reason,
                 });
-                let delay = Duration::from_millis(backoff_ms(attempt, retry_after_ms));
+                let deadline = state.started_at + state.delay;
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => {
                         terminal.error(SamplingError::Cancelled);
                         return;
                     }
-                    _ = tokio::time::sleep(delay) => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
                 }
             }
         }
@@ -1207,7 +1240,7 @@ async fn do_attempt(
                     return AttemptOutcome::Fatal(SamplingError::Transport { message });
                 }
                 return AttemptOutcome::Retry {
-                    reason: message.clone(),
+                    reason: RetryReasonKind::StreamInterrupted,
                     retry_after_ms: None,
                     final_error: SamplingError::Transport { message },
                 };
@@ -1243,7 +1276,7 @@ async fn do_attempt(
         AttemptOutcome::Fatal(SamplingError::Transport { message })
     } else {
         AttemptOutcome::Retry {
-            reason: message.clone(),
+            reason: RetryReasonKind::StreamInterrupted,
             retry_after_ms: None,
             final_error: SamplingError::Transport { message },
         }
@@ -1339,7 +1372,7 @@ async fn send_encoded(
                 Err(e) => {
                     let message = e.to_string();
                     return Err(AttemptOutcome::Retry {
-                        reason: message.clone(),
+                        reason: RetryReasonKind::NetworkError,
                         retry_after_ms: None,
                         final_error: SamplingError::Transport { message },
                     });
@@ -1400,17 +1433,18 @@ async fn send_encoded(
                 error
             }
         };
+        let reason = classify_http_retry_reason(status, &hint_message, error_code.as_deref());
         return Err(match class {
             RetryClass::FatalAuth
             | RetryClass::FatalHttp
             | RetryClass::RetryDelayRejected { .. } => AttemptOutcome::Fatal(error()),
             RetryClass::RetryRateLimit { retry_after_ms } => AttemptOutcome::Retry {
-                reason: format!("http {status}"),
+                reason,
                 retry_after_ms: Some(retry_after_ms),
                 final_error: error(),
             },
             RetryClass::RetryTransient => AttemptOutcome::Retry {
-                reason: format!("http {status}"),
+                reason,
                 retry_after_ms: None,
                 final_error: error(),
             },
@@ -1480,14 +1514,11 @@ fn outcome_for_stream_fault(fault: &StreamFault, saw_output: bool) -> AttemptOut
         }
         RetryClass::RetryRateLimit { .. } | RetryClass::RetryTransient => None,
     };
+    let reason = classify_stream_retry_reason(class, &hint, normalized.code.as_deref());
     let error = SamplingError::Stream {
         message: hint,
         error_code: normalized.code.clone(),
         should_retry,
-    };
-    let reason = match normalized.message.as_deref() {
-        Some(message) if !message.is_empty() => message.to_string(),
-        _ => "provider stream error".to_string(),
     };
     match class {
         RetryClass::FatalAuth | RetryClass::FatalHttp | RetryClass::RetryDelayRejected { .. } => {
@@ -2325,6 +2356,551 @@ mod tests {
             .unwrap()
             .expect("endpoint switch");
         assert_eq!(handle.discovered_windows(), (None, None));
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut header_end = None;
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                }
+            }
+            if let Some(end) = header_end {
+                let headers = String::from_utf8_lossy(&buf[..end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn make_test_request(scope: &protocol::ProviderScope) -> protocol::ConversationRequest {
+        protocol::ConversationRequest::new(
+            scope.clone(),
+            vec![protocol::ConversationItem::user("hello")],
+            vec![],
+        )
+    }
+
+    #[tokio::test]
+    async fn retry_records_delay_once_classifies_503_vs_429_and_emits_attempt_started_before_response(
+    ) {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::{broadcast, Notify};
+
+        use crate::events::SamplingEvent;
+        use crate::handle::SamplerHandle;
+        use crate::retry::{RetryReasonKind, MAX_RETRIES};
+
+        async fn write_http_response(
+            stream: &mut tokio::net::TcpStream,
+            status_line: &str,
+            headers: &[(&str, &str)],
+            body: &str,
+        ) {
+            let mut raw = format!("HTTP/1.1 {status_line}\r\n");
+            for (k, v) in headers {
+                raw.push_str(&format!("{k}: {v}\r\n"));
+            }
+            raw.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ));
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+
+        fn make_config(url: &str) -> SamplerConfig {
+            let mut cfg = scoped(url, 0, 8_192);
+            cfg.auth_scheme = AuthScheme::None;
+            cfg.model_discovery = false;
+            cfg
+        }
+
+        // 1. 429 with Retry-After: 4 and raw-body sentinel, followed by a held attempt-1 response.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let attempt_1_reached = Arc::new(Notify::new());
+            let attempt_1_release = Arc::new(Notify::new());
+            let reached_srv = Arc::clone(&attempt_1_reached);
+            let release_srv = Arc::clone(&attempt_1_release);
+            let sentinel = "SECRET_PROVIDER_SENTINEL_BODY_429";
+
+            let server_task = tokio::spawn(async move {
+                // Attempt 0 -> 429 with Retry-After: 4
+                let (mut s0, _) = listener.accept().await.unwrap();
+                read_http_request(&mut s0).await;
+                write_http_response(
+                    &mut s0,
+                    "429 Too Many Requests",
+                    &[("Retry-After", "4"), ("Content-Type", "application/json")],
+                    &format!(r#"{{"error":{{"message":"{sentinel}"}}}}"#),
+                )
+                .await;
+
+                // Attempt 1 -> notify reached, hold behind barrier, then return 200 SSE
+                let (mut s1, _) = listener.accept().await.unwrap();
+                read_http_request(&mut s1).await;
+                reached_srv.notify_one();
+                release_srv.notified().await;
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok-429\"}}]}\n\ndata: [DONE]\n\n";
+                write_http_response(
+                    &mut s1,
+                    "200 OK",
+                    &[("Content-Type", "text/event-stream")],
+                    sse,
+                )
+                .await;
+            });
+
+            let config = make_config(&format!("http://{addr}/v1"));
+            let scope = config.provider_scope.clone();
+            let handle = SamplerHandle::spawn(config);
+            let mut rx = handle.subscribe();
+            handle.submit("req-429".into(), make_test_request(&scope));
+
+            let retrying = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("Retrying event should arrive promptly")
+                .expect("broadcast open");
+            let wait_observed_at = Instant::now();
+            assert_eq!(
+                retrying,
+                SamplingEvent::Retrying {
+                    request_id: "req-429".into(),
+                    attempt: 1,
+                    max_retries: MAX_RETRIES,
+                    delay: Duration::from_secs(4),
+                    reason: RetryReasonKind::RateLimited,
+                }
+            );
+            assert!(!format!("{retrying:?}").contains(sentinel));
+
+            // During the 4s wait window, RetryAttemptStarted must not arrive early.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+                "RetryAttemptStarted must not fire early during backoff"
+            );
+
+            // After ~4s, RetryAttemptStarted must arrive BEFORE the held HTTP response is released.
+            let attempt_started = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+                .await
+                .expect("RetryAttemptStarted must arrive after 4s backoff")
+                .expect("broadcast open");
+            assert!(
+                wait_observed_at.elapsed() >= Duration::from_millis(3_500),
+                "backoff sleep elapsed too quickly: {:?}",
+                wait_observed_at.elapsed()
+            );
+            assert_eq!(
+                attempt_started,
+                SamplingEvent::RetryAttemptStarted {
+                    request_id: "req-429".into(),
+                    attempt: 1,
+                }
+            );
+            tokio::time::timeout(Duration::from_secs(2), attempt_1_reached.notified())
+                .await
+                .expect("attempt 1 HTTP request should hit server");
+            assert!(
+                matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+                "StreamStarted must wait until held HTTP response is released"
+            );
+
+            attempt_1_release.notify_one();
+            let mut rest = Vec::new();
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("stream event")
+                    .expect("broadcast open");
+                let done = matches!(
+                    ev,
+                    SamplingEvent::Completed { .. } | SamplingEvent::Error { .. }
+                );
+                rest.push(ev);
+                if done {
+                    break;
+                }
+            }
+            assert!(matches!(
+                rest.last(),
+                Some(SamplingEvent::Completed { response, .. }) if response.text() == "ok-429"
+            ));
+            server_task.await.unwrap();
+        }
+
+        // 2. 503 with Retry-After: 3 classifies as ServerError (NOT RateLimited) with 3s delay.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (mut s0, _) = listener.accept().await.unwrap();
+                read_http_request(&mut s0).await;
+                write_http_response(
+                    &mut s0,
+                    "503 Service Unavailable",
+                    &[("Retry-After", "3"), ("Content-Type", "text/plain")],
+                    "upstream maintenance",
+                )
+                .await;
+
+                let (mut s1, _) = listener.accept().await.unwrap();
+                read_http_request(&mut s1).await;
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok-503\"}}]}\n\ndata: [DONE]\n\n";
+                write_http_response(
+                    &mut s1,
+                    "200 OK",
+                    &[("Content-Type", "text/event-stream")],
+                    sse,
+                )
+                .await;
+            });
+
+            let config = make_config(&format!("http://{addr}/v1"));
+            let scope = config.provider_scope.clone();
+            let handle = SamplerHandle::spawn(config);
+            let mut rx = handle.subscribe();
+            handle.submit("req-503".into(), make_test_request(&scope));
+
+            let retrying = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("503 Retrying event")
+                .expect("broadcast open");
+            assert_eq!(
+                retrying,
+                SamplingEvent::Retrying {
+                    request_id: "req-503".into(),
+                    attempt: 1,
+                    max_retries: MAX_RETRIES,
+                    delay: Duration::from_secs(3),
+                    reason: RetryReasonKind::ServerError,
+                }
+            );
+
+            let mut events = Vec::new();
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("503 completion")
+                    .expect("broadcast open");
+                let done = matches!(
+                    ev,
+                    SamplingEvent::Completed { .. } | SamplingEvent::Error { .. }
+                );
+                events.push(ev);
+                if done {
+                    break;
+                }
+            }
+            assert_eq!(
+                events.first(),
+                Some(&SamplingEvent::RetryAttemptStarted {
+                    request_id: "req-503".into(),
+                    attempt: 1,
+                })
+            );
+            assert!(matches!(
+                events.last(),
+                Some(SamplingEvent::Completed { response, .. }) if response.text() == "ok-503"
+            ));
+            server_task.await.unwrap();
+        }
+
+        // 3a. Exhausting MAX_RETRIES emits Retrying(1), RetryAttemptStarted(1), Retrying(2),
+        //     RetryAttemptStarted(2), and final Error without a 3rd Retrying.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                for _ in 0..=MAX_RETRIES {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    read_http_request(&mut sock).await;
+                    write_http_response(
+                        &mut sock,
+                        "503 Service Unavailable",
+                        &[("retry-after-ms", "40")],
+                        "still unavailable",
+                    )
+                    .await;
+                }
+            });
+
+            let config = make_config(&format!("http://{addr}/v1"));
+            let scope = config.provider_scope.clone();
+            let handle = SamplerHandle::spawn(config);
+            let mut rx = handle.subscribe();
+            handle.submit("req-exhaust".into(), make_test_request(&scope));
+
+            for expected_attempt in 1..=MAX_RETRIES {
+                let retrying = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("retrying event")
+                    .expect("broadcast open");
+                assert_eq!(
+                    retrying,
+                    SamplingEvent::Retrying {
+                        request_id: "req-exhaust".into(),
+                        attempt: expected_attempt,
+                        max_retries: MAX_RETRIES,
+                        delay: Duration::from_millis(40),
+                        reason: RetryReasonKind::ServerError,
+                    }
+                );
+                let started = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("attempt started event")
+                    .expect("broadcast open");
+                assert_eq!(
+                    started,
+                    SamplingEvent::RetryAttemptStarted {
+                        request_id: "req-exhaust".into(),
+                        attempt: expected_attempt,
+                    }
+                );
+            }
+
+            let terminal = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("terminal error event")
+                .expect("broadcast open");
+            assert!(
+                matches!(
+                    terminal,
+                    SamplingEvent::Error {
+                        ref request_id,
+                        error: SamplingError::Api { status: 503, .. }
+                    } if request_id == "req-exhaust"
+                ),
+                "expected final 503 error after exhausting retries, got {terminal:?}"
+            );
+            server_task.await.unwrap();
+        }
+
+        // 3b. Cancellation during backoff sleep emits SamplingError::Cancelled without RetryAttemptStarted.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (mut s0, _) = listener.accept().await.unwrap();
+                read_http_request(&mut s0).await;
+                write_http_response(
+                    &mut s0,
+                    "429 Too Many Requests",
+                    &[("Retry-After", "10")],
+                    "rate limited",
+                )
+                .await;
+            });
+
+            let config = make_config(&format!("http://{addr}/v1"));
+            let scope = config.provider_scope.clone();
+            let handle = SamplerHandle::spawn(config);
+            let mut rx = handle.subscribe();
+            handle.submit("req-cancel-sleep".into(), make_test_request(&scope));
+
+            let retrying = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("retrying event")
+                .expect("broadcast open");
+            assert!(matches!(retrying, SamplingEvent::Retrying { .. }));
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let cancel_started = Instant::now();
+            handle.cancel("req-cancel-sleep");
+            let terminal = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("cancelled event")
+                .expect("broadcast open");
+            assert!(
+                cancel_started.elapsed() < Duration::from_secs(1),
+                "cancel during backoff took too long: {:?}",
+                cancel_started.elapsed()
+            );
+            assert_eq!(
+                terminal,
+                SamplingEvent::Error {
+                    request_id: "req-cancel-sleep".into(),
+                    error: SamplingError::Cancelled,
+                }
+            );
+            server_task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_classifies_network_stream_and_transient_reasons() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        use crate::events::SamplingEvent;
+        use crate::handle::SamplerHandle;
+        use crate::retry::RetryReasonKind;
+
+        // 1. Transport/connect error -> NetworkError
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed_addr = listener.local_addr().unwrap();
+            drop(listener);
+
+            let mut config = scoped(&format!("http://{closed_addr}/v1"), 0, 8_192);
+            config.auth_scheme = AuthScheme::None;
+            config.model_discovery = false;
+            let scope = config.provider_scope.clone();
+            let handle = SamplerHandle::spawn(config);
+            let mut rx = handle.subscribe();
+            handle.submit("req-net".into(), make_test_request(&scope));
+
+            let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    ev,
+                    SamplingEvent::Retrying {
+                        ref request_id,
+                        attempt: 1,
+                        reason: RetryReasonKind::NetworkError,
+                        ..
+                    } if request_id == "req-net"
+                ),
+                "expected NetworkError retry, got {ev:?}"
+            );
+            handle.cancel("req-net");
+        }
+
+        // 2. Non-rate-limit mid-stream fault -> StreamInterrupted
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (mut s0, _) = listener.accept().await.unwrap();
+                read_http_request(&mut s0).await;
+                let fault = "data: {\"error\":{\"code\":\"server_error\",\"message\":\"upstream reset\"}}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{fault}",
+                    fault.len()
+                );
+                s0.write_all(resp.as_bytes()).await.unwrap();
+
+                let (mut s1, _) = listener.accept().await.unwrap();
+                read_http_request(&mut s1).await;
+                let ok = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                    ok.len()
+                );
+                s1.write_all(resp.as_bytes()).await.unwrap();
+            });
+
+            let mut config = scoped(&format!("http://{addr}/v1"), 0, 8_192);
+            config.auth_scheme = AuthScheme::None;
+            config.model_discovery = false;
+            let scope = config.provider_scope.clone();
+            let handle = SamplerHandle::spawn(config);
+            let mut rx = handle.subscribe();
+            handle.submit("req-stream".into(), make_test_request(&scope));
+
+            let mut saw_stream_interrupted = false;
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(
+                    ev,
+                    SamplingEvent::Retrying {
+                        attempt: 1,
+                        reason: RetryReasonKind::StreamInterrupted,
+                        ..
+                    }
+                ) {
+                    saw_stream_interrupted = true;
+                }
+                if matches!(ev, SamplingEvent::Completed { .. }) {
+                    break;
+                }
+            }
+            assert!(saw_stream_interrupted);
+            server_task.await.unwrap();
+        }
+
+        // 3. Retryable 4xx with x-should-retry: true (no rate limit hint) -> TransientError
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (mut s0, _) = listener.accept().await.unwrap();
+                read_http_request(&mut s0).await;
+                let resp = "HTTP/1.1 400 Bad Request\r\nx-should-retry: true\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
+                s0.write_all(resp.as_bytes()).await.unwrap();
+
+                let (mut s1, _) = listener.accept().await.unwrap();
+                read_http_request(&mut s1).await;
+                let ok = "data: {\"choices\":[{\"delta\":{\"content\":\"ok-400\"}}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                    ok.len()
+                );
+                s1.write_all(resp.as_bytes()).await.unwrap();
+            });
+
+            let mut config = scoped(&format!("http://{addr}/v1"), 0, 8_192);
+            config.auth_scheme = AuthScheme::None;
+            config.model_discovery = false;
+            let scope = config.provider_scope.clone();
+            let handle = SamplerHandle::spawn(config);
+            let mut rx = handle.subscribe();
+            handle.submit("req-transient".into(), make_test_request(&scope));
+
+            let mut saw_transient = false;
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(
+                    ev,
+                    SamplingEvent::Retrying {
+                        attempt: 1,
+                        reason: RetryReasonKind::TransientError,
+                        ..
+                    }
+                ) {
+                    saw_transient = true;
+                }
+                if matches!(ev, SamplingEvent::Completed { .. }) {
+                    break;
+                }
+            }
+            assert!(saw_transient);
+            server_task.await.unwrap();
+        }
     }
 }
 

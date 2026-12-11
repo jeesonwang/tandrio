@@ -12,7 +12,7 @@ use super::search_highlight::{highlighted_spans, subsequence_indices};
 
 use super::{
     wrap_display, ACCENT_PRIMARY, BACKGROUND, BORDER_FOCUS, DIM, FG, PERMISSION_BG,
-    PERMISSION_HOVER, SCROLLBAR_THUMB, SLASH_SEL,
+    PERMISSION_HOVER, SCROLLBAR_THUMB, SLASH_SEL, USER_BG,
 };
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
@@ -104,51 +104,64 @@ pub(crate) struct PermissionChoice {
     pub key: char,
     pub submit: &'static str,
     pub label: &'static str,
-    pub short_label: &'static str,
 }
 
+impl PermissionChoice {
+    pub(crate) fn action(self) -> crate::ui::PermissionAction {
+        match self.key {
+            'y' => crate::ui::PermissionAction::AllowOnce,
+            'a' => crate::ui::PermissionAction::AllowSession,
+            'c' => crate::ui::PermissionAction::EditGuidance,
+            _ => crate::ui::PermissionAction::Deny,
+        }
+    }
+}
+
+const CHOICE_ALLOW_ONCE: PermissionChoice = PermissionChoice {
+    key: 'y',
+    submit: "y",
+    label: "Allow once",
+};
+const CHOICE_ALLOW_SESSION: PermissionChoice = PermissionChoice {
+    key: 'a',
+    submit: "a",
+    label: "Allow for this session",
+};
+const CHOICE_DENY: PermissionChoice = PermissionChoice {
+    key: 'n',
+    submit: "n",
+    label: "Deny",
+};
+const CHOICE_EDIT_GUIDANCE: PermissionChoice = PermissionChoice {
+    key: 'c',
+    submit: "c",
+    label: "Deny and tell it what to do differently",
+};
+
 pub(crate) const PERMISSION_CHOICES: [PermissionChoice; 4] = [
-    PermissionChoice {
-        key: 'y',
-        submit: "y",
-        label: "Allow",
-        short_label: "Allow",
-    },
-    PermissionChoice {
-        key: 'a',
-        submit: "a",
-        label: "Allow for this session",
-        short_label: "Session",
-    },
-    PermissionChoice {
-        key: 'w',
-        submit: "w",
-        label: "Always allow",
-        short_label: "Always",
-    },
-    PermissionChoice {
-        key: 'n',
-        submit: "n",
-        label: "Cancel",
-        short_label: "Cancel",
-    },
+    CHOICE_ALLOW_ONCE,
+    CHOICE_ALLOW_SESSION,
+    CHOICE_DENY,
+    CHOICE_EDIT_GUIDANCE,
 ];
 
-const ONCE_CHOICES: [PermissionChoice; 2] = [
-    PermissionChoice {
-        label: "Allow once",
-        short_label: "Once",
-        ..PERMISSION_CHOICES[0]
-    },
-    PermissionChoice {
-        label: "Reject",
-        short_label: "Reject",
-        ..PERMISSION_CHOICES[3]
-    },
-];
+const SESSION_NO_GUIDE_CHOICES: [PermissionChoice; 3] =
+    [CHOICE_ALLOW_ONCE, CHOICE_ALLOW_SESSION, CHOICE_DENY];
+
+const ONCE_GUIDE_CHOICES: [PermissionChoice; 3] =
+    [CHOICE_ALLOW_ONCE, CHOICE_DENY, CHOICE_EDIT_GUIDANCE];
+
+const ONCE_CHOICES: [PermissionChoice; 2] = [CHOICE_ALLOW_ONCE, CHOICE_DENY];
 
 pub(crate) struct PermissionCardState {
+    pub(crate) prompt_id: Option<uuid::Uuid>,
     pub(crate) requirement: tools::PermissionRequirement,
+    pub(crate) can_allow_session: bool,
+    pub(crate) can_guide: bool,
+    pub(crate) grant_label: Option<String>,
+    pub(crate) mcp_display: Option<tools::McpDisplay>,
+    pub(crate) guidance_active: bool,
+    pub(crate) guidance_editor: super::overlays::rename::RenameState,
     pub(crate) tool_name: String,
     pub(crate) summary: String,
     pub(crate) source_agent_id: Option<String>,
@@ -166,7 +179,17 @@ pub(crate) struct PermissionCardState {
 impl PermissionCardState {
     pub(crate) fn new(tool_name: &str, summary: &str) -> Self {
         Self {
+            prompt_id: None,
             requirement: Default::default(),
+            can_allow_session: true,
+            can_guide: false,
+            grant_label: None,
+            mcp_display: None,
+            guidance_active: false,
+            guidance_editor: super::overlays::rename::RenameState {
+                buffer: String::new(),
+                cursor: 0,
+            },
             tool_name: tool_name.to_string(),
             summary: summary.to_string(),
             source_agent_id: None,
@@ -183,7 +206,14 @@ impl PermissionCardState {
     }
 
     pub(crate) fn header_tool_line(&self) -> String {
-        let tool = crate::tui::tool_label(&self.tool_name);
+        let mcp_label;
+        let tool = match self.mcp_display.as_ref() {
+            Some(mcp) => {
+                mcp_label = format!("{} / {}", mcp.server, mcp.tool);
+                mcp_label.as_str()
+            }
+            None => crate::tui::tool_label(&self.tool_name),
+        };
         match self
             .source_agent_path
             .as_deref()
@@ -196,16 +226,79 @@ impl PermissionCardState {
     }
 
     pub(crate) fn choices(&self) -> &'static [PermissionChoice] {
-        match self.requirement {
-            tools::PermissionRequirement::CallOnly | tools::PermissionRequirement::Once => {
-                &ONCE_CHOICES
-            }
-            tools::PermissionRequirement::Standard => &PERMISSION_CHOICES,
+        match (
+            self.can_allow_session && self.requirement.allows_reusable(),
+            self.can_guide,
+        ) {
+            (true, true) => &PERMISSION_CHOICES,
+            (true, false) => &SESSION_NO_GUIDE_CHOICES,
+            (false, true) => &ONCE_GUIDE_CHOICES,
+            (false, false) => &ONCE_CHOICES,
         }
     }
 
     pub(crate) fn option_count(&self) -> usize {
         self.choices().len()
+    }
+
+    pub(crate) fn footer_rows(&self, inner_width: usize) -> Vec<PermissionOptionRenderRow> {
+        if self.guidance_active {
+            if inner_width == 0 {
+                return Vec::new();
+            }
+            let prompt = truncate_width("Tell it what to do differently:", inner_width);
+            let prompt_pad =
+                " ".repeat(inner_width.saturating_sub(UnicodeWidthStr::width(prompt.as_str())));
+            let prompt_row = PermissionOptionRenderRow {
+                option_index: 0,
+                text: format!("{prompt}{prompt_pad}"),
+                line: Line::from(Span::styled(
+                    format!("{prompt}{prompt_pad}"),
+                    Style::default()
+                        .fg(rgb(ACCENT_PRIMARY))
+                        .bg(rgb(PERMISSION_BG)),
+                )),
+                bg: rgb(PERMISSION_BG),
+            };
+            let prefix = "> ";
+            let budget = inner_width.saturating_sub(2);
+            let (shown, _) = super::input_box::edit_window(
+                &self.guidance_editor.buffer,
+                self.guidance_editor.cursor,
+                budget,
+            );
+            let shown = truncate_width(&shown, budget);
+            let used = 2usize.saturating_add(UnicodeWidthStr::width(shown.as_str()));
+            let pad = " ".repeat(inner_width.saturating_sub(used));
+            let text = format!("{prefix}{shown}{pad}");
+            let input_row = PermissionOptionRenderRow {
+                option_index: 1,
+                text: text.clone(),
+                line: Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(rgb(ACCENT_PRIMARY))
+                            .bg(rgb(USER_BG))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{shown}{pad}"),
+                        Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
+                    ),
+                ]),
+                bg: rgb(USER_BG),
+            };
+            return vec![prompt_row, input_row];
+        }
+        permission_option_rows(self.choices(), inner_width, self.selected, self.hovered)
+    }
+
+    pub(crate) fn footer_row_owners(&self, inner_width: usize) -> Vec<usize> {
+        self.footer_rows(inner_width)
+            .into_iter()
+            .map(|row| row.option_index)
+            .collect()
     }
 
     pub(crate) fn move_selection(&mut self, delta: i32) {
@@ -218,13 +311,6 @@ impl PermissionCardState {
         if idx < self.option_count() {
             self.selected = idx;
         }
-    }
-
-    pub(crate) fn submit_key(&self) -> &'static str {
-        self.choices()
-            .get(self.selected)
-            .map(|choice| choice.submit)
-            .unwrap_or("n")
     }
 
     pub(crate) fn scroll_by(&mut self, delta: i32, visible: usize, body_len: usize) {
@@ -247,6 +333,7 @@ pub(crate) struct CardLayout {
     pub body: Rect,
     pub footer: Rect,
     pub visible_body: Range<usize>,
+    pub visible_footer: Range<usize>,
     pub row_hits: Vec<(usize, Rect)>,
 }
 
@@ -377,66 +464,134 @@ fn permission_content_origin(area: Rect) -> (u16, u16) {
     (area.x.saturating_add(pad), width)
 }
 
-pub(crate) fn permission_option_line(
+#[derive(Clone, Debug)]
+pub(crate) struct PermissionOptionRenderRow {
+    pub(crate) option_index: usize,
+    pub(crate) text: String,
+    pub(crate) line: Line<'static>,
+    pub(crate) bg: Color,
+}
+
+fn wrap_option_label(label: &str, first_budget: usize, cont_budget: usize) -> Vec<String> {
+    if first_budget == cont_budget {
+        return wrap_display(label, first_budget);
+    }
+    let first_pass = wrap_display(label, first_budget);
+    let Some(first) = first_pass.first().cloned() else {
+        return Vec::new();
+    };
+    if first_pass.len() == 1 {
+        return first_pass;
+    }
+    let rest = label
+        .trim_start()
+        .strip_prefix(first.as_str())
+        .map(str::trim_start)
+        .map(str::to_string)
+        .unwrap_or_else(|| first_pass[1..].join(" "));
+    let mut out = vec![first];
+    if !rest.is_empty() {
+        out.extend(wrap_display(&rest, cont_budget));
+    }
+    out
+}
+
+pub(crate) fn permission_option_rows(
     choices: &[PermissionChoice],
-    index: usize,
-    selected: bool,
-    hovered: bool,
     inner_width: usize,
-) -> Line<'static> {
+    selected: usize,
+    hovered: Option<usize>,
+) -> Vec<PermissionOptionRenderRow> {
     if inner_width == 0 {
-        return Line::default();
+        return Vec::new();
     }
-    let Some(choice) = choices.get(index) else {
-        return Line::default();
-    };
-    let row_bg = if selected {
-        rgb(SLASH_SEL)
-    } else if hovered {
-        rgb(PERMISSION_HOVER)
-    } else {
-        rgb(PERMISSION_BG)
-    };
-    let marker = if selected { "●" } else { "○" };
-    let mark = format!("({marker}) ");
-    let num = format!("{}. ", index + 1);
-    let prefix_cols = UnicodeWidthStr::width(num.as_str()) + UnicodeWidthStr::width(mark.as_str());
-    let label_budget = inner_width.saturating_sub(prefix_cols);
-    let label = if UnicodeWidthStr::width(choice.label) <= label_budget {
-        choice.label
-    } else {
-        choice.short_label
-    };
-    let label = truncate_width(label, label_budget);
-    let used = prefix_cols.saturating_add(UnicodeWidthStr::width(label.as_str()));
-    let pad = " ".repeat(inner_width.saturating_sub(used));
-    let num_style = Style::default().fg(rgb(ACCENT_PRIMARY)).bg(row_bg);
-    let marker_style = if selected {
-        Style::default()
-            .fg(rgb(FG))
-            .bg(row_bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(rgb(DIM)).bg(row_bg)
-    };
-    let mut label_style = Style::default().fg(rgb(FG)).bg(row_bg);
-    if selected {
-        label_style = label_style.add_modifier(Modifier::BOLD);
+    let mut rows = Vec::new();
+    for (index, choice) in choices.iter().enumerate() {
+        let is_selected = selected == index;
+        let is_hovered = hovered == Some(index);
+        let row_bg = if is_selected {
+            rgb(SLASH_SEL)
+        } else if is_hovered {
+            rgb(PERMISSION_HOVER)
+        } else {
+            rgb(PERMISSION_BG)
+        };
+        let marker = if is_selected { "●" } else { "○" };
+        let mark = format!("({marker}) ");
+        let num = format!("{}. ", index + 1);
+        let prefix_cols =
+            UnicodeWidthStr::width(num.as_str()) + UnicodeWidthStr::width(mark.as_str());
+        let cont_indent = if inner_width > prefix_cols + 3 {
+            prefix_cols
+        } else {
+            2.min(inner_width.saturating_sub(2))
+        };
+        let first_budget = inner_width.saturating_sub(prefix_cols).max(1);
+        let cont_budget = inner_width.saturating_sub(cont_indent).max(1);
+        let segments = wrap_option_label(choice.label, first_budget, cont_budget);
+        let num_style = Style::default().fg(rgb(ACCENT_PRIMARY)).bg(row_bg);
+        let marker_style = if is_selected {
+            Style::default()
+                .fg(rgb(FG))
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(rgb(DIM)).bg(row_bg)
+        };
+        let mut label_style = Style::default().fg(rgb(FG)).bg(row_bg);
+        if is_selected {
+            label_style = label_style.add_modifier(Modifier::BOLD);
+        }
+        for (seg_idx, segment) in segments.into_iter().enumerate() {
+            let budget = if seg_idx == 0 {
+                first_budget
+            } else {
+                cont_budget
+            };
+            let segment = truncate_width(&segment, budget);
+            let indent = if seg_idx == 0 {
+                prefix_cols
+            } else {
+                cont_indent
+            };
+            let used = indent.saturating_add(UnicodeWidthStr::width(segment.as_str()));
+            let pad = " ".repeat(inner_width.saturating_sub(used));
+            let text = if seg_idx == 0 {
+                format!("{mark}{num}{segment}{pad}")
+            } else {
+                format!("{}{}{pad}", " ".repeat(cont_indent), segment)
+            };
+            let line = if seg_idx == 0 {
+                Line::from(vec![
+                    Span::styled(mark.clone(), marker_style),
+                    Span::styled(num.clone(), num_style),
+                    Span::styled(format!("{segment}{pad}"), label_style),
+                ])
+            } else {
+                Line::from(Span::styled(
+                    format!("{}{}{pad}", " ".repeat(cont_indent), segment),
+                    label_style,
+                ))
+            };
+            rows.push(PermissionOptionRenderRow {
+                option_index: index,
+                text,
+                line,
+                bg: row_bg,
+            });
+        }
     }
-    Line::from(vec![
-        Span::styled(mark, marker_style),
-        Span::styled(num, num_style),
-        Span::styled(format!("{label}{pad}"), label_style),
-    ])
+    rows
 }
 
 pub(crate) fn layout_permission_card(
     area: Rect,
     header_lines: u16,
     body_lines: usize,
-    option_count: u16,
+    option_row_owners: &[usize],
     body_scroll: usize,
     selected: usize,
+    clickable_footer: bool,
 ) -> CardLayout {
     if area.width == 0 || area.height == 0 {
         let empty = Rect::new(area.x, area.y, area.width, 0);
@@ -446,17 +601,22 @@ pub(crate) fn layout_permission_card(
             body: empty,
             footer: empty,
             visible_body: 0..0,
+            visible_footer: 0..0,
             row_hits: Vec::new(),
         };
     }
 
-    // Reserve a full frame only when the header, one body row, and all choices fit.
+    let total_footer_rows = u16::try_from(option_row_owners.len()).unwrap_or(u16::MAX);
+    let min_footer_cap = if clickable_footer { 4 } else { 2 };
+    let min_footer_h = total_footer_rows.min(min_footer_cap);
+
+    // Reserve a full frame only when the header, one body row, and minimum footer fit.
     // Smaller cards keep their existing content priority and use partial borders.
     let framed = area.width >= 3
         && area.height
             >= header_lines
                 .saturating_add(u16::from(body_lines > 0))
-                .saturating_add(option_count)
+                .saturating_add(min_footer_h)
                 .saturating_add(2);
     let edge = u16::from(framed);
     let content = Rect::new(
@@ -467,11 +627,11 @@ pub(crate) fn layout_permission_card(
     );
     let mut pad_top = 1u16.saturating_sub(edge);
     let mut header_h = header_lines;
-    let mut options_h = option_count
+    let mut options_h = total_footer_rows
         .min(content.height)
-        .max(u16::from(option_count > 0));
+        .max(u16::from(total_footer_rows > 0));
     let mut body_h = body_lines.min(content.height as usize) as u16;
-    let mut gap_h = u16::from(body_lines > 0 && option_count > 0);
+    let mut gap_h = u16::from(body_lines > 0 && total_footer_rows > 0);
 
     let fits = |pad_top: u16, header_h: u16, body_h: u16, gap_h: u16, options_h: u16| {
         pad_top
@@ -490,6 +650,9 @@ pub(crate) fn layout_permission_card(
     }
     if !fits(pad_top, header_h, body_h, gap_h, options_h) && gap_h > 0 {
         gap_h = 0;
+    }
+    while !fits(pad_top, header_h, body_h, gap_h, options_h) && options_h > min_footer_h {
+        options_h -= 1;
     }
     while !fits(pad_top, header_h, body_h, gap_h, options_h) && body_h > 0 {
         body_h -= 1;
@@ -538,26 +701,51 @@ pub(crate) fn layout_permission_card(
     let scroll = body_scroll.min(max_scroll);
     let end = scroll.saturating_add(vis).min(body_lines);
     let visible_body = scroll..end;
-    let option_start = selected
-        .min(option_count.saturating_sub(1) as usize)
-        .saturating_add(1)
-        .saturating_sub(options_h as usize)
-        .min(option_count.saturating_sub(options_h) as usize);
+
+    let total_rows = option_row_owners.len();
+    let vis_opts = (options_h as usize).min(total_rows);
+    let (sel_start, sel_end) = if total_rows == 0 {
+        (0, 0)
+    } else {
+        let max_owner = *option_row_owners.iter().max().unwrap_or(&0);
+        let target_owner = selected.min(max_owner);
+        let start = option_row_owners
+            .iter()
+            .position(|&owner| owner == target_owner)
+            .unwrap_or(0);
+        let end = option_row_owners
+            .iter()
+            .rposition(|&owner| owner == target_owner)
+            .map(|idx| idx.saturating_add(1))
+            .unwrap_or(start);
+        (start, end)
+    };
+    let max_opt_start = total_rows.saturating_sub(vis_opts);
+    let option_start = sel_end
+        .saturating_sub(vis_opts)
+        .min(sel_start)
+        .min(max_opt_start);
+    let visible_footer = option_start..option_start.saturating_add(vis_opts).min(total_rows);
     let side = u16::from(area.width >= 3);
-    let row_hits = (0..options_h as usize)
-        .map(|row| {
-            let idx = option_start.saturating_add(row);
-            (
-                idx,
-                Rect::new(
-                    area.x.saturating_add(side),
-                    footer.y.saturating_add(row as u16),
-                    area.width.saturating_sub(side * 2),
-                    1,
-                ),
-            )
-        })
-        .collect();
+    let row_hits = if clickable_footer {
+        option_row_owners[visible_footer.clone()]
+            .iter()
+            .enumerate()
+            .map(|(row, &owner)| {
+                (
+                    owner,
+                    Rect::new(
+                        area.x.saturating_add(side),
+                        footer.y.saturating_add(row as u16),
+                        area.width.saturating_sub(side * 2),
+                        1,
+                    ),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     CardLayout {
         outer: area,
@@ -565,6 +753,7 @@ pub(crate) fn layout_permission_card(
         body,
         footer,
         visible_body,
+        visible_footer,
         row_hits,
     }
 }
@@ -759,6 +948,7 @@ pub(crate) fn layout_card(
             body: empty,
             footer: empty,
             visible_body: 0..0,
+            visible_footer: 0..0,
             row_hits: Vec::new(),
         };
     }
@@ -776,6 +966,7 @@ pub(crate) fn layout_card(
             body,
             footer: empty,
             visible_body: scroll..scroll + visible,
+            visible_footer: 0..0,
             row_hits: (0..visible)
                 .map(|row| {
                     (
@@ -893,6 +1084,7 @@ pub(crate) fn layout_card(
         body,
         footer,
         visible_body,
+        visible_footer: 0..0,
         row_hits,
     }
 }
@@ -916,7 +1108,7 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
 
 fn useful_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
-        let foot = req.permission_footer_lines.max(1);
+        let foot = req.permission_footer_lines.clamp(1, 4);
         let body = u16::from(req.permission_body_lines > 0);
         body.saturating_add(foot)
     } else if req.slash_rows > 0 {
@@ -1636,9 +1828,7 @@ pub(crate) fn render_permission_card(
     layout: &CardLayout,
     header_lines: &[String],
     body_lines: &[Line<'static>],
-    choices: &[PermissionChoice],
-    selected: usize,
-    hovered: Option<usize>,
+    footer_rows: &[PermissionOptionRenderRow],
 ) {
     if layout.outer.width == 0 || layout.outer.height == 0 {
         return;
@@ -1717,25 +1907,19 @@ pub(crate) fn render_permission_card(
     }
 
     if layout.footer.height > 0 && layout.footer.width > 0 {
-        let width = layout.footer.width as usize;
-        let rows: Vec<Line> = (0..layout.footer.height as usize)
-            .map(|row| {
-                let idx = layout.row_hits.get(row).map(|(idx, _)| *idx).unwrap_or(row);
-                permission_option_line(choices, idx, selected == idx, hovered == Some(idx), width)
-            })
-            .collect();
-        let row_bgs: Vec<Color> = (0..rows.len())
-            .map(|row| {
-                let idx = layout.row_hits.get(row).map(|(idx, _)| *idx).unwrap_or(row);
-                if selected == idx {
-                    rgb(SLASH_SEL)
-                } else if hovered == Some(idx) {
-                    rgb(PERMISSION_HOVER)
-                } else {
-                    rgb(PERMISSION_BG)
-                }
-            })
-            .collect();
+        let start = layout.visible_footer.start;
+        let visible_count = layout
+            .visible_footer
+            .len()
+            .min(layout.footer.height as usize);
+        let mut rows = Vec::with_capacity(visible_count);
+        let mut row_bgs = Vec::with_capacity(visible_count);
+        for row in 0..visible_count {
+            if let Some(entry) = footer_rows.get(start.saturating_add(row)) {
+                rows.push(entry.line.clone());
+                row_bgs.push(entry.bg);
+            }
+        }
         frame.render_widget(Paragraph::new(rows), layout.footer);
         let buf = frame.buffer_mut();
         for (idx, row_bg) in row_bgs.into_iter().enumerate() {
@@ -2212,31 +2396,30 @@ mod tests {
 
     #[test]
     fn permission_option_lines_put_selection_marker_before_number() {
-        let selected = permission_option_line(&PERMISSION_CHOICES, 0, true, false, 40);
-        let selected_text: String = selected
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(selected_text.starts_with("(●) 1. Allow"));
+        let rows = permission_option_rows(&PERMISSION_CHOICES, 40, 0, None);
+        assert_eq!(rows[0].option_index, 0);
+        assert!(rows[0].text.starts_with("(●) 1. Allow once"));
 
-        let unselected = permission_option_line(&PERMISSION_CHOICES, 1, false, false, 40);
-        let unselected_text: String = unselected
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(unselected_text.starts_with("(○) 2. Allow for this session"));
+        assert_eq!(rows[1].option_index, 1);
+        assert!(rows[1].text.starts_with("(○) 2. Allow for this session"));
+        assert_eq!(rows[2].option_index, 2);
+        assert!(rows[2].text.starts_with("(○) 3. Deny"));
+        assert_eq!(rows[3].option_index, 3);
+        assert!(rows[3]
+            .text
+            .starts_with("(○) 4. Deny and tell it what to do"));
         let panel = Color::Rgb(0x1B, 0x1F, 0x27);
         assert!(
-            unselected
+            rows[1]
+                .line
                 .spans
                 .iter()
                 .any(|span| span.style.bg == Some(panel)),
             "unselected permission option keeps the original panel fill, not USER_BG"
         );
         assert!(
-            unselected
+            rows[1]
+                .line
                 .spans
                 .iter()
                 .all(|span| span.style.bg != Some(Color::Rgb(0x2A, 0x2F, 0x38))),
@@ -2245,30 +2428,43 @@ mod tests {
     }
 
     #[test]
-    fn permission_option_lines_compact_when_narrow() {
-        let wide = permission_option_line(&PERMISSION_CHOICES, 0, true, false, 40);
-        let wide_text: String = wide
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(wide_text.contains("1. "));
-        assert!(wide_text.contains("Allow"));
-        assert!(wide_text.contains('●'));
+    fn permission_option_lines_wrap_full_labels_when_narrow() {
+        let wide = permission_option_rows(&PERMISSION_CHOICES, 40, 0, None);
+        assert!(wide[0].text.contains("1. ") && wide[0].text.contains("Allow once"));
+        assert!(wide[0].text.contains('●'));
 
-        let mid = permission_option_line(&PERMISSION_CHOICES, 1, false, false, 16);
-        let mid_text: String = mid.spans.iter().map(|span| span.content.as_ref()).collect();
-        assert!(mid_text.contains("Session") || mid_text.contains("Allow for this session"));
-        assert!(UnicodeWidthStr::width(mid_text.trim_end()) <= 16);
-
-        let narrow = permission_option_line(&PERMISSION_CHOICES, 3, false, false, 10);
-        let narrow_text: String = narrow
-            .spans
+        let mid = permission_option_rows(&PERMISSION_CHOICES, 20, 1, None);
+        let session_rows: Vec<_> = mid.iter().filter(|r| r.option_index == 1).collect();
+        assert!(
+            session_rows.len() >= 2,
+            "Allow for this session must wrap on 20 cols"
+        );
+        let joined: String = session_rows
             .iter()
-            .map(|span| span.content.as_ref())
+            .map(|r| r.text.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("Allow for this session"), "joined={joined}");
+        assert!(session_rows.iter().all(|r| r.bg == rgb(SLASH_SEL)));
+        for row in &mid {
+            assert!(UnicodeWidthStr::width(row.text.trim_end()) <= 20);
+        }
+
+        let narrow_guide: Vec<_> = mid
+            .iter()
+            .filter(|r| r.option_index == 3)
+            .map(|r| r.text.trim())
             .collect();
-        assert!(narrow_text.contains("Cancel") || narrow_text.contains('4'));
-        assert!(UnicodeWidthStr::width(narrow_text.trim_end()) <= 10);
+        let guide_joined = narrow_guide.join(" ");
+        assert!(
+            guide_joined.contains("Deny and tell it what to do differently"),
+            "guide_joined={guide_joined}"
+        );
+
+        let tight = permission_option_rows(&PERMISSION_CHOICES, 16, 0, None);
+        for row in &tight {
+            assert!(UnicodeWidthStr::width(row.text.trim_end()) <= 16);
+        }
     }
 
     #[test]
@@ -2279,8 +2475,8 @@ mod tests {
 
     #[test]
     fn permission_layout_keeps_options_and_click_hits() {
-        let layout =
-            layout_permission_card(area(80, 12), 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
+        let owners = [0, 1, 2, 3];
+        let layout = layout_permission_card(area(80, 12), 2, 8, &owners, 0, 0, true);
         assert_eq!(layout.header.height, 2);
         assert_eq!(layout.body.height, 3);
         assert_eq!(layout.footer.height, 4);
@@ -2300,12 +2496,30 @@ mod tests {
             "normal permission cards keep one blank row before the choices"
         );
 
-        let tiny = layout_permission_card(area(20, 6), 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
+        let wrapped_owners = [0, 1, 1, 2, 3, 3, 3];
+        let tiny = layout_permission_card(area(20, 6), 2, 8, &wrapped_owners, 0, 3, true);
         assert_eq!(tiny.header.height, 2);
         assert_eq!(tiny.body.height, 0);
         assert_eq!(tiny.footer.height, 4);
         assert_eq!(tiny.row_hits.len(), 4);
         assert_eq!(tiny.footer.y, tiny.body.bottom());
+        assert!(
+            tiny.row_hits
+                .iter()
+                .all(|(owner, _)| *owner == 2 || *owner == 3)
+                && tiny
+                    .row_hits
+                    .iter()
+                    .filter(|(owner, _)| *owner == 3)
+                    .count()
+                    == 3,
+            "scrolled wrapped options must keep selected option 3 rows visible"
+        );
+
+        let seven = layout_permission_card(area(20, 7), 2, 8, &wrapped_owners, 0, 3, true);
+        assert_eq!(seven.header.height, 2);
+        assert!(seven.body.height >= 1, "20x7 must retain >= 1 body row");
+        assert_eq!(seven.footer.height, 4);
     }
 
     #[test]
@@ -2315,8 +2529,8 @@ mod tests {
         r.permission_body_lines = 2;
         r.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         let screen = allocate_screen(r);
-        let layout =
-            layout_permission_card(screen.card, 2, 2, PERMISSION_CHOICES.len() as u16, 0, 0);
+        let owners = [0, 1, 2, 3];
+        let layout = layout_permission_card(screen.card, 2, 2, &owners, 0, 0, true);
         assert_eq!(
             layout.body.height, 2,
             "two-line summaries must not be squeezed to one row; card height={}",
@@ -2569,7 +2783,7 @@ mod tests {
         assert_eq!(screen.footer.height, 0);
         assert_eq!(screen.cue.height, 0);
         assert_eq!(screen.toast.height, 0);
-        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
+        let card = layout_permission_card(screen.card, 2, 8, &[0, 1, 2, 3], 0, 0, true);
         assert_eq!(card.header.height, 2);
         assert_eq!(card.body.height, 0);
         assert_eq!(card.footer.height, 4);
@@ -2605,7 +2819,7 @@ mod tests {
         assert_eq!(screen.transcript.height, 0);
         assert_eq!(screen.header.height, 0);
         assert_eq!(screen.status.height, 0);
-        let card = layout_permission_card(screen.card, 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
+        let card = layout_permission_card(screen.card, 2, 8, &[0, 1, 2, 3], 0, 0, true);
         assert_eq!(card.header.height, 2);
         assert!(
             card.body.height >= 1,

@@ -34,10 +34,12 @@ use tracing::span::{Attributes, Record};
 use tracing::{Id, Metadata, Subscriber};
 
 use crate::acp_auth::AppCredentialSource;
-use crate::cli::{acp_conflict, permission_conflict, permission_mode_from_cli, Cli};
+use crate::cli::{
+    acp_conflict, config_flag_conflict, permission_conflict, permission_mode_from_cli, Cli,
+};
 use crate::config::{
-    load_startup_config_with_acp, session_policy_for_workspace, AppConfig, EnvSnapshot,
-    HelperBinding, WorkspaceProfileConfig,
+    emit_startup_config_diagnostic, load_startup_config_with_acp, session_policy_for_workspace,
+    AppConfig, EnvSnapshot, HelperBinding, WorkspaceProfileConfig,
 };
 #[cfg(test)]
 use crate::load_startup_config;
@@ -824,6 +826,10 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         eprintln!("{message}");
         return 2;
     }
+    if let Some(message) = config_flag_conflict(&cli) {
+        eprintln!("{message}");
+        return 2;
+    }
     if let Some(message) = acp_conflict(&cli) {
         eprintln!("{message}");
         return 2;
@@ -846,7 +852,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
     let (cfg, acp_cfg) = match load_startup_config_with_acp(&cli, &env, &state_dir) {
         Ok(config) => config,
         Err(error) => {
-            print_acp_config_error(&error);
+            emit_startup_config_diagnostic(&error, true, &mut std::io::stderr().lock());
             return 2;
         }
     };
@@ -854,7 +860,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
     let profile = match acp_cfg.active() {
         Ok(profile) => profile.clone(),
         Err(error) => {
-            print_acp_config_error(&error);
+            emit_startup_config_diagnostic(&error, true, &mut std::io::stderr().lock());
             return 2;
         }
     };
@@ -1313,30 +1319,6 @@ fn process_alive(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn process_alive(_pid: u32) -> bool {
     false
-}
-
-// Startup has no parsed secret inventory yet: emit categories, never parser sources.
-fn print_acp_config_error(error: &crate::config::ConfigError) {
-    use crate::config::ConfigError;
-    let category = match error {
-        ConfigError::InvalidToml => "invalid TOML",
-        ConfigError::BadBaseUrl(_) => "invalid base_url",
-        ConfigError::BadModelsUrl(_) => "invalid models_url",
-        ConfigError::BadApi(_) => "invalid API backend",
-        ConfigError::BadAuthScheme(_) => "invalid authentication scheme",
-        ConfigError::BadHeader(_) => "invalid header",
-        ConfigError::MissingApiKey => "missing credentials",
-        ConfigError::BadPermissionRule(_) => "invalid permission rule",
-        ConfigError::BadWritableRoot(_) => "invalid writable root",
-        ConfigError::BadSubagentConfig(_) => "invalid subagent configuration",
-        ConfigError::BadToolsConfig(_) => "invalid tools configuration",
-        ConfigError::UnknownModel(_) | ConfigError::AmbiguousModel { .. } => {
-            "invalid model selection"
-        }
-        ConfigError::BadAcp(_) => "invalid ACP settings",
-        ConfigError::StartupFailed(_) => "configuration unavailable",
-    };
-    eprintln!("invalid ACP configuration: {category}");
 }
 
 #[cfg(test)]
@@ -2947,4 +2929,27 @@ fn pc_observe_trace_field_redaction() {
         visitor.record_str(&field("input_tokens"), "sensitive");
         assert_eq!(visitor.fields, " prompt_cache_key=<redacted> api_key=<redacted> auth_header=<redacted> input_tokens=<redacted>");
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn run_acp_rejects_config_flag_before_creating_state_dir() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let uncreated = dir.path().join("must-not-exist");
+    let cli = Cli::try_parse_from([
+        "tandrio",
+        "--acp",
+        "--acp-state-dir",
+        uncreated.to_str().unwrap(),
+        "--config",
+        "bad.toml",
+    ])
+    .unwrap();
+    let code = run_acp(cli, EnvSnapshot::default(), None).await;
+    assert_eq!(code, 2);
+    assert!(
+        !uncreated.exists(),
+        "run_acp must reject --config before creating state_dir"
+    );
 }

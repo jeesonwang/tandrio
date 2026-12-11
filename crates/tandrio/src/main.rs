@@ -35,6 +35,10 @@ fn main() {
         eprintln!("{message}");
         std::process::exit(2);
     }
+    if let Some(message) = tandrio::config_flag_conflict(&cli) {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
     if cli.acp_login {
         if let Some(message) = tandrio::login_conflict(&cli) {
             eprintln!("{message}");
@@ -42,7 +46,10 @@ fn main() {
         }
         std::process::exit(tandrio::run_public_login(&cli));
     }
-    std::process::exit(runtime_main(cli));
+    match runtime_main(cli) {
+        tandrio::ProcessExit::Code(code) => std::process::exit(code),
+        tandrio::ProcessExit::Sigpipe => terminate_with_sigpipe(),
+    }
 }
 
 fn terminal_main(args: &[std::ffi::OsString]) -> i32 {
@@ -50,6 +57,27 @@ fn terminal_main(args: &[std::ffi::OsString]) -> i32 {
 }
 
 #[tokio::main]
-async fn runtime_main(cli: Cli) -> i32 {
-    tandrio::run_standalone(cli, EnvSnapshot::from_env(), dirs::home_dir()).await
+async fn runtime_main(cli: Cli) -> tandrio::ProcessExit {
+    tandrio::run_standalone_exit(cli, EnvSnapshot::from_env(), dirs::home_dir()).await
+}
+
+#[cfg(unix)]
+fn terminate_with_sigpipe() -> ! {
+    // SAFETY: `runtime_main` has already returned and dropped the Tokio runtime, so all
+    // asynchronous shutdown and cleanup have completed. Restoring `SIG_DFL` and unblocking
+    // `SIGPIPE` on the current thread ensures `raise(SIGPIPE)` terminates with signal 13 (141).
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        if libc::sigemptyset(&mut set) == 0 && libc::sigaddset(&mut set, libc::SIGPIPE) == 0 {
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+        libc::raise(libc::SIGPIPE);
+    }
+    std::process::exit(128 + libc::SIGPIPE);
+}
+
+#[cfg(not(unix))]
+fn terminate_with_sigpipe() -> ! {
+    std::process::exit(1);
 }

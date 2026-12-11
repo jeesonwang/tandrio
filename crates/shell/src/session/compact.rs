@@ -5850,6 +5850,8 @@ mod tests {
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
         };
         let roots = skills::DiscoveryRoots {
             cwd: PathBuf::from("/remote/repo"),
@@ -5962,6 +5964,8 @@ mod tests {
             agents_md_dirty_epoch: TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
         };
         (ctx, rx)
     }

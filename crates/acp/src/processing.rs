@@ -64,6 +64,7 @@ pub(crate) fn estimate_with_source(
                 | SessionEvent::OutputBarrier { .. }
                 | SessionEvent::HistoryPosition { .. }
                 | SessionEvent::StreamStarted
+                | SessionEvent::RetryAttemptStarted { .. }
                 | SessionEvent::ToolCallWriting { .. }
                 | SessionEvent::PromptQueued { .. }
                 | SessionEvent::PromptQueueState { .. }
@@ -81,6 +82,7 @@ pub(crate) fn estimate_with_source(
                 | SessionEvent::TaskCompleted { .. }
                 | SessionEvent::ForegroundBashSpawned { .. }
                 | SessionEvent::ForegroundBashCleared { .. }
+                | SessionEvent::EffectivePermissionModeChanged { .. }
         )
     {
         return EventProcessingEstimate {

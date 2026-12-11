@@ -62,6 +62,93 @@ impl TuiView {
     }
 
     #[cfg(test)]
+    pub(crate) fn permission_mode_flags(&self) -> (bool, bool, bool) {
+        (self.bypass, self.accept_edits, self.auto_approve)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_waiting_for_execution_call(&self, call_id: &str) -> bool {
+        self.waiting_for_execution_calls
+            .iter()
+            .any(|id| id == call_id)
+    }
+
+    fn apply_displayed_permission_flags(&mut self, flags: (bool, bool, bool)) {
+        if (self.bypass, self.accept_edits, self.auto_approve) != flags {
+            self.bypass = flags.0;
+            self.accept_edits = flags.1;
+            self.auto_approve = flags.2;
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn note_effective_permission_mode(
+        &mut self,
+        executor_session_id: &str,
+        workspace: &Option<protocol::WorkspaceIdentity>,
+        effective_mode: shell::PermissionMode,
+        is_child: bool,
+    ) {
+        if !is_child
+            && !self.permission_root_session_id.is_empty()
+            && executor_session_id != self.permission_root_session_id
+        {
+            return;
+        }
+        if let Some(bound) = self.permission_session_bindings.get(executor_session_id) {
+            if bound != workspace {
+                return;
+            }
+        } else {
+            self.permission_session_bindings
+                .insert(executor_session_id.to_string(), workspace.clone());
+        }
+        self.permission_session_effective_modes.insert(
+            executor_session_id.to_string(),
+            PermissionModeBindingEntry {
+                workspace: workspace.clone(),
+                flags: effective_mode.flags(),
+            },
+        );
+        self.sync_active_permission_mode();
+    }
+
+    fn apply_recorded_permission_mode_for(&mut self, session_id: &str) -> bool {
+        let Some(entry) = self
+            .permission_session_effective_modes
+            .get(session_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if self
+            .permission_session_bindings
+            .get(session_id)
+            .is_none_or(|bound| bound == &entry.workspace)
+        {
+            self.apply_displayed_permission_flags(entry.flags);
+        }
+        true
+    }
+
+    pub(super) fn sync_active_permission_mode(&mut self) {
+        if let Some(child) = self.active_subagent_view() {
+            let child_sid = child.session_id.clone();
+            if !child_sid.is_empty() && self.apply_recorded_permission_mode_for(&child_sid) {
+                return;
+            }
+            if !self.permission_root_session_id.is_empty() {
+                self.apply_displayed_permission_flags((false, false, false));
+            }
+            return;
+        }
+        if !self.permission_root_session_id.is_empty() {
+            let root_sid = self.permission_root_session_id.clone();
+            self.apply_recorded_permission_mode_for(&root_sid);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn changes_generation(&self) -> u64 {
         self.changes_generation
     }
@@ -84,6 +171,9 @@ impl TuiView {
         let paint_changed = changes_paint_key(&self.changes) != changes_paint_key(snapshot)
             || self.overlays.changes.is_some();
         self.changes = snapshot.clone();
+        for file in &snapshot.files {
+            self.record_recent_session_file(&file.path);
+        }
         if paint_changed {
             self.dirty = true;
         }
@@ -262,6 +352,21 @@ impl SessionView for TuiView {
             self.note_subagent_transcript(correlation, event);
             return;
         }
+        if let SessionEvent::EffectivePermissionModeChanged {
+            executor_session_id,
+            workspace,
+            effective_mode,
+            ..
+        } = event
+        {
+            self.note_effective_permission_mode(
+                executor_session_id,
+                workspace,
+                *effective_mode,
+                false,
+            );
+            return;
+        }
         if let SessionEvent::Notice { text } = event {
             self.toast(text, Duration::from_secs(2), ToastKind::Info);
             return;
@@ -307,6 +412,14 @@ impl SessionView for TuiView {
                 self.dirty = true;
             }
         }
+        #[cfg(test)]
+        if let SessionEvent::ToolPhaseChanged {
+            call_id,
+            phase: protocol::InvocationPhase::WaitingForExecution,
+        } = event
+        {
+            self.waiting_for_execution_calls.push(call_id.clone());
+        }
         if let SessionEvent::ForegroundBashSpawned { call_id } = event {
             self.foreground_bash_spawned(call_id);
         }
@@ -328,6 +441,16 @@ impl SessionView for TuiView {
             self.transcript.permission_resolved(false);
         }
         self.turn_status.apply_event(event, now);
+        if let SessionEvent::ToolFinished {
+            outcome,
+            display: Some(display),
+            ..
+        } = event
+        {
+            if *outcome == protocol::InvocationOutcome::Succeeded {
+                self.record_recent_display(display);
+            }
+        }
         if let SessionEvent::Usage { used_tokens, .. } = event {
             self.used_tokens = Some(*used_tokens);
         }
@@ -344,84 +467,68 @@ impl SessionView for TuiView {
     }
 
     fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
-        self.cancel_esc_arm();
-        if ask.is_some() {
-            self.dismiss_overlays_for_permission();
-        }
-        permission_overlay::clear_state(self);
         match ask {
             Some((name, summary)) => {
-                self.transcript.set_permission_ask(name, summary);
-                self.note_new_output();
-                self.permission = Some(PermissionCardState::new(name, summary));
-                self.last_permission_click = None;
-                self.turn_status
-                    .set_permission_waiting(true, Instant::now());
+                self.install_permission_card_state(PermissionCardInstall {
+                    prompt_id: None,
+                    name,
+                    summary,
+                    preview: None,
+                    can_allow_session: true,
+                    can_guide: true,
+                    grant_label: None,
+                });
             }
-            None => {
-                self.turn_status
-                    .set_permission_waiting(false, Instant::now());
-                self.restore_queue_if_pending();
-            }
+            None => self.clear_permission_card_state(),
         }
-        self.dirty = true;
     }
 
     fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
-        self.cancel_esc_arm();
-        self.dismiss_overlays_for_permission();
-        permission_overlay::clear_state(self);
-        let source_agent = preview
-            .source_agent_path
+        let can_guide = preview
+            .execution_owner
             .as_ref()
-            .or(preview.source_session_id.as_ref())
-            .or(preview.source_agent_id.as_ref())
-            .cloned();
-        // A child preview shares call ids with the parent transcript. Its tool
-        // row lives on the child mirror; completion never reaches this scrollback.
-        if source_agent.is_none() {
-            self.transcript.set_permission_preview(name, preview);
+            .is_some_and(permission_owner_has_active_turn);
+        self.install_permission_card_state(PermissionCardInstall {
+            prompt_id: None,
+            name,
+            summary: &preview.summary,
+            preview: Some(preview),
+            can_allow_session: preview.requirement.allows_reusable(),
+            can_guide,
+            grant_label: None,
+        });
+    }
+
+    fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+        match card {
+            Some(card) => self.install_permission_card_state(PermissionCardInstall {
+                prompt_id: Some(card.prompt_id),
+                name: &card.name,
+                summary: &card.summary,
+                preview: card.preview.as_ref(),
+                can_allow_session: card.can_allow_session,
+                can_guide: card.can_guide,
+                grant_label: card.grant_label.clone(),
+            }),
+            None => self.clear_permission_card_state(),
         }
-        let mut state = PermissionCardState::new(name, &preview.summary);
-        state.requirement = preview.requirement;
-        state.source_agent_id = source_agent.clone();
-        state.source_agent_path = preview.source_agent_path.clone();
-        state.classifier_reason = preview
-            .classifier_reason
-            .as_deref()
-            .map(crate::tui::transcript::sanitize_user_visible)
-            .map(|reason| {
-                reason
-                    .replace(['\u{2028}', '\u{2029}'], " ")
-                    .trim()
-                    .to_string()
-            })
-            .filter(|reason| !reason.is_empty());
-        state.command = match &preview.display {
-            Some(tools::ToolDisplayData::Execute(display)) => Some(display.command.clone()),
-            Some(tools::ToolDisplayData::Mcp(mcp)) if !mcp.arguments_preview.is_empty() => {
-                Some(mcp.arguments_preview.clone())
-            }
-            _ => None,
+    }
+
+    fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+        let Some(state) = self.permission.as_mut() else {
+            return;
         };
-        if let Some(tools::ToolDisplayData::PermissionDetails(details)) = &preview.display {
-            state.details = Some(crate::tui::transcript::sanitize_user_visible(details));
+        if state.prompt_id != Some(prompt_id) || state.guidance_active == active {
+            return;
         }
-        if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
-            state.edit_preview = true;
-            state.summary = format!(
-                "Allow Edit to {}?\nWaiting for approval — changes have not been applied.",
-                tools::workspace_display_path(&self.cwd, &edit.path)
-            );
+        if active && !state.can_guide {
+            return;
         }
-        self.permission = Some(state);
-        self.note_new_output();
-        // A child ask stays on screen after the parent turn ends. It must not
-        // light the parent status line while the session is idle.
-        if source_agent.is_none() {
-            self.turn_status
-                .set_permission_waiting(true, Instant::now());
-        }
+        state.guidance_active = active;
+        state.hovered = None;
+        self.permission_text_selection = None;
+        self.permission_press = None;
+        self.last_permission_click = None;
         self.dirty = true;
     }
 
@@ -446,10 +553,64 @@ impl SessionView for TuiView {
     }
 
     fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
-        self.bypass = bypass;
-        self.accept_edits = accept_edits;
-        self.auto_approve = auto_approve;
-        self.dirty = true;
+        let flags = (bypass, accept_edits, auto_approve);
+        if !self.permission_root_session_id.is_empty() {
+            let root_sid = self.permission_root_session_id.clone();
+            let ws = self
+                .permission_session_bindings
+                .get(&root_sid)
+                .cloned()
+                .flatten();
+            self.permission_session_effective_modes.insert(
+                root_sid,
+                PermissionModeBindingEntry {
+                    workspace: ws,
+                    flags,
+                },
+            );
+            self.sync_active_permission_mode();
+        } else {
+            self.bypass = bypass;
+            self.accept_edits = accept_edits;
+            self.auto_approve = auto_approve;
+            self.dirty = true;
+        }
+    }
+
+    fn bind_permission_session(
+        &mut self,
+        session_id: &str,
+        workspace: Option<&protocol::WorkspaceIdentity>,
+    ) {
+        let next_ws = workspace.cloned();
+        if !self.permission_root_session_id.is_empty()
+            && self.permission_root_session_id != session_id
+        {
+            self.permission_session_bindings.clear();
+            self.permission_session_effective_modes.clear();
+        }
+        let ws_changed = self
+            .permission_session_bindings
+            .get(session_id)
+            .is_some_and(|prev| prev != &next_ws);
+        if ws_changed {
+            self.permission_session_effective_modes.remove(session_id);
+        }
+        self.permission_root_session_id = session_id.to_string();
+        self.permission_session_bindings
+            .insert(session_id.to_string(), next_ws);
+        if self.active_subagent_view().is_none() && ws_changed {
+            self.apply_displayed_permission_flags((false, false, false));
+        }
+        self.sync_active_permission_mode();
+    }
+
+    fn permission_view_session_id(&self) -> Option<String> {
+        if let Some(child) = self.active_subagent_view() {
+            return (!child.session_id.is_empty()).then(|| child.session_id.clone());
+        }
+        (!self.permission_root_session_id.is_empty())
+            .then(|| self.permission_root_session_id.clone())
     }
 
     fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
@@ -568,10 +729,17 @@ impl SessionView for TuiView {
 
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
         let _ = branch;
+        let cwd_changed = self.cwd != cwd;
         self.cwd = cwd.to_path_buf();
         self.transcript.set_cwd(cwd);
-        self.mention_list = None;
-        self.mention_truncation_toasted = false;
+        if cwd_changed {
+            self.recent_session_files.clear();
+            #[cfg(test)]
+            {
+                self.mention_stub_dir = None;
+            }
+            self.reset_mention_query_state();
+        }
         self.sync_open_child_settings();
         self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
         self.branch_cache.set_cwd(cwd);
@@ -700,8 +868,7 @@ impl SessionView for TuiView {
 
     fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::AgentControl>>) {
         self.subagent_reader = reader;
-        self.mention_list = None;
-        self.mention_truncation_toasted = false;
+        self.reset_mention_query_state();
         self.sync_open_child_settings();
     }
 
@@ -712,6 +879,27 @@ impl SessionView for TuiView {
         }
         self.transcript
             .replace_items_with_subagents(items, &self.subagents);
+        for item in items {
+            let ConversationItem::ToolResult(result) = item else {
+                continue;
+            };
+            let succeeded = result.outcome.map_or_else(
+                || result.ok.unwrap_or(false),
+                |outcome| outcome == protocol::InvocationOutcome::Succeeded,
+            );
+            if !succeeded {
+                continue;
+            }
+            let Some(display_value) = &result.display else {
+                continue;
+            };
+            let Ok(display) =
+                serde_json::from_value::<tools::ToolDisplayData>(display_value.clone())
+            else {
+                continue;
+            };
+            self.record_recent_display(&display);
+        }
         self.activity_state.clear();
         self.activity_units.clear();
         self.session_epoch = self.session_epoch.saturating_add(1);
@@ -744,6 +932,7 @@ impl SessionView for TuiView {
         }
         self.root_session_id.clear();
         self.active_parent_turn_id = None;
+        self.turn_status.clear();
         self.bound_changes_parent_name = None;
         self.active_spawned_foreground_bashes.clear();
         self.subagent_view_stack.clear();
@@ -756,6 +945,7 @@ impl SessionView for TuiView {
         self.active_draft_generation = 0;
         self.subagent_cancelling.clear();
         self.subagent_cancelling_turns.clear();
+        self.recent_session_files.clear();
         self.sync_subagent_scope();
         self.overlays.last_opened_subagent_session_id = None;
         self.rail_task_snapshot = None;
@@ -797,11 +987,13 @@ impl SessionView for TuiView {
                 .as_ref()
                 .is_some_and(|history| history.loading())
             || self.rail_animation_active()
+            || self.mention_engine.has_in_flight()
     }
 
     fn tick(&mut self, now: Instant) {
         self.poll_branch(now);
         self.poll_prompt_history();
+        self.poll_mention_updates();
         self.drain_copy_results();
         self.drain_paste_results();
         if self
@@ -1004,6 +1196,123 @@ impl SessionView for TuiView {
         self.upgrade_replayed_subagent_view_to_live(session_id, agent_path);
         self.sync_open_child_settings();
         self.sync_subagent_scope();
+    }
+}
+
+fn permission_owner_has_active_turn(owner: &protocol::ExecutionOwner) -> bool {
+    !owner.session_id.trim().is_empty()
+        && owner
+            .executor_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        && owner
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn_id| !turn_id.trim().is_empty())
+}
+
+struct PermissionCardInstall<'a> {
+    prompt_id: Option<uuid::Uuid>,
+    name: &'a str,
+    summary: &'a str,
+    preview: Option<&'a tools::PermissionPreview>,
+    can_allow_session: bool,
+    can_guide: bool,
+    grant_label: Option<String>,
+}
+
+impl TuiView {
+    fn clear_permission_card_state(&mut self) {
+        self.cancel_esc_arm();
+        permission_overlay::clear_state(self);
+        self.turn_status
+            .set_permission_waiting(false, Instant::now());
+        self.restore_queue_if_pending();
+        self.dirty = true;
+    }
+
+    fn install_permission_card_state(&mut self, params: PermissionCardInstall<'_>) {
+        let PermissionCardInstall {
+            prompt_id,
+            name,
+            summary,
+            preview,
+            can_allow_session,
+            can_guide,
+            grant_label,
+        } = params;
+        self.cancel_esc_arm();
+        self.dismiss_overlays_for_permission();
+        permission_overlay::clear_state(self);
+
+        let mut state = PermissionCardState::new(name, summary);
+        state.prompt_id = prompt_id;
+        state.can_allow_session = can_allow_session;
+        state.can_guide = can_guide;
+        state.grant_label = grant_label;
+
+        let mut source_agent = None;
+        if let Some(preview) = preview {
+            source_agent = preview
+                .source_agent_path
+                .as_ref()
+                .or(preview.source_session_id.as_ref())
+                .or(preview.source_agent_id.as_ref())
+                .cloned();
+            // A child preview shares call ids with the parent transcript. Its tool
+            // row lives on the child mirror; completion never reaches this scrollback.
+            if source_agent.is_none() {
+                self.transcript.set_permission_preview(name, preview);
+            }
+            state.requirement = preview.requirement;
+            state.source_agent_id = source_agent.clone();
+            state.source_agent_path = preview.source_agent_path.clone();
+            state.classifier_reason = preview
+                .classifier_reason
+                .as_deref()
+                .map(crate::tui::transcript::sanitize_user_visible)
+                .map(|reason| {
+                    reason
+                        .replace(['\u{2028}', '\u{2029}'], " ")
+                        .trim()
+                        .to_string()
+                })
+                .filter(|reason| !reason.is_empty());
+            match &preview.display {
+                Some(tools::ToolDisplayData::Execute(display)) => {
+                    state.command = Some(display.command.clone());
+                }
+                Some(tools::ToolDisplayData::Mcp(mcp)) => {
+                    state.command = None;
+                    state.mcp_display = Some(mcp.clone());
+                }
+                _ => {
+                    state.command = None;
+                }
+            }
+            if let Some(tools::ToolDisplayData::PermissionDetails(details)) = &preview.display {
+                state.details = Some(crate::tui::transcript::sanitize_user_visible(details));
+            }
+            if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
+                state.edit_preview = true;
+                state.summary = format!(
+                    "Allow Edit to {}?\nWaiting for approval — changes have not been applied.",
+                    tools::workspace_display_path(&self.cwd, &edit.path)
+                );
+            }
+        } else {
+            self.transcript.set_permission_ask(name, summary);
+        }
+
+        self.permission = Some(state);
+        self.note_new_output();
+        // A child ask stays on screen after the parent turn ends. It must not
+        // light the parent status line while the session is idle.
+        if source_agent.is_none() {
+            self.turn_status
+                .set_permission_waiting(true, Instant::now());
+        }
+        self.dirty = true;
     }
 }
 

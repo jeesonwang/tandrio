@@ -83,8 +83,12 @@ impl CredentialSource for AppCredentialSource {
                 .collect(),
             // A typed error in the implicit root prevents the lenient catalog
             // from loading at all. An invalid sole named provider leaves it empty.
-            Err(ConfigError::InvalidToml) if invalid.contains("default") => Vec::new(),
-            Err(ConfigError::StartupFailed(_)) if !invalid.is_empty() => Vec::new(),
+            Err(err) if err.is_invalid_toml() && invalid.contains("default") => Vec::new(),
+            Err(err)
+                if matches!(err.root(), ConfigError::StartupFailed(_)) && !invalid.is_empty() =>
+            {
+                Vec::new()
+            }
             Err(err) => return Err(config_error(err)),
         };
         invalid.retain(|id| !ids.contains(id));
@@ -442,7 +446,7 @@ impl SelectedSource {
 }
 
 fn config_error(error: ConfigError) -> AuthError {
-    match error {
+    match error.root() {
         ConfigError::MissingApiKey => AuthError::AuthRequired,
         _ => AuthError::InvalidConfiguration,
     }

@@ -368,6 +368,20 @@ impl<V: SessionView> SessionView for RecordingView<V> {
             ask.map(|(name, summary)| (name.to_string(), summary.to_string()));
         self.inner.set_permission_ask(ask);
     }
+    fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+        *self.permission_ask.lock().expect("permission_ask") = card.map(|card| {
+            let summary = card
+                .preview
+                .as_ref()
+                .map(tools::plain_text_preview)
+                .unwrap_or_else(|| card.summary.clone());
+            (card.name.clone(), summary)
+        });
+        self.inner.set_permission_card(card);
+    }
+    fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+        self.inner.set_permission_guidance(prompt_id, active);
+    }
     fn permission_resolved(&mut self, allowed: bool) {
         self.inner.permission_resolved(allowed);
     }
@@ -378,6 +392,16 @@ impl<V: SessionView> SessionView for RecordingView<V> {
             .push((bypass, accept_edits, auto_approve));
         self.inner
             .set_permission_mode(bypass, accept_edits, auto_approve);
+    }
+    fn bind_permission_session(
+        &mut self,
+        session_id: &str,
+        workspace: Option<&protocol::WorkspaceIdentity>,
+    ) {
+        self.inner.bind_permission_session(session_id, workspace);
+    }
+    fn permission_view_session_id(&self) -> Option<String> {
+        self.inner.permission_view_session_id()
     }
     fn set_cancelling(&mut self) {
         self.cancelling.fetch_add(1, Ordering::SeqCst);
@@ -814,6 +838,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         queue: PromptQueueView::default(),
         active_ask: None,
         queued_asks: std::collections::VecDeque::new(),
+        guidance_editing_prompt: None,
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
@@ -872,6 +897,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             &test_wiring(),
             &test_sampler_config(),
         ),
+        effective_permission: Default::default(),
         in_flight_subagent_cancels: HashSet::new(),
         in_flight_subagent_submits: HashSet::new(),
         subagent_submit_tx,
@@ -3947,7 +3973,7 @@ async fn permission_a_grants_path_and_allows() {
 }
 
 #[tokio::test]
-async fn permission_w_enables_bypass_and_allows_current_call() {
+async fn permission_w_keeps_request_pending_and_slash_always_approve_enables_bypass() {
     let (permission, asks_rx) = InteractivePermission::pair();
     let hit = Arc::new(tokio::sync::Notify::new());
     let wrapped = Arc::new(NotifyOnRequest {
@@ -3999,14 +4025,33 @@ async fn permission_w_enables_bypass_and_allows_current_call() {
         "presented permission",
     )
     .await;
+    // Old `w` leaves the request pending and does not turn on bypass.
     input_tx.send(permission.capture_line("w")).unwrap();
+    sleep(Duration::from_millis(60)).await;
+    assert!(!permission.bypass());
+    assert!(!cwd.join("created.txt").exists());
+    assert!(permission.presented_prompt().is_some());
+
+    // Approve first call once with `y`, deny second call with `n` to end turn,
+    // then enable bypass cleanly via `/always-approve`.
+    input_tx.send(permission.capture_line("y")).unwrap();
     timeout(Duration::from_secs(2), async {
-        while !cwd.join("created.txt").exists() || !cwd.join("second.txt").exists() {
+        while !cwd.join("created.txt").exists() {
             sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("always-approved write should finish before exit");
+    .expect("y allows current call");
+    wait_fork_cond(
+        || permission.presented_prompt().is_some(),
+        "second permission ask",
+    )
+    .await;
+    input_tx.send(permission.capture_line("n")).unwrap();
+    input_tx
+        .send(InputEvent::Line("/always-approve".into()))
+        .unwrap();
+    wait_fork_cond(|| permission.bypass(), "bypass enabled via /always-approve").await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
 
     let code = timeout(Duration::from_secs(5), ui)
@@ -4015,14 +4060,8 @@ async fn permission_w_enables_bypass_and_allows_current_call() {
         .expect("ui task");
     assert_eq!(code, 0);
     assert!(cwd.join("created.txt").exists());
-    assert!(cwd.join("second.txt").exists());
+    assert!(!cwd.join("second.txt").exists());
     assert!(permission.bypass());
-    assert!(
-        timeout(Duration::from_millis(50), hit.notified())
-            .await
-            .is_err(),
-        "later protected calls must not request permission after always allow"
-    );
 }
 
 #[tokio::test]
@@ -11305,7 +11344,7 @@ fn root_ask(
     name: &str,
 ) -> (
     crate::permission_ui::PermissionAsk,
-    oneshot::Receiver<PermissionDecision>,
+    oneshot::Receiver<tools::ApprovalReply<PermissionDecision>>,
 ) {
     let (reply, rx) = oneshot::channel();
     let ask = crate::permission_ui::PermissionAsk {
@@ -11335,7 +11374,7 @@ fn subagent_ask(
     sid: &str,
 ) -> (
     crate::permission_ui::PermissionAsk,
-    oneshot::Receiver<PermissionDecision>,
+    oneshot::Receiver<tools::ApprovalReply<PermissionDecision>>,
 ) {
     let (reply, rx) = oneshot::channel();
     let ask = crate::permission_ui::PermissionAsk {
@@ -11376,7 +11415,7 @@ async fn ctrl_c_running_root_cancels_root_ask_only_and_promotes_child_ask() {
     assert!(code.is_none());
     assert_eq!(
         r_rx.try_recv().expect("root ask must be cancelled"),
-        PermissionDecision::Cancelled
+        tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
     );
     assert!(
         c_rx.try_recv().is_err(),
@@ -11452,7 +11491,7 @@ async fn ctrl_c_idle_root_with_child_asks_cancels_only_active_child_ask_without_
     assert!(code.is_none());
     assert_eq!(
         rx_a.try_recv().expect("active child ask must be cancelled"),
-        PermissionDecision::Cancelled
+        tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
     );
     assert!(
         rx_b.try_recv().is_err(),
@@ -15244,6 +15283,15 @@ impl SessionView for SharedTuiView {
     fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
         self.0.lock().unwrap().set_permission_preview(name, preview);
     }
+    fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+        self.0.lock().unwrap().set_permission_card(card);
+    }
+    fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+        self.0
+            .lock()
+            .unwrap()
+            .set_permission_guidance(prompt_id, active);
+    }
     fn permission_resolved(&mut self, allowed: bool) {
         self.0.lock().unwrap().permission_resolved(allowed);
     }
@@ -15252,6 +15300,19 @@ impl SessionView for SharedTuiView {
             .lock()
             .unwrap()
             .set_permission_mode(bypass, accept_edits, auto_approve);
+    }
+    fn bind_permission_session(
+        &mut self,
+        session_id: &str,
+        workspace: Option<&protocol::WorkspaceIdentity>,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .bind_permission_session(session_id, workspace);
+    }
+    fn permission_view_session_id(&self) -> Option<String> {
+        self.0.lock().unwrap().permission_view_session_id()
     }
     fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
         self.0.lock().unwrap().set_follow_up_behavior(behavior);
@@ -17015,6 +17076,1605 @@ async fn subagent_review_copy_ignores_host_error_without_assistant_reply() {
         .await;
     assert!(!view.overlay_open(OverlayKind::Copy));
     assert!(view.toast.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades_on_barrier_revocation(
+) {
+    struct MutableTrustSource {
+        trust: Mutex<shell::WorkspaceTrust>,
+        calls: AtomicUsize,
+        resolved: tokio::sync::Notify,
+    }
+
+    impl MutableTrustSource {
+        fn new(initial: shell::WorkspaceTrust) -> Arc<Self> {
+            Arc::new(Self {
+                trust: Mutex::new(initial),
+                calls: AtomicUsize::new(0),
+                resolved: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        async fn wait_for_calls(&self, min_calls: usize) {
+            loop {
+                let notified = self.resolved.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.call_count() >= min_calls {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl shell::WorkspaceTrustSource for MutableTrustSource {
+        async fn resolve(&self, _workspace: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            let value = *self.trust.lock().unwrap();
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.resolved.notify_waiters();
+            value
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let trust = MutableTrustSource::new(shell::WorkspaceTrust::Untrusted);
+
+    // 1. Startup with `--bypass` flags in an Untrusted workspace renders status bar as `default`,
+    //    even while configured bypass flag remains preserved on InteractivePermission.
+    let (sampler, _probe) = scripted_handle(vec![]);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    permission.set_bypass(true);
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_permission_mode(shell::PermissionMode::Bypass)
+        .with_restore_persisted_permission_mode(false)
+        .with_workspace_trust_source(trust.clone())
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session(
+        cwd.clone(),
+        test_sampler_config(),
+        permission.clone(),
+        None,
+        wiring.clone(),
+    )
+    .await
+    .unwrap();
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui = {
+        let tui = Arc::clone(&tui);
+        tokio::spawn(async move {
+            let mut view = SharedTuiView(tui);
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                test_sampler_config(),
+                wiring,
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut view,
+            )
+            .await
+        })
+    };
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let text = {
+                let mut guard = tui.lock().unwrap();
+                let _ = guard.draw();
+                guard.test_backend().to_string()
+            };
+            if text.contains("default") && !text.contains("always-approve") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("untrusted bypass startup must render effective mode `default`");
+
+    // Mode cycle and /status must preserve effective `default` while untrusted.
+    input_tx.send(InputEvent::CyclePermission).unwrap();
+    input_tx.send(InputEvent::Line("/status".into())).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let text = {
+                let mut guard = tui.lock().unwrap();
+                let _ = guard.draw();
+                guard.test_backend().to_string()
+            };
+            if text.contains("permission")
+                && text.contains("default")
+                && !text.contains("always-approve")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("/status in untrusted workspace must show effective permission default");
+
+    // 2. Now test mid-flight barrier revocation: start Trusted in `--bypass`, hold file lock so tool_calls
+    //    pauses after preflight, revoke trust to Untrusted, release lock -> real TuiView status bar
+    //    must update to `default` and once-only card must omit `a` and reject `a`!
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let _ = timeout(Duration::from_secs(2), ui).await.unwrap();
+
+    trust
+        .trust
+        .lock()
+        .unwrap()
+        .clone_from(&shell::WorkspaceTrust::Trusted);
+    let target_file = cwd.join("barrier.txt");
+    let (sampler2, _probe2) = scripted_handle(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call-barrier".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": target_file.to_string_lossy(),
+                        "content": "barrier-content",
+                    })
+                    .to_string(),
+                }],
+            ),
+        }]),
+        completed_text("done"),
+    ]);
+    let (perm2, asks_rx2) = InteractivePermission::pair();
+    perm2.set_bypass(true);
+    let wiring2 = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions2"),
+        })
+        .with_permission_mode(shell::PermissionMode::Bypass)
+        .with_restore_persisted_permission_mode(false)
+        .with_workspace_trust_source(trust.clone())
+        .with_sampler_override(sampler2);
+    let handle2 = AgentHost::new_session(
+        cwd.clone(),
+        test_sampler_config(),
+        perm2.clone(),
+        None,
+        wiring2.clone(),
+    )
+    .await
+    .unwrap();
+    let bridge2 = handle2.tool_bridge().unwrap();
+    let held_lock = bridge2
+        .file_op_lock()
+        .reserve_write_path(&target_file.to_string_lossy())
+        .wait()
+        .await;
+    let events2 = handle2.subscribe().unwrap();
+    let (input_tx2, input_rx2) = mpsc::unbounded_channel();
+    let perm2_input = Arc::clone(&perm2);
+    let tui2 = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui2 = {
+        let tui2 = Arc::clone(&tui2);
+        tokio::spawn(async move {
+            let mut view = SharedTuiView(tui2);
+            run_session_loop_with_factory(
+                handle2,
+                events2,
+                perm2,
+                asks_rx2,
+                input_rx2,
+                None,
+                None,
+                test_sampler_config(),
+                wiring2,
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut view,
+            )
+            .await
+        })
+    };
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let text = {
+                let mut guard = tui2.lock().unwrap();
+                let _ = guard.draw();
+                guard.test_backend().to_string()
+            };
+            if text.contains("always-approve") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("trusted bypass startup must render always-approve");
+
+    // Ensure startup trust resolution has settled before capturing pre-prompt count.
+    let calls_before_go = trust.call_count();
+    input_tx2.send(InputEvent::Line("go".into())).unwrap();
+
+    // Wait deterministically until preflight has resolved trust under `Trusted` AND the tool call
+    // has entered `WaitingForExecution` behind `held_lock`.
+    timeout(Duration::from_secs(3), async {
+        while !tui2
+            .lock()
+            .unwrap()
+            .has_waiting_for_execution_call("call-barrier")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("call-barrier must finish preflight and wait on held execution lock");
+    timeout(
+        Duration::from_secs(3),
+        trust.wait_for_calls(calls_before_go + 1),
+    )
+    .await
+    .expect("preflight must resolve workspace trust before WaitingForExecution");
+    assert!(
+        tui2.lock().unwrap().permission.is_none(),
+        "trusted preflight must pass without prompting before trust revocation"
+    );
+
+    let calls_at_barrier = trust.call_count();
+    *trust.trust.lock().unwrap() = shell::WorkspaceTrust::Untrusted;
+    drop(held_lock);
+
+    // Real TuiView must now show `default` on status line AND present a once-only card omitting `a`!
+    timeout(
+        Duration::from_secs(3),
+        trust.wait_for_calls(calls_at_barrier + 1),
+    )
+    .await
+    .expect("post-lock trust check must re-resolve workspace trust after barrier release");
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (rendered, is_once) = {
+                let mut guard = tui2.lock().unwrap();
+                let _ = guard.draw();
+                let rendered = guard.test_backend().to_string();
+                let is_once = guard
+                    .permission
+                    .as_ref()
+                    .is_some_and(|card| card.requirement == tools::PermissionRequirement::Once);
+                (rendered, is_once)
+            };
+            if is_once
+                && rendered.contains("default")
+                && !rendered.contains("Allow for session")
+                && !rendered.contains("Allow for this session")
+                && !rendered.contains("a allow for session")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("revoked trust after barrier must update TuiView status bar and once card");
+
+    // Pressing `a` on the once-only card must be rejected (card stays open), then `y` confirms once.
+    input_tx2.send(perm2_input.capture_line("a")).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        tui2.lock().unwrap().permission.is_some(),
+        "`a` must not resolve a once-only untrusted workspace card"
+    );
+    input_tx2.send(perm2_input.capture_line("y")).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !target_file.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("`y` once confirmation should allow single execution");
+
+    input_tx2.send(InputEvent::Line("/exit".into())).unwrap();
+    let _ = timeout(Duration::from_secs(2), ui2).await.unwrap();
+}
+
+#[test]
+fn effective_permission_mode_tracks_parent_child_switches_and_rejects_mismatched_workspace_events()
+{
+    let dir_parent = tempfile::tempdir().unwrap();
+    let dir_child = tempfile::tempdir().unwrap();
+    let ws_parent =
+        protocol::WorkspaceIdentity::new("native".into(), dir_parent.path().to_path_buf(), vec![])
+            .unwrap();
+    let ws_child =
+        protocol::WorkspaceIdentity::new("native".into(), dir_child.path().to_path_buf(), vec![])
+            .unwrap();
+    let ws_stale =
+        protocol::WorkspaceIdentity::new("native".into(), dir_child.path().join("other"), vec![])
+            .unwrap();
+
+    let mut view = TuiView::headless_for_test(100, 30);
+    view.bind_permission_session("root-1", Some(&ws_parent));
+    view.set_permission_mode(true, false, false);
+
+    // Mismatched workspace event targeting root-1 with `ws_stale` must be ignored.
+    view.apply_event(&SessionEvent::EffectivePermissionModeChanged {
+        executor_session_id: "root-1".into(),
+        workspace: Some(ws_stale.clone()),
+        configured_mode: shell::PermissionMode::Default,
+        effective_mode: shell::PermissionMode::Default,
+        trust: shell::WorkspaceTrust::Untrusted,
+    });
+    view.draw().unwrap();
+    assert!(
+        view.test_backend().to_string().contains("always-approve"),
+        "stale workspace-mismatched event must not overwrite root mode"
+    );
+
+    // Register subagent child in snapshot and mirror its EffectivePermissionModeChanged event (`Untrusted` -> Default).
+    view.set_subagents(&[test_subagent_snapshot(
+        "root-1",
+        "child-1",
+        "/root/worker",
+        tools::AgentStatus::Running,
+        None,
+    )]);
+    let child_corr = shell::AgentEventCorrelation {
+        root_session_id: "root-1".into(),
+        parent_session_id: Some("root-1".into()),
+        session_id: "child-1".into(),
+        agent_path: "/root/worker".into(),
+        turn_id: None,
+        tool_call_id: None,
+    };
+    view.apply_event(&SessionEvent::SubagentTranscript {
+        written: None,
+        source: None,
+        generation: 0,
+        agent_id: "child-1".into(),
+        correlation: child_corr.clone(),
+        event: Box::new(SessionEvent::EffectivePermissionModeChanged {
+            executor_session_id: "child-1".into(),
+            workspace: Some(ws_child),
+            configured_mode: shell::PermissionMode::Bypass,
+            effective_mode: shell::PermissionMode::Default,
+            trust: shell::WorkspaceTrust::Untrusted,
+        }),
+    });
+    // Mismatched workspace event targeting child-1 must also be rejected.
+    view.apply_event(&SessionEvent::SubagentTranscript {
+        written: None,
+        source: None,
+        generation: 0,
+        agent_id: "child-1".into(),
+        correlation: child_corr,
+        event: Box::new(SessionEvent::EffectivePermissionModeChanged {
+            executor_session_id: "child-1".into(),
+            workspace: Some(ws_stale),
+            configured_mode: shell::PermissionMode::Bypass,
+            effective_mode: shell::PermissionMode::Bypass,
+            trust: shell::WorkspaceTrust::Trusted,
+        }),
+    });
+
+    // Switching into child view must switch active permission mode to child's effective mode (`default`).
+    view.open_live_subagent("/root/worker".into());
+    view.draw().unwrap();
+    let child_painted = view.test_backend().to_string();
+    assert_eq!(
+        view.permission_mode_flags(),
+        (false, false, false),
+        "opening untrusted child view must clear parent bypass flags to default"
+    );
+    assert!(
+        !child_painted.contains("always-approve"),
+        "opening untrusted child view must not render parent `always-approve`: {child_painted}"
+    );
+
+    // Closing child view back to parent must restore parent's effective mode (`always-approve`).
+    view.close_subagent_view();
+    view.draw().unwrap();
+    let root_painted = view.test_backend().to_string();
+    assert_eq!(view.permission_mode_flags(), (true, false, false));
+    assert!(
+        root_painted.contains("always-approve"),
+        "returning to trusted parent view must restore parent's effective mode: {root_painted}"
+    );
+}
+
+#[tokio::test]
+async fn guidance_denial_dispatches_next_turn_in_same_session_ahead_of_queued_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let target = cwd.join("note.txt");
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let write_call = tool_call(
+        "call-write",
+        "write_file",
+        &serde_json::json!({
+            "path": target.to_string_lossy(),
+            "content": "blocked"
+        })
+        .to_string(),
+    );
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("", vec![write_call]),
+        }]),
+        completed_text("followed guidance"),
+        completed_text("handled queued"),
+    ]);
+    let (perm, mut asks_rx) = InteractivePermission::pair();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        sampler,
+        chat,
+        perm.scoped_for_session(),
+        test_wiring(),
+    );
+    let mut events = handle.subscribe().unwrap();
+    let _first = handle.submit_prompt("initial request".into()).unwrap();
+
+    let ask = timeout(Duration::from_secs(2), asks_rx.recv())
+        .await
+        .expect("permission ask arrives")
+        .expect("ask channel open");
+    assert!(
+        ask.has_active_turn(),
+        "active model turn ask must expose c eligibility"
+    );
+
+    // Enqueue another normal user prompt before answering the permission ask with guidance.
+    let queued_reply = handle.submit_prompt("queued follow-up".into()).unwrap();
+    assert!(ask.respond_with_guidance("skip writing and summarize instead".into()));
+
+    let first_outcome = timeout(Duration::from_secs(3), async {
+        while let Some(ev) = events.recv().await {
+            if let SessionEvent::TurnEnded { outcome, .. } = ev {
+                return outcome;
+            }
+        }
+        panic!("event stream ended");
+    })
+    .await
+    .expect("first turn ended");
+    assert!(matches!(first_outcome, TurnOutcome::PermissionDenied));
+
+    let queued_outcome = timeout(Duration::from_secs(3), queued_reply.completion)
+        .await
+        .expect("queued prompt completed")
+        .expect("queued reply");
+    assert!(matches!(queued_outcome, TurnOutcome::Completed { .. }));
+    assert!(!target.exists(), "denied write_file must not execute");
+
+    let recorded = probe.requests.lock().unwrap();
+    assert!(
+        recorded.len() >= 3,
+        "expected initial, guidance, and queued turns: {}",
+        recorded.len()
+    );
+    let has_guidance_second = recorded[1].items.iter().any(|item| {
+        matches!(item, ConversationItem::User(u) if u.content == "skip writing and summarize instead" && !u.interjection)
+    }) && !recorded[1].items.iter().any(|item| {
+        matches!(item, ConversationItem::User(u) if u.content == "queued follow-up")
+    });
+    assert!(
+        has_guidance_second,
+        "guidance must run before queued prompt: {:?}",
+        recorded[1].items
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interactive_and_scoped_child_permission_guidance_continues_from_parent_view_and_isolates_grants(
+) {
+    use std::collections::VecDeque;
+
+    struct ToggleTrustSource {
+        trust: Mutex<shell::WorkspaceTrust>,
+    }
+
+    #[async_trait::async_trait]
+    impl shell::WorkspaceTrustSource for ToggleTrustSource {
+        async fn resolve(&self, _ws: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            *self.trust.lock().unwrap()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let policy = tools::SessionPolicy {
+        writable_roots: vec![cwd.clone()],
+        ..Default::default()
+    };
+
+    struct NoopResolver;
+
+    #[async_trait::async_trait]
+    impl shell::ChildConfigResolver for NoopResolver {
+        async fn resolve(
+            &self,
+            _saved: &shell::PersistedChildConfig,
+        ) -> Result<shell::ChildSessionConfig, shell::ReloadConfigError> {
+            Err(shell::ReloadConfigError::SourceMissing)
+        }
+    }
+
+    let trust_source = Arc::new(ToggleTrustSource {
+        trust: Mutex::new(shell::WorkspaceTrust::Trusted),
+    });
+
+    let route = shell::RouteSnapshot {
+        route_name: "test".into(),
+        model_id: "gpt-5".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "http://127.0.0.1:1".into(),
+            api_key: Some("test-key".into()),
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::Bearer,
+            headers: Vec::new(),
+            header_values: Default::default(),
+            query_params: Vec::new(),
+            model: "gpt-5".into(),
+            context_window: 64_000,
+            max_completion_tokens: 4_096,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: Some(true),
+            parallel_tool_calls_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            prompt_cache: Default::default(),
+            prompt_cache_overrides: Default::default(),
+            include_stream_options: true,
+            accepts_images: true,
+        },
+        parallel_tool_calls: Some(true),
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: std::collections::BTreeMap::new(),
+    };
+    let origin_provider = shell::ProviderOrigin {
+        config_ref: shell::ConfigRef {
+            source: shell::ConfigSourceRef::Builtin {
+                name: "test".into(),
+                version: "1".into(),
+            },
+            selector: "test".into(),
+            revision: "builtin-v1".into(),
+        },
+        credential_refs: vec![shell::CredentialRef::Env {
+            name: "TEST_API_KEY".into(),
+        }],
+    };
+    let mut origins = shell::SubagentOrigins::default();
+    origins.providers.insert("test".into(), origin_provider);
+
+    let child_scripts = Arc::new(Mutex::new(VecDeque::from([
+        // 1. worker: standard write -> c -> untrusted once write -> c -> completed
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "w1",
+                        "write_file",
+                        &serde_json::json!({ "path": "child_a.txt", "content": "a" }).to_string(),
+                    )],
+                ),
+            }]),
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "w2",
+                        "write_file",
+                        &serde_json::json!({ "path": "child_b.txt", "content": "b" }).to_string(),
+                    )],
+                ),
+            }]),
+            completed_text("TANDRIO_CHILD_GUIDED_DONE"),
+        ],
+        // 2. iso_a: two writes to iso.txt -> AllowSession grants only iso_a
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "ia-1",
+                        "write_file",
+                        &serde_json::json!({ "path": "iso.txt", "content": "a1" }).to_string(),
+                    )],
+                ),
+            }]),
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "ia-2",
+                        "write_file",
+                        &serde_json::json!({ "path": "iso.txt", "content": "a2" }).to_string(),
+                    )],
+                ),
+            }]),
+            completed_text("ISO_A_DONE"),
+        ],
+        // 3. iso_b: must prompt separately
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "ib-1",
+                        "write_file",
+                        &serde_json::json!({ "path": "iso.txt", "content": "b1" }).to_string(),
+                    )],
+                ),
+            }]),
+            completed_text("ISO_B_DONE"),
+        ],
+        // 4. stale_a: write stale.txt -> interrupted before respond_standard(AllowSession)
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(
+                    "",
+                    vec![tool_call(
+                        "sa-1",
+                        "write_file",
+                        &serde_json::json!({ "path": "stale.txt", "content": "s1" }).to_string(),
+                    )],
+                ),
+            }]),
+            completed_text("STALE_DONE"),
+        ],
+    ])));
+
+    let spawn_resp = |id: &str, task_name: &str, msg: &str| {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call(
+                    id,
+                    "spawn_agent",
+                    &serde_json::json!({
+                        "task_name": task_name,
+                        "message": msg,
+                        "agent_type": "default",
+                        "fork_turns": "none"
+                    })
+                    .to_string(),
+                )],
+            ),
+        }])
+    };
+    let (root_sampler, _root_probe) = scripted_handle(vec![
+        spawn_resp("sp-w", "worker", "guided task"),
+        completed_text("worker-spawned"),
+        completed_text("root-drained"),
+        spawn_resp("sp-ia", "iso_a", "iso a"),
+        completed_text("iso-a-spawned"),
+        spawn_resp("sp-ib", "iso_b", "iso b"),
+        completed_text("iso-b-spawned"),
+        spawn_resp("sp-sa", "stale_a", "stale a"),
+        completed_text("stale-a-spawned"),
+    ]);
+    let (interactive_perm, mut asks_rx) = InteractivePermission::pair();
+    let scoped_root_perm = interactive_perm.scoped_for_session();
+
+    let scripts_for_factory = Arc::clone(&child_scripts);
+    let wiring = test_wiring()
+        .with_active_route(route.clone())
+        .with_route_catalog(vec![route], protocol::ThinkingLevel::Medium)
+        .with_subagent_origins(origins)
+        .with_role_catalog(agent::RoleCatalog::builtin())
+        .with_policy(policy)
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_child_config_resolver(Arc::new(NoopResolver))
+        .with_workspace_trust_source(
+            Arc::clone(&trust_source) as Arc<dyn shell::WorkspaceTrustSource>
+        )
+        .with_child_sampler_factory(move |cfg| {
+            let batch = scripts_for_factory
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![completed_text("fallback")]);
+            let (sampler, _) = sampler::scripted_handle_with_limits(
+                batch,
+                cfg.route.endpoint.context_window,
+                cfg.route.endpoint.max_completion_tokens,
+            );
+            sampler
+        })
+        .with_sampler_override(root_sampler);
+
+    let root_handle = AgentHost::new_session(
+        cwd.clone(),
+        test_sampler_config(),
+        Arc::clone(&scoped_root_perm),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    let ctrl = root_handle.agent_control().unwrap();
+
+    // 1. Root spawns child worker; UI stays on parent view while child emits standard ask then Once ask.
+    let spawn_w = root_handle.submit_prompt("spawn worker".into()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_w.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let worker_sid = ctrl
+        .snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.canonical_path == "/root/worker")
+        .expect("worker snapshot")
+        .session_id;
+
+    let ask1 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .expect("child standard ask")
+        .unwrap();
+    assert!(ask1.is_child_ask());
+    assert!(!ask1.is_once());
+    assert!(ask1.has_active_turn());
+    assert_eq!(ask1.source_agent_path(), Some("/root/worker"));
+    assert_eq!(ask1.source_session_id(), Some(worker_sid.as_str()));
+    assert!(!ask1.matches_session(&root_handle.session_id(), None));
+
+    *trust_source.trust.lock().unwrap() = shell::WorkspaceTrust::Untrusted;
+    assert!(ask1.respond_with_guidance("avoid child_a.txt; write child_b.txt".into()));
+
+    // Parent must NOT receive any early PermissionDenied TurnResult while child runs guidance.
+    sleep(Duration::from_millis(60)).await;
+    let early_items = root_handle.items().await.unwrap();
+    assert!(
+        !early_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::AgentMessage(m)
+                if m.kind == protocol::AgentMessageKind::TurnResult && m.sender_path == "/root/worker"
+        )),
+        "parent must not receive early PermissionDenied TurnResult: {early_items:?}"
+    );
+
+    let ask2 = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .expect("child untrusted Once ask")
+        .unwrap();
+    assert!(ask2.is_child_ask());
+    assert!(ask2.is_once());
+    assert!(ask2.has_active_turn());
+    assert_eq!(ask2.source_agent_path(), Some("/root/worker"));
+    assert!(ask2.respond_with_guidance("do not write; summarize instead".into()));
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snaps = ctrl.snapshots().await.unwrap();
+            if snaps.iter().any(|s| {
+                s.canonical_path == "/root/worker" && s.status == tools::AgentStatus::Completed
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("child worker completes guidance turn");
+
+    let drained = root_handle
+        .submit_prompt("drain worker result".into())
+        .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), drained.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let root_items = root_handle.items().await.unwrap();
+    let worker_results: Vec<String> = root_items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m)
+                if m.sender_path == "/root/worker"
+                    && m.kind == protocol::AgentMessageKind::TurnResult =>
+            {
+                Some(m.body.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        worker_results
+            .iter()
+            .any(|b| b.contains("TANDRIO_CHILD_GUIDED_DONE")),
+        "parent must receive final guided completion: {worker_results:?}"
+    );
+    assert!(
+        !worker_results
+            .iter()
+            .any(|b| b.to_ascii_lowercase().contains("permission")),
+        "parent must not receive premature PermissionDenied failure: {worker_results:?}"
+    );
+
+    // 2. Normal `a` (AllowSession) writes grant ONLY to child `/root/iso_a` (not root or sibling `/root/iso_b`).
+    *trust_source.trust.lock().unwrap() = shell::WorkspaceTrust::Trusted;
+    let spawn_ia = root_handle.submit_prompt("spawn iso_a".into()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_ia.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let ask_iso_a = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_iso_a.source_agent_path(), Some("/root/iso_a"));
+    assert_eq!(
+        ask_iso_a.respond_standard(PermissionDecision::AllowSession),
+        Ok(())
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snaps = ctrl.snapshots().await.unwrap();
+            if snaps.iter().any(|s| {
+                s.canonical_path == "/root/iso_a" && s.status == tools::AgentStatus::Completed
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("iso_a completed using isolated child AllowSession grant");
+    assert_eq!(std::fs::read_to_string(cwd.join("iso.txt")).unwrap(), "a2");
+    std::fs::remove_file(cwd.join("iso.txt")).unwrap();
+
+    let iso_grant = PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: cwd.join("iso.txt").to_string_lossy().into_owned(),
+    };
+    assert!(!interactive_perm.is_granted(&iso_grant));
+    assert!(!scoped_root_perm.is_granted(&iso_grant));
+
+    let spawn_ib = root_handle.submit_prompt("spawn iso_b".into()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_ib.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let ask_iso_b = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_iso_b.source_agent_path(), Some("/root/iso_b"));
+    assert_eq!(ask_iso_b.respond_standard(PermissionDecision::Deny), Ok(()));
+
+    // 3. Stale `a` (AllowSession sent AFTER child interrupt) fails cleanly and writes zero grants.
+    let spawn_sa = root_handle.submit_prompt("spawn stale_a".into()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), spawn_sa.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+    let ask_stale = timeout(Duration::from_secs(5), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_stale.source_agent_path(), Some("/root/stale_a"));
+    ctrl.cancel_agent("/root/stale_a").await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snaps = ctrl.snapshots().await.unwrap();
+            if snaps.iter().any(|s| {
+                s.canonical_path == "/root/stale_a" && s.status == tools::AgentStatus::Interrupted
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stale_a interrupted");
+    assert_eq!(
+        ask_stale.respond_standard(PermissionDecision::AllowSession),
+        Err(PermissionDecision::AllowSession)
+    );
+    let stale_grant = PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: cwd.join("stale.txt").to_string_lossy().into_owned(),
+    };
+    assert!(!interactive_perm.is_granted(&stale_grant));
+    assert!(!scoped_root_perm.is_granted(&stale_grant));
+
+    root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test]
+async fn permission_w_does_not_enable_bypass_and_guidance_c_edits_and_runs_ahead_of_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let target = cwd.join("blocked.txt");
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let write_call = tool_call(
+        "call-write-w",
+        "write_file",
+        &serde_json::json!({
+            "path": target.to_string_lossy(),
+            "content": "should-not-write"
+        })
+        .to_string(),
+    );
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("", vec![write_call]),
+        }]),
+        completed_text("followed c guidance"),
+        completed_text("ran queued prompt"),
+    ]);
+    let (perm, mut asks_rx) = InteractivePermission::pair();
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        sampler,
+        chat,
+        perm.scoped_for_session(),
+        test_wiring(),
+    );
+    let mut rt = test_runtime();
+    rt.permission = perm.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+
+    let mut events = handle.subscribe().unwrap();
+    let _first = handle
+        .submit_prompt("initial write request".into())
+        .unwrap();
+
+    let ask = timeout(Duration::from_secs(2), asks_rx.recv())
+        .await
+        .expect("permission ask arrives")
+        .expect("ask open");
+    let pid = ask.prompt_id;
+    crate::session_ui::queue_permission_ask(&mut rt, &mut view, ask);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+
+    // Enqueue queued follow-up prompt before rejecting with guidance.
+    let queued_reply = handle
+        .submit_prompt("queued prompt after c".into())
+        .unwrap();
+
+    // `w` / `W` must NOT approve or turn on bypass.
+    rt.dispatch_input(perm.capture_line("w"), &mut view).await;
+    rt.dispatch_input(perm.capture_line("W"), &mut view).await;
+    assert!(!perm.bypass());
+    assert_eq!(rt.active_ask.as_ref().map(|a| a.prompt_id), Some(pid));
+
+    // Press `c` to enter guidance editor, then submit guidance text.
+    let enter_c = view
+        .handle_crossterm(crate::tui::test_support::key('c'))
+        .expect("c enters guidance");
+    rt.dispatch_input(enter_c, &mut view).await;
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("Esc back"));
+
+    for ch in "use summary only".chars() {
+        assert!(view
+            .handle_crossterm(crate::tui::test_support::key(ch))
+            .is_none());
+    }
+    let submit = view
+        .handle_crossterm(crate::tui::test_support::key_enter())
+        .expect("Enter submits non-blank guidance");
+    rt.dispatch_input(submit, &mut view).await;
+
+    let first_outcome = timeout(Duration::from_secs(3), async {
+        while let Some(ev) = events.recv().await {
+            if let SessionEvent::TurnEnded { outcome, .. } = ev {
+                return outcome;
+            }
+        }
+        panic!("event stream ended");
+    })
+    .await
+    .expect("first turn ended");
+    assert!(matches!(first_outcome, TurnOutcome::PermissionDenied));
+
+    let queued_outcome = timeout(Duration::from_secs(3), queued_reply.completion)
+        .await
+        .expect("queued prompt completed")
+        .expect("queued reply");
+    assert!(matches!(queued_outcome, TurnOutcome::Completed { .. }));
+    assert!(!target.exists());
+
+    let recorded = probe.requests.lock().unwrap();
+    assert!(recorded.len() >= 3);
+    assert!(recorded[1].items.iter().any(|item| {
+        matches!(item, ConversationItem::User(u) if u.content == "use summary only" && !u.interjection)
+    }));
+    assert!(recorded[2].items.iter().any(|item| {
+        matches!(item, ConversationItem::User(u) if u.content == "queued prompt after c")
+    }));
+}
+
+#[tokio::test]
+async fn permission_path_and_command_grants_scope_strictly_and_stale_actions_drop() {
+    use crate::session_ui::queue_permission_ask;
+    use crate::ui::PermissionAction;
+
+    let (permission, mut asks_rx) = InteractivePermission::pair();
+    let (handle, cwd) = spawn_scripted(
+        vec![
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call("w1", "write_file", r#"{"path":"a.rs","content":"one"}"#),
+                    tool_call("w2", "write_file", r#"{"path":"a.rs","content":"two"}"#),
+                    tool_call("w3", "write_file", r#"{"path":"b.rs","content":"three"}"#),
+                ],
+            ),
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "e1",
+                    "edit_file",
+                    r#"{"file_path":"a.rs","old_string":"two","new_string":"three"}"#,
+                )],
+            ),
+            completed_text("edit done"),
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call("b1", "bash", r#"{"command":"echo first"}"#),
+                    tool_call("b2", "bash", r#"{"command":"echo first"}"#),
+                    tool_call("b3", "bash", r#"{"command":"echo second"}"#),
+                ],
+            ),
+            completed_text("all scoped tools complete"),
+        ],
+        permission.clone(),
+    )
+    .await;
+
+    let mut rt = runtime_with_handle(handle);
+    rt.permission = permission.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+    let turn1 = rt.handle.submit_prompt("write files".into()).unwrap();
+
+    // 1. write_file a.rs -> allow for this session via `a`.
+    let ask_w1 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_id = ask_w1.prompt_id;
+    assert_eq!(ask_w1.name, "write_file");
+    queue_permission_ask(&mut rt, &mut view, ask_w1);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    assert!(
+        !view
+            .test_backend()
+            .to_string()
+            .contains("Session approval:"),
+        "write_file a.rs already clearly shows its target:\n{}",
+        view.test_backend()
+    );
+    let act_a = view
+        .handle_crossterm(crate::tui::test_support::key('a'))
+        .expect("a emits AllowSession");
+    rt.dispatch_input(act_a, &mut view).await;
+
+    // w2 (write_file a.rs) must reuse the session grant without prompting; next ask MUST be w3 (write_file b.rs).
+    let ask_w3 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_w3.name, "write_file");
+    assert!(
+        ask_w3.summary.contains("b.rs"),
+        "expected b.rs, got {}",
+        ask_w3.summary
+    );
+    queue_permission_ask(&mut rt, &mut view, ask_w3);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let act_deny_w3 = view
+        .handle_crossterm(crate::tui::test_support::key('n'))
+        .expect("n emits Deny");
+    rt.dispatch_input(act_deny_w3, &mut view).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), turn1.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::PermissionDenied
+    ));
+
+    // 2. e1 (edit_file a.rs) must still prompt because tool differs from write_file.
+    let turn2 = rt.handle.submit_prompt("edit a.rs".into()).unwrap();
+    let ask_e1 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_e1.name, "edit_file");
+    queue_permission_ask(&mut rt, &mut view, ask_e1);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let act_y_e1 = view
+        .handle_crossterm(crate::tui::test_support::key('y'))
+        .expect("y emits AllowOnce");
+    rt.dispatch_input(act_y_e1, &mut view).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), turn2.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+
+    // 3. b1 (bash `echo first`) -> allow for this session via `a`.
+    let turn3 = rt.handle.submit_prompt("run bash commands".into()).unwrap();
+    let ask_b1 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_b1.name, "bash");
+    assert!(ask_b1.summary.contains("echo first"));
+    queue_permission_ask(&mut rt, &mut view, ask_b1);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let act_a_b1 = view
+        .handle_crossterm(crate::tui::test_support::key('a'))
+        .expect("a emits AllowSession");
+    rt.dispatch_input(act_a_b1, &mut view).await;
+
+    // b2 (`echo first`) must auto-run without prompt; next prompt MUST be b3 (`echo second`).
+    let ask_b3 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_b3.name, "bash");
+    assert!(ask_b3.summary.contains("echo second"));
+    let p_b3 = ask_b3.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask_b3);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+
+    // Stale PermissionActions for an old prompt_id must not grant b3 or open guidance editor.
+    for action in [
+        PermissionAction::AllowSession,
+        PermissionAction::EditGuidance,
+        PermissionAction::SubmitGuidance("hijack".into()),
+    ] {
+        rt.dispatch_input(
+            InputEvent::PermissionAction {
+                prompt_id: stale_id,
+                action,
+            },
+            &mut view,
+        )
+        .await;
+    }
+    assert_eq!(rt.active_ask.as_ref().map(|a| a.prompt_id), Some(p_b3));
+    assert!(!permission.is_granted(&PermissionGrant::Command {
+        command: "echo second".into()
+    }));
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("Esc deny"));
+
+    let act_y_b3 = view
+        .handle_crossterm(crate::tui::test_support::key('y'))
+        .expect("y allows b3 once");
+    rt.dispatch_input(act_y_b3, &mut view).await;
+
+    let outcome = timeout(Duration::from_secs(3), turn3.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(std::fs::read_to_string(cwd.join("a.rs")).unwrap(), "three");
+    assert!(!cwd.join("b.rs").exists());
+}
+
+#[tokio::test]
+async fn legacy_terminal_guidance_typing_bypasses_and_does_not_poison_shortcuts() {
+    use crate::session_ui::queue_permission_ask;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use tools::{ApprovalReply, PermissionGrant, PermissionHandle, PermissionPreview};
+
+    let press = |code: KeyCode| {
+        Event::Key(KeyEvent::new_with_kind(
+            code,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ))
+    };
+
+    let (permission, mut asks) = InteractivePermission::pair();
+    let mut rt = test_runtime();
+    rt.permission = permission.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+    let mut terminal = TerminalEventCapture::default();
+
+    let owner = protocol::ExecutionOwner {
+        session_id: "root".into(),
+        turn_id: Some("turn-guidance-capture".into()),
+        executor_id: Some("root".into()),
+    };
+    let make_preview = |id: &str, cmd: &str| {
+        let mut preview = PermissionPreview::new(id, cmd);
+        preview.execution_owner = Some(owner.clone());
+        preview
+    };
+
+    // Card 0: bind `'y'` without any KeyEventKind::Release (legacy terminal behavior).
+    let req0 = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c0", "echo zero");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo zero".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask0 = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p0 = ask0.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask0);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let ev0 = terminal
+        .capture_with_guidance(press(KeyCode::Char('y')), Some(p0), false)
+        .route(&rt, &mut view)
+        .expect("y resolves p0");
+    rt.dispatch_input(ev0, &mut view).await;
+    assert_eq!(
+        req0.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::Allow)
+    );
+
+    // Card 0b: bind `Enter` and `Esc` without any KeyEventKind::Release.
+    let req0b = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c0b", "echo zerob");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo zerob".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask0b = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p0b = ask0b.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask0b);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let ev0b = terminal
+        .capture_with_guidance(press(KeyCode::Enter), Some(p0b), false)
+        .route(&rt, &mut view)
+        .expect("Enter resolves p0b");
+    rt.dispatch_input(ev0b, &mut view).await;
+    assert_eq!(
+        req0b.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::Allow)
+    );
+
+    // Card 0c: bind `Esc` without any KeyEventKind::Release.
+    let req0c = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c0c", "echo zeroc");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo zeroc".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask0c = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p0c = ask0c.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask0c);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let ev0c = terminal
+        .capture_with_guidance(press(KeyCode::Esc), Some(p0c), false)
+        .route(&rt, &mut view)
+        .expect("Esc denies p0c");
+    rt.dispatch_input(ev0c, &mut view).await;
+    assert_eq!(
+        req0c.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::Deny)
+    );
+
+    // Card 1: enter guidance via `'c'` and type `'y'`, `'a'`, `'c'`, `'n'`, `'w'`, `'1'` + Enter.
+    let req1 = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c1", "echo one");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo one".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask1 = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p1 = ask1.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask1);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let open_guidance = terminal
+        .capture_with_guidance(
+            press(KeyCode::Char('c')),
+            Some(p1),
+            permission.guidance_prompt() == Some(p1),
+        )
+        .route(&rt, &mut view)
+        .expect("c opens guidance on p1");
+    rt.dispatch_input(open_guidance, &mut view).await;
+    assert_eq!(permission.guidance_prompt(), Some(p1));
+
+    for ch in "yes check 1 and write a note".chars() {
+        assert!(terminal
+            .capture_with_guidance(
+                press(KeyCode::Char(ch)),
+                Some(p1),
+                permission.guidance_prompt() == Some(p1),
+            )
+            .route(&rt, &mut view)
+            .is_none());
+    }
+    view.draw().unwrap();
+    let rendered = view.test_backend().to_string();
+    assert!(
+        rendered.contains("yes check 1 and write a note"),
+        "all guidance characters must be captured verbatim without blocking:\n{rendered}"
+    );
+    assert!(!rendered.contains("Press Tab, then retry"));
+
+    let submit_guidance = terminal
+        .capture_with_guidance(
+            press(KeyCode::Enter),
+            Some(p1),
+            permission.guidance_prompt() == Some(p1),
+        )
+        .route(&rt, &mut view)
+        .expect("Enter in guidance must not be blocked by earlier card binding");
+    rt.dispatch_input(submit_guidance, &mut view).await;
+    assert_eq!(
+        req1.await.unwrap(),
+        ApprovalReply::DenyWithGuidance("yes check 1 and write a note".into())
+    );
+    assert_eq!(permission.guidance_prompt(), None);
+
+    // Card 2: `'a'` and `'n'` typed inside p1 guidance must NOT poison p2 shortcuts.
+    let req2 = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c2", "echo two");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo two".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask2 = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p2 = ask2.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask2);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let allow_session = terminal
+        .capture_with_guidance(
+            press(KeyCode::Char('a')),
+            Some(p2),
+            permission.guidance_prompt() == Some(p2),
+        )
+        .route(&rt, &mut view)
+        .expect("'a' on p2 must work immediately without Tab");
+    rt.dispatch_input(allow_session, &mut view).await;
+    assert_eq!(
+        req2.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::AllowSession)
+    );
+
+    // Card 3: entering guidance via `'4'` and pressing `Esc` must cancel guidance even though
+    // `Esc` was previously bound to Card 0c without Release.
+    let req3 = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c3", "echo three");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo three".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask3 = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p3 = ask3.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask3);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let open3 = terminal
+        .capture_with_guidance(
+            press(KeyCode::Char('4')),
+            Some(p3),
+            permission.guidance_prompt() == Some(p3),
+        )
+        .route(&rt, &mut view)
+        .expect("4 opens guidance on p3");
+    rt.dispatch_input(open3, &mut view).await;
+    assert_eq!(permission.guidance_prompt(), Some(p3));
+
+    let cancel_guidance = terminal
+        .capture_with_guidance(
+            press(KeyCode::Esc),
+            Some(p3),
+            permission.guidance_prompt() == Some(p3),
+        )
+        .route(&rt, &mut view)
+        .expect("Esc in guidance must cancel guidance instead of being blocked");
+    rt.dispatch_input(cancel_guidance, &mut view).await;
+    assert_eq!(permission.guidance_prompt(), None);
+    assert!(rt.active_ask.is_some());
+
+    let deny3 = terminal
+        .capture_with_guidance(
+            press(KeyCode::Char('n')),
+            Some(p3),
+            permission.guidance_prompt() == Some(p3),
+        )
+        .route(&rt, &mut view)
+        .expect("'n' on p3 must work immediately without Tab");
+    rt.dispatch_input(deny3, &mut view).await;
+    assert_eq!(
+        req3.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::Deny)
+    );
+}
+
+#[tokio::test]
+async fn settings_cycle_permission_toast_reflects_refreshed_effective_mode() {
+    struct ToggleTrustSource {
+        trust: Mutex<shell::WorkspaceTrust>,
+    }
+
+    #[async_trait::async_trait]
+    impl shell::WorkspaceTrustSource for ToggleTrustSource {
+        async fn resolve(&self, _ws: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            *self.trust.lock().unwrap()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let trust = Arc::new(ToggleTrustSource {
+        trust: Mutex::new(shell::WorkspaceTrust::Trusted),
+    });
+    let (sampler, _probe) = scripted_handle(vec![]);
+    let (permission, _asks_rx) = InteractivePermission::pair();
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_permission_mode(shell::PermissionMode::Default)
+        .with_restore_persisted_permission_mode(false)
+        .with_workspace_trust_source(trust.clone())
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session(
+        cwd.clone(),
+        test_sampler_config(),
+        permission.clone(),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    let mut rt = runtime_with_handle(handle);
+    rt.permission = permission.clone();
+    let mut view = RecordingView::new();
+    view.hosted = true;
+
+    // Start in Trusted workspace so cached trust is Trusted.
+    assert_eq!(
+        rt.bind_and_sync_effective_permission(&mut view).await,
+        (false, false, false)
+    );
+
+    // Trust changes to Untrusted before cycling permission through the Settings menu.
+    *trust.trust.lock().unwrap() = shell::WorkspaceTrust::Untrusted;
+    rt.dispatch_input(InputEvent::CycleSetting(SettingId::Permission), &mut view)
+        .await;
+
+    assert!(permission.accept_edits());
+    let toasts = view.toasts.lock().unwrap().clone();
+    assert_eq!(
+        toasts.last().map(String::as_str),
+        Some(crate::tui::permission_cycle_notice(false, false, false)),
+        "settings permission cycle toast must reflect refreshed Untrusted effective mode: {toasts:?}"
+    );
+    let recorded_modes = view.permission_modes.lock().unwrap().clone();
+    assert_eq!(recorded_modes.last().copied(), Some((false, false, false)));
 }
 
 mod resume_live_source_tests {

@@ -13,7 +13,6 @@ use crate::input::{
     parse_input, parse_tui_changes_command, split_continuation, ParsedInput, SlashCommand,
     TuiChangesCommand, SKILL_GONE,
 };
-use crate::permission_ui::InteractivePermission;
 use crate::settings_menu::{
     cycle, startup_choices, startup_selection, SettingId, SettingsSnapshot,
 };
@@ -28,7 +27,7 @@ use tools::PermissionDecision;
 
 use super::overlay_build::{
     cached_skill, ephemeral_info, handle_copy_command, handle_effort_command, handle_queue_command,
-    handle_rename_command, handle_status_command, is_removed_skill_slash, mcp_tools_map,
+    handle_rename_command, handle_status_command_with_flags, is_removed_skill_slash, mcp_tools_map,
     model_notice, open_agents_overlay_or_text, open_changes_overlay_or_text, open_mcps_overlay,
     open_session_picker, open_skills_overlay, open_subagents_overlay_or_text, open_tasks_overlay,
     rewind_picks_from_items, session_operation_error, show_help, start_mcp_reconnect,
@@ -197,12 +196,28 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
     }
 }
 
-fn sync_permission_view(permission: &InteractivePermission, view: &mut dyn SessionView) {
-    view.set_permission_mode(
-        permission.bypass(),
-        permission.accept_edits(),
-        permission.auto_approve(),
-    );
+pub(crate) async fn apply_setting_cycle_async(
+    rt: &mut SessionRuntime,
+    id: SettingId,
+    view: &mut dyn SessionView,
+) {
+    if matches!(id, SettingId::Permission) {
+        let next = cycle(&settings_snapshot(rt), id);
+        rt.permission.apply_flags(
+            next.permission_bypass,
+            next.permission_accept_edits,
+            next.permission_auto,
+        );
+        let (eff, _) = rt.refresh_and_sync_effective_permission(view).await;
+        ephemeral_info(
+            view,
+            permission_cycle_notice(eff.0, eff.1, eff.2),
+            permission_cycle_kind(eff.0, eff.1, eff.2),
+        );
+        refresh_settings_if_open(rt, view);
+        return;
+    }
+    apply_setting_cycle(rt, id, view);
 }
 
 pub(crate) fn apply_setting_cycle(
@@ -218,19 +233,11 @@ pub(crate) fn apply_setting_cycle(
                 next.permission_accept_edits,
                 next.permission_auto,
             );
-            sync_permission_view(&rt.permission, view);
+            let eff = rt.sync_effective_permission_view(view);
             ephemeral_info(
                 view,
-                permission_cycle_notice(
-                    next.permission_bypass,
-                    next.permission_accept_edits,
-                    next.permission_auto,
-                ),
-                permission_cycle_kind(
-                    next.permission_bypass,
-                    next.permission_accept_edits,
-                    next.permission_auto,
-                ),
+                permission_cycle_notice(eff.0, eff.1, eff.2),
+                permission_cycle_kind(eff.0, eff.1, eff.2),
             );
             true
         }
@@ -385,50 +392,138 @@ impl SessionRuntime {
         }
     }
 
+    fn active_presented_ask(
+        &self,
+        prompt_id: uuid::Uuid,
+        view: &dyn SessionView,
+    ) -> Option<&crate::permission_ui::PermissionAsk> {
+        let ask = self
+            .active_ask
+            .as_ref()
+            .filter(|ask| ask.prompt_id == prompt_id && !ask.reply.is_closed())?;
+        if self.permission.presented_prompt() != Some(prompt_id) || !view.permission_presented() {
+            return None;
+        }
+        Some(ask)
+    }
+
+    fn resolve_active_permission_decision(
+        &mut self,
+        prompt_id: uuid::Uuid,
+        decision: PermissionDecision,
+        view: &mut dyn SessionView,
+    ) {
+        let Some(ask) = self.active_ask.take() else {
+            return;
+        };
+        debug_assert_eq!(ask.prompt_id, prompt_id);
+        self.set_guidance_editing_prompt(None);
+        dismiss_delete_overlay(&mut self.pending_delete, view);
+        let allowed = matches!(
+            decision,
+            PermissionDecision::Allow | PermissionDecision::AllowSession
+        );
+        if ask.is_once() {
+            ask.respond_once(allowed);
+        } else {
+            let _ = ask.respond_standard(decision);
+        }
+        view.permission_resolved(allowed);
+        super::session_ops::promote_permission_ask(self, view);
+    }
+
+    pub(crate) fn answer_permission_action(
+        &mut self,
+        prompt_id: uuid::Uuid,
+        action: crate::ui::PermissionAction,
+        view: &mut dyn SessionView,
+    ) {
+        let Some(ask) = self.active_presented_ask(prompt_id, view) else {
+            return;
+        };
+        let reusable = ask.allows_reusable();
+        let can_guide = ask.has_active_turn();
+        match action {
+            crate::ui::PermissionAction::AllowOnce => {
+                self.resolve_active_permission_decision(prompt_id, PermissionDecision::Allow, view);
+            }
+            crate::ui::PermissionAction::AllowSession => {
+                if !reusable {
+                    return;
+                }
+                self.resolve_active_permission_decision(
+                    prompt_id,
+                    PermissionDecision::AllowSession,
+                    view,
+                );
+            }
+            crate::ui::PermissionAction::Deny => {
+                self.resolve_active_permission_decision(prompt_id, PermissionDecision::Deny, view);
+            }
+            crate::ui::PermissionAction::EditGuidance => {
+                if !can_guide {
+                    return;
+                }
+                self.set_guidance_editing_prompt(Some(prompt_id));
+                view.set_permission_guidance(prompt_id, true);
+            }
+            crate::ui::PermissionAction::CancelGuidance => {
+                if self.guidance_editing_prompt == Some(prompt_id) {
+                    self.set_guidance_editing_prompt(None);
+                    view.set_permission_guidance(prompt_id, false);
+                }
+            }
+            crate::ui::PermissionAction::SubmitGuidance(text) => {
+                if !can_guide || text.trim().is_empty() {
+                    return;
+                }
+                let Some(ask) = self.active_ask.take() else {
+                    return;
+                };
+                self.set_guidance_editing_prompt(None);
+                dismiss_delete_overlay(&mut self.pending_delete, view);
+                let _ = ask.respond_with_guidance(text);
+                view.permission_resolved(false);
+                super::session_ops::promote_permission_ask(self, view);
+            }
+        }
+    }
+
     pub(crate) fn answer_permission_line(
         &mut self,
         prompt_id: uuid::Uuid,
         line: &str,
         view: &mut dyn SessionView,
     ) {
-        let Some(ask) = self
-            .active_ask
-            .as_ref()
-            .filter(|ask| ask.prompt_id == prompt_id && !ask.reply.is_closed())
-        else {
+        let Some(ask) = self.active_presented_ask(prompt_id, view) else {
             return;
         };
-        if self.permission.presented_prompt() != Some(prompt_id) || !view.permission_presented() {
+        if self.guidance_editing_prompt == Some(prompt_id) {
+            if !line.trim().is_empty() {
+                self.answer_permission_action(
+                    prompt_id,
+                    crate::ui::PermissionAction::SubmitGuidance(line.to_string()),
+                    view,
+                );
+            }
             return;
         }
-        let once = ask.is_once();
         let reusable = ask.allows_reusable();
-        let answer = line.trim();
-        let decision = match answer {
-            "1" if !reusable => PermissionDecision::Allow,
-            "2" if !reusable => PermissionDecision::Deny,
-            "y" | "Y" => PermissionDecision::Allow,
-            "a" | "A" if reusable => PermissionDecision::AllowSession,
-            "w" | "W" if reusable => PermissionDecision::Allow,
-            "n" | "N" => PermissionDecision::Deny,
+        let can_guide = ask.has_active_turn();
+        let action = match line.trim() {
+            "y" | "Y" => crate::ui::PermissionAction::AllowOnce,
+            "a" | "A" if reusable => crate::ui::PermissionAction::AllowSession,
+            "n" | "N" => crate::ui::PermissionAction::Deny,
+            "c" | "C" if can_guide => crate::ui::PermissionAction::EditGuidance,
+            "1" => crate::ui::PermissionAction::AllowOnce,
+            "2" if reusable => crate::ui::PermissionAction::AllowSession,
+            "2" => crate::ui::PermissionAction::Deny,
+            "3" if reusable => crate::ui::PermissionAction::Deny,
+            "3" if can_guide => crate::ui::PermissionAction::EditGuidance,
+            "4" if reusable && can_guide => crate::ui::PermissionAction::EditGuidance,
             _ => return,
         };
-        let Some(ask) = self.active_ask.take() else {
-            return;
-        };
-        dismiss_delete_overlay(&mut self.pending_delete, view);
-        let allowed = matches!(
-            decision,
-            PermissionDecision::Allow | PermissionDecision::AllowSession
-        );
-        if once {
-            ask.respond_once(allowed);
-        } else if ask.respond_standard(decision).is_ok() && matches!(answer, "w" | "W") {
-            self.permission.set_bypass(true);
-            sync_permission_view(&self.permission, view);
-        }
-        view.permission_resolved(allowed);
-        super::session_ops::promote_permission_ask(self, view);
+        self.answer_permission_action(prompt_id, action, view);
     }
 
     pub(crate) async fn handle_line(
@@ -517,28 +612,28 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
                 self.permission.set_bypass(!self.permission.bypass());
-                sync_permission_view(&self.permission, view);
+                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
                 ephemeral_info(
                     view,
-                    permission_toggle_notice(true, self.permission.bypass()),
-                    permission_toggle_kind(true, self.permission.bypass()),
+                    permission_toggle_notice(true, eff.0),
+                    permission_toggle_kind(true, eff.0),
                 );
             }
             ParsedInput::Slash(SlashCommand::AcceptEdits) => {
                 self.permission
                     .set_accept_edits(!self.permission.accept_edits());
-                sync_permission_view(&self.permission, view);
+                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
                 ephemeral_info(
                     view,
-                    permission_toggle_notice(false, self.permission.accept_edits()),
-                    permission_toggle_kind(false, self.permission.accept_edits()),
+                    permission_toggle_notice(false, eff.1),
+                    permission_toggle_kind(false, eff.1),
                 );
             }
             ParsedInput::Slash(SlashCommand::Auto) => {
                 self.permission
                     .set_auto_approve(!self.permission.auto_approve());
-                sync_permission_view(&self.permission, view);
-                let auto_on = self.permission.auto_approve();
+                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
+                let auto_on = eff.2;
                 ephemeral_info(
                     view,
                     permission_auto_notice(auto_on),
@@ -866,9 +961,10 @@ impl SessionRuntime {
                 handle_copy_command(&self.handle, view).await;
             }
             ParsedInput::Slash(SlashCommand::Status) => {
-                handle_status_command(
+                let effective_flags = self.effective_permission_flags_for_status();
+                handle_status_command_with_flags(
                     &self.handle,
-                    &self.permission,
+                    effective_flags,
                     &self.status,
                     self.follow_up,
                     view,

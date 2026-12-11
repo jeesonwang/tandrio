@@ -49,6 +49,7 @@ pub use one_shot::{
     complete_once, ContextHeadroomEvidence, OneShotCompletion, OneShotFailure, OneShotSampler,
     OneShotSamplingError, SamplingEndpointIdentity,
 };
+pub use retry::{classify_http_retry_reason, is_rate_limit_hint, RetryReasonKind};
 pub use stream::chat_completions::ChatCompletionsAccumulator;
 pub use stream::messages::MessagesAccumulator;
 pub use stream::responses::ResponsesAccumulator;

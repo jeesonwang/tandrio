@@ -1795,6 +1795,7 @@ async fn prompt_steered_budget_is_not_a_successful_send() {
         after_persist: Some(after_persist.clone()),
         after_empty_lease: None,
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let resolving = Arc::new(tokio::sync::Notify::new());

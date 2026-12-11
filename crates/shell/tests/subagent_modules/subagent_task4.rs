@@ -2331,6 +2331,7 @@ async fn subagent_steer_after_last_inject_keeps_its_own_id() {
             after_persist: None,
             after_empty_lease: Some(Arc::clone(&pause_at)),
             after_usage: None,
+            after_config_commit: None,
             resume: Arc::clone(&resume),
         }),
     );

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -10,8 +10,9 @@ use protocol::{ConversationItem, ThinkingLevel};
 use sampler::SamplerConfig;
 use shell::session::{LiveRouteConfig, RouteCatalogOrigins, RouteOriginBinding};
 use shell::{
-    route_snapshot_from_sampler, ProviderOrigin, RestoredQueueItem, RewindReport, RouteSnapshot,
-    SessionEvent, SessionHandle, SessionWiring, SmallModelRoute, SubagentOrigins, TurnKey,
+    route_snapshot_from_sampler, PermissionMode, ProviderOrigin, RestoredQueueItem, RewindReport,
+    RouteSnapshot, SessionEvent, SessionHandle, SessionWiring, SmallModelRoute, SubagentOrigins,
+    TurnKey, WorkspaceTrust,
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
@@ -720,6 +721,21 @@ pub(crate) struct PendingModelSwitch {
     pub(crate) rx: oneshot::Receiver<Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EffectiveSessionPermission {
+    pub workspace: Option<protocol::WorkspaceIdentity>,
+    pub configured: PermissionMode,
+    pub effective: PermissionMode,
+    pub trust: WorkspaceTrust,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PermissionModeViewState {
+    pub root_session_id: String,
+    pub root_workspace: Option<protocol::WorkspaceIdentity>,
+    pub sessions: HashMap<String, EffectiveSessionPermission>,
+}
+
 pub(crate) struct SessionRuntime {
     pub handle: SessionHandle,
     pub permission: Arc<InteractivePermission>,
@@ -730,6 +746,7 @@ pub(crate) struct SessionRuntime {
     pub queue: PromptQueueView,
     pub active_ask: Option<PermissionAsk>,
     pub queued_asks: VecDeque<PermissionAsk>,
+    pub guidance_editing_prompt: Option<uuid::Uuid>,
     pub cancel_wait: Option<CancelWait>,
     pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: Option<oneshot::Receiver<RewindReport>>,
@@ -761,6 +778,7 @@ pub(crate) struct SessionRuntime {
     pub show_timestamps: ShowTimestamps,
     pub live_auto_compact_threshold: Arc<AtomicU8>,
     pub route_memory: RouteMemory,
+    pub effective_permission: PermissionModeViewState,
     pub in_flight_subagent_cancels: HashSet<(String, Option<String>)>,
     pub in_flight_subagent_submits: HashSet<(String, u64)>,
     pub subagent_submit_tx: mpsc::UnboundedSender<SubagentSubmitResult>,
@@ -779,6 +797,221 @@ pub(crate) struct SessionRuntime {
 }
 
 impl SessionRuntime {
+    pub(crate) fn effective_permission_flags_for_status(&self) -> (bool, bool, bool) {
+        let configured = PermissionMode::from_flags(
+            self.permission.bypass(),
+            self.permission.accept_edits(),
+            self.permission.auto_approve(),
+        );
+        let root_sid = &self.effective_permission.root_session_id;
+        if !root_sid.is_empty() {
+            if let Some(entry) = self.effective_permission.sessions.get(root_sid) {
+                if entry.workspace == self.effective_permission.root_workspace {
+                    return configured.effective_for_trust(entry.trust).flags();
+                }
+            }
+        }
+        configured.flags()
+    }
+
+    fn record_root_permission_state(
+        &mut self,
+        configured: PermissionMode,
+        effective: PermissionMode,
+        trust: WorkspaceTrust,
+        view: &mut dyn SessionView,
+        rebind_view: bool,
+    ) {
+        let sid = self.handle.session_id();
+        let ws = self.handle.workspace().cloned();
+        if self.effective_permission.root_session_id != sid
+            || self.effective_permission.root_workspace != ws
+        {
+            self.effective_permission.sessions.clear();
+            self.effective_permission.root_session_id = sid.clone();
+            self.effective_permission.root_workspace = ws.clone();
+        }
+        self.effective_permission.sessions.insert(
+            sid.clone(),
+            EffectiveSessionPermission {
+                workspace: ws.clone(),
+                configured,
+                effective,
+                trust,
+            },
+        );
+        if rebind_view {
+            view.bind_permission_session(&sid, ws.as_ref());
+        }
+        let active_is_root = view
+            .permission_view_session_id()
+            .is_none_or(|active| active == sid);
+        if active_is_root {
+            let (bypass, accept_edits, auto_approve) = effective.flags();
+            view.set_permission_mode(bypass, accept_edits, auto_approve);
+        }
+    }
+
+    pub(crate) async fn bind_and_sync_effective_permission(
+        &mut self,
+        view: &mut dyn SessionView,
+    ) -> (bool, bool, bool) {
+        let (_, _, trust) = self.handle.refresh_effective_permission_mode().await;
+        let configured = PermissionMode::from_flags(
+            self.permission.bypass(),
+            self.permission.accept_edits(),
+            self.permission.auto_approve(),
+        );
+        let effective = configured.effective_for_trust(trust);
+        self.record_root_permission_state(configured, effective, trust, view, true);
+        effective.flags()
+    }
+
+    pub(crate) async fn refresh_and_sync_effective_permission(
+        &mut self,
+        view: &mut dyn SessionView,
+    ) -> ((bool, bool, bool), WorkspaceTrust) {
+        let (_, _, trust) = self.handle.refresh_effective_permission_mode().await;
+        let configured = PermissionMode::from_flags(
+            self.permission.bypass(),
+            self.permission.accept_edits(),
+            self.permission.auto_approve(),
+        );
+        let effective = configured.effective_for_trust(trust);
+        self.record_root_permission_state(configured, effective, trust, view, false);
+        (effective.flags(), trust)
+    }
+
+    pub(crate) fn sync_effective_permission_view(
+        &mut self,
+        view: &mut dyn SessionView,
+    ) -> (bool, bool, bool) {
+        let configured = PermissionMode::from_flags(
+            self.permission.bypass(),
+            self.permission.accept_edits(),
+            self.permission.auto_approve(),
+        );
+        let root_sid = self.effective_permission.root_session_id.clone();
+        let trust = if !root_sid.is_empty() {
+            self.effective_permission
+                .sessions
+                .get(&root_sid)
+                .filter(|entry| entry.workspace == self.effective_permission.root_workspace)
+                .map(|entry| entry.trust)
+                .unwrap_or(WorkspaceTrust::Trusted)
+        } else {
+            WorkspaceTrust::Trusted
+        };
+        let effective = configured.effective_for_trust(trust);
+        if !root_sid.is_empty() {
+            self.effective_permission.sessions.insert(
+                root_sid.clone(),
+                EffectiveSessionPermission {
+                    workspace: self.effective_permission.root_workspace.clone(),
+                    configured,
+                    effective,
+                    trust,
+                },
+            );
+        }
+        let active_is_root = root_sid.is_empty()
+            || view
+                .permission_view_session_id()
+                .is_none_or(|active| active == root_sid);
+        if active_is_root {
+            let (bypass, accept_edits, auto_approve) = effective.flags();
+            view.set_permission_mode(bypass, accept_edits, auto_approve);
+        }
+        effective.flags()
+    }
+
+    pub(crate) fn apply_effective_permission_event(
+        &mut self,
+        event: &SessionEvent,
+        view: &mut dyn SessionView,
+    ) {
+        match event {
+            SessionEvent::EffectivePermissionModeChanged {
+                executor_session_id,
+                workspace,
+                configured_mode,
+                effective_mode,
+                trust,
+            } => {
+                if !self.effective_permission.root_session_id.is_empty()
+                    && executor_session_id != &self.effective_permission.root_session_id
+                {
+                    return;
+                }
+                if &self.effective_permission.root_workspace != workspace
+                    && !self.effective_permission.root_session_id.is_empty()
+                {
+                    return;
+                }
+                self.effective_permission.sessions.insert(
+                    executor_session_id.clone(),
+                    EffectiveSessionPermission {
+                        workspace: workspace.clone(),
+                        configured: *configured_mode,
+                        effective: *effective_mode,
+                        trust: *trust,
+                    },
+                );
+                let active_matches = view
+                    .permission_view_session_id()
+                    .is_none_or(|active| active == *executor_session_id);
+                if active_matches {
+                    let (bypass, accept_edits, auto_approve) = effective_mode.flags();
+                    view.set_permission_mode(bypass, accept_edits, auto_approve);
+                }
+            }
+            SessionEvent::SubagentTranscript {
+                correlation, event, ..
+            } => {
+                if let SessionEvent::EffectivePermissionModeChanged {
+                    executor_session_id,
+                    workspace,
+                    configured_mode,
+                    effective_mode,
+                    trust,
+                } = event.as_ref()
+                {
+                    let root_matches = self.effective_permission.root_session_id.is_empty()
+                        || correlation.root_session_id == self.effective_permission.root_session_id;
+                    let session_matches = correlation.session_id.is_empty()
+                        || correlation.session_id == *executor_session_id;
+                    if !root_matches || !session_matches {
+                        return;
+                    }
+                    if self
+                        .effective_permission
+                        .sessions
+                        .get(executor_session_id)
+                        .is_some_and(|existing| &existing.workspace != workspace)
+                    {
+                        return;
+                    }
+                    self.effective_permission.sessions.insert(
+                        executor_session_id.clone(),
+                        EffectiveSessionPermission {
+                            workspace: workspace.clone(),
+                            configured: *configured_mode,
+                            effective: *effective_mode,
+                            trust: *trust,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn set_guidance_editing_prompt(&mut self, id: Option<uuid::Uuid>) {
+        self.guidance_editing_prompt = id;
+        let synced = id.filter(|pid| self.permission.presented_prompt() == Some(*pid));
+        self.permission.set_guidance_prompt(synced);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_resume_scan_test_hooks(
         &mut self,
@@ -980,6 +1213,8 @@ impl SessionRuntime {
             .filter(|ask| !ask.reply.is_closed() && view.permission_presented())
             .map(|ask| ask.prompt_id);
         self.permission.set_presented_prompt(id);
+        self.permission
+            .set_guidance_prompt(id.filter(|pid| self.guidance_editing_prompt == Some(*pid)));
     }
 
     pub(crate) fn sync_status_from_live(&mut self) {

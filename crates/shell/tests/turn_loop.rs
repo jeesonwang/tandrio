@@ -543,7 +543,13 @@ async fn sampling_phases_are_forwarded_for_the_tui_status() {
         SamplingEvent::Retrying {
             request_id: String::new(),
             attempt: 2,
-            reason: "temporary".into(),
+            max_retries: 2,
+            delay: Duration::from_secs(4),
+            reason: sampler::RetryReasonKind::RateLimited,
+        },
+        SamplingEvent::RetryAttemptStarted {
+            request_id: String::new(),
+            attempt: 2,
         },
         SamplingEvent::Completed {
             request_id: String::new(),
@@ -564,9 +570,19 @@ async fn sampling_phases_are_forwarded_for_the_tui_status() {
             name: Some(name),
         } if name == "edit_file"
     )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::Retrying {
+            attempt: 2,
+            max_retries: 2,
+            delay,
+            reason: sampler::RetryReasonKind::RateLimited,
+            ..
+        } if *delay == Duration::from_secs(4)
+    )));
     assert!(events
         .iter()
-        .any(|event| matches!(event, SessionEvent::Retrying { attempt: 2 })));
+        .any(|event| matches!(event, SessionEvent::RetryAttemptStarted { attempt: 2, .. })));
 }
 
 #[tokio::test]
@@ -5937,6 +5953,7 @@ async fn late_steer_after_final_lease_queues_in_fifo_order() {
         after_persist: None,
         after_empty_lease: Some(after_empty.clone()),
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     release_a.notify_one();
@@ -6941,6 +6958,7 @@ async fn inject_persist_failure_preserves_unwritten_in_place() {
         after_persist: Some(after_persist.clone()),
         after_empty_lease: None,
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -7136,6 +7154,7 @@ async fn cancel_after_lease_before_batch_rolls_back_or_cancels() {
         after_persist: None,
         after_empty_lease: None,
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -7217,6 +7236,7 @@ async fn send_now_after_lease_does_not_inject_old_turn() {
         after_persist: None,
         after_empty_lease: None,
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -7323,6 +7343,7 @@ async fn cancel_after_batch_commit_before_resolve_keeps_steered_once() {
         after_persist: Some(after_persist.clone()),
         after_empty_lease: None,
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -7404,6 +7425,7 @@ async fn send_now_after_batch_commit_before_resolve_keeps_steered_once() {
         after_persist: Some(after_persist.clone()),
         after_empty_lease: None,
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -7537,6 +7559,7 @@ async fn inject_pause_is_session_local() {
         after_persist: None,
         after_empty_lease: None,
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
 
@@ -7992,6 +8015,7 @@ async fn quiet_drop_submit_while_worker_still_running_restores_text() {
         after_persist: None,
         after_empty_lease: Some(pause_at.clone()),
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -8093,6 +8117,7 @@ async fn quiet_drop_second_cancel_clears_cutoff_with_the_episode() {
         after_persist: None,
         after_empty_lease: Some(pause_at.clone()),
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut ev = h.subscribe().unwrap();
@@ -8182,6 +8207,7 @@ async fn quiet_drop_submit_during_completion_joins_batch() {
         after_persist: None,
         after_empty_lease: None,
         after_usage: Some(after_usage.clone()),
+        after_config_commit: None,
         resume: resume.clone(),
     }));
 

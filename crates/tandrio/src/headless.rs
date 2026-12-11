@@ -9,6 +9,21 @@ use tokio_util::sync::CancellationToken;
 use tools::{AgentStatus, TreeCleanupReport};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessExit {
+    Code(i32),
+    BrokenPipe,
+}
+
+impl HeadlessExit {
+    pub fn into_exit_code(self) -> i32 {
+        match self {
+            Self::Code(code) => code,
+            Self::BrokenPipe => 1,
+        }
+    }
+}
+
 pub async fn run_headless(
     handle: SessionHandle,
     prompt: String,
@@ -16,7 +31,19 @@ pub async fn run_headless(
     stderr: &mut impl Write,
     interrupt: CancellationToken,
 ) -> i32 {
-    run_headless_with_event_observer(handle, prompt, stdout, stderr, interrupt, |_| {}).await
+    run_headless_exit(handle, prompt, stdout, stderr, interrupt)
+        .await
+        .into_exit_code()
+}
+
+pub async fn run_headless_exit(
+    handle: SessionHandle,
+    prompt: String,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    interrupt: CancellationToken,
+) -> HeadlessExit {
+    run_headless_with_event_observer_exit(handle, prompt, stdout, stderr, interrupt, |_| {}).await
 }
 
 pub async fn run_headless_with_event_observer(
@@ -25,8 +52,21 @@ pub async fn run_headless_with_event_observer(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     interrupt: CancellationToken,
-    mut on_event: impl FnMut(&SessionEvent),
+    on_event: impl FnMut(&SessionEvent),
 ) -> i32 {
+    run_headless_with_event_observer_exit(handle, prompt, stdout, stderr, interrupt, on_event)
+        .await
+        .into_exit_code()
+}
+
+pub async fn run_headless_with_event_observer_exit(
+    handle: SessionHandle,
+    prompt: String,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    interrupt: CancellationToken,
+    mut on_event: impl FnMut(&SessionEvent),
+) -> HeadlessExit {
     let mut events = handle.subscribe().expect("subscribe once");
     let (reply_tx, mut reply_rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
@@ -74,17 +114,16 @@ pub async fn run_headless_with_event_observer(
             event = events.recv(), if !saw_turn_end => match event {
                 Some(event) => {
                     on_event(&event);
-                    if write_headless_event(
+                    if matches!(event, SessionEvent::TurnEnded { .. }) {
+                        saw_turn_end = true;
+                    }
+                    let _ = write_headless_event(
                         stderr,
                         &event,
                         &mut latest_todo_generation,
                         &mut images_omitted_noted,
                         &mut last_subagent_status,
-                    )
-                    .unwrap_or(false)
-                    {
-                        saw_turn_end = true;
-                    }
+                    );
                     events.finish_write();
                 }
                 None => saw_turn_end = true,
@@ -93,47 +132,46 @@ pub async fn run_headless_with_event_observer(
     }
 
     let outcome = outcome.expect("loop exits only with outcome");
-    let code = match outcome {
-        TurnOutcome::Completed { final_text } => {
-            let _ = writeln!(stdout, "{final_text}");
-            0
-        }
-        TurnOutcome::Empty => 0,
+    let pending_exit = match outcome {
+        TurnOutcome::Completed { final_text } => write_headless_stdout(stdout, stderr, &final_text),
+        TurnOutcome::Empty => HeadlessExit::Code(0),
         TurnOutcome::PermissionDenied => {
             let _ = writeln!(stderr, "permission denied");
-            1
+            HeadlessExit::Code(1)
         }
         TurnOutcome::Cancelled => {
             let _ = writeln!(stderr, "cancelled");
-            1
+            HeadlessExit::Code(1)
         }
         TurnOutcome::StationarityEnded => {
             let _ = writeln!(stderr, "stopped after repeated identical tool calls");
-            1
+            HeadlessExit::Code(1)
         }
         TurnOutcome::MaxTurnsReached { limit } => {
             let _ = writeln!(stderr, "max turns reached ({limit})");
-            1
+            HeadlessExit::Code(1)
         }
         TurnOutcome::Error { message } => {
             let _ = writeln!(stderr, "{message}");
-            1
+            HeadlessExit::Code(1)
         }
         TurnOutcome::Steered { .. } => {
             let _ = writeln!(
                 stderr,
                 "internal protocol error: steered outcome on turn end"
             );
-            1
+            HeadlessExit::Code(1)
         }
         TurnOutcome::WaitingUser { message, .. } => {
-            let _ = writeln!(stdout, "{message}");
-            let _ = writeln!(stderr, "waiting for your reply");
-            0
+            let exit = write_headless_stdout(stdout, stderr, &message);
+            if exit == HeadlessExit::Code(0) {
+                let _ = writeln!(stderr, "waiting for your reply");
+            }
+            exit
         }
         TurnOutcome::RejectedInteraction { message, .. } => {
             let _ = writeln!(stderr, "{message}");
-            1
+            HeadlessExit::Code(1)
         }
     };
 
@@ -163,24 +201,39 @@ pub async fn run_headless_with_event_observer(
         }
     }
     drop(events);
-    let mut exit_code = code;
+    let mut exit = pending_exit;
     match &tree_result {
         Ok(report) => {
             if !report.is_clean() {
                 write_tree_cleanup_diagnostics(stderr, report);
-                if exit_code == 0 {
-                    exit_code = 1;
+                if exit == HeadlessExit::Code(0) {
+                    exit = HeadlessExit::Code(1);
                 }
             }
         }
         Err(err) => {
             let _ = writeln!(stderr, "session shutdown failed: {err}");
-            if exit_code == 0 {
-                exit_code = 1;
+            if exit == HeadlessExit::Code(0) {
+                exit = HeadlessExit::Code(1);
             }
         }
     }
-    exit_code
+    exit
+}
+
+fn write_headless_stdout(
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    text: &str,
+) -> HeadlessExit {
+    if let Err(err) = writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return HeadlessExit::BrokenPipe;
+        }
+        let _ = writeln!(stderr, "failed to write stdout: {err}");
+        return HeadlessExit::Code(1);
+    }
+    HeadlessExit::Code(0)
 }
 
 fn write_subagent_status(
@@ -240,7 +293,7 @@ fn write_headless_event(
     latest_todo_generation: &mut u64,
     images_omitted_noted: &mut bool,
     last_subagent_status: &mut HashMap<String, AgentStatus>,
-) -> io::Result<bool> {
+) -> io::Result<()> {
     match event {
         SessionEvent::ToolStarted { name, summary, .. } => {
             writeln!(stderr, "{name}: {summary}")?;
@@ -270,6 +323,20 @@ fn write_headless_event(
         SessionEvent::Error { message } => {
             writeln!(stderr, "{message}")?;
         }
+        SessionEvent::Retrying {
+            attempt,
+            max_retries,
+            delay,
+            reason,
+            ..
+        } => {
+            writeln!(
+                stderr,
+                "{}",
+                reason.format_retry_line(*attempt, *max_retries, *delay)
+            )?;
+        }
+        SessionEvent::RetryAttemptStarted { .. } => {}
         SessionEvent::CommandsChanged { .. } => {}
         SessionEvent::Notice { text } => {
             writeln!(stderr, "{text}")?;
@@ -283,7 +350,7 @@ fn write_headless_event(
                 writeln!(stderr, "images omitted for this model")?;
             }
         }
-        SessionEvent::TurnEnded { .. } => return Ok(true),
+        SessionEvent::TurnEnded { .. } => {}
         SessionEvent::SubagentUpdated { snapshot } => {
             write_subagent_status(
                 stderr,
@@ -298,7 +365,7 @@ fn write_headless_event(
         // SubagentTranscript stays in this arm. Do not print the inner text or agent id.
         _ => {}
     }
-    Ok(false)
+    Ok(())
 }
 
 fn write_line(out: &mut impl Write, text: &str) -> io::Result<()> {
@@ -870,6 +937,18 @@ mod tests {
             self.inner.set_permission_ask(ask);
         }
 
+        fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+            self.inner.set_permission_preview(name, preview);
+        }
+
+        fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+            self.inner.set_permission_card(card);
+        }
+
+        fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+            self.inner.set_permission_guidance(prompt_id, active);
+        }
+
         fn permission_resolved(&mut self, allowed: bool) {
             self.inner.permission_resolved(allowed);
         }
@@ -877,6 +956,18 @@ mod tests {
         fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
             self.inner
                 .set_permission_mode(bypass, accept_edits, auto_approve);
+        }
+
+        fn bind_permission_session(
+            &mut self,
+            session_id: &str,
+            workspace: Option<&protocol::WorkspaceIdentity>,
+        ) {
+            self.inner.bind_permission_session(session_id, workspace);
+        }
+
+        fn permission_view_session_id(&self) -> Option<String> {
+            self.inner.permission_view_session_id()
         }
 
         fn set_cancelling(&mut self) {
@@ -1061,5 +1152,446 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(poll_requests.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(ticks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    struct FailingWriter {
+        buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        fail_write: Option<io::ErrorKind>,
+        fail_flush: Option<io::ErrorKind>,
+        flushed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FailingWriter {
+        fn new(fail_write: Option<io::ErrorKind>, fail_flush: Option<io::ErrorKind>) -> Self {
+            Self {
+                buf: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail_write,
+                fail_flush,
+                flushed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if let Some(kind) = self.fail_write {
+                return Err(io::Error::new(
+                    kind,
+                    format!("injected write error: {kind:?}"),
+                ));
+            }
+            self.buf.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if let Some(kind) = self.fail_flush {
+                return Err(io::Error::new(
+                    kind,
+                    format!("injected flush error: {kind:?}"),
+                ));
+            }
+            self.flushed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    async fn spawn_headless_with_path(
+        dir: &std::path::Path,
+        filename: &str,
+        scripts: Vec<sampler::ScriptedResponse>,
+    ) -> (shell::SessionHandle, std::path::PathBuf) {
+        let path = dir.join(filename);
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = sampler::scripted_handle(scripts);
+        let handle = shell::AgentHost::new_session_with_handles(
+            dir.to_path_buf(),
+            sampler,
+            chat,
+            std::sync::Arc::new(crate::HeadlessPermission::new(true)),
+            test_wiring().with_subagents(false),
+        );
+        (handle, path)
+    }
+
+    fn waiting_user_script(question: &str) -> sampler::ScriptedResponse {
+        let args = serde_json::json!({ "question": question }).to_string();
+        scripted_call("c-ask", "ask_user", &args)
+    }
+
+    #[tokio::test]
+    async fn headless_stdout_write_and_flush_errors_control_exit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1a. Completed & WaitingUser with BrokenPipe on write or flush return HeadlessExit::BrokenPipe
+        //     ONLY AFTER handle.retire() and event drain have completed.
+        for (label, is_waiting, fail_write, fail_flush) in [
+            (
+                "completed-write",
+                false,
+                Some(io::ErrorKind::BrokenPipe),
+                None,
+            ),
+            (
+                "completed-flush",
+                false,
+                None,
+                Some(io::ErrorKind::BrokenPipe),
+            ),
+            ("waiting-write", true, Some(io::ErrorKind::BrokenPipe), None),
+            ("waiting-flush", true, None, Some(io::ErrorKind::BrokenPipe)),
+        ] {
+            let scripts = if is_waiting {
+                vec![waiting_user_script("proceed?")]
+            } else {
+                vec![scripted_text("final reply")]
+            };
+            let (handle, path) =
+                spawn_headless_with_path(dir.path(), &format!("{label}.jsonl"), scripts).await;
+            let hold_started = Arc::new(Notify::new());
+            let hold_release = Arc::new(Notify::new());
+            handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+                started: hold_started.clone(),
+                release: hold_release.clone(),
+                fail_with: None,
+            }));
+
+            let mut stdout = FailingWriter::new(fail_write, fail_flush);
+            let mut stderr = FailingWriter::new(None, None);
+            let stderr_buf = stderr.buf.clone();
+            let saw_turn_ended = Arc::new(AtomicBool::new(false));
+            let saw_turn_ended_flag = saw_turn_ended.clone();
+
+            let task = tokio::spawn(async move {
+                run_headless_with_event_observer_exit(
+                    handle,
+                    "go".into(),
+                    &mut stdout,
+                    &mut stderr,
+                    CancellationToken::new(),
+                    move |ev| {
+                        if matches!(ev, SessionEvent::TurnEnded { .. }) {
+                            saw_turn_ended_flag.store(true, Ordering::SeqCst);
+                        }
+                    },
+                )
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(3), hold_started.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{label}: retire() must start after stdout error"));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !task.is_finished(),
+                "{label}: run_headless_with_event_observer_exit must wait for handle.retire()"
+            );
+            assert!(
+                matches!(
+                    chat::SessionWriteLease::acquire(&path),
+                    Err(chat::ChatError::WriterActive)
+                ),
+                "{label}: session write lease must remain active until retire() finishes"
+            );
+
+            hold_release.notify_one();
+            let exit = tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .expect("headless exit after retire release")
+                .expect("headless task join");
+            assert_eq!(exit, HeadlessExit::BrokenPipe, "{label}");
+            assert!(saw_turn_ended.load(Ordering::SeqCst), "{label}");
+            assert!(
+                chat::SessionWriteLease::acquire(&path).is_ok(),
+                "{label}: session write lease must be released after retire()"
+            );
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let expected_saved = if is_waiting {
+                "proceed?"
+            } else {
+                "final reply"
+            };
+            assert!(
+                saved.contains(expected_saved),
+                "{label}: session JSONL must contain committed text, got: {saved}"
+            );
+            let stderr_text = String::from_utf8_lossy(&stderr_buf.lock().unwrap()).into_owned();
+            assert!(
+                !stderr_text.contains("waiting for your reply"),
+                "{label}: broken stdout must not print waiting reply prompt, got: {stderr_text}"
+            );
+        }
+
+        // 1b. BrokenPipe with unclean retire() still writes cleanup diagnostics and returns BrokenPipe.
+        {
+            let (handle, path) = spawn_headless_with_path(
+                dir.path(),
+                "broken-unclean.jsonl",
+                vec![scripted_text("ok")],
+            )
+            .await;
+            let hold_release = Arc::new(Notify::new());
+            hold_release.notify_one();
+            handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+                started: Arc::new(Notify::new()),
+                release: hold_release,
+                fail_with: Some("injected broken-pipe cleanup failure".into()),
+            }));
+            let mut stdout = FailingWriter::new(Some(io::ErrorKind::BrokenPipe), None);
+            let mut stderr = FailingWriter::new(None, None);
+            let exit = run_headless_exit(
+                handle,
+                "go".into(),
+                &mut stdout,
+                &mut stderr,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(exit, HeadlessExit::BrokenPipe);
+            assert!(
+                stderr
+                    .text()
+                    .contains("injected broken-pipe cleanup failure"),
+                "stderr must still record cleanup diagnostics: {}",
+                stderr.text()
+            );
+            let _ = path;
+        }
+
+        // 2. Completed & WaitingUser with ErrorKind::Other on write or flush -> returns Code(1)
+        //    and writes diagnostic to stderr.
+        for (label, is_waiting, fail_write, fail_flush) in [
+            (
+                "completed-other-write",
+                false,
+                Some(io::ErrorKind::Other),
+                None,
+            ),
+            (
+                "completed-other-flush",
+                false,
+                None,
+                Some(io::ErrorKind::Other),
+            ),
+            (
+                "waiting-other-write",
+                true,
+                Some(io::ErrorKind::Other),
+                None,
+            ),
+            (
+                "waiting-other-flush",
+                true,
+                None,
+                Some(io::ErrorKind::Other),
+            ),
+        ] {
+            let scripts = if is_waiting {
+                vec![waiting_user_script("confirm?")]
+            } else {
+                vec![scripted_text("hello")]
+            };
+            let (handle, _) =
+                spawn_headless_with_path(dir.path(), &format!("{label}.jsonl"), scripts).await;
+            let mut stdout = FailingWriter::new(fail_write, fail_flush);
+            let mut stderr = FailingWriter::new(None, None);
+            let exit = run_headless_exit(
+                handle,
+                "go".into(),
+                &mut stdout,
+                &mut stderr,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(exit, HeadlessExit::Code(1), "{label}");
+            let err = stderr.text();
+            assert!(
+                !err.trim().is_empty(),
+                "{label}: expected diagnostic on stderr"
+            );
+        }
+
+        // 2b. Verify flush() is invoked on success for Completed and WaitingUser.
+        for (label, is_waiting, expected_out) in [
+            ("completed-ok", false, "success text\n"),
+            ("waiting-ok", true, "need input?\n"),
+        ] {
+            let scripts = if is_waiting {
+                vec![waiting_user_script("need input?")]
+            } else {
+                vec![scripted_text("success text")]
+            };
+            let (handle, _) =
+                spawn_headless_with_path(dir.path(), &format!("{label}.jsonl"), scripts).await;
+            let mut stdout = FailingWriter::new(None, None);
+            let mut stderr = FailingWriter::new(None, None);
+            let exit = run_headless_exit(
+                handle,
+                "go".into(),
+                &mut stdout,
+                &mut stderr,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(exit, HeadlessExit::Code(0), "{label}");
+            assert_eq!(stdout.text(), expected_out, "{label}");
+            assert!(
+                stdout.flushed.load(Ordering::SeqCst),
+                "{label}: stdout.flush() must be called"
+            );
+        }
+
+        // 3. Failing stderr writer during streaming events still consumes TurnEnded and finishes retire().
+        {
+            let bash_args = serde_json::json!({
+                "command": "printf 'stream-line\\n'",
+            })
+            .to_string();
+            let (handle, path) = spawn_headless_with_path(
+                dir.path(),
+                "failing-stderr.jsonl",
+                vec![
+                    scripted_call("c-bash", "bash", &bash_args),
+                    scripted_text("stream done"),
+                ],
+            )
+            .await;
+            let mut stdout = FailingWriter::new(None, None);
+            let mut stderr = FailingWriter::new(Some(io::ErrorKind::BrokenPipe), None);
+            let mut saw_turn_ended = false;
+            let exit = tokio::time::timeout(
+                Duration::from_secs(5),
+                run_headless_with_event_observer_exit(
+                    handle,
+                    "go".into(),
+                    &mut stdout,
+                    &mut stderr,
+                    CancellationToken::new(),
+                    |ev| {
+                        if matches!(ev, SessionEvent::TurnEnded { .. }) {
+                            saw_turn_ended = true;
+                        }
+                    },
+                ),
+            )
+            .await
+            .expect("headless must not hang when stderr fails");
+            assert_eq!(exit, HeadlessExit::Code(0));
+            assert!(saw_turn_ended, "TurnEnded must still be consumed");
+            assert_eq!(stdout.text(), "stream done\n");
+            assert!(
+                chat::SessionWriteLease::acquire(&path).is_ok(),
+                "retire() must release session write lease even when stderr fails"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_writes_one_safe_stderr_line_per_scheduled_retry() {
+        let mut out = Vec::new();
+        let mut generation = 0;
+        let mut noted = false;
+        let mut subagent_status = HashMap::new();
+
+        write_headless_event(
+            &mut out,
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 1,
+                max_retries: 2,
+                delay: std::time::Duration::from_secs(4),
+                reason: sampler::RetryReasonKind::RateLimited,
+            },
+            &mut generation,
+            &mut noted,
+            &mut subagent_status,
+        )
+        .unwrap();
+        write_headless_event(
+            &mut out,
+            &SessionEvent::RetryAttemptStarted {
+                request_id: "req-1".into(),
+                attempt: 1,
+            },
+            &mut generation,
+            &mut noted,
+            &mut subagent_status,
+        )
+        .unwrap();
+        write_headless_event(
+            &mut out,
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 2,
+                max_retries: 2,
+                delay: std::time::Duration::from_millis(1500),
+                reason: sampler::RetryReasonKind::ServerError,
+            },
+            &mut generation,
+            &mut noted,
+            &mut subagent_status,
+        )
+        .unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "Rate limited · retry 1/2 in 4s\nServer error · retry 2/2 in 2s\n"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, _) = spawn_headless_with_path(
+            dir.path(),
+            "headless-retry.jsonl",
+            vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Retrying {
+                    request_id: String::new(),
+                    attempt: 1,
+                    max_retries: 2,
+                    delay: std::time::Duration::from_secs(4),
+                    reason: sampler::RetryReasonKind::RateLimited,
+                },
+                sampler::SamplingEvent::RetryAttemptStarted {
+                    request_id: String::new(),
+                    attempt: 1,
+                },
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "ok",
+                        Vec::<protocol::ToolCall>::new(),
+                    ),
+                },
+            ])],
+        )
+        .await;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = run_headless_exit(
+            handle,
+            "go".into(),
+            &mut stdout,
+            &mut stderr,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(exit, HeadlessExit::Code(0));
+        assert_eq!(String::from_utf8(stdout).unwrap(), "ok\n");
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "Rate limited · retry 1/2 in 4s\n"
+        );
     }
 }

@@ -392,7 +392,7 @@ impl V1Events {
             SessionEvent::Error { message } => {
                 notice(v1::NoticeSeverity::Error, "Error", Some(message))
             }
-            SessionEvent::Retrying { attempt } => notice(
+            SessionEvent::Retrying { attempt, .. } => notice(
                 v1::NoticeSeverity::Info,
                 "Retrying",
                 Some(&format!("attempt {attempt}")),
@@ -514,6 +514,7 @@ impl V1Events {
             | SessionEvent::HistoryPosition { .. }
             | SessionEvent::ToolCallReconciled { .. }
             | SessionEvent::StreamStarted
+            | SessionEvent::RetryAttemptStarted { .. }
             | SessionEvent::ToolCallWriting { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
@@ -533,7 +534,8 @@ impl V1Events {
             | SessionEvent::TaskCompleted { .. }
             | SessionEvent::BackgroundWakeStarted { .. }
             | SessionEvent::ForegroundBashSpawned { .. }
-            | SessionEvent::ForegroundBashCleared { .. } => Vec::new(),
+            | SessionEvent::ForegroundBashCleared { .. }
+            | SessionEvent::EffectivePermissionModeChanged { .. } => Vec::new(),
         };
         Ok((updates, refs))
     }

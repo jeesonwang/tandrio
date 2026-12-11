@@ -466,7 +466,7 @@ fn permission_hint_hides_allow_when_the_command_cannot_be_reviewed() {
     let mut v = TuiView::headless_for_test(19, 24);
     v.set_permission_ask(Some(("bash", "echo secret")));
     assert_no_actions(&v, &["allow"]);
-    assert!(action_text(&v, 80).contains("n/Esc cancel"));
+    assert!(action_text(&v, 80).contains("n/Esc deny"));
     assert!(v.handle_crossterm(key('y')).is_none());
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Esc)),

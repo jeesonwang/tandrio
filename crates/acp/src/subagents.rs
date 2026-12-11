@@ -2747,6 +2747,7 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
         | SessionEvent::HistoryPosition { .. }
         | SessionEvent::StreamStarted
         | SessionEvent::Retrying { .. }
+        | SessionEvent::RetryAttemptStarted { .. }
         | SessionEvent::Usage { .. }
         | SessionEvent::ModelWindows { .. }
         | SessionEvent::OperationStarted { .. }
@@ -2758,7 +2759,8 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
         | SessionEvent::TaskStarted { .. }
         | SessionEvent::TaskCompleted { .. }
         | SessionEvent::ForegroundBashSpawned { .. }
-        | SessionEvent::ForegroundBashCleared { .. } => 0,
+        | SessionEvent::ForegroundBashCleared { .. }
+        | SessionEvent::EffectivePermissionModeChanged { .. } => 0,
     };
     dynamic.saturating_add(event_shape_bound::<B>(event, limit))
 }

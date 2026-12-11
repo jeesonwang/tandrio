@@ -212,6 +212,27 @@ impl TuiView {
         correlation: &shell::AgentEventCorrelation,
         event: &SessionEvent,
     ) {
+        if let SessionEvent::EffectivePermissionModeChanged {
+            executor_session_id,
+            workspace,
+            effective_mode,
+            ..
+        } = event
+        {
+            let root_matches = self.permission_root_session_id.is_empty()
+                || correlation.root_session_id == self.permission_root_session_id;
+            let session_matches =
+                correlation.session_id.is_empty() || correlation.session_id == *executor_session_id;
+            if root_matches && session_matches {
+                self.note_effective_permission_mode(
+                    executor_session_id,
+                    workspace,
+                    *effective_mode,
+                    true,
+                );
+            }
+            return;
+        }
         if matches!(event, SessionEvent::TurnEnded { .. }) {
             let turn_id = correlation.turn_id.as_deref();
             self.clear_subagent_cancelling_for_turn(&correlation.session_id, turn_id);
@@ -366,8 +387,8 @@ impl TuiView {
     pub(super) fn sync_subagent_scope(&mut self) {
         self.input
             .set_subagent_scope(!self.subagent_view_stack.is_empty());
-        self.mention_list = None;
-        self.mention_truncation_toasted = false;
+        self.reset_mention_query_state();
+        self.sync_active_permission_mode();
     }
 
     pub(super) fn sync_open_child_settings(&mut self) {
@@ -1630,6 +1651,7 @@ impl TuiView {
                 }
             }
         }
+        self.sync_active_permission_mode();
         self.dirty = true;
     }
 

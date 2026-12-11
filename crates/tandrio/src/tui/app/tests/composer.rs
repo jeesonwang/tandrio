@@ -861,11 +861,11 @@ fn mention_no_files_shows_dim_row() {
     type_chars(&mut v, "@");
     let _ = v.draw();
     assert!(
-        buffer_has(&v, "no files"),
-        "empty workspace must show a no files row\n{}",
+        buffer_has(&v, "No matching files"),
+        "empty workspace must show a No matching files row\n{}",
         v.test_backend()
     );
-    let y = find_row(&v, "no files").expect("no files row");
+    let y = find_row(&v, "No matching files").expect("No matching files row");
     let buf = v.test_backend().buffer();
     let mut saw_dim = false;
     for x in 0..buf.area().width {
@@ -875,7 +875,11 @@ fn mention_no_files_shows_dim_row() {
             break;
         }
     }
-    assert!(saw_dim, "no files row must be DIM\n{}", v.test_backend());
+    assert!(
+        saw_dim,
+        "No matching files row must be DIM\n{}",
+        v.test_backend()
+    );
 }
 
 #[test]
@@ -1197,31 +1201,38 @@ fn mention_enter_inserts_at_rel_path() {
 
 #[test]
 fn mention_truncation_toasts_once_per_open() {
+    use crate::tui::file_mentions::MAX_MENTION_CANDIDATES;
+
     let mut v = TuiView::headless_for_test(80, 24);
-    v.stub_mention_listing(vec!["src/main.rs".into()], true);
+    let files: Vec<String> = (0..30).map(|i| format!("src/file_{i:02}.rs")).collect();
+    v.stub_mention_listing(files, true);
     type_chars(&mut v, "@");
     let _ = v.draw();
     assert!(
-        buffer_has(&v, "file list truncated"),
-        "truncated listing must toast once per open\n{}",
+        !buffer_has(&v, "file list truncated"),
+        "async bounded completion must not emit truncation toast\n{}",
         v.test_backend()
     );
+    assert!(v.toast.is_none());
+    assert_eq!(v.mention_hits.len(), MAX_MENTION_CANDIDATES);
     type_chars(&mut v, "src");
     let _ = v.draw();
-    let toast_rows = (0..v.test_backend().buffer().area().height)
-        .filter(|&y| buffer_row(&v, y).contains("file list truncated"))
-        .count();
-    assert_eq!(toast_rows, 1, "must not re-toast on each keystroke");
+    assert!(
+        !buffer_has(&v, "file list truncated"),
+        "filtering must not emit truncation toast\n{}",
+        v.test_backend()
+    );
+    assert_eq!(v.mention_hits.len(), MAX_MENTION_CANDIDATES);
     v.handle_crossterm(key_code(KeyCode::Esc));
     v.clear_input();
-    v.toast = None;
     type_chars(&mut v, "@");
     let _ = v.draw();
     assert!(
-        buffer_has(&v, "file list truncated"),
-        "reopening must toast truncation again\n{}",
+        !buffer_has(&v, "file list truncated"),
+        "reopening must not emit truncation toast\n{}",
         v.test_backend()
     );
+    assert_eq!(v.mention_hits.len(), MAX_MENTION_CANDIDATES);
 }
 
 #[test]
@@ -1344,8 +1355,8 @@ fn mention_enter_with_no_matches_submits() {
     let _ = v.draw();
     assert!(v.input.mention_open());
     assert!(
-        buffer_has(&v, "no files"),
-        "unmatched filter must show no files\n{}",
+        buffer_has(&v, "No matching files"),
+        "unmatched filter must show No matching files\n{}",
         v.test_backend()
     );
     assert!(matches!(
@@ -3343,4 +3354,716 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     v.reset_for_session();
     assert!(v.active_spawned_foreground_bashes.is_empty());
     assert!(!v.can_ctrl_b_background());
+}
+
+#[test]
+fn reset_for_session_clears_active_retry_countdown_and_request_tracking() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.begin_turn();
+    v.apply_event(&SessionEvent::Retrying {
+        request_id: "req-1".into(),
+        attempt: 2,
+        max_retries: 3,
+        delay: Duration::from_secs(4),
+        reason: sampler::RetryReasonKind::RateLimited,
+    });
+    v.apply_event(&SessionEvent::Retrying {
+        request_id: "req-2".into(),
+        attempt: 2,
+        max_retries: 3,
+        delay: Duration::from_secs(4),
+        reason: sampler::RetryReasonKind::RateLimited,
+    });
+    let active_line: String = v
+        .turn_status
+        .line(Instant::now(), 80, None)
+        .expect("active retry status line")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(
+        active_line.contains("Rate limited · retry 2/3 in "),
+        "expected active retry countdown before session switch: {active_line:?}"
+    );
+
+    v.reset_for_session();
+    assert!(
+        v.turn_status.line(Instant::now(), 80, None).is_none(),
+        "reset_for_session must clear active TurnStatus retry countdown"
+    );
+
+    // Previously retired request_id ("req-1") must no longer be ignored after session switch.
+    v.apply_event(&SessionEvent::Retrying {
+        request_id: "req-1".into(),
+        attempt: 1,
+        max_retries: 2,
+        delay: Duration::from_secs(3),
+        reason: sampler::RetryReasonKind::ServerError,
+    });
+    let after_req1: String = v
+        .turn_status
+        .line(Instant::now(), 80, None)
+        .expect("req-1 should be accepted after reset_for_session")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(
+        after_req1.contains("Server error · retry 1/2 in "),
+        "retired_retry_requests must be cleared on reset_for_session: {after_req1:?}"
+    );
+
+    // Previously active request_id ("req-2") at a lower attempt must also be accepted after reset_for_session.
+    v.reset_for_session();
+    assert!(v.turn_status.line(Instant::now(), 80, None).is_none());
+    v.apply_event(&SessionEvent::Retrying {
+        request_id: "req-2".into(),
+        attempt: 1,
+        max_retries: 2,
+        delay: Duration::from_secs(2),
+        reason: sampler::RetryReasonKind::NetworkError,
+    });
+    let after_req2: String = v
+        .turn_status
+        .line(Instant::now(), 80, None)
+        .expect("req-2 attempt 1 should be accepted after reset_for_session")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(
+        after_req2.contains("Network error · retry 1/2 in "),
+        "latest_retry_request must be cleared on reset_for_session: {after_req2:?}"
+    );
+}
+
+#[derive(Clone)]
+struct TestMentionClock {
+    now: Arc<std::sync::Mutex<Instant>>,
+}
+
+impl TestMentionClock {
+    fn new(start: Instant) -> Self {
+        Self {
+            now: Arc::new(std::sync::Mutex::new(start)),
+        }
+    }
+
+    fn now_fn(&self) -> Arc<dyn Fn() -> Instant + Send + Sync> {
+        let now = Arc::clone(&self.now);
+        Arc::new(move || *now.lock().unwrap())
+    }
+
+    fn advance(&self, delta: Duration) {
+        *self.now.lock().unwrap() += delta;
+    }
+}
+
+struct TestSubagentCwdReader {
+    cwds: std::collections::BTreeMap<String, PathBuf>,
+}
+
+#[async_trait::async_trait]
+impl tools::AgentControl for TestSubagentCwdReader {
+    async fn spawn_agent(
+        &self,
+        _: &str,
+        _: String,
+        _: Option<&str>,
+        _: Option<tools::ForkTurns>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSpawnResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn send_agent_message(
+        &self,
+        _: &str,
+        _: String,
+        _: tools::AgentMessageMode,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSendResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn interrupt_agent(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentInterruptResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn list_agents(
+        &self,
+        _: Option<&str>,
+    ) -> Result<tools::AgentListResult, tools::SubagentError> {
+        Ok(tools::AgentListResult { agents: Vec::new() })
+    }
+    async fn wait_agent(
+        &self,
+        _: u64,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentWaitResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn terminate_agent(
+        &self,
+        _: &str,
+    ) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
+        Ok(tools::TreeCleanupReport::default())
+    }
+    async fn shutdown_descendants(&self) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
+        Ok(tools::TreeCleanupReport::default())
+    }
+    async fn snapshots(&self) -> Result<Vec<tools::AgentSnapshot>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    fn has_open_agents(&self) -> bool {
+        false
+    }
+    fn read_transcript(&self, _: &str) -> Result<Vec<ConversationItem>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    fn agent_cwd(&self, target_path: &str) -> Option<PathBuf> {
+        self.cwds.get(target_path).cloned()
+    }
+    async fn list_tree_tasks(
+        &self,
+    ) -> Result<Vec<tools::TaskRecordSnapshot>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    async fn read_tree_task_log_page(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Result<tools::TaskLogPage, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn kill_tree_task(
+        &self,
+        _: Option<&str>,
+        _: &str,
+    ) -> Result<tools::KillOutcome, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+}
+
+#[test]
+fn searching_enter_keeps_draft_and_esc_then_enter_submits() {
+    use crate::tui::file_mentions::{MentionWorkerHooks, DEEP_SEARCH_TIMEOUT};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestMentionClock::new(Instant::now());
+    let (deep_gate_tx, deep_gate_rx) = mpsc::channel::<()>();
+    let deep_gate_rx = Mutex::new(deep_gate_rx);
+    let (shallow_started_tx, shallow_started_rx) = mpsc::channel::<()>();
+    let (shallow_gate_tx, shallow_gate_rx) = mpsc::channel::<()>();
+    let shallow_gate_rx = Mutex::new(shallow_gate_rx);
+    let walk_count = Arc::new(AtomicUsize::new(0));
+    let walk_count_hook = Arc::clone(&walk_count);
+
+    let hooks = MentionWorkerHooks {
+        enumerate_deep: Arc::new(move |_, _, _| {
+            let idx = walk_count_hook.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                let _ = deep_gate_rx.lock().unwrap().recv();
+            } else {
+                // Keep walk 2 open until test finishes.
+                let _ = deep_gate_rx.lock().unwrap().recv();
+            }
+            true
+        }),
+        enumerate_shallow: Arc::new(move |_, _, _| {
+            let _ = shallow_started_tx.send(());
+            let _ = shallow_gate_rx.lock().unwrap().recv();
+            Some(Vec::new())
+        }),
+        git_dirty: Arc::new(|_| HashSet::new()),
+        now: clock.now_fn(),
+    };
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(None, dir.path());
+    v.install_mention_worker_hooks(hooks);
+
+    // 1. While searching with 0 candidates, Enter keeps draft and returns None.
+    type_chars(&mut v, "@foo");
+    v.draw().unwrap();
+    assert!(v.mention_card_open());
+    assert!(v.mention_searching);
+    assert!(v.mention_hits.is_empty());
+    assert!(
+        buffer_has(&v, "Searching…"),
+        "expected Searching… while waiting:\n{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "no files"));
+    assert!(!buffer_has(&v, "Enter submit"));
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert_eq!(v.input.buffer(), "@foo");
+
+    // 2. Typing and moving cursor while waiting keep working smoothly.
+    type_chars(&mut v, "o");
+    assert_eq!(v.input.buffer(), "@fooo");
+    v.handle_crossterm(key_code(KeyCode::Left));
+    assert_eq!(v.input.cursor(), "@foo".len());
+    v.handle_crossterm(key_code(KeyCode::Right));
+    assert_eq!(v.input.cursor(), "@fooo".len());
+
+    // 3. Pressing Esc dismisses popup; pressing Enter afterwards submits normally.
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert!(!v.mention_card_open());
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(ref line)) if line == "@fooo"
+    ));
+
+    // 4. Deep timeout while shallow fallback is still pending stays in Searching…
+    //    and blocks Enter; once shallow finishes with 0 hits, shows "No matching files"
+    //    and Enter submits normally.
+    let _ = deep_gate_tx.send(());
+    v.clear_input();
+    type_chars(&mut v, "@bar");
+    v.draw().unwrap();
+    clock.advance(DEEP_SEARCH_TIMEOUT);
+    shallow_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("shallow fallback should start after deep deadline");
+    v.poll_mention_updates();
+    v.draw().unwrap();
+    assert!(v.mention_searching);
+    assert!(v.mention_hits.is_empty());
+    assert!(
+        buffer_has(&v, "Searching…"),
+        "pending shallow fallback must keep showing Searching…:\n{}",
+        v.test_backend()
+    );
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert_eq!(v.input.buffer(), "@bar");
+
+    shallow_gate_tx.send(()).unwrap();
+    v.drain_mention_updates_for_test(Duration::from_secs(2));
+    v.draw().unwrap();
+    assert!(!v.mention_searching);
+    assert!(v.mention_hits.is_empty());
+    assert!(
+        buffer_has(&v, "No matching files"),
+        "both layers empty must show No matching files:\n{}",
+        v.test_backend()
+    );
+    assert!(buffer_has(&v, "Enter submit"));
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(ref line)) if line == "@bar"
+    ));
+    let _ = deep_gate_tx.send(());
+}
+
+#[test]
+fn background_replace_preserves_selected_path_even_outside_top_25() {
+    use crate::tui::file_mentions::{MentionWorkerHooks, MAX_MENTION_CANDIDATES};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let walk_idx = Arc::new(AtomicUsize::new(0));
+    let walk_idx_hook = Arc::clone(&walk_idx);
+    let (walk2_started_tx, walk2_started_rx) = mpsc::channel::<()>();
+    let (walk2_gate_tx, walk2_gate_rx) = mpsc::channel::<()>();
+    let walk2_gate_rx = Mutex::new(walk2_gate_rx);
+    let (walk3_started_tx, walk3_started_rx) = mpsc::channel::<()>();
+    let (walk3_gate_tx, walk3_gate_rx) = mpsc::channel::<()>();
+    let walk3_gate_rx = Mutex::new(walk3_gate_rx);
+
+    let hooks = MentionWorkerHooks {
+        enumerate_deep: Arc::new(move |_, _, sink| {
+            match walk_idx_hook.fetch_add(1, Ordering::SeqCst) {
+                0 => sink("target.rs".to_string()) && sink("z_t_long_g_fallback.rs".to_string()),
+                1 => {
+                    let _ = walk2_started_tx.send(());
+                    let _ = walk2_gate_rx.lock().unwrap().recv();
+                    for i in 0..30 {
+                        if !sink(format!("tg_{i:02}.rs")) {
+                            return false;
+                        }
+                    }
+                    sink("target.rs".to_string())
+                }
+                2 => sink("target.rs".to_string()) && sink("z_t_long_g_fallback.rs".to_string()),
+                _ => {
+                    let _ = walk3_started_tx.send(());
+                    let _ = walk3_gate_rx.lock().unwrap().recv();
+                    for i in 0..30 {
+                        if !sink(format!("tg_{i:02}.rs")) {
+                            return false;
+                        }
+                    }
+                    sink("target.rs".to_string()) && sink("z_t_long_g_fallback.rs".to_string())
+                }
+            }
+        }),
+        enumerate_shallow: Arc::new(|_, _, _| Some(Vec::new())),
+        git_dirty: Arc::new(|_| HashSet::new()),
+        now: Arc::new(Instant::now),
+    };
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(None, dir.path());
+    v.install_mention_worker_hooks(hooks);
+
+    // Seed cache with `target.rs` (index 0) and `z_tg_fallback.rs` (index 1).
+    type_chars(&mut v, "@tg");
+    v.drain_mention_updates_for_test(Duration::from_secs(2));
+    assert_eq!(v.mention_hits[0].path, "target.rs");
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.clear_input();
+
+    // 1. Reopen `@tg`: cached preview shows `target.rs` selected while background walk is gated.
+    type_chars(&mut v, "@tg");
+    walk2_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("walk 2 must start");
+    v.draw().unwrap();
+    assert_eq!(v.mention_hits[0].path, "target.rs");
+    assert_eq!(v.input.mention_index(v.mention_hits.len()), 0);
+    assert_eq!(v.mention_selected_path.as_deref(), Some("target.rs"));
+
+    // 2-3. Background arrives with 30 higher-scoring `tg_00..tg_29.rs` + `target.rs` (rank 31).
+    // List is capped at 25, still includes and selects `target.rs`, and Enter completes `target.rs`.
+    walk2_gate_tx.send(()).unwrap();
+    v.drain_mention_updates_for_test(Duration::from_secs(2));
+    v.draw().unwrap();
+    assert_eq!(v.mention_hits.len(), MAX_MENTION_CANDIDATES);
+    assert!(
+        v.mention_hits.iter().any(|h| h.path == "target.rs"),
+        "retained path must remain in top 25: {:?}",
+        v.mention_hits
+    );
+    let sel_idx = v.input.mention_index(v.mention_hits.len());
+    assert_eq!(v.mention_hits[sel_idx].path, "target.rs");
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert_eq!(v.input.buffer(), "@\"target.rs\" ");
+
+    // 4. Moving selection with Down releases pinned `target.rs`; editing out of match clears selection.
+    v.clear_input();
+    type_chars(&mut v, "@tg");
+    v.drain_mention_updates_for_test(Duration::from_secs(2));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.clear_input();
+
+    type_chars(&mut v, "@tg");
+    walk3_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("walk 3 must start");
+    v.draw().unwrap();
+    assert_eq!(v.mention_hits[0].path, "target.rs");
+    assert_eq!(v.mention_hits[1].path, "z_t_long_g_fallback.rs");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(
+        v.mention_selected_path.as_deref(),
+        Some("z_t_long_g_fallback.rs")
+    );
+    walk3_gate_tx.send(()).unwrap();
+    v.drain_mention_updates_for_test(Duration::from_secs(2));
+    assert_eq!(v.mention_hits.len(), MAX_MENTION_CANDIDATES);
+    assert!(
+        !v.mention_hits.iter().any(|h| h.path == "target.rs"),
+        "unpinned target.rs at rank 31 should drop out once selection moved: {:?}",
+        v.mention_hits
+    );
+    let new_sel = v.input.mention_index(v.mention_hits.len());
+    assert_eq!(v.mention_hits[new_sel].path, "z_t_long_g_fallback.rs");
+
+    type_chars(&mut v, "_nomatch");
+    v.drain_mention_updates_for_test(Duration::from_secs(2));
+    assert!(v.mention_hits.is_empty());
+    assert!(v.mention_selected_path.is_none());
+}
+
+#[test]
+fn stale_results_from_switched_workspace_or_composer_are_dropped() {
+    use crate::tui::file_mentions::MentionWorkerHooks;
+    use std::sync::{mpsc, Mutex};
+
+    let ws1 = tempfile::tempdir().unwrap();
+    let ws2 = tempfile::tempdir().unwrap();
+    let child_ws = tempfile::tempdir().unwrap();
+
+    let (ws1_started_tx, ws1_started_rx) = mpsc::channel::<()>();
+    let (ws1_gate_tx, ws1_gate_rx) = mpsc::channel::<()>();
+    let ws1_gate_rx = Mutex::new(ws1_gate_rx);
+    let (child_started_tx, child_started_rx) = mpsc::channel::<()>();
+    let (child_gate_tx, child_gate_rx) = mpsc::channel::<()>();
+    let child_gate_rx = Mutex::new(child_gate_rx);
+
+    let ws1_root = ws1.path().to_path_buf();
+    let ws2_root = ws2.path().to_path_buf();
+    let child_root = child_ws.path().to_path_buf();
+    let ws1_hook_root = ws1_root.clone();
+    let ws2_hook_root = ws2_root.clone();
+    let child_hook_root = child_root.clone();
+
+    let hooks = MentionWorkerHooks {
+        enumerate_deep: Arc::new(move |root, _, sink| {
+            if root == ws1_hook_root {
+                let _ = ws1_started_tx.send(());
+                let _ = ws1_gate_rx.lock().unwrap().recv();
+                sink("ws1_only.rs".to_string())
+            } else if root == ws2_hook_root {
+                sink("ws2_only.rs".to_string())
+            } else if root == child_hook_root {
+                let _ = child_started_tx.send(());
+                let _ = child_gate_rx.lock().unwrap().recv();
+                sink("child_only.rs".to_string())
+            } else {
+                true
+            }
+        }),
+        enumerate_shallow: Arc::new(|_, _, _| Some(Vec::new())),
+        git_dirty: Arc::new(|_| HashSet::new()),
+        now: Arc::new(Instant::now),
+    };
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(None, &ws1_root);
+    v.install_mention_worker_hooks(hooks);
+
+    // Part A: Switching workspace via set_header immediately clears old state & drops late results.
+    type_chars(&mut v, "@only");
+    ws1_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ws1 walk must start");
+    assert!(v.mention_searching);
+
+    v.set_header(None, &ws2_root);
+    assert!(v.mention_hits.is_empty());
+    assert!(!v.mention_searching);
+    assert!(v.mention_selected_path.is_none());
+
+    // Release delayed ws1 walk before and after drawing ws2.
+    ws1_gate_tx.send(()).unwrap();
+    v.poll_mention_updates();
+    assert!(!v.mention_hits.iter().any(|h| h.path == "ws1_only.rs"));
+
+    v.draw().unwrap();
+    v.drain_mention_updates_for_test(Duration::from_secs(2));
+    assert_eq!(
+        v.mention_hits
+            .iter()
+            .map(|h| h.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ws2_only.rs"]
+    );
+
+    // Part B: Switching between root and subagent composer invalidates & isolates updates.
+    let mut cwds = std::collections::BTreeMap::new();
+    cwds.insert("/root/a".to_string(), child_root);
+    v.bind_subagent_reader(Some(Arc::new(TestSubagentCwdReader { cwds })));
+    let snap = tools::AgentSnapshot {
+        root_session_id: "root".into(),
+        session_id: "sid-a".into(),
+        parent_session_id: "root".into(),
+        canonical_path: "/root/a".into(),
+        task_name: "a".into(),
+        role_name: "default".into(),
+        status: tools::AgentStatus::Completed,
+        resident: true,
+        resumable: true,
+        last_turn_id: Some("turn-1".into()),
+        active_turn_id: None,
+        message: None,
+        result_truncated: false,
+        session_path: None,
+        reload_failure: None,
+        task_line: None,
+        activity_name: None,
+        activity_summary: None,
+        segment_started_at: None,
+    };
+    v.set_subagents(&[snap]);
+
+    v.subagent_open_request = Some("/root/a".into());
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+    type_chars(&mut v, "@only");
+    child_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("child walk must start");
+    assert!(v.mention_searching);
+
+    // Close subagent back to root while child walk is still in flight; then release child walk.
+    v.close_subagent_view();
+    assert!(v.mention_hits.is_empty());
+    assert!(!v.mention_searching);
+    child_gate_tx.send(()).unwrap();
+    v.poll_mention_updates();
+    assert!(!v.mention_hits.iter().any(|h| h.path == "child_only.rs"));
+
+    // Reopen `@only` in root composer -> gets only root's ws2_only.rs, never child_only.rs.
+    v.clear_input();
+    type_chars(&mut v, "@only");
+    v.draw().unwrap();
+    v.drain_mention_updates_for_test(Duration::from_secs(2));
+    assert_eq!(
+        v.mention_hits
+            .iter()
+            .map(|h| h.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ws2_only.rs"]
+    );
+}
+
+#[test]
+fn reopen_popup_scans_new_renamed_deleted_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("initial.rs"), "pub fn init() {}\n").unwrap();
+    std::fs::write(dir.path().join("old_name.rs"), "pub fn old() {}\n").unwrap();
+    std::fs::write(dir.path().join("to_delete.rs"), "pub fn del() {}\n").unwrap();
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(None, dir.path());
+    v.set_mention_auto_drain_for_test(false);
+
+    type_chars(&mut v, "@");
+    v.drain_mention_updates_for_test(Duration::from_secs(5));
+    v.draw().unwrap();
+    let before: Vec<&str> = v.mention_hits.iter().map(|h| h.path.as_str()).collect();
+    assert!(before.contains(&"initial.rs"), "{before:?}");
+    assert!(before.contains(&"old_name.rs"), "{before:?}");
+    assert!(before.contains(&"to_delete.rs"), "{before:?}");
+
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.clear_input();
+
+    std::fs::write(dir.path().join("created.rs"), "pub fn created() {}\n").unwrap();
+    std::fs::rename(
+        dir.path().join("old_name.rs"),
+        dir.path().join("renamed.rs"),
+    )
+    .unwrap();
+    std::fs::remove_file(dir.path().join("to_delete.rs")).unwrap();
+
+    type_chars(&mut v, "@");
+    v.drain_mention_updates_for_test(Duration::from_secs(5));
+    v.draw().unwrap();
+    let after: Vec<&str> = v.mention_hits.iter().map(|h| h.path.as_str()).collect();
+    assert!(after.contains(&"initial.rs"), "{after:?}");
+    assert!(after.contains(&"created.rs"), "{after:?}");
+    assert!(after.contains(&"renamed.rs"), "{after:?}");
+    assert!(!after.contains(&"old_name.rs"), "{after:?}");
+    assert!(!after.contains(&"to_delete.rs"), "{after:?}");
+    assert!(buffer_has(&v, "created.rs"));
+    assert!(buffer_has(&v, "renamed.rs"));
+    assert!(!buffer_has(&v, "old_name.rs"));
+    assert!(!buffer_has(&v, "to_delete.rs"));
+}
+
+#[tokio::test]
+async fn unlisted_full_path_still_resolves_via_workspace_mentions() {
+    use crate::tui::file_mentions::MAX_MENTION_CANDIDATES;
+
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..30 {
+        std::fs::write(
+            dir.path().join(format!("alpha_{i:02}.txt")),
+            format!("item {i}"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.path().join("alpha_zz_unlisted.txt"),
+        "UNLISTED_SENTINEL_DATA",
+    )
+    .unwrap();
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(None, dir.path());
+    v.set_mention_auto_drain_for_test(false);
+
+    // Typing `@alpha` caps displayed candidates at 25 and excludes `alpha_zz_unlisted.txt`.
+    type_chars(&mut v, "@alpha");
+    v.drain_mention_updates_for_test(Duration::from_secs(5));
+    assert_eq!(v.mention_hits.len(), MAX_MENTION_CANDIDATES);
+    assert!(
+        !v.mention_hits
+            .iter()
+            .any(|h| h.path == "alpha_zz_unlisted.txt"),
+        "unlisted file should fall outside top 25: {:?}",
+        v.mention_hits
+    );
+
+    // User finishes typing the full valid path, dismisses popup, and submits.
+    type_chars(&mut v, "_zz_unlisted.txt");
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    let submitted = match v.handle_crossterm(key_enter()) {
+        Some(InputEvent::Line(text)) => text,
+        other => panic!("expected submitted line, got {other:?}"),
+    };
+    assert_eq!(submitted, "@alpha_zz_unlisted.txt");
+
+    // Verify shell::session::mentions exact workspace resolution attaches the file content.
+    let chat = chat::ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+        sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("done", vec![]),
+        },
+    ])]);
+    let handle = shell::AgentHost::new_session_with_handles(
+        dir.path().to_path_buf(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        shell::SessionWiring::new(protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "test",
+            "gpt-5",
+        )),
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle.send(shell::SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "unlisted-mention".into(),
+        text: submitted,
+        image_spans: Vec::new(),
+        route: shell::FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    let outcome = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("turn timeout")
+        .expect("turn outcome channel");
+    assert!(matches!(outcome, shell::TurnOutcome::Completed { .. }));
+
+    let requests = probe.captured_requests();
+    let user_msg = requests[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::User(u) if u.content.contains("@alpha_zz_unlisted.txt") => {
+                Some(u.content.as_str())
+            }
+            _ => None,
+        })
+        .expect("user message with mention in captured request");
+    assert!(
+        user_msg.contains("<attached_file path=\"alpha_zz_unlisted.txt\">\nUNLISTED_SENTINEL_DATA\n</attached_file>"),
+        "expected exact workspace attachment for unlisted file, got:\n{user_msg}"
+    );
+    handle.send(shell::SessionCommand::Shutdown);
 }
