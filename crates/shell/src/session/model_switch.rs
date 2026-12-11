@@ -27,7 +27,6 @@ pub enum ModelSwitchError {
     UnconfirmedSamplingBlocked { reason: String },
 }
 
-#[allow(dead_code)] // Consumed by Task 3 model-switch orchestrator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetBudgetResolution {
     UnknownWindow,
@@ -40,7 +39,6 @@ pub(crate) enum TargetBudgetResolution {
     },
 }
 
-#[allow(dead_code)] // Consumed by Task 3 model-switch orchestrator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TargetPreflightDecision {
     UnknownWindow,
@@ -68,7 +66,6 @@ pub(crate) struct CrossProviderSummary {
 
 /// Resolve the effective input budget for a target endpoint without treating
 /// synthesized defaults (`256_000` / `8_192`) as authoritative unless discovered.
-#[allow(dead_code)] // Consumed by Task 3 model-switch orchestrator.
 pub(crate) fn resolve_target_budget(
     endpoint: &EndpointUpdate,
     discovered: (Option<u64>, Option<u32>),
@@ -106,7 +103,6 @@ pub(crate) fn resolve_target_budget(
 
 /// Project `items` onto `target_scope` and estimate request input tokens plus
 /// whether any image attachments are omitted for `target_accepts_images`.
-#[allow(dead_code)] // Consumed by Task 3 model-switch orchestrator.
 pub(crate) fn estimate_target_reading_view_tokens(
     items: &[ConversationItem],
     environment: &str,
@@ -270,7 +266,6 @@ fn build_target_skeleton(
 
 /// Evaluate whether `items` can switch directly to `target_endpoint`, requires
 /// target-constrained compaction first, or must be rejected before switching.
-#[allow(dead_code)] // Consumed by Task 3 model-switch orchestrator.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn preflight_target_switch(
     items: &[ConversationItem],
@@ -383,7 +378,6 @@ pub(crate) fn preflight_target_switch(
 
 /// Re-verify post-compaction history against the target budget and compatibility
 /// invariants, returning `Ok(images_omitted)` on success.
-#[allow(dead_code)] // Consumed by Task 3 model-switch orchestrator.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_final_target_fit(
     items: &[ConversationItem],
@@ -415,6 +409,734 @@ pub(crate) fn verify_final_target_fit(
         ));
     }
     Ok(omitted)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone)]
+pub enum ModelSwitchTestPause {
+    AfterCompactBeforeRouteCommit {
+        started: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    },
+    InsideCommitGateBeforeDecision {
+        started: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    },
+}
+
+fn live_surface(ctx: &super::TurnCtx) -> (String, String, Vec<ToolSpec>) {
+    let environment = super::compact::resolve_live_environment(ctx);
+    let snap = ctx.extensions.turn_snapshot(&ctx.bridge);
+    let extension_context = if ctx.inherited_fork_surface.is_some() {
+        String::new()
+    } else {
+        snap.extension_context
+    };
+    let tool_defs = ctx
+        .inherited_fork_surface
+        .as_ref()
+        .map(|surface| surface.tool_specs.clone())
+        .unwrap_or_else(|| snap.tools.definitions());
+    (environment, extension_context, tool_defs)
+}
+
+fn fail_known(compacted: bool, reason: String) -> ModelSwitchError {
+    if compacted {
+        ModelSwitchError::CompactedModelUnchanged { reason }
+    } else {
+        ModelSwitchError::ModelUnchanged { reason }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy)]
+enum SwitchPauseStage {
+    AfterCompactBeforeRouteCommit,
+    InsideCommitGateBeforeDecision,
+}
+
+impl super::actor::SessionActor {
+    async fn handle_switch_nested_command(
+        &mut self,
+        nested: &mut super::actor::NestedLoopState,
+        cmd: Option<super::SessionCommand>,
+        fork_snapshots: &mut Vec<tokio::sync::oneshot::Sender<Result<super::ForkSnapshot, String>>>,
+        allow_cancel: bool,
+    ) {
+        let Some(remaining) = self
+            .handle_nested_common_command(nested, cmd, fork_snapshots, allow_cancel)
+            .await
+        else {
+            return;
+        };
+        match remaining {
+            super::SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                let _ = respond_to.send(Err(ModelSwitchError::ModelUnchanged {
+                    reason: "model switch is already running".into(),
+                }));
+            }
+            super::SessionCommand::Rewind { respond_to, .. } => {
+                let _ = respond_to.send(super::RewindReport::error(super::actor::EXTENSION_BUSY));
+            }
+            super::SessionCommand::Compact { respond_to, .. } => {
+                let _ = respond_to.send(Err(super::actor::EXTENSION_BUSY.into()));
+            }
+            super::SessionCommand::Reconnect { respond_to, .. }
+            | super::SessionCommand::Reload { respond_to, .. }
+            | super::SessionCommand::SkillsReload { respond_to, .. }
+            | super::SessionCommand::SetSkillEnabled { respond_to, .. }
+            | super::SessionCommand::SetModel { respond_to, .. }
+            | super::SessionCommand::SetRoute { respond_to, .. }
+            | super::SessionCommand::SetEffort { respond_to, .. }
+            | super::SessionCommand::SetEffortAuto { respond_to, .. }
+            | super::SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                let _ = respond_to.send(Err(super::actor::EXTENSION_BUSY.into()));
+            }
+            super::SessionCommand::ReloadResources { respond_to, .. } => {
+                let _ = respond_to.send(Err(super::actor::EXTENSION_BUSY.into()));
+            }
+            _ => unreachable!("handled by handle_nested_common_command"),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn await_switch_test_pause(
+        &mut self,
+        stage: SwitchPauseStage,
+        nested: &mut super::actor::NestedLoopState,
+        fork_snapshots: &mut Vec<tokio::sync::oneshot::Sender<Result<super::ForkSnapshot, String>>>,
+        respond_closed: &mut tokio::sync::oneshot::Sender<
+            Result<ModelSwitchSuccess, ModelSwitchError>,
+        >,
+    ) {
+        let pair = {
+            let mut slot = self
+                .test_hooks
+                .model_switch_test_pause
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match (stage, slot.as_ref()) {
+                (
+                    SwitchPauseStage::AfterCompactBeforeRouteCommit,
+                    Some(ModelSwitchTestPause::AfterCompactBeforeRouteCommit { .. }),
+                )
+                | (
+                    SwitchPauseStage::InsideCommitGateBeforeDecision,
+                    Some(ModelSwitchTestPause::InsideCommitGateBeforeDecision { .. }),
+                ) => match slot.take() {
+                    Some(
+                        ModelSwitchTestPause::AfterCompactBeforeRouteCommit { started, release }
+                        | ModelSwitchTestPause::InsideCommitGateBeforeDecision { started, release },
+                    ) => Some((started, release)),
+                    None => None,
+                },
+                _ => None,
+            }
+        };
+        let Some((started, release)) = pair else {
+            return;
+        };
+        started.notify_one();
+        let released = release.notified();
+        tokio::pin!(released);
+        let chat_gate_held = matches!(stage, SwitchPauseStage::InsideCommitGateBeforeDecision);
+        loop {
+            if nested.cancel.is_cancelled() || nested.shutting_down || respond_closed.is_closed() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                cmd = self.mailbox.recv(), if !nested.shutting_down => {
+                    if chat_gate_held {
+                        if let Some(cmd) = cmd {
+                            if matches!(
+                                &cmd,
+                                super::SessionCommand::GetItems { .. }
+                                    | super::SessionCommand::SnapshotForFork { .. }
+                                    | super::SessionCommand::PersistAcceptedBackgroundWakeTaint { .. }
+                            ) {
+                                self.deferred.push_back(cmd);
+                                continue;
+                            }
+                            self.handle_switch_nested_command(nested, Some(cmd), fork_snapshots, true).await;
+                        } else {
+                            self.handle_switch_nested_command(nested, None, fork_snapshots, true).await;
+                        }
+                    } else {
+                        self.handle_switch_nested_command(nested, cmd, fork_snapshots, true).await;
+                    }
+                }
+                task_event = self.task_event_rx.recv() => {
+                    if let Some(event) = task_event {
+                        self.handle_task_event_sync(event);
+                    }
+                }
+                _ = &mut released => {
+                    if !chat_gate_held {
+                        while let Ok(cmd) = self.mailbox.try_recv() {
+                            self.handle_switch_nested_command(nested, Some(cmd), fork_snapshots, true).await;
+                        }
+                    }
+                    break;
+                }
+                _ = respond_closed.closed() => break,
+            }
+        }
+    }
+
+    pub(super) async fn run_switch_model_with_recovery(
+        &mut self,
+        route_name: String,
+        model_id: String,
+        mut respond_to: tokio::sync::oneshot::Sender<Result<ModelSwitchSuccess, ModelSwitchError>>,
+    ) -> bool {
+        self.record_live_discovered_windows();
+        if self.unavailable_providers().contains(&route_name) {
+            let _ = respond_to.send(Err(ModelSwitchError::ModelUnchanged {
+                reason: "provider is disabled".into(),
+            }));
+            return false;
+        }
+        if self.route_switch_busy() || self.nested_operation_active {
+            let _ = respond_to.send(Err(ModelSwitchError::ModelUnchanged {
+                reason: super::actor::EXTENSION_BUSY.into(),
+            }));
+            return false;
+        }
+        let Some(target) = self
+            .turn_ctx
+            .routes
+            .iter()
+            .find(|route| route.route_name == route_name && route.model_id == model_id)
+            .cloned()
+        else {
+            let _ = respond_to.send(Err(ModelSwitchError::ModelUnchanged {
+                reason: "unknown model".into(),
+            }));
+            return false;
+        };
+        let same = self.turn_ctx.route_name == route_name
+            && self.turn_ctx.provider_scope.model == model_id;
+        if same
+            && !self.turn_ctx.sampling_blocked
+            && self.turn_ctx.sampler.current_endpoint() == target.endpoint
+        {
+            self.bind_catalog_provider_origin();
+            let _ = respond_to.send(Ok(ModelSwitchSuccess {
+                route_name,
+                model_id,
+                fit_status: ModelSwitchFitStatus::NoOp,
+            }));
+            return false;
+        }
+
+        let start_config_revision = self.current_config_revision();
+        let start_extension_epoch = self.turn_ctx.extensions.epoch();
+        let start_old_route = self.turn_ctx.route_name.clone();
+        let start_old_scope = self.turn_ctx.provider_scope.clone();
+        let start_target_endpoint = target.endpoint.clone();
+
+        let target_scope = match sampler::derive_provider_scope(
+            target.endpoint.api_backend,
+            None,
+            target.model_id.clone(),
+            &target.endpoint.base_url,
+        ) {
+            Ok(scope) => scope,
+            Err(_) => {
+                let _ = respond_to.send(Err(ModelSwitchError::ModelUnchanged {
+                    reason: "model switch failed".into(),
+                }));
+                return false;
+            }
+        };
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut nested = super::actor::NestedLoopState::new(cancel.clone(), true);
+        let mut fork_snapshots = Vec::new();
+        self.nested_operation_active = true;
+
+        let outcome = self
+            .run_switch_model_with_recovery_inner(
+                target,
+                target_scope,
+                start_config_revision,
+                start_extension_epoch,
+                &start_old_route,
+                &start_old_scope,
+                &start_target_endpoint,
+                cancel,
+                &mut nested,
+                &mut fork_snapshots,
+                &mut respond_to,
+            )
+            .await;
+
+        self.nested_operation_active = false;
+        for fork_tx in fork_snapshots {
+            self.answer_fork_snapshot(fork_tx).await;
+        }
+        if !nested.shutting_down {
+            let _ = self.flush_idle_agent_inbox().await;
+        }
+        let _ = respond_to.send(outcome);
+        let batch = nested.quiet_cancel_batch.unwrap_or_default();
+        for ack in nested.cancel_acks {
+            let _ = ack.send(batch.clone());
+        }
+        if nested.shutting_down {
+            if let Some(reply) = nested.delete_reply {
+                self.delete_reply = Some(reply);
+            }
+            let clean = self.shutdown_session().await;
+            return clean || nested.mailbox_closed;
+        }
+        self.commit_pending_config().await;
+        if !self.turn_ctx.sampling_blocked {
+            let start_next = self.release_selected.is_some()
+                || !nested.cancelled_keep_queue
+                || self.turn_ctx.resume_queue_after_cancel;
+            self.start_released_queue(start_next).await;
+        }
+        self.publish_queue_state();
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_switch_model_with_recovery_inner(
+        &mut self,
+        target: super::RouteSnapshot,
+        target_scope: ProviderScope,
+        start_config_revision: u64,
+        start_extension_epoch: u64,
+        start_old_route: &str,
+        start_old_scope: &ProviderScope,
+        start_target_endpoint: &EndpointUpdate,
+        cancel: tokio_util::sync::CancellationToken,
+        nested: &mut super::actor::NestedLoopState,
+        fork_snapshots: &mut Vec<tokio::sync::oneshot::Sender<Result<super::ForkSnapshot, String>>>,
+        respond_to: &mut tokio::sync::oneshot::Sender<Result<ModelSwitchSuccess, ModelSwitchError>>,
+    ) -> Result<ModelSwitchSuccess, ModelSwitchError> {
+        let discovered = self.lookup_discovered_windows(&target.route_name, &target.model_id);
+        let preflight_budget = resolve_target_budget(&target.endpoint, discovered);
+
+        let mut compacted = false;
+        let mut fit_status = match preflight_budget {
+            TargetBudgetResolution::InvalidConfig => {
+                return Err(ModelSwitchError::ModelUnchanged {
+                    reason: "invalid target window/max_completion_tokens configuration".into(),
+                });
+            }
+            TargetBudgetResolution::UnknownWindow => ModelSwitchFitStatus::SkippedUnknownWindow,
+            TargetBudgetResolution::Known {
+                window,
+                max_output,
+                reserve,
+                budget,
+            } => {
+                let _ = (window, max_output, reserve, budget);
+                let (context, _ledger) =
+                    match self.turn_ctx.chat.model_context_usage_snapshot().await {
+                        Ok(snap) => snap,
+                        Err(
+                            err @ (chat::ChatError::ActorClosed
+                            | chat::ChatError::PersistenceFailed(_)),
+                        ) => {
+                            self.turn_ctx.sampling_blocked = true;
+                            return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                                reason: err.to_string(),
+                            });
+                        }
+                        Err(err) => {
+                            return Err(ModelSwitchError::ModelUnchanged {
+                                reason: err.to_string(),
+                            });
+                        }
+                    };
+                let (environment, extension_context, tool_defs) = live_surface(&self.turn_ctx);
+                let empty_excluded = BTreeSet::new();
+                match preflight_target_switch(
+                    &context,
+                    &empty_excluded,
+                    &environment,
+                    &extension_context,
+                    &tool_defs,
+                    start_old_scope,
+                    &target_scope,
+                    &target.endpoint,
+                    discovered,
+                ) {
+                    TargetPreflightDecision::UnknownWindow => {
+                        ModelSwitchFitStatus::SkippedUnknownWindow
+                    }
+                    TargetPreflightDecision::Reject { reason } => {
+                        return Err(ModelSwitchError::ModelUnchanged { reason });
+                    }
+                    TargetPreflightDecision::DirectFit {
+                        input_tokens,
+                        budget,
+                    } => {
+                        let _ = (input_tokens, budget);
+                        ModelSwitchFitStatus::DirectFit
+                    }
+                    TargetPreflightDecision::NeedsCompaction {
+                        input_tokens,
+                        budget,
+                        min_skeleton_tokens,
+                        summary_token_cap,
+                        require_verbatim_current_scope,
+                    } => {
+                        let _ = (input_tokens, min_skeleton_tokens);
+                        if self.turn_ctx.sampling_blocked {
+                            return Err(ModelSwitchError::ModelUnchanged {
+                                reason: "sampling is paused due to unconfirmed session state"
+                                    .into(),
+                            });
+                        }
+                        let sampling = match self.turn_ctx.sampler.begin_execution() {
+                            Ok(sampler::TurnSampling::Native) => None,
+                            Ok(sampler::TurnSampling::Guarded(permit)) => Some(permit),
+                            Err(_) => {
+                                return Err(ModelSwitchError::ModelUnchanged {
+                                    reason: "authentication required".into(),
+                                });
+                            }
+                        };
+                        let ctx = self.turn_ctx.clone();
+                        let snap = ctx.extensions.turn_snapshot(&ctx.bridge);
+                        let compact_ext_ctx = if ctx.inherited_fork_surface.is_some() {
+                            ""
+                        } else {
+                            &snap.extension_context
+                        };
+                        let images_omitted_emitted = std::sync::atomic::AtomicBool::new(false);
+                        let result = {
+                            let work = super::compact::compact_chat_for_target(
+                                &ctx,
+                                &cancel,
+                                None,
+                                &snap.tools,
+                                compact_ext_ctx,
+                                &images_omitted_emitted,
+                                sampling.as_ref(),
+                                super::compact::TargetCompactionSpec {
+                                    target_scope: &target_scope,
+                                    target_accepts_images: target.endpoint.accepts_images,
+                                    target_budget_tokens: budget,
+                                    summary_token_cap,
+                                    require_verbatim_current_scope,
+                                },
+                            );
+                            tokio::pin!(work);
+                            loop {
+                                tokio::select! {
+                                    result = &mut work => break result,
+                                    task_event = self.task_event_rx.recv() => {
+                                        if let Some(event) = task_event {
+                                            self.handle_task_event_sync(event);
+                                        }
+                                    }
+                                    cmd = self.mailbox.recv(), if !nested.shutting_down => {
+                                        self.handle_switch_nested_command(nested, cmd, fork_snapshots, true).await;
+                                    }
+                                }
+                            }
+                        };
+                        drop(sampling);
+                        match result {
+                            Ok(super::compact::CompactOutcome::Compacted { .. }) => {
+                                self.turn_ctx.compact.clear_sticky();
+                                compacted = true;
+                                ModelSwitchFitStatus::Compacted
+                            }
+                            Ok(super::compact::CompactOutcome::Cancelled) => {
+                                return Err(ModelSwitchError::ModelUnchanged {
+                                    reason: "cancelled".into(),
+                                });
+                            }
+                            Ok(super::compact::CompactOutcome::NothingToCompact) => {
+                                return Err(ModelSwitchError::ModelUnchanged {
+                                    reason:
+                                        "context exceeds target budget and has no compactable turns"
+                                            .into(),
+                                });
+                            }
+                            Ok(super::compact::CompactOutcome::Failed { message, .. }) => {
+                                return Err(ModelSwitchError::ModelUnchanged { reason: message });
+                            }
+                            Ok(super::compact::CompactOutcome::Unconfirmed {
+                                id,
+                                message,
+                                terminal_undelivered,
+                                ..
+                            }) => {
+                                self.turn_ctx.sampling_blocked = true;
+                                return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                                    reason: super::compact::format_unconfirmed(
+                                        id,
+                                        message,
+                                        terminal_undelivered,
+                                    ),
+                                });
+                            }
+                            Err(
+                                err @ (chat::ChatError::SizeExceeded
+                                | chat::ChatError::ConcurrentMutation
+                                | chat::ChatError::PreconditionRejected
+                                | chat::ChatError::ContentBudgetExceeded
+                                | chat::ChatError::WriterActive),
+                            ) => {
+                                return Err(ModelSwitchError::ModelUnchanged {
+                                    reason: err.to_string(),
+                                });
+                            }
+                            Err(err) => {
+                                self.turn_ctx.sampling_blocked = true;
+                                return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                                    reason: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        #[cfg(any(test, feature = "test-support"))]
+        self.await_switch_test_pause(
+            SwitchPauseStage::AfterCompactBeforeRouteCommit,
+            nested,
+            fork_snapshots,
+            respond_to,
+        )
+        .await;
+
+        if nested.cancel.is_cancelled() || nested.shutting_down || respond_to.is_closed() {
+            return Err(fail_known(compacted, "cancelled".into()));
+        }
+
+        let current_target = self
+            .turn_ctx
+            .routes
+            .iter()
+            .find(|route| {
+                route.route_name == target.route_name && route.model_id == target.model_id
+            })
+            .cloned();
+        let drifted = self.current_config_revision() != start_config_revision
+            || self.turn_ctx.extensions.epoch() != start_extension_epoch
+            || self.turn_ctx.route_name != start_old_route
+            || self.turn_ctx.provider_scope != *start_old_scope
+            || self.unavailable_providers().contains(&target.route_name)
+            || current_target
+                .as_ref()
+                .is_none_or(|route| route.endpoint != *start_target_endpoint);
+        if drifted {
+            return Err(fail_known(
+                compacted,
+                "target configuration changed during model switch".into(),
+            ));
+        }
+
+        let discovered = self.lookup_discovered_windows(&target.route_name, &target.model_id);
+        let final_budget = match resolve_target_budget(&target.endpoint, discovered) {
+            TargetBudgetResolution::InvalidConfig => {
+                return Err(fail_known(
+                    compacted,
+                    "invalid target window/max_completion_tokens configuration".into(),
+                ));
+            }
+            TargetBudgetResolution::UnknownWindow => {
+                if !compacted {
+                    fit_status = ModelSwitchFitStatus::SkippedUnknownWindow;
+                }
+                None
+            }
+            TargetBudgetResolution::Known {
+                window,
+                max_output,
+                reserve,
+                budget,
+            } => {
+                let _ = (window, max_output, reserve);
+                Some(budget)
+            }
+        };
+
+        let mut route_outbox = self
+            .turn_ctx
+            .events
+            .reserve_route_outbox()
+            .map_err(|()| fail_known(compacted, "route notification budget exceeded".into()))?;
+        let (append_route, thinking, previous, saved) = self.compute_route_transition(&target);
+
+        let staged = match self.turn_ctx.chat.prepare_route_usage(saved).await {
+            Ok(staged) => staged,
+            Err(err @ (chat::ChatError::ActorClosed | chat::ChatError::PersistenceFailed(_))) => {
+                self.route_publication_unconfirmed = true;
+                self.turn_ctx.sampling_blocked = true;
+                return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                    reason: err.to_string(),
+                });
+            }
+            Err(_) => {
+                return Err(fail_known(
+                    compacted,
+                    "route usage snapshot unavailable".into(),
+                ));
+            }
+        };
+
+        let (environment, final_extension_context, final_tool_defs) = live_surface(&self.turn_ctx);
+        let mut final_images_omitted = false;
+        if let Some(budget) = final_budget {
+            let empty_excluded = BTreeSet::new();
+            match verify_final_target_fit(
+                &staged.context,
+                &empty_excluded,
+                &environment,
+                &final_extension_context,
+                &final_tool_defs,
+                &target_scope,
+                target.endpoint.accepts_images,
+                start_old_scope,
+                budget,
+            ) {
+                Ok(omitted) => final_images_omitted = omitted,
+                Err(reason) => {
+                    drop(staged);
+                    return Err(fail_known(compacted, reason));
+                }
+            }
+        }
+
+        let refresh = if self.turn_ctx.events.has_processing() {
+            let usage = staged.ledger.effective_input_tokens(
+                chat::estimate_items_tokens_with_extension_context(
+                    &staged.context,
+                    &final_extension_context,
+                ),
+            );
+            match self.turn_ctx.events.prepare_route_refresh(
+                target.endpoint.context_window,
+                target.endpoint.max_completion_tokens,
+                usage,
+                super::CacheUsageSnapshot::from(&staged.ledger),
+                route_outbox.take().expect("reserved route output"),
+            ) {
+                Ok(refresh) => Some(refresh),
+                Err(()) => {
+                    drop(staged);
+                    return Err(fail_known(
+                        compacted,
+                        "route notification budget exceeded".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        #[cfg(any(test, feature = "test-support"))]
+        self.await_switch_test_pause(
+            SwitchPauseStage::InsideCommitGateBeforeDecision,
+            nested,
+            fork_snapshots,
+            respond_to,
+        )
+        .await;
+
+        let committed = match staged.begin_commit(|| {
+            !nested.cancel.is_cancelled() && !nested.shutting_down && !respond_to.is_closed()
+        }) {
+            Ok(committed) => committed,
+            Err(chat::ChatError::PreconditionRejected) => {
+                return Err(fail_known(compacted, "cancelled".into()));
+            }
+            Err(err) => {
+                return Err(fail_known(compacted, format!("route save failed: {err}")));
+            }
+        };
+
+        let commit_result = {
+            tokio::pin!(committed);
+            loop {
+                tokio::select! {
+                    res = &mut committed => {
+                        break res
+                            .map_err(|_| chat::ChatError::ActorClosed)
+                            .and_then(|inner| inner);
+                    }
+                    task_event = self.task_event_rx.recv() => {
+                        if let Some(event) = task_event {
+                            self.handle_task_event_sync(event);
+                        }
+                    }
+                    cmd = self.mailbox.recv(), if !nested.shutting_down => {
+                        self.handle_switch_nested_command(nested, cmd, fork_snapshots, false).await;
+                    }
+                }
+            }
+        };
+        match commit_result {
+            Ok(()) => {}
+            Err(chat::ChatError::ActorClosed | chat::ChatError::PersistenceFailed(_)) => {
+                self.route_publication_unconfirmed = true;
+                self.turn_ctx.sampling_blocked = true;
+                return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                    reason: "route save unconfirmed".into(),
+                });
+            }
+            Err(_) => {
+                return Err(fail_known(compacted, "route save failed".into()));
+            }
+        }
+
+        match self.try_update_route_endpoint_checked(target.endpoint.clone(), &target.route_name) {
+            Ok(()) => {}
+            Err(sampler::EndpointUpdateFailure::Unconfirmed) => {
+                self.route_publication_unconfirmed = true;
+                self.turn_ctx.sampling_blocked = true;
+                return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                    reason: "sampler route switch unconfirmed".into(),
+                });
+            }
+            Err(sampler::EndpointUpdateFailure::Rejected(_)) => {
+                if append_route && self.append_config_route(previous).await.is_err() {
+                    self.turn_ctx.sampling_blocked = true;
+                    return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                        reason: "route rollback unconfirmed".into(),
+                    });
+                }
+                return Err(fail_known(compacted, "model switch failed".into()));
+            }
+        }
+
+        let target_accepts_images = target.endpoint.accepts_images;
+        let out_route_name = target.route_name.clone();
+        let out_model_id = target.model_id.clone();
+        if self
+            .publish_committed_route(target, target_scope, thinking, refresh, &mut route_outbox)
+            .await
+            .is_err()
+        {
+            return Err(ModelSwitchError::UnconfirmedSamplingBlocked {
+                reason: "route notification unconfirmed".into(),
+            });
+        }
+        if !target_accepts_images && final_images_omitted {
+            let _ = self
+                .turn_ctx
+                .events
+                .send(super::SessionEvent::ImagesOmitted);
+        }
+
+        Ok(ModelSwitchSuccess {
+            route_name: out_route_name,
+            model_id: out_model_id,
+            fit_status,
+        })
+    }
 }
 
 #[cfg(test)]

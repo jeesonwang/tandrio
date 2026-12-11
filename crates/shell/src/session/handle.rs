@@ -1552,6 +1552,44 @@ impl SessionHandle {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_model_switch_test_pause(&self, pause: Option<super::ModelSwitchTestPause>) {
+        *self
+            .actor_hooks
+            .model_switch_test_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pause;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_next_route_endpoint_unconfirmed_for_test(&self) {
+        self.actor_hooks
+            .fail_next_route_endpoint_unconfirmed
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_discovered_route_window_for_test(
+        &self,
+        route_name: impl Into<String>,
+        model_id: impl Into<String>,
+        window: Option<u64>,
+        max_output: Option<u32>,
+    ) {
+        self.actor_hooks
+            .test_discovered_window_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((route_name.into(), model_id.into()), (window, max_output));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bump_config_revision_for_test(&self) {
+        self.actor_hooks
+            .test_config_revision_bump
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
     pub(crate) fn with_hub(mut self, hub: SessionHub) -> Self {
         self.cleanup_coordinator.set_hub(hub.clone());
         self.hub = hub;
@@ -2558,6 +2596,39 @@ impl SessionHandle {
             respond_to: tx,
         });
         self.receipt(rx, "set_route", false).await?
+    }
+
+    pub fn start_switch_model_with_recovery(
+        &self,
+        route_name: impl Into<String>,
+        model_id: impl Into<String>,
+    ) -> Result<
+        oneshot::Receiver<Result<super::ModelSwitchSuccess, super::ModelSwitchError>>,
+        super::ModelSwitchError,
+    > {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::SwitchModelWithRecovery {
+                route_name: route_name.into(),
+                model_id: model_id.into(),
+                respond_to: tx,
+            })
+            .map_err(|_| super::ModelSwitchError::ModelUnchanged {
+                reason: "session actor closed".into(),
+            })?;
+        Ok(rx)
+    }
+
+    pub async fn switch_model_with_recovery(
+        &self,
+        route_name: impl Into<String>,
+        model_id: impl Into<String>,
+    ) -> Result<super::ModelSwitchSuccess, super::ModelSwitchError> {
+        let rx = self.start_switch_model_with_recovery(route_name, model_id)?;
+        rx.await
+            .map_err(|_| super::ModelSwitchError::ModelUnchanged {
+                reason: "session actor closed".into(),
+            })?
     }
 
     pub async fn set_effort(&self, level: ThinkingLevel) -> Result<(), String> {

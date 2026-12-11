@@ -34,11 +34,12 @@ pub use session::{
     CompactionTerminal, DeleteError, DeliveryProof, DeliveryProofKind, DeliveryState,
     EventDeliveryPolicy, EventPresentation, EventProcessingAdmission, EventProcessingEstimate,
     EventRetainedOwner, EventWriteToken, ExtensionOperationKind, ExtensionOps,
-    ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, NextAgentTurn,
-    OutputBarrierReceipt, PendingTurnTransition, PermissionMode, PresentationAssociation,
-    PresentationSource, QueuePreviews, QueuedKind, QueuedPromptView, RestoredQueueItem,
-    RewindReport, RewindState, RouteSnapshot, RunningTurn, SessionCommand, SessionConfigChange,
-    SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation,
+    ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, ModelSwitchError,
+    ModelSwitchFitStatus, ModelSwitchSuccess, NextAgentTurn, OutputBarrierReceipt,
+    PendingTurnTransition, PermissionMode, PresentationAssociation, PresentationSource,
+    QueuePreviews, QueuedKind, QueuedPromptView, RestoredQueueItem, RewindReport, RewindState,
+    RouteSnapshot, RunningTurn, SessionCommand, SessionConfigChange, SessionEvent,
+    SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation,
     SessionTaskCoordinator, SessionTaskRecord, SharedSamplerEvents, SteerLease, SteerPayload,
     SteerResolveReason, StopCause, SubagentHostHandle, SubagentWriteReceipt, SubagentWriteStatus,
     SubmittedOperation, SubmittedResourcesReload, SubmittedSkill, SubscribeError,
@@ -49,8 +50,8 @@ pub use session::{
 #[cfg(any(test, feature = "test-support"))]
 pub use session::{
     config_save_fault, fail_next_compaction_identity, script_compaction_notify_faults,
-    CompactionNotifyFault, InjectTestPause, RewindRecheckHold, RewindTestHold,
-    SubagentAcceptSendHold, TurnTestHooks,
+    CompactionNotifyFault, InjectTestPause, ModelSwitchTestPause, RewindRecheckHold,
+    RewindTestHold, SubagentAcceptSendHold, TurnTestHooks,
 };
 pub use skills::{
     DiscoverySource, SkillDiagnostic, SkillInfo, SkillSourceEntry, SkillSourceError, SkillsConfig,

@@ -86,6 +86,8 @@ pub use handle::{
     ActorExitProbe, ClientPromptReceipts, SessionHandle, SubagentHostHandle, SubmittedOperation,
     SubmittedPrompt, SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use model_switch::ModelSwitchTestPause;
 pub use model_switch::{ModelSwitchError, ModelSwitchFitStatus, ModelSwitchSuccess};
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
@@ -195,6 +197,11 @@ pub(crate) struct ActorTestHooks {
     pub(crate) fired_hold_epoch: Option<(u64, Option<String>)>,
     pub(crate) subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     pub(crate) accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    pub(crate) model_switch_test_pause: Arc<Mutex<Option<ModelSwitchTestPause>>>,
+    pub(crate) fail_next_route_endpoint_unconfirmed: Arc<AtomicBool>,
+    pub(crate) test_discovered_window_overrides:
+        Arc<Mutex<std::collections::HashMap<(String, String), (Option<u64>, Option<u32>)>>>,
+    pub(crate) test_config_revision_bump: Arc<AtomicU64>,
 }
 
 /// Parent prompts that are queued and not yet leased for injection.

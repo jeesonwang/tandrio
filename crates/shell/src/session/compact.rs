@@ -234,7 +234,6 @@ pub async fn compact_chat(
     .await
 }
 
-#[allow(dead_code)] // Consumed by Task 3 model-switch orchestrator.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn compact_chat_for_target(
     ctx: &TurnCtx,
@@ -983,7 +982,7 @@ fn strip_non_target_replayable(
         .collect()
 }
 
-fn resolve_live_environment(ctx: &TurnCtx) -> String {
+pub(crate) fn resolve_live_environment(ctx: &TurnCtx) -> String {
     let remote_ws = ctx.policy.policy.uses_remote_paths();
     let env_shell = environment_shell_for_bridge(&ctx.bridge, remote_ws);
     let is_git_repo = ctx
