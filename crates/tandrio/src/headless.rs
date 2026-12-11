@@ -321,6 +321,20 @@ fn write_headless_event(
         SessionEvent::Error { message } => {
             writeln!(stderr, "{message}")?;
         }
+        SessionEvent::Retrying {
+            attempt,
+            max_retries,
+            delay,
+            reason,
+            ..
+        } => {
+            writeln!(
+                stderr,
+                "{}",
+                reason.format_retry_line(*attempt, *max_retries, *delay)
+            )?;
+        }
+        SessionEvent::RetryAttemptStarted { .. } => {}
         SessionEvent::CommandsChanged { .. } => {}
         SessionEvent::Notice { text } => {
             writeln!(stderr, "{text}")?;
@@ -1452,5 +1466,102 @@ mod tests {
                 "retire() must release session write lease even when stderr fails"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn headless_writes_one_safe_stderr_line_per_scheduled_retry() {
+        let mut out = Vec::new();
+        let mut generation = 0;
+        let mut noted = false;
+        let mut subagent_status = HashMap::new();
+
+        write_headless_event(
+            &mut out,
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 1,
+                max_retries: 2,
+                delay: std::time::Duration::from_secs(4),
+                reason: sampler::RetryReasonKind::RateLimited,
+            },
+            &mut generation,
+            &mut noted,
+            &mut subagent_status,
+        )
+        .unwrap();
+        write_headless_event(
+            &mut out,
+            &SessionEvent::RetryAttemptStarted {
+                request_id: "req-1".into(),
+                attempt: 1,
+            },
+            &mut generation,
+            &mut noted,
+            &mut subagent_status,
+        )
+        .unwrap();
+        write_headless_event(
+            &mut out,
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 2,
+                max_retries: 2,
+                delay: std::time::Duration::from_millis(1500),
+                reason: sampler::RetryReasonKind::ServerError,
+            },
+            &mut generation,
+            &mut noted,
+            &mut subagent_status,
+        )
+        .unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "Rate limited · retry 1/2 in 4s\nServer error · retry 2/2 in 2s\n"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, _) = spawn_headless_with_path(
+            dir.path(),
+            "headless-retry.jsonl",
+            vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Retrying {
+                    request_id: String::new(),
+                    attempt: 1,
+                    max_retries: 2,
+                    delay: std::time::Duration::from_secs(4),
+                    reason: sampler::RetryReasonKind::RateLimited,
+                },
+                sampler::SamplingEvent::RetryAttemptStarted {
+                    request_id: String::new(),
+                    attempt: 1,
+                },
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant(
+                        "ok",
+                        Vec::<protocol::ToolCall>::new(),
+                    ),
+                },
+            ])],
+        )
+        .await;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = run_headless_exit(
+            handle,
+            "go".into(),
+            &mut stdout,
+            &mut stderr,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(exit, HeadlessExit::Code(0));
+        assert_eq!(String::from_utf8(stdout).unwrap(), "ok\n");
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "Rate limited · retry 1/2 in 4s\n"
+        );
     }
 }

@@ -870,15 +870,19 @@ async fn headers_native_request_config_header_is_redacted_in_events() {
     let retries: Vec<_> = events
         .iter()
         .filter_map(|ev| match ev {
-            SamplingEvent::Retrying { reason, .. } => Some(reason.as_str()),
+            SamplingEvent::Retrying { reason, .. } => Some(*reason),
             _ => None,
         })
         .collect();
     assert!(!retries.is_empty(), "expected Retrying events: {events:?}");
     for reason in retries {
-        assert!(!reason.contains("native-dyn-secret"), "{reason}");
-        assert!(reason.contains("upstream leaked [REDACTED]"), "{reason}");
+        assert_eq!(reason, crate::RetryReasonKind::StreamInterrupted);
+        assert!(!reason.display_label().contains("native-dyn-secret"));
     }
+    assert!(
+        !format!("{events:?}").contains("native-dyn-secret"),
+        "events leaked secret: {events:?}"
+    );
     match events.last() {
         Some(SamplingEvent::Error {
             error: error @ SamplingError::Stream { .. },

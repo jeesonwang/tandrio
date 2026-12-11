@@ -4,6 +4,40 @@ use crate::events::{is_context_overflow_hint, SamplingError};
 pub const MAX_SERVER_RETRY_DELAY_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryReasonKind {
+    RateLimited,
+    ServerError,
+    NetworkError,
+    StreamInterrupted,
+    TransientError,
+}
+
+impl RetryReasonKind {
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::RateLimited => "Rate limited",
+            Self::ServerError => "Server error",
+            Self::NetworkError => "Network error",
+            Self::StreamInterrupted => "Stream interrupted",
+            Self::TransientError => "Transient error",
+        }
+    }
+
+    pub fn format_retry_line(
+        self,
+        attempt: u32,
+        max_retries: u32,
+        remaining: std::time::Duration,
+    ) -> String {
+        let secs = remaining.as_millis().div_ceil(1000);
+        format!(
+            "{} · retry {attempt}/{max_retries} in {secs}s",
+            self.display_label()
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryClass {
     FatalAuth,
     FatalHttp,
@@ -77,6 +111,38 @@ fn explicit_quota_exhaustion(value: &str) -> bool {
         || value.contains("billing_not_active")
         || value.contains("billing hard limit")
         || value.contains("billing limit exceeded")
+}
+
+pub fn is_rate_limit_hint(body: &str, error_code: Option<&str>) -> bool {
+    let body = body.to_ascii_lowercase();
+    let code = error_code.unwrap_or_default().to_ascii_lowercase();
+    rate_limit_hint(&body) || rate_limit_hint(&code)
+}
+
+pub fn classify_http_retry_reason(
+    status: u16,
+    body: &str,
+    error_code: Option<&str>,
+) -> RetryReasonKind {
+    if status == 429 || is_rate_limit_hint(body, error_code) {
+        RetryReasonKind::RateLimited
+    } else if matches!(status, 408 | 409) || status >= 500 {
+        RetryReasonKind::ServerError
+    } else {
+        RetryReasonKind::TransientError
+    }
+}
+
+pub(crate) fn classify_stream_retry_reason(
+    class: RetryClass,
+    body: &str,
+    error_code: Option<&str>,
+) -> RetryReasonKind {
+    if matches!(class, RetryClass::RetryRateLimit { .. }) || is_rate_limit_hint(body, error_code) {
+        RetryReasonKind::RateLimited
+    } else {
+        RetryReasonKind::StreamInterrupted
+    }
 }
 
 fn rate_limit_hint(value: &str) -> bool {
@@ -561,5 +627,66 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn retry_reason_classification_separates_429_503_stream_and_fallback() {
+        assert_eq!(RetryReasonKind::RateLimited.display_label(), "Rate limited");
+        assert_eq!(RetryReasonKind::ServerError.display_label(), "Server error");
+        assert_eq!(
+            RetryReasonKind::NetworkError.display_label(),
+            "Network error"
+        );
+        assert_eq!(
+            RetryReasonKind::StreamInterrupted.display_label(),
+            "Stream interrupted"
+        );
+        assert_eq!(
+            RetryReasonKind::TransientError.display_label(),
+            "Transient error"
+        );
+
+        assert_eq!(
+            classify_http_retry_reason(429, "slow down", None),
+            RetryReasonKind::RateLimited
+        );
+        // 503 with Retry-After hits RetryRateLimit in RetryClass, but reason stays ServerError.
+        assert_eq!(
+            classify_http_retry_reason(503, "unavailable", None),
+            RetryReasonKind::ServerError
+        );
+        assert_eq!(
+            classify_http_retry_reason(408, "timeout", None),
+            RetryReasonKind::ServerError
+        );
+        assert_eq!(
+            classify_http_retry_reason(409, "conflict", None),
+            RetryReasonKind::ServerError
+        );
+        assert_eq!(
+            classify_http_retry_reason(503, "too many requests", None),
+            RetryReasonKind::RateLimited
+        );
+        assert_eq!(
+            classify_http_retry_reason(400, "bad", None),
+            RetryReasonKind::TransientError
+        );
+
+        assert_eq!(
+            classify_stream_retry_reason(
+                RetryClass::RetryRateLimit { retry_after_ms: 0 },
+                "slow down",
+                Some("rate_limit_error")
+            ),
+            RetryReasonKind::RateLimited
+        );
+        assert_eq!(
+            classify_stream_retry_reason(
+                RetryClass::RetryTransient,
+                "upstream failed",
+                Some("server_error")
+            ),
+            RetryReasonKind::StreamInterrupted
+        );
     }
 }

@@ -390,10 +390,17 @@ async fn run_script(
             hang_until_cancel(request_id, cancel, event_tx).await;
         }
         Some(ScriptedResponse::RetryThenHang { reason }) => {
+            let mapped_reason = if reason == "429" || reason.to_ascii_lowercase().contains("rate") {
+                crate::RetryReasonKind::RateLimited
+            } else {
+                crate::RetryReasonKind::TransientError
+            };
             let _ = event_tx.send(SamplingEvent::Retrying {
                 request_id: request_id.clone(),
                 attempt: 1,
-                reason,
+                max_retries: crate::retry::MAX_RETRIES,
+                delay: std::time::Duration::from_secs(30),
+                reason: mapped_reason,
             });
             hang_until_cancel(request_id, cancel, event_tx).await;
         }
@@ -608,11 +615,22 @@ fn bind_request_id(event: SamplingEvent, request_id: &str) -> SamplingEvent {
         SamplingEvent::Retrying {
             request_id: id,
             attempt,
+            max_retries,
+            delay,
             reason,
         } => SamplingEvent::Retrying {
             request_id: bind(id),
             attempt,
+            max_retries,
+            delay,
             reason,
+        },
+        SamplingEvent::RetryAttemptStarted {
+            request_id: id,
+            attempt,
+        } => SamplingEvent::RetryAttemptStarted {
+            request_id: bind(id),
+            attempt,
         },
         SamplingEvent::Completed {
             request_id: id,

@@ -543,7 +543,13 @@ async fn sampling_phases_are_forwarded_for_the_tui_status() {
         SamplingEvent::Retrying {
             request_id: String::new(),
             attempt: 2,
-            reason: "temporary".into(),
+            max_retries: 2,
+            delay: Duration::from_secs(4),
+            reason: sampler::RetryReasonKind::RateLimited,
+        },
+        SamplingEvent::RetryAttemptStarted {
+            request_id: String::new(),
+            attempt: 2,
         },
         SamplingEvent::Completed {
             request_id: String::new(),
@@ -564,9 +570,19 @@ async fn sampling_phases_are_forwarded_for_the_tui_status() {
             name: Some(name),
         } if name == "edit_file"
     )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::Retrying {
+            attempt: 2,
+            max_retries: 2,
+            delay,
+            reason: sampler::RetryReasonKind::RateLimited,
+            ..
+        } if *delay == Duration::from_secs(4)
+    )));
     assert!(events
         .iter()
-        .any(|event| matches!(event, SessionEvent::Retrying { attempt: 2 })));
+        .any(|event| matches!(event, SessionEvent::RetryAttemptStarted { attempt: 2, .. })));
 }
 
 #[tokio::test]

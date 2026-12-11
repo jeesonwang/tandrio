@@ -2747,6 +2747,7 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
         | SessionEvent::HistoryPosition { .. }
         | SessionEvent::StreamStarted
         | SessionEvent::Retrying { .. }
+        | SessionEvent::RetryAttemptStarted { .. }
         | SessionEvent::Usage { .. }
         | SessionEvent::ModelWindows { .. }
         | SessionEvent::OperationStarted { .. }

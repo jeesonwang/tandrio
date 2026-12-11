@@ -2533,12 +2533,38 @@ fn handle_sample_event(
             SessionEvent::ToolCallWriting { tool_index, name },
             Vec::new(),
         ),
-        SamplingEvent::Retrying { attempt, .. } => deliver_session(
+        SamplingEvent::Retrying {
+            request_id: event_request_id,
+            attempt,
+            max_retries,
+            delay,
+            reason,
+        } => deliver_session(
             events,
             sampler,
             cancel,
             request_id,
-            SessionEvent::Retrying { attempt },
+            SessionEvent::Retrying {
+                request_id: event_request_id,
+                attempt,
+                max_retries,
+                delay,
+                reason,
+            },
+            Vec::new(),
+        ),
+        SamplingEvent::RetryAttemptStarted {
+            request_id: event_request_id,
+            attempt,
+        } => deliver_session(
+            events,
+            sampler,
+            cancel,
+            request_id,
+            SessionEvent::RetryAttemptStarted {
+                request_id: event_request_id,
+                attempt,
+            },
             Vec::new(),
         ),
         SamplingEvent::ToolCallReady { .. } => None,
@@ -2612,6 +2638,7 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
         | SamplingEvent::ToolCallDelta { request_id, .. }
         | SamplingEvent::ToolCallReady { request_id, .. }
         | SamplingEvent::Retrying { request_id, .. }
+        | SamplingEvent::RetryAttemptStarted { request_id, .. }
         | SamplingEvent::Completed { request_id, .. }
         | SamplingEvent::Error { request_id, .. } => request_id,
     }
