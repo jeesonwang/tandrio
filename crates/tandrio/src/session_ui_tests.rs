@@ -17043,15 +17043,45 @@ mod resume_live_source_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reopening_resume_picker_reads_current_session_logs() {
-        let dir = tempfile::tempdir().unwrap();
-        let current = dir
-            .path()
-            .join("17000000-0000-7000-8000-000000000099.jsonl");
-        let target = dir
-            .path()
-            .join("17000000-0000-7000-8000-000000000010.jsonl");
+        let cwd_dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+        let storage_dir = tempfile::tempdir().unwrap();
+        let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+
+        let (init_sampler, _) = scripted_handle(vec![completed_text("reply one")]);
+        let init_wiring = crate::interactive_session_wiring(
+            test_wiring()
+                .with_storage(chat::SessionStorageLayout {
+                    root: storage_root.clone(),
+                })
+                .with_sampler_override(init_sampler),
+        );
+        let init_handle = AgentHost::new_session_with_max_turns(
+            cwd.clone(),
+            test_sampler_config(),
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            None,
+            init_wiring,
+        )
+        .await
+        .unwrap();
+        let initial_prompt = "Initial prompt abcdefg";
+        let rewritten_prompt = "Second actual prompt!!";
+        assert_eq!(initial_prompt.len(), rewritten_prompt.len());
+        assert!(matches!(
+            prompt_and_wait_fork_helper(&init_handle, "p-init", initial_prompt).await,
+            TurnOutcome::Completed { .. }
+        ));
+        let target = init_handle.session_path();
+        init_handle.shutdown().await.unwrap();
+        init_handle.shutdown_history().await.unwrap();
+        drop(init_handle);
+
+        let sessions_dir = target.parent().unwrap().to_path_buf();
+        let current = sessions_dir.join("17000000-0000-7000-8000-000000000099.jsonl");
         write_picker_session(
             &current,
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -17060,46 +17090,209 @@ mod resume_live_source_tests {
             &[],
             None,
         );
-        write_picker_session(
-            &target,
-            "cccccccccccccccccccccccccccccccc",
-            Some(protocol::SessionCreationSource::Interactive),
-            &[plain_user("initial prompt")],
-            &[],
-            None,
-        );
-        let manifest_path = dir.path().join(".manifest.json");
-        let manifest_bytes = br#"{"version":1,"sessions":[]}"#;
-        std::fs::write(&manifest_path, manifest_bytes).unwrap();
-
-        let first = resume_picker_entries(&current).unwrap();
-        assert_eq!(first[0].title, "initial prompt");
-
-        // Rewrite / compact the same filename with a second prompt and manual rename.
-        write_picker_session(
-            &target,
-            "cccccccccccccccccccccccccccccccc",
-            Some(protocol::SessionCreationSource::Interactive),
-            &[plain_user("rewritten second prompt")],
-            &[SessionMetaItem {
-                title: Some("Manual title".into()),
-                manual: true,
-                creation_source: None,
-            }],
-            None,
-        );
+        let dir_manifest_path = sessions_dir.join(".manifest.json");
+        let dir_manifest_bytes = br#"{"version":1,"sessions":[]}"#;
+        std::fs::write(&dir_manifest_path, dir_manifest_bytes).unwrap();
+        let session_manifest_path = chat::session_manifest_path(&target);
+        let session_manifest_bytes = std::fs::read(&session_manifest_path).unwrap();
 
         let mut view = RecordingView::new();
         open_session_picker(&mut view, &current).await;
-        let pickers = view.session_pickers.lock().unwrap();
-        let second = pickers.last().unwrap().as_ref().unwrap();
-        assert_eq!(second[0].path, target);
-        assert_eq!(second[0].title, "Manual title");
+        {
+            let pickers = view.session_pickers.lock().unwrap();
+            let first = pickers.last().unwrap().as_ref().unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].path, target);
+            assert_eq!(first[0].title, initial_prompt);
+            assert_eq!(
+                first[0].creation_source,
+                Some(protocol::SessionCreationSource::Interactive)
+            );
+        }
+
+        // (a) Equal-byte-length rewrite on the same filename without Manual title:
+        // reopening the picker reflects the rewritten user prompt and leaves manifests unchanged.
+        let initial_raw = std::fs::read_to_string(&target).unwrap();
+        let rewritten_raw = initial_raw.replacen(initial_prompt, rewritten_prompt, 1);
+        assert_eq!(rewritten_raw.len(), initial_raw.len());
+        std::fs::write(&target, rewritten_raw.as_bytes()).unwrap();
+
+        open_session_picker(&mut view, &current).await;
+        {
+            let pickers = view.session_pickers.lock().unwrap();
+            let after_rewrite = pickers.last().unwrap().as_ref().unwrap();
+            assert_eq!(after_rewrite.len(), 1);
+            assert_eq!(after_rewrite[0].path, target);
+            assert_eq!(after_rewrite[0].title, rewritten_prompt);
+            assert_eq!(
+                after_rewrite[0].creation_source,
+                Some(protocol::SessionCreationSource::Interactive)
+            );
+        }
         assert_eq!(
-            second[0].creation_source,
-            Some(protocol::SessionCreationSource::Interactive)
+            std::fs::read(&dir_manifest_path).unwrap(),
+            dir_manifest_bytes
         );
-        assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_bytes);
+        assert_eq!(
+            std::fs::read(&session_manifest_path).unwrap(),
+            session_manifest_bytes
+        );
+
+        // (b) Rename, compact, and rewind on the same session, reopening picker after each step.
+        let compact_summary = format!(
+            "<summary>\nreopen compact summary {}\n</summary>",
+            "z".repeat(520)
+        );
+        let (reopen_sampler, _) = scripted_handle(vec![
+            completed_text("reply two"),
+            completed_text(&compact_summary),
+        ]);
+        let mut reopen_wiring = crate::interactive_session_wiring(
+            test_wiring()
+                .with_storage(chat::SessionStorageLayout { root: storage_root })
+                .with_sampler_override(reopen_sampler),
+        );
+        let sampler = test_sampler_config();
+        let route_memory = crate::session_ui::RouteMemory::install(&mut reopen_wiring, &sampler);
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+        let factory = crate::session_ui::host_session_factory(
+            cwd.clone(),
+            route_memory,
+            permission.clone(),
+            None,
+            reopen_wiring.clone(),
+            live,
+            Vec::new(),
+        );
+        let handle = AgentHost::new_session_with_max_turns(
+            cwd,
+            sampler.clone(),
+            Arc::new(AtomicPermission::allow_all()),
+            Some(target.clone()),
+            None,
+            reopen_wiring.clone(),
+        )
+        .await
+        .unwrap();
+        let events = handle.subscribe().unwrap();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let mut loop_view = RecordingView::new();
+        let turn_ended = loop_view.turn_ended.clone();
+        let systems = loop_view.systems.clone();
+        let ui = tokio::spawn(async move {
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                sampler,
+                reopen_wiring,
+                factory,
+                &mut loop_view,
+            )
+            .await
+        });
+
+        input_tx
+            .send(InputEvent::Line("Second turn before compact".into()))
+            .unwrap();
+        wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 1, "turn 2 finishes").await;
+        input_tx
+            .send(InputEvent::Line("/rename Manual title".into()))
+            .unwrap();
+        wait_fork_cond(
+            || systems.lock().unwrap().iter().any(|s| s == "renamed"),
+            "rename finishes",
+        )
+        .await;
+        input_tx.send(InputEvent::Line("/compact".into())).unwrap();
+        wait_fork_cond(
+            || {
+                std::fs::read_to_string(&target)
+                    .map(|text| text.contains("reopen compact summary"))
+                    .unwrap_or(false)
+            },
+            "compact finishes",
+        )
+        .await;
+        sleep(Duration::from_millis(100)).await;
+
+        open_session_picker(&mut view, &current).await;
+        {
+            let pickers = view.session_pickers.lock().unwrap();
+            let after_compact = pickers.last().unwrap().as_ref().unwrap();
+            assert_eq!(after_compact.len(), 1);
+            assert_eq!(after_compact[0].path, target);
+            assert_eq!(after_compact[0].title, "Manual title");
+            assert_eq!(
+                after_compact[0].creation_source,
+                Some(protocol::SessionCreationSource::Interactive)
+            );
+        }
+        assert_eq!(
+            std::fs::read(&dir_manifest_path).unwrap(),
+            dir_manifest_bytes
+        );
+        assert_eq!(
+            std::fs::read(&session_manifest_path).unwrap(),
+            session_manifest_bytes
+        );
+
+        input_tx
+            .send(InputEvent::RewindConfirm { target: 2 })
+            .unwrap();
+        wait_fork_cond(
+            || systems.lock().unwrap().iter().any(|s| s == "rewound"),
+            "rewind finishes",
+        )
+        .await;
+
+        open_session_picker(&mut view, &current).await;
+        {
+            let pickers = view.session_pickers.lock().unwrap();
+            let after_rewind = pickers.last().unwrap().as_ref().unwrap();
+            assert_eq!(after_rewind.len(), 1);
+            assert_eq!(after_rewind[0].path, target);
+            assert_eq!(after_rewind[0].title, "Manual title");
+            assert_eq!(
+                after_rewind[0].creation_source,
+                Some(protocol::SessionCreationSource::Interactive)
+            );
+        }
+        assert_eq!(
+            std::fs::read(&dir_manifest_path).unwrap(),
+            dir_manifest_bytes
+        );
+        assert_eq!(
+            std::fs::read(&session_manifest_path).unwrap(),
+            session_manifest_bytes
+        );
+
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(10), ui).await.unwrap().unwrap(),
+            0
+        );
+
+        // (c) Delete the session and reopen the picker: entry is removed live.
+        assert!(chat::delete_history_at_path(target.clone()).await.unwrap());
+        open_session_picker(&mut view, &current).await;
+        {
+            let pickers = view.session_pickers.lock().unwrap();
+            let after_delete = pickers.last().unwrap().as_ref().unwrap();
+            assert!(
+                after_delete.is_empty(),
+                "deleted session must disappear: {after_delete:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&dir_manifest_path).unwrap(),
+            dir_manifest_bytes
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
