@@ -18,7 +18,7 @@ use crate::config::{
     load_process_catalog_document, resolve_model_token, write_model_thinking_level,
     write_skills_disabled, ConfigDocument, ConfigSources, ConfigWriteError, CredentialPolicy,
     FollowUpBehavior, ModelCapabilities, ModelTokenError, ProcessEndpointInputs, ProviderCatalog,
-    ProviderDefinition, DEFAULT_BASE_URL,
+    ProviderDefinition, ResolvedModel, DEFAULT_BASE_URL,
 };
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
@@ -38,7 +38,8 @@ use crate::ui::{
 };
 
 use super::runtime::{
-    publish_model_footer, ResumeScanWorkerEvent, RouteMemory, SessionRuntime, StatusSnapshot,
+    publish_model_footer, PendingModelSwitch, ResumeScanWorkerEvent, RouteMemory, SessionRuntime,
+    StatusSnapshot,
 };
 use super::session_ops::{reject_rewind_message, session_busy};
 
@@ -828,6 +829,22 @@ fn display_model_label(catalog: &ProviderCatalog, route_name: &str, model_id: &s
     model_status_label(model_id, route_name, available_provider_count(catalog))
 }
 
+fn emit_model_switch_error(view: &mut dyn SessionView, err: &shell::ModelSwitchError) {
+    let notice = match err {
+        shell::ModelSwitchError::ModelUnchanged { reason } => {
+            format!("Model unchanged: {reason}")
+        }
+        shell::ModelSwitchError::CompactedModelUnchanged { reason } => {
+            format!("Context compacted; model unchanged: {reason}")
+        }
+        shell::ModelSwitchError::UnconfirmedSamplingBlocked { reason } => {
+            format!("Model switch state unconfirmed; sampling paused: {reason}")
+        }
+    };
+    model_notice(view, &notice);
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_model_command(
     handle: &SessionHandle,
@@ -843,6 +860,58 @@ pub(crate) async fn handle_model_command(
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
 ) {
+    if let Some(mut pending) = start_model_switch(
+        handle,
+        id,
+        &None,
+        queue,
+        compact_rx,
+        rewind_rx,
+        skills_rx,
+        reload_rx,
+        config_path,
+        catalog,
+        memory,
+        status,
+        view,
+    )
+    .await
+    {
+        let res = (&mut pending.rx).await;
+        view.set_ui_operation(None);
+        let mut images_omitted_noted = false;
+        finish_model_switch(
+            pending,
+            res,
+            catalog,
+            memory,
+            status,
+            &mut images_omitted_noted,
+            view,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_model_switch(
+    handle: &SessionHandle,
+    id: Option<String>,
+    pending_model_switch: &Option<PendingModelSwitch>,
+    queue: &PromptQueueView,
+    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
+    config_path: Option<&Path>,
+    catalog: &mut ProviderCatalog,
+    memory: &mut RouteMemory,
+    status: &mut StatusSnapshot,
+    view: &mut dyn SessionView,
+) -> Option<PendingModelSwitch> {
+    if pending_model_switch.is_some() {
+        model_notice(view, "Model switch already in progress");
+        return None;
+    }
     match id {
         None => {
             let inputs = memory.endpoint_inputs.clone();
@@ -877,7 +946,7 @@ pub(crate) async fn handle_model_command(
                     .await
                 {
                     model_notice(view, &format!("failed to update routes: {err}"));
-                    return;
+                    return None;
                 }
                 sampler::invalidate_header_commands();
                 memory.set_catalog_with_provider_origins(
@@ -907,22 +976,34 @@ pub(crate) async fn handle_model_command(
             {
                 dump_model_catalog(view, &current, &entries);
             }
+            None
         }
         Some(id) => {
             let routes = memory.routes();
-            apply_model_id(
-                handle, &id, queue, compact_rx, rewind_rx, skills_rx, reload_rx, catalog, &routes,
-                memory, status, view,
+            start_model_switch_id(
+                handle,
+                &id,
+                pending_model_switch,
+                queue,
+                compact_rx,
+                rewind_rx,
+                skills_rx,
+                reload_rx,
+                catalog,
+                &routes,
+                memory,
+                status,
+                view,
             )
-            .await;
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn apply_model_id(
+fn start_model_switch_id(
     handle: &SessionHandle,
     id: &str,
+    pending_model_switch: &Option<PendingModelSwitch>,
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
@@ -931,35 +1012,42 @@ pub(crate) async fn apply_model_id(
     catalog: &ProviderCatalog,
     routes: &[shell::RouteSnapshot],
     memory: &RouteMemory,
-    status: &mut StatusSnapshot,
+    status: &StatusSnapshot,
     view: &mut dyn SessionView,
-) {
+) -> Option<PendingModelSwitch> {
+    if pending_model_switch.is_some() {
+        model_notice(view, "Model switch already in progress");
+        return None;
+    }
     let resolved = match resolve_model_token(catalog, id) {
         Ok(resolved) => resolved,
         Err(ModelTokenError::Unknown { token }) if token_is_current_session(&token, status) => {
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
-            return;
+            return None;
         }
         Err(ModelTokenError::Unknown { .. }) => {
             model_notice(view, "unknown model");
-            return;
+            return None;
         }
         Err(ModelTokenError::Ambiguous { token, choices }) => {
             model_notice(
                 view,
                 &format!("ambiguous model: {token} ({})", choices.join(", ")),
             );
-            return;
+            return None;
         }
     };
     let same = status.route_name == resolved.route_name && status.model_id == resolved.model.id;
-    if session_busy(queue, compact_rx, rewind_rx) || skills_rx.is_some() || reload_rx.is_some() {
+    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
+        || skills_rx.is_some()
+        || reload_rx.is_some()
+    {
         if same {
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
         } else {
             model_notice(view, "busy");
         }
-        return;
+        return None;
     }
     let current_endpoint = memory
         .live
@@ -972,58 +1060,188 @@ pub(crate) async fn apply_model_id(
     });
     let endpoint_changed =
         matched.is_some_and(|route| session_endpoint_changed(&current_endpoint, &route.endpoint));
-    match handle
-        .set_route(resolved.route_name.clone(), resolved.model.id.clone())
-        .await
+    let rx = match handle
+        .start_switch_model_with_recovery(resolved.route_name.clone(), resolved.model.id.clone())
     {
-        Ok(()) => {
-            let label = display_model_label(catalog, &resolved.route_name, &resolved.model.id);
-            let label_changed = status.model != label;
-            let was_auto = status.effort_auto;
-            let was_thinking = status.thinking;
-            let was_reasoning = status.reasoning;
-            if !same {
-                remember_resolved_model(catalog, status, &resolved);
-            } else if endpoint_changed
-                || matched.is_some_and(|route| route.reasoning != status.reasoning)
-            {
-                if let Some(route) = matched {
-                    status.reasoning = route.reasoning;
-                    status.thinking_map = route.thinking_map.clone();
-                    status.accepts_images = route.endpoint.accepts_images;
-                    status.thinking = clamp_retained_thinking(
-                        route.reasoning,
-                        &route.thinking_map,
-                        status.thinking,
-                    );
-                    if !status.reasoning {
-                        status.effort_auto = false;
-                    }
-                }
-                if label_changed {
-                    status.model = label;
-                }
-            } else if label_changed {
-                status.model = label;
-            }
-            if !same || endpoint_changed || was_reasoning != status.reasoning {
-                refresh_status_windows(routes, status, &resolved.route_name, &resolved.model.id);
-            }
-            if !same
-                || label_changed
-                || was_auto != status.effort_auto
-                || was_thinking != status.thinking
-                || was_reasoning != status.reasoning
-            {
-                publish_model_footer(view, status, catalog);
-            }
-            view.set_context_window(status.context_window);
-            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
-            if (!same || label_changed) && !view.hosts_overlays() {
-                view.system(&format!("model {}", status.model), SystemKind::Info);
+        Ok(rx) => rx,
+        Err(err) => {
+            emit_model_switch_error(view, &err);
+            return None;
+        }
+    };
+    if matched.is_some_and(|route| {
+        route.endpoint.context_window_overridden && route.endpoint.context_window > 0
+    }) {
+        let target = display_model_label(catalog, &resolved.route_name, &resolved.model.id);
+        view.set_ui_operation(Some(crate::ui::UiOperation::SwitchingModel { target }));
+    }
+    Some(PendingModelSwitch {
+        resolved,
+        same,
+        endpoint_changed,
+        matched_route: matched.cloned(),
+        rx,
+    })
+}
+
+pub(crate) fn finish_model_switch(
+    pending: PendingModelSwitch,
+    res: Result<
+        Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>,
+        oneshot::error::RecvError,
+    >,
+    catalog: &ProviderCatalog,
+    memory: &RouteMemory,
+    status: &mut StatusSnapshot,
+    images_omitted_noted: &mut bool,
+    view: &mut dyn SessionView,
+) {
+    let routes = memory.routes();
+    finish_model_switch_with_routes(
+        pending,
+        res,
+        catalog,
+        &routes,
+        memory,
+        status,
+        images_omitted_noted,
+        view,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_model_switch_with_routes(
+    pending: PendingModelSwitch,
+    res: Result<
+        Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>,
+        oneshot::error::RecvError,
+    >,
+    catalog: &ProviderCatalog,
+    routes: &[shell::RouteSnapshot],
+    memory: &RouteMemory,
+    status: &mut StatusSnapshot,
+    images_omitted_noted: &mut bool,
+    view: &mut dyn SessionView,
+) {
+    let success = match res {
+        Ok(Ok(success)) => success,
+        Ok(Err(err)) => {
+            emit_model_switch_error(view, &err);
+            return;
+        }
+        Err(_) => {
+            model_notice(view, "Model unchanged: session closed");
+            return;
+        }
+    };
+    *images_omitted_noted = false;
+    let PendingModelSwitch {
+        resolved,
+        same,
+        endpoint_changed,
+        matched_route,
+        ..
+    } = pending;
+    let matched = matched_route.as_ref();
+    let label = display_model_label(catalog, &resolved.route_name, &resolved.model.id);
+    let label_changed = status.model != label;
+    let was_auto = status.effort_auto;
+    let was_thinking = status.thinking;
+    let was_reasoning = status.reasoning;
+    apply_resolved_status(
+        catalog,
+        status,
+        &resolved,
+        same,
+        endpoint_changed,
+        matched,
+        &label,
+        label_changed,
+    );
+    if !same || endpoint_changed || was_reasoning != status.reasoning {
+        refresh_status_windows(routes, status, &resolved.route_name, &resolved.model.id);
+    }
+    let live = memory
+        .live
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let live_matches_success = (live.route_name == success.route_name
+        || (live.route_name.is_empty() && success.route_name == "default"))
+        && live.model_id == success.model_id
+        && matched.is_none_or(|m| {
+            m.reasoning == live.reasoning
+                && m.endpoint.base_url == live.endpoint.base_url
+                && m.thinking_map == live.thinking_map
+        });
+    if live_matches_success {
+        status.accepts_images = live.endpoint.accepts_images;
+        status.prompt_cache_enabled = live.endpoint.prompt_cache.enabled;
+        status.max_completion_tokens = live.endpoint.max_completion_tokens;
+        if live.endpoint.context_window > 0 {
+            status.context_window = live.endpoint.context_window;
+        }
+        if !live.endpoint.base_url.is_empty() {
+            status.base_url = live.endpoint.base_url;
+        }
+        if !status.reasoning {
+            status.effort_auto = false;
+        }
+    }
+    if !same
+        || label_changed
+        || was_auto != status.effort_auto
+        || was_thinking != status.thinking
+        || was_reasoning != status.reasoning
+    {
+        publish_model_footer(view, status, catalog);
+    }
+    view.set_context_window(status.context_window);
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
+    if (!same || label_changed) && !view.hosts_overlays() {
+        view.system(&format!("model {}", status.model), SystemKind::Info);
+    }
+    if matches!(
+        success.fit_status,
+        shell::ModelSwitchFitStatus::SkippedUnknownWindow
+    ) {
+        ephemeral_info(
+            view,
+            "Target context window unknown; fit check skipped (next-turn overflow recovery remains active)",
+            ToastKind::Info,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_resolved_status(
+    catalog: &ProviderCatalog,
+    status: &mut StatusSnapshot,
+    resolved: &ResolvedModel,
+    same: bool,
+    endpoint_changed: bool,
+    matched: Option<&shell::RouteSnapshot>,
+    label: &str,
+    label_changed: bool,
+) {
+    if !same {
+        remember_resolved_model(catalog, status, resolved);
+    } else if endpoint_changed || matched.is_some_and(|route| route.reasoning != status.reasoning) {
+        if let Some(route) = matched {
+            status.reasoning = route.reasoning;
+            status.thinking_map = route.thinking_map.clone();
+            status.accepts_images = route.endpoint.accepts_images;
+            status.thinking =
+                clamp_retained_thinking(route.reasoning, &route.thinking_map, status.thinking);
+            if !status.reasoning {
+                status.effort_auto = false;
             }
         }
-        Err(err) => model_notice(view, &err),
+        if label_changed {
+            status.model = label.to_string();
+        }
+    } else if label_changed {
+        status.model = label.to_string();
     }
 }
 
@@ -1850,13 +2068,14 @@ pub(crate) fn start_mcp_reconnect(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    pending_model_switch: &Option<PendingModelSwitch>,
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     mcp_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     view: &mut dyn SessionView,
     server: String,
 ) {
     let overlay_open = view.overlay_open(OverlayKind::Mcps);
-    if session_busy(queue, compact_rx, rewind_rx)
+    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
         || handle.extension_snapshot().in_flight.is_some()
         || mcp_rx.is_some()
         || reload_rx.is_some()
@@ -1921,13 +2140,14 @@ pub(crate) fn start_resources_reload(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    pending_model_switch: &Option<PendingModelSwitch>,
     mcp_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     skill_toggle_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     reload_rx: &mut Option<oneshot::Receiver<Result<String, String>>>,
     view: &mut dyn SessionView,
 ) {
-    if session_busy(queue, compact_rx, rewind_rx)
+    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
         || handle.extension_snapshot().in_flight.is_some()
         || mcp_rx.is_some()
         || skills_rx.is_some()
@@ -1948,12 +2168,13 @@ pub(crate) fn start_skills_reload(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    pending_model_switch: &Option<PendingModelSwitch>,
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     view: &mut dyn SessionView,
 ) {
     let overlay_open = view.overlay_open(OverlayKind::Skills);
-    if session_busy(queue, compact_rx, rewind_rx)
+    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
         || handle.extension_snapshot().in_flight.is_some()
         || skills_rx.is_some()
         || reload_rx.is_some()
@@ -1973,6 +2194,7 @@ pub(crate) fn try_invoke_skill(
     echoed: &mut HashSet<String>,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    pending_model_switch: &Option<PendingModelSwitch>,
     skills_cache: &[SkillInfo],
     view: &mut dyn SessionView,
     name: String,
@@ -1998,7 +2220,7 @@ pub(crate) fn try_invoke_skill(
                 handle,
                 queue,
                 echoed,
-                compact_rx.is_some(),
+                compact_rx.is_some() || pending_model_switch.is_some(),
                 view,
                 invoke_name,
                 args,
@@ -2018,6 +2240,7 @@ pub(crate) struct SkillToggleContext<'a> {
     pub queue: &'a PromptQueueView,
     pub compact_rx: &'a Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: &'a Option<oneshot::Receiver<RewindReport>>,
+    pub pending_model_switch: &'a Option<PendingModelSwitch>,
     pub skills_rx: &'a Option<oneshot::Receiver<Result<(), String>>>,
     pub reload_rx: &'a Option<oneshot::Receiver<Result<String, String>>>,
     pub skill_toggle_rx: &'a mut Option<oneshot::Receiver<Result<(), String>>>,
@@ -2037,6 +2260,7 @@ pub(crate) fn toggle_skill_enabled(
         queue,
         compact_rx,
         rewind_rx,
+        pending_model_switch,
         skills_rx,
         reload_rx,
         skill_toggle_rx,
@@ -2046,7 +2270,7 @@ pub(crate) fn toggle_skill_enabled(
         skill_home,
     } = context;
     let overlay_open = view.overlay_open(OverlayKind::Skills);
-    if session_busy(queue, compact_rx, rewind_rx)
+    if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
         || skills_rx.is_some()
         || reload_rx.is_some()
         || skill_toggle_rx.is_some()

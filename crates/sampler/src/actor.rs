@@ -173,6 +173,7 @@ pub async fn run(
                 request,
                 token_estimate,
                 config: resolved,
+                discovered_windows,
                 permit,
                 endpoint_generation,
             } => {
@@ -190,7 +191,12 @@ pub async fn run(
                                 && current.provider_scope == resolved.provider_scope
                             {
                                 install_guarded_windows(current, &resolved);
-                                sync_runtime(&runtime, &windows_tx, current);
+                                sync_runtime_discovery(
+                                    &runtime,
+                                    &windows_tx,
+                                    current,
+                                    discovered_windows,
+                                );
                             }
                         }
                     }
@@ -272,7 +278,7 @@ pub async fn run(
                 }
                 cache_limit = CacheLimit::default();
                 let installing_first = config.is_none();
-                sync_runtime(&runtime, &windows_tx, &built);
+                sync_runtime_endpoint(&runtime, &windows_tx, &built);
                 if installing_first {
                     for reply in pending_bindings.drain(..) {
                         reply.send(&built, cache_limit.clone(), false);
@@ -310,6 +316,7 @@ pub async fn run(
                 provider_id,
                 model,
                 discovered,
+                discovered_windows,
                 permit,
             } => {
                 if let Some(access) = &access {
@@ -339,7 +346,7 @@ pub async fn run(
                         discovered.max_completion_tokens,
                         discovered.parallel_tool_calls,
                     ) {
-                        sync_runtime(&runtime, &windows_tx, current);
+                        sync_runtime_discovery(&runtime, &windows_tx, current, discovered_windows);
                     }
                     continue;
                 }
@@ -351,7 +358,7 @@ pub async fn run(
                             .prompt_cache
                             .unwrap_or(true);
                 }
-                sync_runtime(&runtime, &windows_tx, &discovered);
+                sync_runtime_discovery(&runtime, &windows_tx, &discovered, discovered_windows);
                 flush_pending(
                     &discovered,
                     &cache_limit,
@@ -413,15 +420,16 @@ fn spawn_guarded_resolution(
             biased;
             _ = cancel.cancelled() => None,
             _ = access.stop.cancelled() => None,
-            config = access.resolve_config(permit.clone(), &client) => Some(config),
+            resolved = access.resolve_config(permit.clone(), &client) => Some(resolved),
         };
-        if let Some(config) = resolved {
+        if let Some((config, discovered_windows)) = resolved {
             let _ = cmd_tx.send(SamplerCommand::GuardedReady {
                 cache_limit,
                 request_id,
                 request,
                 token_estimate,
                 config,
+                discovered_windows,
                 permit,
                 endpoint_generation,
             });
@@ -472,20 +480,53 @@ pub(crate) fn config_from_endpoint_update(
     })
 }
 
-fn sync_runtime(
+fn sync_runtime_endpoint(
     runtime: &Mutex<SamplerRuntimeConfig>,
     windows_tx: &tokio::sync::watch::Sender<(u64, u32)>,
     config: &SamplerConfig,
 ) {
     let mut runtime = lock_runtime(runtime);
-    runtime.context_window = config.context_window;
-    runtime.max_completion_tokens = config.max_completion_tokens;
-    runtime.parallel_tool_calls = config.parallel_tool_calls;
+    sync_runtime_fields(&mut runtime, config);
+    runtime.discovered_context_window = None;
+    runtime.discovered_max_completion_tokens = None;
     publish_model_windows(
         windows_tx,
         config.context_window,
         config.max_completion_tokens,
     );
+}
+
+fn sync_runtime_discovery(
+    runtime: &Mutex<SamplerRuntimeConfig>,
+    windows_tx: &tokio::sync::watch::Sender<(u64, u32)>,
+    config: &SamplerConfig,
+    discovered_windows: (Option<u64>, Option<u32>),
+) {
+    let mut runtime = lock_runtime(runtime);
+    sync_runtime_fields(&mut runtime, config);
+    if !config.context_window_overridden {
+        if let Some(window) = discovered_windows.0.filter(|&w| w > 0) {
+            runtime.discovered_context_window = Some(window);
+        }
+    }
+    if !config.max_completion_tokens_overridden {
+        if let Some(max_out) = discovered_windows.1.filter(|&m| m > 0) {
+            runtime.discovered_max_completion_tokens = Some(max_out);
+        }
+    }
+    publish_model_windows(
+        windows_tx,
+        config.context_window,
+        config.max_completion_tokens,
+    );
+}
+
+fn sync_runtime_fields(runtime: &mut SamplerRuntimeConfig, config: &SamplerConfig) {
+    runtime.context_window = config.context_window;
+    runtime.max_completion_tokens = config.max_completion_tokens;
+    runtime.context_window_overridden = config.context_window_overridden;
+    runtime.max_completion_tokens_overridden = config.max_completion_tokens_overridden;
+    runtime.parallel_tool_calls = config.parallel_tool_calls;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -589,6 +630,9 @@ fn spawn_request(
     }
     let mut config = config.clone();
     if !cancel.is_cancelled() {
+        if let Some(cap) = request.max_output_tokens().filter(|&cap| cap > 0) {
+            config.max_completion_tokens = config.max_completion_tokens.min(cap);
+        }
         match resolve_output_budget(
             token_estimate,
             config.context_window,
@@ -1844,6 +1888,7 @@ mod tests {
             max_completion_tokens: old.max_completion_tokens,
             auto_compact_threshold_percent: old.auto_compact_threshold_percent,
             parallel_tool_calls: old.parallel_tool_calls,
+            ..SamplerRuntimeConfig::default()
         }));
         let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
         let (events, _) = broadcast::channel(8);
@@ -1863,6 +1908,7 @@ mod tests {
             provider_id: config.provider_scope.provider_id.clone(),
             model: config.model.clone(),
             discovered: config,
+            discovered_windows: (None, None),
             permit: None,
         };
         let observation = tokio::time::timeout(Duration::from_secs(3), async {
@@ -1951,6 +1997,7 @@ mod tests {
             max_completion_tokens: old.max_completion_tokens,
             auto_compact_threshold_percent: old.auto_compact_threshold_percent,
             parallel_tool_calls: old.parallel_tool_calls,
+            ..SamplerRuntimeConfig::default()
         }));
         let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
         let (events, _) = broadcast::channel(8);
@@ -1970,6 +2017,7 @@ mod tests {
             provider_id: config.provider_scope.provider_id.clone(),
             model: config.model.clone(),
             discovered: config,
+            discovered_windows: (None, None),
             permit: None,
         };
         let observation = tokio::time::timeout(Duration::from_secs(3), async {
@@ -2067,6 +2115,7 @@ mod tests {
             max_completion_tokens: old.max_completion_tokens,
             auto_compact_threshold_percent: old.auto_compact_threshold_percent,
             parallel_tool_calls: old.parallel_tool_calls,
+            ..SamplerRuntimeConfig::default()
         }));
         let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
         let (events, _) = broadcast::channel(8);
@@ -2173,6 +2222,140 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("blocking prepare must finish after release");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_request_clamps_output_budget_to_request_max_output_tokens() {
+        use crate::handle::SamplerHandle;
+        use crate::SamplingEvent;
+        use protocol::{ConversationItem, ConversationRequest, RequestBuilder};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        let sse = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let mut cfg = scoped(&format!("{}/v1", server.uri()), 0, 32_000);
+        cfg.auth_scheme = AuthScheme::None;
+        cfg.model_discovery = false;
+        cfg.context_window_overridden = true;
+        cfg.max_completion_tokens = 4_096;
+        cfg.max_completion_tokens_overridden = true;
+        let scope = cfg.provider_scope.clone();
+        let handle = SamplerHandle::spawn(cfg);
+        let mut events = handle.subscribe();
+
+        for (id, cap) in [("req-small", 768u32), ("req-large", 16_384u32)] {
+            let mut builder = RequestBuilder::adopt(
+                ConversationRequest::new(
+                    scope.clone(),
+                    vec![ConversationItem::user("hello")],
+                    vec![],
+                ),
+                None,
+            )
+            .unwrap();
+            builder.set_max_output_tokens(Some(cap));
+            handle
+                .submit_for_turn(id.into(), builder.freeze(), None, None)
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match events.recv().await.unwrap() {
+                        SamplingEvent::Completed { request_id, .. } if request_id == id => break,
+                        SamplingEvent::Error {
+                            request_id, error, ..
+                        } if request_id == id => panic!("unexpected error for {id}: {error}"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("request must complete");
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first_body: serde_json::Value = requests[0].body_json().unwrap();
+        let second_body: serde_json::Value = requests[1].body_json().unwrap();
+        assert_eq!(first_body["max_completion_tokens"], 768);
+        assert_eq!(second_body["max_completion_tokens"], 4_096);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sampler_handle_tracks_discovered_window_provenance_separately_from_defaults() {
+        use crate::config::DEFAULT_CONTEXT_WINDOW;
+        use crate::handle::SamplerHandle;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mut no_discovery = scoped("https://no-discovery.invalid/v1", 0, DEFAULT_CONTEXT_WINDOW);
+        no_discovery.model = "m".into();
+        no_discovery.provider_scope.model = "m".into();
+        no_discovery.model_discovery = false;
+        no_discovery.context_window_overridden = false;
+        no_discovery.max_completion_tokens = DEFAULT_MAX_COMPLETION_TOKENS;
+        no_discovery.max_completion_tokens_overridden = false;
+        let default_handle = SamplerHandle::spawn(no_discovery);
+        assert_eq!(default_handle.discovered_windows(), (None, None));
+
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{
+                    "id": "m",
+                    "context_window": 256_000,
+                    "max_output_tokens": 4_096
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut discovered_cfg = scoped(&format!("{}/v1", server.uri()), 0, DEFAULT_CONTEXT_WINDOW);
+        discovered_cfg.auth_scheme = AuthScheme::None;
+        discovered_cfg.model = "m".into();
+        discovered_cfg.provider_scope.model = "m".into();
+        discovered_cfg.model_discovery = true;
+        discovered_cfg.context_window_overridden = false;
+        discovered_cfg.max_completion_tokens = DEFAULT_MAX_COMPLETION_TOKENS;
+        discovered_cfg.max_completion_tokens_overridden = false;
+        let handle = SamplerHandle::spawn(discovered_cfg);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.discovered_windows() != (Some(256_000), Some(4_096)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("discovery must populate discovered_windows even when context_window == 256_000");
+
+        let mut switched = handle.current_endpoint();
+        switched.base_url = "https://other.invalid/v1".into();
+        switched.model = "other-model".into();
+        switched.model_discovery = false;
+        switched.context_window = DEFAULT_CONTEXT_WINDOW;
+        switched.context_window_overridden = false;
+        switched.max_completion_tokens = DEFAULT_MAX_COMPLETION_TOKENS;
+        switched.max_completion_tokens_overridden = false;
+        let reset_handle = handle.clone();
+        tokio::task::spawn_blocking(move || reset_handle.update_endpoint(switched))
+            .await
+            .unwrap()
+            .expect("endpoint switch");
+        assert_eq!(handle.discovered_windows(), (None, None));
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) {

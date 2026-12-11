@@ -2436,6 +2436,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     let mut skills_cache = Vec::new();
     let mut reload_rx = None;
     let mut delete_rx = None;
+    let mut pending_model_switch = None;
     let mut pending_line = None;
     let mut pending_rewind = None;
     let mut after_cancel = crate::session_ui::AfterCancel::None;
@@ -2460,6 +2461,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         &mut skills_cache,
         &mut reload_rx,
         &mut delete_rx,
+        &mut pending_model_switch,
         &mut pending_line,
         &mut pending_rewind,
         &mut after_cancel,
@@ -4349,6 +4351,7 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
     let mut skills_cache = Vec::new();
     let mut reload_rx = None;
     let mut delete_rx = None;
+    let mut pending_model_switch = None;
     let mut pending_line = None;
     let mut pending_rewind = None;
     let mut after_cancel = AfterCancel::None;
@@ -4371,6 +4374,7 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
             &mut skills_cache,
             &mut reload_rx,
             &mut delete_rx,
+            &mut pending_model_switch,
             &mut pending_line,
             &mut pending_rewind,
             &mut after_cancel,

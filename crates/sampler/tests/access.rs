@@ -1027,3 +1027,53 @@ async fn pc_fallback_guarded_auth_and_replay_scope() {
     assert_eq!(fallback_sent(&first).await, [true, false, false]);
     assert_eq!(fallback_sent(&second).await, [true, false, false, true]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_handle_tracks_discovered_window_provenance_and_resets_on_endpoint_switch() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{
+                "id": "m",
+                "context_window": 256_000,
+                "max_output_tokens": 4_096
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = config(&server);
+    cfg.model_discovery = true;
+    cfg.context_window = 256_000;
+    cfg.context_window_overridden = false;
+    cfg.max_completion_tokens = 8_192;
+    cfg.max_completion_tokens_overridden = false;
+
+    let handle = SamplerHandle::spawn_with_access(cfg.clone(), Source::new(cfg));
+    timeout(Duration::from_secs(2), async {
+        while handle.discovered_windows() != (Some(256_000), Some(4_096)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(
+        "guarded discovery must populate discovered_windows even when context_window == 256_000",
+    );
+
+    let mut switched = handle.current_endpoint();
+    switched.base_url = "https://other.invalid/v1".into();
+    switched.model = "other-model".into();
+    switched.model_discovery = false;
+    switched.context_window = 256_000;
+    switched.context_window_overridden = false;
+    switched.max_completion_tokens = 8_192;
+    switched.max_completion_tokens_overridden = false;
+    let reset_handle = handle.clone();
+    tokio::task::spawn_blocking(move || reset_handle.update_endpoint(switched))
+        .await
+        .unwrap()
+        .expect("endpoint switch");
+    assert_eq!(handle.discovered_windows(), (None, None));
+}

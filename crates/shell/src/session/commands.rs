@@ -554,6 +554,11 @@ pub enum SessionCommand {
         model_id: String,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    SwitchModelWithRecovery {
+        route_name: String,
+        model_id: String,
+        respond_to: oneshot::Sender<Result<super::ModelSwitchSuccess, super::ModelSwitchError>>,
+    },
     SetEffort {
         level: ThinkingLevel,
         respond_to: oneshot::Sender<Result<(), String>>,

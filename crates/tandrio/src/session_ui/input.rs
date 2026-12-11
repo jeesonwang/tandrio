@@ -52,6 +52,7 @@ impl SessionRuntime {
             || self.rewind_rx.is_some()
             || self.compact_rx.is_some()
             || self.reload_rx.is_some()
+            || self.pending_model_switch.is_some()
         {
             Some("session operation in progress")
         } else {
@@ -288,7 +289,19 @@ impl SessionRuntime {
                     session_operation_error(view, "cannot rewind while reload is running");
                     return None;
                 }
-                if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) {
+                if self.pending_model_switch.is_some() {
+                    session_operation_error(
+                        view,
+                        "cannot rewind while model switch is in progress",
+                    );
+                    return None;
+                }
+                if session_busy(
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &self.pending_model_switch,
+                ) {
                     session_operation_error(view, reject_rewind_message(self.rewind_rx.is_some()));
                     return None;
                 }
@@ -318,10 +331,10 @@ impl SessionRuntime {
                     session_operation_error(view, "delete already in progress");
                     return None;
                 }
-                if cancellable_busy(&self.queue, &self.compact_rx) {
+                if cancellable_busy(&self.queue, &self.compact_rx, &self.pending_model_switch) {
                     request_cancel(&self.handle, &mut self.cancel_wait);
                     self.after_cancel = AfterCancel::Delete;
-                    if self.queue.busy() {
+                    if self.queue.busy() || self.pending_model_switch.is_some() {
                         view.set_cancelling();
                     }
                 } else {
@@ -351,12 +364,19 @@ impl SessionRuntime {
                     return None;
                 }
                 let tasks_busy = has_active_or_pending_background_tasks(&self.handle);
-                if session_busy(&self.queue, &self.compact_rx, &self.rewind_rx) || tasks_busy {
+                if session_busy(
+                    &self.queue,
+                    &self.compact_rx,
+                    &self.rewind_rx,
+                    &self.pending_model_switch,
+                ) || tasks_busy
+                {
                     session_operation_error(
                         view,
                         reject_fork_message(
                             self.compact_rx.is_some(),
                             self.rewind_rx.is_some(),
+                            self.pending_model_switch.is_some(),
                             tasks_busy,
                         ),
                     );
@@ -464,6 +484,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
+                    &self.pending_model_switch,
                     &mut self.cancel_wait,
                     &mut self.replace_phase,
                     &self.factory,
@@ -477,6 +498,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
+                    &self.pending_model_switch,
                     &self.reload_rx,
                     &mut self.mcp_rx,
                     view,
@@ -490,6 +512,7 @@ impl SessionRuntime {
                     &self.queue,
                     &self.compact_rx,
                     &self.rewind_rx,
+                    &self.pending_model_switch,
                     &self.reload_rx,
                     &mut self.skills_rx,
                     view,
@@ -503,6 +526,7 @@ impl SessionRuntime {
                         queue: &self.queue,
                         compact_rx: &self.compact_rx,
                         rewind_rx: &self.rewind_rx,
+                        pending_model_switch: &self.pending_model_switch,
                         skills_rx: &self.skills_rx,
                         reload_rx: &self.reload_rx,
                         skill_toggle_rx: &mut self.skill_toggle_rx,
@@ -785,6 +809,7 @@ impl SessionRuntime {
                 let root_outstanding = ctrl_c_work_outstanding(
                     &self.queue,
                     &self.compact_rx,
+                    &self.pending_model_switch,
                     has_root_ask,
                     extension_busy,
                 );
@@ -841,7 +866,7 @@ impl SessionRuntime {
                 }
                 let warnings = handle_exit_with_warnings(
                     &self.handle,
-                    cancellable_busy(&self.queue, &self.compact_rx),
+                    cancellable_busy(&self.queue, &self.compact_rx, &self.pending_model_switch),
                 )
                 .await;
                 view.add_exit_warnings(warnings);
@@ -859,7 +884,7 @@ impl SessionRuntime {
                 }
                 let warnings = handle_exit_with_warnings(
                     &self.handle,
-                    cancellable_busy(&self.queue, &self.compact_rx),
+                    cancellable_busy(&self.queue, &self.compact_rx, &self.pending_model_switch),
                 )
                 .await;
                 view.add_exit_warnings(warnings);

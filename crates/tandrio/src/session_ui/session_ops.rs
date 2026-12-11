@@ -21,7 +21,7 @@ use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, SessionView};
 
 use super::overlay_build::session_operation_error;
 use super::restore::{plan_restore, RestoreApply, RestoreCapture};
-use super::runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime};
+use super::runtime::{AfterCancel, CancelWait, PendingModelSwitch, RouteMemory, SessionRuntime};
 use super::UiOperation;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -147,6 +147,7 @@ pub(crate) struct ReplaceBusy {
     pub(crate) queue: bool,
     pub(crate) compact: bool,
     pub(crate) rewind: bool,
+    pub(crate) model_switch: bool,
 }
 
 impl ReplaceBusy {
@@ -154,11 +155,13 @@ impl ReplaceBusy {
         queue: &PromptQueueView,
         compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
         rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+        pending_model_switch: &Option<PendingModelSwitch>,
     ) -> Self {
         Self {
             queue: queue.busy(),
             compact: compact_rx.is_some(),
             rewind: rewind_rx.is_some(),
+            model_switch: pending_model_switch.is_some(),
         }
     }
 }
@@ -170,7 +173,7 @@ pub(crate) fn start_session_replace(
 ) -> SessionReplacePhase {
     if busy.rewind {
         SessionReplacePhase::WaitingForOperation(request)
-    } else if busy.queue || busy.compact {
+    } else if busy.queue || busy.compact || busy.model_switch {
         SessionReplacePhase::Cancelling(request)
     } else {
         enter_creating(request, factory)
@@ -224,7 +227,7 @@ pub(crate) fn apply_replace_phase_to_view(phase: &SessionReplacePhase, view: &mu
     view.set_session_replace_pending(true);
     match phase {
         SessionReplacePhase::Creating { request, .. } => {
-            view.set_ui_operation(Some(request.operation));
+            view.set_ui_operation(Some(request.operation.clone()));
         }
         SessionReplacePhase::Cancelling(_) => view.set_cancelling(),
         SessionReplacePhase::WaitingForOperation(_) => {}
@@ -239,17 +242,23 @@ pub(crate) fn clear_replace_ui(view: &mut dyn SessionView) {
 pub(crate) fn cancellable_busy(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    pending_model_switch: &Option<PendingModelSwitch>,
 ) -> bool {
-    queue.busy() || compact_rx.is_some()
+    queue.busy() || compact_rx.is_some() || pending_model_switch.is_some()
 }
 
 pub(crate) fn ctrl_c_work_outstanding(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
+    pending_model_switch: &Option<PendingModelSwitch>,
     has_ask: bool,
     extension_busy: bool,
 ) -> bool {
-    queue.running_prompt_id.is_some() || compact_rx.is_some() || has_ask || extension_busy
+    queue.running_prompt_id.is_some()
+        || compact_rx.is_some()
+        || pending_model_switch.is_some()
+        || has_ask
+        || extension_busy
 }
 
 pub(crate) fn handle_ctrl_c(
@@ -405,6 +414,7 @@ pub(crate) fn request_session_replace(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    pending_model_switch: &Option<PendingModelSwitch>,
     cancel_wait: &mut Option<CancelWait>,
     replace_phase: &mut Option<SessionReplacePhase>,
     factory: &SessionFactory,
@@ -412,8 +422,8 @@ pub(crate) fn request_session_replace(
 ) {
     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
-    let busy = ReplaceBusy::from_state(queue, compact_rx, rewind_rx);
-    if (busy.queue || busy.compact) && !busy.rewind {
+    let busy = ReplaceBusy::from_state(queue, compact_rx, rewind_rx, pending_model_switch);
+    if (busy.queue || busy.compact || busy.model_switch) && !busy.rewind {
         request_cancel(handle, cancel_wait);
     }
     let phase = start_session_replace(request, busy, factory);
@@ -438,6 +448,7 @@ pub(crate) async fn install_prepared_session(
     skills_cache: &mut Vec<SkillInfo>,
     reload_rx: &mut Option<oneshot::Receiver<Result<String, String>>>,
     delete_rx: &mut Option<oneshot::Receiver<Result<(), DeleteError>>>,
+    pending_model_switch: &mut Option<PendingModelSwitch>,
     pending_line: &mut Option<String>,
     pending_rewind: &mut Option<u64>,
     after_cancel: &mut AfterCancel,
@@ -465,6 +476,7 @@ pub(crate) async fn install_prepared_session(
     *skills_cache = handle.skills_status();
     *reload_rx = None;
     *delete_rx = None;
+    *pending_model_switch = None;
     *pending_line = None;
     *pending_rewind = None;
     *after_cancel = AfterCancel::None;
@@ -601,8 +613,9 @@ pub(crate) fn session_busy(
     queue: &PromptQueueView,
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
+    pending_model_switch: &Option<PendingModelSwitch>,
 ) -> bool {
-    queue.busy() || compact_rx.is_some() || rewind_rx.is_some()
+    queue.busy() || compact_rx.is_some() || rewind_rx.is_some() || pending_model_switch.is_some()
 }
 
 pub(crate) fn reject_compact_message(compact_running: bool) -> &'static str {
@@ -635,10 +648,13 @@ pub(crate) fn has_active_or_pending_background_tasks(handle: &SessionHandle) -> 
 pub(crate) fn reject_fork_message(
     compact_running: bool,
     rewind_running: bool,
+    model_switch_running: bool,
     tasks_busy: bool,
 ) -> &'static str {
     if rewind_running {
         "cannot fork while rewind is running"
+    } else if model_switch_running {
+        "cannot fork while model switch is in progress"
     } else if compact_running {
         "cannot fork while compact is running"
     } else if tasks_busy {

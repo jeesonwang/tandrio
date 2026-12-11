@@ -257,6 +257,7 @@ fn opaque_items_are_skipped_entirely() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -294,6 +295,7 @@ fn same_backend_different_provider_scope_is_not_replayed() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -711,6 +713,7 @@ fn reasoning_content_is_replayed_on_the_following_assistant() {
         reasoning: ReasoningRequest::Omit,
         parallel_tool_calls: None,
         temperature: None,
+        max_output_tokens: None,
     };
     let messages = encode_chat_completions(&req).unwrap()["messages"].clone();
     assert_eq!(messages.as_array().unwrap().len(), 3);

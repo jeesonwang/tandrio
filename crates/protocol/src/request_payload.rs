@@ -35,6 +35,9 @@ impl RequestPayload {
     pub fn belongs_to(&self, budget: &Arc<ContentBudget>) -> bool {
         self.budget().is_some_and(|b| Arc::ptr_eq(b, budget))
     }
+    pub fn max_output_tokens(&self) -> Option<u32> {
+        self.0.request.max_output_tokens
+    }
     /// An independent copy is admitted before Clone allocates any payload.
     pub fn try_to_builder(&self) -> Result<RequestBuilder, BudgetExceeded> {
         let claim = reserve(
@@ -421,6 +424,9 @@ impl RequestBuilder {
     }
     pub fn set_parallel_tool_calls(&mut self, parallel: Option<bool>) {
         self.allocation.request.parallel_tool_calls = parallel;
+    }
+    pub fn set_max_output_tokens(&mut self, max_output_tokens: Option<u32>) {
+        self.allocation.request.max_output_tokens = max_output_tokens;
     }
     /// Change tool selection, admitting storage for the new name before copying it.
     pub fn set_tool_choice(&mut self, choice: &ToolChoice) -> Result<(), BudgetExceeded> {

@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use protocol::{ApiBackend, ConversationItem, ConversationRequest};
+use protocol::{ApiBackend, ConversationItem, ConversationRequest, ProviderScope};
 
 // Token estimates intentionally stay lightweight and provider-independent. Keep
 // additional room for chat templates and tokenizer differences that are not
@@ -34,7 +34,7 @@ impl RequestTokenEstimate {
 pub fn estimate_request_token_budget(request: &ConversationRequest) -> RequestTokenEstimate {
     let mut estimate = TokenEstimateBuilder::default();
     for item in &request.items {
-        estimate.add_item(item);
+        estimate.add_item(item, &request.provider_scope);
     }
     for tool in &request.tools {
         estimate.add_text(&tool.name);
@@ -157,7 +157,7 @@ impl TokenEstimateBuilder {
             .saturating_add(count.non_ascii_chars.saturating_mul(2));
     }
 
-    fn add_item(&mut self, item: &ConversationItem) {
+    fn add_item(&mut self, item: &ConversationItem, request_scope: &ProviderScope) {
         match item {
             ConversationItem::System(item) => self.add_text(&item.content),
             ConversationItem::User(item) => {
@@ -181,6 +181,16 @@ impl TokenEstimateBuilder {
             }
             ConversationItem::SystemReminder(item) => self.add_text(&item.content),
             ConversationItem::Reasoning(item) => {
+                if &item.scope != request_scope {
+                    return;
+                }
+                if request_scope.backend == ApiBackend::ChatCompletions {
+                    if let Some(text) = item.text.as_deref().filter(|text| !text.trim().is_empty())
+                    {
+                        self.add_text(text);
+                    }
+                    return;
+                }
                 if let Some(raw) = &item.raw {
                     self.add_text(raw.as_json_str());
                 } else {
@@ -193,7 +203,9 @@ impl TokenEstimateBuilder {
                 }
             }
             ConversationItem::BackendToolCall(item) => {
-                self.add_text(item.raw.as_json_str());
+                if request_scope.backend == ApiBackend::Responses && &item.scope == request_scope {
+                    self.add_text(item.raw.as_json_str());
+                }
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
             ConversationItem::BackgroundTaskNotice(item) => {
@@ -680,5 +692,152 @@ mod tests {
             (total_bytes as u64).saturating_add(3) / 4
         );
         assert!(estimate.conservative_input_tokens() >= estimate.input_tokens());
+    }
+
+    #[test]
+    fn estimate_request_token_budget_matches_provider_scope_wire_omission() {
+        let responses_scope =
+            protocol::ProviderScope::new(protocol::ApiBackend::Responses, "openai", "gpt-test");
+        let other_responses_scope = protocol::ProviderScope::new(
+            protocol::ApiBackend::Responses,
+            "other-openai",
+            "gpt-test",
+        );
+        let messages_scope = protocol::ProviderScope::new(
+            protocol::ApiBackend::Messages,
+            "anthropic",
+            "claude-test",
+        );
+        let chat_scope = protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "openai-chat",
+            "gpt-chat",
+        );
+
+        let large_text = "t".repeat(4_096);
+        let large_encrypted = "e".repeat(16_384);
+        let large_raw = serde_json::json!({
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "payload": "r".repeat(16_384),
+        })
+        .to_string();
+
+        let base_items = vec![
+            ConversationItem::user("hello"),
+            ConversationItem::assistant("world", vec![]),
+        ];
+        let mut with_responses_state = base_items.clone();
+        with_responses_state.push(ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope: responses_scope.clone(),
+            text: Some(large_text.clone()),
+            encrypted: Some(large_encrypted.clone()),
+            id: Some("rs_1".into()),
+            raw: None,
+            duration_ms: None,
+        }));
+        with_responses_state.push(ConversationItem::BackendToolCall(
+            protocol::BackendToolCallItem {
+                scope: responses_scope.clone(),
+                id: "ws_1".into(),
+                name: "web_search_call".into(),
+                raw: protocol::ProviderRawItem::new(large_raw.clone()).unwrap(),
+                summary: None,
+            },
+        ));
+
+        let base_messages = estimate_request_token_budget(&ConversationRequest::new(
+            messages_scope.clone(),
+            base_items.clone(),
+            vec![],
+        ));
+        let foreign_messages = estimate_request_token_budget(&ConversationRequest::new(
+            messages_scope,
+            with_responses_state.clone(),
+            vec![],
+        ));
+        assert_eq!(
+            foreign_messages.input_tokens(),
+            base_messages.input_tokens(),
+            "foreign Messages scope must omit Responses reasoning and backend tool calls"
+        );
+
+        let base_other_responses = estimate_request_token_budget(&ConversationRequest::new(
+            other_responses_scope.clone(),
+            base_items.clone(),
+            vec![],
+        ));
+        let foreign_responses = estimate_request_token_budget(&ConversationRequest::new(
+            other_responses_scope,
+            with_responses_state.clone(),
+            vec![],
+        ));
+        assert_eq!(
+            foreign_responses.input_tokens(),
+            base_other_responses.input_tokens(),
+            "different Responses origin scope must omit foreign reasoning and backend tool calls"
+        );
+
+        let matching_responses = estimate_request_token_budget(&ConversationRequest::new(
+            responses_scope,
+            with_responses_state,
+            vec![],
+        ));
+        assert!(
+            matching_responses.input_tokens() > base_other_responses.input_tokens() + 8_000,
+            "matching Responses scope must count both Reasoning and BackendToolCall"
+        );
+
+        let mut chat_items = base_items.clone();
+        chat_items.push(ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope: chat_scope.clone(),
+            text: Some(large_text.clone()),
+            encrypted: Some(large_encrypted),
+            id: None,
+            raw: None,
+            duration_ms: None,
+        }));
+        chat_items.push(ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope: chat_scope.clone(),
+            text: Some("   \n\t  ".into()),
+            encrypted: Some("ignored-whitespace-reasoning".into()),
+            id: None,
+            raw: None,
+            duration_ms: None,
+        }));
+        chat_items.push(ConversationItem::BackendToolCall(
+            protocol::BackendToolCallItem {
+                scope: chat_scope.clone(),
+                id: "ws_chat".into(),
+                name: "web_search_call".into(),
+                raw: protocol::ProviderRawItem::new(large_raw).unwrap(),
+                summary: None,
+            },
+        ));
+        let mut expected_chat_only_text = base_items;
+        expected_chat_only_text.push(ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope: chat_scope.clone(),
+            text: Some(large_text),
+            encrypted: None,
+            id: None,
+            raw: None,
+            duration_ms: None,
+        }));
+        let chat_actual = estimate_request_token_budget(&ConversationRequest::new(
+            chat_scope.clone(),
+            chat_items,
+            vec![],
+        ));
+        let chat_expected = estimate_request_token_budget(&ConversationRequest::new(
+            chat_scope,
+            expected_chat_only_text,
+            vec![],
+        ));
+        assert_eq!(
+            chat_actual.input_tokens(),
+            chat_expected.input_tokens(),
+            "matching ChatCompletions scope must count only non-empty Reasoning.text and ignore encrypted_content and BackendToolCall"
+        );
     }
 }

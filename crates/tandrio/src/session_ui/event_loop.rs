@@ -22,8 +22,8 @@ use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 
 use super::commands::send_prompt;
 use super::overlay_build::{
-    current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
-    notify_user, refresh_mcps_overlay, session_operation_error, show_rewind_report,
+    current_only_catalog, ephemeral_info, finish_model_switch, finish_skills_reload, mcp_tools_map,
+    model_notice, notify_user, refresh_mcps_overlay, session_operation_error, show_rewind_report,
     sync_changes_parent_name, sync_changes_parent_name_for_prompt_started,
     sync_changes_parent_name_from_items, sync_skills_cache_and_view, SkillReloadContext,
 };
@@ -83,6 +83,7 @@ fn maybe_clear_idle_cancelling(rt: &SessionRuntime, view: &mut dyn SessionView) 
         && rt.replace_phase.is_none()
         && rt.queue.running_prompt_id.is_none()
         && rt.compact_rx.is_none()
+        && rt.pending_model_switch.is_none()
         && rt.mcp_rx.is_none()
         && rt.skills_rx.is_none()
         && rt.reload_rx.is_none()
@@ -435,6 +436,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         skills_cache,
         reload_rx: None,
         delete_rx: None,
+        pending_model_switch: None,
         pending_delete: false,
         pending_rewind: None,
         after_cancel: AfterCancel::None,
@@ -645,6 +647,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         max_completion_tokens,
                     } = &event
                     {
+                        if rt.pending_model_switch.is_some() {
+                            rt.images_omitted_noted = false;
+                        }
                         rt.status.context_window = *context_window;
                         rt.status.max_completion_tokens = *max_completion_tokens;
                         view.set_context_window(*context_window);
@@ -807,6 +812,42 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
                 maybe_clear_idle_cancelling(&rt, view);
             },
+            switch_res = async {
+                match rt.pending_model_switch.as_mut() {
+                    Some(pending) => Some((&mut pending.rx).await),
+                    None => None,
+                }
+            }, if rt.pending_model_switch.is_some() => {
+                let Some(pending) = rt.pending_model_switch.take() else { continue };
+                if rt.replace_phase.is_some() {
+                    if !matches!(rt.replace_phase, Some(SessionReplacePhase::Creating { .. })) {
+                        view.set_ui_operation(None);
+                    }
+                    maybe_clear_idle_cancelling(&rt, view);
+                    continue;
+                }
+                view.set_ui_operation(None);
+                if let Some(res) = switch_res {
+                    let confirmed = matches!(res, Ok(Ok(_)));
+                    finish_model_switch(
+                        pending,
+                        res,
+                        &rt.catalog,
+                        &rt.route_memory,
+                        &mut rt.status,
+                        &mut rt.images_omitted_noted,
+                        view,
+                    );
+                    if confirmed {
+                        let effort_auto = rt.handle.effort_auto();
+                        if rt.status.effort_auto != effort_auto {
+                            rt.status.effort_auto = effort_auto;
+                            publish_model_footer(view, &rt.status, &rt.catalog);
+                        }
+                    }
+                }
+                maybe_clear_idle_cancelling(&rt, view);
+            },
             mcp = async {
                 match rt.mcp_rx.as_mut() {
                     Some(rx) => Some(rx.await),
@@ -952,7 +993,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             warnings.extend(
                                 shutdown_exit_with_warnings(
                                     &rt.handle,
-                                    cancellable_busy(&rt.queue, &rt.compact_rx),
+                                    cancellable_busy(
+                                        &rt.queue,
+                                        &rt.compact_rx,
+                                        &rt.pending_model_switch,
+                                    ),
                                 )
                                 .await,
                             );
@@ -1072,6 +1117,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             &mut rt.skills_cache,
                             &mut rt.reload_rx,
                             &mut rt.delete_rx,
+                            &mut rt.pending_model_switch,
                             &mut rt.pending_line,
                             &mut rt.pending_rewind,
                             &mut rt.after_cancel,
@@ -1186,7 +1232,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     } else if !delete_pending(&rt.delete_rx, &rt.after_cancel) {
                         let warnings = handle_exit_with_warnings(
                             &rt.handle,
-                            cancellable_busy(&rt.queue, &rt.compact_rx),
+                            cancellable_busy(&rt.queue, &rt.compact_rx, &rt.pending_model_switch),
                         )
                         .await;
                         view.add_exit_warnings(warnings);
@@ -1218,7 +1264,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     } else if !delete_pending(&rt.delete_rx, &rt.after_cancel) {
                         let warnings = handle_exit_with_warnings(
                             &rt.handle,
-                            cancellable_busy(&rt.queue, &rt.compact_rx),
+                            cancellable_busy(&rt.queue, &rt.compact_rx, &rt.pending_model_switch),
                         )
                         .await;
                         view.add_exit_warnings(warnings);

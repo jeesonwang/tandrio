@@ -539,7 +539,7 @@ impl<V: SessionView> SessionView for RecordingView<V> {
         )
     }
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
-        self.ui_ops.lock().expect("ui_ops").push(operation);
+        self.ui_ops.lock().expect("ui_ops").push(operation.clone());
         self.inner.set_ui_operation(operation);
     }
     fn set_session_replace_pending(&mut self, pending: bool) {
@@ -849,6 +849,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         skills_cache: Vec::new(),
         reload_rx: None,
         delete_rx: None,
+        pending_model_switch: None,
         pending_delete: false,
         pending_rewind: None,
         after_cancel: AfterCancel::None,
@@ -1146,6 +1147,11 @@ fn spawn_idle_handle_with_command_results(
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
+                }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
@@ -1344,6 +1350,11 @@ fn spawn_latched_handle_at(
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -3053,7 +3064,7 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
     timeout(Duration::from_secs(2), async {
         loop {
             let ready =
-                ui_ops.lock().expect("ui_ops").last().copied() == Some(Some(UiOperation::Clearing));
+                ui_ops.lock().expect("ui_ops").last().cloned() == Some(Some(UiOperation::Clearing));
             if ready {
                 break;
             }
@@ -5634,6 +5645,11 @@ fn spawn_latched_compact_handle(
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
+                }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
@@ -6022,6 +6038,11 @@ fn spawn_latched_rewind_handle_at(
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -6894,6 +6915,11 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
+                }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
@@ -7073,6 +7099,11 @@ fn spawn_latched_counted_handle(
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
+                }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
@@ -7249,6 +7280,11 @@ fn spawn_gated_delete_handle(
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
+                }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
@@ -7412,6 +7448,11 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -7581,6 +7622,11 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -8061,6 +8107,11 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
+                }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
@@ -8174,7 +8225,7 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
     {
         let ops = ui_ops.lock().expect("ui_ops");
         assert_eq!(
-            ops.last().copied(),
+            ops.last().cloned(),
             Some(Some(UiOperation::Clearing)),
             "entering Creating must set the UI operation: {ops:?}"
         );
@@ -8199,7 +8250,7 @@ async fn turn_ended_during_creating_keeps_ui_operation() {
     {
         let ops = ui_ops.lock().expect("ui_ops");
         assert_eq!(
-            ops.last().copied(),
+            ops.last().cloned(),
             Some(Some(UiOperation::Clearing)),
             "TurnEnded must not clear UI Creating operation: {ops:?}"
         );
@@ -8321,6 +8372,11 @@ fn spawn_hanging_reconnect_handle() -> (
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -8787,6 +8843,11 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 | SessionCommand::SetEffort { respond_to, .. }
                 | SessionCommand::SetEffortAuto { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
+                }
+                SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                    let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                        reason: "busy".into(),
+                    }));
                 }
                 SessionCommand::QueueRemove { .. }
                 | SessionCommand::QueueBeginEdit { .. }
@@ -10442,6 +10503,7 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
     let mut skills_cache = Vec::new();
     let mut reload_rx = None;
     let mut delete_rx = None;
+    let mut pending_model_switch = None;
     let mut pending_line = None;
     let mut pending_rewind = None;
     let mut after_cancel = AfterCancel::None;
@@ -10464,6 +10526,7 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
             &mut skills_cache,
             &mut reload_rx,
             &mut delete_rx,
+            &mut pending_model_switch,
             &mut pending_line,
             &mut pending_rewind,
             &mut after_cancel,
@@ -11235,6 +11298,7 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
     let mut skills_cache = Vec::new();
     let mut reload_rx = None;
     let mut delete_rx = None;
+    let mut pending_model_switch = None;
     let mut pending_line = None;
     let mut pending_rewind = None;
     let mut after_cancel = AfterCancel::None;
@@ -11256,6 +11320,7 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
         &mut skills_cache,
         &mut reload_rx,
         &mut delete_rx,
+        &mut pending_model_switch,
         &mut pending_line,
         &mut pending_rewind,
         &mut after_cancel,
@@ -13282,6 +13347,29 @@ reasoning = false
                     }
                     let _ = respond_to.send(Ok(()));
                 }
+                SessionCommand::SwitchModelWithRecovery {
+                    route_name,
+                    model_id,
+                    respond_to,
+                } => {
+                    recorded_clone
+                        .lock()
+                        .unwrap()
+                        .push(format!("route:{model_id}"));
+                    let mut guard = live_clone.lock().unwrap();
+                    guard.route_name = route_name.clone();
+                    guard.model_id = model_id.clone();
+                    if model_id == "gpt-5-plain" {
+                        guard.reasoning = false;
+                        guard.startup_thinking = None;
+                        guard.thinking_map.clear();
+                    }
+                    let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
+                        route_name,
+                        model_id,
+                        fit_status: shell::ModelSwitchFitStatus::DirectFit,
+                    }));
+                }
                 _ => {}
             }
         }
@@ -13340,6 +13428,7 @@ reasoning = false
     assert!(rt.status.effort_auto);
     rt.dispatch_input(InputEvent::Line("/model gpt-5-plain".into()), &mut view)
         .await;
+    rt.finish_pending_model_switch_for_test(&mut view).await;
     assert!(!rt.status.effort_auto);
     assert!(!rt.status.reasoning);
 
@@ -13450,6 +13539,17 @@ reasoning = false
                 | SessionCommand::SetRoute { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
+                SessionCommand::SwitchModelWithRecovery {
+                    route_name,
+                    model_id,
+                    respond_to,
+                } => {
+                    let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
+                        route_name,
+                        model_id,
+                        fit_status: shell::ModelSwitchFitStatus::DirectFit,
+                    }));
+                }
                 _ => {}
             }
         }
@@ -13491,6 +13591,7 @@ reasoning = false
 
     rt.dispatch_input(InputEvent::Line("/model gpt-5".into()), &mut view)
         .await;
+    rt.finish_pending_model_switch_for_test(&mut view).await;
     assert!(!rt.status.reasoning, "reasoning must update to false");
     assert!(
         !rt.status.effort_auto,
@@ -13610,6 +13711,17 @@ reasoning = false
                 | SessionCommand::SetRoute { respond_to, .. } => {
                     let _ = respond_to.send(Ok(()));
                 }
+                SessionCommand::SwitchModelWithRecovery {
+                    route_name,
+                    model_id,
+                    respond_to,
+                } => {
+                    let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
+                        route_name,
+                        model_id,
+                        fit_status: shell::ModelSwitchFitStatus::DirectFit,
+                    }));
+                }
                 _ => {}
             }
         }
@@ -13637,6 +13749,7 @@ reasoning = false
 
     rt.dispatch_input(InputEvent::Line("/model gpt-5".into()), &mut view)
         .await;
+    rt.finish_pending_model_switch_for_test(&mut view).await;
     assert!(!rt.status.reasoning, "reasoning must update to false");
     assert!(
         !rt.status.effort_auto,
@@ -21079,4 +21192,930 @@ mod resume_live_source_tests {
         assert_eq!(code, 0);
         assert_eq!(shared_tui.lock().unwrap().bound_changes_parent_name, None);
     }
+}
+
+struct PendingSwitchRequest {
+    route_name: String,
+    model_id: String,
+    respond_to:
+        tokio::sync::oneshot::Sender<Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>>,
+}
+
+struct ModelSwitchLoopFixture {
+    _dir: tempfile::TempDir,
+    input_tx: mpsc::UnboundedSender<InputEvent>,
+    event_tx: shell::SessionEventSender,
+    systems: Arc<Mutex<Vec<String>>>,
+    toasts: Arc<Mutex<Vec<String>>>,
+    ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
+    input_text: Arc<Mutex<Option<String>>>,
+    cancelling: Arc<AtomicUsize>,
+    turn_begun: Arc<AtomicUsize>,
+    model_footers: ModelFooterLog,
+    shared_tui: Arc<Mutex<TuiView>>,
+    switch_requests: Arc<Mutex<std::collections::VecDeque<PendingSwitchRequest>>>,
+    switch_notified: Arc<tokio::sync::Notify>,
+    switch_count: Arc<AtomicUsize>,
+    queued_prompts: Arc<Mutex<Vec<(String, shell::FollowUpRoute)>>>,
+    prompt_notified: Arc<tokio::sync::Notify>,
+    cancel_notified: Arc<tokio::sync::Notify>,
+    routes: Vec<shell::RouteSnapshot>,
+    live_slot: Arc<Mutex<shell::RouteSnapshot>>,
+    ui: tokio::task::JoinHandle<i32>,
+    actor: tokio::task::JoinHandle<()>,
+}
+
+async fn wait_until<F: FnMut() -> bool>(mut pred: F, label: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !pred() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {label}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+impl ModelSwitchLoopFixture {
+    async fn spawn() -> Self {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.toml");
+        let toml = r#"
+provider = "openai"
+model = "gpt-5"
+
+[[providers]]
+id = "openai"
+api = "chat_completions"
+base_url = "https://api.example.com/v1"
+api_key = "test-key"
+
+[[providers.models]]
+id = "gpt-5"
+context_window = 128000
+max_completion_tokens = 4096
+
+[[providers.models]]
+id = "gpt-5-mini"
+context_window = 16384
+max_completion_tokens = 1024
+
+[[providers.models]]
+id = "small-model"
+context_window = 8192
+max_completion_tokens = 1024
+
+[[providers.models]]
+id = "unknown-model"
+model_discovery = false
+"#;
+        std::fs::write(&config_path, toml).expect("write config.toml");
+        let cfg = crate::config::load_config(
+            &crate::Cli::try_parse_from(["tandrio"]).expect("cli"),
+            &crate::EnvSnapshot::default(),
+            Some(toml),
+        )
+        .expect("load_config");
+        let (startup, routes) = crate::route_snapshots(&cfg);
+        let live_slot = Arc::new(Mutex::new(startup.clone()));
+
+        let mut sampler = test_sampler_config();
+        sampler.model = startup.model_id.clone();
+        sampler.base_url = startup.endpoint.base_url.clone();
+        sampler.context_window = startup.endpoint.context_window;
+        sampler.max_completion_tokens = startup.endpoint.max_completion_tokens;
+
+        let mut wiring = test_wiring()
+            .with_route_catalog(routes.clone(), cfg.catalog.default_thinking_level)
+            .with_route_slots(startup.clone(), Arc::clone(&live_slot))
+            .with_active_route(startup);
+        let route_memory = crate::session_ui::RouteMemory::install(&mut wiring, &sampler);
+        let catalog = cfg.catalog;
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = shell::session_event_channel();
+        let event_tx_keep = event_tx.clone();
+        let handle = shell::SessionHandle::from_parts(
+            cmd_tx,
+            event_rx,
+            "model-switch-ui-test".into(),
+            dir.path().to_path_buf(),
+            dir.path().join("session.jsonl"),
+            Arc::new(AtomicPermission::allow_all()),
+        );
+        let events = handle.subscribe().expect("subscribe");
+
+        let switch_requests = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let switch_notified = Arc::new(tokio::sync::Notify::new());
+        let switch_count = Arc::new(AtomicUsize::new(0));
+        let queued_prompts = Arc::new(Mutex::new(Vec::new()));
+        let prompt_notified = Arc::new(tokio::sync::Notify::new());
+        let cancel_notified = Arc::new(tokio::sync::Notify::new());
+
+        let actor_switches = Arc::clone(&switch_requests);
+        let actor_switch_notify = Arc::clone(&switch_notified);
+        let actor_switch_count = Arc::clone(&switch_count);
+        let actor_prompts = Arc::clone(&queued_prompts);
+        let actor_prompt_notify = Arc::clone(&prompt_notified);
+        let actor_cancel_notify = Arc::clone(&cancel_notified);
+
+        let actor = tokio::spawn(async move {
+            let _keep_events = event_tx_keep;
+            let mut held_prompts: Vec<(
+                String,
+                String,
+                Vec<protocol::ImageSpan>,
+                tokio::sync::oneshot::Sender<shell::TurnOutcome>,
+            )> = Vec::new();
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    SessionCommand::SwitchModelWithRecovery {
+                        route_name,
+                        model_id,
+                        respond_to,
+                    } => {
+                        actor_switch_count.fetch_add(1, Ordering::SeqCst);
+                        actor_switches
+                            .lock()
+                            .expect("switches")
+                            .push_back(PendingSwitchRequest {
+                                route_name,
+                                model_id,
+                                respond_to,
+                            });
+                        actor_switch_notify.notify_waiters();
+                    }
+                    SessionCommand::Prompt {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        respond_to,
+                        accepted_to,
+                        client_submission,
+                    } => {
+                        drop(client_submission);
+                        if let Some(tx) = accepted_to {
+                            let _ = tx.send(Err(chat::PromptInsertError::NotInserted));
+                        }
+                        actor_prompts
+                            .lock()
+                            .expect("prompts")
+                            .push((text.clone(), route));
+                        held_prompts.push((prompt_id, text, image_spans, respond_to));
+                        actor_prompt_notify.notify_waiters();
+                    }
+                    SessionCommand::Cancel {
+                        drop_queue,
+                        quiet_drop,
+                        respond_to,
+                    } => {
+                        assert!(drop_queue && quiet_drop, "expected quiet drop cancel");
+                        let restored = held_prompts
+                            .drain(..)
+                            .map(|(prompt_id, text, image_spans, tx)| {
+                                drop(tx);
+                                shell::RestoredQueueItem {
+                                    prompt_id,
+                                    text,
+                                    image_spans,
+                                }
+                            })
+                            .collect();
+                        let _ = respond_to.send(restored);
+                        actor_cancel_notify.notify_waiters();
+                    }
+                    SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                        let _ = respond_to.send(Ok(()));
+                    }
+                    SessionCommand::ConfirmShutdown { respond_to } => {
+                        let _ = respond_to.send(Ok(()));
+                        break;
+                    }
+                    SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                        let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
+                        break;
+                    }
+                    SessionCommand::Shutdown => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let shared_tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+        let mut view = RecordingView::with_inner(SharedTuiView(Arc::clone(&shared_tui)));
+        let systems = Arc::clone(&view.systems);
+        let toasts = Arc::clone(&view.toasts);
+        let ui_ops = Arc::clone(&view.ui_ops);
+        let input_text = Arc::clone(&view.input_text);
+        let cancelling = Arc::clone(&view.cancelling);
+        let turn_begun = Arc::clone(&view.turn_begun);
+        let model_footers = view.model_footers.clone();
+
+        let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+        let live_threshold = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+        let ui = tokio::spawn(async move {
+            crate::session_ui::run_session_loop_with_max_turns(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                Some(input_rx),
+                None,
+                None,
+                sampler,
+                None,
+                factory,
+                Some(config_path),
+                FollowUpBehavior::Queue,
+                None,
+                None,
+                live_threshold,
+                ThemePreference::Oscura,
+                RunEditCards::Expanded,
+                ShowTimestamps::On,
+                route_memory,
+                Some(catalog),
+                None,
+                &mut view,
+            )
+            .await
+        });
+
+        wait_until(
+            || {
+                model_footers
+                    .lock()
+                    .expect("footers")
+                    .last()
+                    .is_some_and(|(id, _)| id == "gpt-5")
+            },
+            "initial model footer",
+        )
+        .await;
+
+        Self {
+            _dir: dir,
+            input_tx,
+            event_tx,
+            systems,
+            toasts,
+            ui_ops,
+            input_text,
+            cancelling,
+            turn_begun,
+            model_footers,
+            shared_tui,
+            switch_requests,
+            switch_notified,
+            switch_count,
+            queued_prompts,
+            prompt_notified,
+            cancel_notified,
+            routes,
+            live_slot,
+            ui,
+            actor,
+        }
+    }
+
+    async fn next_switch(&self) -> PendingSwitchRequest {
+        loop {
+            let notified = self.switch_notified.notified();
+            if let Some(req) = self.switch_requests.lock().expect("switches").pop_front() {
+                return req;
+            }
+            timeout(Duration::from_secs(5), notified)
+                .await
+                .expect("SwitchModelWithRecovery request");
+        }
+    }
+
+    fn has_notice(&self, exact: &str) -> bool {
+        self.toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .any(|m| m == exact)
+            || self
+                .systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .any(|m| m == exact)
+    }
+
+    fn notice_count(&self, exact: &str) -> usize {
+        self.toasts
+            .lock()
+            .expect("toasts")
+            .iter()
+            .filter(|m| m.as_str() == exact)
+            .count()
+            + self
+                .systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .filter(|m| m.as_str() == exact)
+                .count()
+    }
+
+    fn update_live_route(&self, model_id: &str) {
+        let matched = self
+            .routes
+            .iter()
+            .find(|r| r.model_id == model_id)
+            .expect("route snapshot")
+            .clone();
+        *self.live_slot.lock().expect("live_slot") = matched;
+    }
+
+    async fn shutdown(self) {
+        let _ = self.input_tx.send(InputEvent::Line("/exit".into()));
+        let code = timeout(Duration::from_secs(5), self.ui)
+            .await
+            .expect("ui shutdown")
+            .expect("ui task");
+        assert_eq!(code, 0);
+        let _ = timeout(Duration::from_secs(5), self.actor).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn picker_closes_only_after_confirmed_switch_and_stays_open_on_error() {
+    let fx = ModelSwitchLoopFixture::spawn().await;
+
+    fx.input_tx.send(InputEvent::Line("/model".into())).unwrap();
+    wait_until(
+        || fx.shared_tui.lock().unwrap().overlays.model.is_some(),
+        "model picker opens",
+    )
+    .await;
+
+    let target_id = loop {
+        let selected = fx
+            .shared_tui
+            .lock()
+            .unwrap()
+            .overlays
+            .model
+            .as_ref()
+            .map(|m| m.entries[m.selected].model_id.clone())
+            .expect("model overlay");
+        if selected == "gpt-5-mini" {
+            break selected;
+        }
+        let down = crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(fx
+            .shared_tui
+            .lock()
+            .unwrap()
+            .handle_crossterm(down)
+            .is_none());
+    };
+    assert_eq!(target_id, "gpt-5-mini");
+
+    let submit_ev = fx
+        .shared_tui
+        .lock()
+        .unwrap()
+        .handle_crossterm(enter_key())
+        .expect("picker submit emits /model");
+    fx.input_tx.send(submit_ev).unwrap();
+
+    let first_req = fx.next_switch().await;
+    assert_eq!(first_req.model_id, "gpt-5-mini");
+    assert!(
+        fx.shared_tui.lock().unwrap().overlays.model.is_some(),
+        "picker must remain open while SwitchModelWithRecovery is pending"
+    );
+    wait_until(
+        || {
+            fx.ui_ops
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .any(|op| matches!(op, UiOperation::SwitchingModel { target } if target.contains("gpt-5-mini")))
+        },
+        "SwitchingModel progress op",
+    )
+    .await;
+    assert_eq!(
+        fx.model_footers
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(m, _)| m.as_str()),
+        Some("gpt-5"),
+        "footer must remain unchanged before switch confirmation"
+    );
+
+    let _ = first_req
+        .respond_to
+        .send(Err(shell::ModelSwitchError::ModelUnchanged {
+            reason: "upstream timeout".into(),
+        }));
+
+    wait_until(
+        || {
+            fx.has_notice("Model unchanged: upstream timeout")
+                && fx.ui_ops.lock().unwrap().last() == Some(&None)
+        },
+        "error notice and cleared UI op",
+    )
+    .await;
+    assert!(
+        fx.shared_tui.lock().unwrap().overlays.model.is_some(),
+        "picker must stay open on ModelUnchanged error"
+    );
+    assert_eq!(
+        fx.model_footers
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(m, _)| m.as_str()),
+        Some("gpt-5"),
+        "footer must stay gpt-5 after failure"
+    );
+
+    let retry_ev = fx
+        .shared_tui
+        .lock()
+        .unwrap()
+        .handle_crossterm(enter_key())
+        .expect("retry picker submit emits /model");
+    fx.input_tx.send(retry_ev).unwrap();
+
+    let second_req = fx.next_switch().await;
+    fx.update_live_route("gpt-5-mini");
+    let _ = second_req.respond_to.send(Ok(shell::ModelSwitchSuccess {
+        route_name: second_req.route_name,
+        model_id: second_req.model_id,
+        fit_status: shell::ModelSwitchFitStatus::DirectFit,
+    }));
+
+    wait_until(
+        || {
+            fx.shared_tui.lock().unwrap().overlays.model.is_none()
+                && fx
+                    .model_footers
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|(id, _)| id == "gpt-5-mini")
+        },
+        "picker closes and footer updates on confirmation",
+    )
+    .await;
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_cancels_pending_switch_and_prompts_queue_while_switching() {
+    let fx = ModelSwitchLoopFixture::spawn().await;
+
+    fx.input_tx
+        .send(InputEvent::Line("/model small-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+    assert_eq!(req.model_id, "small-model");
+
+    wait_until(
+        || {
+            fx.ui_ops
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|op| matches!(op, Some(UiOperation::SwitchingModel { .. })))
+        },
+        "SwitchingModel op active",
+    )
+    .await;
+
+    fx.input_tx
+        .send(InputEvent::Line("queued mid-switch prompt".into()))
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while fx.queued_prompts.lock().unwrap().is_empty() {
+            fx.prompt_notified.notified().await;
+        }
+    })
+    .await
+    .expect("mid-switch prompt queued");
+    assert_eq!(
+        fx.queued_prompts.lock().unwrap().as_slice(),
+        [(
+            "queued mid-switch prompt".to_string(),
+            shell::FollowUpRoute::Queue
+        )]
+    );
+    assert_eq!(
+        fx.turn_begun.load(Ordering::SeqCst),
+        0,
+        "mid-switch queued prompt must not begin turn prematurely"
+    );
+
+    fx.input_tx
+        .send(InputEvent::CtrlC {
+            queue_edit_aborted: false,
+            editing_prompt_id: None,
+            edit_stash: None,
+        })
+        .unwrap();
+    timeout(Duration::from_secs(5), fx.cancel_notified.notified())
+        .await
+        .expect("Ctrl+C dispatches SessionCommand::Cancel");
+    assert!(fx.cancelling.load(Ordering::SeqCst) >= 1);
+
+    let _ = req
+        .respond_to
+        .send(Err(shell::ModelSwitchError::ModelUnchanged {
+            reason: "cancelled".into(),
+        }));
+
+    wait_until(
+        || {
+            fx.has_notice("Model unchanged: cancelled")
+                && fx
+                    .input_text
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .is_some_and(|s| s.contains("queued mid-switch prompt"))
+                && fx.ui_ops.lock().unwrap().last() == Some(&None)
+        },
+        "cancelled notice and restored queued prompt",
+    )
+    .await;
+    assert_eq!(
+        fx.model_footers
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(m, _)| m.as_str()),
+        Some("gpt-5"),
+        "cancelled switch must leave active model unchanged"
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_model_switch_is_rejected_while_pending() {
+    let fx = ModelSwitchLoopFixture::spawn().await;
+
+    fx.input_tx
+        .send(InputEvent::Line("/model small-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+    assert_eq!(fx.switch_count.load(Ordering::SeqCst), 1);
+
+    fx.input_tx
+        .send(InputEvent::Line("/model gpt-5-mini".into()))
+        .unwrap();
+    fx.input_tx.send(InputEvent::Line("/model".into())).unwrap();
+
+    wait_until(
+        || fx.notice_count("Model switch already in progress") >= 2,
+        "two duplicate switch rejection notices",
+    )
+    .await;
+    assert_eq!(
+        fx.switch_count.load(Ordering::SeqCst),
+        1,
+        "duplicate /model must not dispatch a second SwitchModelWithRecovery"
+    );
+    assert!(
+        fx.shared_tui.lock().unwrap().overlays.model.is_none(),
+        "bare /model while pending must not open picker overlay"
+    );
+
+    fx.update_live_route("small-model");
+    let _ = req.respond_to.send(Ok(shell::ModelSwitchSuccess {
+        route_name: req.route_name,
+        model_id: req.model_id,
+        fit_status: shell::ModelSwitchFitStatus::Compacted,
+    }));
+    wait_until(
+        || {
+            fx.model_footers
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(id, _)| id == "small-model")
+        },
+        "in-flight switch still completes cleanly",
+    )
+    .await;
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_window_switch_skips_preparing_progress_and_emits_warning() {
+    let fx = ModelSwitchLoopFixture::spawn().await;
+    let unknown_route = fx
+        .routes
+        .iter()
+        .find(|r| r.model_id == "unknown-model")
+        .expect("unknown-model route");
+    assert!(
+        !unknown_route.endpoint.context_window_overridden,
+        "test fixture requires unknown-model to have context_window_overridden = false"
+    );
+
+    fx.input_tx
+        .send(InputEvent::Line("/model unknown-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+    assert_eq!(req.model_id, "unknown-model");
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !fx.ui_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|op| matches!(op, UiOperation::SwitchingModel { .. })),
+        "unknown target window must not show Preparing context progress"
+    );
+
+    fx.update_live_route("unknown-model");
+    let _ = req.respond_to.send(Ok(shell::ModelSwitchSuccess {
+        route_name: req.route_name,
+        model_id: req.model_id,
+        fit_status: shell::ModelSwitchFitStatus::SkippedUnknownWindow,
+    }));
+
+    wait_until(
+        || {
+            fx.has_notice(
+                "Target context window unknown; fit check skipped (next-turn overflow recovery remains active)",
+            ) && fx
+                .model_footers
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(id, _)| id == "unknown-model")
+        },
+        "unknown-window warning and footer update",
+    )
+    .await;
+
+    fx.shutdown().await;
+}
+
+#[test]
+fn subagent_view_still_rejects_slash_model_command() {
+    assert!(!crate::input::is_subagent_allowed_command(
+        &SlashCommand::Model { id: None }
+    ));
+    assert!(!crate::input::is_subagent_allowed_command(
+        &SlashCommand::Model {
+            id: Some("small-model".into())
+        }
+    ));
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.open_live_subagent("child-agent".into());
+    assert!(!v.subagent_view_stack.is_empty());
+
+    for cmd in ["/model", "/model small-model"] {
+        v.toast = None;
+        v.input.set_text(cmd);
+        assert_eq!(
+            v.handle_crossterm(enter_key()),
+            None,
+            "{cmd} must be rejected while viewing subagent transcript"
+        );
+        assert!(
+            v.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Only available in root session")),
+            "expected root-only toast for {cmd}: {:?}",
+            v.toast.as_ref().map(|t| t.text.as_str())
+        );
+        assert!(v.overlays.model.is_none());
+        assert_eq!(v.input.buffer(), cmd);
+        v.input.clear();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn error_notices_preserve_model_and_surface_exact_compacted_and_unconfirmed_text() {
+    let fx = ModelSwitchLoopFixture::spawn().await;
+
+    fx.input_tx
+        .send(InputEvent::Line("/model small-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+    let _ = req
+        .respond_to
+        .send(Err(shell::ModelSwitchError::CompactedModelUnchanged {
+            reason: "post-compact overflow".into(),
+        }));
+    wait_until(
+        || fx.has_notice("Context compacted; model unchanged: post-compact overflow"),
+        "CompactedModelUnchanged notice",
+    )
+    .await;
+    assert_eq!(
+        fx.model_footers
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(m, _)| m.as_str()),
+        Some("gpt-5")
+    );
+
+    fx.input_tx
+        .send(InputEvent::Line("/model gpt-5-mini".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+    let _ = req
+        .respond_to
+        .send(Err(shell::ModelSwitchError::UnconfirmedSamplingBlocked {
+            reason: "route save unconfirmed".into(),
+        }));
+    wait_until(
+        || fx.has_notice("Model switch state unconfirmed; sampling paused: route save unconfirmed"),
+        "UnconfirmedSamplingBlocked notice",
+    )
+    .await;
+    assert_eq!(
+        fx.model_footers
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(m, _)| m.as_str()),
+        Some("gpt-5")
+    );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn images_omitted_noted_resets_on_confirmed_switch_and_model_windows() {
+    // 1. Direct SessionRuntime check: failure keeps images_omitted_noted=true, confirmation resets to false.
+    {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let toml = r#"
+provider = "openai"
+model = "gpt-5"
+
+[[providers]]
+id = "openai"
+api = "chat_completions"
+base_url = "https://api.example.com/v1"
+api_key = "test-key"
+
+[[providers.models]]
+id = "gpt-5"
+context_window = 128000
+max_completion_tokens = 4096
+
+[[providers.models]]
+id = "small-model"
+context_window = 8192
+max_completion_tokens = 1024
+"#;
+        let cfg = crate::config::load_config(
+            &crate::Cli::try_parse_from(["tandrio"]).expect("cli"),
+            &crate::EnvSnapshot::default(),
+            Some(toml),
+        )
+        .expect("load_config");
+        let (startup, routes) = crate::route_snapshots(&cfg);
+        let live_slot = Arc::new(Mutex::new(startup.clone()));
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = shell::session_event_channel();
+        let handle = shell::SessionHandle::from_parts(
+            cmd_tx,
+            event_rx,
+            "images-omitted-rt-test".into(),
+            dir.path().to_path_buf(),
+            dir.path().join("session.jsonl"),
+            Arc::new(AtomicPermission::allow_all()),
+        );
+        let actor = tokio::spawn(async move {
+            let mut fail_next = true;
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::SwitchModelWithRecovery {
+                    route_name,
+                    model_id,
+                    respond_to,
+                } = cmd
+                {
+                    if fail_next {
+                        fail_next = false;
+                        let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                            reason: "rejected".into(),
+                        }));
+                    } else {
+                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
+                            route_name,
+                            model_id,
+                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
+                        }));
+                    }
+                }
+            }
+        });
+
+        let mut rt = runtime_with_handle(handle);
+        rt.catalog = cfg.catalog;
+        rt.route_memory
+            .set_routes(routes, protocol::ThinkingLevel::Medium);
+        *rt.route_memory.live.lock().unwrap() = startup;
+        let _ = live_slot;
+        rt.images_omitted_noted = true;
+
+        let mut view = RecordingView::new();
+        rt.dispatch_input(InputEvent::Line("/model small-model".into()), &mut view)
+            .await;
+        rt.finish_pending_model_switch_for_test(&mut view).await;
+        assert!(
+            rt.images_omitted_noted,
+            "failed switch must not reset images_omitted_noted"
+        );
+
+        rt.dispatch_input(InputEvent::Line("/model small-model".into()), &mut view)
+            .await;
+        rt.finish_pending_model_switch_for_test(&mut view).await;
+        assert!(
+            !rt.images_omitted_noted,
+            "confirmed switch Ok(success) must reset images_omitted_noted"
+        );
+        drop(rt);
+        let _ = actor.await;
+    }
+
+    // 2. Live event_loop check: ModelWindows while pending_model_switch.is_some() resets
+    //    images_omitted_noted so mid-commit ImagesOmitted isn't swallowed, and Ok(success)
+    //    resets it again for subsequent turns.
+    let fx = ModelSwitchLoopFixture::spawn().await;
+    let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
+    wait_until(
+        || fx.notice_count("images omitted for this model") == 1,
+        "initial images omitted notice",
+    )
+    .await;
+
+    // Duplicate ImagesOmitted on the same model is suppressed while images_omitted_noted == true.
+    let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(fx.notice_count("images omitted for this model"), 1);
+
+    fx.input_tx
+        .send(InputEvent::Line("/model small-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+
+    // Emit ModelWindows + ImagesOmitted as SessionActor does during commit before switch_res arrives.
+    let _ = fx.event_tx.send(SessionEvent::ModelWindows {
+        context_window: 8192,
+        max_completion_tokens: 1024,
+    });
+    let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
+    wait_until(
+        || fx.notice_count("images omitted for this model") == 2,
+        "ModelWindows during pending_model_switch allows commit ImagesOmitted notice",
+    )
+    .await;
+
+    fx.update_live_route("small-model");
+    let _ = req.respond_to.send(Ok(shell::ModelSwitchSuccess {
+        route_name: req.route_name,
+        model_id: req.model_id,
+        fit_status: shell::ModelSwitchFitStatus::DirectFit,
+    }));
+    wait_until(
+        || {
+            fx.model_footers
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(id, _)| id == "small-model")
+        },
+        "footer switched to small-model",
+    )
+    .await;
+
+    let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
+    wait_until(
+        || fx.notice_count("images omitted for this model") == 3,
+        "confirmed Ok(success) reset images_omitted_noted for next turn",
+    )
+    .await;
+
+    fx.shutdown().await;
 }

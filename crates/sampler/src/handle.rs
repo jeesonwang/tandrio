@@ -277,6 +277,7 @@ pub(crate) enum SamplerCommand {
         request: RequestPayload,
         token_estimate: RequestTokenEstimate,
         config: SamplerConfig,
+        discovered_windows: (Option<u64>, Option<u32>),
         permit: Arc<PermitSnapshot>,
         endpoint_generation: u64,
     },
@@ -286,6 +287,7 @@ pub(crate) enum SamplerCommand {
         provider_id: String,
         model: String,
         discovered: SamplerConfig,
+        discovered_windows: (Option<u64>, Option<u32>),
         permit: Option<SamplingPermit>,
     },
     PromptCacheSwitch {
@@ -433,6 +435,10 @@ pub(crate) fn publish_model_windows(
 pub(crate) struct SamplerRuntimeConfig {
     pub context_window: u64,
     pub max_completion_tokens: u32,
+    pub context_window_overridden: bool,
+    pub max_completion_tokens_overridden: bool,
+    pub discovered_context_window: Option<u64>,
+    pub discovered_max_completion_tokens: Option<u32>,
     pub parallel_tool_calls: Option<bool>,
     pub auto_compact_threshold_percent: u8,
 }
@@ -442,6 +448,10 @@ impl Default for SamplerRuntimeConfig {
         Self {
             context_window: DEFAULT_CONTEXT_WINDOW,
             max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
+            context_window_overridden: false,
+            max_completion_tokens_overridden: false,
+            discovered_context_window: None,
+            discovered_max_completion_tokens: None,
             parallel_tool_calls: None,
             auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
         }
@@ -468,22 +478,37 @@ pub(crate) fn spawn_model_discovery(
             },
             None => None,
         };
-        if let Some((access, permit)) = access.as_ref().zip(permit.as_ref()) {
-            let endpoint_generation = config.generation;
-            config = access
-                .resolve_config(permit.snapshot.clone(), &client)
+        let discovered_windows =
+            if let Some((access, permit)) = access.as_ref().zip(permit.as_ref()) {
+                let endpoint_generation = config.generation;
+                let (resolved, discovered) = access
+                    .resolve_config(permit.snapshot.clone(), &client)
+                    .await;
+                config = resolved;
+                config.generation = endpoint_generation;
+                discovered
+            } else {
+                let capabilities = crate::models::apply_discovered_model_capabilities_with_client(
+                    &mut config,
+                    &client,
+                )
                 .await;
-            config.generation = endpoint_generation;
-        } else {
-            crate::models::apply_discovered_model_capabilities_with_client(&mut config, &client)
-                .await;
-        }
+                (
+                    (!config.context_window_overridden)
+                        .then_some(capabilities.context_window)
+                        .flatten(),
+                    (!config.max_completion_tokens_overridden)
+                        .then_some(capabilities.max_completion_tokens)
+                        .flatten(),
+                )
+            };
         let _ = discovery_tx.send(SamplerCommand::DiscoveryFinished {
             generation,
             backend,
             provider_id,
             model,
             discovered: config,
+            discovered_windows,
             permit,
         });
     });
@@ -562,6 +587,10 @@ impl SamplerHandle {
         let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
             context_window: config.context_window,
             max_completion_tokens: config.max_completion_tokens,
+            context_window_overridden: config.context_window_overridden,
+            max_completion_tokens_overridden: config.max_completion_tokens_overridden,
+            discovered_context_window: None,
+            discovered_max_completion_tokens: None,
             parallel_tool_calls: config.parallel_tool_calls,
             auto_compact_threshold_percent: config.auto_compact_threshold_percent,
         }));
@@ -961,6 +990,14 @@ impl SamplerHandle {
         self.runtime_config().context_window
     }
 
+    pub fn discovered_windows(&self) -> (Option<u64>, Option<u32>) {
+        let runtime = self.runtime_config();
+        (
+            runtime.discovered_context_window,
+            runtime.discovered_max_completion_tokens,
+        )
+    }
+
     /// Runtime context window and max output. Discovery publishes here without
     /// rewriting the endpoint last confirmed by `update_endpoint`.
     ///
@@ -983,6 +1020,13 @@ impl SamplerHandle {
             let mut runtime = lock_runtime(&self.runtime);
             runtime.context_window = context_window;
             runtime.max_completion_tokens = max_completion_tokens;
+            if !runtime.context_window_overridden {
+                runtime.discovered_context_window = (context_window > 0).then_some(context_window);
+            }
+            if !runtime.max_completion_tokens_overridden {
+                runtime.discovered_max_completion_tokens =
+                    (max_completion_tokens > 0).then_some(max_completion_tokens);
+            }
         }
         publish_model_windows(&self.windows_tx, context_window, max_completion_tokens);
     }

@@ -67,6 +67,7 @@ async fn early_cache_switch_preserves_named_startup_discovery() {
             provider_id: config.provider_scope.provider_id.clone(),
             model: config.model.clone(),
             discovered: config.clone(),
+            discovered_windows: (None, None),
             permit: None,
         })
         .unwrap_or_else(|_| panic!("actor open"));

@@ -46,7 +46,7 @@ use crate::subagents::{
     PersistedSessionPolicy, ProviderOrigin, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 
-const EXTENSION_BUSY: &str = "busy";
+pub(super) const EXTENSION_BUSY: &str = "busy";
 
 fn apply_permission_mode(permission: &dyn tools::PermissionHandle, mode: super::PermissionMode) {
     match mode {
@@ -170,15 +170,15 @@ pub(crate) struct SessionActor {
     // Prompt profile owned by this session.
     profile: PromptProfile,
     // Shared context used to execute conversation turns.
-    turn_ctx: TurnCtx,
+    pub(super) turn_ctx: TurnCtx,
     // The turn currently running, if any.
-    running: Option<RunningTurn>,
+    pub(super) running: Option<RunningTurn>,
     // Prompts submitted while a turn is already running.
     queued: VecDeque<QueuedPrompt>,
     queue_funding: Option<super::events::QueueFunding>,
     last_queue_state: Option<(SessionEvent, protocol::ContentReservation)>,
     config_queue: VecDeque<super::config_commit::PendingConfig>,
-    config_revision: u64,
+    pub(super) config_revision: u64,
     committing_prompt: Option<String>,
     config_durability_error: Option<String>,
     // When Some, skip drip-feed until this queued id is saved, aborted, or dropped.
@@ -186,9 +186,9 @@ pub(crate) struct SessionActor {
     // Open from a drop_queue cancel until its oneshots are sent. Presence is the cutoff.
     cancel_episode: Option<CancelEpisode>,
     // Receives commands sent to the session actor.
-    mailbox: mpsc::UnboundedReceiver<SessionCommand>,
+    pub(super) mailbox: mpsc::UnboundedReceiver<SessionCommand>,
     // Pulled from the mailbox while a cancel ack is still unsent. Run after that ack.
-    deferred: VecDeque<SessionCommand>,
+    pub(super) deferred: VecDeque<SessionCommand>,
     // Sends commands back to this actor (extension completion).
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     // Sends notifications when a turn supervisor finishes.
@@ -202,7 +202,7 @@ pub(crate) struct SessionActor {
     next_turn_generation: u64,
     next_lease_id: u64,
     active_leases: HashMap<u64, ActiveSteerLease>,
-    delete_reply: Option<oneshot::Sender<Result<(), String>>>,
+    pub(super) delete_reply: Option<oneshot::Sender<Result<(), String>>>,
     exit_after_transition: bool,
     mcp_servers: BTreeMap<String, McpServerConfig>,
     reload_seed: Option<PersistedChildConfig>,
@@ -213,17 +213,20 @@ pub(crate) struct SessionActor {
     startup_provider_origin: Option<ProviderOrigin>,
     live_config: Option<LiveRouteConfig>,
     #[cfg(any(test, feature = "test-support"))]
-    test_hooks: ActorTestHooks,
+    pub(super) test_hooks: ActorTestHooks,
     hub: SessionHub,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_with_report_replies:
         Vec<oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>>,
     shutdown_finished: bool,
-    client_insert_pending: bool,
+    pub(super) client_insert_pending: bool,
     phase: CoreTurnPhase,
-    holding_release: Option<String>,
-    /// True while a nested `poll_rewind` or `run_manual_compact` event loop is active.
-    nested_operation_active: bool,
+    pub(super) holding_release: Option<String>,
+    /// True while a nested `poll_rewind`, `run_manual_compact`, or `run_switch_model_with_recovery` event loop is active.
+    pub(super) nested_operation_active: bool,
+    /// Cached `/models`-discovered `(context_window, max_completion_tokens)` keyed by route + endpoint identity.
+    pub(super) discovered_route_windows:
+        HashMap<super::DiscoveredRouteEndpointKey, (Option<u64>, Option<u32>)>,
     /// Prompt id of a local command that must finish writing before the next sampler starts.
     local_hold: Option<String>,
     local_finish: Option<LocalFinish>,
@@ -239,16 +242,16 @@ pub(crate) struct SessionActor {
     release_starts_queue: bool,
     /// The explicit SendNow target transfers from the completed transition.
     /// Only that row may bypass an unrelated edit hold at the write barrier.
-    release_selected: Option<String>,
+    pub(super) release_selected: Option<String>,
     released_turns: HashSet<String>,
     /// Pauses automatic queue drain until the next real user prompt.
     waiting_user: bool,
     /// The initial committed window is announced once even when it matches the route.
-    windows_announced: bool,
-    route_publication_unconfirmed: bool,
+    pub(super) windows_announced: bool,
+    pub(super) route_publication_unconfirmed: bool,
     local_teardown_done: bool,
     shutdown_report: Option<Result<tools::ShutdownCleanupReport, String>>,
-    task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
+    pub(super) task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     coordinator: Arc<Mutex<super::tasks::SessionTaskCoordinator>>,
     max_turns_exhausted: bool,
     task_turn_ids: HashMap<String, Option<String>>,
@@ -325,6 +328,7 @@ impl SessionActor {
             phase: CoreTurnPhase::Idle,
             holding_release: None,
             nested_operation_active: false,
+            discovered_route_windows: HashMap::new(),
             release_starts_queue: false,
             release_selected: None,
             released_turns: HashSet::new(),
@@ -499,7 +503,7 @@ impl SessionActor {
         }
     }
 
-    fn handle_task_event_sync(&mut self, event: tools::TaskLifecycleEvent) {
+    pub(super) fn handle_task_event_sync(&mut self, event: tools::TaskLifecycleEvent) {
         self.forward_task_lifecycle_event(event.clone());
         match event {
             tools::TaskLifecycleEvent::Started(start) => {
@@ -529,7 +533,7 @@ impl SessionActor {
         }
     }
 
-    fn drain_task_events(&mut self) {
+    pub(super) fn drain_task_events(&mut self) {
         while let Ok(event) = self.task_event_rx.try_recv() {
             self.handle_task_event_sync(event);
         }
@@ -692,7 +696,7 @@ impl SessionActor {
             })
     }
 
-    fn publish_queue_state(&mut self) {
+    pub(super) fn publish_queue_state(&mut self) {
         if self.turn_ctx.events.queue_budget().is_some() && self.queue_unchanged() {
             if self.running.is_none() && self.queued.is_empty() && self.active_leases.is_empty() {
                 self.queue_funding = None;
@@ -3283,7 +3287,7 @@ impl SessionActor {
         true
     }
 
-    async fn start_released_queue(&mut self, start: bool) {
+    pub(super) async fn start_released_queue(&mut self, start: bool) {
         if self.exclusive_operation_active() {
             return;
         }
@@ -3450,7 +3454,7 @@ impl SessionActor {
         self.max_turns_exhausted
     }
 
-    async fn flush_idle_agent_inbox(&self) -> Result<(), String> {
+    pub(super) async fn flush_idle_agent_inbox(&self) -> Result<(), String> {
         if self.running.is_some()
             || self
                 .queued
@@ -5098,7 +5102,7 @@ impl SessionActor {
         let _ = respond_to.send(self.child_snapshot());
     }
 
-    async fn answer_fork_snapshot(
+    pub(super) async fn answer_fork_snapshot(
         &self,
         respond_to: oneshot::Sender<Result<ForkSnapshot, String>>,
     ) {
@@ -5937,12 +5941,80 @@ impl SessionActor {
         self.publish_live_config();
     }
 
-    fn bind_catalog_provider_origin(&mut self) {
+    pub(super) fn bind_catalog_provider_origin(&mut self) {
         self.bind_provider_origin(
             self.catalog_provider_origins
                 .get(&self.turn_ctx.route_name)
                 .cloned(),
         );
+    }
+
+    fn prune_discovered_windows_on_catalog_change(
+        &mut self,
+        old_routes: &[RouteSnapshot],
+        replaced_providers: Option<&std::collections::BTreeSet<String>>,
+    ) {
+        self.discovered_route_windows.retain(|key, _| {
+            if let Some(providers) = replaced_providers {
+                if !providers.contains(&key.route_name) {
+                    return true;
+                }
+            }
+            self.turn_ctx.routes.iter().any(|r| {
+                r.route_name == key.route_name
+                    && r.model_id == key.model_id
+                    && key.matches_endpoint(&r.endpoint)
+            })
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let active_key = (
+                self.turn_ctx.route_name.clone(),
+                self.turn_ctx.provider_scope.model.clone(),
+            );
+            let active_endpoint = self.turn_ctx.sampler.current_endpoint();
+            self.test_hooks
+                .test_discovered_window_overrides
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|(route_name, model_id), _| {
+                    if let Some(providers) = replaced_providers {
+                        if !providers.contains(route_name) {
+                            return true;
+                        }
+                    }
+                    let Some(new_route) = self
+                        .turn_ctx
+                        .routes
+                        .iter()
+                        .find(|r| r.route_name == *route_name && r.model_id == *model_id)
+                    else {
+                        return false;
+                    };
+                    let old_endpoint = old_routes
+                        .iter()
+                        .find(|r| r.route_name == *route_name && r.model_id == *model_id)
+                        .map(|r| &r.endpoint)
+                        .or_else(|| {
+                            (active_key.0 == *route_name && active_key.1 == *model_id)
+                                .then_some(&active_endpoint)
+                        })
+                        .or_else(|| {
+                            self.turn_ctx
+                                .startup_route
+                                .as_ref()
+                                .filter(|r| r.route_name == *route_name && r.model_id == *model_id)
+                                .map(|r| &r.endpoint)
+                        });
+                    old_endpoint.is_some_and(|old| {
+                        old.base_url == new_route.endpoint.base_url
+                            && old.api_backend == new_route.endpoint.api_backend
+                            && old.models_url == new_route.endpoint.models_url
+                    })
+                });
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = old_routes;
     }
 
     async fn replace_route_catalog(
@@ -5967,7 +6039,8 @@ impl SessionActor {
                     .apply_prompt_cache_switch(global);
             }
         }
-        self.turn_ctx.routes = routes;
+        let old_routes = std::mem::replace(&mut self.turn_ctx.routes, routes);
+        self.prune_discovered_windows_on_catalog_change(&old_routes, None);
         self.turn_ctx.default_thinking_level = default_thinking_level;
         self.turn_ctx
             .aux_model
@@ -6079,6 +6152,11 @@ impl SessionActor {
             | SessionCommand::SkillsReload { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
+            SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                let _ = respond_to.send(Err(super::ModelSwitchError::ModelUnchanged {
+                    reason: "session shut down".into(),
+                }));
+            }
             SessionCommand::ReloadResources { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
@@ -6186,7 +6264,7 @@ impl SessionActor {
         None
     }
 
-    async fn shutdown_session(&mut self) -> bool {
+    pub(super) async fn shutdown_session(&mut self) -> bool {
         if self.shutdown_finished {
             return true;
         }
@@ -6543,7 +6621,7 @@ impl SessionActor {
         let _ = respond_to.send(Err("unknown model".into()));
     }
 
-    fn committed_config(&self) -> super::CommittedConfig {
+    pub(super) fn committed_config(&self) -> super::CommittedConfig {
         let endpoint =
             super::in_effect_endpoint(&self.turn_ctx.sampler, self.turn_ctx.accepts_images);
         self.committed_config_with_endpoint(
@@ -6709,7 +6787,7 @@ impl SessionActor {
         });
     }
 
-    fn unavailable_providers(&self) -> std::collections::BTreeSet<String> {
+    pub(super) fn unavailable_providers(&self) -> std::collections::BTreeSet<String> {
         let provider = self
             .hub
             .disabled_providers
@@ -6896,14 +6974,17 @@ impl SessionActor {
 
     /// Route persistence can wait on the writer. Cancellation remains a control
     /// lane even while the configuration transaction owns the safe point.
-    async fn append_config_route(&mut self, route: protocol::RouteItem) -> Result<(), String> {
+    pub(super) async fn append_config_route(
+        &mut self,
+        route: protocol::RouteItem,
+    ) -> Result<(), String> {
         let chat = self.turn_ctx.chat.clone();
         self.await_config_route(chat.append_route(route))
             .await
             .map_err(|_| "route save failed".to_owned())
     }
 
-    async fn await_config_route(
+    pub(super) async fn await_config_route(
         &mut self,
         append: impl std::future::Future<Output = chat::ChatResult<()>>,
     ) -> chat::ChatResult<()> {
@@ -6947,7 +7028,7 @@ impl SessionActor {
     #[cfg(not(any(test, feature = "test-support")))]
     async fn await_config_commit_inject_pause(&mut self) {}
 
-    async fn commit_pending_config(&mut self) {
+    pub(super) async fn commit_pending_config(&mut self) {
         let previous_phase = self.phase;
         self.phase = CoreTurnPhase::CommittingConfig;
         self.await_config_commit_inject_pause().await;
@@ -7012,10 +7093,15 @@ impl SessionActor {
                             .iter()
                             .map(|route| route.route_name.clone())
                             .collect();
+                        let old_routes = self.turn_ctx.routes.clone();
                         self.turn_ctx
                             .routes
                             .retain(|route| !providers.contains(&route.route_name));
                         self.turn_ctx.routes.extend(routes);
+                        self.prune_discovered_windows_on_catalog_change(
+                            &old_routes,
+                            Some(&providers),
+                        );
                         self.turn_ctx
                             .aux_model
                             .sync_catalog_routes(&self.turn_ctx.routes);
@@ -7063,10 +7149,18 @@ impl SessionActor {
         self.phase = previous_phase;
     }
 
-    fn route_switch_busy(&self) -> bool {
+    pub(super) fn route_switch_busy(&self) -> bool {
         self.running.is_some()
             || (self.phase != CoreTurnPhase::CommittingConfig && !self.queued.is_empty())
             || self.has_reload_in_flight()
+    }
+
+    pub(super) fn switch_recovery_busy(&self) -> bool {
+        self.route_switch_busy()
+            || self.nested_operation_active
+            || self.holding_release.is_some()
+            || self.local_hold.is_some()
+            || self.extension_op.is_some()
     }
 
     fn stored_thinking(&self) -> Option<protocol::ThinkingLevel> {
@@ -7085,6 +7179,176 @@ impl SessionActor {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = level;
     }
 
+    pub(super) fn current_config_revision(&self) -> u64 {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.config_revision.wrapping_add(
+                self.test_hooks
+                    .test_config_revision_bump
+                    .load(Ordering::SeqCst),
+            )
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        self.config_revision
+    }
+
+    pub(super) fn record_live_discovered_windows(&mut self) {
+        let (w, o) = self.turn_ctx.sampler.discovered_windows();
+        if w.is_none() && o.is_none() {
+            return;
+        }
+        let current_endpoint = self.turn_ctx.sampler.current_endpoint();
+        if current_endpoint.model != self.turn_ctx.provider_scope.model {
+            return;
+        }
+        let key = super::DiscoveredRouteEndpointKey::from_endpoint(
+            &self.turn_ctx.route_name,
+            &self.turn_ctx.provider_scope.model,
+            &current_endpoint,
+        );
+        let entry = self
+            .discovered_route_windows
+            .entry(key)
+            .or_insert((None, None));
+        if let Some(w) = w.filter(|&w| w > 0) {
+            entry.0 = Some(w);
+        }
+        if let Some(o) = o.filter(|&o| o > 0) {
+            entry.1 = Some(o);
+        }
+    }
+
+    pub(super) fn lookup_discovered_windows(
+        &mut self,
+        target: &RouteSnapshot,
+    ) -> (Option<u64>, Option<u32>) {
+        self.record_live_discovered_windows();
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(&override_windows) = self
+            .test_hooks
+            .test_discovered_window_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&(target.route_name.clone(), target.model_id.clone()))
+        {
+            return override_windows;
+        }
+        let key = super::DiscoveredRouteEndpointKey::from_route(target);
+        let mut cached = self
+            .discovered_route_windows
+            .get(&key)
+            .copied()
+            .unwrap_or((None, None));
+        let current_endpoint = self.turn_ctx.sampler.current_endpoint();
+        if self.turn_ctx.route_name == target.route_name
+            && self.turn_ctx.provider_scope.model == target.model_id
+            && key.matches_endpoint(&current_endpoint)
+        {
+            let live = self.turn_ctx.sampler.discovered_windows();
+            cached.0 = live.0.filter(|&w| w > 0).or(cached.0);
+            cached.1 = live.1.filter(|&o| o > 0).or(cached.1);
+        }
+        cached
+    }
+
+    pub(super) fn compute_route_transition(
+        &self,
+        snapshot: &RouteSnapshot,
+    ) -> (
+        bool,
+        Option<protocol::ThinkingLevel>,
+        protocol::RouteItem,
+        Option<protocol::RouteItem>,
+    ) {
+        let same = self.turn_ctx.route_name == snapshot.route_name
+            && self.turn_ctx.provider_scope.model == snapshot.model_id;
+        // The route row only stores provider, model, and thinking. Updating
+        // the endpoint on the current route normally needs no new row.
+        let append_route = !same || self.turn_ctx.sampling_blocked;
+        let thinking = if !append_route {
+            clamp_retained_thinking(
+                snapshot.reasoning,
+                &snapshot.thinking_map,
+                self.stored_thinking(),
+            )
+        } else if same {
+            self.stored_thinking()
+        } else {
+            thinking_for_snapshot(snapshot, self.turn_ctx.default_thinking_level)
+        };
+        let previous = protocol::RouteItem {
+            provider: self.turn_ctx.route_name.clone(),
+            model: self.turn_ctx.provider_scope.model.clone(),
+            thinking: self.stored_thinking(),
+        };
+        let saved = append_route.then(|| protocol::RouteItem {
+            provider: snapshot.route_name.clone(),
+            model: snapshot.model_id.clone(),
+            thinking,
+        });
+        (append_route, thinking, previous, saved)
+    }
+
+    pub(super) fn try_update_route_endpoint_checked(
+        &self,
+        endpoint: sampler::EndpointUpdate,
+        route_name: &str,
+    ) -> Result<(), sampler::EndpointUpdateFailure> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .test_hooks
+            .fail_next_route_endpoint_unconfirmed
+            .swap(false, Ordering::SeqCst)
+        {
+            return Err(sampler::EndpointUpdateFailure::Unconfirmed);
+        }
+        self.turn_ctx
+            .sampler
+            .try_update_route_endpoint(endpoint, route_name)
+    }
+
+    pub(super) async fn publish_committed_route(
+        &mut self,
+        snapshot: RouteSnapshot,
+        scope: protocol::ProviderScope,
+        thinking: Option<protocol::ThinkingLevel>,
+        refresh: Option<super::events::PreparedRouteRefresh>,
+        route_outbox: &mut Option<super::events::RouteOutboxReservation>,
+    ) -> Result<(), ()> {
+        let accepts_images = snapshot.endpoint.accepts_images;
+        publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
+        self.turn_ctx.thinking_map = snapshot.thinking_map;
+        self.turn_ctx.reasoning = snapshot.reasoning;
+        if !snapshot.reasoning && self.turn_ctx.effort_auto.swap(false, Ordering::AcqRel) {
+            let stored = super::config_commit::StoredConfig {
+                mode: self.committed_config().mode,
+                compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+                effort_auto: false,
+            };
+            let _ = self.save_config_state(stored).await;
+        }
+        self.turn_ctx.accepts_images = accepts_images;
+        self.store_thinking(thinking);
+        self.turn_ctx.route_name = snapshot.route_name;
+        self.turn_ctx.provider_scope = scope;
+        self.turn_ctx.sampling_blocked = false;
+        self.sync_aux_live_slot();
+        self.bind_catalog_provider_origin();
+        self.turn_ctx.compact.clear_sticky();
+        if let Some(refresh) = refresh {
+            if refresh.publish().is_err() {
+                self.route_publication_unconfirmed = true;
+                self.turn_ctx.sampling_blocked = true;
+                return Err(());
+            }
+            self.windows_announced = true;
+        } else {
+            self.note_windows_and_usage(true, route_outbox).await;
+        }
+        self.route_publication_unconfirmed = false;
+        Ok(())
+    }
+
     async fn apply_set_route(
         &mut self,
         route_name: String,
@@ -7092,6 +7356,7 @@ impl SessionActor {
         respond_to: oneshot::Sender<Result<(), String>>,
         request_live: impl Fn() -> bool,
     ) {
+        self.record_live_discovered_windows();
         if self.unavailable_providers().contains(&route_name) {
             let _ = respond_to.send(Err("provider is disabled".into()));
             return;
@@ -7132,30 +7397,7 @@ impl SessionActor {
                 return;
             }
         };
-        // The route row only stores provider, model, and thinking. Updating
-        // the endpoint on the current route normally needs no new row.
-        let append_route = !same || self.turn_ctx.sampling_blocked;
-        let thinking = if !append_route {
-            clamp_retained_thinking(
-                snapshot.reasoning,
-                &snapshot.thinking_map,
-                self.stored_thinking(),
-            )
-        } else if same {
-            self.stored_thinking()
-        } else {
-            thinking_for_snapshot(&snapshot, self.turn_ctx.default_thinking_level)
-        };
-        let previous = protocol::RouteItem {
-            provider: self.turn_ctx.route_name.clone(),
-            model: self.turn_ctx.provider_scope.model.clone(),
-            thinking: self.stored_thinking(),
-        };
-        let saved = append_route.then(|| protocol::RouteItem {
-            provider: snapshot.route_name.clone(),
-            model: snapshot.model_id.clone(),
-            thinking,
-        });
+        let (append_route, thinking, previous, saved) = self.compute_route_transition(&snapshot);
         // Validate the target scope before appending a route.  An invalid
         // endpoint has no sampler side effects and needs no compensating row.
         let scope = match sampler::derive_provider_scope(
@@ -7245,11 +7487,8 @@ impl SessionActor {
             }
             None
         };
-        let accepts_images = snapshot.endpoint.accepts_images;
-        let result = self
-            .turn_ctx
-            .sampler
-            .try_update_route_endpoint(snapshot.endpoint.clone(), &snapshot.route_name);
+        let result =
+            self.try_update_route_endpoint_checked(snapshot.endpoint.clone(), &snapshot.route_name);
         match result {
             Ok(()) => {}
             Err(sampler::EndpointUpdateFailure::Unconfirmed) => {
@@ -7267,42 +7506,20 @@ impl SessionActor {
                 return;
             }
         }
-        publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
-        self.turn_ctx.thinking_map = snapshot.thinking_map;
-        self.turn_ctx.reasoning = snapshot.reasoning;
-        if !snapshot.reasoning && self.turn_ctx.effort_auto.swap(false, Ordering::AcqRel) {
-            let stored = super::config_commit::StoredConfig {
-                mode: self.committed_config().mode,
-                compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
-                effort_auto: false,
-            };
-            let _ = self.save_config_state(stored).await;
+        if self
+            .publish_committed_route(snapshot, scope, thinking, refresh, &mut route_outbox)
+            .await
+            .is_err()
+        {
+            let _ = respond_to.send(Err("route notification unconfirmed".into()));
+            return;
         }
-        self.turn_ctx.accepts_images = accepts_images;
-        self.store_thinking(thinking);
-        self.turn_ctx.route_name = snapshot.route_name;
-        self.turn_ctx.provider_scope = scope;
-        self.turn_ctx.sampling_blocked = false;
-        self.sync_aux_live_slot();
-        self.bind_catalog_provider_origin();
-        self.turn_ctx.compact.clear_sticky();
-        if let Some(refresh) = refresh {
-            if refresh.publish().is_err() {
-                self.route_publication_unconfirmed = true;
-                self.turn_ctx.sampling_blocked = true;
-                let _ = respond_to.send(Err("route notification unconfirmed".into()));
-                return;
-            }
-            self.windows_announced = true;
-        } else {
-            self.note_windows_and_usage(true, &mut route_outbox).await;
-        }
-        self.route_publication_unconfirmed = false;
         let _ = respond_to.send(Ok(()));
     }
 
     /// Returns true when the committed window changed and usage must be refreshed.
     fn note_runtime_windows(&mut self, route_committed: bool) -> bool {
+        self.record_live_discovered_windows();
         let context_window = self.turn_ctx.sampler.context_window();
         let max_completion_tokens = self.turn_ctx.sampler.max_completion_tokens();
         let sampler_model = self.turn_ctx.sampler.model();
@@ -7351,7 +7568,7 @@ impl SessionActor {
         changed
     }
 
-    async fn note_windows_and_usage(
+    pub(super) async fn note_windows_and_usage(
         &mut self,
         route_committed: bool,
         reservation: &mut Option<super::events::RouteOutboxReservation>,
@@ -7950,19 +8167,19 @@ impl SessionActor {
     }
 }
 
-struct NestedLoopState {
-    cancel: CancellationToken,
-    include_compact: bool,
-    cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
-    quiet_cancel_batch: Option<Vec<RestoredQueueItem>>,
-    shutting_down: bool,
-    mailbox_closed: bool,
-    delete_reply: Option<oneshot::Sender<Result<(), String>>>,
-    cancelled_keep_queue: bool,
+pub(super) struct NestedLoopState {
+    pub(super) cancel: CancellationToken,
+    pub(super) include_compact: bool,
+    pub(super) cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
+    pub(super) quiet_cancel_batch: Option<Vec<RestoredQueueItem>>,
+    pub(super) shutting_down: bool,
+    pub(super) mailbox_closed: bool,
+    pub(super) delete_reply: Option<oneshot::Sender<Result<(), String>>>,
+    pub(super) cancelled_keep_queue: bool,
 }
 
 impl NestedLoopState {
-    fn new(cancel: CancellationToken, include_compact: bool) -> Self {
+    pub(super) fn new(cancel: CancellationToken, include_compact: bool) -> Self {
         Self {
             cancel,
             include_compact,
@@ -7978,13 +8195,23 @@ impl NestedLoopState {
 
 impl SessionActor {
     fn handle_nested_shutdown(&mut self, state: &mut NestedLoopState) {
+        self.handle_nested_shutdown_with_mode(state, true);
+    }
+
+    pub(super) fn handle_nested_shutdown_with_mode(
+        &mut self,
+        state: &mut NestedLoopState,
+        allow_cancel: bool,
+    ) {
         state.shutting_down = true;
         self.release_selected = None;
         self.fail_queue(TurnOutcome::Cancelled);
         self.publish_queue_state();
-        state.cancel.cancel();
-        if state.include_compact {
-            self.turn_ctx.cancel_active_requests(true);
+        if allow_cancel {
+            state.cancel.cancel();
+            if state.include_compact {
+                self.turn_ctx.cancel_active_requests(true);
+            }
         }
     }
 
@@ -7994,6 +8221,17 @@ impl SessionActor {
         drop_queue: bool,
         quiet_drop: bool,
         respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+    ) {
+        self.handle_nested_cancel_with_mode(state, drop_queue, quiet_drop, respond_to, true);
+    }
+
+    pub(super) fn handle_nested_cancel_with_mode(
+        &mut self,
+        state: &mut NestedLoopState,
+        drop_queue: bool,
+        quiet_drop: bool,
+        respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
+        allow_cancel: bool,
     ) {
         self.coordinator
             .lock()
@@ -8021,16 +8259,505 @@ impl SessionActor {
             state.cancelled_keep_queue = true;
             self.publish_queue_state();
         }
-        self.cancel_extension_op();
-        state.cancel.cancel();
-        if state.include_compact {
-            self.turn_ctx.cancel_active_requests(true);
+        if allow_cancel {
+            self.cancel_extension_op();
+            state.cancel.cancel();
+            if state.include_compact {
+                self.turn_ctx.cancel_active_requests(true);
+            }
         }
         state.cancel_acks.push(respond_to);
     }
 
     async fn handle_nested_send_now(&mut self, prompt_id: String) {
         self.queue_send_now(prompt_id, false).await;
+    }
+
+    /// Dispatches mailbox commands common to nested compact/switch loops.
+    /// Returns `Some(cmd)` for operation-specific route/config/extension commands.
+    pub(super) async fn handle_nested_common_command(
+        &mut self,
+        nested: &mut NestedLoopState,
+        cmd: Option<SessionCommand>,
+        fork_snapshots: &mut Vec<oneshot::Sender<Result<ForkSnapshot, String>>>,
+        allow_cancel: bool,
+    ) -> Option<SessionCommand> {
+        match cmd {
+            Some(SessionCommand::SubmitConfig {
+                change,
+                cancel,
+                respond_to,
+            }) => {
+                self.config_queue
+                    .push_back(super::config_commit::PendingConfig {
+                        change,
+                        cancel,
+                        reply: respond_to,
+                    });
+                None
+            }
+            Some(SessionCommand::ReadConfig { respond_to }) => {
+                let _ = respond_to.send(self.committed_config());
+                None
+            }
+            None => {
+                nested.mailbox_closed = true;
+                self.handle_nested_shutdown_with_mode(nested, allow_cancel);
+                None
+            }
+            Some(SessionCommand::Shutdown) => {
+                self.handle_nested_shutdown_with_mode(nested, allow_cancel);
+                None
+            }
+            Some(SessionCommand::ConfirmShutdown { respond_to }) => {
+                self.note_shutdown_reply(respond_to);
+                self.handle_nested_shutdown_with_mode(nested, allow_cancel);
+                None
+            }
+            Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
+                let _ = respond_to.send(Err("session is busy".into()));
+                None
+            }
+            Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
+                self.note_shutdown_with_report_reply(respond_to);
+                self.handle_nested_shutdown_with_mode(nested, allow_cancel);
+                None
+            }
+            Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
+                self.answer_snapshot(respond_to);
+                None
+            }
+            Some(SessionCommand::SnapshotForFork { respond_to }) => {
+                // The rewrite future is polled by this actor. Never wait on
+                // a publication guard owned by that suspended future.
+                if self
+                    .turn_ctx
+                    .bridge
+                    .file_read_initialization()
+                    .try_lock()
+                    .is_err()
+                {
+                    fork_snapshots.push(respond_to);
+                } else {
+                    self.answer_fork_snapshot(respond_to).await;
+                }
+                None
+            }
+            Some(SessionCommand::DrainAgentInbox {
+                wake_if_idle,
+                turn_id,
+                origin_message_id,
+                execution_permit,
+                accept,
+            }) => {
+                self.handle_drain_agent_inbox(
+                    wake_if_idle,
+                    turn_id,
+                    origin_message_id,
+                    execution_permit,
+                    accept,
+                    true,
+                    nested.shutting_down,
+                )
+                .await;
+                None
+            }
+            Some(SessionCommand::MarkSubagentTaint {
+                reason,
+                rollback,
+                target_checkpoint,
+                preserve,
+                max_epoch,
+                epoch_out,
+                respond_to,
+            }) => {
+                self.answer_mark_subagent_taint(
+                    reason,
+                    rollback,
+                    target_checkpoint,
+                    preserve,
+                    max_epoch,
+                    epoch_out,
+                    respond_to,
+                )
+                .await;
+                None
+            }
+            Some(SessionCommand::PersistAcceptedBackgroundWakeTaint {
+                checkpoint_id,
+                respond_to,
+            }) => {
+                let res = self
+                    .turn_ctx
+                    .rewind
+                    .persist_accepted_background_wake_taint(checkpoint_id)
+                    .await
+                    .map_err(|err| err.to_string());
+                let _ = respond_to.send(res);
+                None
+            }
+            Some(SessionCommand::SubmitSubagentPrompt {
+                prompt_id,
+                text,
+                image_spans,
+                route,
+                accept,
+                respond_to,
+            }) => {
+                self.admit_subagent_prompt(
+                    prompt_id,
+                    TurnRequest::Prompt {
+                        text,
+                        image_spans,
+                        mention_source: MentionSource::Prompt,
+                    },
+                    route,
+                    accept,
+                    respond_to,
+                    false,
+                )
+                .await;
+                None
+            }
+            Some(SessionCommand::SubmitSubagentUserPrompt {
+                prompt_id,
+                text,
+                image_spans,
+                skill,
+                expected_running_turn_id,
+                steer_only,
+                execution_permit,
+                accept,
+                respond_to,
+            }) => {
+                self.admit_subagent_user_prompt(
+                    prompt_id,
+                    text,
+                    image_spans,
+                    skill,
+                    expected_running_turn_id,
+                    steer_only,
+                    execution_permit,
+                    accept,
+                    respond_to,
+                    false,
+                )
+                .await;
+                None
+            }
+            Some(SessionCommand::Cancel {
+                drop_queue,
+                quiet_drop,
+                respond_to,
+            }) => {
+                self.handle_nested_cancel_with_mode(
+                    nested,
+                    drop_queue,
+                    quiet_drop,
+                    respond_to,
+                    allow_cancel,
+                );
+                None
+            }
+            Some(SessionCommand::CancelTurn {
+                expected_turn_id,
+                respond_to,
+            }) => {
+                self.handle_cancel_turn(expected_turn_id, respond_to);
+                None
+            }
+            Some(SessionCommand::QueueRemove { prompt_id }) => {
+                self.queue_remove(prompt_id).await;
+                None
+            }
+            Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
+                self.queue_reorder(prompt_id, delta);
+                None
+            }
+            Some(SessionCommand::QueueTake {
+                prompt_id,
+                respond_to,
+            }) => {
+                self.queue_take(prompt_id, respond_to).await;
+                None
+            }
+            Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
+                self.queue_begin_edit(prompt_id);
+                None
+            }
+            Some(SessionCommand::QueueAbortEdit { drain }) => {
+                self.queue_abort_edit(drain).await;
+                None
+            }
+            Some(SessionCommand::QueueEdit {
+                prompt_id,
+                text,
+                image_spans,
+                drain,
+            }) => {
+                self.queue_edit(prompt_id, text, image_spans, drain).await;
+                None
+            }
+            Some(SessionCommand::QueueSendNow { prompt_id }) => {
+                self.handle_nested_send_now(prompt_id).await;
+                None
+            }
+            Some(SessionCommand::QueueSteer {
+                prompt_id,
+                expected_target,
+            }) => {
+                self.queue_steer(prompt_id, expected_target);
+                None
+            }
+            Some(SessionCommand::LeasePendingSteers {
+                target,
+                close_if_empty,
+                respond_to,
+            }) => {
+                self.lease_pending_steers(target, respond_to, false, close_if_empty);
+                None
+            }
+            Some(SessionCommand::ResolveSteerLease {
+                lease_id,
+                persisted_prompt_ids,
+                reason,
+            }) => {
+                if self
+                    .resolve_steer_lease(lease_id, persisted_prompt_ids, reason)
+                    .await
+                {
+                    nested.shutting_down = true;
+                    if allow_cancel {
+                        nested.cancel.cancel();
+                        if nested.include_compact {
+                            self.turn_ctx.cancel_active_requests(true);
+                        }
+                    }
+                }
+                None
+            }
+            #[cfg(feature = "test-local-accepted")]
+            Some(SessionCommand::InspectLocalAccepted {
+                respond_to,
+                exit_probe,
+                finish_pause,
+            }) => {
+                self.inspect_local_accepted(respond_to, exit_probe, finish_pause);
+                None
+            }
+            Some(SessionCommand::InsertLocal {
+                prompt_id,
+                text,
+                image_spans,
+                client_submission,
+                accepted_to,
+            }) => {
+                self.handle_insert_local(
+                    prompt_id,
+                    text,
+                    image_spans,
+                    client_submission,
+                    accepted_to,
+                )
+                .await;
+                None
+            }
+            Some(SessionCommand::FinishLocal {
+                prompt_id,
+                reply,
+                respond_to,
+            }) => {
+                self.finish_local(prompt_id, reply, respond_to);
+                None
+            }
+            Some(SessionCommand::ReleaseLocal {
+                prompt_id,
+                start_next,
+            }) => {
+                self.release_local(prompt_id, start_next).await;
+                None
+            }
+            Some(SessionCommand::SkillClient {
+                prompt_id,
+                name,
+                args,
+                original_input,
+                image_spans,
+                client_submission,
+                accepted_to,
+                respond_to,
+            }) => {
+                self.handle_skill_client(ClientSkillRequest {
+                    prompt_id,
+                    name,
+                    args,
+                    original_input,
+                    image_spans,
+                    client_submission,
+                    accepted_to,
+                    respond_to,
+                })
+                .await;
+                None
+            }
+            Some(SessionCommand::Prompt {
+                prompt_id,
+                text,
+                image_spans,
+                route,
+                respond_to,
+                accepted_to,
+                client_submission,
+            }) => {
+                self.handle_prompt(PromptRequest {
+                    prompt_id,
+                    text,
+                    image_spans,
+                    route,
+                    respond_to,
+                    accepted_to,
+                    client_submission,
+                    start_if_idle: false,
+                })
+                .await;
+                None
+            }
+            Some(SessionCommand::SkillPrompt {
+                prompt_id,
+                name,
+                args,
+                original_input,
+                image_spans,
+                respond_to,
+            }) => {
+                self.accept_skill_prompt(
+                    prompt_id,
+                    TurnRequest::Skill {
+                        name,
+                        args,
+                        original_input,
+                        image_spans,
+                        scan_mentions: true,
+                    },
+                    respond_to,
+                    false,
+                )
+                .await;
+                None
+            }
+            Some(SessionCommand::GetItems { respond_to }) => {
+                let result = self
+                    .turn_ctx
+                    .chat
+                    .items()
+                    .await
+                    .map_err(|err| err.to_string());
+                let _ = respond_to.send(result);
+                None
+            }
+            Some(SessionCommand::Delete { respond_to }) => {
+                nested.delete_reply = Some(respond_to);
+                self.handle_nested_shutdown_with_mode(nested, allow_cancel);
+                None
+            }
+            Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
+                self.turn_ctx
+                    .sampler
+                    .set_auto_compact_threshold_percent(percent);
+                None
+            }
+            Some(SessionCommand::ReadAutoCompactThreshold { respond_to }) => {
+                let _ = respond_to.send(self.turn_ctx.sampler.auto_compact_threshold_percent());
+                None
+            }
+            #[cfg(test)]
+            Some(SessionCommand::ScanAgentsAndRolesCandidateForTest {
+                reload_roles,
+                respond_to,
+            }) => {
+                let ctx = self.turn_ctx.clone();
+                drop(tokio::spawn(async move {
+                    let res = super::reload::scan_agents_and_roles_candidate(
+                        &ctx,
+                        reload_roles,
+                        &CancellationToken::new(),
+                    )
+                    .await;
+                    let _ = respond_to.send(res);
+                }));
+                None
+            }
+            Some(SessionCommand::SkillsReloadCompleted { .. })
+            | Some(SessionCommand::ReloadResourcesCompleted { .. })
+            | Some(SessionCommand::SkillsDirtyRefreshCompleted { .. }) => None,
+            Some(SessionCommand::ListTasks { respond_to }) => {
+                let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
+                let _ = respond_to.send(Ok(snapshots));
+                None
+            }
+            Some(SessionCommand::ReadTaskLogPage {
+                task_id,
+                offset,
+                length,
+                respond_to,
+            }) => {
+                let result = self
+                    .turn_ctx
+                    .bridge
+                    .tasks
+                    .read_task_log_page(&task_id, offset, length);
+                let _ = respond_to.send(result);
+                None
+            }
+            Some(SessionCommand::KillSessionTask {
+                task_id,
+                respond_to,
+            }) => {
+                let tasks = self.turn_ctx.bridge.tasks.clone();
+                tokio::spawn(async move {
+                    if tasks.snapshot(&task_id).is_none()
+                        && tasks.record_snapshot(&task_id).is_none()
+                    {
+                        let _ = respond_to.send(Ok(tools::KillOutcome::NotFound));
+                        return;
+                    }
+                    let outcome = tasks
+                        .kill_with_origin(&task_id, tools::StopOrigin::User)
+                        .await;
+                    let _ = respond_to.send(Ok(outcome));
+                });
+                None
+            }
+            Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
+                let _ = respond_to.send(Err(tools::TransferError::NoActiveSpawnedBash));
+                None
+            }
+            Some(SessionCommand::ExtensionCompleted {
+                operation_id,
+                epoch,
+                generation,
+                kind,
+                result,
+                status,
+                next_generation,
+            }) => {
+                self.apply_extension_completed(
+                    operation_id,
+                    epoch,
+                    generation,
+                    kind,
+                    result,
+                    status,
+                    next_generation,
+                );
+                None
+            }
+            Some(SessionCommand::ReleaseTurn { prompt_id }) => {
+                self.release_turn(prompt_id).await;
+                None
+            }
+            Some(other) => Some(other),
+        }
     }
 }
 
@@ -8373,6 +9100,11 @@ impl SessionActor {
                     | Some(SessionCommand::SetRoute { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
+                    Some(SessionCommand::SwitchModelWithRecovery { respond_to, .. }) => {
+                        let _ = respond_to.send(Err(super::ModelSwitchError::ModelUnchanged {
+                            reason: EXTENSION_BUSY.into(),
+                        }));
+                    }
                     Some(SessionCommand::ReloadResources { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
@@ -8597,375 +9329,65 @@ impl SessionActor {
                         self.handle_task_event_sync(event);
                     }
                 }
-                cmd = self.mailbox.recv(), if !nested.shutting_down => match cmd {
-                    Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
-                        self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
-                    }
-                    Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
-
-                    None => {
-                        nested.mailbox_closed = true;
-                        self.handle_nested_shutdown(&mut nested);
-                    }
-                    Some(SessionCommand::Shutdown) => {
-                        self.handle_nested_shutdown(&mut nested);
-                    }
-                    Some(SessionCommand::ConfirmShutdown { respond_to }) => {
-                        self.note_shutdown_reply(respond_to);
-                        self.handle_nested_shutdown(&mut nested);
-                    }
-                    Some(SessionCommand::ForkBarrier { respond_to, .. }) => {
-                        let _ = respond_to.send(Err("session is busy".into()));
-                    }
-                    Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
-                        self.note_shutdown_with_report_reply(respond_to);
-                        self.handle_nested_shutdown(&mut nested);
-                    }
-                    Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
-                        self.answer_snapshot(respond_to);
-                    }
-                    Some(SessionCommand::SnapshotForFork { respond_to }) => {
-                        // The rewrite future is polled by this actor. Never wait on
-                        // a publication guard owned by that suspended future.
-                        if self.turn_ctx.bridge.file_read_initialization().try_lock().is_err() {
-                            fork_snapshots.push(respond_to);
-                        } else {
-                            self.answer_fork_snapshot(respond_to).await;
-                        }
-                    }
-                    Some(SessionCommand::DrainAgentInbox {
-                        wake_if_idle,
-                        turn_id,
-                        origin_message_id,
-                        execution_permit,
-                        accept,
-                    }) => {
-                        self.handle_drain_agent_inbox(
-                            wake_if_idle,
-                            turn_id,
-                            origin_message_id,
-                            execution_permit,
-                            accept,
-                            true,
-                            nested.shutting_down,
-                        )
-                        .await;
-                    }
-                    Some(SessionCommand::MarkSubagentTaint {
-                        reason,
-                        rollback,
-                        target_checkpoint,
-                        preserve,
-                        max_epoch,
-                        epoch_out,
-                        respond_to,
-                    }) => {
-                        self.answer_mark_subagent_taint(
-                            reason,
-                            rollback,
-                            target_checkpoint,
-                            preserve,
-                            max_epoch,
-                            epoch_out,
-                            respond_to,
-                        )
-                        .await;
-                    }
-                    Some(SessionCommand::PersistAcceptedBackgroundWakeTaint {
-                        checkpoint_id,
-                        respond_to,
-                    }) => {
-                        let res = self
-                            .turn_ctx
-                            .rewind
-                            .persist_accepted_background_wake_taint(checkpoint_id)
-                            .await
-                            .map_err(|err| err.to_string());
-                        let _ = respond_to.send(res);
-                    }
-                    Some(SessionCommand::SubmitSubagentPrompt {
-                        prompt_id,
-                        text,
-                        image_spans,
-                        route,
-                        accept,
-                        respond_to,
-                    }) => {
-                        self.admit_subagent_prompt(
-                            prompt_id,
-                            TurnRequest::Prompt { text, image_spans, mention_source: MentionSource::Prompt },
-                            route,
-                            accept,
-                            respond_to,
-                            false,
-                        )
-                        .await;
-                    }
-                    Some(SessionCommand::SubmitSubagentUserPrompt {
-                        prompt_id,
-                        text,
-                        image_spans,
-                        skill,
-                        expected_running_turn_id,
-                        steer_only,
-                        execution_permit,
-                        accept,
-                        respond_to,
-                    }) => {
-                        self.admit_subagent_user_prompt(
-                            prompt_id,
-                            text,
-                            image_spans,
-                            skill,
-                            expected_running_turn_id,
-                            steer_only,
-                            execution_permit,
-                            accept,
-                            respond_to,
-                            false,
-                        )
-                        .await;
-                    }
-                    Some(SessionCommand::Cancel {
-                        drop_queue,
-                        quiet_drop,
-                        respond_to,
-                    }) => {
-                        self.handle_nested_cancel(&mut nested, drop_queue, quiet_drop, respond_to);
-                    }
-                    Some(SessionCommand::CancelTurn {
-                        expected_turn_id,
-                        respond_to,
-                    }) => {
-                        self.handle_cancel_turn(expected_turn_id, respond_to);
-                    }
-                    Some(SessionCommand::QueueRemove { prompt_id }) => {
-                        self.queue_remove(prompt_id).await;
-                    }
-                    Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
-                        self.queue_reorder(prompt_id, delta);
-                    }
-                    Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
-                        self.queue_take(prompt_id, respond_to).await;
-                    }
-                    Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
-                        self.queue_begin_edit(prompt_id);
-                    }
-                    Some(SessionCommand::QueueAbortEdit { drain }) => {
-                        self.queue_abort_edit(drain).await;
-                    }
-                    Some(SessionCommand::QueueEdit {
-                        prompt_id,
-                        text,
-                        image_spans,
-                        drain,
-                    }) => {
-                        self.queue_edit(prompt_id, text, image_spans, drain).await;
-                    }
-                    Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.handle_nested_send_now(prompt_id).await;
-                    }
-                    Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
-                        self.queue_steer(prompt_id, expected_target);
-                    }
-                    Some(SessionCommand::LeasePendingSteers {
-                        target,
-                        close_if_empty,
-                        respond_to,
-                    }) => {
-                        self.lease_pending_steers(target, respond_to, false, close_if_empty);
-                    }
-                    Some(SessionCommand::ResolveSteerLease {
-                        lease_id,
-                        persisted_prompt_ids,
-                        reason,
-                    }) => {
-                        if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
-                            nested.shutting_down = true;
-                            nested.cancel.cancel();
-                            self.turn_ctx.cancel_active_requests(true);
-                        }
-                    }
-                    #[cfg(feature = "test-local-accepted")]
-                    Some(SessionCommand::InspectLocalAccepted { respond_to, exit_probe, finish_pause }) => {
-                        self.inspect_local_accepted(respond_to, exit_probe, finish_pause);
-                    }
-                    Some(SessionCommand::InsertLocal { prompt_id, text, image_spans, client_submission, accepted_to }) => {
-                        self.handle_insert_local(prompt_id, text, image_spans, client_submission, accepted_to).await;
-                    }
-                    Some(SessionCommand::FinishLocal { prompt_id, reply, respond_to }) => {
-                        self.finish_local(prompt_id, reply, respond_to);
-                    }
-                    Some(SessionCommand::ReleaseLocal { prompt_id, start_next }) => {
-                        self.release_local(prompt_id, start_next).await;
-                    }
-                    Some(SessionCommand::SkillClient { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }) => {
-                        self.handle_skill_client(ClientSkillRequest { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }).await;
-                    }
-                    Some(SessionCommand::Prompt {
-                        prompt_id,
-                        text,
-                        image_spans,
-                        route,
-                        respond_to,
-                        accepted_to,
-                        client_submission,
-                    }) => {
-                        self.handle_prompt(PromptRequest {
-                            prompt_id, text, image_spans, route, respond_to, accepted_to,
-                            client_submission, start_if_idle: false,
-                        })
-                        .await;
-                    }
-                    Some(SessionCommand::SkillPrompt {
-                        prompt_id,
-                        name,
-                        args,
-                        original_input,
-                        image_spans,
-                        respond_to,
-                    }) => {
-                        self.accept_skill_prompt(
-                            prompt_id,
-                            TurnRequest::Skill {
-                                name,
-                                args,
-                                original_input,
-                                image_spans,
-                                scan_mentions: true,
-                            },
-                            respond_to,
-                            false,
-                        )
-                        .await;
-                    }
-                    Some(SessionCommand::Compact { focus: _, respond_to }) => {
-                        let _ = respond_to.send(Err("compact is already running".into()));
-                    }
-                    Some(SessionCommand::Rewind { respond_to, .. }) => {
-                        let _ = respond_to.send(RewindReport::error("compact is already running"));
-                    }
-                    Some(SessionCommand::GetItems { respond_to }) => {
-                        let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
-                        let _ = respond_to.send(result);
-                    }
-                    Some(SessionCommand::Delete { respond_to }) => {
-                        nested.delete_reply = Some(respond_to);
-                        self.handle_nested_shutdown(&mut nested);
-                    }
-                    Some(SessionCommand::Reconnect { respond_to, .. })
-                    | Some(SessionCommand::Reload { respond_to, .. })
-                    | Some(SessionCommand::SkillsReload { respond_to, .. })
-                    | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
-                    | Some(SessionCommand::SetModel { respond_to, .. })
-                    | Some(SessionCommand::SetRoute { respond_to, .. }) => {
-                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
-                    }
-                    Some(SessionCommand::ReloadResources { respond_to, .. }) => {
-                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
-                    }
-                    Some(SessionCommand::SetEffort { level, respond_to }) => {
-                        self.apply_set_effort(level, respond_to).await;
-                    }
-                    Some(SessionCommand::SetEffortAuto {
-                        enabled,
-                        respond_to,
-                    }) => {
-                        self.apply_set_effort_auto(enabled, respond_to).await;
-                    }
-                    Some(SessionCommand::ReplaceRoutes {
-                        routes,
-                        default_thinking_level,
-                        origins,
-                        respond_to,
-                    }) => {
-                        let _ = respond_to.send(self.replace_route_catalog(routes, default_thinking_level, origins).await);
-                    }
-                    Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
-                        self.turn_ctx
-                            .sampler
-                            .set_auto_compact_threshold_percent(percent);
-                    }
-                    Some(SessionCommand::ReadAutoCompactThreshold { respond_to }) => {
-                        let _ = respond_to
-                            .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
-                    }
-                    #[cfg(test)]
-                    Some(SessionCommand::ScanAgentsAndRolesCandidateForTest {
-                        reload_roles,
-                        respond_to,
-                    }) => {
-                        let ctx = self.turn_ctx.clone();
-                        drop(tokio::spawn(async move {
-                            let res = super::reload::scan_agents_and_roles_candidate(
-                                &ctx,
-                                reload_roles,
-                                &CancellationToken::new(),
-                            )
-                            .await;
-                            let _ = respond_to.send(res);
-                        }));
-                    }
-                    Some(SessionCommand::SkillsReloadCompleted { .. })
-                    | Some(SessionCommand::ReloadResourcesCompleted { .. })
-                    | Some(SessionCommand::SkillsDirtyRefreshCompleted { .. }) => {}
-                    Some(SessionCommand::ListTasks { respond_to }) => {
-                        let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
-                        let _ = respond_to.send(Ok(snapshots));
-                    }
-                    Some(SessionCommand::ReadTaskLogPage {
-                        task_id,
-                        offset,
-                        length,
-                        respond_to,
-                    }) => {
-                        let result = self
-                            .turn_ctx
-                            .bridge
-                            .tasks
-                            .read_task_log_page(&task_id, offset, length);
-                        let _ = respond_to.send(result);
-                    }
-                    Some(SessionCommand::KillSessionTask { task_id, respond_to }) => {
-                        let tasks = self.turn_ctx.bridge.tasks.clone();
-                        tokio::spawn(async move {
-                            if tasks.snapshot(&task_id).is_none()
-                                && tasks.record_snapshot(&task_id).is_none()
-                            {
-                                let _ = respond_to.send(Ok(tools::KillOutcome::NotFound));
-                                return;
+                cmd = self.mailbox.recv(), if !nested.shutting_down => {
+                    if let Some(remaining) = self
+                        .handle_nested_common_command(&mut nested, cmd, &mut fork_snapshots, true)
+                        .await
+                    {
+                        match remaining {
+                            SessionCommand::Compact { focus: _, respond_to } => {
+                                let _ = respond_to.send(Err("compact is already running".into()));
                             }
-                            let outcome =
-                                tasks.kill_with_origin(&task_id, tools::StopOrigin::User).await;
-                            let _ = respond_to.send(Ok(outcome));
-                        });
+                            SessionCommand::Rewind { respond_to, .. } => {
+                                let _ = respond_to
+                                    .send(RewindReport::error("compact is already running"));
+                            }
+                            SessionCommand::Reconnect { respond_to, .. }
+                            | SessionCommand::Reload { respond_to, .. }
+                            | SessionCommand::SkillsReload { respond_to, .. }
+                            | SessionCommand::SetSkillEnabled { respond_to, .. }
+                            | SessionCommand::SetModel { respond_to, .. }
+                            | SessionCommand::SetRoute { respond_to, .. } => {
+                                let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                            }
+                            SessionCommand::ReloadResources { respond_to, .. } => {
+                                let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                            }
+                            SessionCommand::SwitchModelWithRecovery { respond_to, .. } => {
+                                let _ = respond_to.send(Err(
+                                    super::ModelSwitchError::ModelUnchanged {
+                                        reason: EXTENSION_BUSY.into(),
+                                    },
+                                ));
+                            }
+                            SessionCommand::SetEffort { level, respond_to } => {
+                                self.apply_set_effort(level, respond_to).await;
+                            }
+                            SessionCommand::SetEffortAuto {
+                                enabled,
+                                respond_to,
+                            } => {
+                                self.apply_set_effort_auto(enabled, respond_to).await;
+                            }
+                            SessionCommand::ReplaceRoutes {
+                                routes,
+                                default_thinking_level,
+                                origins,
+                                respond_to,
+                            } => {
+                                let _ = respond_to.send(
+                                    self.replace_route_catalog(
+                                        routes,
+                                        default_thinking_level,
+                                        origins,
+                                    )
+                                    .await,
+                                );
+                            }
+                            _ => unreachable!("handled by handle_nested_common_command"),
+                        }
                     }
-                    Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
-                        let _ = respond_to.send(Err(tools::TransferError::NoActiveSpawnedBash));
-                    }
-                    Some(SessionCommand::ExtensionCompleted {
-                        operation_id,
-                        epoch,
-                        generation,
-                        kind,
-                        result,
-                        status,
-                        next_generation,
-                    }) => {
-                        self.apply_extension_completed(
-                            operation_id,
-                            epoch,
-                            generation,
-                            kind,
-                            result,
-                            status,
-                            next_generation,
-                        );
-                    }
-                    Some(SessionCommand::ReleaseTurn { prompt_id }) => {
-                        self.release_turn(prompt_id).await;
-                    }
-                },
+                }
             }
         };
         self.nested_operation_active = false;
@@ -9511,6 +9933,18 @@ impl SessionActor {
                 }) => {
                     self.apply_set_route(route_name, model_id, respond_to, || true)
                         .await;
+                }
+                Some(SessionCommand::SwitchModelWithRecovery {
+                    route_name,
+                    model_id,
+                    respond_to,
+                }) => {
+                    if self
+                        .run_switch_model_with_recovery(route_name, model_id, respond_to)
+                        .await
+                    {
+                        stop = true;
+                    }
                 }
                 Some(SessionCommand::SetEffort { level, respond_to }) => {
                     self.apply_set_effort(level, respond_to).await;
@@ -12908,6 +13342,131 @@ mod tests {
             !emitted_queued_steer.load(std::sync::atomic::Ordering::SeqCst),
             "StrictSteer must never emit PromptQueued"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switch_model_with_recovery_rejects_holds_extension_op_and_generation_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("switch-busy-holds.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe, _ev_rx) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "test-route",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+        let mut target_ep = actor.turn_ctx.sampler.current_endpoint();
+        target_ep.model = "target-model".into();
+        target_ep.base_url = "https://target.invalid/v1".into();
+        target_ep.context_window = 64_000;
+        target_ep.context_window_overridden = true;
+        target_ep.max_completion_tokens = 1_024;
+        target_ep.max_completion_tokens_overridden = true;
+        actor.turn_ctx.routes.push(crate::RouteSnapshot {
+            route_name: "target".into(),
+            model_id: "target-model".into(),
+            parallel_tool_calls: target_ep.parallel_tool_calls,
+            endpoint: target_ep,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map: BTreeMap::new(),
+        });
+
+        // 1. holding_release -> busy
+        actor.holding_release = Some("turn-held".into());
+        let (tx1, rx1) = oneshot::channel();
+        assert!(
+            !actor
+                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx1)
+                .await
+        );
+        assert_eq!(
+            rx1.await.unwrap(),
+            Err(super::super::ModelSwitchError::ModelUnchanged {
+                reason: super::EXTENSION_BUSY.into()
+            })
+        );
+        actor.holding_release = None;
+
+        // 2. local_hold -> busy
+        actor.local_hold = Some("local-held".into());
+        let (tx2, rx2) = oneshot::channel();
+        assert!(
+            !actor
+                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx2)
+                .await
+        );
+        assert_eq!(
+            rx2.await.unwrap(),
+            Err(super::super::ModelSwitchError::ModelUnchanged {
+                reason: super::EXTENSION_BUSY.into()
+            })
+        );
+        actor.local_hold = None;
+
+        // 3. extension_op -> busy
+        let (ext_tx, _ext_rx) = oneshot::channel();
+        actor.extension_op = Some(super::InFlightExtension {
+            operation_id: "op-1".into(),
+            epoch: 0,
+            generation: 0,
+            kind: super::super::ExtensionOperationKind::Reload,
+            cancel: CancellationToken::new(),
+            join: tokio::spawn(async {}),
+            respond_to: Some(ext_tx),
+        });
+        let (tx3, rx3) = oneshot::channel();
+        assert!(
+            !actor
+                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx3)
+                .await
+        );
+        assert_eq!(
+            rx3.await.unwrap(),
+            Err(super::super::ModelSwitchError::ModelUnchanged {
+                reason: super::EXTENSION_BUSY.into()
+            })
+        );
+        actor.extension_op = None;
+
+        // 4. Mid-switch extensions.generation() change (without epoch change) rejects before RouteItem commit.
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *actor.test_hooks.model_switch_test_pause.lock().unwrap() = Some(
+            super::super::ModelSwitchTestPause::AfterCompactBeforeRouteCommit {
+                started: Arc::clone(&paused),
+                release: Arc::clone(&release),
+            },
+        );
+        let extensions = actor.turn_ctx.extensions.clone();
+        let next_gen = extensions.generation().saturating_add(1);
+        let pause_task = tokio::spawn({
+            let paused = Arc::clone(&paused);
+            let release = Arc::clone(&release);
+            async move {
+                paused.notified().await;
+                extensions.commit_completion(super::super::ExtensionServerStatus::Ready, next_gen);
+                release.notify_one();
+            }
+        });
+        let (tx4, rx4) = oneshot::channel();
+        assert!(
+            !actor
+                .run_switch_model_with_recovery("target".into(), "target-model".into(), tx4)
+                .await
+        );
+        pause_task.await.unwrap();
+        assert_eq!(
+            rx4.await.unwrap(),
+            Err(super::super::ModelSwitchError::ModelUnchanged {
+                reason: "target configuration changed during model switch".into()
+            })
+        );
+
+        actor.shutdown_session().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

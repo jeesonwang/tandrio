@@ -23,6 +23,7 @@ pub use processing::{
 pub(crate) mod file_read_history;
 mod handle;
 mod mentions;
+mod model_switch;
 pub(crate) mod reload;
 mod rewind_cmd;
 pub mod rewind_state;
@@ -85,6 +86,9 @@ pub use handle::{
     SubmittedPrompt, SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
 };
 pub(crate) use handle::{EffectivePermissionRefresher, SessionRef};
+#[cfg(any(test, feature = "test-support"))]
+pub use model_switch::ModelSwitchTestPause;
+pub use model_switch::{ModelSwitchError, ModelSwitchFitStatus, ModelSwitchSuccess};
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
@@ -183,7 +187,47 @@ pub struct SubagentAcceptSendHold {
 pub struct TurnTestHooks {
     pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
+    pub model_switch_test_pause: Arc<Mutex<Option<ModelSwitchTestPause>>>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DiscoveredRouteEndpointKey {
+    pub route_name: String,
+    pub model_id: String,
+    pub base_url: String,
+    pub api_backend: protocol::ApiBackend,
+    pub models_url: Option<String>,
+}
+
+impl DiscoveredRouteEndpointKey {
+    pub(crate) fn from_endpoint(
+        route_name: impl Into<String>,
+        model_id: impl Into<String>,
+        endpoint: &sampler::EndpointUpdate,
+    ) -> Self {
+        Self {
+            route_name: route_name.into(),
+            model_id: model_id.into(),
+            base_url: endpoint.base_url.clone(),
+            api_backend: endpoint.api_backend,
+            models_url: endpoint.models_url.clone(),
+        }
+    }
+
+    pub(crate) fn from_route(route: &RouteSnapshot) -> Self {
+        Self::from_endpoint(&route.route_name, &route.model_id, &route.endpoint)
+    }
+
+    pub(crate) fn matches_endpoint(&self, endpoint: &sampler::EndpointUpdate) -> bool {
+        self.base_url == endpoint.base_url
+            && self.api_backend == endpoint.api_backend
+            && self.models_url == endpoint.models_url
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) type DiscoveredWindowOverrides =
+    Arc<Mutex<std::collections::HashMap<(String, String), (Option<u64>, Option<u32>)>>>;
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
@@ -193,6 +237,10 @@ pub(crate) struct ActorTestHooks {
     pub(crate) fired_hold_epoch: Option<(u64, Option<String>)>,
     pub(crate) subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     pub(crate) accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    pub(crate) model_switch_test_pause: Arc<Mutex<Option<ModelSwitchTestPause>>>,
+    pub(crate) fail_next_route_endpoint_unconfirmed: Arc<AtomicBool>,
+    pub(crate) test_discovered_window_overrides: DiscoveredWindowOverrides,
+    pub(crate) test_config_revision_bump: Arc<AtomicU64>,
 }
 
 /// Parent prompts that are queued and not yet leased for injection.
