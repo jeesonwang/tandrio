@@ -11109,7 +11109,7 @@ fn root_ask(
     name: &str,
 ) -> (
     crate::permission_ui::PermissionAsk,
-    oneshot::Receiver<PermissionDecision>,
+    oneshot::Receiver<tools::ApprovalReply<PermissionDecision>>,
 ) {
     let (reply, rx) = oneshot::channel();
     let ask = crate::permission_ui::PermissionAsk {
@@ -11139,7 +11139,7 @@ fn subagent_ask(
     sid: &str,
 ) -> (
     crate::permission_ui::PermissionAsk,
-    oneshot::Receiver<PermissionDecision>,
+    oneshot::Receiver<tools::ApprovalReply<PermissionDecision>>,
 ) {
     let (reply, rx) = oneshot::channel();
     let ask = crate::permission_ui::PermissionAsk {
@@ -11180,7 +11180,7 @@ async fn ctrl_c_running_root_cancels_root_ask_only_and_promotes_child_ask() {
     assert!(code.is_none());
     assert_eq!(
         r_rx.try_recv().expect("root ask must be cancelled"),
-        PermissionDecision::Cancelled
+        tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
     );
     assert!(
         c_rx.try_recv().is_err(),
@@ -11256,7 +11256,7 @@ async fn ctrl_c_idle_root_with_child_asks_cancels_only_active_child_ask_without_
     assert!(code.is_none());
     assert_eq!(
         rx_a.try_recv().expect("active child ask must be cancelled"),
-        PermissionDecision::Cancelled
+        tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
     );
     assert!(
         rx_b.try_recv().is_err(),
@@ -17196,5 +17196,91 @@ fn effective_permission_mode_tracks_parent_child_switches_and_rejects_mismatched
     assert!(
         root_painted.contains("always-approve"),
         "returning to trusted parent view must restore parent's effective mode: {root_painted}"
+    );
+}
+
+#[tokio::test]
+async fn guidance_denial_dispatches_next_turn_in_same_session_ahead_of_queued_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let target = cwd.join("note.txt");
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let write_call = tool_call(
+        "call-write",
+        "write_file",
+        &serde_json::json!({
+            "path": target.to_string_lossy(),
+            "content": "blocked"
+        })
+        .to_string(),
+    );
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("", vec![write_call]),
+        }]),
+        completed_text("followed guidance"),
+        completed_text("handled queued"),
+    ]);
+    let (perm, mut asks_rx) = InteractivePermission::pair();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        sampler,
+        chat,
+        perm.scoped_for_session(),
+        test_wiring(),
+    );
+    let mut events = handle.subscribe().unwrap();
+    let _first = handle.submit_prompt("initial request".into()).unwrap();
+
+    let ask = timeout(Duration::from_secs(2), asks_rx.recv())
+        .await
+        .expect("permission ask arrives")
+        .expect("ask channel open");
+    assert!(
+        ask.has_active_turn(),
+        "active model turn ask must expose c eligibility"
+    );
+
+    // Enqueue another normal user prompt before answering the permission ask with guidance.
+    let queued_reply = handle.submit_prompt("queued follow-up".into()).unwrap();
+    assert!(ask.respond_with_guidance("skip writing and summarize instead".into()));
+
+    let first_outcome = timeout(Duration::from_secs(3), async {
+        while let Some(ev) = events.recv().await {
+            if let SessionEvent::TurnEnded { outcome, .. } = ev {
+                return outcome;
+            }
+        }
+        panic!("event stream ended");
+    })
+    .await
+    .expect("first turn ended");
+    assert!(matches!(first_outcome, TurnOutcome::PermissionDenied));
+
+    let queued_outcome = timeout(Duration::from_secs(3), queued_reply.completion)
+        .await
+        .expect("queued prompt completed")
+        .expect("queued reply");
+    assert!(matches!(queued_outcome, TurnOutcome::Completed { .. }));
+    assert!(!target.exists(), "denied write_file must not execute");
+
+    let recorded = probe.requests.lock().unwrap();
+    assert!(
+        recorded.len() >= 3,
+        "expected initial, guidance, and queued turns: {}",
+        recorded.len()
+    );
+    let has_guidance_second = recorded[1].items.iter().any(|item| {
+        matches!(item, ConversationItem::User(u) if u.content == "skip writing and summarize instead" && !u.interjection)
+    }) && !recorded[1].items.iter().any(|item| {
+        matches!(item, ConversationItem::User(u) if u.content == "queued follow-up")
+    });
+    assert!(
+        has_guidance_second,
+        "guidance must run before queued prompt: {:?}",
+        recorded[1].items
     );
 }

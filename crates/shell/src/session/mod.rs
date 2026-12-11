@@ -558,6 +558,118 @@ pub struct TurnCtx {
     pub inherited_fork_surface: Option<Arc<crate::subagents::ForkRequestSurface>>,
     /// Optional workspace trust source checked on workspace binding and execution.
     pub workspace_trust_source: Option<Arc<dyn crate::host::WorkspaceTrustSource>>,
+    /// Per-session slot storing the first non-empty denial guidance for the active turn.
+    pub pending_approval_guidance: Arc<PendingApprovalGuidance>,
+}
+
+#[derive(Debug, Default)]
+struct PendingApprovalGuidanceState {
+    actor_managed: bool,
+    active_owner: Option<protocol::ExecutionOwner>,
+    entry: Option<(protocol::ExecutionOwner, String)>,
+}
+
+/// Per-session single-slot guidance captured when an approval prompt is denied with `c`.
+#[derive(Debug, Default)]
+pub struct PendingApprovalGuidance {
+    state: Mutex<PendingApprovalGuidanceState>,
+}
+
+fn guidance_owner_valid(owner: &protocol::ExecutionOwner) -> bool {
+    !owner.session_id.is_empty()
+        && owner
+            .executor_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+        && owner
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn_id| !turn_id.trim().is_empty())
+}
+
+impl PendingApprovalGuidance {
+    /// Creates an empty per-session guidance slot.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `owner` as the currently active model turn and clears any prior turn's slot.
+    pub fn begin_turn(&self, owner: &protocol::ExecutionOwner) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.actor_managed = true;
+        guard.active_owner = guidance_owner_valid(owner).then(|| owner.clone());
+        guard.entry = None;
+    }
+
+    /// Closes active admission for `owner` while retaining any recorded guidance until settlement.
+    pub fn close_turn(&self, owner: &protocol::ExecutionOwner) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.active_owner.as_ref() == Some(owner) {
+            guard.active_owner = None;
+        }
+    }
+
+    /// Closes active admission and discards any recorded guidance belonging to `owner`.
+    pub fn clear_turn(&self, owner: &protocol::ExecutionOwner) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.active_owner.as_ref() == Some(owner) {
+            guard.active_owner = None;
+        }
+        if guard
+            .entry
+            .as_ref()
+            .is_some_and(|(stored, _)| stored == owner)
+        {
+            guard.entry = None;
+        }
+    }
+
+    /// Returns whether an actor lifecycle manages turn activation for this slot.
+    pub fn is_actor_managed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .actor_managed
+    }
+
+    /// Returns whether `owner` matches the currently active turn (or is valid when unmanaged).
+    pub fn is_active_owner(&self, owner: &protocol::ExecutionOwner) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.actor_managed {
+            guard.active_owner.as_ref() == Some(owner)
+        } else {
+            guidance_owner_valid(owner)
+        }
+    }
+
+    /// Records the first non-empty guidance string for `owner`; later or blank inputs return `false`.
+    pub fn record(&self, owner: &protocol::ExecutionOwner, text: String) -> bool {
+        if !guidance_owner_valid(owner) || text.trim().is_empty() {
+            return false;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.actor_managed && guard.active_owner.as_ref() != Some(owner) {
+            return false;
+        }
+        if guard.entry.is_some() {
+            return false;
+        }
+        guard.entry = Some((owner.clone(), text));
+        true
+    }
+
+    /// Takes the pending guidance string if it matches `owner`.
+    pub fn take(&self, owner: &protocol::ExecutionOwner) -> Option<String> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matches = guard
+            .entry
+            .as_ref()
+            .is_some_and(|(stored, _)| stored == owner);
+        if !matches {
+            return None;
+        }
+        guard.entry.take().map(|(_, text)| text)
+    }
 }
 
 const MAX_FORK_SURFACE_ENTRIES: usize = 128;
@@ -773,6 +885,19 @@ impl TurnCtx {
 
     pub fn idle_request_surfaces() -> Arc<Mutex<ForkSurfaceSlot>> {
         Arc::new(Mutex::new(ForkSurfaceSlot::default()))
+    }
+
+    pub fn idle_pending_approval_guidance() -> Arc<PendingApprovalGuidance> {
+        Arc::new(PendingApprovalGuidance::new())
+    }
+
+    /// Builds the execution-owner tuple identifying `turn_id` within this session.
+    pub fn execution_owner_for_turn(&self, turn_id: &str) -> protocol::ExecutionOwner {
+        protocol::ExecutionOwner {
+            session_id: self.executor_session_id.clone(),
+            executor_id: Some(self.executor_session_id.clone()),
+            turn_id: (!turn_id.trim().is_empty()).then(|| turn_id.to_owned()),
+        }
     }
 
     pub fn effective_policy(&self) -> SessionPolicy {

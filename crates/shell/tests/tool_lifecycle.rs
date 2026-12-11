@@ -374,6 +374,7 @@ async fn turn_ctx(
         request_surfaces: TurnCtx::idle_request_surfaces(),
         inherited_fork_surface: None,
         workspace_trust_source: None,
+        pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
     };
     (ctx, chat, rx)
 }
@@ -2760,4 +2761,291 @@ async fn auto_approve_truncated_projection_prompts_once_under_trusted_workspace(
         "truncated projection fallback in auto mode must prompt only once"
     );
     chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn guidance_preview_and_once_paths_record_first_non_empty_and_validate_owner() {
+    struct GuidanceScriptedPermission {
+        inner: AtomicPermission,
+        preview_replies: Mutex<VecDeque<tools::ApprovalReply<PermissionDecision>>>,
+        once_replies: Mutex<VecDeque<tools::ApprovalReply<tools::OnceApprovalReply>>>,
+        grants_recorded: AtomicUsize,
+        preview_seen: Mutex<Vec<tools::PermissionPreview>>,
+        once_seen: Mutex<Vec<tools::OnceApprovalRequest>>,
+    }
+
+    impl GuidanceScriptedPermission {
+        fn new(
+            preview_replies: impl IntoIterator<Item = tools::ApprovalReply<PermissionDecision>>,
+            once_replies: impl IntoIterator<Item = tools::ApprovalReply<tools::OnceApprovalReply>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner: AtomicPermission::deny_by_default(),
+                preview_replies: Mutex::new(preview_replies.into_iter().collect()),
+                once_replies: Mutex::new(once_replies.into_iter().collect()),
+                grants_recorded: AtomicUsize::new(0),
+                preview_seen: Mutex::new(Vec::new()),
+                once_seen: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl PermissionHandle for GuidanceScriptedPermission {
+        async fn request(
+            &self,
+            _name: &str,
+            _summary: &str,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            PermissionDecision::Deny
+        }
+
+        async fn request_preview(
+            &self,
+            _name: &str,
+            preview: &tools::PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            self.preview_seen.lock().unwrap().push(preview.clone());
+            PermissionDecision::Deny
+        }
+
+        async fn request_preview_reply(
+            &self,
+            _name: &str,
+            preview: &tools::PermissionPreview,
+            _grant: Option<PermissionGrant>,
+        ) -> tools::ApprovalReply<PermissionDecision> {
+            self.preview_seen.lock().unwrap().push(preview.clone());
+            self.preview_replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(tools::ApprovalReply::Decision(PermissionDecision::Deny))
+        }
+
+        async fn request_once_reply(
+            &self,
+            request: &tools::OnceApprovalRequest,
+        ) -> tools::ApprovalReply<tools::OnceApprovalReply> {
+            self.once_seen.lock().unwrap().push(request.clone());
+            self.once_replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(tools::ApprovalReply::Decision(
+                    tools::OnceApprovalReply::Denied,
+                ))
+        }
+
+        fn set_bypass(&self, on: bool) {
+            self.inner.set_bypass(on);
+        }
+        fn bypass(&self) -> bool {
+            self.inner.bypass()
+        }
+        fn set_accept_edits(&self, on: bool) {
+            self.inner.set_accept_edits(on);
+        }
+        fn accept_edits(&self) -> bool {
+            self.inner.accept_edits()
+        }
+        fn set_auto_approve(&self, on: bool) {
+            self.inner.set_auto_approve(on);
+        }
+        fn auto_approve(&self) -> bool {
+            self.inner.auto_approve()
+        }
+        fn grant(&self, grant: PermissionGrant) {
+            self.grants_recorded.fetch_add(1, Ordering::SeqCst);
+            self.inner.grant(grant);
+        }
+        fn is_granted(&self, grant: &PermissionGrant) -> bool {
+            self.inner.is_granted(grant)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let owner = protocol::ExecutionOwner {
+        session_id: "sess-guidance".into(),
+        executor_id: Some("sess-guidance".into()),
+        turn_id: Some("turn-1".into()),
+    };
+
+    // 1. Trusted preview guidance records first non-empty text and returns PermissionDenied.
+    let target_a = cwd.join("a.txt");
+    let target_b = cwd.join("b.txt");
+    let perm = GuidanceScriptedPermission::new(
+        [
+            tools::ApprovalReply::DenyWithGuidance("   \n".into()),
+            tools::ApprovalReply::DenyWithGuidance("use grep before writing".into()),
+            tools::ApprovalReply::DenyWithGuidance("duplicate second".into()),
+        ],
+        [],
+    );
+    let (mut ctx, chat1, _rx1) = turn_ctx(
+        cwd.clone(),
+        perm.clone(),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    ctx.executor_session_id = "sess-guidance".into();
+    *ctx.current_turn_id.lock().unwrap() = Some("turn-1".into());
+    ctx.workspace = Some(ws.clone());
+    ctx.workspace_trust_source = Some(StaticTrustSource::new(shell::WorkspaceTrust::Trusted));
+
+    // Whitespace-only must not be stored and must still end batch with PermissionDenied.
+    let cancel = CancellationToken::new();
+    let res_blank = execute_tool_calls(
+        vec![tool_call(
+            "call-blank",
+            "write_file",
+            &serde_json::json!({ "path": target_a, "content": "x" }).to_string(),
+        )],
+        &ctx,
+        &cancel,
+        &ctx.bridge.snapshot(),
+    )
+    .await;
+    assert!(matches!(
+        res_blank,
+        ToolBatch::Stop(TurnOutcome::PermissionDenied)
+    ));
+    assert_eq!(ctx.pending_approval_guidance.take(&owner), None);
+
+    // First non-empty wins; a second non-empty record in the same turn is ignored.
+    let res_first = execute_tool_calls(
+        vec![
+            tool_call(
+                "call-first",
+                "write_file",
+                &serde_json::json!({ "path": target_a, "content": "x" }).to_string(),
+            ),
+            tool_call(
+                "call-second",
+                "write_file",
+                &serde_json::json!({ "path": target_b, "content": "y" }).to_string(),
+            ),
+        ],
+        &ctx,
+        &cancel,
+        &ctx.bridge.snapshot(),
+    )
+    .await;
+    assert!(matches!(
+        res_first,
+        ToolBatch::Stop(TurnOutcome::PermissionDenied)
+    ));
+    assert!(
+        !ctx.pending_approval_guidance
+            .record(&owner, "late overwrite".into()),
+        "only the first non-empty guidance per turn may be accepted"
+    );
+    let wrong_turn = protocol::ExecutionOwner {
+        turn_id: Some("other-turn".into()),
+        ..owner.clone()
+    };
+    assert_eq!(ctx.pending_approval_guidance.take(&wrong_turn), None);
+    assert_eq!(
+        ctx.pending_approval_guidance.take(&owner).as_deref(),
+        Some("use grep before writing")
+    );
+    assert_eq!(ctx.pending_approval_guidance.take(&owner), None);
+    chat1.shutdown_history().await.unwrap();
+
+    // 2. Untrusted `Once` path preserves Task 1 UntrustedWorkspace constraint and accepts guidance.
+    let perm_once = GuidanceScriptedPermission::new(
+        [],
+        [tools::ApprovalReply::DenyWithGuidance(
+            "ask user to trust workspace".into(),
+        )],
+    );
+    perm_once.set_bypass(true);
+    let (mut untrusted_ctx, chat2, _rx2) = turn_ctx(
+        cwd.clone(),
+        perm_once.clone(),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    untrusted_ctx.executor_session_id = "sess-guidance".into();
+    *untrusted_ctx.current_turn_id.lock().unwrap() = Some("turn-1".into());
+    untrusted_ctx.workspace = Some(ws);
+    untrusted_ctx.workspace_trust_source =
+        Some(StaticTrustSource::new(shell::WorkspaceTrust::Untrusted));
+
+    let res_once = execute_tool_calls(
+        vec![tool_call(
+            "call-untrusted",
+            "write_file",
+            &serde_json::json!({ "path": target_a, "content": "z" }).to_string(),
+        )],
+        &untrusted_ctx,
+        &cancel,
+        &untrusted_ctx.bridge.snapshot(),
+    )
+    .await;
+    assert!(matches!(
+        res_once,
+        ToolBatch::Stop(TurnOutcome::PermissionDenied)
+    ));
+    assert_eq!(perm_once.once_seen.lock().unwrap().len(), 1);
+    assert!(matches!(
+        perm_once.once_seen.lock().unwrap()[0].reason,
+        tools::OnceApprovalReason::UntrustedWorkspace
+    ));
+    assert!(!perm_once.once_seen.lock().unwrap()[0]
+        .host_preview()
+        .expect("once request must expose validated host preview")
+        .requirement
+        .allows_reusable());
+    assert_eq!(perm_once.grants_recorded.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        untrusted_ctx
+            .pending_approval_guidance
+            .take(&owner)
+            .as_deref(),
+        Some("ask user to trust workspace")
+    );
+    chat2.shutdown_history().await.unwrap();
+
+    // 3. Cancelled token must reject recording guidance.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let perm_cancel = GuidanceScriptedPermission::new(
+        [tools::ApprovalReply::DenyWithGuidance(
+            "after cancel".into(),
+        )],
+        [],
+    );
+    let (mut cancel_ctx, chat3, _rx3) = turn_ctx(
+        cwd,
+        perm_cancel,
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    cancel_ctx.executor_session_id = "sess-guidance".into();
+    *cancel_ctx.current_turn_id.lock().unwrap() = Some("turn-1".into());
+    let res_cancel = execute_tool_calls(
+        vec![tool_call(
+            "call-cancelled",
+            "write_file",
+            &serde_json::json!({ "path": target_a, "content": "c" }).to_string(),
+        )],
+        &cancel_ctx,
+        &cancelled,
+        &cancel_ctx.bridge.snapshot(),
+    )
+    .await;
+    assert!(matches!(
+        res_cancel,
+        ToolBatch::Stop(TurnOutcome::Cancelled)
+    ));
+    assert_eq!(cancel_ctx.pending_approval_guidance.take(&owner), None);
+    chat3.shutdown_history().await.unwrap();
 }

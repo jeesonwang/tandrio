@@ -1324,6 +1324,7 @@ impl SessionRuntimeAssembler {
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: spec.inherited_fork_surface,
             workspace_trust_source: spec.workspace_trust_source,
+            pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
         };
         let prepared = session::prepare_session(
             spec.profile,

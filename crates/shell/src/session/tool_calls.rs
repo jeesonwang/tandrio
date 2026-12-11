@@ -459,23 +459,62 @@ fn is_native_untrusted_allowed(
 }
 
 fn execution_owner_for_ctx(ctx: &TurnCtx) -> ExecutionOwner {
-    let turn_id = {
-        let change = ctx.change_turn.lock().expect("change turn").clone();
-        if !change.is_empty() {
-            change
-        } else {
-            ctx.current_turn_id
+    let turn_id = ctx
+        .current_turn_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            ctx.change_turn
                 .lock()
                 .ok()
-                .and_then(|guard| guard.clone())
-                .unwrap_or(change)
-        }
-    };
+                .map(|guard| guard.clone())
+                .filter(|id| !id.trim().is_empty())
+        });
     ExecutionOwner {
         session_id: ctx.executor_session_id.clone(),
         executor_id: Some(ctx.executor_session_id.clone()),
-        turn_id: Some(turn_id),
+        turn_id,
     }
+}
+
+fn active_preview_owner(
+    ctx: &TurnCtx,
+    preview: &tools::PermissionPreview,
+    display_id: &str,
+    initial_owner: &ExecutionOwner,
+) -> Option<ExecutionOwner> {
+    if preview.call_id != display_id {
+        return None;
+    }
+    let live_owner = execution_owner_for_ctx(ctx);
+    if &live_owner != initial_owner
+        || preview.execution_owner.as_ref() != Some(&live_owner)
+        || !ctx.pending_approval_guidance.is_active_owner(&live_owner)
+    {
+        return None;
+    }
+    Some(live_owner)
+}
+
+fn can_commit_session_grant(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    display_id: &str,
+    preview: &tools::PermissionPreview,
+    grant: Option<&tools::PermissionGrant>,
+    once_active: bool,
+) -> bool {
+    let live_owner = execution_owner_for_ctx(ctx);
+    !cancel.is_cancelled()
+        && !once_active
+        && grant.is_some()
+        && preview.requirement.allows_reusable()
+        && (!ctx.pending_approval_guidance.is_actor_managed()
+            || (preview.call_id == display_id
+                && preview.execution_owner.as_ref() == Some(&live_owner)
+                && ctx.pending_approval_guidance.is_active_owner(&live_owner)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3386,11 +3425,34 @@ async fn await_preview_permission(
         call_id: display_id.to_string(),
         phase: InvocationPhase::AwaitingPermission,
     });
+    let initial_owner = execution_owner_for_ctx(ctx);
     tokio::select! {
         biased;
         _ = cancel.cancelled() => PermissionDecision::Cancelled,
-        decision = ctx.permission.request_preview(effective_name, preview, grant) => {
-            if cancel.is_cancelled() { PermissionDecision::Cancelled } else { decision }
+        reply = ctx.permission.request_preview_reply(effective_name, preview, grant) => {
+            if cancel.is_cancelled() {
+                return PermissionDecision::Cancelled;
+            }
+            match reply {
+                tools::ApprovalReply::Decision(decision) => {
+                    if ctx.pending_approval_guidance.is_actor_managed()
+                        && active_preview_owner(ctx, preview, display_id, &initial_owner).is_none()
+                    {
+                        return PermissionDecision::Cancelled;
+                    }
+                    decision
+                }
+                tools::ApprovalReply::DenyWithGuidance(text) => {
+                    if !text.trim().is_empty() {
+                        if let Some(owner) =
+                            active_preview_owner(ctx, preview, display_id, &initial_owner)
+                        {
+                            let _ = ctx.pending_approval_guidance.record(&owner, text);
+                        }
+                    }
+                    PermissionDecision::Deny
+                }
+            }
         }
     }
 }
@@ -3427,14 +3489,43 @@ async fn await_once_permission(
         call_id: display_id.to_string(),
         phase: InvocationPhase::AwaitingPermission,
     });
+    let initial_owner = execution_owner_for_ctx(ctx);
     tokio::select! {
         biased;
         _ = cancel.cancelled() => OnceApprovalReply::Cancelled,
-        reply = ctx.permission.request_once(request) => {
+        reply = ctx.permission.request_once_reply(request) => {
             if cancel.is_cancelled() {
-                OnceApprovalReply::Cancelled
-            } else {
-                reply
+                return OnceApprovalReply::Cancelled;
+            }
+            let valid_once = || -> Option<ExecutionOwner> {
+                let host_preview = request.host_preview()?;
+                if host_preview.call_id != display_id || request.binding.call_id != display_id {
+                    return None;
+                }
+                let live_owner = execution_owner_for_ctx(ctx);
+                if live_owner != initial_owner
+                    || request.binding.owner != live_owner
+                    || !ctx.pending_approval_guidance.is_active_owner(&live_owner)
+                {
+                    return None;
+                }
+                Some(live_owner)
+            };
+            match reply {
+                tools::ApprovalReply::Decision(reply) => {
+                    if ctx.pending_approval_guidance.is_actor_managed() && valid_once().is_none() {
+                        return OnceApprovalReply::Cancelled;
+                    }
+                    reply
+                }
+                tools::ApprovalReply::DenyWithGuidance(text) => {
+                    if !text.trim().is_empty() {
+                        if let Some(owner) = valid_once() {
+                            let _ = ctx.pending_approval_guidance.record(&owner, text);
+                        }
+                    }
+                    OnceApprovalReply::Denied
+                }
             }
         }
     }
@@ -4955,7 +5046,16 @@ async fn preflight_one_with_trust(
     match decision {
         PermissionDecision::Allow | PermissionDecision::AllowSession => {
             if matches!(decision, PermissionDecision::AllowSession)
-                && approval_origin != ApprovalOrigin::TrustedOnce
+                && can_commit_session_grant(
+                    ctx,
+                    cancel,
+                    display_id,
+                    &preview,
+                    grant.as_ref(),
+                    approval_origin == ApprovalOrigin::TrustedOnce
+                        || preflight_once.is_some()
+                        || shell_approval.as_ref().is_some_and(|s| s.once.is_some()),
+                )
             {
                 if let Some(g) = grant.clone() {
                     ctx.permission.grant(g);
@@ -5680,8 +5780,22 @@ async fn execute_prepared_attempt(
                             reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
                     }
                     PermissionDecision::AllowSession => {
-                        if let Some(g) = prepared.recheck_grant.clone() {
-                            ctx.permission.grant(g);
+                        if can_commit_session_grant(
+                            ctx,
+                            &prompt_cancel,
+                            &call_id,
+                            preview,
+                            prepared.recheck_grant.as_ref(),
+                            approval_origin == ApprovalOrigin::TrustedOnce
+                                || prepared.once.is_some()
+                                || prepared
+                                    .shell_approval
+                                    .as_ref()
+                                    .is_some_and(|s| s.once.is_some()),
+                        ) {
+                            if let Some(g) = prepared.recheck_grant.clone() {
+                                ctx.permission.grant(g);
+                            }
                         }
                         approval_origin = ApprovalOrigin::ExplicitPrompt;
                         latest_evaluated = check_eval;
@@ -8454,6 +8568,7 @@ pub(super) mod tests {
             request_surfaces: TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
             workspace_trust_source: None,
+            pending_approval_guidance: TurnCtx::idle_pending_approval_guidance(),
         };
         (ctx, chat, rx)
     }

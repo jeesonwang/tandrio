@@ -1973,7 +1973,7 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
         .await;
     assert_eq!(
         rx1.try_recv().expect("permission reply"),
-        PermissionDecision::AllowSession
+        tools::ApprovalReply::Decision(PermissionDecision::AllowSession)
     );
     assert!(
         !rt.permission.is_granted(&grant),
@@ -2024,7 +2024,7 @@ async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates
     let _ = drop_agent_permission_asks(&mut rt, &mut v, "sess-rec");
     assert_eq!(
         rx_rec2.try_recv().expect("dropped sess-rec ask"),
-        PermissionDecision::Cancelled
+        tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
     );
     assert!(
         rx_rev.try_recv().is_err(),

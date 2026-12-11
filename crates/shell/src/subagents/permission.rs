@@ -97,6 +97,21 @@ impl PermissionHandle for ChildPermissionHandle {
         self.inner.request_once(&request).await
     }
 
+    async fn request_once_reply(
+        &self,
+        request: &tools::OnceApprovalRequest,
+    ) -> tools::ApprovalReply<tools::OnceApprovalReply> {
+        if !self.wait_child_publication().await {
+            return tools::ApprovalReply::Decision(tools::OnceApprovalReply::Cancelled);
+        }
+        let request = tools::OnceApprovalRequest {
+            preview: self.attributed_preview(&request.preview),
+            ..request.clone()
+        };
+        let _guard = PermissionWaitGuard::new(self.waiting_counter.clone());
+        self.inner.request_once_reply(&request).await
+    }
+
     async fn request(
         &self,
         name: &str,
@@ -132,6 +147,22 @@ impl PermissionHandle for ChildPermissionHandle {
             }
             other => other,
         }
+    }
+
+    async fn request_preview_reply(
+        &self,
+        name: &str,
+        preview: &PermissionPreview,
+        grant: Option<PermissionGrant>,
+    ) -> tools::ApprovalReply<PermissionDecision> {
+        if !self.wait_child_publication().await {
+            return tools::ApprovalReply::Decision(PermissionDecision::Cancelled);
+        }
+        let preview = self.attributed_preview(preview);
+        let _guard = PermissionWaitGuard::new(self.waiting_counter.clone());
+        self.inner
+            .request_preview_reply(name, &preview, grant)
+            .await
     }
 
     fn set_bypass(&self, _on: bool) {}
@@ -616,5 +647,165 @@ mod commit_tests {
             1,
             "only the retained request can reach the parent"
         );
+    }
+
+    #[tokio::test]
+    async fn child_permission_reply_methods_forward_guidance_and_keep_parent_clean() {
+        use tools::AtomicPermission;
+
+        struct GuidanceForwardingPerm {
+            inner: AtomicPermission,
+            preview_reply: Mutex<Option<tools::ApprovalReply<PermissionDecision>>>,
+            once_reply: Mutex<Option<tools::ApprovalReply<tools::OnceApprovalReply>>>,
+            last_preview: Mutex<Option<PermissionPreview>>,
+        }
+
+        #[async_trait]
+        impl PermissionHandle for GuidanceForwardingPerm {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<PermissionGrant>,
+            ) -> PermissionDecision {
+                PermissionDecision::Deny
+            }
+
+            async fn request_preview(
+                &self,
+                _name: &str,
+                _preview: &PermissionPreview,
+                _grant: Option<PermissionGrant>,
+            ) -> PermissionDecision {
+                PermissionDecision::Deny
+            }
+
+            async fn request_preview_reply(
+                &self,
+                _name: &str,
+                preview: &PermissionPreview,
+                _grant: Option<PermissionGrant>,
+            ) -> tools::ApprovalReply<PermissionDecision> {
+                *self.last_preview.lock().unwrap() = Some(preview.clone());
+                self.preview_reply
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or(tools::ApprovalReply::Decision(PermissionDecision::Deny))
+            }
+
+            async fn request_once_reply(
+                &self,
+                request: &tools::OnceApprovalRequest,
+            ) -> tools::ApprovalReply<tools::OnceApprovalReply> {
+                *self.last_preview.lock().unwrap() = Some(request.preview.clone());
+                self.once_reply
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or(tools::ApprovalReply::Decision(
+                        tools::OnceApprovalReply::Denied,
+                    ))
+            }
+
+            fn set_bypass(&self, on: bool) {
+                self.inner.set_bypass(on);
+            }
+            fn bypass(&self) -> bool {
+                self.inner.bypass()
+            }
+            fn set_accept_edits(&self, on: bool) {
+                self.inner.set_accept_edits(on);
+            }
+            fn accept_edits(&self) -> bool {
+                self.inner.accept_edits()
+            }
+            fn grant(&self, grant: PermissionGrant) {
+                self.inner.grant(grant);
+            }
+            fn is_granted(&self, grant: &PermissionGrant) -> bool {
+                self.inner.is_granted(grant)
+            }
+        }
+
+        let parent = Arc::new(GuidanceForwardingPerm {
+            inner: AtomicPermission::deny_by_default(),
+            preview_reply: Mutex::new(Some(tools::ApprovalReply::DenyWithGuidance(
+                "use read_file".into(),
+            ))),
+            once_reply: Mutex::new(Some(tools::ApprovalReply::DenyWithGuidance(
+                "explain untrusted step".into(),
+            ))),
+            last_preview: Mutex::new(None),
+        });
+        let counter = Arc::new(AtomicUsize::new(0));
+        let child = ChildPermissionHandle::new(
+            parent.clone(),
+            "/root/worker".into(),
+            "sess-worker".into(),
+            Some(counter.clone()),
+        );
+        let owner = protocol::ExecutionOwner {
+            session_id: "sess-worker".into(),
+            executor_id: Some("sess-worker".into()),
+            turn_id: Some("turn-1".into()),
+        };
+        let grant = PermissionGrant::Path {
+            tool: "write_file".into(),
+            path: "/tmp/out.txt".into(),
+        };
+        let mut preview = PermissionPreview::new("call-1", "write out.txt");
+        preview.execution_owner = Some(owner.clone());
+
+        // 1. `request_preview_reply` forwards `DenyWithGuidance` and preserves attribution & counter.
+        let reply = child
+            .request_preview_reply("write_file", &preview, Some(grant.clone()))
+            .await;
+        assert_eq!(
+            reply,
+            tools::ApprovalReply::DenyWithGuidance("use read_file".into())
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        let seen = parent.last_preview.lock().unwrap().take().unwrap();
+        assert_eq!(seen.source_agent_path.as_deref(), Some("/root/worker"));
+        assert_eq!(seen.source_session_id.as_deref(), Some("sess-worker"));
+        assert_eq!(seen.execution_owner.as_ref(), Some(&owner));
+
+        // 2. `AllowSession` from `request_preview_reply` returns verbatim without touching parent or child grants.
+        *parent.preview_reply.lock().unwrap() = Some(tools::ApprovalReply::Decision(
+            PermissionDecision::AllowSession,
+        ));
+        let allow_session_reply = child
+            .request_preview_reply("write_file", &preview, Some(grant.clone()))
+            .await;
+        assert_eq!(
+            allow_session_reply,
+            tools::ApprovalReply::Decision(PermissionDecision::AllowSession)
+        );
+        assert!(
+            !parent.is_granted(&grant),
+            "AllowSession on child must never grant parent"
+        );
+        assert!(
+            !child.is_granted(&grant),
+            "ChildPermissionHandle::request_preview_reply must let execution commit grant only after checks"
+        );
+
+        // 3. `request_once_reply` forwards `DenyWithGuidance` and preserves attribution & counter.
+        let once_req = tools::OnceApprovalRequest {
+            tool_name: "write_file".into(),
+            binding: tools::OnceApprovalBinding::new(owner.clone(), "call-1", [3; 32]),
+            preview,
+            reason: tools::OnceApprovalReason::UntrustedWorkspace,
+        };
+        let once_reply = child.request_once_reply(&once_req).await;
+        assert!(matches!(
+            once_reply,
+            tools::ApprovalReply::DenyWithGuidance(ref msg) if msg == "explain untrusted step"
+        ));
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        let seen_once = parent.last_preview.lock().unwrap().take().unwrap();
+        assert_eq!(seen_once.source_agent_path.as_deref(), Some("/root/worker"));
+        assert_eq!(seen_once.source_session_id.as_deref(), Some("sess-worker"));
     }
 }

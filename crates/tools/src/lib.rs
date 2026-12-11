@@ -126,9 +126,9 @@ pub use paths::{
 };
 pub use permission::{
     grant_for, grant_for_registered_mode, grant_for_registered_mode_with_home, is_auto_allow,
-    is_edit_tool, AtomicPermission, OnceApprovalBinding, OnceApprovalReason, OnceApprovalReceipt,
-    OnceApprovalReply, OnceApprovalRequest, PermissionDecision, PermissionGrant, PermissionHandle,
-    PermissionPreview, PermissionRequirement, AUTO_ALLOW_TOOLS,
+    is_edit_tool, ApprovalReply, AtomicPermission, OnceApprovalBinding, OnceApprovalReason,
+    OnceApprovalReceipt, OnceApprovalReply, OnceApprovalRequest, PermissionDecision,
+    PermissionGrant, PermissionHandle, PermissionPreview, PermissionRequirement, AUTO_ALLOW_TOOLS,
 };
 pub use presentation::{
     bounded_display_text, clamp_display_text, mcp_display, mcp_display_from_origin,
