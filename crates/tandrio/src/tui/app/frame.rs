@@ -364,11 +364,6 @@ impl TuiView {
         let skills_home = dirs::home_dir();
         let mcps_state = self.overlays.mcps.clone();
         let draw_mcps = mcps_state.is_some() && !hide_modals;
-        if let Some(picker) = self.overlays.resume.as_mut() {
-            if let Some(path) = picker.expanded.clone() {
-                picker.load_transcript(&path);
-            }
-        }
         let resume_state = self.overlays.resume.clone();
         let draw_resume = resume_state.is_some() && !hide_modals;
         let tasks_state = self.overlays.tasks.clone();

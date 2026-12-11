@@ -10,9 +10,8 @@ use shell::SessionCommand;
 
 use super::commands::apply_setting_cycle;
 use super::overlay_build::{
-    ephemeral_info, handle_subagent_copy_command, report_unreadable_picker_sessions,
-    scan_resume_picker_entries, session_operation_error, start_mcp_reconnect, start_skills_reload,
-    toggle_skill_enabled, SkillToggleContext,
+    ephemeral_info, handle_subagent_copy_command, session_operation_error, start_mcp_reconnect,
+    start_skills_reload, toggle_skill_enabled, SkillToggleContext,
 };
 use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime, SubagentCancelResult, SubagentSubmitResult};
@@ -294,6 +293,7 @@ impl SessionRuntime {
             }
             InputEvent::DeleteConfirm => {
                 self.pending_delete = false;
+                self.cancel_resume_scan();
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Delete));
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
@@ -381,6 +381,10 @@ impl SessionRuntime {
                 );
                 None
             }
+            InputEvent::LoadResumePreview(request) => {
+                self.start_resume_preview(request);
+                None
+            }
             InputEvent::DeleteListedSession(path) => {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
@@ -405,21 +409,7 @@ impl SessionRuntime {
                             "session already deleted"
                         };
                         ephemeral_info(view, notice, ToastKind::Info);
-                        match scan_resume_picker_entries(&current) {
-                            Ok(scan) => {
-                                let _ =
-                                    view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-                                        entries: scan.entries,
-                                    }));
-                                report_unreadable_picker_sessions(view, scan.unreadable);
-                            }
-                            Err(err) => session_operation_error(
-                                view,
-                                &format!(
-                                    "Session deleted, but the history list could not refresh: {err}"
-                                ),
-                            ),
-                        }
+                        self.rescan_resume_picker(view);
                     }
                     Err(chat::ChatError::WriterActive) => {
                         session_operation_error(
@@ -434,6 +424,7 @@ impl SessionRuntime {
                 None
             }
             InputEvent::ResumeSession(path) => {
+                self.cancel_resume_scan();
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Resume));
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
@@ -827,6 +818,7 @@ impl SessionRuntime {
                 None
             }
             InputEvent::Eof => {
+                self.cancel_resume_scan();
                 if self.rewind_rx.is_some() {
                     remember_exit_after_cancel(&mut self.after_cancel, 0);
                     return None;
@@ -843,6 +835,7 @@ impl SessionRuntime {
                 Some(0)
             }
             InputEvent::Error(message) => {
+                self.cancel_resume_scan();
                 view.system(&message, SystemKind::Error);
                 if self.rewind_rx.is_some() {
                     remember_exit_after_cancel(&mut self.after_cancel, 1);

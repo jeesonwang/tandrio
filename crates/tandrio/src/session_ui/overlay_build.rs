@@ -36,7 +36,9 @@ use crate::ui::{
     SessionView, SkillsOverlayItem,
 };
 
-use super::runtime::{publish_model_footer, RouteMemory, StatusSnapshot};
+use super::runtime::{
+    publish_model_footer, ResumeScanWorkerEvent, RouteMemory, SessionRuntime, StatusSnapshot,
+};
 use super::session_ops::{reject_rewind_message, session_busy};
 
 #[cfg(test)]
@@ -1365,53 +1367,40 @@ pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindRepo
     }
 }
 
-pub(crate) struct ResumePickerScan {
-    pub(crate) entries: Vec<SessionPickerEntry>,
-    pub(crate) unreadable: usize,
+pub(crate) fn entry_from_scan_meta(
+    path: std::path::PathBuf,
+    meta: chat::SessionPickerMeta,
+    now: std::time::SystemTime,
+) -> SessionPickerEntry {
+    let modified = std::fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or(now);
+    SessionPickerEntry {
+        id: chat::session_file_id(&path),
+        created_at: meta.created_at,
+        git_branch: meta.git_branch,
+        creation_source: meta.creation_source,
+        path,
+        title: meta.title,
+        detail: chat::format_time_ago(modified, now),
+        modified,
+    }
 }
 
-pub(crate) fn scan_resume_picker_entries(current: &Path) -> Result<ResumePickerScan, String> {
+#[cfg(test)]
+pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerEntry>, String> {
     let dir = current
         .parent()
         .ok_or_else(|| "no session directory".to_string())?;
     let paths = chat::list_session_paths(dir).map_err(|err| err.to_string())?;
     let now = std::time::SystemTime::now();
     let mut entries = Vec::new();
-    let mut unreadable = 0usize;
     for path in paths.into_iter().filter(|path| path != current) {
-        match chat::inspect_resume_log(&path) {
-            chat::ResumeEligibility::Resumable(meta) => {
-                let modified = std::fs::metadata(&path)
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(now);
-                entries.push(SessionPickerEntry {
-                    id: chat::session_file_id(&path),
-                    created_at: meta.created_at,
-                    git_branch: meta.git_branch,
-                    creation_source: meta.creation_source,
-                    path,
-                    title: meta.title,
-                    detail: chat::format_time_ago(modified, now),
-                    modified,
-                });
-            }
-            chat::ResumeEligibility::NoValidUserTurn => {}
-            chat::ResumeEligibility::Unreadable(chat::ChatError::Io(err))
-                if err.kind() == std::io::ErrorKind::NotFound => {}
-            chat::ResumeEligibility::Unreadable(_) => {
-                unreadable += 1;
-            }
+        if let chat::ResumeEligibility::Resumable(meta) = chat::inspect_resume_log(&path) {
+            entries.push(entry_from_scan_meta(path, meta, now));
         }
     }
-    Ok(ResumePickerScan {
-        entries,
-        unreadable,
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerEntry>, String> {
-    scan_resume_picker_entries(current).map(|scan| scan.entries)
+    Ok(entries)
 }
 
 pub(crate) fn report_unreadable_picker_sessions(view: &mut dyn SessionView, unreadable: usize) {
@@ -1429,30 +1418,40 @@ pub(crate) fn report_unreadable_picker_sessions(view: &mut dyn SessionView, unre
     );
 }
 
-pub(crate) async fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
-    let recovery = match current.parent() {
-        Some(dir) => chat::recover_history_deletions(dir).await,
-        None => Ok(()),
-    };
-    match scan_resume_picker_entries(current) {
-        Ok(scan) => {
-            let is_empty = scan.entries.is_empty();
-            let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Resume {
-                entries: scan.entries,
-            }));
-            if is_empty && ack == OverlayAck::Unhosted {
-                view.system("no previous session to resume", SystemKind::Info);
-            }
-            report_unreadable_picker_sessions(view, scan.unreadable);
-            if let Err(err) = recovery {
-                session_operation_error(
-                    view,
-                    &format!("Cannot finish deleting session history: {err}"),
-                );
-            }
-        }
-        Err(err) => session_operation_error(view, &format!("Cannot read session history: {err}")),
+pub(crate) fn open_session_picker(
+    runtime: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+) -> bool {
+    let current = runtime.handle.session_path();
+    let generation = runtime.begin_resume_scan_generation();
+    let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation,
+        scanning: true,
+        entries: Vec::new(),
+    }));
+    if ack == OverlayAck::Unhosted {
+        runtime.cancel_resume_scan();
+        return false;
     }
+    runtime.resume_overlay_active = true;
+    if let Some(dir) = current.parent() {
+        runtime.submit_resume_scan(generation, dir.to_path_buf(), current);
+    } else {
+        runtime.handle_resume_scan_event(
+            ResumeScanWorkerEvent {
+                update: crate::ui::ResumeScanUpdate {
+                    generation,
+                    status: crate::ui::ResumeScanStatus::DirectoryError(
+                        "no session directory".into(),
+                    ),
+                },
+                recovery_error: None,
+                entry_paths: Vec::new(),
+            },
+            view,
+        );
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

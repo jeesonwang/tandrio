@@ -75,7 +75,9 @@ pub(crate) use overlay_build::{
 pub(crate) use overlay_build::{is_removed_skill_slash, unknown_skill_parts};
 pub(crate) use runtime::RouteMemory;
 #[cfg(test)]
-pub(crate) use runtime::{AfterCancel, CancelWait, SessionRuntime, StatusSnapshot};
+pub(crate) use runtime::{
+    AfterCancel, CancelWait, ResumeScanTestHooks, ResumeScanWorker, SessionRuntime, StatusSnapshot,
+};
 pub(crate) use session_ops::host_session_factory;
 #[cfg(test)]
 pub(crate) use session_ops::{
@@ -547,6 +549,8 @@ mod tests {
         v.clear_input();
         let _ = v.overlay(crate::ui::OverlayCommand::Open(
             crate::ui::OverlayOpen::Resume {
+                generation: 1,
+                scanning: false,
                 entries: vec![SessionPickerEntry {
                     path: PathBuf::from("/tmp/a.jsonl"),
                     title: "A".into(),
@@ -3743,6 +3747,9 @@ models = [{ id = "a-model" }]
     let session_dir = handle.session_path().parent().unwrap().to_path_buf();
     let (subagent_submit_tx, subagent_submit_rx) = mpsc::unbounded_channel();
     let (subagent_cancel_tx, subagent_cancel_rx) = mpsc::unbounded_channel();
+    let (resume_scan_tx, resume_scan_rx) = mpsc::unbounded_channel();
+    let (resume_preview_tx, resume_preview_rx) = mpsc::unbounded_channel();
+    let resume_worker = runtime::ResumeScanWorker::new(resume_scan_tx);
     let mut rt = runtime::SessionRuntime {
         handle,
         permission,
@@ -3806,6 +3813,14 @@ models = [{ id = "a-model" }]
         subagent_submit_rx,
         subagent_cancel_tx,
         subagent_cancel_rx,
+        resume_scan_generation: 0,
+        resume_overlay_active: false,
+        resume_scanned_paths: std::collections::BTreeMap::new(),
+        resume_scan_rx,
+        resume_preview_tx,
+        resume_preview_rx,
+        resume_worker,
+        resume_scan_hooks: None,
     };
 
     let cmd_dir = tempfile::tempdir().unwrap();

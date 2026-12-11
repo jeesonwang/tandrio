@@ -59,6 +59,7 @@ pub enum InputEvent {
     ComposerSubmit(Submission),
     ResumeSession(PathBuf),
     DeleteListedSession(PathBuf),
+    LoadResumePreview(super::overlay::ResumePreviewRequest),
     RewindConfirm {
         target: u64,
     },

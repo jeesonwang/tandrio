@@ -156,30 +156,89 @@ pub fn format_time_ago(modified: SystemTime, now: SystemTime) -> String {
     }
 }
 
-/// Newest first. Same ranking as `latest_session_path`: mtime (ms), then filename.
-pub fn list_session_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut ranked = scan_session_entries(dir)?
-        .into_iter()
-        .map(rank_session)
-        .collect::<Vec<_>>();
+/// Newest first, with cooperative cancellation between directory entries.
+/// Same ranking as [`latest_session_path`]: mtime (ms), then filename.
+pub fn list_session_paths_cancellable(
+    dir: &Path,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> io::Result<crate::persist::ScanOutcome<Vec<PathBuf>>> {
+    if should_cancel() {
+        return Ok(crate::persist::ScanOutcome::Cancelled);
+    }
+    let entries = match scan_session_entries_cancellable(dir, should_cancel)? {
+        crate::persist::ScanOutcome::Completed(entries) => entries,
+        crate::persist::ScanOutcome::Cancelled => {
+            return Ok(crate::persist::ScanOutcome::Cancelled);
+        }
+    };
+    if should_cancel() {
+        return Ok(crate::persist::ScanOutcome::Cancelled);
+    }
+    let mut ranked = entries.into_iter().map(rank_session).collect::<Vec<_>>();
     ranked.sort();
     ranked.reverse();
-    Ok(ranked.into_iter().map(|(_, _, path)| path).collect())
+    if should_cancel() {
+        return Ok(crate::persist::ScanOutcome::Cancelled);
+    }
+    Ok(crate::persist::ScanOutcome::Completed(
+        ranked.into_iter().map(|(_, _, path)| path).collect(),
+    ))
 }
 
-fn scan_session_entries(dir: &Path) -> io::Result<Vec<(PathBuf, SystemTime)>> {
+/// Newest first. Same ranking as `latest_session_path`: mtime (ms), then filename.
+pub fn list_session_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    match list_session_paths_cancellable(dir, &mut || false)? {
+        crate::persist::ScanOutcome::Completed(paths) => Ok(paths),
+        crate::persist::ScanOutcome::Cancelled => {
+            unreachable!("non-cancellable directory scan cannot cancel")
+        }
+    }
+}
+
+fn scan_session_entries_cancellable(
+    dir: &Path,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> io::Result<crate::persist::ScanOutcome<Vec<(PathBuf, SystemTime)>>> {
+    if should_cancel() {
+        return Ok(crate::persist::ScanOutcome::Cancelled);
+    }
     let read_dir = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(rd) => {
+            if should_cancel() {
+                return Ok(crate::persist::ScanOutcome::Cancelled);
+            }
+            rd
+        }
+        Err(_) if should_cancel() => return Ok(crate::persist::ScanOutcome::Cancelled),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(crate::persist::ScanOutcome::Completed(Vec::new()));
+        }
         Err(e) => return Err(e),
     };
     let mut entries = Vec::new();
     for ent in read_dir {
-        if let Some(entry) = read_session_entry(ent?)? {
-            entries.push(entry);
+        if should_cancel() {
+            return Ok(crate::persist::ScanOutcome::Cancelled);
+        }
+        let ent = match ent {
+            Ok(ent) => ent,
+            Err(_) if should_cancel() => return Ok(crate::persist::ScanOutcome::Cancelled),
+            Err(e) => return Err(e),
+        };
+        if should_cancel() {
+            return Ok(crate::persist::ScanOutcome::Cancelled);
+        }
+        match read_session_entry(ent) {
+            Ok(Some(entry)) => entries.push(entry),
+            Ok(None) => {}
+            Err(_) if should_cancel() => return Ok(crate::persist::ScanOutcome::Cancelled),
+            Err(e) => return Err(e),
+        }
+        if should_cancel() {
+            return Ok(crate::persist::ScanOutcome::Cancelled);
         }
     }
-    Ok(entries)
+    Ok(crate::persist::ScanOutcome::Completed(entries))
 }
 
 fn read_session_entry(ent: std::fs::DirEntry) -> io::Result<Option<(PathBuf, SystemTime)>> {
@@ -469,5 +528,35 @@ mod tests {
             latest_session_path(dir.path()).unwrap().as_ref(),
             Some(&used)
         );
+    }
+
+    #[test]
+    fn list_session_paths_cancellable_stops_between_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, first) = super::create_session_file(dir.path()).unwrap();
+        let (_, second) = super::create_session_file(dir.path()).unwrap();
+        std::fs::write(&first, "{\"schema_version\":2}\n").unwrap();
+        std::fs::write(&second, "{\"schema_version\":2}\n").unwrap();
+
+        let checks = std::cell::Cell::new(0usize);
+        let outcome = super::list_session_paths_cancellable(dir.path(), &mut || {
+            let n = checks.get() + 1;
+            checks.set(n);
+            n >= 4
+        })
+        .expect("cancelled scan must not error");
+        assert_eq!(outcome, crate::ScanOutcome::Cancelled);
+
+        // NotFound stays Completed(empty), while a non-directory error after cancellation yields Cancelled.
+        let missing = dir.path().join("missing_sessions_dir");
+        assert_eq!(
+            super::list_session_paths_cancellable(&missing, &mut || false).unwrap(),
+            crate::ScanOutcome::Completed(Vec::new())
+        );
+        assert_eq!(
+            super::list_session_paths_cancellable(&first, &mut || true).unwrap(),
+            crate::ScanOutcome::Cancelled
+        );
+        assert!(super::list_session_paths_cancellable(&first, &mut || false).is_err());
     }
 }

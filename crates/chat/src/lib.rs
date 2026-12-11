@@ -62,8 +62,8 @@ pub use persist::fault as persist_fault;
 pub use persist::{
     append_route_item, ensure_private_session_dir, fill_missing_tool_results,
     history_writer_scratch_bytes, read_session_user_items, remove_session_artifacts,
-    rewind_history_path, session_artifact_paths, validate_jsonl_items, JSONL_SCHEMA_VERSION,
-    MAX_JSONL_LINE_BYTES,
+    rewind_history_path, session_artifact_paths, validate_jsonl_items, ScanOutcome,
+    JSONL_SCHEMA_VERSION, MAX_JSONL_LINE_BYTES,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use projection::fault as projection_fault;
@@ -74,14 +74,14 @@ pub use projection::{
 pub use protocol::UsageCompleteness;
 pub use session_id::{
     create_session, create_session_file, cwd_hash, format_time_ago,
-    latest_interactive_session_path, latest_session_path, list_session_paths, sessions_dir,
-    workspace_hash, SessionStorageLayout,
+    latest_interactive_session_path, latest_session_path, list_session_paths,
+    list_session_paths_cancellable, sessions_dir, workspace_hash, SessionStorageLayout,
 };
 pub use session_preview::{
     conversation_has_user_turn, conversation_is_unused, first_user_preview,
-    inspect_resume_candidate, inspect_resume_log, session_file_id, session_picker_meta,
-    session_picker_title, transcript_preview_from_tail, ResumeEligibility, SessionPickerMeta,
-    TranscriptPreviewLine, TranscriptSpeaker, SESSION_PREVIEW_TITLE_CHARS,
+    inspect_resume_candidate, inspect_resume_log, inspect_resume_log_cancellable, session_file_id,
+    session_picker_meta, session_picker_title, transcript_preview_from_tail, ResumeEligibility,
+    SessionPickerMeta, TranscriptPreviewLine, TranscriptSpeaker, SESSION_PREVIEW_TITLE_CHARS,
     TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
 };
 pub use usage::{

@@ -1,6 +1,6 @@
 mod history_stage;
 use std::fmt;
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1426,6 +1426,13 @@ pub(crate) fn read_history_transcript(
     read_history_transcript_with_max(path, track_tail, JSONL_SCHEMA_VERSION)
 }
 
+/// Outcome of a cancellable directory or history scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanOutcome<T> {
+    Completed(T),
+    Cancelled,
+}
+
 /// One physical JSONL line read within a bounded byte limit.
 pub(crate) struct BoundedJsonlLine<'a> {
     pub raw: &'a [u8],
@@ -1437,7 +1444,30 @@ pub(crate) struct BoundedJsonlLine<'a> {
 pub(crate) enum BoundedLineRead<'a> {
     Eof,
     Line(BoundedJsonlLine<'a>),
-    Oversized { content_len: usize },
+    Oversized {
+        content_len: usize,
+        has_newline: bool,
+    },
+}
+
+/// Consumes bytes through the next `\n` (or EOF) when skipping an oversized or tail fragment line.
+pub(crate) fn skip_rest_of_line<R: BufRead>(reader: &mut R) -> io::Result<()> {
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(i + 1);
+            return Ok(());
+        }
+        let n = buf.len();
+        reader.consume(n);
+    }
 }
 
 /// Reads the next physical line into `buf`, enforcing `max_content_bytes` on [`line_content`].
@@ -1446,39 +1476,121 @@ pub(crate) fn read_bounded_jsonl_line_with_limit<'a, R: BufRead>(
     buf: &'a mut Vec<u8>,
     max_content_bytes: usize,
 ) -> io::Result<BoundedLineRead<'a>> {
+    match read_bounded_jsonl_line_with_limit_cancellable(
+        reader,
+        buf,
+        max_content_bytes,
+        &mut || false,
+    )? {
+        ScanOutcome::Completed(read) => Ok(read),
+        ScanOutcome::Cancelled => unreachable!("non-cancellable bounded read cannot cancel"),
+    }
+}
+
+/// Reads the next physical line into `buf` up to `max_content_bytes`, checking `should_cancel` around each read chunk.
+pub(crate) fn read_bounded_jsonl_line_with_limit_cancellable<'a, R: BufRead>(
+    reader: &mut R,
+    buf: &'a mut Vec<u8>,
+    max_content_bytes: usize,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> io::Result<ScanOutcome<BoundedLineRead<'a>>> {
     buf.clear();
     // Bound the allocation before looking for a delimiter. The extra two
     // bytes allow a maximum-size record followed by CRLF.
-    let limit = max_content_bytes.saturating_add(2) as u64;
-    let mut limited = reader.by_ref().take(limit);
-    let n = limited.read_until(b'\n', buf)?;
-    if n == 0 {
-        return Ok(BoundedLineRead::Eof);
+    let limit = max_content_bytes.saturating_add(2);
+    while buf.len() < limit {
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
+        }
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                if should_cancel() {
+                    return Ok(ScanOutcome::Cancelled);
+                }
+                continue;
+            }
+            Err(err) => {
+                if should_cancel() {
+                    return Ok(ScanOutcome::Cancelled);
+                }
+                return Err(err);
+            }
+        };
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        let remaining = limit - buf.len();
+        let slice = &chunk[..chunk.len().min(remaining)];
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            buf.extend_from_slice(&slice[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = slice.len();
+        buf.extend_from_slice(slice);
+        reader.consume(take);
+    }
+    if should_cancel() {
+        return Ok(ScanOutcome::Cancelled);
+    }
+    if buf.is_empty() {
+        return Ok(ScanOutcome::Completed(BoundedLineRead::Eof));
     }
     let has_newline = buf.ends_with(b"\n");
     let content_len = line_content(buf).len();
     if content_len > max_content_bytes {
-        return Ok(BoundedLineRead::Oversized { content_len });
+        return Ok(ScanOutcome::Completed(BoundedLineRead::Oversized {
+            content_len,
+            has_newline,
+        }));
     }
     let raw = buf.as_slice();
     let content = line_content(raw);
-    Ok(BoundedLineRead::Line(BoundedJsonlLine {
-        raw,
-        content,
-        has_newline,
-    }))
+    Ok(ScanOutcome::Completed(BoundedLineRead::Line(
+        BoundedJsonlLine {
+            raw,
+            content,
+            has_newline,
+        },
+    )))
 }
 
-/// Reads the next physical line using [`MAX_JSONL_LINE_BYTES`], returning `OversizedJsonlLine` on overflow.
-pub(crate) fn read_bounded_jsonl_line<'a, R: BufRead>(
+/// Reads the next physical line using [`MAX_JSONL_LINE_BYTES`], checking `should_cancel` across read chunks.
+pub(crate) fn read_bounded_jsonl_line_cancellable<'a, R: BufRead>(
     reader: &mut R,
     buf: &'a mut Vec<u8>,
     line: u64,
-) -> ChatResult<Option<BoundedJsonlLine<'a>>> {
-    match read_bounded_jsonl_line_with_limit(reader, buf, MAX_JSONL_LINE_BYTES)? {
-        BoundedLineRead::Eof => Ok(None),
-        BoundedLineRead::Line(record) => Ok(Some(record)),
-        BoundedLineRead::Oversized { content_len } => {
+    should_cancel: &mut impl FnMut() -> bool,
+) -> ChatResult<ScanOutcome<Option<BoundedJsonlLine<'a>>>> {
+    let outcome = match read_bounded_jsonl_line_with_limit_cancellable(
+        reader,
+        buf,
+        MAX_JSONL_LINE_BYTES,
+        should_cancel,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if should_cancel() {
+                return Ok(ScanOutcome::Cancelled);
+            }
+            return Err(err.into());
+        }
+    };
+    if should_cancel() {
+        return Ok(ScanOutcome::Cancelled);
+    }
+    match outcome {
+        ScanOutcome::Cancelled => Ok(ScanOutcome::Cancelled),
+        ScanOutcome::Completed(BoundedLineRead::Eof) => Ok(ScanOutcome::Completed(None)),
+        ScanOutcome::Completed(BoundedLineRead::Line(record)) => {
+            Ok(ScanOutcome::Completed(Some(record)))
+        }
+        ScanOutcome::Completed(BoundedLineRead::Oversized { content_len, .. }) => {
             tracing::warn!(
                 line,
                 bytes = content_len,
@@ -1713,7 +1825,36 @@ pub(crate) fn visit_history_records(
     max_schema_version: u32,
     sink: &mut impl HistoryRecordSink,
 ) -> ChatResult<()> {
-    let file = std::fs::File::open(path)?;
+    let _ = visit_history_records_cancellable(path, max_schema_version, sink, &mut || false)?;
+    Ok(())
+}
+
+/// Visits decoded JSONL history records with bounded line limits, schema checks, V4 validation, and cooperative cancellation.
+///
+/// Stops before inspecting errors, mutating logs, or calling `sink.finish()` once `should_cancel()` returns `true`.
+pub(crate) fn visit_history_records_cancellable(
+    path: &Path,
+    max_schema_version: u32,
+    sink: &mut impl HistoryRecordSink,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> ChatResult<ScanOutcome<()>> {
+    if should_cancel() {
+        return Ok(ScanOutcome::Cancelled);
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => {
+            if should_cancel() {
+                return Ok(ScanOutcome::Cancelled);
+            }
+            file
+        }
+        Err(err) => {
+            if should_cancel() {
+                return Ok(ScanOutcome::Cancelled);
+            }
+            return Err(err.into());
+        }
+    };
     let mut reader = std::io::BufReader::new(&file);
     let mut buf = Vec::new();
     let mut line = 0u64;
@@ -1722,7 +1863,29 @@ pub(crate) fn visit_history_records(
     let mut seen_nonempty = false;
     let mut v4_state = V4DecodeState::default();
 
-    while let Some(physical) = read_bounded_jsonl_line(&mut reader, &mut buf, line + 1)? {
+    loop {
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
+        }
+        let physical = match read_bounded_jsonl_line_cancellable(
+            &mut reader,
+            &mut buf,
+            line + 1,
+            should_cancel,
+        ) {
+            Ok(ScanOutcome::Cancelled) => return Ok(ScanOutcome::Cancelled),
+            Ok(ScanOutcome::Completed(None)) => break,
+            Ok(ScanOutcome::Completed(Some(physical))) => physical,
+            Err(err) => {
+                if should_cancel() {
+                    return Ok(ScanOutcome::Cancelled);
+                }
+                return Err(err);
+            }
+        };
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
+        }
         line += 1;
         let line_start = consumed;
         consumed += physical.raw.len() as u64;
@@ -1787,11 +1950,17 @@ pub(crate) fn visit_history_records(
             }
         };
 
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
+        }
         if sink.record(record)?.is_break() {
-            return Ok(());
+            return Ok(ScanOutcome::Completed(()));
         }
     }
 
+    if should_cancel() {
+        return Ok(ScanOutcome::Cancelled);
+    }
     if version == JSONL_SCHEMA_VERSION
         && !v4_state.has_watermark
         && (v4_state.has_identity_records || !v4_state.has_v4_items)
@@ -1800,7 +1969,8 @@ pub(crate) fn visit_history_records(
             "v4 transcript missing identity_watermark".into(),
         ));
     }
-    sink.finish()
+    sink.finish()?;
+    Ok(ScanOutcome::Completed(()))
 }
 
 struct TranscriptSink {
@@ -5141,5 +5311,104 @@ mod tests {
         visit_history_records(&path, JSONL_SCHEMA_VERSION, &mut sink).unwrap();
         assert!(sink.saw_user);
         assert!(!sink.finished);
+    }
+
+    #[test]
+    fn visit_history_records_cancellable_stops_inside_bounded_loop_and_does_not_finish() {
+        use std::cell::Cell;
+
+        struct CancelOnSecondRecordSink {
+            records: usize,
+            finished: bool,
+            cancel_flag: std::rc::Rc<Cell<bool>>,
+        }
+
+        impl HistoryRecordSink for CancelOnSecondRecordSink {
+            fn record(
+                &mut self,
+                record: DecodedHistoryRecord,
+            ) -> ChatResult<std::ops::ControlFlow<()>> {
+                if let DecodedHistoryRecord::Item { .. } = record {
+                    self.records += 1;
+                    if self.records == 1 {
+                        self.cancel_flag.set(true);
+                    }
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            }
+
+            fn finish(&mut self) -> ChatResult<()> {
+                self.finished = true;
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel_during_visit.jsonl");
+        let sys = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let user = serde_json::to_string(&ConversationItem::user("first")).unwrap();
+        std::fs::write(
+            &path,
+            format!("{{\"schema_version\":4}}\n{sys}\n{user}\n{{\"broken\":\n"),
+        )
+        .unwrap();
+
+        let cancel_flag = std::rc::Rc::new(Cell::new(false));
+        let mut sink = CancelOnSecondRecordSink {
+            records: 0,
+            finished: false,
+            cancel_flag: std::rc::Rc::clone(&cancel_flag),
+        };
+        let outcome =
+            visit_history_records_cancellable(&path, JSONL_SCHEMA_VERSION, &mut sink, &mut || {
+                cancel_flag.get()
+            })
+            .expect("cancellation must return Ok(Cancelled) instead of corrupt tail error");
+        assert_eq!(outcome, ScanOutcome::Cancelled);
+        assert_eq!(sink.records, 1);
+        assert!(!sink.finished);
+
+        // Also cancel mid-line inside `read_bounded_jsonl_line_with_limit_cancellable` across fills.
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            cancel: std::rc::Rc<Cell<bool>>,
+            chunks_read: usize,
+        }
+        impl io::Read for ChunkedReader<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = out.len().min(8).min(self.data.len() - self.pos);
+                out[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                self.chunks_read += 1;
+                if self.chunks_read == 1 {
+                    self.cancel.set(true);
+                }
+                Ok(take)
+            }
+        }
+        let cancel_mid_line = std::rc::Rc::new(Cell::new(false));
+        let line_bytes = b"{\"type\":\"user\",\"content\":\"0123456789abcdef\"}\n";
+        let mut reader = io::BufReader::with_capacity(
+            8,
+            ChunkedReader {
+                data: line_bytes,
+                pos: 0,
+                cancel: std::rc::Rc::clone(&cancel_mid_line),
+                chunks_read: 0,
+            },
+        );
+        let mut buf = Vec::new();
+        let line_outcome = read_bounded_jsonl_line_with_limit_cancellable(
+            &mut reader,
+            &mut buf,
+            MAX_JSONL_LINE_BYTES,
+            &mut || cancel_mid_line.get(),
+        )
+        .expect("chunk cancellation must succeed");
+        assert!(matches!(line_outcome, ScanOutcome::Cancelled));
     }
 }

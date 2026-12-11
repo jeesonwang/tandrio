@@ -15,9 +15,17 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
-                OverlayOpen::Resume { entries } => {
+                OverlayOpen::Resume {
+                    generation,
+                    scanning,
+                    entries,
+                } => {
                     self.cancel_esc_arm();
-                    let ack = self.overlays.open(OverlayOpen::Resume { entries });
+                    let ack = self.overlays.open(OverlayOpen::Resume {
+                        generation,
+                        scanning,
+                        entries,
+                    });
                     self.dismiss_peer_modals(OverlayKind::Resume);
                     self.focus = Focus::Input;
                     self.dirty = true;
@@ -195,7 +203,7 @@ impl TuiView {
                 let hosted = match &refresh {
                     OverlayRefresh::Mcps { .. } => self.overlays.mcps.is_some(),
                     OverlayRefresh::Skills { .. } => self.overlays.skills.is_some(),
-                    OverlayRefresh::Resume { .. } => self.overlays.resume.is_some(),
+                    OverlayRefresh::Resume(_) => self.overlays.resume.is_some(),
                     OverlayRefresh::Settings { .. } => self.overlays.settings.is_some(),
                     OverlayRefresh::Tasks { .. } | OverlayRefresh::TaskLogPage { .. } => {
                         self.overlays.tasks.is_some()

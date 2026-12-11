@@ -531,7 +531,7 @@ impl SessionRuntime {
                 );
             }
             ParsedInput::Slash(SlashCommand::Resume) => {
-                open_session_picker(view, &self.handle.session_path()).await;
+                open_session_picker(self, view);
             }
             ParsedInput::Slash(SlashCommand::Fork { worktree, title }) => {
                 if self.reload_rx.is_some() {
@@ -567,6 +567,7 @@ impl SessionRuntime {
                         );
                     }
                     Some(wt) => {
+                        self.cancel_resume_scan();
                         start_fork_replace(
                             &self.handle,
                             wt,
@@ -577,6 +578,7 @@ impl SessionRuntime {
                         );
                     }
                     None if !in_git => {
+                        self.cancel_resume_scan();
                         start_fork_replace(
                             &self.handle,
                             false,
@@ -591,6 +593,7 @@ impl SessionRuntime {
                             title: title.clone(),
                         })) == OverlayAck::Unhosted
                         {
+                            self.cancel_resume_scan();
                             start_fork_replace(
                                 &self.handle,
                                 false,
@@ -677,6 +680,7 @@ impl SessionRuntime {
                     }
                     return None;
                 }
+                self.cancel_resume_scan();
                 request_session_replace(
                     SessionReplaceRequest {
                         operation: UiOperation::Clearing,
@@ -706,6 +710,7 @@ impl SessionRuntime {
                 }
             }
             ParsedInput::Slash(SlashCommand::Exit) => {
+                self.cancel_resume_scan();
                 if self.rewind_rx.is_some() {
                     remember_exit_after_cancel(&mut self.after_cancel, 0);
                 } else if cancellable_busy(&self.queue, &self.compact_rx) {

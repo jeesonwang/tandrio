@@ -146,8 +146,12 @@ impl OverlayHost {
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
             }
-            OverlayOpen::Resume { entries } => {
-                self.resume = Some(ResumeState::new(entries));
+            OverlayOpen::Resume {
+                generation,
+                scanning,
+                entries,
+            } => {
+                self.resume = Some(ResumeState::new(generation, scanning, entries));
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
@@ -299,12 +303,16 @@ impl OverlayHost {
                 );
                 OverlayAck::Hosted
             }
-            OverlayRefresh::Resume { entries } => {
+            OverlayRefresh::Resume(update) => {
                 if let Some(state) = self.resume.as_mut() {
-                    if entries.is_empty() {
-                        self.modal_chrome = ModalWindowState::new();
-                    }
-                    resume::refresh(state, &mut self.modal_list, entries, ctx.width, ctx.height);
+                    resume::apply_update(
+                        state,
+                        &mut self.modal_list,
+                        &mut self.modal_chrome,
+                        update,
+                        ctx.width,
+                        ctx.height,
+                    );
                 }
                 OverlayAck::Hosted
             }
@@ -796,6 +804,18 @@ impl OverlayHost {
     pub fn disarm_resume_delete(&mut self) {
         if let Some(state) = self.resume.as_mut() {
             resume::disarm_delete(state);
+        }
+    }
+
+    pub fn switch_resume_page(&mut self, next: crate::ui::ResumePage) {
+        if let Some(state) = self.resume.as_mut() {
+            resume::switch_page(state, next, &mut self.modal_list);
+        }
+    }
+
+    pub fn sync_resume_selected_id(&mut self) {
+        if let Some(state) = self.resume.as_mut() {
+            resume::sync_selected_id(state, &self.modal_list);
         }
     }
 

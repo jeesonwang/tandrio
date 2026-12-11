@@ -28,7 +28,8 @@ use super::overlay_build::{
 };
 use super::rail_tasks::RailTaskRefresh;
 use super::runtime::{
-    publish_model_footer, AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot,
+    publish_model_footer, AfterCancel, ResumeScanWorker, RouteMemory, SessionRuntime,
+    StatusSnapshot,
 };
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui,
@@ -381,6 +382,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     };
     let (subagent_submit_tx, subagent_submit_rx) = mpsc::unbounded_channel();
     let (subagent_cancel_tx, subagent_cancel_rx) = mpsc::unbounded_channel();
+    let (resume_scan_tx, resume_scan_rx) = mpsc::unbounded_channel();
+    let (resume_preview_tx, resume_preview_rx) = mpsc::unbounded_channel();
+    let resume_worker = ResumeScanWorker::new(resume_scan_tx);
     let mut rt = SessionRuntime {
         handle,
         permission,
@@ -444,6 +448,15 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         subagent_submit_rx,
         subagent_cancel_tx,
         subagent_cancel_rx,
+        resume_scan_generation: 0,
+        resume_overlay_active: false,
+        resume_scanned_paths: std::collections::BTreeMap::new(),
+        resume_scan_rx,
+        resume_preview_tx,
+        resume_preview_rx,
+        resume_worker,
+        #[cfg(test)]
+        resume_scan_hooks: None,
     };
     if let Ok(items) = rt.handle.items().await {
         rt.seed_completed_tasks(&items);
@@ -517,6 +530,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     }
 
     loop {
+        rt.sync_resume_overlay_open(view);
         settle_idle_permissions(&mut rt, view);
         rt.publish_presented_permission(view);
         if view.take_rail_task_refresh_request() {
@@ -997,6 +1011,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         while rt.subagent_submit_rx.try_recv().is_ok() {}
                         while rt.subagent_cancel_rx.try_recv().is_ok() {}
                         rail_tasks.cancel();
+                        rt.cancel_resume_scan();
                         install_prepared_session(
                             &mut rt.handle,
                             &mut events,
@@ -1096,6 +1111,16 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
             },
+            scan_ev = rt.resume_scan_rx.recv() => {
+                if let Some(ev) = scan_ev {
+                    rt.handle_resume_scan_event(ev, view);
+                }
+            },
+            preview_ev = rt.resume_preview_rx.recv() => {
+                if let Some(ev) = preview_ev {
+                    rt.handle_resume_preview_event(ev, view);
+                }
+            },
             input = async {
                 match input_rx.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -1108,6 +1133,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
                 None => {
+                    rt.cancel_resume_scan();
                     input_rx = None;
                     if rt.rewind_rx.is_some() {
                         remember_exit_after_cancel(&mut rt.after_cancel, 0);
@@ -1130,13 +1156,16 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             }, if term_rx.is_some() => match term {
                 Some(ev) => {
                     publish_running_tasks(view, &rt.handle, &mut rail_tasks);
-                    if let Some(input) = ev.route(&rt, view) {
+                    let routed = ev.route(&rt, view);
+                    rt.sync_resume_overlay_open(view);
+                    if let Some(input) = routed {
                         if let Some(code) = rt.dispatch_input(input, view).await {
                             return finish_session_loop(view, rt.replace_phase, code);
                         }
                     }
                 }
                 None => {
+                    rt.cancel_resume_scan();
                     term_rx = None;
                     if rt.rewind_rx.is_some() {
                         remember_exit_after_cancel(&mut rt.after_cancel, 0);

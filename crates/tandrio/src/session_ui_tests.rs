@@ -259,6 +259,7 @@ struct RecordingView<V: SessionView = NullView> {
     terminal_events: Arc<AtomicUsize>,
     ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
     session_pickers: Arc<Mutex<Vec<Option<Vec<SessionPickerEntry>>>>>,
+    active_resume_entries: Arc<Mutex<Vec<SessionPickerEntry>>>,
     turn_ended: Arc<AtomicUsize>,
     turn_begun: Arc<AtomicUsize>,
     input_text: Arc<Mutex<Option<String>>>,
@@ -303,6 +304,7 @@ impl<V: SessionView> RecordingView<V> {
             terminal_events: Arc::new(AtomicUsize::new(0)),
             ui_ops: Arc::new(Mutex::new(Vec::new())),
             session_pickers: Arc::new(Mutex::new(Vec::new())),
+            active_resume_entries: Arc::new(Mutex::new(Vec::new())),
             turn_ended: Arc::new(AtomicUsize::new(0)),
             turn_begun: Arc::new(AtomicUsize::new(0)),
             input_text: Arc::new(Mutex::new(None)),
@@ -537,25 +539,88 @@ impl<V: SessionView> SessionView for RecordingView<V> {
                 *self.delete_overlay.lock().expect("delete_overlay") = Some(());
                 OverlayAck::Unhosted
             }
-            OverlayCommand::Open(OverlayOpen::Resume { entries }) => {
-                self.session_pickers
-                    .lock()
-                    .expect("session_pickers")
-                    .push(Some(entries.clone()));
+            OverlayCommand::Open(OverlayOpen::Resume {
+                generation,
+                scanning,
+                entries,
+            }) => {
+                *self.active_resume_entries.lock().expect("active_resume") = entries.clone();
+                if !scanning || !entries.is_empty() {
+                    self.session_pickers
+                        .lock()
+                        .expect("session_pickers")
+                        .push(Some(entries.clone()));
+                }
                 self.inner
-                    .overlay(OverlayCommand::Open(OverlayOpen::Resume { entries }))
+                    .overlay(OverlayCommand::Open(OverlayOpen::Resume {
+                        generation,
+                        scanning,
+                        entries,
+                    }))
             }
-            OverlayCommand::Refresh(OverlayRefresh::Resume { entries }) => {
-                self.session_pickers
-                    .lock()
-                    .expect("session_pickers")
-                    .push(Some(entries.clone()));
+            OverlayCommand::Refresh(OverlayRefresh::Resume(update)) => {
+                match &update {
+                    crate::ui::ResumeOverlayUpdate::Scan(scan) => match &scan.status {
+                        crate::ui::ResumeScanStatus::Batch(batch) => {
+                            let snapshot = {
+                                let mut active =
+                                    self.active_resume_entries.lock().expect("active_resume");
+                                for entry in batch {
+                                    if let Some(existing) =
+                                        active.iter_mut().find(|e| e.path == entry.path)
+                                    {
+                                        *existing = entry.clone();
+                                    } else {
+                                        active.push(entry.clone());
+                                    }
+                                }
+                                active.clone()
+                            };
+                            self.session_pickers
+                                .lock()
+                                .expect("session_pickers")
+                                .push(Some(snapshot));
+                        }
+                        crate::ui::ResumeScanStatus::Finished { .. } => {
+                            let active = self.active_resume_entries.lock().expect("active_resume");
+                            if active.is_empty() {
+                                self.session_pickers
+                                    .lock()
+                                    .expect("session_pickers")
+                                    .push(Some(Vec::new()));
+                            }
+                        }
+                        crate::ui::ResumeScanStatus::DirectoryError(_) => {
+                            self.active_resume_entries
+                                .lock()
+                                .expect("active_resume")
+                                .clear();
+                        }
+                    },
+                    crate::ui::ResumeOverlayUpdate::Preview { .. } => {}
+                    crate::ui::ResumeOverlayUpdate::Reset {
+                        scanning, entries, ..
+                    } => {
+                        *self.active_resume_entries.lock().expect("active_resume") =
+                            entries.clone();
+                        if !scanning || !entries.is_empty() {
+                            self.session_pickers
+                                .lock()
+                                .expect("session_pickers")
+                                .push(Some(entries.clone()));
+                        }
+                    }
+                }
                 let _ = self
                     .inner
-                    .overlay(OverlayCommand::Refresh(OverlayRefresh::Resume { entries }));
+                    .overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(update)));
                 OverlayAck::Hosted
             }
             OverlayCommand::Close(OverlayKind::Resume) => {
+                self.active_resume_entries
+                    .lock()
+                    .expect("active_resume")
+                    .clear();
                 self.session_pickers
                     .lock()
                     .expect("session_pickers")
@@ -617,6 +682,10 @@ impl<V: SessionView> SessionView for RecordingView<V> {
             OverlayCommand::CloseAll => {
                 self.tasks_open.store(false, Ordering::SeqCst);
                 *self.delete_overlay.lock().expect("delete_overlay") = None;
+                self.active_resume_entries
+                    .lock()
+                    .expect("active_resume")
+                    .clear();
                 self.session_pickers
                     .lock()
                     .expect("session_pickers")
@@ -729,6 +798,9 @@ pub(crate) fn test_runtime() -> SessionRuntime {
     let (permission, _asks) = InteractivePermission::pair();
     let (subagent_submit_tx, subagent_submit_rx) = mpsc::unbounded_channel();
     let (subagent_cancel_tx, subagent_cancel_rx) = mpsc::unbounded_channel();
+    let (resume_scan_tx, resume_scan_rx) = mpsc::unbounded_channel();
+    let (resume_preview_tx, resume_preview_rx) = mpsc::unbounded_channel();
+    let resume_worker = crate::session_ui::ResumeScanWorker::new(resume_scan_tx);
     SessionRuntime {
         handle: dummy_handle(),
         permission,
@@ -802,6 +874,14 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         subagent_submit_rx,
         subagent_cancel_tx,
         subagent_cancel_rx,
+        resume_scan_generation: 0,
+        resume_overlay_active: false,
+        resume_scanned_paths: std::collections::BTreeMap::new(),
+        resume_scan_rx,
+        resume_preview_tx,
+        resume_preview_rx,
+        resume_worker,
+        resume_scan_hooks: None,
     }
 }
 
@@ -814,6 +894,38 @@ fn runtime_at(path: &std::path::Path) -> SessionRuntime {
     rt.run_edit = RunEditCards::Expanded;
     rt.live_auto_compact_threshold = Arc::new(AtomicU8::new(85));
     rt
+}
+
+async fn pump_resume_events(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+    expect_scan_finish: bool,
+) {
+    let mut saw_finish = !expect_scan_finish;
+    loop {
+        while let Ok(ev) = rt.resume_preview_rx.try_recv() {
+            rt.handle_resume_preview_event(ev, view);
+        }
+        if saw_finish {
+            while let Ok(ev) = rt.resume_scan_rx.try_recv() {
+                rt.handle_resume_scan_event(ev, view);
+            }
+            break;
+        }
+        let ev = timeout(Duration::from_secs(5), rt.resume_scan_rx.recv())
+            .await
+            .expect("timed out waiting for resume scan event")
+            .expect("resume scan channel closed");
+        let is_terminal = matches!(
+            ev.update.status,
+            crate::ui::ResumeScanStatus::Finished { .. }
+                | crate::ui::ResumeScanStatus::DirectoryError(_)
+        );
+        rt.handle_resume_scan_event(ev, view);
+        if is_terminal {
+            saw_finish = true;
+        }
+    }
 }
 
 fn runtime_with_mailbox() -> (SessionRuntime, mpsc::UnboundedReceiver<SessionCommand>) {
@@ -4546,9 +4658,12 @@ async fn session_ui_new_session_receives_resume_path() {
 async fn resume_picker_opens_for_a_workspace_with_no_history() {
     let dir = tempfile::tempdir().unwrap();
     let (_, current) = chat::create_session_file(dir.path()).unwrap();
+    let mut rt = runtime_at(&current);
+    rt.handle = spawn_idle_handle_at(current.clone());
     let mut view = crate::tui::TuiView::headless_for_test(80, 24);
 
-    open_session_picker(&mut view, &current).await;
+    assert!(open_session_picker(&mut rt, &mut view));
+    pump_resume_events(&mut rt, &mut view, true).await;
 
     assert!(view.overlay_open(OverlayKind::Resume));
 }
@@ -4560,7 +4675,11 @@ async fn session_operation_failures_use_toasts_in_the_tui() {
     std::fs::write(&not_a_directory, "").unwrap();
     let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
     view.hosted = true;
-    open_session_picker(&mut view, &not_a_directory.join("current.jsonl")).await;
+    let bad_current = not_a_directory.join("current.jsonl");
+    let mut bad_rt = runtime_at(&bad_current);
+    bad_rt.handle = spawn_idle_handle_at(bad_current);
+    assert!(open_session_picker(&mut bad_rt, &mut view));
+    pump_resume_events(&mut bad_rt, &mut view, true).await;
 
     let mut rt = test_runtime();
     let (_, current) = chat::create_session_file(dir.path()).unwrap();
@@ -4618,8 +4737,12 @@ async fn resume_picker_entries_exclude_current_and_use_first_user_prompt() {
         previous.file_stem().and_then(|s| s.to_str())
     );
 
-    let mut view = RecordingView::new();
-    open_session_picker(&mut view, &current).await;
+    let mut rt = runtime_at(&current);
+    rt.handle = spawn_idle_handle_at(current.clone());
+    let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    view.hosted = true;
+    assert!(open_session_picker(&mut rt, &mut view));
+    pump_resume_events(&mut rt, &mut view, true).await;
     let opened = view.session_pickers.lock().expect("session_pickers");
     assert_eq!(opened.as_slice(), &[Some(entries)]);
 }
@@ -4647,8 +4770,12 @@ async fn resume_picker_entries_hide_sessions_without_user_turns() {
     assert_eq!(entries[0].title, "keep this");
     assert_eq!(entries[0].detail, "just now");
 
-    let mut view = RecordingView::new();
-    open_session_picker(&mut view, &empty).await;
+    let mut rt = runtime_at(&empty);
+    rt.handle = spawn_idle_handle_at(empty.clone());
+    let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    view.hosted = true;
+    assert!(open_session_picker(&mut rt, &mut view));
+    pump_resume_events(&mut rt, &mut view, true).await;
     let opened = view.session_pickers.lock().expect("session_pickers");
     assert_eq!(opened.len(), 1);
     let listed = opened[0].as_ref().expect("picker opened");
@@ -4670,12 +4797,14 @@ async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
         .await
         .unwrap();
     chat.push_user_message("delete me".into()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let (_, keep) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(keep.clone(), "sys".into())
         .await
         .unwrap();
     chat.push_user_message("keep me".into()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let handle = spawn_idle_handle_at(current.clone());
@@ -4763,9 +4892,11 @@ async fn resume_picker_refreshes_when_another_window_already_deleted_the_selecti
     first
         .dispatch_input(InputEvent::Line("/resume".into()), &mut first_view)
         .await;
+    pump_resume_events(&mut first, &mut first_view, false).await;
     second
         .dispatch_input(InputEvent::Line("/resume".into()), &mut second_view)
         .await;
+    pump_resume_events(&mut second, &mut second_view, true).await;
     assert_eq!(
         second_view.session_pickers.lock().unwrap()[0]
             .as_ref()
@@ -4784,6 +4915,7 @@ async fn resume_picker_refreshes_when_another_window_already_deleted_the_selecti
     second
         .dispatch_input(InputEvent::DeleteListedSession(path), &mut second_view)
         .await;
+    pump_resume_events(&mut second, &mut second_view, true).await;
 
     assert!(second_view.overlay_open(OverlayKind::Resume));
     assert_eq!(
@@ -4829,6 +4961,7 @@ async fn resume_picker_recovers_deletion_when_the_history_file_is_already_gone()
     reopened
         .dispatch_input(InputEvent::Line("/resume".into()), &mut view)
         .await;
+    pump_resume_events(&mut reopened, &mut view, true).await;
     assert!(view.overlay_open(OverlayKind::Resume));
     assert!(!chat::session_deletion_pending(&path));
     assert!(!images.exists());
@@ -4860,7 +4993,8 @@ async fn resume_picker_cannot_delete_with_an_active_root_or_descendant_writer() 
     rt.handle = spawn_idle_handle_at(current.clone());
     let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
     view.hosted = true;
-    open_session_picker(&mut view, &current).await;
+    assert!(open_session_picker(&mut rt, &mut view));
+    pump_resume_events(&mut rt, &mut view, true).await;
 
     let deletion = InputEvent::DeleteListedSession(listed.clone());
     rt.dispatch_input(deletion, &mut view).await;
@@ -4907,13 +5041,15 @@ async fn resume_picker_delete_last_listed_session_refreshes_to_empty() {
         .await
         .unwrap();
     chat.push_user_message("only other".into()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let handle = spawn_idle_handle_at(current.clone());
     let events = handle.subscribe().unwrap();
     let (permission, asks_rx) = InteractivePermission::pair();
     let (input_tx, input_rx) = mpsc::unbounded_channel();
-    let mut view = RecordingView::new();
+    let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+    view.hosted = true;
     let pickers = view.session_pickers.clone();
     let systems = view.systems.clone();
     let ui = tokio::spawn(async move {
@@ -17027,8 +17163,11 @@ mod resume_live_source_tests {
             Some(br#"{"type":"user","content":"torn"#),
         );
 
-        let mut view = RecordingView::new();
-        open_session_picker(&mut view, &current).await;
+        let mut rt = runtime_at(&current);
+        rt.handle = spawn_idle_handle_at(current.clone());
+        let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+        assert!(open_session_picker(&mut rt, &mut view));
+        pump_resume_events(&mut rt, &mut view, true).await;
         let pickers = view.session_pickers.lock().unwrap();
         let entries = pickers.last().unwrap().as_ref().unwrap();
         assert_eq!(entries.len(), 1);
@@ -17096,8 +17235,12 @@ mod resume_live_source_tests {
         let session_manifest_path = chat::session_manifest_path(&target);
         let session_manifest_bytes = std::fs::read(&session_manifest_path).unwrap();
 
-        let mut view = RecordingView::new();
-        open_session_picker(&mut view, &current).await;
+        let mut rt = runtime_at(&current);
+        rt.handle = spawn_idle_handle_at(current.clone());
+        let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+        view.hosted = true;
+        assert!(open_session_picker(&mut rt, &mut view));
+        pump_resume_events(&mut rt, &mut view, true).await;
         {
             let pickers = view.session_pickers.lock().unwrap();
             let first = pickers.last().unwrap().as_ref().unwrap();
@@ -17117,7 +17260,8 @@ mod resume_live_source_tests {
         assert_eq!(rewritten_raw.len(), initial_raw.len());
         std::fs::write(&target, rewritten_raw.as_bytes()).unwrap();
 
-        open_session_picker(&mut view, &current).await;
+        assert!(open_session_picker(&mut rt, &mut view));
+        pump_resume_events(&mut rt, &mut view, true).await;
         {
             let pickers = view.session_pickers.lock().unwrap();
             let after_rewrite = pickers.last().unwrap().as_ref().unwrap();
@@ -17221,7 +17365,8 @@ mod resume_live_source_tests {
         .await;
         sleep(Duration::from_millis(100)).await;
 
-        open_session_picker(&mut view, &current).await;
+        assert!(open_session_picker(&mut rt, &mut view));
+        pump_resume_events(&mut rt, &mut view, true).await;
         {
             let pickers = view.session_pickers.lock().unwrap();
             let after_compact = pickers.last().unwrap().as_ref().unwrap();
@@ -17251,7 +17396,8 @@ mod resume_live_source_tests {
         )
         .await;
 
-        open_session_picker(&mut view, &current).await;
+        assert!(open_session_picker(&mut rt, &mut view));
+        pump_resume_events(&mut rt, &mut view, true).await;
         {
             let pickers = view.session_pickers.lock().unwrap();
             let after_rewind = pickers.last().unwrap().as_ref().unwrap();
@@ -17280,7 +17426,8 @@ mod resume_live_source_tests {
 
         // (c) Delete the session and reopen the picker: entry is removed live.
         assert!(chat::delete_history_at_path(target.clone()).await.unwrap());
-        open_session_picker(&mut view, &current).await;
+        assert!(open_session_picker(&mut rt, &mut view));
+        pump_resume_events(&mut rt, &mut view, true).await;
         {
             let pickers = view.session_pickers.lock().unwrap();
             let after_delete = pickers.last().unwrap().as_ref().unwrap();
@@ -17662,5 +17809,819 @@ mod resume_live_source_tests {
             image_spans: Vec::new(),
         });
         timeout(Duration::from_secs(8), rx).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn resume_batches_keep_selection_by_id_and_preview_is_explicit() {
+        use crate::session_ui::ResumeScanTestHooks;
+        use crate::ui::{ResumePreviewRequest, ResumeScanStatus};
+
+        struct BatchedHook {
+            batch1_paths: Vec<PathBuf>,
+            batch2_path: PathBuf,
+            batch1_sent_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            allow_batch2_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            preview_reads: AtomicUsize,
+        }
+
+        impl ResumeScanTestHooks for BatchedHook {
+            fn batch_size(&self) -> Option<usize> {
+                Some(2)
+            }
+
+            fn on_list_dir(&self, _dir: &std::path::Path) -> Option<std::io::Result<Vec<PathBuf>>> {
+                let mut out = self.batch1_paths.clone();
+                out.push(self.batch2_path.clone());
+                Some(Ok(out))
+            }
+
+            fn on_before_inspect_candidate(
+                &self,
+                _generation: u64,
+                path: &std::path::Path,
+                _should_cancel: &dyn Fn() -> bool,
+            ) {
+                if path == self.batch2_path {
+                    if let Some(tx) = self.batch1_sent_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.allow_batch2_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+            }
+
+            fn on_before_preview(&self, _request: &ResumePreviewRequest, _path: &std::path::Path) {
+                self.preview_reads.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000099.jsonl");
+        write_picker_session(
+            &current,
+            "00000000000000000000000000000000",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("current")],
+            &[],
+            None,
+        );
+        let older_a = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000010.jsonl");
+        let older_b = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000005.jsonl");
+        let newest_c = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000050.jsonl");
+        write_picker_session(
+            &older_a,
+            "11111111111111111111111111111111",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("older alpha")],
+            &[],
+            None,
+        );
+        write_picker_session(
+            &older_b,
+            "22222222222222222222222222222222",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("older beta preview sentinel")],
+            &[],
+            None,
+        );
+        write_picker_session(
+            &newest_c,
+            "33333333333333333333333333333333",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("newest gamma")],
+            &[],
+            None,
+        );
+        let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_mtime(&older_b, base);
+        set_mtime(&older_a, base + Duration::from_secs(10));
+        set_mtime(&newest_c, base + Duration::from_secs(20));
+        set_mtime(&current, base + Duration::from_secs(30));
+
+        let (batch1_sent_tx, batch1_sent_rx) = std::sync::mpsc::channel();
+        let (allow_batch2_tx, allow_batch2_rx) = std::sync::mpsc::channel();
+        let hook = Arc::new(BatchedHook {
+            batch1_paths: vec![older_a.clone(), older_b.clone()],
+            batch2_path: newest_c.clone(),
+            batch1_sent_tx: Mutex::new(Some(batch1_sent_tx)),
+            allow_batch2_rx: Mutex::new(Some(allow_batch2_rx)),
+            preview_reads: AtomicUsize::new(0),
+        });
+
+        let mut rt = runtime_at(&current);
+        rt.handle = spawn_idle_handle_at(current.clone());
+        rt.set_resume_scan_test_hooks(Some(hook.clone()));
+        let mut view = TuiView::headless_for_test(90, 24);
+        assert!(open_session_picker(&mut rt, &mut view));
+
+        // Wait until worker finished batch 1 and paused before candidate 3.
+        tokio::task::spawn_blocking(move || batch1_sent_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let ev1 = timeout(Duration::from_secs(5), rt.resume_scan_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev1.update.status, ResumeScanStatus::Batch(ref rows) if rows.len() == 2));
+        rt.handle_resume_scan_event(ev1, &mut view);
+
+        // Move selection down to older_b; no preview read may occur.
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+            ))
+            .is_none());
+        view.draw().unwrap();
+        let previously_selected_id = view
+            .overlays
+            .resume
+            .as_ref()
+            .unwrap()
+            .selected_session_id()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            previously_selected_id,
+            "17000000-0000-7000-8000-000000000005"
+        );
+        let preview_reads_after_arrow_down = hook.preview_reads.load(Ordering::SeqCst);
+        assert_eq!(preview_reads_after_arrow_down, 0);
+
+        // Release batch 2 (which inserts newest_c at the front of the sorted list).
+        allow_batch2_tx.send(()).unwrap();
+        pump_resume_events(&mut rt, &mut view, true).await;
+        view.draw().unwrap();
+        let selected_after_batch = view
+            .overlays
+            .resume
+            .as_ref()
+            .unwrap()
+            .selected_session_id()
+            .unwrap()
+            .to_string();
+        assert_eq!(selected_after_batch, previously_selected_id);
+        assert_eq!(hook.preview_reads.load(Ordering::SeqCst), 0);
+
+        // Explicit Right arrow requests transcript preview off the event loop.
+        let req_ev = view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            ))
+            .expect("Right arrow emits LoadResumePreview");
+        rt.dispatch_input(req_ev, &mut view).await;
+        let preview_ev = timeout(Duration::from_secs(5), rt.resume_preview_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        rt.handle_resume_preview_event(preview_ev, &mut view);
+        let preview_reads_after_right = hook.preview_reads.load(Ordering::SeqCst);
+        assert_eq!(preview_reads_after_right, 1);
+        view.draw().unwrap();
+        let rendered = view.test_backend().to_string();
+        assert!(
+            rendered.contains("older beta preview sentinel"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_tabs_reset_search_and_ignore_stale_previews() {
+        use crate::session_ui::ResumeScanTestHooks;
+        use crate::ui::{ResumePage, ResumePreviewRequest, ResumeScanStatus, ResumeScanUpdate};
+
+        struct PreviewGateHook {
+            blocked_req_id: Mutex<Option<u64>>,
+            entered_tx: Mutex<Option<std::sync::mpsc::Sender<u64>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl ResumeScanTestHooks for PreviewGateHook {
+            fn on_before_preview(&self, request: &ResumePreviewRequest, _path: &std::path::Path) {
+                let target = *self.blocked_req_id.lock().unwrap();
+                if target == Some(request.request_id) {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(request.request_id);
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000099.jsonl");
+        write_picker_session(
+            &current,
+            "00000000000000000000000000000000",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("current")],
+            &[],
+            None,
+        );
+        let inter = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000010.jsonl");
+        let head = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000020.jsonl");
+        write_picker_session(
+            &inter,
+            "11111111111111111111111111111111",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("interactive line sentinel")],
+            &[],
+            None,
+        );
+        write_picker_session(
+            &head,
+            "22222222222222222222222222222222",
+            Some(protocol::SessionCreationSource::Headless),
+            &[plain_user("headless line sentinel")],
+            &[],
+            None,
+        );
+
+        let (entered1_tx, entered1_rx) = std::sync::mpsc::channel();
+        let (release1_tx, release1_rx) = std::sync::mpsc::channel();
+        let hook = Arc::new(PreviewGateHook {
+            blocked_req_id: Mutex::new(Some(1)),
+            entered_tx: Mutex::new(Some(entered1_tx)),
+            release_rx: Mutex::new(Some(release1_rx)),
+        });
+
+        let mut rt = runtime_at(&current);
+        rt.handle = spawn_idle_handle_at(current.clone());
+        rt.set_resume_scan_test_hooks(Some(hook.clone()));
+        let mut view = TuiView::headless_for_test(90, 24);
+        assert!(open_session_picker(&mut rt, &mut view));
+        pump_resume_events(&mut rt, &mut view, true).await;
+
+        // Filter on Sessions, exit search mode keeping query, and expand interactive row.
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)
+            ))
+            .is_none());
+        for ch in "interactive".chars() {
+            assert!(view
+                .handle_crossterm(crossterm::event::Event::Key(
+                    crossterm::event::KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+                ))
+                .is_none());
+        }
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)
+            ))
+            .is_none());
+        let req1_ev = view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            ))
+            .expect("Right emits preview request 1");
+        rt.dispatch_input(req1_ev, &mut view).await;
+        tokio::task::spawn_blocking(move || entered1_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // Switch page to Headless: clears search and collapses expanded row.
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+            ))
+            .is_none());
+        let current_page = view.overlays.resume.as_ref().unwrap().page;
+        let query_after_switch = view.overlays.modal_list.query.clone();
+        assert_eq!(current_page, ResumePage::Headless);
+        assert_eq!(query_after_switch, "");
+
+        // Release old preview from Sessions page; verify switched page rejects it.
+        release1_tx.send(()).unwrap();
+        let stale_outcome = timeout(Duration::from_secs(5), rt.resume_preview_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let switched_page_accepts_old_preview = view
+            .overlays
+            .resume
+            .as_mut()
+            .unwrap()
+            .apply_preview(stale_outcome.request.clone(), stale_outcome.result.clone());
+
+        // Re-expand the same headless row while previous request for it is in flight.
+        let (entered2_tx, entered2_rx) = std::sync::mpsc::channel();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+        *hook.blocked_req_id.lock().unwrap() = Some(2);
+        *hook.entered_tx.lock().unwrap() = Some(entered2_tx);
+        *hook.release_rx.lock().unwrap() = Some(release2_rx);
+
+        let head_req1 = view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            ))
+            .expect("Right emits headless request 2");
+        rt.dispatch_input(head_req1, &mut view).await;
+        tokio::task::spawn_blocking(move || entered2_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // Collapse and re-expand the same row -> request_id 3.
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)
+            ))
+            .is_none());
+        let head_req2 = view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            ))
+            .expect("Re-expand emits headless request 3");
+        rt.dispatch_input(head_req2, &mut view).await;
+        let fresh_outcome = timeout(Duration::from_secs(5), rt.resume_preview_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh_outcome.request.request_id, 3);
+        rt.handle_resume_preview_event(fresh_outcome, &mut view);
+
+        // Now release old request_id 2; re-expanded row must ignore it.
+        release2_tx.send(()).unwrap();
+        let old_head_outcome = timeout(Duration::from_secs(5), rt.resume_preview_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_head_outcome.request.request_id, 2);
+        let reexpanded_row_accepts_old_request = view
+            .overlays
+            .resume
+            .as_mut()
+            .unwrap()
+            .apply_preview(old_head_outcome.request, old_head_outcome.result);
+
+        assert!(!switched_page_accepts_old_preview && !reexpanded_row_accepts_old_request);
+
+        // Switch workspace -> old generation scan update must be ignored.
+        let ws2_dir = tempfile::tempdir().unwrap();
+        let ws2_current = ws2_dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000088.jsonl");
+        rt.handle = spawn_idle_handle_at(ws2_current.clone());
+        assert!(open_session_picker(&mut rt, &mut view));
+        let old_gen_scan = ResumeScanUpdate {
+            generation: 1,
+            status: ResumeScanStatus::Batch(vec![SessionPickerEntry {
+                path: inter,
+                title: "stale workspace entry".into(),
+                detail: "just now".into(),
+                modified: std::time::SystemTime::UNIX_EPOCH,
+                id: Some("17000000-0000-7000-8000-000000000010".into()),
+                created_at: None,
+                git_branch: None,
+                creation_source: None,
+            }]),
+        };
+        let switched_workspace_accepts_old_scan = view
+            .overlays
+            .resume
+            .as_mut()
+            .unwrap()
+            .apply_scan(old_gen_scan);
+        assert!(!switched_workspace_accepts_old_scan);
+    }
+
+    #[tokio::test]
+    async fn resume_reopen_cancels_old_scan_and_keeps_latest_request() {
+        use crate::session_ui::ResumeScanTestHooks;
+
+        struct CancelRaceHook {
+            ws1_dir: PathBuf,
+            ws1_cand1: PathBuf,
+            ws1_cand2: PathBuf,
+            active_scans: AtomicUsize,
+            peak_concurrency: AtomicUsize,
+            started_gens: Mutex<Vec<u64>>,
+            inspected_paths: Mutex<Vec<(u64, PathBuf)>>,
+            cand1_cancelled: AtomicBool,
+            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl ResumeScanTestHooks for CancelRaceHook {
+            fn on_scan_start(&self, generation: u64, dir: &std::path::Path) {
+                let active = self.active_scans.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_concurrency.fetch_max(active, Ordering::SeqCst);
+                self.started_gens.lock().unwrap().push(generation);
+                let _ = dir;
+            }
+
+            fn on_scan_finish(&self, _generation: u64, _dir: &std::path::Path) {
+                self.active_scans.fetch_sub(1, Ordering::SeqCst);
+            }
+
+            fn on_list_dir(&self, dir: &std::path::Path) -> Option<std::io::Result<Vec<PathBuf>>> {
+                if dir == self.ws1_dir {
+                    Some(Ok(vec![self.ws1_cand1.clone(), self.ws1_cand2.clone()]))
+                } else {
+                    None
+                }
+            }
+
+            fn on_cancel_poll(&self, generation: u64, path: &std::path::Path) {
+                if path == self.ws1_cand1 && generation == 1 {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+            }
+
+            fn on_before_inspect_candidate(
+                &self,
+                generation: u64,
+                path: &std::path::Path,
+                _should_cancel: &dyn Fn() -> bool,
+            ) {
+                self.inspected_paths
+                    .lock()
+                    .unwrap()
+                    .push((generation, path.to_path_buf()));
+            }
+
+            fn on_after_inspect_candidate(
+                &self,
+                _generation: u64,
+                path: &std::path::Path,
+                cancelled: bool,
+            ) {
+                if path == self.ws1_cand1 && cancelled {
+                    self.cand1_cancelled.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let ws1 = tempfile::tempdir().unwrap();
+        let ws1_current = ws1
+            .path()
+            .join("17000000-0000-7000-8000-000000000099.jsonl");
+        let ws1_cand1 = ws1
+            .path()
+            .join("17000000-0000-7000-8000-000000000010.jsonl");
+        let ws1_cand2 = ws1
+            .path()
+            .join("17000000-0000-7000-8000-000000000020.jsonl");
+        for (p, text) in [
+            (&ws1_current, "ws1 current"),
+            (&ws1_cand1, "ws1 cand1"),
+            (&ws1_cand2, "ws1 cand2"),
+        ] {
+            write_picker_session(
+                p,
+                "11111111111111111111111111111111",
+                Some(protocol::SessionCreationSource::Interactive),
+                &[plain_user(text)],
+                &[],
+                None,
+            );
+        }
+
+        let ws2 = tempfile::tempdir().unwrap();
+        let ws2_current = ws2
+            .path()
+            .join("17000000-0000-7000-8000-000000000199.jsonl");
+        let ws2_cand = ws2
+            .path()
+            .join("17000000-0000-7000-8000-000000000110.jsonl");
+        for (p, text) in [
+            (&ws2_current, "ws2 current"),
+            (&ws2_cand, "ws2 latest session"),
+        ] {
+            write_picker_session(
+                p,
+                "22222222222222222222222222222222",
+                Some(protocol::SessionCreationSource::Interactive),
+                &[plain_user(text)],
+                &[],
+                None,
+            );
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hook = Arc::new(CancelRaceHook {
+            ws1_dir: ws1.path().to_path_buf(),
+            ws1_cand1: ws1_cand1.clone(),
+            ws1_cand2: ws1_cand2.clone(),
+            active_scans: AtomicUsize::new(0),
+            peak_concurrency: AtomicUsize::new(0),
+            started_gens: Mutex::new(Vec::new()),
+            inspected_paths: Mutex::new(Vec::new()),
+            cand1_cancelled: AtomicBool::new(false),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+
+        let mut rt = runtime_at(&ws1_current);
+        rt.handle = spawn_idle_handle_at(ws1_current.clone());
+        rt.set_resume_scan_test_hooks(Some(hook.clone()));
+        let mut view = TuiView::headless_for_test(90, 24);
+
+        // Request 1 (gen 1) starts and blocks inside ws1_cand1.
+        assert!(open_session_picker(&mut rt, &mut view));
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // Close, reopen (intermediate request), close, switch workspace, reopen (latest request).
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+            ))
+            .is_none());
+        rt.sync_resume_overlay_open(&view);
+        assert!(open_session_picker(&mut rt, &mut view));
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+            ))
+            .is_none());
+        rt.sync_resume_overlay_open(&view);
+        rt.handle = spawn_idle_handle_at(ws2_current.clone());
+        assert!(open_session_picker(&mut rt, &mut view));
+        let latest_gen = rt.resume_scan_generation;
+
+        // Release blocked candidate 1 read; gen 1 cancels cleanly without reading cand2,
+        // intermediate request never runs, and latest_gen runs for ws2.
+        release_tx.send(()).unwrap();
+        pump_resume_events(&mut rt, &mut view, true).await;
+        view.draw().unwrap();
+
+        assert_eq!(hook.peak_concurrency.load(Ordering::SeqCst), 1);
+        assert!(hook.cand1_cancelled.load(Ordering::SeqCst));
+        let started = hook.started_gens.lock().unwrap().clone();
+        assert_eq!(started, vec![1, latest_gen]);
+        let inspected = hook.inspected_paths.lock().unwrap().clone();
+        assert!(!inspected.iter().any(|(_, p)| p == &ws1_cand2));
+        let rendered = view.test_backend().to_string();
+        assert!(rendered.contains("ws2 latest session"), "{rendered}");
+        assert!(!rendered.contains("ws1 cand1"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn resume_directory_error_is_distinct_from_empty_and_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Top-level directory enumeration error.
+        let not_a_dir = dir.path().join("not_a_dir");
+        std::fs::write(&not_a_dir, "file").unwrap();
+        let bad_current = not_a_dir.join("17000000-0000-7000-8000-000000000099.jsonl");
+        let mut rt_err = runtime_at(&bad_current);
+        rt_err.handle = spawn_idle_handle_at(bad_current);
+        let mut view_err = TuiView::headless_for_test(90, 24);
+        assert!(open_session_picker(&mut rt_err, &mut view_err));
+        pump_resume_events(&mut rt_err, &mut view_err, true).await;
+        view_err.draw().unwrap();
+        let err_screen = view_err.test_backend().to_string();
+        assert!(
+            err_screen.contains("Could not read sessions"),
+            "{err_screen}"
+        );
+        assert!(!err_screen.contains("No sessions"), "{err_screen}");
+
+        // 2. Normal empty workspace.
+        let empty_dir = dir.path().join("empty_ws");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_current = empty_dir.join("17000000-0000-7000-8000-000000000099.jsonl");
+        let mut rt_empty = runtime_at(&empty_current);
+        rt_empty.handle = spawn_idle_handle_at(empty_current);
+        let mut view_empty = TuiView::headless_for_test(90, 24);
+        assert!(open_session_picker(&mut rt_empty, &mut view_empty));
+        pump_resume_events(&mut rt_empty, &mut view_empty, true).await;
+        view_empty.draw().unwrap();
+        let empty_screen = view_empty.test_backend().to_string();
+        assert!(empty_screen.contains("No sessions"), "{empty_screen}");
+        assert!(
+            !empty_screen.contains("Could not read sessions"),
+            "{empty_screen}"
+        );
+        assert!(!empty_screen.contains("unreadable"), "{empty_screen}");
+
+        // 3. Partial unreadable session alongside valid session.
+        let partial_dir = dir.path().join("partial_ws");
+        std::fs::create_dir_all(&partial_dir).unwrap();
+        let partial_current = partial_dir.join("17000000-0000-7000-8000-000000000099.jsonl");
+        let valid = partial_dir.join("17000000-0000-7000-8000-000000000001.jsonl");
+        let corrupt = partial_dir.join("17000000-0000-7000-8000-000000000002.jsonl");
+        write_picker_session(
+            &valid,
+            "11111111111111111111111111111111",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("valid readable session")],
+            &[],
+            None,
+        );
+        write_picker_session(
+            &corrupt,
+            "22222222222222222222222222222222",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("corrupt session")],
+            &[],
+            Some(br#"{"type":"user","content":"torn"#),
+        );
+        let mut rt_partial = runtime_at(&partial_current);
+        rt_partial.handle = spawn_idle_handle_at(partial_current);
+        let mut view_partial = RecordingView::with_inner(TuiView::headless_for_test(90, 24));
+        view_partial.hosted = true;
+        assert!(open_session_picker(&mut rt_partial, &mut view_partial));
+        pump_resume_events(&mut rt_partial, &mut view_partial, true).await;
+        view_partial.inner.draw().unwrap();
+        let partial_screen = view_partial.inner.test_backend().to_string();
+        assert!(
+            partial_screen.contains("valid readable session"),
+            "{partial_screen}"
+        );
+        assert!(
+            !partial_screen.contains("Could not read sessions"),
+            "{partial_screen}"
+        );
+        assert!(
+            partial_screen.contains("unreadable")
+                || view_partial
+                    .toasts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.contains("1") && t.contains("unreadable")),
+            "{partial_screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcript_preview_includes_record_crossing_tail_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000099.jsonl");
+        let long_path = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000010.jsonl");
+        let mut big_prompt = "x".repeat(chat::TRANSCRIPT_PREVIEW_SCAN_BYTES + 256 * 1024);
+        big_prompt.push('\n');
+        for i in 1..=10 {
+            big_prompt.push_str(&format!("crossing-line-{i:02}\n"));
+        }
+        write_picker_session(
+            &long_path,
+            "11111111111111111111111111111111",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user(&big_prompt)],
+            &[],
+            None,
+        );
+
+        let mut rt = runtime_at(&current);
+        rt.handle = spawn_idle_handle_at(current);
+        let mut view = TuiView::headless_for_test(90, 28);
+        assert!(open_session_picker(&mut rt, &mut view));
+        pump_resume_events(&mut rt, &mut view, true).await;
+
+        let req_ev = view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            ))
+            .expect("Right emits LoadResumePreview");
+        rt.dispatch_input(req_ev, &mut view).await;
+        let preview_ev = timeout(Duration::from_secs(5), rt.resume_preview_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        rt.handle_resume_preview_event(preview_ev, &mut view);
+        view.draw().unwrap();
+        let rendered = view.test_backend().to_string();
+        assert!(rendered.contains("crossing-line-10"), "{rendered}");
+        assert!(rendered.contains("crossing-line-05"), "{rendered}");
+        assert!(!rendered.contains("crossing-line-04"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn resume_picker_end_to_end_tabs_preview_delete_rescan_and_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000099.jsonl");
+        let s1 = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000010.jsonl");
+        let s2 = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000020.jsonl");
+        let h1 = dir
+            .path()
+            .join("17000000-0000-7000-8000-000000000030.jsonl");
+        write_picker_session(
+            &s1,
+            "11111111111111111111111111111111",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("alpha interactive")],
+            &[],
+            None,
+        );
+        write_picker_session(
+            &s2,
+            "22222222222222222222222222222222",
+            Some(protocol::SessionCreationSource::Interactive),
+            &[plain_user("beta interactive")],
+            &[],
+            None,
+        );
+        write_picker_session(
+            &h1,
+            "33333333333333333333333333333333",
+            Some(protocol::SessionCreationSource::Headless),
+            &[plain_user("gamma headless")],
+            &[],
+            None,
+        );
+        let base = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_mtime(&s1, base);
+        set_mtime(&s2, base + Duration::from_secs(10));
+        set_mtime(&h1, base + Duration::from_secs(20));
+
+        let mut rt = runtime_at(&current);
+        rt.handle = spawn_idle_handle_at(current);
+        let mut view = TuiView::headless_for_test(90, 28);
+        view.set_input("draft kept");
+        assert!(open_session_picker(&mut rt, &mut view));
+        assert_eq!(view.input_text(), "draft kept");
+        pump_resume_events(&mut rt, &mut view, true).await;
+        view.draw().unwrap();
+
+        // Expand then collapse, confirm delete rescans, Enter resumes, Esc closes without wiping draft.
+        let req_ev = view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            ))
+            .unwrap();
+        rt.dispatch_input(req_ev, &mut view).await;
+        let preview_ev = timeout(Duration::from_secs(5), rt.resume_preview_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        rt.handle_resume_preview_event(preview_ev, &mut view);
+        view.draw().unwrap();
+        assert!(view.test_backend().to_string().contains("beta interactive"));
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)
+            ))
+            .is_none());
+
+        // Delete top interactive session (s2) -> triggers rescan.
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)
+            ))
+            .is_none());
+        let del_ev = view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            ))
+            .expect("d then y emits DeleteListedSession");
+        rt.dispatch_input(del_ev, &mut view).await;
+        pump_resume_events(&mut rt, &mut view, true).await;
+        assert!(!s2.exists());
+        view.draw().unwrap();
+        let after_del = view.test_backend().to_string();
+        assert!(!after_del.contains("beta interactive"), "{after_del}");
+        assert!(after_del.contains("alpha interactive"), "{after_del}");
+
+        // Tab to Headless and Enter resumes h1.
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+            ))
+            .is_none());
+        view.draw().unwrap();
+        assert!(view.test_backend().to_string().contains("gamma headless"));
+        assert!(matches!(
+            view.handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            )),
+            Some(InputEvent::ResumeSession(path)) if path == h1
+        ));
+        assert_eq!(view.input_text(), "draft kept");
     }
 }

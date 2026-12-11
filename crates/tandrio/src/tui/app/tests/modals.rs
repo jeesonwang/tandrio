@@ -120,6 +120,8 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
 fn ctrl_d_is_ignored_while_modal_overlay_is_open() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([picker_entry(
             "/tmp/first.jsonl",
             "First conversation",
@@ -456,6 +458,8 @@ fn modal_group_header_click_selects_before_fold() {
 fn resume_modal_click_inside_padding_does_not_close() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     let _ = v.draw();
@@ -494,6 +498,8 @@ fn skills_modal_click_outside_closes_even_while_searching() {
 fn resume_modal_click_outside_closes_pending_delete() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('d')).is_none());
@@ -643,6 +649,8 @@ fn modal_close_button_mouse_up_does_not_steal_focus() {
 fn open_skills_closes_session_picker() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([picker_entry(
             "/tmp/first.jsonl",
             "First conversation",
@@ -670,6 +678,8 @@ fn resume_picker_preserves_composer_draft() {
     assert!(v.handle_crossterm(key('i')).is_none());
     assert_eq!(v.input.buffer(), "hi");
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert_eq!(
@@ -703,6 +713,8 @@ fn open_resume_closes_skills_mcps_and_help() {
         OverlayAck::Hosted
     );
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     assert!(v.overlays.skills.is_none());
@@ -712,6 +724,8 @@ fn open_resume_closes_skills_mcps_and_help() {
         OverlayAck::Hosted
     );
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     assert!(v.overlays.mcps.is_none());
@@ -723,6 +737,8 @@ fn open_resume_closes_skills_mcps_and_help() {
         OverlayAck::Hosted
     );
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     assert!(v.overlays.help.is_none());
@@ -1545,6 +1561,8 @@ fn resume_picker_overlays_history_and_emits_selected_path() {
     ];
 
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     let _ = v.draw();
@@ -1580,6 +1598,8 @@ fn resume_picker_overlays_history_and_emits_selected_path() {
 fn resume_modal_is_near_fullscreen_on_100x40() {
     let mut v = TuiView::headless_for_test(100, 40);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     let _ = v.draw();
@@ -1615,6 +1635,8 @@ fn resume_page_down_uses_full_list_height_not_medium() {
         .collect();
     let mut v = TuiView::headless_for_test(100, 40);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     assert_eq!(v.overlays.modal_list.selected, 0);
@@ -1632,13 +1654,18 @@ fn resume_expand_keeps_sessions_above_selected() {
         .collect();
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert_eq!(v.overlays.modal_list.selected, 2);
     assert_eq!(v.overlays.modal_list.scroll, 0);
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let _ = v.draw();
     assert_eq!(
         v.overlays.modal_list.scroll,
@@ -1669,6 +1696,8 @@ fn resume_expand_last_visible_row_scrolls_up_enough_for_details() {
         .collect();
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     for _ in 0..40 {
@@ -1684,7 +1713,10 @@ fn resume_expand_last_visible_row_scrolls_up_enough_for_details() {
         "top of the window before expand\n{}",
         v.test_backend()
     );
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let _ = v.draw();
     assert!(
         buffer_has(&v, "Session:"),
@@ -1723,11 +1755,16 @@ fn resume_wheel_moves_selection_when_expanded_details_fit() {
         .collect();
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     v.draw().unwrap();
     assert_eq!(v.overlays.modal_list.selected, 2);
     assert_eq!(v.overlays.modal_list.scroll, 0);
@@ -1749,9 +1786,14 @@ fn resume_page_down_leaves_details_when_they_cannot_scroll() {
     ];
     let mut v = TuiView::headless_for_test(80, 16);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     v.draw().unwrap();
     assert_eq!(v.overlays.modal_list.selected, 0);
     for _ in 0..6 {
@@ -1773,6 +1815,8 @@ fn resume_expand_adds_scrollbar_when_details_overflow() {
     ];
     let mut v = TuiView::headless_for_test(80, 16);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     let _ = v.draw();
@@ -1781,7 +1825,10 @@ fn resume_expand_adds_scrollbar_when_details_overflow() {
         "collapsed 3 rows need no thumb\n{}",
         v.test_backend()
     );
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let _ = v.draw();
     assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
     assert!(
@@ -1804,6 +1851,8 @@ fn resume_scrollbar_follows_leaf_index_when_many_sessions() {
         .collect();
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     let _ = v.draw();
@@ -1812,7 +1861,10 @@ fn resume_scrollbar_follows_leaf_index_when_many_sessions() {
         "40 leaves need a thumb\n{}",
         v.test_backend()
     );
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let _ = v.draw();
     assert!(
         buffer_has(&v, "█"),
@@ -1825,6 +1877,8 @@ fn resume_scrollbar_follows_leaf_index_when_many_sessions() {
 fn resume_picker_selection_stops_at_ends() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([
             picker_entry("/tmp/first.jsonl", "First conversation", "first"),
             picker_entry("/tmp/second.jsonl", "Second conversation", "second"),
@@ -1862,6 +1916,8 @@ fn resume_picker_selection_stops_at_ends() {
 fn resume_picker_jk_moves_like_rewind_and_stops_at_ends() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([
             picker_entry("/tmp/first.jsonl", "First conversation", "first"),
             picker_entry("/tmp/second.jsonl", "Second conversation", "second"),
@@ -1894,6 +1950,8 @@ fn resume_picker_jk_moves_like_rewind_and_stops_at_ends() {
 fn resume_picker_ctrl_c_closes_without_resuming() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([picker_entry(
             "/tmp/first.jsonl",
             "First conversation",
@@ -1912,6 +1970,8 @@ fn resume_picker_ctrl_c_closes_without_resuming() {
 fn resume_picker_escape_closes_without_submitting() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([picker_entry(
             "/tmp/first.jsonl",
             "First conversation",
@@ -1928,12 +1988,14 @@ fn resume_picker_empty_is_compact_and_esc_returns_to_chat() {
     let mut v = TuiView::headless_for_test(100, 32);
     assert!(v.handle_crossterm(key('h')).is_none());
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: Vec::new(),
     }));
     let _ = v.draw();
     let popup = v.overlays.modal_chrome.popup_area.expect("resume popup");
     assert!(popup.width <= 60 && popup.height <= 10, "{popup:?}");
-    assert!(buffer_has(&v, "No past sessions in this folder yet."));
+    assert!(buffer_has(&v, "No sessions"));
     assert!(buffer_has(&v, "Esc Back to chat"));
     assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
 
@@ -1953,6 +2015,8 @@ fn resume_picker_has_no_gutter_with_seven_rows() {
         .collect();
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     let _ = v.draw();
@@ -1970,6 +2034,8 @@ fn resume_picker_has_no_gutter_with_seven_rows() {
 fn resume_picker_type_filters_titles_and_backspace_restores() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('/')).is_none());
@@ -1990,6 +2056,8 @@ fn resume_picker_type_filters_titles_and_backspace_restores() {
 
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('/')).is_none());
@@ -2022,6 +2090,8 @@ fn resume_picker_type_filters_titles_and_backspace_restores() {
 fn resume_picker_slash_then_title_filters_without_literal_slash() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([
             picker_entry("/tmp/alpha.jsonl", "Alpha one", "just now"),
             picker_entry("/tmp/current.jsonl", "当前代码", "1m ago"),
@@ -2043,7 +2113,7 @@ fn resume_picker_slash_then_title_filters_without_literal_slash() {
     );
     assert!(!buffer_has(&v, "Alpha one"), "{}", v.test_backend());
     assert!(
-        !buffer_has(&v, "No sessions match your search"),
+        !buffer_has(&v, "No matching sessions"),
         "{}",
         v.test_backend()
     );
@@ -2053,6 +2123,8 @@ fn resume_picker_slash_then_title_filters_without_literal_slash() {
 fn resume_picker_esc_clears_query_then_closes() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('/')).is_none());
@@ -2070,6 +2142,8 @@ fn resume_picker_esc_clears_query_then_closes() {
 
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
@@ -2080,13 +2154,15 @@ fn resume_picker_esc_clears_query_then_closes() {
 fn resume_picker_enter_on_empty_filter_does_not_resume() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('/')).is_none());
     assert!(v.handle_crossterm(key('z')).is_none());
     let _ = v.draw();
-    assert!(buffer_has(&v, "No sessions match your search"));
-    assert!(!buffer_has(&v, "No past sessions in this folder yet."));
+    assert!(buffer_has(&v, "No matching sessions"));
+    assert!(!buffer_has(&v, "No sessions"));
     assert!(v.overlays.modal_chrome.search_bar_rect.is_some());
     assert!(v.handle_crossterm(key_enter()).is_none());
     assert!(v.overlays.resume.is_some());
@@ -2096,6 +2172,8 @@ fn resume_picker_enter_on_empty_filter_does_not_resume() {
 fn resume_picker_d_then_y_emits_delete_listed_session() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
@@ -2115,6 +2193,8 @@ fn resume_picker_d_then_y_emits_delete_listed_session() {
 fn resume_delete_confirm_enter_does_not_resume() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('d')).is_none());
@@ -2142,6 +2222,8 @@ fn resume_delete_confirm_enter_does_not_resume() {
 fn resume_picker_d_then_n_cancels_delete_and_keeps_list() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('d')).is_none());
@@ -2157,6 +2239,8 @@ fn resume_picker_d_then_n_cancels_delete_and_keeps_list() {
 fn resume_picker_up_from_first_leaf_does_not_select_a_header() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     let first = v.overlays.modal_list.selected;
@@ -2192,6 +2276,8 @@ fn resume_picker_up_from_first_leaf_does_not_select_a_header() {
 fn resume_picker_j_moves_visible_rows_not_query() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('j')).is_none());
@@ -2207,6 +2293,8 @@ fn resume_picker_j_moves_visible_rows_not_query() {
 
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('/')).is_none());
@@ -2224,6 +2312,8 @@ fn resume_picker_j_moves_visible_rows_not_query() {
 fn resume_picker_slash_refocuses_existing_query_after_list_navigation() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('/')).is_none());
@@ -2251,6 +2341,8 @@ fn resume_picker_slash_refocuses_existing_query_after_list_navigation() {
 fn resume_picker_query_clamps_selection_instead_of_resetting() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
@@ -2267,6 +2359,8 @@ fn resume_picker_query_clamps_selection_instead_of_resetting() {
 fn resume_picker_click_disarms_pending_delete() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key('d')).is_none());
@@ -2323,6 +2417,8 @@ fn resume_picker_is_flat_mtime_list_without_age_headers() {
     older.modified = now - Duration::from_secs(8 * 86400);
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([today_a, today_b, older]).to_vec(),
     }));
     let _ = v.draw();
@@ -2346,6 +2442,8 @@ fn resume_modal_uses_caret_column_leaves() {
     older.modified = now - Duration::from_secs(8 * 86400);
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([today, older]).to_vec(),
     }));
     let _ = v.draw();
@@ -2400,6 +2498,8 @@ fn resume_modal_has_no_foldable_age_headers() {
     older.modified = now - Duration::from_secs(8 * 86400);
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([today, older]).to_vec(),
     }));
     let _ = v.draw();
@@ -2425,6 +2525,8 @@ fn resume_modal_search_paints_cursor_and_ellipsis() {
     long.modified = std::time::SystemTime::now();
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([long]).to_vec(),
     }));
     let _ = v.draw();
@@ -2450,6 +2552,8 @@ fn resume_modal_search_paints_cursor_and_ellipsis() {
 fn resume_modal_slash_moves_terminal_cursor_to_search_bar() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     let _ = v.draw();
@@ -2569,15 +2673,21 @@ fn resume_picker_refresh_keeps_query() {
     let mut v = TuiView::headless_for_test(80, 24);
     let entries = resume_entries();
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     assert!(v.handle_crossterm(key('/')).is_none());
     assert!(v.handle_crossterm(key('a')).is_none());
     assert!(v.handle_crossterm(key(' ')).is_none());
     assert_eq!(v.overlays.modal_list.query, "a ");
-    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-        entries: (entries[..2]).to_vec(),
-    }));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Reset {
+            generation: 1,
+            scanning: false,
+            entries: (entries[..2]).to_vec(),
+        },
+    )));
     assert!(v.overlays.resume.is_some());
     assert_eq!(
         v.overlays.modal_list.query, "a ",
@@ -2598,6 +2708,8 @@ fn resume_arrow_right_expands_codex_details_and_left_collapses() {
     entry.git_branch = Some("main".into());
     let mut v = TuiView::headless_for_test(140, 32);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([entry]).to_vec(),
     }));
     let _ = v.draw();
@@ -2609,7 +2721,10 @@ fn resume_arrow_right_expands_codex_details_and_left_collapses() {
         v.test_backend()
     );
     assert!(!buffer_has(&v, "←/→ fold"), "{}", v.test_backend());
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let _ = v.draw();
     assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
     assert!(buffer_has(&v, "Created:"), "{}", v.test_backend());
@@ -2648,9 +2763,14 @@ fn resume_narrow_details_keep_session_id_and_branch_visible() {
         entry.git_branch = Some("BRANCHMARK".into());
         let mut v = TuiView::headless_for_test(width, height);
         v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+            generation: 1,
+            scanning: false,
             entries: vec![entry],
         }));
-        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        assert!(matches!(
+            v.handle_crossterm(key_code(KeyCode::Right)),
+            Some(InputEvent::LoadResumePreview(_))
+        ));
         let mut session_seen = false;
         let mut branch_seen = false;
         for _ in 0..80 {
@@ -2679,9 +2799,14 @@ fn resume_narrow_wrapped_values_remain_complete_and_clickable() {
     entry.git_branch = Some("BRANCHMARK-SECOND-THIRD".into());
     let mut v = TuiView::headless_for_test(20, 6);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: vec![entry],
     }));
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let mut text = String::new();
     for _ in 0..80 {
         v.draw().unwrap();
@@ -2743,6 +2868,8 @@ fn resume_details_reveal_complete_long_values_on_each_page() {
         entry.git_branch = Some(branch.into());
         let mut v = TuiView::headless_for_test(width, 12);
         v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+            generation: 1,
+            scanning: false,
             entries: vec![entry],
         }));
         v.handle_crossterm(key_code(KeyCode::Right));
@@ -2782,9 +2909,14 @@ fn resume_click_maps_through_expanded_detail_height() {
     let second = picker_entry("/tmp/second.jsonl", "Second conversation", "2h ago");
     let mut v = TuiView::headless_for_test(100, 36);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([first, second]).to_vec(),
     }));
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let _ = v.draw();
     assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
     let first_y = find_row(&v, "First conversation").expect("first");
@@ -2810,9 +2942,14 @@ fn resume_detail_hits_use_leaf_index_without_group_id() {
     let entry = picker_entry("/tmp/only.jsonl", "Only conversation", "1h ago");
     let mut v = TuiView::headless_for_test(100, 32);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([entry]).to_vec(),
     }));
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let _ = v.draw();
     let y = find_row(&v, "Session:").expect("detail");
     let hit = v
@@ -2833,9 +2970,14 @@ fn resume_filter_does_not_clear_expanded() {
     let entry = picker_entry("/tmp/alpha.jsonl", "alpha session", "1h ago");
     let mut v = TuiView::headless_for_test(100, 32);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([entry]).to_vec(),
     }));
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let _ = v.draw();
     assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
     assert!(v.handle_crossterm(key('/')).is_none());
@@ -2844,7 +2986,7 @@ fn resume_filter_does_not_clear_expanded() {
     }
     let _ = v.draw();
     assert!(
-        buffer_has(&v, "No sessions match your search"),
+        buffer_has(&v, "No matching sessions"),
         "{}",
         v.test_backend()
     );
@@ -2862,15 +3004,21 @@ fn resume_filter_does_not_clear_expanded() {
 fn resume_picker_refresh_to_empty_displays_empty_state() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: resume_entries().to_vec(),
     }));
     assert!(v.handle_crossterm(key('/')).is_none());
     assert!(v.handle_crossterm(key('z')).is_none());
-    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-        entries: Vec::new(),
-    }));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Reset {
+            generation: 1,
+            scanning: false,
+            entries: Vec::new(),
+        },
+    )));
     let _ = v.draw();
-    assert!(buffer_has(&v, "No past sessions in this folder yet."));
+    assert!(buffer_has(&v, "No sessions"));
     assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
     assert!(v.overlays.resume.is_none());
@@ -2882,23 +3030,36 @@ fn resume_refresh_keeps_expanded_if_path_remains() {
     let b = picker_entry("/tmp/b.jsonl", "other", "2h ago");
     let mut v = TuiView::headless_for_test(100, 32);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([a.clone(), b.clone()]).to_vec(),
     }));
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Right)),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
     let _ = v.draw();
     assert!(buffer_has(&v, "Session:"), "{}", v.test_backend());
-    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-        entries: ([a.clone(), b.clone()]).to_vec(),
-    }));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Reset {
+            generation: 1,
+            scanning: false,
+            entries: ([a.clone(), b.clone()]).to_vec(),
+        },
+    )));
     let _ = v.draw();
     assert!(
         buffer_has(&v, "Session:"),
         "Some→Some must keep expanded\n{}",
         v.test_backend()
     );
-    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-        entries: ([b]).to_vec(),
-    }));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Reset {
+            generation: 1,
+            scanning: false,
+            entries: ([b]).to_vec(),
+        },
+    )));
     let _ = v.draw();
     assert!(
         !buffer_has(&v, "Session:"),
@@ -2912,14 +3073,31 @@ fn resume_expanded_missing_preview_keeps_conversation_header() {
     let entry = picker_entry("/tmp/missing-preview.jsonl", "empty-ish", "just now");
     let mut v = TuiView::headless_for_test(80, 28);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([entry]).to_vec(),
     }));
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    let Some(InputEvent::LoadResumePreview(req)) = v.handle_crossterm(key_code(KeyCode::Right))
+    else {
+        panic!("Right must request transcript preview");
+    };
     let _ = v.draw();
     assert!(buffer_has(&v, "Conversation:"), "{}", v.test_backend());
     assert!(
-        buffer_has(&v, "No transcript preview available")
-            || buffer_has(&v, "Could not load transcript preview"),
+        buffer_has(&v, "Loading transcript preview…"),
+        "{}",
+        v.test_backend()
+    );
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Preview {
+            request: req,
+            result: Err("missing".into()),
+        },
+    )));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "Conversation:"), "{}", v.test_backend());
+    assert!(
+        buffer_has(&v, "Could not load transcript preview"),
         "{}",
         v.test_backend()
     );
@@ -2944,9 +3122,21 @@ fn resume_expand_shows_last_six_source_lines_not_whole_prompt() {
     let neighbor = picker_entry("/tmp/neighbor.jsonl", "Neighbor session", "2h ago");
     let mut v = TuiView::headless_for_test(80, 28);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([long, neighbor]).to_vec(),
     }));
-    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    let Some(InputEvent::LoadResumePreview(req)) = v.handle_crossterm(key_code(KeyCode::Right))
+    else {
+        panic!("Right must emit preview request");
+    };
+    let preview = chat::transcript_preview_from_tail(&path).map_err(|e| e.to_string());
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Preview {
+            request: req,
+            result: preview,
+        },
+    )));
     let _ = v.draw();
     assert!(buffer_has(&v, "Conversation:"), "{}", v.test_backend());
     assert!(buffer_has(&v, "prompt-line-20"), "{}", v.test_backend());
@@ -2973,6 +3163,8 @@ fn resume_key_e_types_query_and_does_not_expand() {
     let entry = picker_entry("/tmp/alpha.jsonl", "alpha session", "1h ago");
     let mut v = TuiView::headless_for_test(100, 32);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([entry]).to_vec(),
     }));
     assert!(v.handle_crossterm(key('e')).is_none());
@@ -3086,11 +3278,23 @@ fn resume_details_hint_tracks_expansion_viewport_and_search() {
         let entry = picker_entry(path.to_str().unwrap(), "session", "1h");
         let mut v = TuiView::headless_for_test(width, 24);
         v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+            generation: 1,
+            scanning: false,
             entries: vec![entry],
         }));
         v.draw().unwrap();
         assert!(!buffer_has(&v, "PgUp/PgDn details"));
-        v.handle_crossterm(key_code(KeyCode::Right));
+        if let Some(InputEvent::LoadResumePreview(req)) =
+            v.handle_crossterm(key_code(KeyCode::Right))
+        {
+            let preview = chat::transcript_preview_from_tail(&path).map_err(|e| e.to_string());
+            v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+                crate::ui::ResumeOverlayUpdate::Preview {
+                    request: req,
+                    result: preview,
+                },
+            )));
+        }
         v.draw().unwrap();
         assert!(buffer_has(&v, "PgUp/PgDn details"), "{}", v.test_backend());
         v.handle_crossterm(key_code(KeyCode::PageDown));
@@ -3537,6 +3741,8 @@ fn skills_click_search_bar_focuses_search() {
 fn resume_help_mcps_up_and_click_focus_search() {
     let mut resume = TuiView::headless_for_test(80, 24);
     resume.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     let _ = resume.draw();
@@ -4180,6 +4386,8 @@ fn skills_compact_footer_omits_enter_run() {
 fn toast_is_visible_over_resume_modal() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     v.toast(
@@ -4228,6 +4436,8 @@ fn modal_small_screen_keeps_content_and_exit_visible() {
                 }
                 _ => {
                     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+                        generation: 1,
+                        scanning: false,
                         entries: (resume_entries()).to_vec(),
                     }));
                 }
@@ -4277,6 +4487,8 @@ fn modal_small_screen_keeps_content_and_exit_visible() {
 fn invisible_modal_blocks_actions_and_can_be_closed() {
     let mut v = TuiView::headless_for_test(19, 10);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     v.draw().unwrap();
@@ -4290,6 +4502,8 @@ fn invisible_modal_blocks_actions_and_can_be_closed() {
 fn tiny_modal_swallows_wheel() {
     let mut v = TuiView::headless_for_test(19, 10);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     v.draw().unwrap();
@@ -4307,6 +4521,8 @@ fn tiny_modal_swallows_wheel() {
 fn long_search_and_rename_follow_edit_position() {
     let mut v = TuiView::headless_for_test(40, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     v.handle_crossterm(Event::Paste("中".repeat(100)));
@@ -4335,6 +4551,8 @@ fn resume_bottom_expand_clips_details_instead_of_inner_scroll() {
         .collect();
     let mut v = TuiView::headless_for_test(80, 16);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (entries).to_vec(),
     }));
     for _ in 0..40 {
@@ -4457,6 +4675,8 @@ fn ux_fix_resume_details_reach_last_line() {
     e.id = Some("LONGSESSION".repeat(20));
     let mut v = TuiView::headless_for_test(40, 10);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: ([e]).to_vec(),
     }));
     v.handle_crossterm(key_code(KeyCode::Right));
@@ -5258,6 +5478,8 @@ fn delete_rewind_dismiss_all_modals_enforce_draw_input_and_small_screen_permissi
     assert!(!v.overlay_open(OverlayKind::Skills));
 
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: resume_entries().to_vec(),
     }));
     assert!(v.overlay_open(OverlayKind::Resume));
@@ -5321,4 +5543,218 @@ fn delete_rewind_dismiss_all_modals_enforce_draw_input_and_small_screen_permissi
             && small.permission.as_ref().unwrap().body_scroll > 0,
         "wheel scroll must expand and scroll permission card on small terminal over open modal"
     );
+}
+
+#[test]
+fn resume_picker_distinguishes_loading_empty_and_no_matches() {
+    use crate::ui::{ResumePage, ResumeScanStatus, ResumeScanUpdate};
+
+    let mut status_labels = Vec::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: true,
+        entries: Vec::new(),
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Scanning sessions…"), "{}", v.test_backend());
+    status_labels.push(
+        v.overlays
+            .resume
+            .as_ref()
+            .unwrap()
+            .status_label()
+            .expect("loading status"),
+    );
+
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Scan(ResumeScanUpdate {
+            generation: 1,
+            status: ResumeScanStatus::Finished { unreadable: 0 },
+        }),
+    )));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "No sessions"), "{}", v.test_backend());
+    status_labels.push(
+        v.overlays
+            .resume
+            .as_ref()
+            .unwrap()
+            .status_label()
+            .expect("empty sessions status"),
+    );
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
+    v.draw().unwrap();
+    assert_eq!(
+        v.overlays.resume.as_ref().unwrap().page,
+        ResumePage::Headless
+    );
+    assert!(
+        buffer_has(&v, "No headless sessions"),
+        "{}",
+        v.test_backend()
+    );
+    status_labels.push(
+        v.overlays
+            .resume
+            .as_ref()
+            .unwrap()
+            .status_label()
+            .expect("empty headless status"),
+    );
+
+    let mut entry = picker_entry(
+        "/tmp/17000000-0000-7000-8000-000000000010.jsonl",
+        "Alpha session",
+        "1m ago",
+    );
+    entry.id = Some("17000000-0000-7000-8000-000000000010".into());
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 2,
+        scanning: false,
+        entries: vec![entry],
+    }));
+    assert!(v.handle_crossterm(key('/')).is_none());
+    for ch in "zzz".chars() {
+        assert!(v.handle_crossterm(key(ch)).is_none());
+    }
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "No matching sessions"),
+        "{}",
+        v.test_backend()
+    );
+    status_labels.push(
+        v.overlays
+            .resume
+            .as_ref()
+            .unwrap()
+            .status_label()
+            .expect("no matching status"),
+    );
+
+    assert_eq!(
+        status_labels,
+        [
+            "Scanning sessions…",
+            "No sessions",
+            "No headless sessions",
+            "No matching sessions"
+        ]
+    );
+}
+
+#[test]
+fn resume_tabs_switch_by_tab_and_click_filter_current_page() {
+    use crate::ui::ResumePage;
+
+    let mut interactive = picker_entry(
+        "/tmp/17000000-0000-7000-8000-000000000001.jsonl",
+        "Interactive shared",
+        "just now",
+    );
+    interactive.id = Some("17000000-0000-7000-8000-000000000001".into());
+    interactive.creation_source = Some(protocol::SessionCreationSource::Interactive);
+
+    let mut headless = picker_entry(
+        "/tmp/17000000-0000-7000-8000-000000000002.jsonl",
+        "Headless shared",
+        "1m ago",
+    );
+    headless.id = Some("17000000-0000-7000-8000-000000000002".into());
+    headless.creation_source = Some(protocol::SessionCreationSource::Headless);
+
+    let mut legacy = picker_entry(
+        "/tmp/17000000-0000-7000-8000-000000000003.jsonl",
+        "Legacy session",
+        "2m ago",
+    );
+    legacy.id = Some("17000000-0000-7000-8000-000000000003".into());
+
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
+        entries: vec![interactive, headless, legacy],
+    }));
+    v.draw().unwrap();
+    assert_eq!(
+        v.overlays.resume.as_ref().unwrap().page,
+        ResumePage::Sessions
+    );
+    assert!(buffer_has(&v, "Interactive shared"));
+    assert!(buffer_has(&v, "Legacy session"));
+    assert!(!buffer_has(&v, "Headless shared"));
+
+    // Search filters only current page.
+    assert!(v.handle_crossterm(key('/')).is_none());
+    for ch in "Headless".chars() {
+        assert!(v.handle_crossterm(key(ch)).is_none());
+    }
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "No matching sessions"));
+
+    // Tab switches to Headless and clears search.
+    assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
+    v.draw().unwrap();
+    assert_eq!(
+        v.overlays.resume.as_ref().unwrap().page,
+        ResumePage::Headless
+    );
+    assert_eq!(v.overlays.modal_list.query, "");
+    assert!(buffer_has(&v, "Headless shared"));
+    assert!(!buffer_has(&v, "Interactive shared"));
+
+    // Click Sessions tab to switch back.
+    let [sessions_rect, headless_rect] =
+        v.overlays.modal_chrome.resume_tab_rects.expect("tab rects");
+    assert!(v
+        .handle_crossterm(mouse_down(sessions_rect.x, sessions_rect.y))
+        .is_none());
+    v.draw().unwrap();
+    assert_eq!(
+        v.overlays.resume.as_ref().unwrap().page,
+        ResumePage::Sessions
+    );
+    assert!(buffer_has(&v, "Interactive shared"));
+    assert!(!buffer_has(&v, "Headless shared"));
+
+    // Click Headless tab to switch again.
+    assert!(v
+        .handle_crossterm(mouse_down(headless_rect.x, headless_rect.y))
+        .is_none());
+    v.draw().unwrap();
+    assert_eq!(
+        v.overlays.resume.as_ref().unwrap().page,
+        ResumePage::Headless
+    );
+    assert!(buffer_has(&v, "Headless shared"));
+}
+
+#[test]
+fn resume_modal_directory_error_is_distinct_from_empty_and_unreadable() {
+    use crate::ui::{ResumeScanStatus, ResumeScanUpdate};
+
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: true,
+        entries: Vec::new(),
+    }));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Scan(ResumeScanUpdate {
+            generation: 1,
+            status: ResumeScanStatus::DirectoryError("permission denied".into()),
+        }),
+    )));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Could not read sessions"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(buffer_has(&v, "permission denied"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "No sessions"));
+    assert!(!buffer_has(&v, "Scanning sessions…"));
 }
