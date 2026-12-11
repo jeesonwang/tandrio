@@ -171,6 +171,9 @@ impl TuiView {
         let paint_changed = changes_paint_key(&self.changes) != changes_paint_key(snapshot)
             || self.overlays.changes.is_some();
         self.changes = snapshot.clone();
+        for file in &snapshot.files {
+            self.record_recent_session_file(&file.path);
+        }
         if paint_changed {
             self.dirty = true;
         }
@@ -438,6 +441,16 @@ impl SessionView for TuiView {
             self.transcript.permission_resolved(false);
         }
         self.turn_status.apply_event(event, now);
+        if let SessionEvent::ToolFinished {
+            outcome,
+            display: Some(display),
+            ..
+        } = event
+        {
+            if *outcome == protocol::InvocationOutcome::Succeeded {
+                self.record_recent_display(display);
+            }
+        }
         if let SessionEvent::Usage { used_tokens, .. } = event {
             self.used_tokens = Some(*used_tokens);
         }
@@ -716,10 +729,17 @@ impl SessionView for TuiView {
 
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
         let _ = branch;
+        let cwd_changed = self.cwd != cwd;
         self.cwd = cwd.to_path_buf();
         self.transcript.set_cwd(cwd);
-        self.mention_list = None;
-        self.mention_truncation_toasted = false;
+        if cwd_changed {
+            self.recent_session_files.clear();
+            #[cfg(test)]
+            {
+                self.mention_stub_dir = None;
+            }
+            self.reset_mention_query_state();
+        }
         self.sync_open_child_settings();
         self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
         self.branch_cache.set_cwd(cwd);
@@ -848,8 +868,7 @@ impl SessionView for TuiView {
 
     fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::AgentControl>>) {
         self.subagent_reader = reader;
-        self.mention_list = None;
-        self.mention_truncation_toasted = false;
+        self.reset_mention_query_state();
         self.sync_open_child_settings();
     }
 
@@ -860,6 +879,27 @@ impl SessionView for TuiView {
         }
         self.transcript
             .replace_items_with_subagents(items, &self.subagents);
+        for item in items {
+            let ConversationItem::ToolResult(result) = item else {
+                continue;
+            };
+            let succeeded = result.outcome.map_or_else(
+                || result.ok.unwrap_or(false),
+                |outcome| outcome == protocol::InvocationOutcome::Succeeded,
+            );
+            if !succeeded {
+                continue;
+            }
+            let Some(display_value) = &result.display else {
+                continue;
+            };
+            let Ok(display) =
+                serde_json::from_value::<tools::ToolDisplayData>(display_value.clone())
+            else {
+                continue;
+            };
+            self.record_recent_display(&display);
+        }
         self.activity_state.clear();
         self.activity_units.clear();
         self.session_epoch = self.session_epoch.saturating_add(1);
@@ -905,6 +945,7 @@ impl SessionView for TuiView {
         self.active_draft_generation = 0;
         self.subagent_cancelling.clear();
         self.subagent_cancelling_turns.clear();
+        self.recent_session_files.clear();
         self.sync_subagent_scope();
         self.overlays.last_opened_subagent_session_id = None;
         self.rail_task_snapshot = None;
@@ -946,11 +987,13 @@ impl SessionView for TuiView {
                 .as_ref()
                 .is_some_and(|history| history.loading())
             || self.rail_animation_active()
+            || self.mention_engine.has_in_flight()
     }
 
     fn tick(&mut self, now: Instant) {
         self.poll_branch(now);
         self.poll_prompt_history();
+        self.poll_mention_updates();
         self.drain_copy_results();
         self.drain_paste_results();
         if self

@@ -6214,7 +6214,7 @@ fn subagent_slash_menu_filters_forbidden_and_blocks_manual_forbidden_submit() {
     // @mention completes from target subagent working directory instead of root directory.
     assert!(v.handle_crossterm(key_code(KeyCode::Char('@'))).is_none());
     assert!(v.mention_card_open());
-    let mentions = v.filtered_mentions();
+    let mentions: Vec<&str> = v.mention_hits.iter().map(|h| h.path.as_str()).collect();
     assert!(
         mentions.contains(&"child_only.rs"),
         "expected child_only.rs in {mentions:?}"

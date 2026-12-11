@@ -253,12 +253,30 @@ fn set_header_draws_branch_name() {
 
 #[test]
 fn set_header_clears_cached_mention_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
     let mut v = TuiView::headless_for_test(80, 24);
-    v.mention_list = Some(vec!["old.rs".into()]);
-    v.mention_truncation_toasted = true;
-    v.set_header(None, Path::new("/tmp/other-worktree"));
-    assert!(v.mention_list.is_none());
-    assert!(!v.mention_truncation_toasted);
+    v.set_header(None, dir.path());
+    v.recent_session_files.insert("src/recent.rs".into());
+    v.mention_hits
+        .push(crate::tui::file_mentions::OwnedMentionHit {
+            path: "old.rs".into(),
+            score: 10,
+            indices: vec![],
+            order: 0,
+        });
+    v.mention_selected_path = Some("old.rs".into());
+    v.mention_walk_scope = Some((
+        dir.path().to_path_buf(),
+        String::new(),
+        crate::tui::file_mentions::ComposerTarget::Root,
+    ));
+    v.set_header(None, other_dir.path());
+    assert!(v.mention_hits.is_empty());
+    assert!(v.mention_selected_path.is_none());
+    assert!(v.mention_walk_scope.is_none());
+    assert!(v.recent_session_files.is_empty());
+    assert!(!v.mention_searching);
 }
 
 #[test]
@@ -1189,4 +1207,184 @@ fn rewind_with_background_task_warns_user_without_blocking_confirm_and_shows_rep
         }),
         "show_rewind_report must emit background task taint advisory, got: {entries:?}"
     );
+}
+
+#[test]
+fn recent_session_files_collect_from_read_edit_replay_changes_and_clear_on_reset_or_workspace_switch(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a_plain.rs"), "plain\n").unwrap();
+    std::fs::write(root.join("src/b_read.rs"), "read\n").unwrap();
+    std::fs::write(root.join("src/c_edit.rs"), "edit\n").unwrap();
+    std::fs::write(root.join("src/d_diff.rs"), "diff\n").unwrap();
+    std::fs::write(root.join("src/e_replay_r.rs"), "rr\n").unwrap();
+    std::fs::write(root.join("src/f_replay_e.rs"), "re\n").unwrap();
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(None, root);
+
+    // 1. Live ToolFinished events: record successful Read/Edit normalized to workspace-relative POSIX,
+    //    ignoring failed calls and paths outside workspace.
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "r1".into(),
+        name: "read_file".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "src/b_read.rs".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(view_read_display(
+            root.join("src/b_read.rs").to_str().unwrap(),
+            "read",
+        )),
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "e1".into(),
+        name: "edit_file".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "src/c_edit.rs".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(view_edit_display("./src/c_edit.rs", "new")),
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "fail1".into(),
+        name: "read_file".into(),
+        ok: false,
+        outcome: InvocationOutcome::Failed,
+        summary: "src/a_plain.rs".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(view_read_display("src/a_plain.rs", "no")),
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "esc1".into(),
+        name: "read_file".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "/outside/secret.txt".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(view_read_display("/outside/secret.txt", "no")),
+    });
+
+    assert!(v.recent_session_files.contains("src/b_read.rs"));
+    assert!(v.recent_session_files.contains("src/c_edit.rs"));
+    assert!(!v.recent_session_files.contains("src/a_plain.rs"));
+    assert!(!v
+        .recent_session_files
+        .iter()
+        .any(|p| p.contains("secret.txt")));
+
+    // 2. replace_items scans existing successful Read/Edit ToolResult items.
+    let replay_read_val = serde_json::to_value(view_read_display("src/e_replay_r.rs", "rr"))
+        .expect("serialize read display");
+    let replay_edit_val = serde_json::to_value(view_edit_display("src/f_replay_e.rs", "re"))
+        .expect("serialize edit display");
+    let replay_fail_val = serde_json::to_value(view_read_display("src/a_plain.rs", "fail"))
+        .expect("serialize fail display");
+    v.replace_items(&[
+        ConversationItem::ToolResult(protocol::ToolResultItem {
+            tool_call_id: "rr".into(),
+            content: "ok".into(),
+            images: Vec::new(),
+            ok: Some(true),
+            display: Some(replay_read_val),
+            outcome: Some(InvocationOutcome::Succeeded),
+            control: None,
+        }),
+        ConversationItem::ToolResult(protocol::ToolResultItem {
+            tool_call_id: "re".into(),
+            content: "ok".into(),
+            images: Vec::new(),
+            ok: Some(true),
+            display: Some(replay_edit_val),
+            outcome: Some(InvocationOutcome::Succeeded),
+            control: None,
+        }),
+        ConversationItem::ToolResult(protocol::ToolResultItem {
+            tool_call_id: "rf".into(),
+            content: "err".into(),
+            images: Vec::new(),
+            ok: Some(false),
+            display: Some(replay_fail_val),
+            outcome: Some(InvocationOutcome::Failed),
+            control: None,
+        }),
+    ]);
+    assert!(v.recent_session_files.contains("src/e_replay_r.rs"));
+    assert!(v.recent_session_files.contains("src/f_replay_e.rs"));
+    assert!(!v.recent_session_files.contains("src/a_plain.rs"));
+
+    // 3. set_changes records changed files.
+    v.bind_changes("sess-recent");
+    v.set_changes(&tools::TurnDiffSnapshot {
+        parent_session_id: "sess-recent".into(),
+        turn_id: Some("t1".into()),
+        revision: 1,
+        availability: tools::ChangesAvailability::Ready,
+        files: vec![tools::FileChangeSnapshot {
+            path: "src/d_diff.rs".into(),
+            status: tools::FileChangeStatus::Modified,
+            additions: Some(1),
+            deletions: Some(0),
+        }],
+    });
+    assert!(v.recent_session_files.contains("src/d_diff.rs"));
+
+    // 4. Recent signal breaks ties ahead of plain files on equal fuzzy match quality.
+    //    Equal length names (`src/a_pln.rs` vs `src/b_rec.rs`) with needle `src/` tie on fuzzy score.
+    let eq_dir = tempfile::tempdir().unwrap();
+    let eq_root = eq_dir.path();
+    std::fs::create_dir_all(eq_root.join("src")).unwrap();
+    std::fs::write(eq_root.join("src/a_pln.rs"), "plain\n").unwrap();
+    std::fs::write(eq_root.join("src/b_rec.rs"), "recent\n").unwrap();
+    v.set_header(None, eq_root);
+    assert!(
+        v.recent_session_files.is_empty(),
+        "set_header to a new workspace must clear recent_session_files"
+    );
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "r_eq".into(),
+        name: "read_file".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "src/b_rec.rs".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(view_read_display("src/b_rec.rs", "recent")),
+    });
+    assert!(v.recent_session_files.contains("src/b_rec.rs"));
+    type_chars(&mut v, "@src/");
+    v.draw().unwrap();
+    assert_eq!(
+        v.mention_hits
+            .iter()
+            .map(|h| h.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["src/b_rec.rs", "src/a_pln.rs"],
+        "recent file must rank ahead of equal-score plain file"
+    );
+
+    // 5. reset_for_session and set_header workspace switch clear recent_session_files.
+    v.reset_for_session();
+    assert!(v.recent_session_files.is_empty());
+
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "r2".into(),
+        name: "read_file".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "src/b_rec.rs".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(view_read_display("src/b_rec.rs", "recent")),
+    });
+    assert!(v.recent_session_files.contains("src/b_rec.rs"));
+    v.set_header(None, other.path());
+    assert!(v.recent_session_files.is_empty());
 }

@@ -387,8 +387,7 @@ impl TuiView {
     pub(super) fn sync_subagent_scope(&mut self) {
         self.input
             .set_subagent_scope(!self.subagent_view_stack.is_empty());
-        self.mention_list = None;
-        self.mention_truncation_toasted = false;
+        self.reset_mention_query_state();
         self.sync_active_permission_mode();
     }
 

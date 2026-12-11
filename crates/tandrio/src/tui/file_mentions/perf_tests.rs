@@ -1,10 +1,16 @@
+use std::collections::HashSet;
 use std::hint::black_box;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
-use super::super::TuiView;
-use super::{filter_mention_files, rank_mention_files, MAX_MENTION_FILES};
+use super::super::{SessionView, TuiView};
+use super::{
+    filter_mention_files, rank_mention_files, relative_posix, MentionWorkerHooks,
+    MAX_MENTION_CANDIDATES, MAX_MENTION_FILES,
+};
 
 pub(super) const SYNTHETIC_PATH_COUNT: usize = 100_000;
 pub(super) const SENTINEL_INDEX: usize = 75_000;
@@ -185,5 +191,112 @@ fn measure_hundred_thousand_paths_baseline() {
         sync_sentinel_rank_duration.as_secs_f64() * 1000.0,
         sync_100k_last.as_secs_f64() * 1000.0,
         sync_100k_p95.as_secs_f64() * 1000.0,
+    );
+}
+
+#[ignore = "100k synthetic async benchmark; run explicitly with --ignored --nocapture"]
+#[test]
+fn measure_hundred_thousand_paths_async_completion() {
+    let dir = tempfile::tempdir().expect("create perf tempdir");
+    std::fs::create_dir_all(dir.path().join("src/ui")).expect("create src/ui");
+    std::fs::create_dir_all(dir.path().join("src/deep")).expect("create src/deep");
+
+    let paths = Arc::new(synthetic_hundred_thousand_paths());
+    assert_eq!(paths.len(), SYNTHETIC_PATH_COUNT);
+    assert_eq!(paths[SENTINEL_INDEX], SENTINEL_PATH);
+
+    let hook_paths = Arc::clone(&paths);
+    let hooks = MentionWorkerHooks {
+        enumerate_deep: Arc::new(move |workspace_root, dir_path, sink| {
+            let rel_prefix = dir_path
+                .strip_prefix(workspace_root)
+                .ok()
+                .and_then(|p| relative_posix(Path::new(""), p));
+            for path in hook_paths.iter() {
+                if let Some(prefix) = &rel_prefix {
+                    let matches_prefix = path
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'));
+                    if !matches_prefix {
+                        continue;
+                    }
+                }
+                if !sink(path.clone()) {
+                    return false;
+                }
+            }
+            true
+        }),
+        enumerate_shallow: Arc::new(|_, _, _| Some(Vec::new())),
+        git_dirty: Arc::new(|_| HashSet::new()),
+        now: Arc::new(Instant::now),
+    };
+
+    let mut view = TuiView::headless_for_test(80, 24);
+    SessionView::set_header(&mut view, None, dir.path());
+    view.install_mention_worker_hooks(hooks);
+
+    // 1. Measure cold first-result time on `@` while UI stays non-blocking.
+    let open_start = Instant::now();
+    view.handle_crossterm(char_key('@'));
+    view.draw().expect("draw initial async mention popup");
+    let open_ui_latency = open_start.elapsed();
+    view.drain_mention_updates_for_test(Duration::from_secs(5));
+    view.draw().expect("draw drained initial mention popup");
+    let first_result = open_start.elapsed();
+    assert!(!view.mention_hits.is_empty());
+    assert!(view.mention_hits.len() <= MAX_MENTION_CANDIDATES);
+
+    // 2. Measure non-blocking UI input-to-redraw p95 across the entire token sequence,
+    //    and measure `@sentinel75k` background search completion time.
+    let mut current = "@".to_string();
+    let mut keystroke_latencies = Vec::with_capacity(BENCH_TOKENS.len());
+    keystroke_latencies.push(open_ui_latency);
+
+    let mut sentinel_submit_at = Instant::now();
+    for &target in &BENCH_TOKENS[1..] {
+        while !target.starts_with(&current) && !current.is_empty() {
+            current.pop();
+            let t0 = Instant::now();
+            view.handle_crossterm(backspace_key());
+            view.draw().expect("draw after async backspace");
+            keystroke_latencies.push(t0.elapsed());
+        }
+        let suffix = &target[current.len()..];
+        for ch in suffix.chars() {
+            current.push(ch);
+            let t0 = Instant::now();
+            if current == format!("@{SENTINEL_NEEDLE}") {
+                sentinel_submit_at = t0;
+            }
+            view.handle_crossterm(char_key(ch));
+            view.draw().expect("draw after async keystroke");
+            keystroke_latencies.push(t0.elapsed());
+        }
+    }
+
+    view.drain_mention_updates_for_test(Duration::from_secs(5));
+    view.draw().expect("draw final sentinel75k hits");
+    let search_complete = sentinel_submit_at.elapsed();
+
+    assert!(!view.mention_searching);
+    assert!(view.mention_hits.len() <= MAX_MENTION_CANDIDATES);
+    assert_eq!(
+        view.mention_hits.first().map(|h| h.path.as_str()),
+        Some(SENTINEL_PATH),
+        "async search must locate sentinel at index {SENTINEL_INDEX}: {:?}",
+        view.mention_hits
+    );
+
+    let p95 = percentile_duration(&keystroke_latencies, 0.95);
+
+    println!("=== 100,000 Synthetic Paths Async Completion (Post-Change) ===");
+    println!(
+        "100k async completion: first_result={:.2}ms (open_ui={:.2}ms), search_complete(sentinel75k)={:.2}ms, input_to_redraw_p95={:.2}ms, sentinel_75k_hit=true, displayed={}",
+        first_result.as_secs_f64() * 1000.0,
+        open_ui_latency.as_secs_f64() * 1000.0,
+        search_complete.as_secs_f64() * 1000.0,
+        p95.as_secs_f64() * 1000.0,
+        view.mention_hits.len(),
     );
 }

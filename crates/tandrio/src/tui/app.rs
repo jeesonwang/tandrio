@@ -73,9 +73,11 @@ use super::card::{
     MAX_BODY_ROWS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
+#[cfg(test)]
+use super::file_mentions::MentionWorkerHooks;
 use super::file_mentions::{
-    filter_mention_files, list_mention_files, mention_chip_parts, rank_mention_files,
-    MentionChipPart, MentionHit,
+    mention_chip_parts, parse_mention_scope, ComposerTarget, MentionChipPart, MentionQuery,
+    MentionSearchEngine, MentionSearchPhase, OwnedMentionHit,
 };
 use super::input_box::{image_paths_from_paste, input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
@@ -323,10 +325,19 @@ pub struct TuiView {
     rail_layout_suppressed: bool,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
-    mention_list: Option<Vec<String>>,
-    mention_truncation_toasted: bool,
+    mention_engine: MentionSearchEngine,
+    mention_query_id: u64,
+    mention_walk_scope: Option<(PathBuf, String, ComposerTarget)>,
+    mention_active_query: Option<(PathBuf, ComposerTarget, (usize, usize), String)>,
+    mention_walk_generation: u64,
+    pub(in crate::tui) mention_hits: Vec<OwnedMentionHit>,
+    pub(in crate::tui) mention_searching: bool,
+    mention_selected_path: Option<String>,
+    recent_session_files: HashSet<String>,
     #[cfg(test)]
-    mention_list_stub: Option<(Vec<String>, bool)>,
+    mention_auto_drain_for_test: bool,
+    #[cfg(test)]
+    mention_stub_dir: Option<Arc<tempfile::TempDir>>,
     pub(crate) follow: bool,
     scroll: usize,
     focus: Focus,
@@ -462,7 +473,9 @@ impl TuiView {
     pub fn headless_for_test(width: u16, height: u16) -> Self {
         let backend = TestBackend::new(width, height);
         let terminal = Terminal::new(backend).expect("test terminal");
-        Self::new(TuiTerminal::Test(terminal, false), false, width, height)
+        let mut view = Self::new(TuiTerminal::Test(terminal, false), false, width, height);
+        view.mention_auto_drain_for_test = true;
+        view
     }
 
     fn new(terminal: TuiTerminal, entered: bool, width: u16, height: u16) -> Self {
@@ -513,10 +526,19 @@ impl TuiView {
             rail_layout_suppressed: false,
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
-            mention_list: None,
-            mention_truncation_toasted: false,
+            mention_engine: MentionSearchEngine::new(),
+            mention_query_id: 0,
+            mention_walk_scope: None,
+            mention_active_query: None,
+            mention_walk_generation: 0,
+            mention_hits: Vec::new(),
+            mention_searching: false,
+            mention_selected_path: None,
+            recent_session_files: HashSet::new(),
             #[cfg(test)]
-            mention_list_stub: None,
+            mention_auto_drain_for_test: false,
+            #[cfg(test)]
+            mention_stub_dir: None,
             follow: true,
             scroll: 0,
             focus: Focus::Input,

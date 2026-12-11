@@ -1,7 +1,10 @@
 use std::borrow::Cow;
+#[cfg(test)]
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
 use std::process::{Command, Stdio};
+#[cfg(test)]
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -37,7 +40,9 @@ pub(crate) const MAX_MENTION_CANDIDATES: usize = 25;
 pub(crate) const DIR_CACHE_TTL: Duration = Duration::from_secs(2);
 pub(crate) const MAX_DIR_CACHE_ENTRIES: usize = 100;
 
+#[cfg(test)]
 const MAX_MENTION_FILES: usize = 5000;
+#[cfg(test)]
 const GIT_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) const SKIP_DIR_NAMES: &[&str] = &[
@@ -50,6 +55,7 @@ pub(super) const SKIP_DIR_NAMES: &[&str] = &[
     "__pycache__",
 ];
 
+#[cfg(test)]
 pub fn list_mention_files(cwd: &Path) -> (Vec<String>, bool) {
     match list_git_mention_files(cwd) {
         Some(result) => result,
@@ -57,6 +63,7 @@ pub fn list_mention_files(cwd: &Path) -> (Vec<String>, bool) {
     }
 }
 
+#[cfg(test)]
 pub fn filter_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<&'a str> {
     rank_mention_files(files, needle)
         .into_iter()
@@ -64,12 +71,14 @@ pub fn filter_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<&'a st
         .collect()
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MentionHit<'a> {
     pub path: &'a str,
     pub indices: Vec<usize>,
 }
 
+#[cfg(test)]
 pub(crate) fn rank_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<MentionHit<'a>> {
     let needle = needle
         .strip_prefix("@\"")
@@ -348,6 +357,7 @@ fn strip_trailing_range(rest: &str) -> &str {
     }
 }
 
+#[cfg(test)]
 fn list_git_mention_files(cwd: &Path) -> Option<(Vec<String>, bool)> {
     let output = run_git_timeout(
         cwd,
@@ -388,6 +398,7 @@ fn list_git_mention_files(cwd: &Path) -> Option<(Vec<String>, bool)> {
     Some((files, truncated))
 }
 
+#[cfg(test)]
 fn run_git_timeout(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
     let cwd = cwd.to_path_buf();
     let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
@@ -410,6 +421,7 @@ fn run_git_timeout(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
     }
 }
 
+#[cfg(test)]
 fn walk_mention_files(cwd: &Path) -> (Vec<String>, bool) {
     let mut files = Vec::new();
     let mut truncated = false;
