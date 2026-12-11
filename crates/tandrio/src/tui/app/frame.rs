@@ -29,7 +29,6 @@ impl TuiView {
     pub(super) fn draw_at(&mut self, now: Instant) -> io::Result<()> {
         self.poll_branch(now);
         self.poll_prompt_history();
-        self.poll_mention_updates();
         self.draw_frame(now)
     }
 

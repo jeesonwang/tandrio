@@ -16,26 +16,17 @@ mod perf_tests;
 pub(crate) mod search;
 pub(crate) mod worker;
 
-#[allow(unused_imports, dead_code)]
-// Consumed by background worker & TUI completion in Tasks 2-3.
-pub(crate) use cache::{CachedDirScan, DirCacheKey, MentionDirCache};
-#[allow(unused_imports, dead_code)]
-// Consumed by background worker & TUI completion in Tasks 2-3.
+#[cfg(test)]
+pub(crate) use cache::CachedDirScan;
+pub(crate) use cache::{DirCacheKey, MentionDirCache};
 pub(crate) use search::{
     list_shallow_dir_entries, rank_bounded_mentions, MentionRankSignals, OwnedMentionHit,
 };
 #[cfg(test)]
-#[allow(unused_imports, dead_code)]
 pub(crate) use worker::MentionWorkerHooks;
-#[allow(unused_imports, dead_code)]
-// Consumed by Task 3 TUI completion integration.
-pub(crate) use worker::{
-    ComposerTarget, MentionQuery, MentionSearchEngine, MentionSearchPhase, MentionSearchUpdate,
-};
+pub(crate) use worker::{ComposerTarget, MentionQuery, MentionSearchEngine, MentionSearchPhase};
 
-#[allow(dead_code)] // Consumed by Task 2 background search worker.
 pub(crate) const DEEP_SEARCH_TIMEOUT: Duration = Duration::from_millis(1500);
-#[allow(dead_code)] // Consumed by Task 2/3 candidate capping.
 pub(crate) const MAX_MENTION_CANDIDATES: usize = 25;
 pub(crate) const DIR_CACHE_TTL: Duration = Duration::from_secs(2);
 pub(crate) const MAX_DIR_CACHE_ENTRIES: usize = 100;
@@ -179,11 +170,11 @@ fn fuzzy_match_impl(path: &str, needle: &str, collect_indices: bool) -> Option<(
     Some((score, indices))
 }
 
-#[allow(dead_code)] // Consumed by Task 2/3 prefix-scoped search.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MentionScope {
     pub dir_prefix: String,
     pub dir_path: PathBuf,
+    #[cfg_attr(not(test), allow(dead_code))] // Read in parse_mention_scope unit tests.
     pub local_needle: String,
     pub normalized_needle: String,
     pub escaped_workspace: bool,
@@ -249,7 +240,6 @@ pub(super) fn resolve_prefix_dir(
 }
 
 /// Parses a raw `@` mention query into a workspace-bounded directory scope.
-#[allow(dead_code)] // Consumed by Task 2/3 prefix-scoped search.
 pub(crate) fn parse_mention_scope(workspace_root: &Path, raw_needle: &str) -> MentionScope {
     let decoded = decode_mention_scope_input(raw_needle);
     if has_workspace_escape(&decoded) {

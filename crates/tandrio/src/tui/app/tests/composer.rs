@@ -3871,7 +3871,7 @@ fn stale_results_from_switched_workspace_or_composer_are_dropped() {
     let mut cwds = std::collections::BTreeMap::new();
     cwds.insert("/root/a".to_string(), child_root);
     v.bind_subagent_reader(Some(Arc::new(TestSubagentCwdReader { cwds })));
-    let mut snap = tools::AgentSnapshot {
+    let snap = tools::AgentSnapshot {
         root_session_id: "root".into(),
         session_id: "sid-a".into(),
         parent_session_id: "root".into(),
@@ -3892,7 +3892,6 @@ fn stale_results_from_switched_workspace_or_composer_are_dropped() {
         activity_summary: None,
         segment_started_at: None,
     };
-    snap.root_session_id = "root".into();
     v.set_subagents(&[snap]);
 
     v.subagent_open_request = Some("/root/a".into());

@@ -18,7 +18,6 @@ const CUSTOM_CLOCK_WAIT_SLICE: Duration = Duration::from_millis(5);
 const GIT_POLL_SLICE: Duration = Duration::from_millis(5);
 
 /// Identifies which composer input originated a file mention search.
-#[allow(dead_code)] // Consumed by Task 3 TUI completion integration.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ComposerTarget {
     Root,
@@ -26,7 +25,6 @@ pub(crate) enum ComposerTarget {
 }
 
 /// Request payload dispatched from the UI thread to the background mention worker.
-#[allow(dead_code)] // Consumed by Task 3 TUI completion integration.
 #[derive(Clone, Debug)]
 pub(crate) struct MentionQuery {
     pub query_id: u64,
@@ -39,7 +37,6 @@ pub(crate) struct MentionQuery {
 }
 
 /// Lifecycle phase of a background file mention update.
-#[allow(dead_code)] // Consumed by Task 3 TUI completion integration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MentionSearchPhase {
     Searching,
@@ -47,7 +44,6 @@ pub(crate) enum MentionSearchPhase {
 }
 
 /// Search results delivered from the background mention worker to the UI thread.
-#[allow(dead_code)] // Consumed by Task 3 TUI completion integration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MentionSearchUpdate {
     pub query_id: u64,
@@ -55,9 +51,12 @@ pub(crate) struct MentionSearchUpdate {
     pub target: ComposerTarget,
     pub hits: Vec<OwnedMentionHit>,
     pub phase: MentionSearchPhase,
+    #[cfg_attr(not(test), allow(dead_code))] // Inspected in worker unit tests.
     pub from_shallow_fallback: bool,
+    #[cfg_attr(not(test), allow(dead_code))] // Inspected in worker unit tests.
     pub timed_out: bool,
     pub preserved_cache_fallback: bool,
+    #[cfg_attr(not(test), allow(dead_code))] // Inspected in worker unit tests.
     pub cache_preview: bool,
 }
 
@@ -126,13 +125,14 @@ impl WorkerBackend {
         &self,
         workspace_root: &Path,
         dir_path: &Path,
+        cancel: &AtomicBool,
         sink: &dyn Fn(String) -> bool,
     ) -> bool {
         #[cfg(test)]
         if let Some(hooks) = &self.hooks {
             return (hooks.enumerate_deep)(workspace_root, dir_path, sink);
         }
-        default_enumerate_deep(workspace_root, dir_path, sink)
+        default_enumerate_deep(workspace_root, dir_path, cancel, sink)
     }
 
     fn enumerate_shallow(
@@ -188,7 +188,6 @@ struct ActiveQueryControl {
 
 /// Asynchronous file mention coordinator decoupling popup directory walks from
 /// 1.5s-bounded per-query ranking and shallow fallback.
-#[allow(dead_code)] // Consumed by Task 3 TUI completion integration.
 pub(crate) struct MentionSearchEngine {
     backend: WorkerBackend,
     cache: Arc<Mutex<MentionDirCache>>,
@@ -204,7 +203,6 @@ pub(crate) struct MentionSearchEngine {
     buffered_updates: Vec<MentionSearchUpdate>,
 }
 
-#[allow(dead_code)] // Consumed by Task 3 TUI completion integration.
 impl MentionSearchEngine {
     pub(crate) fn new() -> Self {
         Self::with_backend(WorkerBackend::production())
@@ -236,6 +234,7 @@ impl MentionSearchEngine {
     /// Cancels any previous directory walk and starts a fresh background scan for
     /// `(workspace_root, dir_prefix)` when the popup opens or its prefix scope changes.
     pub(crate) fn begin_popup_walk(&mut self, workspace_root: PathBuf, dir_prefix: String) -> u64 {
+        self.cancel_active_query_only();
         if let Some(prev) = self.active_walk.take() {
             prev.cancel.store(true, Ordering::Release);
             prev.condvar.notify_all();
@@ -287,17 +286,19 @@ impl MentionSearchEngine {
             let ws_root = workspace_root.clone();
             let prefix = normalized_prefix;
             std::thread::spawn(move || {
-                let completed = backend.enumerate_deep(&ws_root, &dir_path, &|path| {
-                    if walk_deep.cancel.load(Ordering::Acquire) {
-                        return false;
-                    }
-                    let ts = backend.now();
-                    let mut progress = walk_deep.progress.lock().unwrap_or_else(|e| e.into_inner());
-                    progress.paths.push(path);
-                    progress.timestamps.push(ts);
-                    drop(progress);
-                    !walk_deep.cancel.load(Ordering::Acquire)
-                });
+                let completed =
+                    backend.enumerate_deep(&ws_root, &dir_path, &walk_deep.cancel, &|path| {
+                        if walk_deep.cancel.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let ts = backend.now();
+                        let mut progress =
+                            walk_deep.progress.lock().unwrap_or_else(|e| e.into_inner());
+                        progress.paths.push(path);
+                        progress.timestamps.push(ts);
+                        drop(progress);
+                        !walk_deep.cancel.load(Ordering::Acquire)
+                    });
 
                 let fully_completed = completed && !walk_deep.cancel.load(Ordering::Acquire);
                 if fully_completed {
@@ -309,18 +310,17 @@ impl MentionSearchEngine {
                         arc
                     };
                     let finished_at = backend.now();
-                    let cache_vec = (*paths_arc).clone();
                     let wrote_cache = {
                         let mut cache_guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                         if walk_deep.cancel.load(Ordering::Acquire) {
                             false
                         } else {
-                            cache_guard.insert_deep(
+                            cache_guard.insert_deep_arc(
                                 DirCacheKey {
                                     workspace_root: ws_root,
                                     dir_prefix: prefix,
                                 },
-                                cache_vec,
+                                Arc::clone(&paths_arc),
                                 finished_at,
                             );
                             true
@@ -493,6 +493,23 @@ impl MentionSearchEngine {
 
     #[cfg(test)]
     pub(crate) fn wait_for_walk_done_for_test(&self, generation: u64, timeout: Duration) {
+        self.wait_for_walk_condition_for_test(generation, timeout, |progress| progress.walk_done);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_walk_and_dirty_done_for_test(&self, generation: u64, timeout: Duration) {
+        self.wait_for_walk_condition_for_test(generation, timeout, |progress| {
+            progress.walk_done && progress.dirty_done
+        });
+    }
+
+    #[cfg(test)]
+    fn wait_for_walk_condition_for_test(
+        &self,
+        generation: u64,
+        timeout: Duration,
+        predicate: impl Fn(&WalkProgress) -> bool,
+    ) {
         let Some(walk) = self
             .walk_history
             .iter()
@@ -502,7 +519,7 @@ impl MentionSearchEngine {
         };
         let deadline = Instant::now() + timeout;
         let mut progress = walk.progress.lock().unwrap_or_else(|e| e.into_inner());
-        while !progress.walk_done {
+        while !predicate(&progress) {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -687,6 +704,15 @@ struct DeepSnapshot {
     dirty_files: HashSet<String>,
     timed_out: bool,
     walk_completed: bool,
+    ranked_cache_dirty_ready: bool,
+}
+
+fn is_walk_ready(progress: &WalkProgress) -> bool {
+    let empty_walk = progress
+        .completed_paths
+        .as_ref()
+        .map_or(progress.paths.is_empty(), |p| p.is_empty());
+    progress.walk_done && (!progress.walk_completed || progress.dirty_done || empty_walk)
 }
 
 fn rank_paths_for_query(
@@ -723,7 +749,7 @@ fn run_query_task(ctx: QueryTaskContext) {
         .cloned();
     let walk_already_ready = {
         let progress = ctx.walk.progress.lock().unwrap_or_else(|e| e.into_inner());
-        progress.walk_done && (progress.dirty_done || progress.paths.is_empty())
+        is_walk_ready(&progress)
     };
     if !walk_already_ready {
         let cached_deep = {
@@ -747,13 +773,11 @@ fn run_query_task(ctx: QueryTaskContext) {
             if !cached_hits.is_empty() {
                 preserved_candidates = Some(cached_hits.clone());
                 if ctx.immediate_ranked.is_none() && !ctx.is_cancelled() {
-                    let walk_now_done = ctx
-                        .walk
-                        .progress
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .walk_done;
-                    if !walk_now_done {
+                    let walk_now_ready = {
+                        let progress = ctx.walk.progress.lock().unwrap_or_else(|e| e.into_inner());
+                        is_walk_ready(&progress)
+                    };
+                    if !walk_now_ready {
                         ctx.send_update(MentionSearchUpdate {
                             query_id: ctx.query.query_id,
                             workspace_root: ctx.query.workspace_root.clone(),
@@ -783,6 +807,7 @@ fn run_query_task(ctx: QueryTaskContext) {
     let retained = ctx.current_retained_path();
     let timed_out = snapshot.timed_out;
     let walk_completed = snapshot.walk_completed;
+    let ranked_cache_dirty_ready = snapshot.ranked_cache_dirty_ready;
     let dirty_files = snapshot.dirty_files;
     let deep_hits = match snapshot.paths {
         DeepPaths::Shared(paths) => rank_paths_for_query(
@@ -802,7 +827,7 @@ fn run_query_task(ctx: QueryTaskContext) {
 
     // 3. Publish deep matches when non-empty.
     if !deep_hits.is_empty() {
-        if !timed_out && walk_completed {
+        if !timed_out && walk_completed && ranked_cache_dirty_ready {
             let ranked_at = ctx.backend.now();
             if !ctx.with_live_cache(|cache_guard| {
                 cache_guard.insert_ranked(
@@ -834,7 +859,8 @@ fn run_query_task(ctx: QueryTaskContext) {
         (shallow, nonempty_deep)
     };
 
-    let mut can_cache_ranked = walk_completed || !has_nonempty_deep_cache;
+    let mut can_cache_ranked =
+        ranked_cache_dirty_ready && (walk_completed || !has_nonempty_deep_cache);
     let shallow_entries = if let Some(cached) = cached_shallow {
         Some(cached)
     } else {
@@ -916,7 +942,7 @@ fn run_query_task(ctx: QueryTaskContext) {
         }
     }
 
-    if !timed_out && walk_completed {
+    if !timed_out && walk_completed && ranked_cache_dirty_ready {
         let ranked_at = ctx.backend.now();
         if !ctx.with_live_cache(|cache_guard| {
             cache_guard.insert_ranked(
@@ -948,12 +974,7 @@ fn wait_for_walk_or_deadline(ctx: &QueryTaskContext, deadline: Instant) -> Optio
         if now >= deadline {
             if progress.walk_done
                 && progress.walk_completed
-                && progress.walk_finished_at.is_some_and(|t| t < deadline)
-                && (progress.dirty_done
-                    || progress
-                        .completed_paths
-                        .as_ref()
-                        .is_some_and(|p| p.is_empty()))
+                && progress.walk_finished_at.is_some_and(|at| at <= deadline)
             {
                 let paths = progress
                     .completed_paths
@@ -964,6 +985,7 @@ fn wait_for_walk_or_deadline(ctx: &QueryTaskContext, deadline: Instant) -> Optio
                     dirty_files: progress.dirty_files.clone(),
                     timed_out: false,
                     walk_completed: true,
+                    ranked_cache_dirty_ready: progress.dirty_done,
                 });
             }
             let paths = slice_paths_before_deadline(&progress, deadline);
@@ -972,17 +994,19 @@ fn wait_for_walk_or_deadline(ctx: &QueryTaskContext, deadline: Instant) -> Optio
                 dirty_files: progress.dirty_files.clone(),
                 timed_out: true,
                 walk_completed: progress.walk_completed,
+                ranked_cache_dirty_ready: progress.dirty_done,
             });
         }
 
         if progress.walk_done {
-            if progress.walk_finished_at.is_some_and(|t| t >= deadline) {
+            if progress.walk_finished_at.is_some_and(|at| at > deadline) {
                 let paths = slice_paths_before_deadline(&progress, deadline);
                 return Some(DeepSnapshot {
                     paths: DeepPaths::Owned(paths),
                     dirty_files: progress.dirty_files.clone(),
                     timed_out: true,
                     walk_completed: progress.walk_completed,
+                    ranked_cache_dirty_ready: progress.dirty_done,
                 });
             }
             if !progress.walk_completed {
@@ -992,6 +1016,7 @@ fn wait_for_walk_or_deadline(ctx: &QueryTaskContext, deadline: Instant) -> Optio
                     dirty_files: progress.dirty_files.clone(),
                     timed_out: false,
                     walk_completed: false,
+                    ranked_cache_dirty_ready: progress.dirty_done,
                 });
             }
             let empty_walk = progress
@@ -1008,6 +1033,7 @@ fn wait_for_walk_or_deadline(ctx: &QueryTaskContext, deadline: Instant) -> Optio
                     dirty_files: progress.dirty_files.clone(),
                     timed_out: false,
                     walk_completed: true,
+                    ranked_cache_dirty_ready: progress.dirty_done,
                 });
             }
         }
@@ -1068,6 +1094,7 @@ fn validate_mention_scope(
 fn default_enumerate_deep(
     workspace_root: &Path,
     dir_path: &Path,
+    cancel: &AtomicBool,
     sink: &dyn Fn(String) -> bool,
 ) -> bool {
     let Some((canon_root, canon_dir)) = validate_dir_in_workspace(workspace_root, dir_path) else {
@@ -1086,11 +1113,11 @@ fn default_enumerate_deep(
         });
     let pathspec = rel_dir.as_deref().unwrap_or(".");
 
-    match stream_git_mention_files(workspace_root, &canon_root, pathspec, sink) {
+    match stream_git_mention_files(workspace_root, &canon_root, pathspec, cancel, sink) {
         GitStreamOutcome::Completed => true,
         GitStreamOutcome::Cancelled => false,
         GitStreamOutcome::NotGitOrFailed => {
-            walk_mention_files_streaming(workspace_root, dir_path, sink)
+            walk_mention_files_streaming(workspace_root, dir_path, cancel, sink)
         }
     }
 }
@@ -1105,8 +1132,12 @@ fn stream_git_mention_files(
     workspace_root: &Path,
     canon_root: &Path,
     pathspec: &str,
+    cancel: &AtomicBool,
     sink: &dyn Fn(String) -> bool,
 ) -> GitStreamOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return GitStreamOutcome::Cancelled;
+    }
     let Ok(mut child) = Command::new("git")
         .arg("-C")
         .arg(workspace_root)
@@ -1134,6 +1165,11 @@ fn stream_git_mention_files(
     let mut record = Vec::new();
     let mut emitted_any = false;
     loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return GitStreamOutcome::Cancelled;
+        }
         record.clear();
         match reader.read_until(0, &mut record) {
             Ok(0) => break,
@@ -1192,14 +1228,21 @@ fn stream_git_mention_files(
 fn walk_mention_files_streaming(
     workspace_root: &Path,
     dir_path: &Path,
+    cancel: &AtomicBool,
     sink: &dyn Fn(String) -> bool,
 ) -> bool {
     let mut stack = vec![dir_path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    while !cancel.load(Ordering::Acquire) {
+        let Some(dir) = stack.pop() else {
+            return true;
+        };
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if cancel.load(Ordering::Acquire) {
+                return false;
+            }
             let name = entry.file_name();
             let Some(name) = name
                 .to_str()
@@ -1231,7 +1274,7 @@ fn walk_mention_files_streaming(
             }
         }
     }
-    true
+    false
 }
 
 fn default_git_dirty(workspace_root: &Path, cancel: &AtomicBool) -> HashSet<String> {
@@ -2225,7 +2268,7 @@ mod tests {
 
         let mut engine2 = MentionSearchEngine::with_hooks(hooks_query);
         let g = engine2.begin_popup_walk(root2.clone(), "src".to_string());
-        engine2.wait_for_walk_done_for_test(g, Duration::from_secs(2));
+        engine2.wait_for_walk_and_dirty_done_for_test(g, Duration::from_secs(2));
 
         engine2.submit_query(make_query(10, g, root2.clone(), "@src/item"));
         q1_before_cache_rx
@@ -2251,5 +2294,243 @@ mod tests {
             .expect("query 2 ranked_queries must remain intact");
         assert_eq!(preview.len(), 1);
         assert_eq!(preview[0].path, "src/fresh_item.rs");
+    }
+
+    #[test]
+    fn cache_preview_emits_while_waiting_on_git_dirty_after_walk_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (dirty_started_tx, dirty_started_rx) = mpsc::channel();
+        let (dirty_gate_tx, dirty_gate_rx) = mpsc::channel();
+        let dirty_gate_rx = Mutex::new(dirty_gate_rx);
+
+        let hooks = MentionWorkerHooks {
+            enumerate_deep: Arc::new(|_, _, sink| {
+                sink("a_clean.rs".to_string()) && sink("a_dirty.rs".to_string())
+            }),
+            enumerate_shallow: Arc::new(|_, _, _| Some(Vec::new())),
+            git_dirty: Arc::new(move |_| {
+                let _ = dirty_started_tx.send(());
+                let _ = dirty_gate_rx.lock().unwrap().recv();
+                HashSet::from(["a_dirty.rs".to_string()])
+            }),
+            now: Arc::new(Instant::now),
+        };
+
+        let mut engine = MentionSearchEngine::with_hooks(hooks);
+        let gen = engine.begin_popup_walk(root.clone(), String::new());
+        engine.wait_for_walk_done_for_test(gen, Duration::from_secs(2));
+        dirty_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("git_dirty thread must start");
+
+        assert!(engine
+            .submit_query(make_query(1, gen, root, "@a_"))
+            .is_none());
+
+        let preview = {
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let updates = engine.poll_updates();
+                if let Some(found) = updates
+                    .into_iter()
+                    .find(|u| u.phase == MentionSearchPhase::Searching)
+                {
+                    break found;
+                }
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "expected Searching cache_preview update while git_dirty is blocked"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(preview.query_id, 1);
+        assert!(preview.cache_preview);
+        assert!(!preview.timed_out);
+        assert_eq!(
+            preview
+                .hits
+                .iter()
+                .map(|h| h.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a_clean.rs", "a_dirty.rs"]
+        );
+        assert!(engine.has_in_flight());
+
+        dirty_gate_tx.send(()).unwrap();
+        engine.drain_for_test(Duration::from_secs(2));
+        let updates = engine.poll_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].query_id, 1);
+        assert_eq!(updates[0].phase, MentionSearchPhase::Finished);
+        assert!(!updates[0].cache_preview);
+        assert!(!updates[0].timed_out);
+        assert_eq!(
+            updates[0]
+                .hits
+                .iter()
+                .map(|h| h.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a_dirty.rs", "a_clean.rs"]
+        );
+    }
+
+    #[test]
+    fn completed_walk_with_slow_git_dirty_does_not_timeout_or_resurrect_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir(root.join("src")).unwrap();
+
+        let t0 = Instant::now();
+        let clock = FakeClock::new(t0);
+        let walk_idx = Arc::new(AtomicUsize::new(0));
+        let walk_idx_hook = Arc::clone(&walk_idx);
+        let dirty_idx = Arc::new(AtomicUsize::new(0));
+        let dirty_idx_hook = Arc::clone(&dirty_idx);
+
+        let (walk2_started_tx, walk2_started_rx) = mpsc::channel();
+        let (walk2_gate_tx, walk2_gate_rx) = mpsc::channel();
+        let walk2_gate_rx = Mutex::new(walk2_gate_rx);
+        let (dirty2_started_tx, dirty2_started_rx) = mpsc::channel();
+        let (dirty2_gate_tx, dirty2_gate_rx) = mpsc::channel();
+        let dirty2_gate_rx = Mutex::new(dirty2_gate_rx);
+
+        let hooks = MentionWorkerHooks {
+            enumerate_deep: Arc::new(move |_, _, sink| {
+                let idx = walk_idx_hook.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    sink("src/deleted_file.rs".to_string()) && sink("src/kept_file.rs".to_string())
+                } else {
+                    let _ = walk2_started_tx.send(());
+                    let _ = walk2_gate_rx.lock().unwrap().recv();
+                    sink("src/kept_file.rs".to_string())
+                }
+            }),
+            enumerate_shallow: Arc::new(|_, _, _| Some(vec!["src/kept_file.rs".to_string()])),
+            git_dirty: Arc::new(move |_| {
+                let idx = dirty_idx_hook.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    HashSet::new()
+                } else {
+                    let _ = dirty2_started_tx.send(());
+                    let _ = dirty2_gate_rx.lock().unwrap().recv();
+                    HashSet::from(["src/kept_file.rs".to_string()])
+                }
+            }),
+            now: clock.now_fn(),
+        };
+
+        let mut engine = MentionSearchEngine::with_hooks(hooks);
+        let gen1 = engine.begin_popup_walk(root.clone(), "src".to_string());
+        engine.submit_query(make_query(1, gen1, root.clone(), "@src/deleted"));
+        engine.drain_for_test(Duration::from_secs(2));
+        let init = engine.poll_updates();
+        assert_eq!(init.len(), 1);
+        assert_eq!(
+            init[0]
+                .hits
+                .iter()
+                .map(|h| h.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/deleted_file.rs"]
+        );
+
+        // Reopen within 2s TTL after `src/deleted_file.rs` was removed on disk.
+        clock.advance(Duration::from_millis(400));
+        let gen2 = engine.begin_popup_walk(root.clone(), "src".to_string());
+        walk2_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("walk 2 must start");
+        dirty2_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dirty 2 must start");
+
+        // Submit query while cached `ranked_queries` still holds `src/deleted_file.rs`,
+        // so `preserved_candidates` is populated before walk 2 finishes.
+        let preview = engine
+            .submit_query(make_query(2, gen2, root.clone(), "@src/deleted"))
+            .expect("expected immediate ranked preview before walk 2 finishes");
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].path, "src/deleted_file.rs");
+
+        // Walk 2 completes before query 2's 1500ms deadline with 0 matches for `@src/deleted`,
+        // while `git_dirty` remains stalled past the deadline.
+        clock.advance(Duration::from_millis(200));
+        walk2_gate_tx.send(()).unwrap();
+        engine.wait_for_walk_done_for_test(gen2, Duration::from_secs(2));
+
+        clock.advance(DEEP_SEARCH_TIMEOUT);
+        engine.drain_for_test(Duration::from_secs(2));
+        let updates = engine.poll_updates();
+        let final_update = updates
+            .iter()
+            .rfind(|u| u.phase == MentionSearchPhase::Finished)
+            .expect("expected Finished update");
+        assert_eq!(final_update.query_id, 2);
+        assert!(!final_update.timed_out);
+        assert!(!final_update.preserved_cache_fallback);
+        assert!(final_update.hits.is_empty(), "{final_update:?}");
+        assert!(
+            engine
+                .cached_scan_for_test(&root, "src")
+                .is_some_and(|scan| scan.ranked_queries.is_empty()),
+            "ranked_queries must stay empty when git_dirty did not finish"
+        );
+
+        let _ = dirty2_gate_tx.send(());
+    }
+
+    #[test]
+    fn begin_popup_walk_cancels_stale_active_query_and_walk_stops_on_empty_dir_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::create_dir_all(root.join("empty_a/nested")).unwrap();
+        fs::create_dir_all(root.join("empty_b/nested")).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        assert!(!walk_mention_files_streaming(
+            &root,
+            &root,
+            &cancel,
+            &|_| true
+        ));
+
+        let (walk1_started_tx, walk1_started_rx) = mpsc::channel();
+        let (walk1_gate_tx, walk1_gate_rx) = mpsc::channel();
+        let walk1_gate_rx = Mutex::new(walk1_gate_rx);
+        let walk_idx = Arc::new(AtomicUsize::new(0));
+        let walk_idx_hook = Arc::clone(&walk_idx);
+
+        let hooks = MentionWorkerHooks {
+            enumerate_deep: Arc::new(move |_, _, sink| {
+                if walk_idx_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = walk1_started_tx.send(());
+                    let _ = walk1_gate_rx.lock().unwrap().recv();
+                    sink("stale_partial.rs".to_string())
+                } else {
+                    true
+                }
+            }),
+            enumerate_shallow: Arc::new(|_, _, _| Some(Vec::new())),
+            git_dirty: Arc::new(|_| HashSet::new()),
+            now: Arc::new(Instant::now),
+        };
+
+        let mut engine = MentionSearchEngine::with_hooks(hooks);
+        let gen1 = engine.begin_popup_walk(root.clone(), String::new());
+        walk1_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        engine.submit_query(make_query(1, gen1, root.clone(), "@stale"));
+        assert!(engine.has_in_flight());
+
+        // Switching scope via `begin_popup_walk` without calling `invalidate_query` first
+        // cancels the stale query so cancelled walk 1 never emits partial results.
+        let _gen2 = engine.begin_popup_walk(root, "empty_a".to_string());
+        assert!(!engine.has_in_flight());
+        walk1_gate_tx.send(()).unwrap();
+        engine.join_queries_for_test();
+        assert!(engine.poll_updates().is_empty());
     }
 }

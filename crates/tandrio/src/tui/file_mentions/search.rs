@@ -6,7 +6,6 @@ use std::path::Path;
 use super::{fuzzy_match, fuzzy_match_score};
 
 /// Signals used to break ties among equal-scoring file mention matches.
-#[allow(dead_code)] // Consumed by Task 2/3 background ranking.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MentionRankSignals<'a> {
     pub dirty_files: &'a HashSet<String>,
@@ -14,12 +13,13 @@ pub(crate) struct MentionRankSignals<'a> {
 }
 
 /// Ranked file mention candidate owning its path and character highlight indices.
-#[allow(dead_code)] // Consumed by Task 2/3 background ranking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OwnedMentionHit {
     pub path: String,
+    #[cfg_attr(not(test), allow(dead_code))] // Inspected in ranking unit tests.
     pub score: i32,
     pub indices: Vec<usize>,
+    #[allow(dead_code)] // Retained on ranked hits for diagnostics/test fixtures.
     pub order: usize,
 }
 
@@ -75,7 +75,6 @@ fn signal_tier(path: &str, signals: &MentionRankSignals<'_>) -> u8 {
 
 /// Ranks matching file mentions with a bounded heap, breaking equal-score ties
 /// by dirty > recent > other, and optionally retaining a selected path within `limit`.
-#[allow(dead_code)] // Consumed by Task 2 background worker.
 pub(crate) fn rank_bounded_mentions(
     paths: impl IntoIterator<Item = String>,
     needle: &str,
@@ -161,7 +160,6 @@ pub(crate) fn rank_bounded_mentions(
 /// Non-recursively lists direct children of `dir_path` inside `workspace_root`,
 /// preserving valid dotfiles and directory names while filtering control characters,
 /// non-UTF-8 names, and symlinks escaping the workspace root.
-#[allow(dead_code)] // Consumed by Task 2 shallow fallback.
 pub(crate) fn list_shallow_dir_entries(
     workspace_root: &Path,
     dir_prefix: &str,
@@ -189,7 +187,10 @@ pub(crate) fn list_shallow_dir_entries(
         {
             continue;
         }
-        if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
             let Ok(target) = entry.path().canonicalize() else {
                 continue;
             };

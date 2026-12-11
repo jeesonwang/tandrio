@@ -9,7 +9,6 @@ use super::{DIR_CACHE_TTL, MAX_DIR_CACHE_ENTRIES, MAX_MENTION_CANDIDATES};
 const MAX_RANKED_QUERIES_PER_DIR: usize = 8;
 
 /// Cache key scoped to a workspace root and normalized directory prefix.
-#[allow(dead_code)] // Consumed by Task 2 background search worker.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DirCacheKey {
     pub workspace_root: PathBuf,
@@ -17,7 +16,6 @@ pub(crate) struct DirCacheKey {
 }
 
 /// Short-lived cached directory scan plus recent pre-ranked queries.
-#[allow(dead_code)] // Consumed by Task 2 background search worker.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CachedDirScan {
     pub deep_files: Option<Arc<Vec<String>>>,
@@ -33,14 +31,12 @@ struct CacheEntry {
 }
 
 /// In-memory directory scan cache with 2s TTL and 100-entry FIFO eviction.
-#[allow(dead_code)] // Consumed by Task 2 background search worker.
 #[derive(Debug, Default)]
 pub(crate) struct MentionDirCache {
     entries: HashMap<DirCacheKey, CacheEntry>,
     next_seq: u64,
 }
 
-#[allow(dead_code)] // Consumed by Task 2 background search worker.
 impl MentionDirCache {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -66,13 +62,18 @@ impl MentionDirCache {
             .map(|(_, hits)| hits.clone())
     }
 
-    pub(crate) fn insert_deep(&mut self, key: DirCacheKey, files: Vec<String>, now: Instant) {
+    pub(crate) fn insert_deep_arc(
+        &mut self,
+        key: DirCacheKey,
+        files: Arc<Vec<String>>,
+        now: Instant,
+    ) {
         self.prune_expired(now);
         let seq = self.alloc_seq();
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.inserted_at = now;
             entry.seq = seq;
-            entry.value.deep_files = Some(Arc::new(files));
+            entry.value.deep_files = Some(files);
             entry.value.ranked_queries.clear();
         } else {
             self.evict_oldest_if_full();
@@ -82,13 +83,18 @@ impl MentionDirCache {
                     inserted_at: now,
                     seq,
                     value: CachedDirScan {
-                        deep_files: Some(Arc::new(files)),
+                        deep_files: Some(files),
                         shallow_entries: None,
                         ranked_queries: VecDeque::new(),
                     },
                 },
             );
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // Test helper wrapping insert_deep_arc.
+    pub(crate) fn insert_deep(&mut self, key: DirCacheKey, files: Vec<String>, now: Instant) {
+        self.insert_deep_arc(key, Arc::new(files), now);
     }
 
     pub(crate) fn insert_shallow(&mut self, key: DirCacheKey, entries: Vec<String>, now: Instant) {
@@ -148,6 +154,7 @@ impl MentionDirCache {
         queries.push_back((needle, hits));
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // Asserted in cache eviction unit tests.
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
