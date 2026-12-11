@@ -260,6 +260,12 @@ impl TuiTerminal {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PermissionModeBindingEntry {
+    workspace: Option<protocol::WorkspaceIdentity>,
+    flags: (bool, bool, bool),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangesTurnScope {
     CurrentTurn,
@@ -352,6 +358,7 @@ pub struct TuiView {
     pub(crate) geometry: FrameGeometry,
     pub(crate) last_permission_click: Option<(Instant, usize)>,
     pub(crate) permission_press: Option<usize>,
+    pub(crate) suppressed_permission_repeats: HashSet<KeyCode>,
     pub(crate) toast: Option<Toast>,
     notifications: VecDeque<(String, ToastKind)>,
     pending_esc: Option<PendingEsc>,
@@ -387,6 +394,9 @@ pub struct TuiView {
     subagent_seen_resident: HashSet<String>,
     subagent_reloaded_needs_disk: HashSet<String>,
     pub(crate) root_session_id: String,
+    permission_root_session_id: String,
+    permission_session_bindings: HashMap<String, Option<protocol::WorkspaceIdentity>>,
+    permission_session_effective_modes: HashMap<String, PermissionModeBindingEntry>,
     pub(crate) subagent_view_stack: Vec<subagent_transcript::SubagentTranscriptView>,
     subagent_reader: Option<Arc<dyn tools::AgentControl>>,
     pub(crate) session_drafts: HashMap<String, VersionedDraft>,
@@ -398,6 +408,8 @@ pub struct TuiView {
     exit_warnings: Vec<String>,
     #[cfg(test)]
     draw_count: usize,
+    #[cfg(test)]
+    waiting_for_execution_calls: Vec<String>,
 }
 
 impl TuiView {
@@ -534,6 +546,7 @@ impl TuiView {
             geometry: FrameGeometry::new(width, height),
             last_permission_click: None,
             permission_press: None,
+            suppressed_permission_repeats: HashSet::new(),
             toast: None,
             notifications: VecDeque::new(),
             pending_esc: None,
@@ -562,6 +575,9 @@ impl TuiView {
             subagent_seen_resident: HashSet::new(),
             subagent_reloaded_needs_disk: HashSet::new(),
             root_session_id: String::new(),
+            permission_root_session_id: String::new(),
+            permission_session_bindings: HashMap::new(),
+            permission_session_effective_modes: HashMap::new(),
             prompt_history_directory: None,
             subagent_view_stack: Vec::new(),
             subagent_reader: None,
@@ -574,6 +590,8 @@ impl TuiView {
             exit_warnings: Vec::new(),
             #[cfg(test)]
             draw_count: 0,
+            #[cfg(test)]
+            waiting_for_execution_calls: Vec::new(),
         }
     }
 

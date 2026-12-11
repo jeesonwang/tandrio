@@ -4321,6 +4321,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
 
         // 1a. Empty drain returns Empty and drops permit
@@ -4549,6 +4551,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle2 = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -4708,6 +4712,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle3 = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -4849,6 +4855,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -4887,6 +4895,7 @@ mod tests {
             after_persist: None,
             after_empty_lease: Some(Arc::clone(&empty_lease_hit)),
             after_usage: None,
+            after_config_commit: None,
             resume: Arc::clone(&empty_lease_resume),
         }));
 
@@ -5192,6 +5201,9 @@ mod tests {
                 agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
                 request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
                 inherited_fork_surface: None,
+                workspace_trust_source: None,
+                pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(
+                ),
             };
             let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
             let (start_tx, start_rx) = oneshot::channel();
@@ -5387,6 +5399,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5659,6 +5673,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),
@@ -5805,6 +5821,8 @@ mod tests {
             agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
             request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
             inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
         };
         let handle = crate::session::spawn(
             agent::PromptProfile::default(),

@@ -1,11 +1,37 @@
 use super::*;
 
+fn repeat_key_id(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(ch) => KeyCode::Char(ch.to_ascii_lowercase()),
+        other => other,
+    }
+}
+
 impl TuiView {
     pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
-        if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release ||
-            (key.kind == KeyEventKind::Repeat && self.permission.is_some()))
-        {
-            return None;
+        if let Event::Key(key) = &event {
+            let norm = repeat_key_id(key.code);
+            match key.kind {
+                KeyEventKind::Release => {
+                    self.suppressed_permission_repeats.remove(&norm);
+                    return None;
+                }
+                KeyEventKind::Repeat => {
+                    if self.suppressed_permission_repeats.contains(&norm)
+                        || self
+                            .permission
+                            .as_ref()
+                            .is_some_and(|state| !state.guidance_active)
+                        || (self.permission.is_some()
+                            && matches!(norm, KeyCode::Esc | KeyCode::Enter))
+                    {
+                        return None;
+                    }
+                }
+                KeyEventKind::Press => {
+                    self.suppressed_permission_repeats.remove(&norm);
+                }
+            }
         }
         if let Event::Mouse(MouseEvent {
             kind: MouseEventKind::Moved,
@@ -144,6 +170,19 @@ impl TuiView {
                 let _ = self.terminal.resize(Rect::new(0, 0, w, h));
                 None
             }
+            Event::Paste(text)
+                if self
+                    .permission
+                    .as_ref()
+                    .is_some_and(|state| state.guidance_active) =>
+            {
+                self.cancel_esc_arm();
+                if let Some(state) = self.permission.as_mut() {
+                    let normalized = text.replace(['\r', '\n'], " ");
+                    state.guidance_editor.insert_str(&normalized);
+                }
+                None
+            }
             Event::Paste(_)
                 if self.permission.is_some()
                     || self.overlays.delete.is_some()
@@ -223,7 +262,20 @@ impl TuiView {
             }
             Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Key(key) => {
+                let perm_before = self.permission.is_some();
+                let guidance_before = self
+                    .permission
+                    .as_ref()
+                    .is_some_and(|state| state.guidance_active);
                 let out = self.dispatch_key(key);
+                let guidance_after = self
+                    .permission
+                    .as_ref()
+                    .is_some_and(|state| state.guidance_active);
+                if perm_before && (out.is_some() || guidance_before != guidance_after) {
+                    self.suppressed_permission_repeats
+                        .insert(repeat_key_id(key.code));
+                }
                 self.sync_active_draft_version();
                 self.sync_mention_list();
                 self.sync_queue_card_slot();

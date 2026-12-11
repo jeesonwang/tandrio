@@ -310,6 +310,7 @@ pub struct ChildSessionFactory {
     aux_llm_client: Option<Arc<dyn crate::aux_model::AuxLlmClient>>,
     host_interaction_mode: agent::InteractionMode,
     host_tool_scope: tools::ToolScope,
+    workspace_trust_source: Option<Arc<dyn crate::WorkspaceTrustSource>>,
 }
 
 impl ChildSessionFactory {
@@ -335,6 +336,7 @@ impl ChildSessionFactory {
             aux_llm_client: None,
             host_interaction_mode: agent::InteractionMode::Interactive,
             host_tool_scope: tools::ToolScope::All,
+            workspace_trust_source: None,
         }
     }
 
@@ -406,6 +408,14 @@ impl ChildSessionFactory {
 
     pub fn with_inherited(mut self, inherited: crate::SessionInheritance) -> Self {
         self.inherited = Some(inherited);
+        self
+    }
+
+    pub fn with_workspace_trust_source(
+        mut self,
+        source: Arc<dyn crate::WorkspaceTrustSource>,
+    ) -> Self {
+        self.workspace_trust_source = Some(source);
         self
     }
 
@@ -1143,6 +1153,7 @@ impl ChildSessionFactory {
                 aux_llm_client: self.aux_llm_client.clone(),
                 role_catalog: shared_role_catalog
                     .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(role_catalog.clone()))),
+                workspace_trust_source: self.workspace_trust_source.clone(),
             },
         );
         *handle

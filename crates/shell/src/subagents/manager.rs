@@ -58,8 +58,9 @@ use crate::session::rewind_state::RewindAdmission;
 use crate::session::turn::RootSampleText;
 use crate::session::COMPLETION_NOTICE_BYTES as MAX_NOTICE_BYTES;
 use crate::session::{
-    AgentEventCorrelation, AgentInboxDrainer, NextAgentTurn, SessionCommand, SessionEvent,
-    SessionEventReceiver, SessionHandle, SessionRef, TurnOutcome, SHUTDOWN_TURN_ERROR,
+    AgentEventCorrelation, AgentInboxDrainer, GuidanceHandoff, NextAgentTurn, SessionCommand,
+    SessionEvent, SessionEventReceiver, SessionHandle, SessionRef, TurnOutcome,
+    SHUTDOWN_TURN_ERROR,
 };
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -410,6 +411,7 @@ pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
             | SessionEvent::TurnEnded { .. }
+            | SessionEvent::EffectivePermissionModeChanged { .. }
     )
 }
 
@@ -590,6 +592,12 @@ impl AgentInboxDrainer for AgentInboxDrainerSlot {
     ) -> Option<NextAgentTurn> {
         self.bound().and_then(|drainer| {
             drainer.on_turn_finished_and_claim_next(finished_turn_id, outcome, allow_chain)
+        })
+    }
+
+    fn on_turn_denied_with_guidance(&self, finished_turn_id: &str) -> GuidanceHandoff {
+        self.bound().map_or(GuidanceHandoff::NotNeeded, |drainer| {
+            drainer.on_turn_denied_with_guidance(finished_turn_id)
         })
     }
 }
@@ -2464,6 +2472,62 @@ impl AgentInboxDrainer for NodeInboxDrainer {
 
         next
     }
+
+    fn on_turn_denied_with_guidance(&self, finished_turn_id: &str) -> GuidanceHandoff {
+        let Some(shared) = self.shared.upgrade() else {
+            return GuidanceHandoff::Blocked;
+        };
+        if shared.fence.is_closed() {
+            return GuidanceHandoff::Blocked;
+        }
+        let Some(session_id) = self.resolve_session_id() else {
+            return GuidanceHandoff::Blocked;
+        };
+        if session_id == shared.root_session_id {
+            return GuidanceHandoff::NotNeeded;
+        }
+        let (next, handoff_record) = {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if state.admission_mode() != AdmissionMode::Open
+                || shared.fence.is_closed()
+                || state
+                    .runtimes_by_session
+                    .get(&session_id)
+                    .is_some_and(|rt| rt.stopping)
+            {
+                (None, None)
+            } else {
+                let next = state.handoff_denied_turn_for_guidance(
+                    &session_id,
+                    finished_turn_id,
+                    self.runtime_gen,
+                );
+                let rec = if next.is_some() {
+                    state
+                        .nodes_by_session
+                        .get_mut(&session_id)
+                        .and_then(|node| {
+                            node.updated_at = utc_now();
+                            node_to_record(node, true).ok()
+                        })
+                } else {
+                    None
+                };
+                (next, rec)
+            }
+        };
+        match next {
+            Some(next) => {
+                shared.turn_settled.notify_waiters();
+                if let Some(rec) = handoff_record {
+                    let _ = shared.store.write_record(&rec);
+                }
+                emit_subagent_updated(&shared, &session_id);
+                GuidanceHandoff::Handoff(next)
+            }
+            None => GuidanceHandoff::Blocked,
+        }
+    }
 }
 
 impl AgentTreeManager {
@@ -3242,6 +3306,24 @@ impl AgentTreeManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .resident_subagent_count()
+    }
+
+    pub(crate) fn live_child_permission_refreshers(
+        &self,
+        exclude_session_id: &str,
+    ) -> Vec<crate::session::EffectivePermissionRefresher> {
+        self.shared
+            .live_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(sid, _)| sid.as_str() != exclude_session_id)
+            .filter_map(|(_, live)| {
+                live.handle
+                    .as_ref()
+                    .map(SessionHandle::effective_permission_refresher)
+            })
+            .collect()
     }
 
     pub fn reserved_slots(&self) -> usize {

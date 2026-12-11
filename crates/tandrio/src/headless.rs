@@ -870,6 +870,18 @@ mod tests {
             self.inner.set_permission_ask(ask);
         }
 
+        fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+            self.inner.set_permission_preview(name, preview);
+        }
+
+        fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+            self.inner.set_permission_card(card);
+        }
+
+        fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+            self.inner.set_permission_guidance(prompt_id, active);
+        }
+
         fn permission_resolved(&mut self, allowed: bool) {
             self.inner.permission_resolved(allowed);
         }
@@ -877,6 +889,18 @@ mod tests {
         fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
             self.inner
                 .set_permission_mode(bypass, accept_edits, auto_approve);
+        }
+
+        fn bind_permission_session(
+            &mut self,
+            session_id: &str,
+            workspace: Option<&protocol::WorkspaceIdentity>,
+        ) {
+            self.inner.bind_permission_session(session_id, workspace);
+        }
+
+        fn permission_view_session_id(&self) -> Option<String> {
+            self.inner.permission_view_session_id()
         }
 
         fn set_cancelling(&mut self) {

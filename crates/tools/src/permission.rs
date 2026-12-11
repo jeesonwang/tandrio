@@ -377,6 +377,7 @@ impl fmt::Debug for OnceApprovalBinding {
 pub enum OnceApprovalReason {
     Dangerous(crate::DangerousShellKind),
     Unverifiable(crate::ShellAnalysisIssue),
+    UntrustedWorkspace,
 }
 
 impl OnceApprovalReason {
@@ -384,6 +385,7 @@ impl OnceApprovalReason {
         match self {
             Self::Dangerous(kind) => kind.message(),
             Self::Unverifiable(issue) => issue.message(),
+            Self::UntrustedWorkspace => "workspace is not trusted; once-only confirmation required",
         }
     }
 }
@@ -445,6 +447,15 @@ pub enum OnceApprovalReply {
     Denied,
     Cancelled,
     Unavailable,
+}
+
+/// Richer permission prompt response supporting denial with follow-up user guidance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalReply<T> {
+    /// Standard permission or one-time confirmation judgment.
+    Decision(T),
+    /// Deny the requested call and enqueue user guidance for the next turn.
+    DenyWithGuidance(String),
 }
 
 /// Non-reusable attestation of a trusted host response to one bound request.
@@ -512,8 +523,26 @@ pub trait PermissionHandle: Send + Sync {
         self.request(name, &crate::preview::plain_text_preview(preview), grant)
             .await
     }
+    /// Request permission using a structured preview, preserving typed replies such as
+    /// denial with follow-up guidance.
+    async fn request_preview_reply(
+        &self,
+        name: &str,
+        preview: &PermissionPreview,
+        grant: Option<PermissionGrant>,
+    ) -> ApprovalReply<PermissionDecision> {
+        ApprovalReply::Decision(self.request_preview(name, preview, grant).await)
+    }
     async fn request_once(&self, _request: &OnceApprovalRequest) -> OnceApprovalReply {
         OnceApprovalReply::Unavailable
+    }
+    /// Request one-time approval for an untrusted or unverified operation, preserving typed
+    /// replies such as denial with follow-up guidance.
+    async fn request_once_reply(
+        &self,
+        request: &OnceApprovalRequest,
+    ) -> ApprovalReply<OnceApprovalReply> {
+        ApprovalReply::Decision(self.request_once(request).await)
     }
     /// One coherent observation of mode and transition generation, if supported.
     fn mode_snapshot(&self) -> Option<(AtomicModeState, u64)> {

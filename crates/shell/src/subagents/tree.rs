@@ -1896,6 +1896,97 @@ impl TreeState {
         None
     }
 
+    /// Atomically hands off a `PermissionDenied` child turn that received user guidance (`c`)
+    /// to a fresh `NextAgentTurn` on the same `ExecutionPool` slot, keeping the child `Running`
+    /// and preserving `initiator_session_id` / `origin_message_id` for terminal reporting when
+    /// the guided turn eventually finishes.
+    pub fn handoff_denied_turn_for_guidance(
+        &mut self,
+        session_id: &str,
+        finished_turn_id: &str,
+        expected_runtime_gen: u64,
+    ) -> Option<NextAgentTurn> {
+        if self.admission_mode != AdmissionMode::Open {
+            return None;
+        }
+        if self.pending_initial_turns.contains_key(session_id) {
+            return None;
+        }
+        let (runtime_gen, stopping, active_turn_id) = {
+            let rt = self.runtimes_by_session.get(session_id)?;
+            (rt.runtime_gen, rt.stopping, rt.active_turn_id.clone())
+        };
+        if stopping
+            || runtime_gen != expected_runtime_gen
+            || active_turn_id.as_deref() != Some(finished_turn_id)
+        {
+            return None;
+        }
+        {
+            let node = self.nodes_by_session.get(session_id)?;
+            if node.is_root() || node.status == AgentStatus::Shutdown {
+                return None;
+            }
+        }
+        let turn_key = (session_id.to_string(), finished_turn_id.to_string());
+        let (initiator_session_id, origin_message_id) = {
+            let admitted = self.admitted_turns.get(&turn_key)?;
+            if admitted.runtime_gen != runtime_gen
+                || admitted.claim_next_handled
+                || admitted.result_delivered
+            {
+                return None;
+            }
+            (
+                admitted.initiator_session_id.clone(),
+                admitted.origin_message_id.clone(),
+            )
+        };
+
+        let next_turn_id = uuid::Uuid::now_v7().to_string();
+        let new_permit = self
+            .execution_pool
+            .handoff_or_acquire(session_id, finished_turn_id, &next_turn_id)
+            .ok()?;
+
+        if let Some(admitted) = self.admitted_turns.get_mut(&turn_key) {
+            admitted.claim_next_handled = true;
+            admitted.turn_finished = true;
+            admitted.result_delivered = true;
+        }
+        if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
+            rt.active_turn_id = Some(next_turn_id.clone());
+        }
+        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            node.status = AgentStatus::Running;
+            node.last_turn_message = None;
+            node.last_turn_truncated = false;
+            node.last_turn_full_message = None;
+            node.last_turn_full_truncated = false;
+            node.last_turn_id = Some(finished_turn_id.to_string());
+            node.activity_name = None;
+            node.activity_summary = None;
+        }
+        self.touch_lru(session_id);
+        self.admitted_turns.insert(
+            (session_id.to_string(), next_turn_id.clone()),
+            AdmittedTurn {
+                runtime_gen,
+                initiator_session_id,
+                origin_message_id: origin_message_id.clone(),
+                turn_finished: false,
+                claim_next_handled: false,
+                result_delivered: false,
+                committed_assistant_message: None,
+            },
+        );
+        Some(NextAgentTurn {
+            turn_id: next_turn_id,
+            origin_message_id,
+            execution_permit: Some(Arc::new(new_permit)),
+        })
+    }
+
     pub fn rollback_unstarted_turn(
         &mut self,
         session_id: &str,

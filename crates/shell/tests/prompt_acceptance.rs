@@ -277,6 +277,7 @@ async fn queued_client_steer_is_not_sampled_before_receipt() {
         after_persist: Some(after_persist.clone()),
         after_empty_lease: None,
         after_usage: None,
+        after_config_commit: None,
         resume: resume.clone(),
     }));
     let mut events = handle.subscribe().unwrap();

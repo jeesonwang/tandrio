@@ -1053,12 +1053,31 @@ mod tests {
         fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
             self.inner.set_permission_ask(ask);
         }
+        fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+            self.inner.set_permission_preview(name, preview);
+        }
+        fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+            self.inner.set_permission_card(card);
+        }
+        fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+            self.inner.set_permission_guidance(prompt_id, active);
+        }
         fn permission_resolved(&mut self, allowed: bool) {
             self.inner.permission_resolved(allowed);
         }
         fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool, auto_approve: bool) {
             self.inner
                 .set_permission_mode(bypass, accept_edits, auto_approve);
+        }
+        fn bind_permission_session(
+            &mut self,
+            session_id: &str,
+            workspace: Option<&protocol::WorkspaceIdentity>,
+        ) {
+            self.inner.bind_permission_session(session_id, workspace);
+        }
+        fn permission_view_session_id(&self) -> Option<String> {
+            self.inner.permission_view_session_id()
         }
         fn set_cancelling(&mut self) {
             self.inner.set_cancelling();
@@ -2123,9 +2142,13 @@ id = "gpt-5"
             let assert_status = |status: &StatusSnapshot, expected| {
                 let mut output = ModelProbe::null();
                 let (permission, _) = InteractivePermission::pair();
-                overlay_build::handle_status_command(
+                overlay_build::handle_status_command_with_flags(
                     &handle,
-                    &permission,
+                    (
+                        permission.bypass(),
+                        permission.accept_edits(),
+                        permission.auto_approve(),
+                    ),
                     status,
                     FollowUpBehavior::Queue,
                     &mut output,
@@ -3332,6 +3355,15 @@ id = "gpt-5-mini"
             fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
                 self.inner.set_permission_ask(ask);
             }
+            fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+                self.inner.set_permission_preview(name, preview);
+            }
+            fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+                self.inner.set_permission_card(card);
+            }
+            fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+                self.inner.set_permission_guidance(prompt_id, active);
+            }
             fn permission_resolved(&mut self, allowed: bool) {
                 self.inner.permission_resolved(allowed);
             }
@@ -3347,6 +3379,16 @@ id = "gpt-5-mini"
                     .push((bypass, accept_edits, auto_approve));
                 self.inner
                     .set_permission_mode(bypass, accept_edits, auto_approve);
+            }
+            fn bind_permission_session(
+                &mut self,
+                session_id: &str,
+                workspace: Option<&protocol::WorkspaceIdentity>,
+            ) {
+                self.inner.bind_permission_session(session_id, workspace);
+            }
+            fn permission_view_session_id(&self) -> Option<String> {
+                self.inner.permission_view_session_id()
             }
             fn set_cancelling(&mut self) {
                 self.inner.set_cancelling();
@@ -3761,6 +3803,7 @@ models = [{ id = "a-model" }]
         queue: PromptQueueView::default(),
         active_ask: None,
         queued_asks: std::collections::VecDeque::new(),
+        guidance_editing_prompt: None,
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
@@ -3808,6 +3851,7 @@ models = [{ id = "a-model" }]
         show_timestamps: ShowTimestamps::On,
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
         route_memory,
+        effective_permission: Default::default(),
         in_flight_subagent_cancels: std::collections::HashSet::new(),
         in_flight_subagent_submits: std::collections::HashSet::new(),
         subagent_submit_tx,

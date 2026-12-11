@@ -16,6 +16,40 @@ pub enum PermissionMode {
     Auto,
     Bypass,
 }
+
+impl PermissionMode {
+    /// Returns `(bypass, accept_edits, auto_approve)` boolean flags.
+    pub const fn flags(self) -> (bool, bool, bool) {
+        match self {
+            Self::Default => (false, false, false),
+            Self::AcceptEdits => (false, true, false),
+            Self::Auto => (false, false, true),
+            Self::Bypass => (true, false, false),
+        }
+    }
+
+    /// Reconstructs a `PermissionMode` from `(bypass, accept_edits, auto_approve)` flags.
+    pub const fn from_flags(bypass: bool, accept_edits: bool, auto_approve: bool) -> Self {
+        if bypass {
+            Self::Bypass
+        } else if auto_approve {
+            Self::Auto
+        } else if accept_edits {
+            Self::AcceptEdits
+        } else {
+            Self::Default
+        }
+    }
+
+    /// Returns the effective mode when paired with workspace trust.
+    pub const fn effective_for_trust(self, trust: crate::host::WorkspaceTrust) -> Self {
+        if trust.is_trusted() {
+            self
+        } else {
+            Self::Default
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub enum SessionConfigChange {
     Route {

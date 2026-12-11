@@ -86,7 +86,13 @@ fn agent_message(id: &str, status: AgentTurnStatus, message: &str) -> Conversati
     })
 }
 
-fn child_ask(name: &str, agent_id: &str) -> (PermissionAsk, oneshot::Receiver<PermissionDecision>) {
+fn child_ask(
+    name: &str,
+    agent_id: &str,
+) -> (
+    PermissionAsk,
+    oneshot::Receiver<tools::ApprovalReply<PermissionDecision>>,
+) {
     let path = canonical_agent_path(agent_id);
     let (reply, rx) = oneshot::channel();
     let ask = PermissionAsk {
@@ -478,7 +484,7 @@ fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
     assert!(drop_agent_permission_asks(&mut rt, &mut v, "/root/aa11"));
     assert_eq!(
         first_rx.try_recv().expect("first decision"),
-        PermissionDecision::Cancelled
+        tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
     );
     assert!(second_rx.try_recv().is_err(), "queued ask was denied");
     assert_eq!(
@@ -506,7 +512,7 @@ fn subagent_view_drop_only_child_ask_clears_card() {
     assert!(drop_agent_permission_asks(&mut rt, &mut v, "/root/aa11"));
     assert_eq!(
         only_rx.try_recv().expect("only decision"),
-        PermissionDecision::Cancelled
+        tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
     );
     assert!(
         v.permission.is_none(),
@@ -530,11 +536,11 @@ fn subagent_view_unload_drops_child_asks_without_deny() {
     assert!(drop_agent_permission_asks(&mut rt, &mut v, "/root/aa11"));
     assert_eq!(
         active_rx.try_recv().expect("active cancel"),
-        PermissionDecision::Cancelled
+        tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
     );
     assert_eq!(
         queued_rx.try_recv().expect("queued cancel"),
-        PermissionDecision::Cancelled
+        tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
     );
     assert!(other_rx.try_recv().is_err(), "kept ask was denied");
     assert_eq!(rt.active_ask.as_ref().expect("kept").name, "grep");

@@ -432,8 +432,12 @@ async fn run_with_tracing(
                 Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
                 _ => skill_home.as_ref().map(|dir| dir.join(".tandrio")),
             };
+            let trust_source = Arc::new(config::UserWorkspaceTrustSource::new(
+                home.as_deref().map(config_path),
+            ));
             wiring
                 .with_permission_mode(permission_mode_from_cli(&cli))
+                .with_workspace_trust_source(trust_source)
                 .with_skill_roots(skill_user_dir, skill_home, config_dir)
         }
         Err(err) => {
