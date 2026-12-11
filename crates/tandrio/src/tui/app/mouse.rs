@@ -166,11 +166,12 @@ impl TuiView {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.rail_press {
-                    self.handle_rail_control_release(Position::new(mouse.column, mouse.row));
+                    let event =
+                        self.handle_rail_control_release(Position::new(mouse.column, mouse.row));
                     self.rail_press = false;
                     self.pointer_dragged = false;
                     self.header_toggle_arm = None;
-                    return None;
+                    return event;
                 }
                 if self.modal_pointer_capture {
                     self.modal_pointer_capture = false;
@@ -256,6 +257,24 @@ impl TuiView {
             self.close_modal();
             return None;
         }
+        if self.overlays.resume.is_some() {
+            if let Some([sessions_rect, headless_rect]) =
+                self.overlays.modal_chrome.resume_tab_rects
+            {
+                if sessions_rect.contains(pos) {
+                    self.overlays
+                        .switch_resume_page(crate::ui::ResumePage::Sessions);
+                    self.dirty = true;
+                    return None;
+                }
+                if headless_rect.contains(pos) {
+                    self.overlays
+                        .switch_resume_page(crate::ui::ResumePage::Headless);
+                    self.dirty = true;
+                    return None;
+                }
+            }
+        }
         if self
             .overlays
             .modal_chrome
@@ -284,6 +303,7 @@ impl TuiView {
                 let already_selected = self.overlays.modal_list.selected == idx;
                 self.overlays.modal_list.selected = idx;
                 self.overlays.modal_list.fresh = false;
+                self.overlays.sync_resume_selected_id();
                 if already_selected {
                     if let Some(group_id) = group_id {
                         toggle_fold(&mut self.overlays.modal_list, &group_id);
@@ -362,6 +382,17 @@ impl TuiView {
             return true;
         }
         self.overlays.modal_list.detail_scroll = 0;
+        if self.overlays.changes.is_some() {
+            let (visible_rows, total_rows) = self.changes_viewport_metrics();
+            changes_overlay::scroll_by(
+                self.overlays.changes.as_mut().unwrap(),
+                dir,
+                visible_rows,
+                total_rows,
+            );
+            self.dirty = true;
+            return true;
+        }
         if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
             || self.overlays.settings.is_some()

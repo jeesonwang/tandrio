@@ -107,6 +107,33 @@ pub fn latest_session_path(dir: &Path) -> io::Result<Option<PathBuf>> {
         .find(|path| crate::session_preview::first_user_preview(path).is_some()))
 }
 
+/// Returns the newest interactive or legacy root session path in `dir` that passes
+/// strict resume inspection for bare `--resume`, skipping `headless` and `NoValidUserTurn` logs.
+///
+/// Unreadable interactive/legacy candidates fail closed with an explicit `--resume <id>` error,
+/// while logs deleted concurrently during enumeration are ignored.
+pub fn latest_interactive_session_path(dir: &Path) -> crate::ChatResult<Option<PathBuf>> {
+    for path in list_session_paths(dir)? {
+        match crate::inspect_resume_candidate(&path, true) {
+            None | Some(crate::ResumeEligibility::NoValidUserTurn) => continue,
+            Some(crate::ResumeEligibility::Resumable(_)) => return Ok(Some(path)),
+            Some(crate::ResumeEligibility::Unreadable(crate::ChatError::Io(err)))
+                if err.kind() == io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Some(crate::ResumeEligibility::Unreadable(err)) => {
+                let id =
+                    crate::session_file_id(&path).unwrap_or_else(|| path.display().to_string());
+                return Err(crate::ChatError::PersistenceFailed(format!(
+                    "latest interactive session `{id}` is unreadable ({err}); pass `--resume <id>` to select a specific session"
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Human relative time for session picker rows.
 pub fn format_time_ago(modified: SystemTime, now: SystemTime) -> String {
     let Ok(elapsed) = now.duration_since(modified) else {
@@ -129,30 +156,89 @@ pub fn format_time_ago(modified: SystemTime, now: SystemTime) -> String {
     }
 }
 
-/// Newest first. Same ranking as `latest_session_path`: mtime (ms), then filename.
-pub fn list_session_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut ranked = scan_session_entries(dir)?
-        .into_iter()
-        .map(rank_session)
-        .collect::<Vec<_>>();
+/// Newest first, with cooperative cancellation between directory entries.
+/// Same ranking as [`latest_session_path`]: mtime (ms), then filename.
+pub fn list_session_paths_cancellable(
+    dir: &Path,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> io::Result<crate::persist::ScanOutcome<Vec<PathBuf>>> {
+    if should_cancel() {
+        return Ok(crate::persist::ScanOutcome::Cancelled);
+    }
+    let entries = match scan_session_entries_cancellable(dir, should_cancel)? {
+        crate::persist::ScanOutcome::Completed(entries) => entries,
+        crate::persist::ScanOutcome::Cancelled => {
+            return Ok(crate::persist::ScanOutcome::Cancelled);
+        }
+    };
+    if should_cancel() {
+        return Ok(crate::persist::ScanOutcome::Cancelled);
+    }
+    let mut ranked = entries.into_iter().map(rank_session).collect::<Vec<_>>();
     ranked.sort();
     ranked.reverse();
-    Ok(ranked.into_iter().map(|(_, _, path)| path).collect())
+    if should_cancel() {
+        return Ok(crate::persist::ScanOutcome::Cancelled);
+    }
+    Ok(crate::persist::ScanOutcome::Completed(
+        ranked.into_iter().map(|(_, _, path)| path).collect(),
+    ))
 }
 
-fn scan_session_entries(dir: &Path) -> io::Result<Vec<(PathBuf, SystemTime)>> {
+/// Newest first. Same ranking as `latest_session_path`: mtime (ms), then filename.
+pub fn list_session_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    match list_session_paths_cancellable(dir, &mut || false)? {
+        crate::persist::ScanOutcome::Completed(paths) => Ok(paths),
+        crate::persist::ScanOutcome::Cancelled => {
+            unreachable!("non-cancellable directory scan cannot cancel")
+        }
+    }
+}
+
+fn scan_session_entries_cancellable(
+    dir: &Path,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> io::Result<crate::persist::ScanOutcome<Vec<(PathBuf, SystemTime)>>> {
+    if should_cancel() {
+        return Ok(crate::persist::ScanOutcome::Cancelled);
+    }
     let read_dir = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(rd) => {
+            if should_cancel() {
+                return Ok(crate::persist::ScanOutcome::Cancelled);
+            }
+            rd
+        }
+        Err(_) if should_cancel() => return Ok(crate::persist::ScanOutcome::Cancelled),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(crate::persist::ScanOutcome::Completed(Vec::new()));
+        }
         Err(e) => return Err(e),
     };
     let mut entries = Vec::new();
     for ent in read_dir {
-        if let Some(entry) = read_session_entry(ent?)? {
-            entries.push(entry);
+        if should_cancel() {
+            return Ok(crate::persist::ScanOutcome::Cancelled);
+        }
+        let ent = match ent {
+            Ok(ent) => ent,
+            Err(_) if should_cancel() => return Ok(crate::persist::ScanOutcome::Cancelled),
+            Err(e) => return Err(e),
+        };
+        if should_cancel() {
+            return Ok(crate::persist::ScanOutcome::Cancelled);
+        }
+        match read_session_entry(ent) {
+            Ok(Some(entry)) => entries.push(entry),
+            Ok(None) => {}
+            Err(_) if should_cancel() => return Ok(crate::persist::ScanOutcome::Cancelled),
+            Err(e) => return Err(e),
+        }
+        if should_cancel() {
+            return Ok(crate::persist::ScanOutcome::Cancelled);
         }
     }
-    Ok(entries)
+    Ok(crate::persist::ScanOutcome::Completed(entries))
 }
 
 fn read_session_entry(ent: std::fs::DirEntry) -> io::Result<Option<(PathBuf, SystemTime)>> {
@@ -206,6 +292,60 @@ fn select_latest(entries: impl IntoIterator<Item = (PathBuf, SystemTime)>) -> Op
 mod tests {
     use std::collections::VecDeque;
     use std::path::PathBuf;
+
+    #[test]
+    fn latest_interactive_session_path_excludes_headless_and_reports_unreadable_interactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let (_, inter) = super::create_session_file(dir.path()).unwrap();
+        let (_, head) = super::create_session_file(dir.path()).unwrap();
+        let inter_lines = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&protocol::ConversationItem::system("sys")).unwrap(),
+            serde_json::to_string(&protocol::ConversationItem::SessionMeta(
+                protocol::SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: Some(protocol::SessionCreationSource::Interactive),
+                }
+            ))
+            .unwrap(),
+            serde_json::to_string(&protocol::ConversationItem::user("interactive")).unwrap(),
+        );
+        let head_lines = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&protocol::ConversationItem::system("sys")).unwrap(),
+            serde_json::to_string(&protocol::ConversationItem::SessionMeta(
+                protocol::SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: Some(protocol::SessionCreationSource::Headless),
+                }
+            ))
+            .unwrap(),
+            serde_json::to_string(&protocol::ConversationItem::user("headless")).unwrap(),
+        );
+        std::fs::write(&inter, inter_lines).unwrap();
+        std::fs::write(&head, head_lines).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&inter)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&head)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(10))
+            .unwrap();
+
+        assert_eq!(
+            super::latest_interactive_session_path(dir.path()).unwrap(),
+            Some(inter)
+        );
+    }
     use std::time::{Duration, UNIX_EPOCH};
 
     use uuid::Uuid;
@@ -388,5 +528,35 @@ mod tests {
             latest_session_path(dir.path()).unwrap().as_ref(),
             Some(&used)
         );
+    }
+
+    #[test]
+    fn list_session_paths_cancellable_stops_between_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, first) = super::create_session_file(dir.path()).unwrap();
+        let (_, second) = super::create_session_file(dir.path()).unwrap();
+        std::fs::write(&first, "{\"schema_version\":2}\n").unwrap();
+        std::fs::write(&second, "{\"schema_version\":2}\n").unwrap();
+
+        let checks = std::cell::Cell::new(0usize);
+        let outcome = super::list_session_paths_cancellable(dir.path(), &mut || {
+            let n = checks.get() + 1;
+            checks.set(n);
+            n >= 4
+        })
+        .expect("cancelled scan must not error");
+        assert_eq!(outcome, crate::ScanOutcome::Cancelled);
+
+        // NotFound stays Completed(empty), while a non-directory error after cancellation yields Cancelled.
+        let missing = dir.path().join("missing_sessions_dir");
+        assert_eq!(
+            super::list_session_paths_cancellable(&missing, &mut || false).unwrap(),
+            crate::ScanOutcome::Completed(Vec::new())
+        );
+        assert_eq!(
+            super::list_session_paths_cancellable(&first, &mut || true).unwrap(),
+            crate::ScanOutcome::Cancelled
+        );
+        assert!(super::list_session_paths_cancellable(&first, &mut || false).is_err());
     }
 }

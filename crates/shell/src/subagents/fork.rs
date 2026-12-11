@@ -1468,6 +1468,7 @@ mod tests {
             ConversationItem::SessionMeta(SessionMetaItem {
                 title: Some("parent-title".to_string()),
                 manual: false,
+                creation_source: None,
             }),
             ConversationItem::Route(RouteItem {
                 provider: "openai".to_string(),

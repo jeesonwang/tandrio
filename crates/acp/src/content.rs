@@ -135,6 +135,7 @@ impl ContentNormalizer {
         };
         let client_submission = ClientSubmission::new(prepared, meta)
             .with_content_reservation(guard)
+            .with_legacy_file_mentions()
             .with_user_authored_text(user_authored_text.clone());
         Ok(PreparedPrompt {
             text,

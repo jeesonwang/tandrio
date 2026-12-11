@@ -1804,6 +1804,28 @@ impl TuiView {
         if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
             return None;
         }
+        if let Some(cmd) = crate::input::parse_tui_changes_command(&submission.command_text) {
+            if !submission.image_spans.is_empty() {
+                self.toast(
+                    "This command does not accept images",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+                return None;
+            }
+            match cmd {
+                crate::input::TuiChangesCommand::Open => {
+                    let _ = self.input.take_submission();
+                    self.note_composer_replaced();
+                    self.sync_active_draft_version();
+                    return Some(InputEvent::OpenChanges);
+                }
+                crate::input::TuiChangesCommand::InvalidUsage => {
+                    self.toast("Usage: /changes", Duration::from_secs(2), ToastKind::Info);
+                    return None;
+                }
+            }
+        }
         match crate::input::parse_input(&submission.command_text) {
             crate::input::ParsedInput::Empty if submission.image_spans.is_empty() => return None,
             crate::input::ParsedInput::Empty | crate::input::ParsedInput::Prompt(_) => {}

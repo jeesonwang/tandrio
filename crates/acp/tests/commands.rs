@@ -1053,35 +1053,29 @@ async fn queue_during_running_prompt_stays_inside_the_foreground_gate() {
     let first_release = Arc::new(Notify::new());
     let queue_started = Arc::new(Notify::new());
     let queue_release = Arc::new(Notify::new());
-    let first_started_factory = Arc::clone(&first_started);
-    let first_release_factory = Arc::clone(&first_release);
-    let queue_started_factory = Arc::clone(&queue_started);
-    let queue_release_factory = Arc::clone(&queue_release);
     let home = tempfile::tempdir().expect("home");
     let completed = |text: &str| SamplingEvent::Completed {
         request_id: String::new(),
         response: ConversationResponse::assistant(text, vec![]),
     };
+    let (sampler, probe) = sampler::scripted_handle(vec![
+        ScriptedResponse::Gated {
+            started: Arc::clone(&first_started),
+            release: Arc::clone(&first_release),
+            events: vec![completed("running-body")],
+        },
+        ScriptedResponse::Gated {
+            started: Arc::clone(&queue_started),
+            release: Arc::clone(&queue_release),
+            events: vec![completed("queued-body")],
+        },
+        ScriptedResponse::Events(vec![completed("after-body")]),
+    ]);
     let factory: Arc<dyn acp::SessionFactory> = Arc::new(
         acp::ShellSessionFactory::new(acp::SessionStorageLayout {
             root: home.path().to_path_buf(),
         })
-        .with_sampler_factory(move || {
-            sampler::scripted_handle(vec![
-                ScriptedResponse::Gated {
-                    started: Arc::clone(&first_started_factory),
-                    release: Arc::clone(&first_release_factory),
-                    events: vec![completed("running-body")],
-                },
-                ScriptedResponse::Gated {
-                    started: Arc::clone(&queue_started_factory),
-                    release: Arc::clone(&queue_release_factory),
-                    events: vec![completed("queued-body")],
-                },
-                ScriptedResponse::Events(vec![completed("after-body")]),
-            ])
-            .0
-        }),
+        .with_sampler_factory(move || sampler.clone()),
     );
     let mut rig = AcpTestRig::start_with_factory(
         ProtocolFlavor::V2,
@@ -1090,6 +1084,7 @@ async fn queue_during_running_prompt_stays_inside_the_foreground_gate() {
         home,
     )
     .await;
+    std::fs::write(rig.cwd().join("queued.txt"), "queued attachment body").unwrap();
     rig.set_client_capabilities(
         json!({"_meta":{"tandrio":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
     );
@@ -1114,13 +1109,18 @@ async fn queue_during_running_prompt_stays_inside_the_foreground_gate() {
     rig.begin_call_id(
         "queue-during",
         "_tandrio/queue",
-        json!({"sessionId": session, "text": "queued-turn"}),
+        json!({"sessionId": session, "text": "queued-turn @queued.txt"}),
     )
     .await;
     first_release.notify_waiters();
     tokio::time::timeout(Duration::from_secs(5), queue_started.notified())
         .await
         .expect("queued model turn did not reach the sampler");
+    let requests = probe.captured_requests();
+    assert!(requests[1].items.iter().any(|item| {
+        matches!(item, protocol::ConversationItem::User(user)
+            if user.content.contains("<attached_file path=\"queued.txt\">\nqueued attachment body\n</attached_file>"))
+    }));
     let during = rig
         .call("session/prompt", prompt(&session, "during-queue"))
         .await;

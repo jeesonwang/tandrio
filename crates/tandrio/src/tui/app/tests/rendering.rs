@@ -10,6 +10,8 @@ fn modal_toasts_stay_inside_the_popup_without_menu_hits() {
             snapshot: sample_snapshot(),
         },
         OverlayOpen::Resume {
+            generation: 1,
+            scanning: false,
             entries: vec![picker_entry("/tmp/missing.jsonl", "session", "detail")],
         },
         OverlayOpen::Skills { items: Vec::new() },

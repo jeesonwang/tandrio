@@ -27,7 +27,9 @@ use tools::{
 
 use super::compact::{format_unconfirmed, CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
-use super::mentions::{attach_for_turn, emit_attach_skip_notices, request_reads, AttachResult};
+use super::mentions::{
+    attach_for_turn, emit_attach_skip_notices, request_reads, AttachResult, MentionInput,
+};
 use super::stationarity::{
     effective_step_tool_name, is_true_noop_step, stationarity_nudge, step_signature,
     IdenticalToolCallRun,
@@ -693,6 +695,7 @@ async fn load_user_skill(
     );
     Ok(PreparedTurnInput {
         persisted_prompt_index: None,
+        mention_input: None,
         content: skill_user_content(&loaded, args),
         user_authored_text: None,
         images: Vec::new(),
@@ -1074,6 +1077,7 @@ pub(crate) struct TurnStart {
 
 pub(crate) struct PreparedTurnInput {
     pub(crate) persisted_prompt_index: Option<u64>,
+    pub(crate) mention_input: Option<MentionInput>,
     pub(crate) content: String,
     pub(crate) user_authored_text: Option<String>,
     pub(crate) images: Vec<ImageRef>,
@@ -1310,7 +1314,10 @@ async fn process_conversation_turn_inner(
 
     ctx.compact.begin_prompt();
     let attached = if !input.is_background_wake {
-        let attached = attach_for_turn(&ctx, &cancel, &input.content).await;
+        let attached = match &input.mention_input {
+            Some(mentions) => attach_for_turn(&ctx, &cancel, mentions).await,
+            None => AttachResult::default(),
+        };
         if input.persisted_prompt_index.is_none() {
             if let Err(error) = ctx
                 .chat
@@ -2758,9 +2765,13 @@ pub(crate) fn spawn_turn_supervisor(
             PrepareOutcome::Cancelled => return TurnOutcome::Cancelled,
             PrepareOutcome::Failed(message) => return TurnOutcome::Error { message },
         }
+        let mention_input = request.mention_input();
         let input = match request {
-            TurnRequest::Prompt { text, image_spans } => PreparedTurnInput {
+            TurnRequest::Prompt {
+                text, image_spans, ..
+            } => PreparedTurnInput {
                 persisted_prompt_index,
+                mention_input,
                 user_authored_text: (!image_spans.is_empty())
                     .then(|| protocol::text_without_image_spans(&text, &image_spans)),
                 content: text,
@@ -2773,10 +2784,12 @@ pub(crate) fn spawn_turn_supervisor(
                 args,
                 original_input,
                 image_spans,
+                ..
             } => {
                 if persisted_prompt_index.is_some() {
                     PreparedTurnInput {
                         persisted_prompt_index,
+                        mention_input,
                         content: String::new(),
                         user_authored_text: None,
                         images: super::commands::image_refs_in_span_order(&image_spans),
@@ -2795,6 +2808,7 @@ pub(crate) fn spawn_turn_supervisor(
                     .await
                     {
                         Ok(input) => PreparedTurnInput {
+                            mention_input,
                             user_authored_text: (!image_spans.is_empty()).then(|| {
                                 protocol::text_without_image_spans(&original_input, &image_spans)
                             }),
@@ -2808,6 +2822,7 @@ pub(crate) fn spawn_turn_supervisor(
             }
             TurnRequest::BackgroundWake => PreparedTurnInput {
                 persisted_prompt_index,
+                mention_input: None,
                 content: String::new(),
                 user_authored_text: None,
                 images: Vec::new(),
@@ -2840,6 +2855,7 @@ pub(crate) fn spawn_turn_supervisor(
                 .await;
                 PreparedTurnInput {
                     persisted_prompt_index: None,
+                    mention_input: None,
                     content: String::new(),
                     user_authored_text: None,
                     images: Vec::new(),

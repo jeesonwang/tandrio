@@ -1,8 +1,11 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+
+use protocol::file_mention::{parse_line_suffix, parse_quoted_path, MentionLines};
 
 const MAX_MENTION_FILES: usize = 5000;
 const GIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -38,7 +41,13 @@ pub(crate) struct MentionHit<'a> {
 }
 
 pub(crate) fn rank_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<MentionHit<'a>> {
-    let needle = mention_filter_needle(needle);
+    let needle = needle
+        .strip_prefix("@\"")
+        .and_then(parse_quoted_path)
+        .map_or_else(
+            || Cow::Borrowed(mention_filter_needle(needle)),
+            |(path, _)| path,
+        );
     if needle.is_empty() {
         return files
             .iter()
@@ -52,7 +61,7 @@ pub(crate) fn rank_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<M
         .iter()
         .enumerate()
         .filter_map(|(orig, path)| {
-            fuzzy_match(path, needle)
+            fuzzy_match(path, &needle)
                 .map(|(score, indices)| (score, orig, MentionHit { path, indices }))
         })
         .collect();
@@ -140,41 +149,26 @@ pub(crate) fn mention_chip_parts(token: &str) -> Vec<(&str, MentionChipPart)> {
 }
 
 fn strip_trailing_range(rest: &str) -> &str {
-    let Some((path, suffix)) = rest.rsplit_once(':') else {
-        return rest;
+    let range = if let Some(contents) = rest.strip_prefix('"') {
+        parse_quoted_path(contents).and_then(|(_, tail)| {
+            let tail = tail?;
+            Some((&rest[..rest.len() - tail.len()], tail.strip_prefix(':')?))
+        })
+    } else {
+        rest.rsplit_once(':')
     };
-    if path.is_empty() {
-        return rest;
-    }
-    if parse_range_suffix(suffix).is_some() {
-        path
-    } else {
-        rest
-    }
-}
-
-fn parse_range_suffix(suffix: &str) -> Option<(u32, Option<u32>)> {
-    if let Some((start, end)) = suffix.split_once('-') {
-        let start = parse_line_number(start)?;
-        let end = parse_line_number(end)?;
-        if start < 1 || end < start {
-            return None;
+    match range {
+        Some((path, suffix))
+            if !path.is_empty()
+                && matches!(
+                    parse_line_suffix(suffix),
+                    Some(MentionLines::Inclusive { .. })
+                ) =>
+        {
+            path
         }
-        Some((start, Some(end)))
-    } else {
-        let start = parse_line_number(suffix)?;
-        if start < 1 {
-            return None;
-        }
-        Some((start, None))
+        _ => rest,
     }
-}
-
-fn parse_line_number(s: &str) -> Option<u32> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
 }
 
 fn list_git_mention_files(cwd: &Path) -> Option<(Vec<String>, bool)> {
@@ -191,18 +185,21 @@ fn list_git_mention_files(cwd: &Path) -> Option<(Vec<String>, bool)> {
             ".",
         ],
     )?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let root = cwd.canonicalize().ok()?;
     let mut files = Vec::new();
     let mut truncated = false;
-    for line in stdout.split('\0') {
-        if line.is_empty() {
+    for bytes in output.stdout.split(|&byte| byte == 0) {
+        let Ok(name) = std::str::from_utf8(bytes) else {
             continue;
-        }
-        let posix = to_posix(line);
-        if !is_relative_under_cwd(&posix) {
+        };
+        let Some(posix) = relative_posix(Path::new(""), Path::new(name)) else {
             continue;
-        }
-        if cwd.join(line).is_dir() {
+        };
+        if !cwd
+            .join(name)
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(&root) && path.is_file())
+        {
             continue;
         }
         if files.len() >= MAX_MENTION_FILES {
@@ -212,21 +209,6 @@ fn list_git_mention_files(cwd: &Path) -> Option<(Vec<String>, bool)> {
         files.push(posix);
     }
     Some((files, truncated))
-}
-
-fn to_posix(path: &str) -> String {
-    path.replace('\\', "/")
-}
-
-fn is_relative_under_cwd(rel: &str) -> bool {
-    if rel.is_empty() {
-        return false;
-    }
-    let path = Path::new(rel);
-    if path.is_absolute() {
-        return false;
-    }
-    path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 fn run_git_timeout(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
@@ -261,7 +243,12 @@ fn walk_mention_files(cwd: &Path) -> (Vec<String>, bool) {
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let name = name.to_string_lossy();
+            let Some(name) = name
+                .to_str()
+                .filter(|name| !name.chars().any(char::is_control))
+            else {
+                continue;
+            };
             let is_dot = name.starts_with('.');
             let Ok(file_type) = entry.file_type() else {
                 continue;
@@ -270,7 +257,7 @@ fn walk_mention_files(cwd: &Path) -> (Vec<String>, bool) {
                 continue;
             }
             if file_type.is_dir() {
-                if is_dot || SKIP_DIR_NAMES.contains(&name.as_ref()) {
+                if is_dot || SKIP_DIR_NAMES.contains(&name) {
                     continue;
                 }
                 if files.len() >= MAX_MENTION_FILES {
@@ -299,9 +286,21 @@ fn walk_mention_files(cwd: &Path) -> (Vec<String>, bool) {
 }
 
 fn relative_posix(cwd: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(cwd).ok()?;
-    let posix = rel.to_string_lossy().replace('\\', "/");
-    is_relative_under_cwd(&posix).then_some(posix)
+    let mut posix = String::new();
+    for component in path.strip_prefix(cwd).ok()?.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        let name = name.to_str()?;
+        if name.chars().any(char::is_control) {
+            return None;
+        }
+        if !posix.is_empty() {
+            posix.push('/');
+        }
+        posix.push_str(name);
+    }
+    (!posix.is_empty()).then_some(posix)
 }
 
 #[cfg(test)]
@@ -396,6 +395,74 @@ mod tests {
         assert!(
             !files.iter().any(|f| f.contains('\\') || f.contains('"')),
             "git quotePath leaked into mention list: {files:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_and_walk_preserve_distinct_unix_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("a")).unwrap();
+        for path in [
+            r"a\b.rs",
+            "a/b.rs",
+            "设计 notes.rs",
+            "a\"quote.rs",
+            "notes:3",
+        ] {
+            fs::write(root.join(path), "file").unwrap();
+        }
+        for path in ["new\nline.rs", "tab\tname.rs"] {
+            fs::write(root.join(path), "file").unwrap();
+        }
+        let invalid = root.join(OsStr::from_bytes(b"invalid\xff.rs"));
+        #[cfg(not(target_os = "macos"))]
+        fs::write(&invalid, "file").unwrap();
+        symlink(outside.path(), root.join("escape.rs")).unwrap();
+        git_init(root);
+        git(root, &["add", "--", "a/b.rs", "escape.rs"]);
+
+        for (candidates, truncated) in [
+            list_git_mention_files(root).unwrap(),
+            walk_mention_files(root),
+        ] {
+            assert!(!truncated);
+            assert!(candidates.iter().any(|path| path == r"a\b.rs"));
+            assert!(candidates.iter().any(|path| path == "a/b.rs"));
+            assert!(!candidates
+                .iter()
+                .any(|path| path.contains('\u{fffd}') || path.contains('\n')));
+            assert!(!candidates
+                .iter()
+                .any(|path| path.contains('\t') || path == "escape.rs"));
+            for exact in ["设计 notes.rs", "a\"quote.rs", "notes:3"] {
+                assert!(
+                    candidates.iter().any(|path| path == exact),
+                    "{exact}: {candidates:?}"
+                );
+            }
+        }
+        assert_eq!(relative_posix(root, &invalid), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_candidates_join_native_components_with_slashes() {
+        let root = Path::new(r"C:\workspace");
+        let nested = root.join("docs").join("design notes.md");
+        assert_eq!(
+            relative_posix(root, &nested).as_deref(),
+            Some("docs/design notes.md")
+        );
+        assert_eq!(
+            relative_posix(root, &root.join("..").join("outside.md")),
+            None
         );
     }
 
@@ -541,6 +608,23 @@ mod tests {
             filter_mention_files(&files, "@src/a.rs:2-3"),
             vec!["src/a.rs"]
         );
+    }
+
+    #[test]
+    fn quoted_mention_search_uses_the_decoded_path() {
+        let files = vec![
+            "design notes.md".to_string(),
+            r#"docs/"plan" \ notes.md"#.to_string(),
+        ];
+        for query in [
+            r#"@"design notes.md""#,
+            r#"@"design notes.md":L3-L8"#,
+            r#"@"design notes"#,
+        ] {
+            assert_eq!(filter_mention_files(&files, query), ["design notes.md"]);
+        }
+        let query = protocol::file_mention::encode_quoted_mention(&files[1], ":3-8");
+        assert_eq!(filter_mention_files(&files, &query), [files[1].as_str()]);
     }
 
     #[test]

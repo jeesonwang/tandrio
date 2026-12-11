@@ -31,6 +31,7 @@ pub enum OverlayKind {
     Delete,
     Settings,
     Tasks,
+    Changes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,12 +50,55 @@ pub struct ModelPickerEntry {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResumePage {
+    #[default]
+    Sessions,
+    Headless,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResumeScanStatus {
+    Batch(Vec<SessionPickerEntry>),
+    Finished { unreadable: usize },
+    DirectoryError(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeScanUpdate {
+    pub generation: u64,
+    pub status: ResumeScanStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumePreviewRequest {
+    pub generation: u64,
+    pub session_id: String,
+    pub request_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResumeOverlayUpdate {
+    Scan(ResumeScanUpdate),
+    Preview {
+        request: ResumePreviewRequest,
+        result: Result<Vec<chat::TranscriptPreviewLine>, String>,
+    },
+    Reset {
+        generation: u64,
+        scanning: bool,
+        entries: Vec<SessionPickerEntry>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayOpen {
     Help {
         session_id: String,
     },
     Resume {
+        generation: u64,
+        scanning: bool,
         entries: Vec<SessionPickerEntry>,
     },
     Mcps {
@@ -104,6 +148,7 @@ pub enum OverlayOpen {
     Tasks {
         tasks: Vec<tools::TaskRecordSnapshot>,
     },
+    Changes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,9 +159,7 @@ pub enum OverlayRefresh {
     Skills {
         items: Vec<SkillsOverlayItem>,
     },
-    Resume {
-        entries: Vec<SessionPickerEntry>,
-    },
+    Resume(ResumeOverlayUpdate),
     Settings {
         snapshot: SettingsSnapshot,
     },

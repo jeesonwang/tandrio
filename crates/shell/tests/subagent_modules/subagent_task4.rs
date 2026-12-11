@@ -1516,6 +1516,7 @@ async fn seed_compact_history(handle: &shell::SessionHandle) {
         .push_item(ConversationItem::SessionMeta(SessionMetaItem {
             title: Some("kept-title".into()),
             manual: true,
+            creation_source: None,
         }))
         .await
         .unwrap();

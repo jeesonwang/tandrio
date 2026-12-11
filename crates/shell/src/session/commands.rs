@@ -8,6 +8,7 @@ use protocol::{ConversationItem, ImageRef, ImageSpan, SkillInvocationDisplay, Th
 use sampler::EndpointUpdate;
 use tokio::sync::oneshot;
 
+use super::mentions::{skill_arguments, MentionInput};
 use super::ExtensionServerStatus;
 use crate::subagents::{ChildSessionConfig, ProviderOrigin, SubagentOrigins};
 
@@ -112,12 +113,14 @@ pub enum TurnRequest {
     Prompt {
         text: String,
         image_spans: Vec<ImageSpan>,
+        mention_source: MentionSource,
     },
     Skill {
         name: String,
         args: String,
         original_input: String,
         image_spans: Vec<ImageSpan>,
+        scan_mentions: bool,
     },
     BackgroundWake,
     AgentWake {
@@ -125,6 +128,88 @@ pub enum TurnRequest {
         origin_message_id: Option<String>,
         execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
     },
+}
+
+/// The user-authored text available for attachment scanning at dispatch.
+pub enum MentionSource {
+    Disabled,
+    Prompt,
+    LegacyClient { authored: Option<String> },
+    Skill { argument_start: usize },
+}
+
+impl TurnRequest {
+    pub(super) fn scans_prompt_mentions(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt {
+                mention_source: MentionSource::Prompt,
+                ..
+            }
+        )
+    }
+
+    fn mention_parts(&self) -> Option<(&str, usize, &[ImageSpan], bool)> {
+        let (text, args, spans, legacy) = match self {
+            Self::Prompt {
+                text,
+                image_spans,
+                mention_source: MentionSource::Prompt,
+            } => (text, text.as_str(), image_spans.as_slice(), false),
+            Self::Prompt {
+                mention_source:
+                    MentionSource::LegacyClient {
+                        authored: Some(authored),
+                    },
+                ..
+            } => (authored, authored.as_str(), &[][..], true),
+            Self::Prompt {
+                text,
+                image_spans,
+                mention_source: MentionSource::LegacyClient { authored: None },
+            } => (text, text.as_str(), image_spans.as_slice(), true),
+            Self::Prompt {
+                text,
+                image_spans,
+                mention_source: MentionSource::Skill { argument_start },
+            } => (
+                text,
+                text.get(*argument_start..)?,
+                image_spans.as_slice(),
+                false,
+            ),
+            Self::Skill {
+                name,
+                original_input,
+                image_spans,
+                scan_mentions: true,
+                ..
+            } => (
+                original_input,
+                skill_arguments(name, original_input),
+                image_spans.as_slice(),
+                false,
+            ),
+            _ => return None,
+        };
+        args.contains('@')
+            .then_some((args, text.len() - args.len(), spans, legacy))
+    }
+
+    pub(super) fn mention_input(&self) -> Option<MentionInput> {
+        let (text, offset, spans, legacy) = self.mention_parts()?;
+        let mut input = MentionInput::from_fragment(text, offset, spans);
+        input.legacy = legacy;
+        Some(input)
+    }
+
+    pub(super) fn mention_input_bytes(&self) -> usize {
+        self.mention_parts().map_or(0, |(text, offset, spans, _)| {
+            text.len()
+                + spans.iter().filter(|span| span.end >= offset).count()
+                    * std::mem::size_of::<std::ops::Range<usize>>()
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +230,20 @@ pub enum FollowUpRoute {
     StrictSteer {
         expected_target: TurnKey,
     },
+    ClientSteer {
+        expected_target: TurnKey,
+    },
+}
+
+impl FollowUpRoute {
+    pub(super) fn strict_target(&self) -> Option<&TurnKey> {
+        match self {
+            Self::StrictSteer { expected_target } | Self::ClientSteer { expected_target } => {
+                Some(expected_target)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +252,8 @@ pub struct SteerPayload {
     pub text: String,
     pub image_spans: Vec<ImageSpan>,
     pub skill: Option<HostSubagentSkillMeta>,
+    pub(crate) scan_prompt_mentions: bool,
+    pub(crate) mention_input: Option<MentionInput>,
 }
 
 pub struct SteerLease {

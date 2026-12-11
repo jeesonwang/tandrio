@@ -70,6 +70,31 @@ fn ctrl_r_prompt_history_recalls_the_authored_text_of_a_replayed_prompt() {
 }
 
 #[test]
+fn ctrl_r_recalls_an_exact_file_mention_as_an_atomic_chip() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    let token = r#"@"docs/design notes.md":L3-L8"#;
+    v.echo_user(&format!("Read {token}"));
+    v.set_input("working draft");
+    v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    v.handle_crossterm(key_enter());
+    let start = "Read ".len();
+    assert_eq!(
+        v.input.file_ref_ranges(),
+        vec![(start, start + token.len())]
+    );
+    v.handle_crossterm(key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "");
+    v.handle_crossterm(key_mod(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), format!("Read {token}"));
+    assert_eq!(
+        v.input.file_ref_ranges(),
+        vec![(start, start + token.len())]
+    );
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "");
+}
+
+#[test]
 fn ctrl_r_prompt_history_replay_skips_unavailable_acp_but_keeps_modern_authored_text() {
     let mut v = TuiView::headless_for_test(90, 25);
     let client = protocol::ClientMessageMeta {
@@ -200,6 +225,113 @@ async fn ctrl_r_prompt_history_reads_saved_sessions_after_restart() {
 }
 
 #[test]
+fn up_arrow_recall_keeps_the_boundary_of_a_removed_image() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.set_input("@");
+    v.input
+        .insert_image(protocol::ImageRef::path("/tmp/example.png"));
+    v.handle_crossterm(Event::Paste(r#""docs/design notes.md""#.into()));
+    let original = r#"@[Image #1]"docs/design notes.md""#;
+    let spans = v.input.image_spans().to_vec();
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::ComposerSubmit(submission))
+            if submission.text == original && submission.image_spans == spans
+    ));
+
+    v.handle_crossterm(key_code(KeyCode::Up));
+    let replay = "@\n\"docs/design notes.md\"";
+    assert_eq!(v.input.buffer(), replay);
+    assert!(v.input.file_ref_ranges().is_empty());
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(replay.into()))
+    );
+}
+
+#[tokio::test]
+async fn ctrl_r_recall_keeps_the_persisted_boundary_of_a_removed_image() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, prior_session) = chat::create_session_file(directory.path()).unwrap();
+    let chat = chat::ChatStateHandle::load(prior_session, "system".into())
+        .await
+        .unwrap();
+    let content = r#"@[Image #1]"docs/design notes.md""#;
+    let span = protocol::ImageSpan {
+        id: "history-image".into(),
+        start: 1,
+        end: "@[Image #1]".len(),
+        placeholder: "[Image #1]".into(),
+        image: protocol::ImageRef::path("/tmp/example.png"),
+    };
+    let authored = protocol::text_without_image_spans(content, std::slice::from_ref(&span));
+    chat.push_item(ConversationItem::User(protocol::UserItem {
+        content: content.into(),
+        user_authored_text: Some(authored),
+        images: vec![span.image],
+        prompt_index: Some(0),
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: None,
+    }))
+    .await
+    .unwrap();
+
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.set_prompt_history_directory(Some(directory.path()));
+    v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while v.overlays.prompt_history.as_ref().unwrap().loading() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            v.tick(Instant::now());
+        }
+    })
+    .await
+    .expect("The saved session history should finish loading");
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    let replay = "@\n\"docs/design notes.md\"";
+    assert_eq!(v.input.buffer(), replay);
+    assert!(v.input.file_ref_ranges().is_empty());
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(replay.into()))
+    );
+}
+
+#[test]
+fn ctrl_y_delimits_raw_file_mentions_beside_an_image() {
+    let ctrl = |ch| key_mod(KeyCode::Char(ch), KeyModifiers::CONTROL);
+    let token = r#"@"docs/design notes.md""#;
+    for (image_first, move_left, expected) in [
+        (true, false, format!("[Image #1]{token} word")),
+        (false, true, format!("{token} word[Image #1]")),
+    ] {
+        let mut v = TuiView::headless_for_test(90, 25);
+        v.set_input("word");
+        v.handle_crossterm(ctrl('w'));
+        let image = protocol::ImageRef::path("/tmp/example.png");
+        if image_first {
+            v.input.insert_image(image.clone());
+        }
+        v.handle_crossterm(Event::Paste(token.into()));
+        if !image_first {
+            v.input.insert_image(image.clone());
+        }
+        if move_left {
+            v.handle_crossterm(key_code(KeyCode::Left));
+        }
+        assert!(v.input.file_ref_ranges().is_empty());
+        v.handle_crossterm(ctrl('y'));
+        assert_eq!(v.input.buffer(), expected);
+        let spans = v.input.image_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].image, image);
+        assert!(protocol::validate_image_spans(v.input.buffer(), spans).is_ok());
+    }
+}
+
+#[test]
 fn readline_editing_ctrl_y_inserts_the_last_nonempty_kill_at_the_cursor() {
     let mut v = TuiView::headless_for_test(90, 25);
     v.set_input("keep selected word");
@@ -230,8 +362,8 @@ fn readline_editing_ctrl_y_restores_image_attachments_and_file_reference_chips()
     v.set_input("keep\n");
     let image = protocol::ImageRef::path("/tmp/example.png");
     v.input.insert_image(image.clone());
-    v.input.insert_str(" @src:2-4");
-    v.input.complete_mention("src/main.rs");
+    v.input.insert_str(" @design:L3-L8");
+    v.input.complete_mention("docs/design notes.md");
     let ctrl = |ch| key_mod(KeyCode::Char(ch), KeyModifiers::CONTROL);
 
     v.handle_crossterm(ctrl('a'));
@@ -246,7 +378,7 @@ fn readline_editing_ctrl_y_restores_image_attachments_and_file_reference_chips()
     let buffer = v.input.buffer();
     assert_eq!(
         buffer,
-        "keep[Image #2] @src/main.rs:2-4 [Image #3] @src/main.rs:2-4 \n"
+        "keep[Image #2] @\"docs/design notes.md\":L3-L8 [Image #3] @\"docs/design notes.md\":L3-L8 \n"
     );
     let spans = v.input.image_spans();
     assert!(protocol::validate_image_spans(buffer, spans).is_ok());
@@ -258,10 +390,16 @@ fn readline_editing_ctrl_y_restores_image_attachments_and_file_reference_chips()
             .into_iter()
             .map(|(start, end)| &buffer[start..end])
             .collect::<Vec<_>>(),
-        vec!["@src/main.rs:2-4", "@src/main.rs:2-4"]
+        vec![
+            "@\"docs/design notes.md\":L3-L8",
+            "@\"docs/design notes.md\":L3-L8"
+        ]
     );
     v.handle_crossterm(ctrl('z'));
-    assert_eq!(v.input.buffer(), "keep[Image #2] @src/main.rs:2-4 \n");
+    assert_eq!(
+        v.input.buffer(),
+        "keep[Image #2] @\"docs/design notes.md\":L3-L8 \n"
+    );
     assert_eq!(v.input.image_spans().len(), 1);
     assert_eq!(v.input.file_ref_ranges().len(), 1);
 }
@@ -270,8 +408,8 @@ fn readline_editing_ctrl_y_restores_image_attachments_and_file_reference_chips()
 fn readline_editing_ctrl_y_submits_a_file_reference_between_words() {
     let mut v = TuiView::headless_for_test(90, 25);
     let ctrl = |ch| key_mod(KeyCode::Char(ch), KeyModifiers::CONTROL);
-    v.set_input("@src:2-4");
-    v.input.complete_mention("src/main.rs");
+    v.set_input("@design:L3-L8");
+    v.input.complete_mention("docs/design notes.md");
     v.handle_crossterm(key_code(KeyCode::Left));
     v.handle_crossterm(ctrl('w'));
     v.set_input("inspectsuffix");
@@ -281,7 +419,9 @@ fn readline_editing_ctrl_y_submits_a_file_reference_between_words() {
     v.handle_crossterm(ctrl('y'));
     assert_eq!(
         v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line("inspect @src/main.rs:2-4 suffix".into()))
+        Some(InputEvent::Line(
+            "inspect @\"docs/design notes.md\":L3-L8 suffix".into()
+        ))
     );
 }
 
@@ -602,7 +742,7 @@ fn mention_tab_inserts_at_rel_path() {
     let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
     type_chars(&mut v, "@src");
     v.handle_crossterm(key_code(KeyCode::Tab));
-    assert_eq!(v.input.buffer(), "@src/main.rs ");
+    assert_eq!(v.input.buffer(), "@\"src/main.rs\" ");
     assert!(!v.input.mention_open());
 }
 
@@ -611,7 +751,7 @@ fn mention_tab_accepts_fuzzy_subsequence() {
     let (_dir, mut v) = mention_temp_view(&[("src/Main.rs", "fn main() {}\n")]);
     type_chars(&mut v, "@mn");
     v.handle_crossterm(key_code(KeyCode::Tab));
-    assert_eq!(v.input.buffer(), "@src/Main.rs ");
+    assert_eq!(v.input.buffer(), "@\"src/Main.rs\" ");
     assert!(!v.input.mention_open());
 }
 
@@ -620,7 +760,7 @@ fn mention_right_inserts_at_rel_path() {
     let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
     type_chars(&mut v, "@src");
     assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
-    assert_eq!(v.input.buffer(), "@src/main.rs ");
+    assert_eq!(v.input.buffer(), "@\"src/main.rs\" ");
     assert!(!v.input.mention_open());
 }
 
@@ -631,7 +771,7 @@ fn mention_right_accepts_highlighted_row() {
     type_chars(&mut v, "@");
     v.handle_crossterm(key_code(KeyCode::Down));
     assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
-    assert_eq!(v.input.buffer(), "@src/b.rs ");
+    assert_eq!(v.input.buffer(), "@\"src/b.rs\" ");
     assert!(!v.input.mention_open());
 }
 
@@ -1052,7 +1192,7 @@ fn mention_enter_inserts_at_rel_path() {
     let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
     type_chars(&mut v, "@src");
     assert!(v.handle_crossterm(key_enter()).is_none());
-    assert_eq!(v.input.buffer(), "@src/main.rs ");
+    assert_eq!(v.input.buffer(), "@\"src/main.rs\" ");
 }
 
 #[test]
@@ -1173,7 +1313,7 @@ fn mention_in_card_click_accepts() {
         .map(|(_, rect)| *rect)
         .expect("second mention row");
     assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
-    assert_eq!(v.input.buffer(), "@src/b.rs ");
+    assert_eq!(v.input.buffer(), "@\"src/b.rs\" ");
     assert!(!v.input.mention_open());
 }
 
@@ -1365,6 +1505,32 @@ fn edit_enter_saves_in_place_and_restores_stash() {
     ));
     assert_eq!(v.input.buffer(), "old draft");
     assert!(v.editing_queue.is_none());
+}
+
+#[test]
+fn queue_edit_restores_an_exact_file_mention_next_to_an_image() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_input("old draft");
+    let token = r#"@"docs/design notes.md":L3-L8"#;
+    let placeholder = "[Image #1]";
+    let span = protocol::ImageSpan {
+        id: "queued-image".into(),
+        start: 0,
+        end: placeholder.len(),
+        placeholder: placeholder.into(),
+        image: protocol::ImageRef::path("/tmp/queued.png"),
+    };
+    let draft = format!("{placeholder}{token}");
+    open_row_for_edit(&mut v, queue_row_with_span(&draft, span.clone()));
+    v.handle_crossterm(key('e'));
+    assert_eq!(v.input.file_ref_ranges(), vec![(span.end, draft.len())]);
+    assert_eq!(v.input.image_spans(), std::slice::from_ref(&span));
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::QueueEdit { prompt_id, text, image_spans, then: QueueEditThen::None })
+            if prompt_id == "a" && text == draft && image_spans == [span]
+    ));
+    assert_eq!(v.input.buffer(), "old draft");
 }
 
 #[test]
@@ -2404,6 +2570,8 @@ fn search_focus_owns_letters_and_enter_only_selects_results() {
     }
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
     v.handle_crossterm(key('/'));

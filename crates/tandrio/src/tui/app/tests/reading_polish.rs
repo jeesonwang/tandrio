@@ -463,7 +463,10 @@ fn polish_multiline_draft_still_leaves_reply_above_file_menu() {
         .visible_body
         .contains(&selected));
     v.handle_crossterm(key_enter());
-    assert!(v.input_text().starts_with("a\nb\nc\nd\n@file"));
+    assert_eq!(
+        v.input_text(),
+        format!("a\nb\nc\nd\n@\"file{selected:02}.rs\" ")
+    );
 }
 
 #[test]

@@ -24,11 +24,13 @@ use super::commands::send_prompt;
 use super::overlay_build::{
     current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
     notify_user, refresh_mcps_overlay, session_operation_error, show_rewind_report,
-    sync_skills_cache_and_view, SkillReloadContext,
+    sync_changes_parent_name, sync_changes_parent_name_for_prompt_started,
+    sync_changes_parent_name_from_items, sync_skills_cache_and_view, SkillReloadContext,
 };
 use super::rail_tasks::RailTaskRefresh;
 use super::runtime::{
-    publish_model_footer, AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot,
+    publish_model_footer, AfterCancel, ResumeScanWorker, RouteMemory, SessionRuntime,
+    StatusSnapshot,
 };
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui,
@@ -409,6 +411,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     };
     let (subagent_submit_tx, subagent_submit_rx) = mpsc::unbounded_channel();
     let (subagent_cancel_tx, subagent_cancel_rx) = mpsc::unbounded_channel();
+    let (resume_scan_tx, resume_scan_rx) = mpsc::unbounded_channel();
+    let (resume_preview_tx, resume_preview_rx) = mpsc::unbounded_channel();
+    let resume_worker = ResumeScanWorker::new(resume_scan_tx);
     let mut rt = SessionRuntime {
         handle,
         permission,
@@ -474,9 +479,19 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         subagent_submit_rx,
         subagent_cancel_tx,
         subagent_cancel_rx,
+        resume_scan_generation: 0,
+        resume_overlay_active: false,
+        resume_scanned_paths: std::collections::BTreeMap::new(),
+        resume_scan_rx,
+        resume_preview_tx,
+        resume_preview_rx,
+        resume_worker,
+        #[cfg(test)]
+        resume_scan_hooks: None,
     };
-    if let Ok(items) = rt.handle.items().await {
-        rt.seed_completed_tasks(&items);
+    let initial_items = rt.handle.items().await.ok();
+    if let Some(items) = initial_items.as_deref() {
+        rt.seed_completed_tasks(items);
     }
     rt.sync_status_from_live();
     let mut rail_tasks = RailTaskRefresh::default();
@@ -529,6 +544,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     let mut changes_rx = rt.handle.subscribe_turn_diff();
     let mut changes_open = true;
     publish_bound_changes(view, &rt.handle, &mut changes_rx);
+    if let Some(items) = initial_items.as_deref() {
+        sync_changes_parent_name_from_items(items, view);
+    }
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
@@ -543,6 +561,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     }
 
     loop {
+        rt.sync_resume_overlay_open(view);
         settle_idle_permissions(&mut rt, view);
         rt.publish_presented_permission(view);
         if view.take_rail_task_refresh_request() {
@@ -606,8 +625,12 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             let _ = tx.send(());
                         }
                     }
-                    if matches!(event, SessionEvent::PromptStarted { .. }) {
+                    if let SessionEvent::PromptStarted { text, .. } = &event {
                         rt.images_omitted_noted = false;
+                        sync_changes_parent_name_for_prompt_started(&rt.handle, text, view).await;
+                    }
+                    if let SessionEvent::PromptSteered { text, .. } = &event {
+                        sync_changes_parent_name_for_prompt_started(&rt.handle, text, view).await;
                     }
                     if matches!(event, SessionEvent::ImagesOmitted) && !rt.images_omitted_noted {
                         rt.images_omitted_noted = true;
@@ -677,6 +700,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         };
                         tracing::info!(target: "tandrio::prompt_cache", kind = "prompt_finished",
                             session_id = rt.handle.session_id().as_str(), status);
+                        if !matches!(rt.after_cancel, AfterCancel::Exit(_)) {
+                            if let Ok(items) = rt.handle.items().await {
+                                sync_changes_parent_name_from_items(&items, view);
+                            }
+                        }
                         // The actor sends TurnEnded before the restore oneshot.
                         // An empty receiver must stay so this arm does not splice.
                         match take_turn_ended_restore(&mut rt.cancel_wait) {
@@ -954,7 +982,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         if report.message == "rewound" {
                             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
                             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
-                            view.replace_items(&rt.handle.items().await.unwrap_or_default());
+                            let items = rt.handle.items().await.unwrap_or_default();
+                            view.replace_items(&items);
+                            sync_changes_parent_name_from_items(&items, view);
                             refresh_route_chrome(&mut rt, view);
                             if let Some(prompt) = report.prompt_text.as_deref() {
                                 view.set_input(prompt);
@@ -1025,6 +1055,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         while rt.subagent_submit_rx.try_recv().is_ok() {}
                         while rt.subagent_cancel_rx.try_recv().is_ok() {}
                         rail_tasks.cancel();
+                        rt.cancel_resume_scan();
                         install_prepared_session(
                             &mut rt.handle,
                             &mut events,
@@ -1055,8 +1086,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                         rt.echoed.clear();
                         rt.reported_completed_tasks.clear();
-                        if let Ok(items) = rt.handle.items().await {
-                            rt.seed_completed_tasks(&items);
+                        let replaced_items = rt.handle.items().await.ok();
+                        if let Some(items) = replaced_items.as_deref() {
+                            rt.seed_completed_tasks(items);
                         }
                         rt.running_key = None;
                         rt.status.used_tokens = None;
@@ -1068,6 +1100,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         changes_rx = rt.handle.subscribe_turn_diff();
                         changes_open = true;
                         publish_bound_changes(view, &rt.handle, &mut changes_rx);
+                        if let Some(items) = replaced_items.as_deref() {
+                            sync_changes_parent_name_from_items(items, view);
+                        }
                         match post_replace {
                             PostReplaceAction::None => {}
                             PostReplaceAction::Forked {
@@ -1089,6 +1124,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                             protocol::SessionMetaItem {
                                                 title: Some(truncated),
                                                 manual: true,
+                                                creation_source: None,
                                             },
                                         ))
                                         .await
@@ -1097,6 +1133,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                             view,
                                             &format!("failed to name forked session: {err}"),
                                         );
+                                    } else {
+                                        sync_changes_parent_name(&rt.handle, view).await;
                                     }
                                 }
                                 let notice = if into_worktree {
@@ -1119,6 +1157,16 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
             },
+            scan_ev = rt.resume_scan_rx.recv() => {
+                if let Some(ev) = scan_ev {
+                    rt.handle_resume_scan_event(ev, view);
+                }
+            },
+            preview_ev = rt.resume_preview_rx.recv() => {
+                if let Some(ev) = preview_ev {
+                    rt.handle_resume_preview_event(ev, view);
+                }
+            },
             input = async {
                 match input_rx.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -1131,6 +1179,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
                 None => {
+                    rt.cancel_resume_scan();
                     input_rx = None;
                     if rt.rewind_rx.is_some() {
                         remember_exit_after_cancel(&mut rt.after_cancel, 0);
@@ -1153,13 +1202,16 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             }, if term_rx.is_some() => match term {
                 Some(ev) => {
                     publish_running_tasks(view, &rt.handle, &mut rail_tasks);
-                    if let Some(input) = ev.route(&rt, view) {
+                    let routed = ev.route(&rt, view);
+                    rt.sync_resume_overlay_open(view);
+                    if let Some(input) = routed {
                         if let Some(code) = rt.dispatch_input(input, view).await {
                             return finish_session_loop(view, rt.replace_phase, code);
                         }
                     }
                 }
                 None => {
+                    rt.cancel_resume_scan();
                     term_rx = None;
                     if rt.rewind_rx.is_some() {
                         remember_exit_after_cancel(&mut rt.after_cancel, 0);

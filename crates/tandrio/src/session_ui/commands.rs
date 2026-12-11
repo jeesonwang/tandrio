@@ -9,7 +9,10 @@ use crate::config::{
     write_top_level_string, write_top_level_u8, ConfigDocument, ConfigWriteError, CredentialPolicy,
     FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog, DEFAULT_MODEL,
 };
-use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
+use crate::input::{
+    parse_input, parse_tui_changes_command, split_continuation, ParsedInput, SlashCommand,
+    TuiChangesCommand, SKILL_GONE,
+};
 use crate::settings_menu::{
     cycle, startup_choices, startup_selection, SettingId, SettingsSnapshot,
 };
@@ -26,10 +29,10 @@ use super::overlay_build::{
     cached_skill, ephemeral_info, handle_copy_command, handle_effort_command, handle_model_command,
     handle_queue_command, handle_rename_command, handle_status_command_with_flags,
     is_removed_skill_slash, mcp_tools_map, model_notice, open_agents_overlay_or_text,
-    open_mcps_overlay, open_session_picker, open_skills_overlay, open_subagents_overlay_or_text,
-    open_tasks_overlay, rewind_picks_from_items, session_operation_error, show_help,
-    start_mcp_reconnect, start_resources_reload, start_skills_reload, sync_skills_cache_and_view,
-    try_invoke_skill, unknown_skill_parts,
+    open_changes_overlay_or_text, open_mcps_overlay, open_session_picker, open_skills_overlay,
+    open_subagents_overlay_or_text, open_tasks_overlay, rewind_picks_from_items,
+    session_operation_error, show_help, start_mcp_reconnect, start_resources_reload,
+    start_skills_reload, sync_skills_cache_and_view, try_invoke_skill, unknown_skill_parts,
 };
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
@@ -571,6 +574,16 @@ impl SessionRuntime {
             None => line,
         };
 
+        if let Some(cmd) = parse_tui_changes_command(&text) {
+            match cmd {
+                TuiChangesCommand::Open => open_changes_overlay_or_text(&self.handle, view),
+                TuiChangesCommand::InvalidUsage => {
+                    session_operation_error(view, "invalid usage for /changes; usage: /changes");
+                }
+            }
+            return None;
+        }
+
         match parse_input(&text) {
             ParsedInput::Empty => {}
             ParsedInput::Prompt(text) => {
@@ -626,7 +639,7 @@ impl SessionRuntime {
                 );
             }
             ParsedInput::Slash(SlashCommand::Resume) => {
-                open_session_picker(view, &self.handle.session_path()).await;
+                open_session_picker(self, view);
             }
             ParsedInput::Slash(SlashCommand::Fork { worktree, title }) => {
                 if self.reload_rx.is_some() {
@@ -662,6 +675,7 @@ impl SessionRuntime {
                         );
                     }
                     Some(wt) => {
+                        self.cancel_resume_scan();
                         start_fork_replace(
                             &self.handle,
                             wt,
@@ -672,6 +686,7 @@ impl SessionRuntime {
                         );
                     }
                     None if !in_git => {
+                        self.cancel_resume_scan();
                         start_fork_replace(
                             &self.handle,
                             false,
@@ -686,6 +701,7 @@ impl SessionRuntime {
                             title: title.clone(),
                         })) == OverlayAck::Unhosted
                         {
+                            self.cancel_resume_scan();
                             start_fork_replace(
                                 &self.handle,
                                 false,
@@ -772,6 +788,7 @@ impl SessionRuntime {
                     }
                     return None;
                 }
+                self.cancel_resume_scan();
                 request_session_replace(
                     SessionReplaceRequest {
                         operation: UiOperation::Clearing,
@@ -801,6 +818,7 @@ impl SessionRuntime {
                 }
             }
             ParsedInput::Slash(SlashCommand::Exit) => {
+                self.cancel_resume_scan();
                 if self.rewind_rx.is_some() {
                     remember_exit_after_cancel(&mut self.after_cancel, 0);
                 } else if cancellable_busy(&self.queue, &self.compact_rx) {
@@ -1076,6 +1094,10 @@ impl SessionRuntime {
             image_spans,
             command_text,
         } = submission;
+        if parse_tui_changes_command(&command_text).is_some() {
+            ephemeral_info(view, "This command does not accept images", ToastKind::Info);
+            return None;
+        }
         match parse_input(&command_text) {
             ParsedInput::Slash(SlashCommand::SkillInvoke { name, args }) => {
                 if self.reload_rx.is_some() {

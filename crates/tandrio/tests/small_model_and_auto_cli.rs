@@ -46,6 +46,7 @@ struct MockLlmServer {
     url: String,
     hits: AtomicUsize,
     replies: Mutex<VecDeque<MockReply>>,
+    requests: Mutex<Vec<Value>>,
 }
 
 impl MockLlmServer {
@@ -56,6 +57,7 @@ impl MockLlmServer {
             url: format!("http://127.0.0.1:{port}/v1"),
             hits: AtomicUsize::new(0),
             replies: Mutex::new(replies.into_iter().collect()),
+            requests: Mutex::new(Vec::new()),
         });
         let serve = Arc::clone(&server);
         tokio::spawn(async move {
@@ -122,6 +124,9 @@ async fn handle_mock_http(socket: TcpStream, server: Arc<MockLlmServer>) -> std:
     }
 
     server.hits.fetch_add(1, Ordering::SeqCst);
+    if let Ok(request) = serde_json::from_slice(&body) {
+        server.requests.lock().unwrap().push(request);
+    }
     let reply = server
         .replies
         .lock()
@@ -584,6 +589,67 @@ trusted_roots = [{work_root:?}]
         std::fs::read_to_string(&bash_marker).unwrap().trim(),
         "ok",
         "fallback main_mock classifier allow must let bash run"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_quoted_mention_exits_successfully() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let docs = work.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("design"), "WRONG_PREFIX_FILE").unwrap();
+    std::fs::write(
+        docs.join("design notes.md"),
+        "skip-1\nskip-2\npicked-3\npicked-4\npicked-5\npicked-6\npicked-7\npicked-8\nskip-9",
+    )
+    .unwrap();
+    let server = MockLlmServer::spawn([MockReply::Text("finished".into())]).await;
+    let config = home.path().join(".tandrio");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            r#"
+provider = "main"
+model = "main-model"
+
+[[providers]]
+id = "main"
+api = "chat_completions"
+base_url = "{}"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "main-model"
+"#,
+            server.url
+        ),
+    )
+    .unwrap();
+
+    let prompt = r#"@"docs/design notes.md":L3-L8"#;
+    let headless_output = Command::new(env!("CARGO_BIN_EXE_tandrio"))
+        .current_dir(work.path())
+        .env("HOME", home.path())
+        .args(["-p", prompt])
+        .output()
+        .unwrap();
+    assert_eq!(headless_output.status.code(), Some(0));
+    let requests = server.requests.lock().unwrap();
+    let headless_provider_text = requests[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .find(|content| content.contains(prompt))
+        .expect("authored prompt in provider request");
+    assert!(headless_provider_text.contains("picked-3"));
+    assert!(!headless_provider_text.contains("WRONG_PREFIX_FILE"));
+    assert!(headless_provider_text.contains("<attached_file path=\"docs/design notes.md\" lines=\"3-8\">\npicked-3\npicked-4\npicked-5\npicked-6\npicked-7\npicked-8\n</attached_file>"));
+    assert!(
+        !headless_provider_text.contains("skip-2") && !headless_provider_text.contains("skip-9")
     );
 }
 

@@ -754,6 +754,7 @@ fn legacy_function_call_requires_adjacent_reasoning_for_item_id_replay() {
         ConversationItem::SessionMeta(SessionMetaItem {
             title: Some("renamed".into()),
             manual: true,
+            creation_source: None,
         }),
     );
     let encode_call = |items| {

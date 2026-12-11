@@ -3411,3 +3411,384 @@ models = [{id = "m"}, {id = "gpt-5.6", prompt_cache_mode = "explicit"}]
     let cli = Cli::try_parse_from(["tandrio", "--model", "default/gpt-5.6"]).unwrap();
     assert!(load_config(&cli, &EnvSnapshot::default(), Some(&file)).is_err());
 }
+
+mod resume_source_and_eligibility_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, SystemTime};
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    fn write_v4_session(
+        path: &Path,
+        namespace: &str,
+        creation_source: Option<protocol::SessionCreationSource>,
+        prompt: &str,
+        manual_title: Option<&str>,
+    ) {
+        let header = format!(r#"{{"schema_version":{}}}"#, chat::JSONL_SCHEMA_VERSION);
+        let watermark = serde_json::json!({
+            "type": "identity_watermark",
+            "version": 1,
+            "namespace": namespace,
+            "history_epoch": 0,
+            "next_sequence": 1,
+        });
+        let sys = protocol::ConversationItem::system("sys");
+        let mut file = std::fs::File::create(path).unwrap();
+        writeln!(file, "{header}").unwrap();
+        writeln!(file, "{}", serde_json::to_string(&watermark).unwrap()).unwrap();
+        writeln!(file, "{}", serde_json::to_string(&sys).unwrap()).unwrap();
+        if let Some(source) = creation_source {
+            let meta = protocol::ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: None,
+                manual: false,
+                creation_source: Some(source),
+            });
+            writeln!(file, "{}", serde_json::to_string(&meta).unwrap()).unwrap();
+        }
+        let user = protocol::ConversationItem::user(prompt);
+        writeln!(file, "{}", serde_json::to_string(&user).unwrap()).unwrap();
+        if let Some(title) = manual_title {
+            let rename = protocol::ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some(title.into()),
+                manual: true,
+                creation_source: None,
+            });
+            writeln!(file, "{}", serde_json::to_string(&rename).unwrap()).unwrap();
+        }
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn resume_without_id_skips_headless_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = chat::sessions_dir(home.path(), cwd.path()).unwrap();
+        chat::ensure_private_session_dir(&dir).unwrap();
+
+        let (interactive_id, interactive_path) = chat::create_session_file(&dir).unwrap();
+        write_v4_session(
+            &interactive_path,
+            "0123456789abcdef0123456789abcdef",
+            Some(protocol::SessionCreationSource::Interactive),
+            "interactive session prompt",
+            None,
+        );
+
+        let (headless_id, headless_path) = chat::create_session_file(&dir).unwrap();
+        write_v4_session(
+            &headless_path,
+            "fedcba9876543210fedcba9876543210",
+            Some(protocol::SessionCreationSource::Headless),
+            "headless prompt",
+            None,
+        );
+
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_mtime(&interactive_path, base);
+        set_mtime(&headless_path, base + Duration::from_secs(20));
+
+        assert_eq!(
+            lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap(),
+            Some(interactive_path.clone()),
+            "bare --resume must skip tagged headless sessions"
+        );
+        assert_eq!(
+            lookup_resume_path(
+                Some(home.path()),
+                cwd.path(),
+                &Some(Some(headless_id.clone()))
+            )
+            .unwrap(),
+            Some(headless_path.clone()),
+            "explicit --resume <id> must still open a headless session"
+        );
+
+        // Corrupt a data record AFTER valid headless SessionMeta: bare --resume still skips to interactive.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&headless_path)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"tool_result","tool_call_id":"c1","content":"ok","acp_identity":123}}"#
+        )
+        .unwrap();
+        drop(f);
+        set_mtime(&headless_path, base + Duration::from_secs(30));
+
+        assert_eq!(
+            lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap(),
+            Some(interactive_path.clone()),
+            "bare --resume must skip a newer corrupted-tail headless log cleanly"
+        );
+
+        // Legacy session missing creation_source remains eligible for bare --resume.
+        let (_legacy_id, legacy_path) = chat::create_session_file(&dir).unwrap();
+        write_v4_session(
+            &legacy_path,
+            "11111111111111111111111111111111",
+            None,
+            "legacy prompt",
+            None,
+        );
+        set_mtime(&legacy_path, base + Duration::from_secs(40));
+
+        assert_eq!(
+            lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap(),
+            Some(legacy_path),
+            "legacy session without creation_source stays eligible for bare --resume"
+        );
+        assert!(!interactive_id.is_empty());
+    }
+
+    #[test]
+    fn long_first_prompt_is_resumable_from_both_entry_points() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = chat::sessions_dir(home.path(), cwd.path()).unwrap();
+        chat::ensure_private_session_dir(&dir).unwrap();
+
+        let (id, path) = chat::create_session_file(&dir).unwrap();
+        let long_prompt = "long-first-prompt-".repeat(4 * 1024);
+        assert!(long_prompt.len() > 64 * 1024);
+        write_v4_session(
+            &path,
+            "22222222222222222222222222222222",
+            Some(protocol::SessionCreationSource::Interactive),
+            &long_prompt,
+            None,
+        );
+
+        assert_eq!(
+            lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap(),
+            Some(path.clone()),
+            "bare --resume must accept >64 KiB first prompt"
+        );
+        assert_eq!(
+            lookup_resume_path(Some(home.path()), cwd.path(), &Some(Some(id))).unwrap(),
+            Some(path.clone())
+        );
+        match chat::inspect_resume_candidate(&path, true) {
+            Some(chat::ResumeEligibility::Resumable(meta)) => {
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive)
+                );
+                assert!(meta.title.starts_with("long-first-prompt-"));
+            }
+            other => panic!("expected Resumable for >64 KiB first prompt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_newest_candidate_is_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = chat::sessions_dir(home.path(), cwd.path()).unwrap();
+        chat::ensure_private_session_dir(&dir).unwrap();
+
+        let (_older_id, older_path) = chat::create_session_file(&dir).unwrap();
+        write_v4_session(
+            &older_path,
+            "33333333333333333333333333333333",
+            Some(protocol::SessionCreationSource::Interactive),
+            "older valid interactive",
+            None,
+        );
+
+        let (unreadable_id, unreadable_path) = chat::create_session_file(&dir).unwrap();
+        write_v4_session(
+            &unreadable_path,
+            "44444444444444444444444444444444",
+            Some(protocol::SessionCreationSource::Interactive),
+            "corrupted interactive",
+            None,
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&unreadable_path)
+            .unwrap()
+            .write_all(b"{\"type\":\"user\",\"content\":\"torn")
+            .unwrap();
+
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        set_mtime(&older_path, base);
+        set_mtime(&unreadable_path, base + Duration::from_secs(10));
+
+        let cli_error = lookup_resume_path(Some(home.path()), cwd.path(), &Some(None))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            cli_error.contains(&unreadable_id) && cli_error.contains("--resume <id>"),
+            "unexpected error for unreadable newest candidate: {cli_error}"
+        );
+    }
+
+    #[test]
+    fn resume_without_id_breaks_same_mtime_ties_by_reverse_filename() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = chat::sessions_dir(home.path(), cwd.path()).unwrap();
+        chat::ensure_private_session_dir(&dir).unwrap();
+
+        let path_a = dir.join("00000000-0000-7000-8000-000000000001.jsonl");
+        let path_b = dir.join("00000000-0000-7000-8000-000000000002.jsonl");
+        write_v4_session(
+            &path_a,
+            "55555555555555555555555555555555",
+            Some(protocol::SessionCreationSource::Interactive),
+            "tie a",
+            None,
+        );
+        write_v4_session(
+            &path_b,
+            "66666666666666666666666666666666",
+            Some(protocol::SessionCreationSource::Interactive),
+            "tie b",
+            None,
+        );
+        let same_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_200);
+        set_mtime(&path_a, same_time);
+        set_mtime(&path_b, same_time);
+
+        assert_eq!(
+            lookup_resume_path(Some(home.path()), cwd.path(), &Some(None)).unwrap(),
+            Some(path_b)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resume_creation_source_written_at_launch_and_preserved_on_resume() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home_path = std::fs::canonicalize(home_dir.path()).unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let work_path = std::fs::canonicalize(work_dir.path()).unwrap();
+        let storage_root = home_path.clone();
+
+        let scope = protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "mock",
+            "mock-model",
+        );
+        let (inter_sampler, _) = sampler::scripted_handle(vec![completed_text("inter-reply")]);
+        let inter_wiring = tandrio::interactive_session_wiring(
+            SessionWiring::new(scope.clone())
+                .with_storage(chat::SessionStorageLayout {
+                    root: storage_root.clone(),
+                })
+                .with_sampler_override(inter_sampler),
+        );
+        let inter = shell::AgentHost::new_session_with_max_turns(
+            work_path.clone(),
+            unused_sampler_config(),
+            std::sync::Arc::new(tools::AtomicPermission::deny_by_default()),
+            None,
+            None,
+            inter_wiring,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            prompt_and_wait(&inter, "p-inter", "interactive prompt").await,
+            TurnOutcome::Completed { .. }
+        ));
+        let inter_path = inter.session_path();
+        inter.shutdown().await.unwrap();
+        inter.shutdown_history().await.unwrap();
+        drop(inter);
+
+        let (head_sampler, _) = sampler::scripted_handle(vec![completed_text("head-reply")]);
+        let head_wiring = tandrio::headless_session_wiring(
+            SessionWiring::new(scope.clone())
+                .with_storage(chat::SessionStorageLayout {
+                    root: storage_root.clone(),
+                })
+                .with_sampler_override(head_sampler),
+        );
+        let head = shell::AgentHost::new_session_with_max_turns(
+            work_path.clone(),
+            unused_sampler_config(),
+            std::sync::Arc::new(tools::AtomicPermission::deny_by_default()),
+            None,
+            None,
+            head_wiring,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            prompt_and_wait(&head, "p-head", "headless prompt").await,
+            TurnOutcome::Completed { .. }
+        ));
+        let headless_path = head.session_path();
+        head.shutdown().await.unwrap();
+        head.shutdown_history().await.unwrap();
+        drop(head);
+
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+        set_mtime(&inter_path, base);
+        set_mtime(&headless_path, base + Duration::from_secs(10));
+
+        match chat::inspect_resume_log(&inter_path) {
+            chat::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Interactive)
+                );
+            }
+            other => panic!("expected interactive Resumable meta, got {other:?}"),
+        }
+        match chat::inspect_resume_log(&headless_path) {
+            chat::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(
+                    meta.creation_source,
+                    Some(protocol::SessionCreationSource::Headless)
+                );
+            }
+            other => panic!("expected headless Resumable meta, got {other:?}"),
+        }
+
+        // Bare --resume skips newer headless session and picks older interactive session.
+        assert_eq!(
+            lookup_resume_path(Some(&home_path), &work_path, &Some(None)).unwrap(),
+            Some(inter_path)
+        );
+
+        // Resuming the headless session interactively must NOT backfill or overwrite creation_source.
+        let (sampler, _probe) = sampler::scripted_handle(vec![]);
+        let interactive_wiring = tandrio::interactive_session_wiring(
+            SessionWiring::new(scope)
+                .with_storage(chat::SessionStorageLayout { root: storage_root })
+                .with_sampler_override(sampler),
+        );
+
+        let resumed = shell::AgentHost::new_session_with_max_turns(
+            work_path,
+            unused_sampler_config(),
+            std::sync::Arc::new(tools::AtomicPermission::deny_by_default()),
+            Some(headless_path.clone()),
+            None,
+            interactive_wiring,
+        )
+        .await
+        .unwrap();
+        let items = resumed.items().await.unwrap();
+        let sources: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                protocol::ConversationItem::SessionMeta(meta) => meta.creation_source,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sources, vec![protocol::SessionCreationSource::Headless]);
+        resumed.shutdown().await.unwrap();
+    }
+}

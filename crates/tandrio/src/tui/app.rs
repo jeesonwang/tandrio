@@ -80,13 +80,13 @@ use super::file_mentions::{
 use super::input_box::{image_paths_from_paste, input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
 use super::overlays::{
-    copy as copy_overlay, delete as delete_overlay, effort as effort_overlay, fork as fork_overlay,
-    help as help_overlay, mcps as mcps_overlay, model as model_overlay,
-    overlay_blocks_modified_char, permission as permission_overlay, queue as queue_overlay,
-    rename as rename_overlay, resume as resume_overlay, rewind as rewind_overlay,
-    settings as settings_overlay, skills as skills_overlay, status as status_overlay,
-    subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx, OverlayHost, OverlayLayout,
-    QueueState, RewindState,
+    changes as changes_overlay, copy as copy_overlay, delete as delete_overlay,
+    effort as effort_overlay, fork as fork_overlay, help as help_overlay, mcps as mcps_overlay,
+    model as model_overlay, overlay_blocks_modified_char, permission as permission_overlay,
+    queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
+    rewind as rewind_overlay, settings as settings_overlay, skills as skills_overlay,
+    status as status_overlay, subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx,
+    OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -266,6 +266,13 @@ struct PermissionModeBindingEntry {
     flags: (bool, bool, bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangesTurnScope {
+    CurrentTurn,
+    LastCompletedTurn,
+    None,
+}
+
 pub struct TuiView {
     terminal: TuiTerminal,
     entered: bool,
@@ -296,6 +303,8 @@ pub struct TuiView {
     subagents: Vec<tools::AgentSnapshot>,
     changes: tools::TurnDiffSnapshot,
     bound_changes_session: String,
+    pub(crate) bound_changes_parent_name: Option<String>,
+    active_parent_turn_id: Option<String>,
     changes_generation: u64,
     running: Vec<tools::RunningTaskSnapshot>,
     pub(crate) rail_task_snapshot: Option<crate::ui::RailTaskSnapshot>,
@@ -488,6 +497,8 @@ impl TuiView {
             subagents: Vec::new(),
             changes: empty_turn_diff(),
             bound_changes_session: String::new(),
+            bound_changes_parent_name: None,
+            active_parent_turn_id: None,
             changes_generation: 0,
             running: Vec::new(),
             rail_task_snapshot: None,
@@ -733,6 +744,7 @@ impl TuiView {
             || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()
+            || self.overlays.changes.is_some()
             || self.overlays.queue_painted()
         {
             return false;

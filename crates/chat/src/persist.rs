@@ -1,6 +1,6 @@
 mod history_stage;
 use std::fmt;
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +21,7 @@ pub(crate) const ROUTE_SCHEMA_VERSION: u32 = 3;
 pub(crate) const ROUTE_FREE_SCHEMA_VERSION: u32 = 2;
 /// Usage sidecar. Independent of the transcript header.
 pub(crate) const META_SCHEMA_VERSION: u32 = 2;
-pub(crate) const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
 const UNIX_FILE_MODE: u32 = 0o600;
 const UNIX_DIR_MODE: u32 = 0o700;
 
@@ -1426,250 +1426,698 @@ pub(crate) fn read_history_transcript(
     read_history_transcript_with_max(path, track_tail, JSONL_SCHEMA_VERSION)
 }
 
-pub(crate) fn read_history_transcript_with_max(
+/// Outcome of a cancellable directory or history scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanOutcome<T> {
+    Completed(T),
+    Cancelled,
+}
+
+/// One physical JSONL line read within a bounded byte limit.
+pub(crate) struct BoundedJsonlLine<'a> {
+    pub raw: &'a [u8],
+    pub content: &'a [u8],
+    pub has_newline: bool,
+}
+
+/// Outcome of reading one physical JSONL line up to `max_content_bytes`.
+pub(crate) enum BoundedLineRead<'a> {
+    Eof,
+    Line(BoundedJsonlLine<'a>),
+    Oversized {
+        content_len: usize,
+        has_newline: bool,
+    },
+}
+
+/// Consumes bytes through the next `\n` (or EOF) when skipping an oversized or tail fragment line.
+pub(crate) fn skip_rest_of_line<R: BufRead>(reader: &mut R) -> io::Result<()> {
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(i) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(i + 1);
+            return Ok(());
+        }
+        let n = buf.len();
+        reader.consume(n);
+    }
+}
+
+/// Reads the next physical line into `buf`, enforcing `max_content_bytes` on [`line_content`].
+pub(crate) fn read_bounded_jsonl_line_with_limit<'a, R: BufRead>(
+    reader: &mut R,
+    buf: &'a mut Vec<u8>,
+    max_content_bytes: usize,
+) -> io::Result<BoundedLineRead<'a>> {
+    match read_bounded_jsonl_line_with_limit_cancellable(
+        reader,
+        buf,
+        max_content_bytes,
+        &mut || false,
+    )? {
+        ScanOutcome::Completed(read) => Ok(read),
+        ScanOutcome::Cancelled => unreachable!("non-cancellable bounded read cannot cancel"),
+    }
+}
+
+/// Reads the next physical line into `buf` up to `max_content_bytes`, checking `should_cancel` around each read chunk.
+pub(crate) fn read_bounded_jsonl_line_with_limit_cancellable<'a, R: BufRead>(
+    reader: &mut R,
+    buf: &'a mut Vec<u8>,
+    max_content_bytes: usize,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> io::Result<ScanOutcome<BoundedLineRead<'a>>> {
+    buf.clear();
+    // Bound the allocation before looking for a delimiter. The extra two
+    // bytes allow a maximum-size record followed by CRLF.
+    let limit = max_content_bytes.saturating_add(2);
+    while buf.len() < limit {
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
+        }
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                if should_cancel() {
+                    return Ok(ScanOutcome::Cancelled);
+                }
+                continue;
+            }
+            Err(err) => {
+                if should_cancel() {
+                    return Ok(ScanOutcome::Cancelled);
+                }
+                return Err(err);
+            }
+        };
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        let remaining = limit - buf.len();
+        let slice = &chunk[..chunk.len().min(remaining)];
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            buf.extend_from_slice(&slice[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = slice.len();
+        buf.extend_from_slice(slice);
+        reader.consume(take);
+    }
+    if should_cancel() {
+        return Ok(ScanOutcome::Cancelled);
+    }
+    if buf.is_empty() {
+        return Ok(ScanOutcome::Completed(BoundedLineRead::Eof));
+    }
+    let has_newline = buf.ends_with(b"\n");
+    let content_len = line_content(buf).len();
+    if content_len > max_content_bytes {
+        return Ok(ScanOutcome::Completed(BoundedLineRead::Oversized {
+            content_len,
+            has_newline,
+        }));
+    }
+    let raw = buf.as_slice();
+    let content = line_content(raw);
+    Ok(ScanOutcome::Completed(BoundedLineRead::Line(
+        BoundedJsonlLine {
+            raw,
+            content,
+            has_newline,
+        },
+    )))
+}
+
+/// Reads the next physical line using [`MAX_JSONL_LINE_BYTES`], checking `should_cancel` across read chunks.
+pub(crate) fn read_bounded_jsonl_line_cancellable<'a, R: BufRead>(
+    reader: &mut R,
+    buf: &'a mut Vec<u8>,
+    line: u64,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> ChatResult<ScanOutcome<Option<BoundedJsonlLine<'a>>>> {
+    let outcome = match read_bounded_jsonl_line_with_limit_cancellable(
+        reader,
+        buf,
+        MAX_JSONL_LINE_BYTES,
+        should_cancel,
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if should_cancel() {
+                return Ok(ScanOutcome::Cancelled);
+            }
+            return Err(err.into());
+        }
+    };
+    if should_cancel() {
+        return Ok(ScanOutcome::Cancelled);
+    }
+    match outcome {
+        ScanOutcome::Cancelled => Ok(ScanOutcome::Cancelled),
+        ScanOutcome::Completed(BoundedLineRead::Eof) => Ok(ScanOutcome::Completed(None)),
+        ScanOutcome::Completed(BoundedLineRead::Line(record)) => {
+            Ok(ScanOutcome::Completed(Some(record)))
+        }
+        ScanOutcome::Completed(BoundedLineRead::Oversized { content_len, .. }) => {
+            tracing::warn!(
+                line,
+                bytes = content_len,
+                kind = "oversized",
+                "rejecting oversized JSONL line"
+            );
+            Err(ChatError::OversizedJsonlLine {
+                line,
+                bytes: content_len,
+                max: MAX_JSONL_LINE_BYTES,
+            })
+        }
+    }
+}
+
+/// One decoded record or physical line state emitted by [`visit_history_records`].
+pub(crate) enum DecodedHistoryRecord {
+    Blank {
+        has_newline: bool,
+    },
+    SchemaHeader {
+        version: u32,
+        has_newline: bool,
+    },
+    Watermark {
+        watermark: crate::IdentityWatermark,
+        has_newline: bool,
+    },
+    ToolBatch {
+        record: crate::ToolBatchRecord,
+        has_newline: bool,
+    },
+    Item {
+        item: Box<ConversationItem>,
+        tool_result_binding: Option<crate::ToolResultBinding>,
+        has_newline: bool,
+    },
+    MalformedLine {
+        has_newline: bool,
+        skipped_raw_line: Option<Vec<u8>>,
+        malformed_tail: Option<RawTailSpan>,
+    },
+}
+
+/// Consumer of decoded JSONL history records produced by [`visit_history_records`].
+pub(crate) trait HistoryRecordSink {
+    fn collect_repair_data(&self) -> bool {
+        false
+    }
+
+    fn track_malformed_tail(&self) -> bool {
+        false
+    }
+
+    fn record(&mut self, record: DecodedHistoryRecord) -> ChatResult<std::ops::ControlFlow<()>>;
+
+    fn finish(&mut self) -> ChatResult<()>;
+}
+
+#[derive(Default)]
+struct V4DecodeState {
+    has_watermark: bool,
+    has_items: bool,
+    last_item_is_assistant: bool,
+    last_assistant_has_batch: bool,
+    has_v4_items: bool,
+    has_identity_records: bool,
+}
+
+fn decode_v4_record(
+    trimmed: &str,
+    line: u64,
+    has_newline: bool,
+    state: &mut V4DecodeState,
+) -> ChatResult<DecodedHistoryRecord> {
+    let mut value: serde_json::Value = serde_json::from_str(trimmed).map_err(|error| {
+        ChatError::PersistenceFailed(format!(
+            "malformed JSON in v4 transcript at line {line}: {error}"
+        ))
+    })?;
+    let obj = value.as_object_mut().ok_or_else(|| {
+        ChatError::PersistenceFailed(format!(
+            "non-object JSON record in v4 transcript at line {line}"
+        ))
+    })?;
+    let kind = obj.get("type").and_then(|v| v.as_str());
+    match kind {
+        Some("identity_watermark") => {
+            if state.has_watermark || state.has_items {
+                return Err(ChatError::PersistenceFailed(format!(
+                    "misplaced or duplicate identity_watermark at line {line}"
+                )));
+            }
+            let parsed: WatermarkLineOwned = serde_json::from_value(value).map_err(|error| {
+                ChatError::PersistenceFailed(format!(
+                    "invalid identity_watermark at line {line}: {error}"
+                ))
+            })?;
+            debug_assert_eq!(parsed.ty, "identity_watermark");
+            let watermark = crate::IdentityWatermark {
+                version: parsed.version,
+                namespace: parsed.namespace,
+                history_epoch: parsed.history_epoch,
+                next_sequence: parsed.next_sequence,
+            };
+            crate::identity_batch::validate_watermark(&watermark)?;
+            state.has_watermark = true;
+            Ok(DecodedHistoryRecord::Watermark {
+                watermark,
+                has_newline,
+            })
+        }
+        Some("tool_batch_identity") => {
+            if !state.has_watermark {
+                return Err(ChatError::PersistenceFailed(format!(
+                    "tool_batch_identity without identity_watermark at line {line}"
+                )));
+            }
+            if !state.last_item_is_assistant || state.last_assistant_has_batch {
+                return Err(ChatError::PersistenceFailed(format!(
+                    "orphaned or duplicate tool_batch_identity at line {line}"
+                )));
+            }
+            let parsed: ToolBatchLineOwned = serde_json::from_value(value).map_err(|error| {
+                ChatError::PersistenceFailed(format!(
+                    "invalid tool_batch_identity at line {line}: {error}"
+                ))
+            })?;
+            debug_assert_eq!(parsed.ty, "tool_batch_identity");
+            let record = crate::ToolBatchRecord {
+                version: parsed.version,
+                batch_id: parsed.batch_id,
+                turn_id: parsed.turn_id,
+                executor_id: parsed.executor_id,
+                history_epoch: parsed.history_epoch,
+                mode: parsed.mode,
+                assistant_count: parsed.assistant_count,
+                entries: parsed.entries,
+            };
+            state.last_assistant_has_batch = true;
+            state.has_identity_records = true;
+            Ok(DecodedHistoryRecord::ToolBatch {
+                record,
+                has_newline,
+            })
+        }
+        _ => {
+            let is_tool_result = kind == Some("tool_result");
+            let raw_binding = obj.remove("acp_identity");
+            let tool_result_binding = match raw_binding {
+                Some(raw) => {
+                    if !state.has_watermark {
+                        return Err(ChatError::PersistenceFailed(format!(
+                            "acp_identity without identity_watermark at line {line}"
+                        )));
+                    }
+                    if !is_tool_result {
+                        return Err(ChatError::PersistenceFailed(format!(
+                            "acp_identity attached to non-tool_result at line {line}"
+                        )));
+                    }
+                    let parsed: crate::ToolResultBinding =
+                        serde_json::from_value(raw).map_err(|error| {
+                            ChatError::PersistenceFailed(format!(
+                                "invalid acp_identity at line {line}: {error}"
+                            ))
+                        })?;
+                    state.has_identity_records = true;
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let item: ConversationItem = serde_json::from_value(value).map_err(|error| {
+                ChatError::PersistenceFailed(format!(
+                    "invalid conversation item in v4 transcript at line {line}: {error}"
+                ))
+            })?;
+            state.has_items = true;
+            state.last_item_is_assistant = matches!(item, ConversationItem::Assistant(_));
+            state.last_assistant_has_batch = false;
+            if matches!(
+                item,
+                ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
+            ) {
+                state.has_v4_items = true;
+            }
+            Ok(DecodedHistoryRecord::Item {
+                item: Box::new(item),
+                tool_result_binding,
+                has_newline,
+            })
+        }
+    }
+}
+
+fn malformed_line_record(
+    file: &std::fs::File,
+    line: u64,
+    line_start: u64,
+    raw: &[u8],
+    has_newline: bool,
+    kind: JsonlErrorKind,
+    sink: &impl HistoryRecordSink,
+) -> ChatResult<DecodedHistoryRecord> {
+    if has_newline {
+        let skipped_raw_line = sink.collect_repair_data().then(|| raw.to_vec());
+        MalformedJsonlSkip::new(line, raw.len(), kind).warn();
+        Ok(DecodedHistoryRecord::MalformedLine {
+            has_newline,
+            skipped_raw_line,
+            malformed_tail: None,
+        })
+    } else {
+        let malformed_tail = if sink.track_malformed_tail() {
+            RawTailSpan::from_parse(file, line_start, raw)?
+        } else {
+            None
+        };
+        Ok(DecodedHistoryRecord::MalformedLine {
+            has_newline,
+            skipped_raw_line: None,
+            malformed_tail,
+        })
+    }
+}
+
+/// Visits decoded JSONL history records with bounded line limits, schema checks, and V4 terminal validation.
+///
+/// Returns `Ok(())` immediately without calling `sink.finish()` when `sink.record(...)` returns `Break(())`.
+pub(crate) fn visit_history_records(
     path: &Path,
-    track_tail: bool,
     max_schema_version: u32,
-) -> ChatResult<JsonlTranscript> {
-    let file = std::fs::File::open(path)?;
+    sink: &mut impl HistoryRecordSink,
+) -> ChatResult<()> {
+    let _ = visit_history_records_cancellable(path, max_schema_version, sink, &mut || false)?;
+    Ok(())
+}
+
+/// Visits decoded JSONL history records with bounded line limits, schema checks, V4 validation, and cooperative cancellation.
+///
+/// Stops before inspecting errors, mutating logs, or calling `sink.finish()` once `should_cancel()` returns `true`.
+pub(crate) fn visit_history_records_cancellable(
+    path: &Path,
+    max_schema_version: u32,
+    sink: &mut impl HistoryRecordSink,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> ChatResult<ScanOutcome<()>> {
+    if should_cancel() {
+        return Ok(ScanOutcome::Cancelled);
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => {
+            if should_cancel() {
+                return Ok(ScanOutcome::Cancelled);
+            }
+            file
+        }
+        Err(err) => {
+            if should_cancel() {
+                return Ok(ScanOutcome::Cancelled);
+            }
+            return Err(err.into());
+        }
+    };
     let mut reader = std::io::BufReader::new(&file);
-    let mut items = Vec::new();
-    let mut watermark: Option<crate::IdentityWatermark> = None;
-    let mut tool_batches: Vec<Option<crate::ToolBatchRecord>> = Vec::new();
-    let mut tool_result_bindings: Vec<Option<crate::ToolResultBinding>> = Vec::new();
     let mut buf = Vec::new();
     let mut line = 0u64;
     let mut version = 1u32;
     let mut consumed = 0u64;
-    let mut malformed_tail = None;
     let mut seen_nonempty = false;
-    let mut ends_without_newline = false;
-    let mut separate_next_record = false;
-    let mut has_malformed_rows = false;
-    let mut skipped_raw_lines = Vec::new();
+    let mut v4_state = V4DecodeState::default();
+
     loop {
-        buf.clear();
-        // Bound the allocation before looking for a delimiter. The extra two
-        // bytes allow a maximum-size record followed by CRLF.
-        let mut limited = reader.by_ref().take((MAX_JSONL_LINE_BYTES + 2) as u64);
-        let n = limited.read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
+        }
+        let physical = match read_bounded_jsonl_line_cancellable(
+            &mut reader,
+            &mut buf,
+            line + 1,
+            should_cancel,
+        ) {
+            Ok(ScanOutcome::Cancelled) => return Ok(ScanOutcome::Cancelled),
+            Ok(ScanOutcome::Completed(None)) => break,
+            Ok(ScanOutcome::Completed(Some(physical))) => physical,
+            Err(err) => {
+                if should_cancel() {
+                    return Ok(ScanOutcome::Cancelled);
+                }
+                return Err(err);
+            }
+        };
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
         }
         line += 1;
         let line_start = consumed;
-        consumed += n as u64;
-        let has_newline = buf.ends_with(b"\n");
-        ends_without_newline = !has_newline;
-        let content = line_content(&buf);
-        if content.len() > MAX_JSONL_LINE_BYTES {
-            tracing::warn!(
-                line,
-                bytes = content.len(),
-                kind = "oversized",
-                "rejecting oversized JSONL line"
-            );
-            return Err(ChatError::OversizedJsonlLine {
-                line,
-                bytes: content.len(),
-                max: MAX_JSONL_LINE_BYTES,
-            });
-        }
-        let text = match std::str::from_utf8(content) {
-            Ok(text) => text,
+        consumed += physical.raw.len() as u64;
+        let has_newline = physical.has_newline;
+
+        let record = match std::str::from_utf8(physical.content) {
+            Ok(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    DecodedHistoryRecord::Blank { has_newline }
+                } else {
+                    let schema_header = if !seen_nonempty {
+                        seen_nonempty = true;
+                        parse_schema_header(trimmed)
+                    } else {
+                        None
+                    };
+                    if let Some(found) = schema_header {
+                        unsupported_schema(found, max_schema_version)?;
+                        version = found;
+                        DecodedHistoryRecord::SchemaHeader {
+                            version,
+                            has_newline,
+                        }
+                    } else if version == JSONL_SCHEMA_VERSION {
+                        decode_v4_record(trimmed, line, has_newline, &mut v4_state)?
+                    } else {
+                        match serde_json::from_str::<ConversationItem>(trimmed) {
+                            Ok(item) => DecodedHistoryRecord::Item {
+                                item: Box::new(item),
+                                tool_result_binding: None,
+                                has_newline,
+                            },
+                            Err(_) => malformed_line_record(
+                                &file,
+                                line,
+                                line_start,
+                                physical.raw,
+                                has_newline,
+                                JsonlErrorKind::Json,
+                                sink,
+                            )?,
+                        }
+                    }
+                }
+            }
             Err(_) => {
                 if version == JSONL_SCHEMA_VERSION {
                     return Err(ChatError::PersistenceFailed(format!(
                         "invalid UTF-8 in v4 transcript at line {line}"
                     )));
                 }
-                has_malformed_rows = true;
-                if has_newline {
-                    skipped_raw_lines.push(buf.clone());
-                    MalformedJsonlSkip::new(line, n, JsonlErrorKind::Utf8).warn();
-                } else if track_tail {
-                    malformed_tail = RawTailSpan::from_parse(&file, line_start, &buf)?;
-                }
-                continue;
+                malformed_line_record(
+                    &file,
+                    line,
+                    line_start,
+                    physical.raw,
+                    has_newline,
+                    JsonlErrorKind::Utf8,
+                    sink,
+                )?
             }
         };
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            // Whitespace alone can already occupy the full physical line.
-            // Separate the next record before its bytes can exceed that limit.
-            separate_next_record = !has_newline;
-            continue;
+
+        if should_cancel() {
+            return Ok(ScanOutcome::Cancelled);
         }
-        if !seen_nonempty {
-            seen_nonempty = true;
-            if let Some(found) = parse_schema_header(trimmed) {
-                unsupported_schema(found, max_schema_version)?;
-                version = found;
-                separate_next_record = !has_newline;
-                continue;
-            }
-        }
-        if version == JSONL_SCHEMA_VERSION {
-            let mut value: serde_json::Value = serde_json::from_str(trimmed).map_err(|error| {
-                ChatError::PersistenceFailed(format!(
-                    "malformed JSON in v4 transcript at line {line}: {error}"
-                ))
-            })?;
-            let obj = value.as_object_mut().ok_or_else(|| {
-                ChatError::PersistenceFailed(format!(
-                    "non-object JSON record in v4 transcript at line {line}"
-                ))
-            })?;
-            let kind = obj.get("type").and_then(|v| v.as_str());
-            match kind {
-                Some("identity_watermark") => {
-                    if watermark.is_some() || !items.is_empty() {
-                        return Err(ChatError::PersistenceFailed(format!(
-                            "misplaced or duplicate identity_watermark at line {line}"
-                        )));
-                    }
-                    let parsed: WatermarkLineOwned =
-                        serde_json::from_value(value).map_err(|error| {
-                            ChatError::PersistenceFailed(format!(
-                                "invalid identity_watermark at line {line}: {error}"
-                            ))
-                        })?;
-                    debug_assert_eq!(parsed.ty, "identity_watermark");
-                    let wm = crate::IdentityWatermark {
-                        version: parsed.version,
-                        namespace: parsed.namespace,
-                        history_epoch: parsed.history_epoch,
-                        next_sequence: parsed.next_sequence,
-                    };
-                    crate::identity_batch::validate_watermark(&wm)?;
-                    watermark = Some(wm);
-                    separate_next_record = !has_newline;
-                }
-                Some("tool_batch_identity") => {
-                    if watermark.is_none() {
-                        return Err(ChatError::PersistenceFailed(format!(
-                            "tool_batch_identity without identity_watermark at line {line}"
-                        )));
-                    }
-                    if !matches!(items.last(), Some(ConversationItem::Assistant(_)))
-                        || tool_batches.last().is_none_or(Option::is_some)
-                    {
-                        return Err(ChatError::PersistenceFailed(format!(
-                            "orphaned or duplicate tool_batch_identity at line {line}"
-                        )));
-                    }
-                    let parsed: ToolBatchLineOwned =
-                        serde_json::from_value(value).map_err(|error| {
-                            ChatError::PersistenceFailed(format!(
-                                "invalid tool_batch_identity at line {line}: {error}"
-                            ))
-                        })?;
-                    debug_assert_eq!(parsed.ty, "tool_batch_identity");
-                    let record = crate::ToolBatchRecord {
-                        version: parsed.version,
-                        batch_id: parsed.batch_id,
-                        turn_id: parsed.turn_id,
-                        executor_id: parsed.executor_id,
-                        history_epoch: parsed.history_epoch,
-                        mode: parsed.mode,
-                        assistant_count: parsed.assistant_count,
-                        entries: parsed.entries,
-                    };
-                    *tool_batches.last_mut().expect("checked non-empty") = Some(record);
-                    separate_next_record = !has_newline;
-                }
-                _ => {
-                    let is_tool_result = kind == Some("tool_result");
-                    let raw_binding = obj.remove("acp_identity");
-                    let binding = match raw_binding {
-                        Some(raw) => {
-                            if watermark.is_none() {
-                                return Err(ChatError::PersistenceFailed(format!(
-                                    "acp_identity without identity_watermark at line {line}"
-                                )));
-                            }
-                            if !is_tool_result {
-                                return Err(ChatError::PersistenceFailed(format!(
-                                    "acp_identity attached to non-tool_result at line {line}"
-                                )));
-                            }
-                            let parsed: crate::ToolResultBinding = serde_json::from_value(raw)
-                                .map_err(|error| {
-                                    ChatError::PersistenceFailed(format!(
-                                        "invalid acp_identity at line {line}: {error}"
-                                    ))
-                                })?;
-                            Some(parsed)
-                        }
-                        None => None,
-                    };
-                    let item: ConversationItem =
-                        serde_json::from_value(value).map_err(|error| {
-                            ChatError::PersistenceFailed(format!(
-                                "invalid conversation item in v4 transcript at line {line}: {error}"
-                            ))
-                        })?;
-                    items.push(item);
-                    tool_batches.push(None);
-                    tool_result_bindings.push(binding);
-                    separate_next_record = !has_newline;
-                }
-            }
-            continue;
-        }
-        match serde_json::from_str(trimmed) {
-            Ok(item) => {
-                items.push(item);
-                tool_batches.push(None);
-                tool_result_bindings.push(None);
-                separate_next_record = !has_newline;
-            }
-            Err(_) => {
-                has_malformed_rows = true;
-                if has_newline {
-                    skipped_raw_lines.push(buf.clone());
-                    MalformedJsonlSkip::new(line, n, JsonlErrorKind::Json).warn();
-                } else if track_tail {
-                    malformed_tail = RawTailSpan::from_parse(&file, line_start, &buf)?;
-                }
-            }
+        if sink.record(record)?.is_break() {
+            return Ok(ScanOutcome::Completed(()));
         }
     }
-    if version == JSONL_SCHEMA_VERSION {
-        let has_v4_items = items.iter().any(|item| {
-            matches!(
-                item,
-                ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
-            )
-        });
-        let has_identity_records = tool_batches.iter().any(Option::is_some)
-            || tool_result_bindings.iter().any(Option::is_some);
-        if watermark.is_none() && (has_identity_records || !has_v4_items) {
-            return Err(ChatError::PersistenceFailed(
-                "v4 transcript missing identity_watermark".into(),
-            ));
+
+    if should_cancel() {
+        return Ok(ScanOutcome::Cancelled);
+    }
+    if version == JSONL_SCHEMA_VERSION
+        && !v4_state.has_watermark
+        && (v4_state.has_identity_records || !v4_state.has_v4_items)
+    {
+        return Err(ChatError::PersistenceFailed(
+            "v4 transcript missing identity_watermark".into(),
+        ));
+    }
+    sink.finish()?;
+    Ok(ScanOutcome::Completed(()))
+}
+
+struct TranscriptSink {
+    track_tail: bool,
+    malformed_tail: Option<RawTailSpan>,
+    version: u32,
+    items: Vec<ConversationItem>,
+    watermark: Option<crate::IdentityWatermark>,
+    tool_batches: Vec<Option<crate::ToolBatchRecord>>,
+    tool_result_bindings: Vec<Option<crate::ToolResultBinding>>,
+    ends_without_newline: bool,
+    separate_next_record: bool,
+    has_malformed_rows: bool,
+    skipped_raw_lines: Vec<Vec<u8>>,
+}
+
+impl TranscriptSink {
+    fn new(track_tail: bool) -> Self {
+        Self {
+            track_tail,
+            malformed_tail: None,
+            version: 1,
+            items: Vec::new(),
+            watermark: None,
+            tool_batches: Vec::new(),
+            tool_result_bindings: Vec::new(),
+            ends_without_newline: false,
+            separate_next_record: false,
+            has_malformed_rows: false,
+            skipped_raw_lines: Vec::new(),
         }
-        if watermark.is_some() || has_identity_records {
+    }
+
+    fn into_transcript(self) -> JsonlTranscript {
+        JsonlTranscript {
+            malformed_tail: self.malformed_tail,
+            version: self.version,
+            items: self.items,
+            watermark: self.watermark,
+            tool_batches: self.tool_batches,
+            tool_result_bindings: self.tool_result_bindings,
+            ends_without_newline: self.ends_without_newline,
+            separate_next_record: self.separate_next_record,
+            skipped_terminated_line: !self.skipped_raw_lines.is_empty(),
+            has_malformed_rows: self.has_malformed_rows,
+            skipped_raw_lines: self.skipped_raw_lines,
+        }
+    }
+}
+
+impl HistoryRecordSink for TranscriptSink {
+    fn collect_repair_data(&self) -> bool {
+        true
+    }
+
+    fn track_malformed_tail(&self) -> bool {
+        self.track_tail
+    }
+
+    fn record(&mut self, record: DecodedHistoryRecord) -> ChatResult<std::ops::ControlFlow<()>> {
+        match record {
+            DecodedHistoryRecord::Blank { has_newline } => {
+                // Whitespace alone can already occupy the full physical line.
+                // Separate the next record before its bytes can exceed that limit.
+                self.ends_without_newline = !has_newline;
+                self.separate_next_record = !has_newline;
+            }
+            DecodedHistoryRecord::SchemaHeader {
+                version,
+                has_newline,
+            } => {
+                self.version = version;
+                self.ends_without_newline = !has_newline;
+                self.separate_next_record = !has_newline;
+            }
+            DecodedHistoryRecord::Watermark {
+                watermark,
+                has_newline,
+            } => {
+                self.watermark = Some(watermark);
+                self.ends_without_newline = !has_newline;
+                self.separate_next_record = !has_newline;
+            }
+            DecodedHistoryRecord::ToolBatch {
+                record,
+                has_newline,
+            } => {
+                let slot = self.tool_batches.last_mut().ok_or_else(|| {
+                    ChatError::PersistenceFailed("orphaned tool_batch_identity".into())
+                })?;
+                *slot = Some(record);
+                self.ends_without_newline = !has_newline;
+                self.separate_next_record = !has_newline;
+            }
+            DecodedHistoryRecord::Item {
+                item,
+                tool_result_binding,
+                has_newline,
+            } => {
+                self.items.push(*item);
+                self.tool_batches.push(None);
+                self.tool_result_bindings.push(tool_result_binding);
+                self.ends_without_newline = !has_newline;
+                self.separate_next_record = !has_newline;
+            }
+            DecodedHistoryRecord::MalformedLine {
+                has_newline,
+                skipped_raw_line,
+                malformed_tail,
+            } => {
+                self.has_malformed_rows = true;
+                self.ends_without_newline = !has_newline;
+                if let Some(raw) = skipped_raw_line {
+                    self.skipped_raw_lines.push(raw);
+                }
+                if malformed_tail.is_some() {
+                    self.malformed_tail = malformed_tail;
+                }
+            }
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    }
+
+    fn finish(&mut self) -> ChatResult<()> {
+        if self.version == JSONL_SCHEMA_VERSION
+            && (self.watermark.is_some()
+                || self.tool_batches.iter().any(Option::is_some)
+                || self.tool_result_bindings.iter().any(Option::is_some))
+        {
             crate::identity_batch::validate_history_identities(
-                &items,
-                &tool_batches,
-                &tool_result_bindings,
+                &self.items,
+                &self.tool_batches,
+                &self.tool_result_bindings,
             )?;
         }
+        Ok(())
     }
-    Ok(JsonlTranscript {
-        malformed_tail,
-        version,
-        items,
-        watermark,
-        tool_batches,
-        tool_result_bindings,
-        ends_without_newline,
-        separate_next_record,
-        skipped_terminated_line: !skipped_raw_lines.is_empty(),
-        has_malformed_rows,
-        skipped_raw_lines,
-    })
+}
+
+pub(crate) fn read_history_transcript_with_max(
+    path: &Path,
+    track_tail: bool,
+    max_schema_version: u32,
+) -> ChatResult<JsonlTranscript> {
+    let mut sink = TranscriptSink::new(track_tail);
+    visit_history_records(path, max_schema_version, &mut sink)?;
+    Ok(sink.into_transcript())
 }
 
 pub(crate) fn apply_current_system(
@@ -3408,6 +3856,7 @@ mod tests {
             serde_json::to_string(&ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("Busy rename".into()),
                 manual: true,
+                creation_source: None,
             }))
             .unwrap();
         let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
@@ -4813,5 +5262,153 @@ mod tests {
         let reloaded = read_jsonl_transcript(&path).unwrap();
         assert!(reloaded.version < JSONL_SCHEMA_VERSION);
         assert_eq!(reloaded.items, compacted);
+    }
+
+    #[test]
+    fn visit_history_records_break_skips_finish_and_eof_validation() {
+        struct BreakAfterFirstUser {
+            saw_user: bool,
+            finished: bool,
+        }
+
+        impl HistoryRecordSink for BreakAfterFirstUser {
+            fn record(
+                &mut self,
+                record: DecodedHistoryRecord,
+            ) -> ChatResult<std::ops::ControlFlow<()>> {
+                if let DecodedHistoryRecord::Item { item, .. } = record {
+                    if matches!(&*item, ConversationItem::User(_)) {
+                        self.saw_user = true;
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            }
+
+            fn finish(&mut self) -> ChatResult<()> {
+                self.finished = true;
+                Err(ChatError::PersistenceFailed(
+                    "finish must not run on Break".into(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("break_early.jsonl");
+        let sys = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let user = serde_json::to_string(&ConversationItem::user("first")).unwrap();
+        // Follow with corrupt v4 content that would fail if reading continued.
+        std::fs::write(
+            &path,
+            format!("{{\"schema_version\":4}}\n{sys}\n{user}\n{{\"broken\":\n"),
+        )
+        .unwrap();
+
+        let mut sink = BreakAfterFirstUser {
+            saw_user: false,
+            finished: false,
+        };
+        visit_history_records(&path, JSONL_SCHEMA_VERSION, &mut sink).unwrap();
+        assert!(sink.saw_user);
+        assert!(!sink.finished);
+    }
+
+    #[test]
+    fn visit_history_records_cancellable_stops_inside_bounded_loop_and_does_not_finish() {
+        use std::cell::Cell;
+
+        struct CancelOnSecondRecordSink {
+            records: usize,
+            finished: bool,
+            cancel_flag: std::rc::Rc<Cell<bool>>,
+        }
+
+        impl HistoryRecordSink for CancelOnSecondRecordSink {
+            fn record(
+                &mut self,
+                record: DecodedHistoryRecord,
+            ) -> ChatResult<std::ops::ControlFlow<()>> {
+                if let DecodedHistoryRecord::Item { .. } = record {
+                    self.records += 1;
+                    if self.records == 1 {
+                        self.cancel_flag.set(true);
+                    }
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            }
+
+            fn finish(&mut self) -> ChatResult<()> {
+                self.finished = true;
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel_during_visit.jsonl");
+        let sys = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let user = serde_json::to_string(&ConversationItem::user("first")).unwrap();
+        std::fs::write(
+            &path,
+            format!("{{\"schema_version\":4}}\n{sys}\n{user}\n{{\"broken\":\n"),
+        )
+        .unwrap();
+
+        let cancel_flag = std::rc::Rc::new(Cell::new(false));
+        let mut sink = CancelOnSecondRecordSink {
+            records: 0,
+            finished: false,
+            cancel_flag: std::rc::Rc::clone(&cancel_flag),
+        };
+        let outcome =
+            visit_history_records_cancellable(&path, JSONL_SCHEMA_VERSION, &mut sink, &mut || {
+                cancel_flag.get()
+            })
+            .expect("cancellation must return Ok(Cancelled) instead of corrupt tail error");
+        assert_eq!(outcome, ScanOutcome::Cancelled);
+        assert_eq!(sink.records, 1);
+        assert!(!sink.finished);
+
+        // Also cancel mid-line inside `read_bounded_jsonl_line_with_limit_cancellable` across fills.
+        struct ChunkedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            cancel: std::rc::Rc<Cell<bool>>,
+            chunks_read: usize,
+        }
+        impl io::Read for ChunkedReader<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = out.len().min(8).min(self.data.len() - self.pos);
+                out[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                self.chunks_read += 1;
+                if self.chunks_read == 1 {
+                    self.cancel.set(true);
+                }
+                Ok(take)
+            }
+        }
+        let cancel_mid_line = std::rc::Rc::new(Cell::new(false));
+        let line_bytes = b"{\"type\":\"user\",\"content\":\"0123456789abcdef\"}\n";
+        let mut reader = io::BufReader::with_capacity(
+            8,
+            ChunkedReader {
+                data: line_bytes,
+                pos: 0,
+                cancel: std::rc::Rc::clone(&cancel_mid_line),
+                chunks_read: 0,
+            },
+        );
+        let mut buf = Vec::new();
+        let line_outcome = read_bounded_jsonl_line_with_limit_cancellable(
+            &mut reader,
+            &mut buf,
+            MAX_JSONL_LINE_BYTES,
+            &mut || cancel_mid_line.get(),
+        )
+        .expect("chunk cancellation must succeed");
+        assert!(matches!(line_outcome, ScanOutcome::Cancelled));
     }
 }

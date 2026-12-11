@@ -483,11 +483,29 @@ pub struct BackendToolCallItem {
     pub summary: Option<String>,
 }
 
+/// Source entrypoint that originally created a root session.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionCreationSource {
+    Interactive,
+    Headless,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionMetaItem {
     pub title: Option<String>,
     #[serde(default)]
     pub manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_source: Option<SessionCreationSource>,
+}
+
+impl SessionMetaItem {
+    /// Returns `true` when this metadata entry only tags creation source
+    /// without setting or resetting the session title.
+    pub fn is_creation_source_only(&self) -> bool {
+        self.creation_source.is_some() && self.title.is_none() && !self.manual
+    }
 }
 
 /// Session route. Not a model message and not a user turn.
@@ -1620,6 +1638,7 @@ mod tests {
         let named = ConversationItem::SessionMeta(SessionMetaItem {
             title: Some("Fix picker wrap".into()),
             manual: true,
+            creation_source: None,
         });
         let named_line = serde_json::to_string(&named).unwrap();
         assert_eq!(
@@ -1634,6 +1653,7 @@ mod tests {
         let reset = ConversationItem::SessionMeta(SessionMetaItem {
             title: None,
             manual: false,
+            creation_source: None,
         });
         let reset_line = serde_json::to_string(&reset).unwrap();
         assert_eq!(
@@ -1647,6 +1667,36 @@ mod tests {
         let parsed_null: ConversationItem =
             serde_json::from_str(r#"{"type":"session_meta","title":null,"manual":false}"#).unwrap();
         assert_eq!(parsed_null, reset);
+
+        let interactive = ConversationItem::SessionMeta(SessionMetaItem {
+            title: None,
+            manual: false,
+            creation_source: Some(SessionCreationSource::Interactive),
+        });
+        let interactive_line = serde_json::to_string(&interactive).unwrap();
+        assert_eq!(
+            interactive_line,
+            r#"{"type":"session_meta","title":null,"manual":false,"creation_source":"interactive"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&interactive_line).unwrap(),
+            interactive
+        );
+
+        let headless = ConversationItem::SessionMeta(SessionMetaItem {
+            title: None,
+            manual: false,
+            creation_source: Some(SessionCreationSource::Headless),
+        });
+        let headless_line = serde_json::to_string(&headless).unwrap();
+        assert_eq!(
+            headless_line,
+            r#"{"type":"session_meta","title":null,"manual":false,"creation_source":"headless"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&headless_line).unwrap(),
+            headless
+        );
     }
 
     #[test]

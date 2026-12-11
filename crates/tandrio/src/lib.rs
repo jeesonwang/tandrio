@@ -82,6 +82,19 @@ pub fn session_wiring_from_app_config(
         .with_restore_persisted_permission_mode(false))
 }
 
+pub fn interactive_session_wiring(wiring: SessionWiring) -> SessionWiring {
+    wiring.with_session_creation_source(protocol::SessionCreationSource::Interactive)
+}
+
+pub fn headless_session_wiring(wiring: SessionWiring) -> SessionWiring {
+    let updated_scope = wiring.tool_scope().without_tool("ask_user");
+    wiring
+        .with_interaction_mode(agent::InteractionMode::Headless)
+        .with_session_creation_source(protocol::SessionCreationSource::Headless)
+        .with_tool_scope(updated_scope)
+        .with_background_task_auto_wake(false)
+}
+
 pub(crate) fn session_wiring_with_policy(
     cfg: &AppConfig,
     provider_scope: ProviderScope,
@@ -479,7 +492,7 @@ async fn run_with_tracing(
                 resume_path: plan.resume_path,
                 first_prompt: cli.prompt,
                 max_turns: cli.max_turns,
-                wiring: wiring.clone(),
+                wiring: interactive_session_wiring(wiring.clone()),
                 config_path: home.as_deref().map(config_path),
                 follow_up_behavior: cfg.follow_up_behavior,
                 theme: cfg.theme,
@@ -514,11 +527,7 @@ async fn run_with_tracing(
         sig.cancel();
     });
 
-    let updated_scope = wiring.tool_scope().without_tool("ask_user");
-    let headless_wiring = wiring
-        .with_interaction_mode(agent::InteractionMode::Headless)
-        .with_tool_scope(updated_scope)
-        .with_background_task_auto_wake(false);
+    let headless_wiring = headless_session_wiring(wiring);
 
     match AgentHost::new_session_with_max_turns(
         cwd,

@@ -37,11 +37,23 @@ use crate::ui::{
     SessionView, SkillsOverlayItem,
 };
 
-use super::runtime::{publish_model_footer, RouteMemory, StatusSnapshot};
+use super::runtime::{
+    publish_model_footer, ResumeScanWorkerEvent, RouteMemory, SessionRuntime, StatusSnapshot,
+};
 use super::session_ops::{reject_rewind_message, session_busy};
 
 #[cfg(test)]
 mod subagent_refresh_tests;
+
+pub(crate) fn normalize_user_title(text: &str) -> Option<String> {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalized.is_empty()).then(|| {
+        normalized
+            .chars()
+            .take(chat::SESSION_PREVIEW_TITLE_CHARS)
+            .collect()
+    })
+}
 
 pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> String {
     chat::session_picker_title(path)
@@ -57,24 +69,73 @@ pub(crate) fn first_user_title_from_items(items: &[ConversationItem]) -> Option<
         let ConversationItem::User(user) = item else {
             return None;
         };
-        let normalized = user
-            .content
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !normalized.is_empty() {
-            Some(
-                normalized
-                    .chars()
-                    .take(chat::SESSION_PREVIEW_TITLE_CHARS)
-                    .collect(),
-            )
-        } else if !user.images.is_empty() {
-            Some("Untitled session".into())
-        } else {
-            None
-        }
+        normalize_user_title(&user.content)
+            .or_else(|| (!user.images.is_empty()).then(|| "Untitled session".into()))
     })
+}
+
+pub(crate) fn resolve_parent_session_name(items: &[ConversationItem]) -> Option<String> {
+    let mut explicit_title: Option<String> = None;
+    let mut first_user_summary: Option<String> = None;
+    for item in items {
+        match item {
+            ConversationItem::SessionMeta(meta) => {
+                if meta.is_creation_source_only() {
+                    continue;
+                }
+                if meta.manual {
+                    explicit_title = meta
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty())
+                        .map(|title| {
+                            title
+                                .chars()
+                                .take(chat::SESSION_PREVIEW_TITLE_CHARS)
+                                .collect()
+                        });
+                } else if meta.title.is_none() {
+                    explicit_title = None;
+                }
+            }
+            ConversationItem::User(user) if !item.is_environment_context() => {
+                if first_user_summary.is_none() {
+                    first_user_summary = normalize_user_title(&user.content);
+                }
+            }
+            _ => {}
+        }
+    }
+    explicit_title.or(first_user_summary)
+}
+
+pub(crate) fn sync_changes_parent_name_from_items(
+    items: &[ConversationItem],
+    view: &mut dyn SessionView,
+) {
+    let name = resolve_parent_session_name(items);
+    view.set_changes_parent_name(name.as_deref());
+}
+
+pub(crate) async fn sync_changes_parent_name(handle: &SessionHandle, view: &mut dyn SessionView) {
+    if let Ok(items) = handle.items().await {
+        sync_changes_parent_name_from_items(&items, view);
+    }
+}
+
+pub(crate) async fn sync_changes_parent_name_for_prompt_started(
+    handle: &SessionHandle,
+    prompt_text: &str,
+    view: &mut dyn SessionView,
+) {
+    let resolved = handle
+        .items()
+        .await
+        .ok()
+        .and_then(|items| resolve_parent_session_name(&items))
+        .or_else(|| normalize_user_title(prompt_text));
+    view.set_changes_parent_name(resolved.as_deref());
 }
 
 pub(crate) fn model_overlay_from(
@@ -1217,12 +1278,14 @@ pub(crate) async fn handle_rename_command(
             SessionMetaItem {
                 title: None,
                 manual: false,
+                creation_source: None,
             },
             "title reset",
             view,
         )
         .await
         {
+            sync_changes_parent_name(handle, view).await;
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
         }
         return;
@@ -1251,12 +1314,14 @@ pub(crate) async fn handle_rename_command(
         SessionMetaItem {
             title: Some(title),
             manual: true,
+            creation_source: None,
         },
         "renamed",
         view,
     )
     .await
     {
+        sync_changes_parent_name(handle, view).await;
         let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
     }
 }
@@ -1364,54 +1429,95 @@ pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindRepo
     }
 }
 
+pub(crate) fn entry_from_scan_meta(
+    path: std::path::PathBuf,
+    meta: chat::SessionPickerMeta,
+    now: std::time::SystemTime,
+) -> Option<SessionPickerEntry> {
+    let modified = match std::fs::metadata(&path).and_then(|meta| meta.modified()) {
+        Ok(modified) => modified,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => now,
+    };
+    Some(SessionPickerEntry {
+        id: chat::session_file_id(&path),
+        created_at: meta.created_at,
+        git_branch: meta.git_branch,
+        creation_source: meta.creation_source,
+        path,
+        title: meta.title,
+        detail: chat::format_time_ago(modified, now),
+        modified,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerEntry>, String> {
     let dir = current
         .parent()
         .ok_or_else(|| "no session directory".to_string())?;
     let paths = chat::list_session_paths(dir).map_err(|err| err.to_string())?;
     let now = std::time::SystemTime::now();
-    Ok(paths
-        .into_iter()
-        .filter(|path| path != current)
-        .filter_map(|path| {
-            let meta = chat::session_picker_meta(&path)?;
-            let modified = std::fs::metadata(&path)
-                .and_then(|meta| meta.modified())
-                .unwrap_or(now);
-            Some(SessionPickerEntry {
-                id: chat::session_file_id(&path),
-                created_at: meta.created_at,
-                git_branch: meta.git_branch,
-                path,
-                title: meta.title,
-                detail: chat::format_time_ago(modified, now),
-                modified,
-            })
-        })
-        .collect())
-}
-
-pub(crate) async fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
-    let recovery = match current.parent() {
-        Some(dir) => chat::recover_history_deletions(dir).await,
-        None => Ok(()),
-    };
-    match resume_picker_entries(current) {
-        Ok(entries) => {
-            let is_empty = entries.is_empty();
-            let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Resume { entries }));
-            if is_empty && ack == OverlayAck::Unhosted {
-                view.system("no previous session to resume", SystemKind::Info);
-            }
-            if let Err(err) = recovery {
-                session_operation_error(
-                    view,
-                    &format!("Cannot finish deleting session history: {err}"),
-                );
+    let mut entries = Vec::new();
+    for path in paths.into_iter().filter(|path| path != current) {
+        if let chat::ResumeEligibility::Resumable(meta) = chat::inspect_resume_log(&path) {
+            if let Some(entry) = entry_from_scan_meta(path, meta, now) {
+                entries.push(entry);
             }
         }
-        Err(err) => session_operation_error(view, &format!("Cannot read session history: {err}")),
     }
+    Ok(entries)
+}
+
+pub(crate) fn report_unreadable_picker_sessions(view: &mut dyn SessionView, unreadable: usize) {
+    if unreadable == 0 {
+        return;
+    }
+    let noun = if unreadable == 1 {
+        "session"
+    } else {
+        "sessions"
+    };
+    session_operation_error(
+        view,
+        &format!("Skipped {unreadable} unreadable {noun} from session history."),
+    );
+}
+
+pub(crate) fn open_session_picker(
+    runtime: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+) -> bool {
+    let current = runtime.handle.session_path();
+    let generation = runtime.begin_resume_scan_generation();
+    let ack = view.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation,
+        scanning: true,
+        entries: Vec::new(),
+    }));
+    if ack == OverlayAck::Unhosted {
+        runtime.cancel_resume_scan();
+        return false;
+    }
+    runtime.resume_overlay_active = true;
+    if let Some(dir) = current.parent() {
+        runtime.submit_resume_scan(generation, dir.to_path_buf(), current);
+    } else {
+        runtime.handle_resume_scan_event(
+            ResumeScanWorkerEvent {
+                update: crate::ui::ResumeScanUpdate {
+                    generation,
+                    status: crate::ui::ResumeScanStatus::DirectoryError(
+                        "no session directory".into(),
+                    ),
+                },
+                recovery_error: None,
+                entry_paths: Vec::new(),
+            },
+            view,
+        );
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1587,6 +1693,59 @@ pub(crate) fn open_mcps_overlay(
     })) == OverlayAck::Unhosted
     {
         for line in format_mcp_status(servers) {
+            view.system(&line, SystemKind::Info);
+        }
+    }
+}
+
+fn format_turn_changes_summary(snapshot: &tools::TurnDiffSnapshot) -> Vec<String> {
+    match snapshot.availability {
+        tools::ChangesAvailability::Loading => vec!["Loading turn changes\u{2026}".into()],
+        tools::ChangesAvailability::Unavailable => {
+            if snapshot.turn_id.is_some() {
+                vec!["Turn changes incomplete".into()]
+            } else {
+                vec!["Turn changes unavailable".into()]
+            }
+        }
+        tools::ChangesAvailability::Ready if snapshot.files.is_empty() => {
+            vec!["No recorded changes this turn".into()]
+        }
+        tools::ChangesAvailability::Ready => {
+            let mut files = snapshot.files.clone();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            let mut lines = Vec::with_capacity(files.len() + 2);
+            lines.push("Changes this turn".into());
+            lines.push("Observed write and edit tool changes for this turn.".into());
+            for file in files {
+                let status = match file.status {
+                    tools::FileChangeStatus::Added => "Added",
+                    tools::FileChangeStatus::Modified => "Modified",
+                    tools::FileChangeStatus::Deleted => "Deleted",
+                    tools::FileChangeStatus::Unknown => "Unknown",
+                };
+                let counts = if file.status == tools::FileChangeStatus::Unknown {
+                    None
+                } else {
+                    file.additions.zip(file.deletions)
+                };
+                let clean_path = crate::tui::sanitize_single_line_display(&file.path);
+                match counts {
+                    Some((added, deleted)) => lines.push(format!(
+                        "  {status:<8}  {clean_path}  +{added} \u{2212}{deleted}",
+                    )),
+                    None => lines.push(format!("  {status:<8}  {clean_path}")),
+                }
+            }
+            lines
+        }
+    }
+}
+
+pub(crate) fn open_changes_overlay_or_text(handle: &SessionHandle, view: &mut dyn SessionView) {
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Changes)) == OverlayAck::Unhosted {
+        let snapshot = handle.subscribe_turn_diff().borrow().clone();
+        for line in format_turn_changes_summary(&snapshot) {
             view.system(&line, SystemKind::Info);
         }
     }
@@ -1929,4 +2088,41 @@ pub(crate) fn toggle_skill_enabled(
     }
     let submitted = handle.submit_set_skill_enabled(canonical.clone(), !enabled);
     *skill_toggle_rx = Some(submitted.completion);
+}
+
+#[cfg(test)]
+mod changes_summary_tests {
+    use super::format_turn_changes_summary;
+    use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffSnapshot};
+
+    #[test]
+    fn format_turn_changes_summary_folds_control_whitespace() {
+        let snapshot = TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-1".into()),
+            revision: 1,
+            availability: ChangesAvailability::Ready,
+            files: vec![
+                FileChangeSnapshot {
+                    path: "docs/\rnotes\t2.md".into(),
+                    status: FileChangeStatus::Added,
+                    additions: None,
+                    deletions: None,
+                },
+                FileChangeSnapshot {
+                    path: "src/\tfoo\nbar\r1.rs".into(),
+                    status: FileChangeStatus::Modified,
+                    additions: Some(3),
+                    deletions: Some(1),
+                },
+            ],
+        };
+
+        let lines = format_turn_changes_summary(&snapshot);
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains('\n') && !line.contains('\r') && !line.contains('\t')));
+        assert!(lines.contains(&"  Added     docs/ notes 2.md".to_string()));
+        assert!(lines.contains(&"  Modified  src/ foo bar 1.rs  +3 \u{2212}1".to_string()));
+    }
 }

@@ -2739,7 +2739,8 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
                     i,
                     ConversationItem::SessionMeta(SessionMetaItem {
                         title: Some(_),
-                        manual: false
+                        manual: false,
+                        ..
                     })
                 )
             }) {
@@ -2822,6 +2823,7 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
             SessionMetaItem {
                 title: Some("User Manual Title".into()),
                 manual: true,
+                creation_source: None,
             },
         ),
         (
@@ -2829,6 +2831,7 @@ async fn auto_title_and_difficulty_skip_background_wakes_and_respect_rename_or_r
             SessionMetaItem {
                 title: None,
                 manual: false,
+                creation_source: None,
             },
         ),
     ] {

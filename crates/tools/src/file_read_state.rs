@@ -1,11 +1,14 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::io::Read;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use protocol::file_mention::MentionLines;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use crate::paths::{canonicalize_nearest_existing, logical_workspace_path, normalize_lexically};
 use crate::rules::ReadPathAccess;
@@ -210,15 +213,242 @@ pub fn track_key(
 /// Digest the precise text from an operation after removing a leading UTF-8 BOM
 /// and normalizing CRLF. Other bytes, including lone CR and final LF, matter.
 pub fn file_read_digest(text: &str) -> [u8; 32] {
-    let mut remaining = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut digest = Sha256::new();
-    while let Some((prefix, suffix)) = remaining.split_once("\r\n") {
-        digest.update(prefix.as_bytes());
-        digest.update(b"\n");
-        remaining = suffix;
+    let mut digest = FileReadDigest::new();
+    digest.push(text);
+    digest.finish()
+}
+
+struct FileReadDigest {
+    hash: Sha256,
+    first: bool,
+    pending_cr: bool,
+}
+
+impl FileReadDigest {
+    fn new() -> Self {
+        Self {
+            hash: Sha256::new(),
+            first: true,
+            pending_cr: false,
+        }
     }
-    digest.update(remaining.as_bytes());
-    digest.finalize().into()
+
+    fn push(&mut self, mut text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.first) {
+            text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        }
+        if std::mem::take(&mut self.pending_cr) && !text.starts_with('\n') {
+            self.hash.update(b"\r");
+        }
+        if let Some(prefix) = text.strip_suffix('\r') {
+            self.pending_cr = true;
+            text = prefix;
+        }
+        while let Some((prefix, suffix)) = text.split_once("\r\n") {
+            self.hash.update(prefix.as_bytes());
+            self.hash.update(b"\n");
+            text = suffix;
+        }
+        self.hash.update(text.as_bytes());
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        if self.pending_cr {
+            self.hash.update(b"\r");
+        }
+        self.hash.finalize().into()
+    }
+}
+
+const MAX_MENTION_BODY_BYTES: usize = 256 * 1024;
+const MENTION_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MentionReadError {
+    Unavailable,
+    Binary,
+    TooLarge,
+}
+
+#[derive(Debug)]
+pub struct MentionRead {
+    pub body: String,
+    pub digest: [u8; 32],
+    pub total_lines: usize,
+    pub covered_range: Option<RangeInclusive<usize>>,
+}
+
+/// Open a regular file below the authorized root for a bounded attachment read.
+pub fn read_native_mention(
+    root: &Path,
+    path: &Path,
+    lines: MentionLines,
+    cancel: &CancellationToken,
+) -> Result<MentionRead, MentionReadError> {
+    if cancel.is_cancelled() {
+        return Err(MentionReadError::Unavailable);
+    }
+    let file = crate::anchored::open_regular_nofollow(root, path)
+        .map_err(|_| MentionReadError::Unavailable)?;
+    let len = file
+        .metadata()
+        .map_err(|_| MentionReadError::Unavailable)?
+        .len();
+    read_mention_text(file, len, lines, cancel)
+}
+
+/// Read a bounded selection and derive complete-file evidence from the same byte stream.
+pub fn read_mention_text(
+    mut reader: impl Read,
+    len: u64,
+    lines: MentionLines,
+    cancel: &CancellationToken,
+) -> Result<MentionRead, MentionReadError> {
+    let selection = match lines {
+        MentionLines::Whole if len > MAX_MENTION_BODY_BYTES as u64 => {
+            return Err(MentionReadError::TooLarge);
+        }
+        MentionLines::Whole => None,
+        MentionLines::Inclusive { start, end } if start > 0 && start <= end => {
+            Some(start as usize..=end as usize)
+        }
+        _ => return Err(MentionReadError::Unavailable),
+    };
+    let mut body = MentionBody {
+        text: String::with_capacity(len.min(MAX_MENTION_BODY_BYTES as u64) as usize),
+        selection,
+        complete_lines: 0,
+        line_continues: false,
+        pending_cr: false,
+    };
+    let mut digest = FileReadDigest::new();
+    let mut buffer = [0; MENTION_READ_CHUNK_BYTES];
+    let mut carry = 0;
+    let mut remaining = len;
+    while remaining > 0 {
+        if cancel.is_cancelled() {
+            return Err(MentionReadError::Unavailable);
+        }
+        let limit = carry + remaining.min((buffer.len() - carry) as u64) as usize;
+        let read = reader
+            .read(&mut buffer[carry..limit])
+            .map_err(|_| MentionReadError::Unavailable)?;
+        if read == 0 || cancel.is_cancelled() {
+            return Err(MentionReadError::Unavailable);
+        }
+        if buffer[carry..carry + read].contains(&0) {
+            return Err(MentionReadError::Binary);
+        }
+        remaining -= read as u64;
+        let bytes = &buffer[..carry + read];
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..error.valid_up_to()]).expect("validated UTF-8 prefix")
+            }
+            Err(_) => return Err(MentionReadError::Binary),
+        };
+        digest.push(text);
+        body.push(text)?;
+        let valid = text.len();
+        let read_end = bytes.len();
+        carry = read_end - valid;
+        buffer.copy_within(valid..read_end, 0);
+    }
+    if cancel.is_cancelled()
+        || reader
+            .read(&mut buffer[..1])
+            .map_err(|_| MentionReadError::Unavailable)?
+            != 0
+        || cancel.is_cancelled()
+    {
+        return Err(MentionReadError::Unavailable);
+    }
+    if carry != 0 {
+        return Err(MentionReadError::Binary);
+    }
+    body.finish(digest.finish())
+}
+
+struct MentionBody {
+    text: String,
+    selection: Option<RangeInclusive<usize>>,
+    complete_lines: usize,
+    line_continues: bool,
+    pending_cr: bool,
+}
+
+impl MentionBody {
+    fn append(&mut self, text: &str) -> Result<(), MentionReadError> {
+        if text.len() > MAX_MENTION_BODY_BYTES - self.text.len() {
+            return Err(MentionReadError::TooLarge);
+        }
+        self.text.push_str(text);
+        Ok(())
+    }
+
+    fn push(&mut self, text: &str) -> Result<(), MentionReadError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if self.selection.is_none() {
+            self.append(text)?;
+            self.complete_lines += text.bytes().filter(|byte| *byte == b'\n').count();
+            self.line_continues = !text.ends_with('\n');
+            return Ok(());
+        }
+        for fragment in text.split_inclusive('\n') {
+            let line = self.complete_lines + 1;
+            let newline = fragment.ends_with('\n');
+            if let Some(selection) = self
+                .selection
+                .as_ref()
+                .filter(|range| range.contains(&line))
+            {
+                if !self.line_continues && line != *selection.start() {
+                    self.append("\n")?;
+                }
+                let content = fragment.strip_suffix('\n').unwrap_or(fragment);
+                if std::mem::take(&mut self.pending_cr) && !content.is_empty() {
+                    self.append("\r")?;
+                }
+                if let Some(prefix) = content.strip_suffix('\r') {
+                    self.pending_cr = !newline;
+                    self.append(prefix)?;
+                } else {
+                    self.append(content)?;
+                }
+            }
+            self.line_continues = !newline;
+            self.complete_lines += usize::from(newline);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, digest: [u8; 32]) -> Result<MentionRead, MentionReadError> {
+        let total_lines = self.complete_lines + usize::from(self.line_continues);
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|range| *range.end() > total_lines)
+        {
+            return Err(MentionReadError::Unavailable);
+        }
+        if self.pending_cr {
+            self.append("\r")?;
+        }
+        Ok(MentionRead {
+            body: self.text,
+            digest,
+            total_lines,
+            covered_range: self
+                .selection
+                .or_else(|| (total_lines != 0).then_some(1..=total_lines)),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -700,6 +930,145 @@ mod tests {
 
     fn key(cwd: &Path, path: &str) -> FileReadKey {
         track_key(cwd, None, FileReadPathMode::Logical, Path::new(path))
+    }
+
+    #[test]
+    fn mention_native_range_keeps_bounded_buffer_and_full_file_evidence() {
+        use protocol::file_mention::MentionLines::{Inclusive, Whole};
+
+        let text = format!(
+            "\u{feff}{}🦀\r\npicked\r\nfinal",
+            "x".repeat(MAX_MENTION_BODY_BYTES + 13)
+        );
+        let cancel = CancellationToken::new();
+        for chunk_size in [1, 3, 4096, MENTION_READ_CHUNK_BYTES] {
+            let mut reader = MentionChunkReader::new(&text, chunk_size);
+            let read = read_mention_text(
+                &mut reader,
+                text.len() as u64,
+                Inclusive { start: 2, end: 3 },
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(read.body, "picked\nfinal");
+            assert_eq!(read.digest, file_read_digest(&text));
+            assert_eq!(
+                read.digest,
+                file_read_digest(&text[3..].replace("\r\n", "\n"))
+            );
+            assert_eq!(read.total_lines, 3);
+            assert_eq!(read.covered_range, Some(2..=3));
+            assert!(reader.largest_request <= MENTION_READ_CHUNK_BYTES);
+        }
+        for lines in [Whole, Inclusive { start: 1, end: 3 }] {
+            let read = read_mention_text(text.as_bytes(), text.len() as u64, lines, &cancel);
+            assert_eq!(read.unwrap_err(), MentionReadError::TooLarge);
+        }
+        for lines in [
+            Inclusive { start: 3, end: 4 },
+            Inclusive { start: 0, end: 1 },
+        ] {
+            let read = read_mention_text(text.as_bytes(), text.len() as u64, lines, &cancel);
+            assert_eq!(read.unwrap_err(), MentionReadError::Unavailable);
+        }
+    }
+
+    #[test]
+    fn mention_native_range_discards_partial_or_cancelled_reads() {
+        use protocol::file_mention::MentionLines::Inclusive;
+
+        let text = "picked\r\nlonger final line";
+        let lines = Inclusive { start: 1, end: 1 };
+        for len in [text.len() - 1, text.len() + 1] {
+            let read = read_mention_text(
+                text.as_bytes(),
+                len as u64,
+                lines,
+                &CancellationToken::new(),
+            );
+            assert_eq!(read.unwrap_err(), MentionReadError::Unavailable);
+        }
+        let mut reader = MentionChunkReader::new(text, 3);
+        reader.fail_after = Some(12);
+        let read = read_mention_text(reader, text.len() as u64, lines, &CancellationToken::new());
+        assert_eq!(read.unwrap_err(), MentionReadError::Unavailable);
+        let cancel = CancellationToken::new();
+        let mut reader = MentionChunkReader::new(text, 3);
+        reader.cancel_after = Some((12, cancel.clone()));
+        let read = read_mention_text(reader, text.len() as u64, lines, &cancel);
+        assert_eq!(read.unwrap_err(), MentionReadError::Unavailable);
+
+        for bytes in [
+            b"picked\n\xff".as_slice(),
+            b"picked\n\0".as_slice(),
+            b"picked\n\xf0\x9f".as_slice(),
+        ] {
+            let read =
+                read_mention_text(bytes, bytes.len() as u64, lines, &CancellationToken::new());
+            assert_eq!(read.unwrap_err(), MentionReadError::Binary);
+        }
+    }
+
+    #[test]
+    fn mention_rejects_nul_beyond_the_initial_read() {
+        let text = format!("{}\nselected\0data\n", "x".repeat(MENTION_READ_CHUNK_BYTES));
+        for line in [1, 2] {
+            let range = MentionLines::Inclusive {
+                start: line,
+                end: line,
+            };
+            let read = read_mention_text(
+                text.as_bytes(),
+                text.len() as u64,
+                range,
+                &CancellationToken::new(),
+            );
+            assert_eq!(read.unwrap_err(), MentionReadError::Binary);
+        }
+    }
+
+    struct MentionChunkReader<'a> {
+        remaining: &'a [u8],
+        chunk_size: usize,
+        bytes_read: usize,
+        largest_request: usize,
+        fail_after: Option<usize>,
+        cancel_after: Option<(usize, CancellationToken)>,
+    }
+
+    impl<'a> MentionChunkReader<'a> {
+        fn new(text: &'a str, chunk_size: usize) -> Self {
+            Self {
+                remaining: text.as_bytes(),
+                chunk_size,
+                bytes_read: 0,
+                largest_request: 0,
+                fail_after: None,
+                cancel_after: None,
+            }
+        }
+    }
+
+    impl std::io::Read for MentionChunkReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self
+                .fail_after
+                .is_some_and(|limit| self.bytes_read >= limit)
+            {
+                return Err(std::io::Error::other("fixture read error"));
+            }
+            self.largest_request = self.largest_request.max(buffer.len());
+            let size = self.chunk_size.min(buffer.len()).min(self.remaining.len());
+            buffer[..size].copy_from_slice(&self.remaining[..size]);
+            self.remaining = &self.remaining[size..];
+            self.bytes_read += size;
+            if let Some((limit, cancel)) = &self.cancel_after {
+                if self.bytes_read >= *limit {
+                    cancel.cancel();
+                }
+            }
+            Ok(size)
+        }
     }
 
     #[test]

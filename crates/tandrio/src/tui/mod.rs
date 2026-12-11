@@ -29,11 +29,13 @@ mod tool_renderers;
 mod transcript;
 mod turn_status;
 mod wrap;
+pub use app::ChangesTurnScope;
 pub use app::TuiView;
 pub(crate) use clipboard::prewarm_image_pasteboard;
 pub use git_header::*;
 pub use input_box::*;
 pub use markdown::*;
+pub(crate) use overlays::changes::sanitize_single_line_display;
 pub(crate) use rail::changes_snapshot_applies;
 pub use render::*;
 pub use scrollback::{AnchorPoint, ContentRegion, Focus, ScrollAnchor};
@@ -249,9 +251,13 @@ mod tests {
         );
         v.system("dumped", SystemKind::Info);
         assert_eq!(
-            v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume {
-                entries: Vec::new()
-            })),
+            v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+                crate::ui::ResumeOverlayUpdate::Reset {
+                    generation: 1,
+                    scanning: false,
+                    entries: Vec::new(),
+                },
+            ))),
             OverlayAck::Hosted
         );
         assert_eq!(

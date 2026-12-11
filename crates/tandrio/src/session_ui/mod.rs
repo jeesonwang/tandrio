@@ -65,17 +65,20 @@ use event_loop::{run_session_loop_with_max_turns, spawn_crossterm_events};
 pub(crate) use event_loop::{CapturedTerminalEvent, TerminalEventCapture};
 #[cfg(test)]
 pub(crate) use overlay_build::{
-    cached_skill, copy_overlay_from_items, finish_skills_reload, handle_model_command,
-    model_overlay_from, open_mcps_overlay, open_session_picker, open_skills_overlay,
-    preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay, reload_model_catalog,
-    rename_overlay_from, resume_picker_entries, rewind_picks_from_items, rewind_preview,
-    show_rewind_report, skills_overlay_items, status_overlay_from, toggle_skill_enabled,
-    try_invoke_skill, SkillReloadContext, SkillToggleContext,
+    cached_skill, copy_overlay_from_items, entry_from_scan_meta, finish_skills_reload,
+    handle_model_command, model_overlay_from, open_mcps_overlay, open_session_picker,
+    open_skills_overlay, preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay,
+    reload_model_catalog, rename_overlay_from, resolve_parent_session_name, resume_picker_entries,
+    rewind_picks_from_items, rewind_preview, show_rewind_report, skills_overlay_items,
+    status_overlay_from, toggle_skill_enabled, try_invoke_skill, SkillReloadContext,
+    SkillToggleContext,
 };
 pub(crate) use overlay_build::{is_removed_skill_slash, unknown_skill_parts};
 pub(crate) use runtime::RouteMemory;
 #[cfg(test)]
-pub(crate) use runtime::{AfterCancel, CancelWait, SessionRuntime, StatusSnapshot};
+pub(crate) use runtime::{
+    AfterCancel, CancelWait, ResumeScanTestHooks, ResumeScanWorker, SessionRuntime, StatusSnapshot,
+};
 pub(crate) use session_ops::host_session_factory;
 #[cfg(test)]
 pub(crate) use session_ops::{
@@ -547,6 +550,8 @@ mod tests {
         v.clear_input();
         let _ = v.overlay(crate::ui::OverlayCommand::Open(
             crate::ui::OverlayOpen::Resume {
+                generation: 1,
+                scanning: false,
                 entries: vec![SessionPickerEntry {
                     path: PathBuf::from("/tmp/a.jsonl"),
                     title: "A".into(),
@@ -555,6 +560,7 @@ mod tests {
                     id: None,
                     created_at: None,
                     git_branch: None,
+                    creation_source: None,
                 }],
             },
         ));
@@ -2997,6 +3003,7 @@ id = "gpt-5-mini"
             ConversationItem::SessionMeta(protocol::SessionMetaItem {
                 title: Some("Fix picker wrap".into()),
                 manual: true,
+                creation_source: None,
             }),
             ConversationItem::indexed_user("second turn", 2),
         ];
@@ -3783,6 +3790,9 @@ models = [{ id = "a-model" }]
     let session_dir = handle.session_path().parent().unwrap().to_path_buf();
     let (subagent_submit_tx, subagent_submit_rx) = mpsc::unbounded_channel();
     let (subagent_cancel_tx, subagent_cancel_rx) = mpsc::unbounded_channel();
+    let (resume_scan_tx, resume_scan_rx) = mpsc::unbounded_channel();
+    let (resume_preview_tx, resume_preview_rx) = mpsc::unbounded_channel();
+    let resume_worker = runtime::ResumeScanWorker::new(resume_scan_tx);
     let mut rt = runtime::SessionRuntime {
         handle,
         permission,
@@ -3848,6 +3858,14 @@ models = [{ id = "a-model" }]
         subagent_submit_rx,
         subagent_cancel_tx,
         subagent_cancel_rx,
+        resume_scan_generation: 0,
+        resume_overlay_active: false,
+        resume_scanned_paths: std::collections::BTreeMap::new(),
+        resume_scan_rx,
+        resume_preview_tx,
+        resume_preview_rx,
+        resume_worker,
+        resume_scan_hooks: None,
     };
 
     let cmd_dir = tempfile::tempdir().unwrap();

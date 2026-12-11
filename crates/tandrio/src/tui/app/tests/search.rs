@@ -25,6 +25,8 @@ fn all_searchable_modals_highlight_matches_and_keep_consistent_selection_styles(
     let cases = [
         (
             OverlayOpen::Resume {
+                generation: 1,
+                scanning: false,
                 entries: vec![picker_entry("/tmp/code.jsonl", "Code review", "1h ago")],
             },
             "CODE",

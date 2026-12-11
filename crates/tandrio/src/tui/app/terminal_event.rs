@@ -234,6 +234,7 @@ impl TuiView {
                     || self.overlays.effort.is_some()
                     || self.overlays.fork.is_some()
                     || self.overlays.tasks.is_some()
+                    || self.overlays.changes.is_some()
                     || self.overlays.queue_focused() =>
             {
                 None

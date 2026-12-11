@@ -1281,6 +1281,8 @@ fn permission_paste_preserves_hidden_mcps_query() {
 fn permission_paste_preserves_hidden_resume_query() {
     assert_permission_paste_preserves_modal_query(
         OverlayOpen::Resume {
+            generation: 1,
+            scanning: false,
             entries: vec![picker_entry(
                 "/tmp/review.jsonl",
                 "review session",

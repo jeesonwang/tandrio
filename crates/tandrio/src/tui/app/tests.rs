@@ -42,6 +42,7 @@ fn picker_entry(path: &str, title: &str, detail: &str) -> SessionPickerEntry {
         id: None,
         created_at: None,
         git_branch: None,
+        creation_source: None,
     }
 }
 

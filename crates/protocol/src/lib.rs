@@ -8,6 +8,7 @@ pub use content_workspace::{
 pub mod delivery;
 pub mod display;
 pub mod error;
+pub mod file_mention;
 pub mod image;
 mod prompt_cache;
 pub mod thinking;

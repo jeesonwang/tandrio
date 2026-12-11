@@ -20,6 +20,8 @@ impl TuiView {
     pub(crate) fn bind_changes(&mut self, session_id: &str) {
         self.changes_generation = self.changes_generation.saturating_add(1);
         self.bound_changes_session = session_id.to_string();
+        self.active_parent_turn_id = None;
+        self.bound_changes_parent_name = None;
         self.changes = tools::TurnDiffSnapshot {
             parent_session_id: session_id.to_string(),
             turn_id: None,
@@ -28,6 +30,35 @@ impl TuiView {
             files: Vec::new(),
         };
         self.dirty = true;
+    }
+
+    pub(crate) fn changes_loading_for_new_turn(&self) -> bool {
+        self.active_parent_turn_id
+            .as_deref()
+            .is_some_and(|id| self.changes.turn_id.as_deref() != Some(id))
+    }
+
+    pub(crate) fn changes_turn_scope(&self) -> ChangesTurnScope {
+        if self.active_parent_turn_id.is_some() {
+            ChangesTurnScope::CurrentTurn
+        } else if self.changes.turn_id.is_some() {
+            ChangesTurnScope::LastCompletedTurn
+        } else {
+            ChangesTurnScope::None
+        }
+    }
+
+    pub(super) fn changes_viewport_metrics(&self) -> (usize, usize) {
+        let area = self.overlay_area_for(self.geometry.rail_area);
+        let ctx = changes_overlay::ChangesRenderContext {
+            snapshot: &self.changes,
+            loading_new_turn: self.changes_loading_for_new_turn(),
+            turn_scope: self.changes_turn_scope(),
+            parent_session_id: &self.bound_changes_session,
+            parent_session_name: self.bound_changes_parent_name.as_deref(),
+            in_subagent: !self.subagent_view_stack.is_empty(),
+        };
+        changes_overlay::viewport_metrics(area, &ctx)
     }
 
     #[cfg(test)]
@@ -137,7 +168,8 @@ impl TuiView {
         if snapshot == &self.changes {
             return;
         }
-        let paint_changed = changes_paint_key(&self.changes) != changes_paint_key(snapshot);
+        let paint_changed = changes_paint_key(&self.changes) != changes_paint_key(snapshot)
+            || self.overlays.changes.is_some();
         self.changes = snapshot.clone();
         if paint_changed {
             self.dirty = true;
@@ -253,6 +285,23 @@ impl TuiView {
     fn rail_animation_active(&self) -> bool {
         self.rail_frame_valid && !self.modal_card_open() && !self.rail_running_cells.is_empty()
     }
+
+    fn dismiss_overlays_for_permission(&mut self) {
+        self.invalidate_rail_frame();
+        self.overlays.help = None;
+        self.overlays.prompt_history = None;
+        self.overlays.settings = None;
+        self.overlays.copy = None;
+        self.overlays.status = None;
+        self.overlays.subagents = None;
+        self.overlays.close(OverlayKind::Agents);
+        self.overlays.close(OverlayKind::Changes);
+        self.overlays.model = None;
+        self.overlays.effort = None;
+        self.overlays.fork = None;
+        self.overlays.rename = None;
+        self.overlays.yield_queue();
+    }
 }
 
 fn upsert_subagent(rows: &mut Vec<tools::AgentSnapshot>, snapshot: tools::AgentSnapshot) {
@@ -321,6 +370,18 @@ impl SessionView for TuiView {
         }
         if matches!(event, SessionEvent::TurnEnded { .. }) {
             self.branch_cache.request_refresh();
+        }
+        match event {
+            SessionEvent::PromptStarted { prompt_id, .. } => {
+                self.active_parent_turn_id = Some(prompt_id.clone());
+            }
+            SessionEvent::BackgroundWakeStarted { turn_id, .. } => {
+                self.active_parent_turn_id = Some(turn_id.clone());
+            }
+            SessionEvent::TurnEnded { .. } | SessionEvent::Error { .. } => {
+                self.active_parent_turn_id = None;
+            }
+            _ => {}
         }
         if let SessionEvent::TodosUpdated {
             items, generation, ..
@@ -770,6 +831,17 @@ impl SessionView for TuiView {
         TuiView::set_changes(self, snapshot);
     }
 
+    fn set_changes_parent_name(&mut self, name: Option<&str>) {
+        let next = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        if self.bound_changes_parent_name != next {
+            self.bound_changes_parent_name = next;
+            self.dirty = true;
+        }
+    }
+
     fn needs_running_task_poll(&self) -> bool {
         !self.running.is_empty()
     }
@@ -819,6 +891,8 @@ impl SessionView for TuiView {
             self.close_modal();
         }
         self.root_session_id.clear();
+        self.active_parent_turn_id = None;
+        self.bound_changes_parent_name = None;
         self.active_spawned_foreground_bashes.clear();
         self.subagent_view_stack.clear();
         self.subagent_mirrors.clear();
@@ -1124,19 +1198,7 @@ impl TuiView {
             grant_label,
         } = params;
         self.cancel_esc_arm();
-        self.invalidate_rail_frame();
-        self.overlays.help = None;
-        self.overlays.prompt_history = None;
-        self.overlays.settings = None;
-        self.overlays.copy = None;
-        self.overlays.status = None;
-        self.overlays.subagents = None;
-        self.overlays.close(OverlayKind::Agents);
-        self.overlays.model = None;
-        self.overlays.effort = None;
-        self.overlays.fork = None;
-        self.overlays.rename = None;
-        self.overlays.yield_queue();
+        self.dismiss_overlays_for_permission();
         permission_overlay::clear_state(self);
 
         let mut state = PermissionCardState::new(name, summary);
