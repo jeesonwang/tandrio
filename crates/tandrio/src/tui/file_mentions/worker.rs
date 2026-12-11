@@ -166,7 +166,6 @@ struct WalkProgress {
     walk_finished_at: Option<Instant>,
     dirty_files: HashSet<String>,
     dirty_done: bool,
-    waiters: usize,
 }
 
 struct WalkState {
@@ -196,6 +195,8 @@ pub(crate) struct MentionSearchEngine {
     active_walk: Option<Arc<WalkState>>,
     #[cfg(test)]
     walk_history: Vec<Arc<WalkState>>,
+    #[cfg(test)]
+    query_handles: Vec<JoinHandle<()>>,
     next_walk_generation: u64,
     active_query: Option<ActiveQueryControl>,
     updates_tx: mpsc::Sender<MentionSearchUpdate>,
@@ -222,6 +223,8 @@ impl MentionSearchEngine {
             active_walk: None,
             #[cfg(test)]
             walk_history: Vec::new(),
+            #[cfg(test)]
+            query_handles: Vec::new(),
             next_walk_generation: 1,
             active_query: None,
             updates_tx,
@@ -264,7 +267,6 @@ impl MentionSearchEngine {
                 walk_finished_at: None,
                 dirty_files: HashSet::new(),
                 dirty_done: !scope_valid,
-                waiters: 0,
             }),
             condvar: Condvar::new(),
         });
@@ -293,11 +295,7 @@ impl MentionSearchEngine {
                     let mut progress = walk_deep.progress.lock().unwrap_or_else(|e| e.into_inner());
                     progress.paths.push(path);
                     progress.timestamps.push(ts);
-                    let has_waiters = progress.waiters > 0;
                     drop(progress);
-                    if has_waiters {
-                        walk_deep.condvar.notify_all();
-                    }
                     !walk_deep.cancel.load(Ordering::Acquire)
                 });
 
@@ -312,21 +310,29 @@ impl MentionSearchEngine {
                     };
                     let finished_at = backend.now();
                     let cache_vec = (*paths_arc).clone();
-                    {
+                    let wrote_cache = {
                         let mut cache_guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        cache_guard.insert_deep(
-                            DirCacheKey {
-                                workspace_root: ws_root,
-                                dir_prefix: prefix,
-                            },
-                            cache_vec,
-                            finished_at,
-                        );
-                    }
+                        if walk_deep.cancel.load(Ordering::Acquire) {
+                            false
+                        } else {
+                            cache_guard.insert_deep(
+                                DirCacheKey {
+                                    workspace_root: ws_root,
+                                    dir_prefix: prefix,
+                                },
+                                cache_vec,
+                                finished_at,
+                            );
+                            true
+                        }
+                    };
                     let mut progress = walk_deep.progress.lock().unwrap_or_else(|e| e.into_inner());
                     progress.walk_done = true;
-                    progress.walk_completed = true;
-                    progress.walk_finished_at = Some(finished_at);
+                    progress.walk_completed =
+                        wrote_cache && !walk_deep.cancel.load(Ordering::Acquire);
+                    if progress.walk_completed {
+                        progress.walk_finished_at = Some(finished_at);
+                    }
                 } else {
                     let mut progress = walk_deep.progress.lock().unwrap_or_else(|e| e.into_inner());
                     progress.walk_done = true;
@@ -411,7 +417,11 @@ impl MentionSearchEngine {
             updates_tx: self.updates_tx.clone(),
         };
 
-        std::thread::spawn(move || run_query_task(task));
+        let handle = std::thread::spawn(move || run_query_task(task));
+        #[cfg(test)]
+        self.query_handles.push(handle);
+        #[cfg(not(test))]
+        drop(handle);
 
         immediate_ranked
     }
@@ -498,14 +508,38 @@ impl MentionSearchEngine {
                 break;
             }
             let slice = (deadline - now).min(CUSTOM_CLOCK_WAIT_SLICE);
-            progress.waiters += 1;
-            let (mut guard, _) = walk
+            let (guard, _) = walk
                 .condvar
                 .wait_timeout(progress, slice)
                 .unwrap_or_else(|e| e.into_inner());
-            guard.waiters -= 1;
             progress = guard;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn join_queries_for_test(&mut self) {
+        for handle in self.query_handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_scan_for_test(
+        &self,
+        workspace_root: &Path,
+        dir_prefix: &str,
+    ) -> Option<super::CachedDirScan> {
+        let now = self.backend.now();
+        let cache_guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache_guard
+            .get(
+                &DirCacheKey {
+                    workspace_root: workspace_root.to_path_buf(),
+                    dir_prefix: dir_prefix.to_string(),
+                },
+                now,
+            )
+            .cloned()
     }
 
     #[cfg(test)]
@@ -608,6 +642,17 @@ impl QueryTaskContext {
 
     fn send_update(&self, update: MentionSearchUpdate) {
         let _ = self.updates_tx.send(update);
+    }
+
+    fn with_live_cache(&self, f: impl FnOnce(&mut MentionDirCache)) -> bool {
+        let mut cache_guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            return false;
+        }
+        if !self.walk.cancel.load(Ordering::Acquire) {
+            f(&mut cache_guard);
+        }
+        true
     }
 
     fn finish_with(
@@ -758,13 +803,17 @@ fn run_query_task(ctx: QueryTaskContext) {
     // 3. Publish deep matches when non-empty.
     if !deep_hits.is_empty() {
         if !timed_out && walk_completed {
-            let mut cache_guard = ctx.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache_guard.insert_ranked(
-                ctx.cache_key.clone(),
-                ctx.scope.normalized_needle.clone(),
-                deep_hits.clone(),
-                ctx.backend.now(),
-            );
+            let ranked_at = ctx.backend.now();
+            if !ctx.with_live_cache(|cache_guard| {
+                cache_guard.insert_ranked(
+                    ctx.cache_key.clone(),
+                    ctx.scope.normalized_needle.clone(),
+                    deep_hits.clone(),
+                    ranked_at,
+                );
+            }) {
+                return;
+            }
         }
         if ctx.is_cancelled() {
             return;
@@ -803,12 +852,10 @@ fn run_query_task(ctx: QueryTaskContext) {
         enumerated.map(|entries| {
             // Avoid extending an older walk's unexpired deep_files TTL when the current walk timed out.
             if walk_completed || !has_nonempty_deep_cache {
-                let mut cache_guard = ctx.cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache_guard.insert_shallow(
-                    ctx.cache_key.clone(),
-                    entries.clone(),
-                    ctx.backend.now(),
-                );
+                let shallow_at = ctx.backend.now();
+                let _ = ctx.with_live_cache(|cache_guard| {
+                    cache_guard.insert_shallow(ctx.cache_key.clone(), entries.clone(), shallow_at);
+                });
             } else {
                 can_cache_ranked = false;
             }
@@ -839,13 +886,17 @@ fn run_query_task(ctx: QueryTaskContext) {
 
     if !shallow_hits.is_empty() {
         if can_cache_ranked {
-            let mut cache_guard = ctx.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache_guard.insert_ranked(
-                ctx.cache_key.clone(),
-                ctx.scope.normalized_needle.clone(),
-                shallow_hits.clone(),
-                ctx.backend.now(),
-            );
+            let ranked_at = ctx.backend.now();
+            if !ctx.with_live_cache(|cache_guard| {
+                cache_guard.insert_ranked(
+                    ctx.cache_key.clone(),
+                    ctx.scope.normalized_needle.clone(),
+                    shallow_hits.clone(),
+                    ranked_at,
+                );
+            }) {
+                return;
+            }
         }
         if ctx.is_cancelled() {
             return;
@@ -857,21 +908,31 @@ fn run_query_task(ctx: QueryTaskContext) {
     // 5. If deep timed out AND shallow found nothing, preserve valid cached candidates if any.
     if timed_out {
         if let Some(cached_hits) = preserved_candidates {
+            if ctx.is_cancelled() {
+                return;
+            }
             ctx.finish_with(cached_hits, false, true, true);
             return;
         }
     }
 
     if !timed_out && walk_completed {
-        let mut cache_guard = ctx.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache_guard.insert_ranked(
-            ctx.cache_key.clone(),
-            ctx.scope.normalized_needle.clone(),
-            Vec::new(),
-            ctx.backend.now(),
-        );
+        let ranked_at = ctx.backend.now();
+        if !ctx.with_live_cache(|cache_guard| {
+            cache_guard.insert_ranked(
+                ctx.cache_key.clone(),
+                ctx.scope.normalized_needle.clone(),
+                Vec::new(),
+                ranked_at,
+            );
+        }) {
+            return;
+        }
     }
 
+    if ctx.is_cancelled() {
+        return;
+    }
     ctx.finish_with(Vec::new(), false, timed_out, false);
 }
 
@@ -960,13 +1021,11 @@ fn wait_for_walk_or_deadline(ctx: &QueryTaskContext, deadline: Instant) -> Optio
         if slice.is_zero() {
             continue;
         }
-        progress.waiters += 1;
-        let (mut guard, _) = ctx
+        let (guard, _) = ctx
             .walk
             .condvar
             .wait_timeout(progress, slice)
             .unwrap_or_else(|e| e.into_inner());
-        guard.waiters -= 1;
         progress = guard;
     }
 }
@@ -2054,5 +2113,143 @@ mod tests {
             ng_updates[0].hits.first().map(|h| h.path.as_str()),
             Some("f_5049.txt")
         );
+    }
+
+    #[test]
+    fn cancelled_walk_and_cancelled_query_do_not_overwrite_newer_cache_entries() {
+        use std::sync::atomic::AtomicBool;
+
+        // 1. Walk 1 returns true right as begin_popup_walk starts Walk 2 and populates cache;
+        //    Walk 1's subsequent cancel check inside cache.lock() prevents overwriting Walk 2.
+        let dir1 = tempfile::tempdir().unwrap();
+        let root1 = dir1.path().to_path_buf();
+        let t0 = Instant::now();
+
+        let walk_idx = Arc::new(AtomicUsize::new(0));
+        let walk_idx_hook = Arc::clone(&walk_idx);
+        let w1_arm_now_gate = Arc::new(AtomicBool::new(false));
+        let w1_arm_now_gate_enum = Arc::clone(&w1_arm_now_gate);
+        let w1_arm_now_gate_clock = Arc::clone(&w1_arm_now_gate);
+        let (w1_before_cache_tx, w1_before_cache_rx) = mpsc::channel();
+        let (w1_release_tx, w1_release_rx) = mpsc::channel();
+        let w1_release_rx = Mutex::new(w1_release_rx);
+
+        let hooks_walk = MentionWorkerHooks {
+            enumerate_deep: Arc::new(move |_, _, sink| {
+                let idx = walk_idx_hook.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    let ok = sink("stale_walk1.rs".to_string());
+                    w1_arm_now_gate_enum.store(true, Ordering::SeqCst);
+                    ok
+                } else {
+                    sink("fresh_walk2.rs".to_string())
+                }
+            }),
+            enumerate_shallow: Arc::new(|_, _, _| Some(Vec::new())),
+            git_dirty: Arc::new(|_| HashSet::new()),
+            now: Arc::new(move || {
+                if w1_arm_now_gate_clock.swap(false, Ordering::SeqCst) {
+                    let _ = w1_before_cache_tx.send(());
+                    let _ = w1_release_rx.lock().unwrap().recv();
+                }
+                t0
+            }),
+        };
+
+        let mut engine = MentionSearchEngine::with_hooks(hooks_walk);
+        let gen1 = engine.begin_popup_walk(root1.clone(), String::new());
+        w1_before_cache_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+
+        let gen2 = engine.begin_popup_walk(root1.clone(), String::new());
+        engine.wait_for_walk_done_for_test(gen2, Duration::from_secs(2));
+        engine.submit_query(make_query(1, gen2, root1.clone(), "@fresh"));
+        engine.drain_for_test(Duration::from_secs(2));
+        let _ = engine.poll_updates();
+
+        // Unblock Walk 1 right before cache.lock() and verify Walk 2's cache stays intact.
+        w1_release_tx.send(()).unwrap();
+        engine.wait_for_walk_done_for_test(gen1, Duration::from_secs(2));
+        assert!(engine.walk_cancelled_for_test(gen1));
+
+        let scan = engine
+            .cached_scan_for_test(&root1, "")
+            .expect("walk 2 cache entry must survive");
+        assert_eq!(
+            scan.deep_files.as_deref(),
+            Some(&vec!["fresh_walk2.rs".to_string()])
+        );
+        assert!(
+            engine
+                .submit_query(make_query(2, gen2, root1, "@fresh"))
+                .is_some(),
+            "stale walk 1 must not clear walk 2's ranked_queries"
+        );
+
+        // 2. Query 1 returns from enumerate_shallow right as Query 2 supersedes it and populates cache;
+        //    Query 1's cancel check inside cache.lock() prevents writing stale shallow/ranked data.
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path().to_path_buf();
+        fs::create_dir(root2.join("src")).unwrap();
+
+        let shallow_idx = Arc::new(AtomicUsize::new(0));
+        let shallow_idx_hook = Arc::clone(&shallow_idx);
+        let q1_arm_now_gate = Arc::new(AtomicBool::new(false));
+        let q1_arm_now_gate_shallow = Arc::clone(&q1_arm_now_gate);
+        let q1_arm_now_gate_clock = Arc::clone(&q1_arm_now_gate);
+        let (q1_before_cache_tx, q1_before_cache_rx) = mpsc::channel();
+        let (q1_release_tx, q1_release_rx) = mpsc::channel();
+        let q1_release_rx = Mutex::new(q1_release_rx);
+
+        let hooks_query = MentionWorkerHooks {
+            enumerate_deep: Arc::new(|_, _, _| true),
+            enumerate_shallow: Arc::new(move |_, _, _| {
+                let idx = shallow_idx_hook.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    q1_arm_now_gate_shallow.store(true, Ordering::SeqCst);
+                    Some(vec!["src/stale_item.rs".to_string()])
+                } else {
+                    Some(vec!["src/fresh_item.rs".to_string()])
+                }
+            }),
+            git_dirty: Arc::new(|_| HashSet::new()),
+            now: Arc::new(move || {
+                if q1_arm_now_gate_clock.swap(false, Ordering::SeqCst) {
+                    let _ = q1_before_cache_tx.send(());
+                    let _ = q1_release_rx.lock().unwrap().recv();
+                }
+                t0
+            }),
+        };
+
+        let mut engine2 = MentionSearchEngine::with_hooks(hooks_query);
+        let g = engine2.begin_popup_walk(root2.clone(), "src".to_string());
+        engine2.wait_for_walk_done_for_test(g, Duration::from_secs(2));
+
+        engine2.submit_query(make_query(10, g, root2.clone(), "@src/item"));
+        q1_before_cache_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+
+        engine2.submit_query(make_query(11, g, root2.clone(), "@src/item"));
+        engine2.drain_for_test(Duration::from_secs(2));
+        let _ = engine2.poll_updates();
+
+        q1_release_tx.send(()).unwrap();
+        engine2.join_queries_for_test();
+
+        let scan2 = engine2
+            .cached_scan_for_test(&root2, "src")
+            .expect("query 2 shallow cache must survive");
+        assert_eq!(
+            scan2.shallow_entries.as_deref(),
+            Some(&vec!["src/fresh_item.rs".to_string()])
+        );
+        let preview = engine2
+            .submit_query(make_query(12, g, root2, "@src/item"))
+            .expect("query 2 ranked_queries must remain intact");
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].path, "src/fresh_item.rs");
     }
 }
