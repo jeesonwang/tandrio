@@ -2268,3 +2268,60 @@ fn rail_control_click_uses_committed_hit_geometry_without_changing_focus() {
     assert!(v.selection.is_none());
     assert!(v.text_selection.is_none());
 }
+
+#[test]
+fn clicking_rail_changes_summary_opens_changes_panel() {
+    use crate::tui::rail::RailControl;
+    use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen};
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.bind_changes("parent-1");
+    v.set_changes(&bound_changes(
+        "parent-1",
+        ChangesAvailability::Ready,
+        2,
+        vec![FileChangeSnapshot {
+            path: "src/a.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            additions: Some(2),
+            deletions: Some(1),
+        }],
+    ));
+    v.draw().expect("rail changes frame");
+    assert!(buffer_has(&v, "🗋 1 • +2 -1"), "{}", v.test_backend());
+
+    let (_, changes_rect) = v
+        .geometry
+        .rail_controls
+        .iter()
+        .find(|(control, _)| *control == RailControl::OpenChanges)
+        .copied()
+        .expect("rail changes control rect");
+
+    // Press inside and release outside cancels arm and returns None.
+    assert!(v
+        .handle_crossterm(mouse_down(changes_rect.x, changes_rect.y))
+        .is_none());
+    assert!(v.rail_control_arm.is_some());
+    assert!(v.handle_crossterm(mouse_up(0, 0)).is_none());
+    assert!(v.rail_control_arm.is_none());
+    assert!(!v.rail_press);
+
+    // Click and release inside rail changes badge returns OpenChanges.
+    assert!(v
+        .handle_crossterm(mouse_down(changes_rect.x, changes_rect.y))
+        .is_none());
+    assert_eq!(
+        v.handle_crossterm(mouse_up(changes_rect.x, changes_rect.y)),
+        Some(InputEvent::OpenChanges)
+    );
+
+    // Dispatching OpenChanges opens OverlayKind::Changes with title "Changes this turn".
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    assert!(v.overlay_open(OverlayKind::Changes));
+    v.draw().expect("changes panel draw");
+    assert!(buffer_has(&v, "Changes this turn"), "{}", v.test_backend());
+}

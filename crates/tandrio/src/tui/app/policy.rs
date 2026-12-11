@@ -20,6 +20,7 @@ impl TuiView {
             || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()
+            || self.overlays.changes.is_some()
     }
 
     pub(super) fn modal_overlay_open(&self) -> bool {
@@ -62,7 +63,7 @@ impl TuiView {
         !self.card_slot_occupied()
     }
 
-    pub(super) fn composer_has_focus(&self) -> bool {
+    pub(crate) fn composer_has_focus(&self) -> bool {
         self.focus == Focus::Input && !self.modal_overlay_open()
     }
 
@@ -129,6 +130,7 @@ impl TuiView {
             || self.overlays.prompt_history.is_some()
             || self.overlays.tasks.is_some()
             || self.overlays.agents.is_some()
+            || self.overlays.changes.is_some()
     }
 
     pub(super) fn close_modal(&mut self) {
@@ -140,6 +142,7 @@ impl TuiView {
         self.overlays.close(OverlayKind::Resume);
         self.overlays.close(OverlayKind::Tasks);
         self.overlays.close(OverlayKind::Agents);
+        self.overlays.close(OverlayKind::Changes);
         self.geometry.modal_row_hits.clear();
         self.sync_queue_card_slot();
         self.dirty = true;

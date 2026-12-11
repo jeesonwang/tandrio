@@ -32,10 +32,8 @@ impl TuiView {
             });
     }
 
-    pub(super) fn handle_rail_control_release(&mut self, position: Position) -> bool {
-        let Some(arm) = self.rail_control_arm.take() else {
-            return false;
-        };
+    pub(super) fn handle_rail_control_release(&mut self, position: Position) -> Option<InputEvent> {
+        let arm = self.rail_control_arm.take()?;
         if !self.rail_frame_valid
             || !self.ignore_rail_press(position)
             || self.card_slot_occupied()
@@ -47,20 +45,21 @@ impl TuiView {
                 *control == arm.control && *rect == arm.rect && rect.contains(position)
             })
         {
-            return false;
+            return None;
         }
-        self.activate_rail_control(arm.control);
-        true
+        self.activate_rail_control(arm.control)
     }
 
-    pub(super) fn activate_rail_control(&mut self, control: RailControl) {
+    pub(super) fn activate_rail_control(&mut self, control: RailControl) -> Option<InputEvent> {
         let kind = match control {
+            RailControl::OpenChanges => {
+                self.cancel_esc_arm();
+                return Some(InputEvent::OpenChanges);
+            }
             RailControl::ToggleGroup(k) | RailControl::ToggleFilter(k) => k,
         };
         let plan = self.plan_rail_at(self.geometry.rail_area.height);
-        let Some(group) = plan.activity_groups().find(|group| group.kind == kind) else {
-            return;
-        };
+        let group = plan.activity_groups().find(|group| group.kind == kind)?;
         let active = group.total.is_none() || group.rows.iter().any(|row| row.is_active());
         self.invalidate_rail_frame();
         let state = match kind {
@@ -75,8 +74,10 @@ impl TuiView {
                     self.rail_task_refresh_requested = true;
                 }
             }
+            RailControl::OpenChanges => unreachable!(),
         }
         self.dirty = true;
+        None
     }
 
     pub(super) fn scroll_activity_group_at(&mut self, position: Position, delta: i32) -> bool {

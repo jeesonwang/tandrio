@@ -757,10 +757,14 @@ fn rail_compact_mouse_cancel_events_before_and_after_redraw_never_restore_intent
                 "resize" => {
                     v.handle_crossterm(Event::Resize(102, 31));
                 }
-                "filter" => v.activate_rail_control(control),
-                "fold" => v.activate_rail_control(RailControl::ToggleGroup(
-                    RailGroupKind::BackgroundTasks,
-                )),
+                "filter" => {
+                    let _ = v.activate_rail_control(control);
+                }
+                "fold" => {
+                    let _ = v.activate_rail_control(RailControl::ToggleGroup(
+                        RailGroupKind::BackgroundTasks,
+                    ));
+                }
                 "bind" => v.bind_rail_tasks("replacement", 5),
                 "replace" => v.replace_items(&[]),
                 "reset" => v.reset_for_session(),

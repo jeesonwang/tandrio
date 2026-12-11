@@ -5050,4 +5050,128 @@ mod tests {
         let snap = settled(&resumed).await;
         assert_eq!(file(&snap, "new.txt").status, FileChangeStatus::Added);
     }
+
+    fn edit_script(
+        path: &str,
+        old_string: &str,
+        new_string: &str,
+        call_id: &str,
+    ) -> ScriptedResponse {
+        let arguments = serde_json::json!({
+            "file_path": path,
+            "old_string": old_string,
+            "new_string": new_string,
+        })
+        .to_string();
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: call_id.into(),
+                    name: "edit_file".into(),
+                    arguments,
+                }],
+            ),
+        }])
+    }
+
+    fn init_git_repo_with_dirty_file(root: &Path) {
+        let run_git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&["init"]);
+        std::fs::write(root.join("dirty.txt"), "clean baseline\n").unwrap();
+        run_git(&["add", "dirty.txt"]);
+        run_git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init",
+        ]);
+        std::fs::write(root.join("dirty.txt"), "pre-existing dirty change\n").unwrap();
+        std::fs::write(root.join("untracked_dirty.txt"), "pre-existing untracked\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn changes_panel_shows_only_observed_turn_files() {
+        for is_git in [true, false] {
+            let workspace = tempfile::tempdir().unwrap();
+            let cwd = workspace.path();
+            if is_git {
+                init_git_repo_with_dirty_file(cwd);
+            } else {
+                std::fs::write(cwd.join("dirty.txt"), "pre-existing dirty change\n").unwrap();
+            }
+
+            let handle = open_new(
+                cwd,
+                vec![
+                    write_script("src/a.rs", "line 1\nline 2\n", "w1"),
+                    edit_script("src/a.rs", "line 2", "line 2 edited\nline 3", "e1"),
+                    bash_script(
+                        "printf '%s\\n' 'outside observer' > shell_out.txt",
+                        "b1",
+                        5000,
+                    ),
+                    text_script("done"),
+                ],
+            )
+            .await;
+
+            assert!(matches!(
+                prompt(&handle, "p1", "update src/a.rs and write shell file").await,
+                TurnOutcome::Completed { .. }
+            ));
+            assert_eq!(
+                std::fs::read_to_string(cwd.join("src/a.rs")).unwrap(),
+                "line 1\nline 2 edited\nline 3\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(cwd.join("shell_out.txt")).unwrap(),
+                "outside observer\n"
+            );
+
+            let mut updates = handle.subscribe_turn_diff();
+            let snapshot = timeout(
+                Duration::from_secs(5),
+                updates.wait_for(|snap| {
+                    snap.turn_id.as_deref() == Some("p1")
+                        && snap.availability == ChangesAvailability::Ready
+                }),
+            )
+            .await
+            .expect("turn diff snapshot should settle")
+            .unwrap()
+            .clone();
+
+            assert_eq!(snapshot.availability, ChangesAvailability::Ready);
+            assert_eq!(snapshot.files.len(), 1, "is_git={is_git}: {snapshot:?}");
+            assert_eq!(snapshot.files[0].path, "src/a.rs");
+            assert_eq!(snapshot.files[0].status, FileChangeStatus::Added);
+            assert_eq!(snapshot.files[0].additions, Some(3));
+            assert_eq!(snapshot.files[0].deletions, Some(0));
+            assert!(
+                snapshot.files.iter().all(|file| file.path != "dirty.txt"
+                    && file.path != "untracked_dirty.txt"
+                    && file.path != "shell_out.txt"),
+                "pre-existing dirty and shell-written files must never appear: {snapshot:?}"
+            );
+
+            handle.shutdown().await.unwrap();
+        }
+    }
 }

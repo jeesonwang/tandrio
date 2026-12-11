@@ -44,6 +44,16 @@ use super::session_ops::{reject_rewind_message, session_busy};
 #[cfg(test)]
 mod subagent_refresh_tests;
 
+pub(crate) fn normalize_user_title(text: &str) -> Option<String> {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalized.is_empty()).then(|| {
+        normalized
+            .chars()
+            .take(chat::SESSION_PREVIEW_TITLE_CHARS)
+            .collect()
+    })
+}
+
 pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> String {
     chat::session_picker_title(path)
         .or_else(|| first_user_title_from_items(items))
@@ -58,24 +68,73 @@ pub(crate) fn first_user_title_from_items(items: &[ConversationItem]) -> Option<
         let ConversationItem::User(user) = item else {
             return None;
         };
-        let normalized = user
-            .content
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !normalized.is_empty() {
-            Some(
-                normalized
-                    .chars()
-                    .take(chat::SESSION_PREVIEW_TITLE_CHARS)
-                    .collect(),
-            )
-        } else if !user.images.is_empty() {
-            Some("Untitled session".into())
-        } else {
-            None
-        }
+        normalize_user_title(&user.content)
+            .or_else(|| (!user.images.is_empty()).then(|| "Untitled session".into()))
     })
+}
+
+pub(crate) fn resolve_parent_session_name(items: &[ConversationItem]) -> Option<String> {
+    let mut explicit_title: Option<String> = None;
+    let mut first_user_summary: Option<String> = None;
+    for item in items {
+        match item {
+            ConversationItem::SessionMeta(meta) => {
+                if meta.is_creation_source_only() {
+                    continue;
+                }
+                if meta.manual {
+                    explicit_title = meta
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty())
+                        .map(|title| {
+                            title
+                                .chars()
+                                .take(chat::SESSION_PREVIEW_TITLE_CHARS)
+                                .collect()
+                        });
+                } else if meta.title.is_none() {
+                    explicit_title = None;
+                }
+            }
+            ConversationItem::User(user) if !item.is_environment_context() => {
+                if first_user_summary.is_none() {
+                    first_user_summary = normalize_user_title(&user.content);
+                }
+            }
+            _ => {}
+        }
+    }
+    explicit_title.or(first_user_summary)
+}
+
+pub(crate) fn sync_changes_parent_name_from_items(
+    items: &[ConversationItem],
+    view: &mut dyn SessionView,
+) {
+    let name = resolve_parent_session_name(items);
+    view.set_changes_parent_name(name.as_deref());
+}
+
+pub(crate) async fn sync_changes_parent_name(handle: &SessionHandle, view: &mut dyn SessionView) {
+    if let Ok(items) = handle.items().await {
+        sync_changes_parent_name_from_items(&items, view);
+    }
+}
+
+pub(crate) async fn sync_changes_parent_name_for_prompt_started(
+    handle: &SessionHandle,
+    prompt_text: &str,
+    view: &mut dyn SessionView,
+) {
+    let resolved = handle
+        .items()
+        .await
+        .ok()
+        .and_then(|items| resolve_parent_session_name(&items))
+        .or_else(|| normalize_user_title(prompt_text));
+    view.set_changes_parent_name(resolved.as_deref());
 }
 
 pub(crate) fn model_overlay_from(
@@ -1225,6 +1284,7 @@ pub(crate) async fn handle_rename_command(
         )
         .await
         {
+            sync_changes_parent_name(handle, view).await;
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
         }
         return;
@@ -1260,6 +1320,7 @@ pub(crate) async fn handle_rename_command(
     )
     .await
     {
+        sync_changes_parent_name(handle, view).await;
         let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
     }
 }
@@ -1636,6 +1697,59 @@ pub(crate) fn open_mcps_overlay(
     }
 }
 
+fn format_turn_changes_summary(snapshot: &tools::TurnDiffSnapshot) -> Vec<String> {
+    match snapshot.availability {
+        tools::ChangesAvailability::Loading => vec!["Loading turn changes\u{2026}".into()],
+        tools::ChangesAvailability::Unavailable => {
+            if snapshot.turn_id.is_some() {
+                vec!["Turn changes incomplete".into()]
+            } else {
+                vec!["Turn changes unavailable".into()]
+            }
+        }
+        tools::ChangesAvailability::Ready if snapshot.files.is_empty() => {
+            vec!["No recorded changes this turn".into()]
+        }
+        tools::ChangesAvailability::Ready => {
+            let mut files = snapshot.files.clone();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            let mut lines = Vec::with_capacity(files.len() + 2);
+            lines.push("Changes this turn".into());
+            lines.push("Observed write and edit tool changes for this turn.".into());
+            for file in files {
+                let status = match file.status {
+                    tools::FileChangeStatus::Added => "Added",
+                    tools::FileChangeStatus::Modified => "Modified",
+                    tools::FileChangeStatus::Deleted => "Deleted",
+                    tools::FileChangeStatus::Unknown => "Unknown",
+                };
+                let counts = if file.status == tools::FileChangeStatus::Unknown {
+                    None
+                } else {
+                    file.additions.zip(file.deletions)
+                };
+                let clean_path = crate::tui::sanitize_single_line_display(&file.path);
+                match counts {
+                    Some((added, deleted)) => lines.push(format!(
+                        "  {status:<8}  {clean_path}  +{added} \u{2212}{deleted}",
+                    )),
+                    None => lines.push(format!("  {status:<8}  {clean_path}")),
+                }
+            }
+            lines
+        }
+    }
+}
+
+pub(crate) fn open_changes_overlay_or_text(handle: &SessionHandle, view: &mut dyn SessionView) {
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Changes)) == OverlayAck::Unhosted {
+        let snapshot = handle.subscribe_turn_diff().borrow().clone();
+        for line in format_turn_changes_summary(&snapshot) {
+            view.system(&line, SystemKind::Info);
+        }
+    }
+}
+
 pub(crate) async fn open_tasks_overlay(handle: &SessionHandle, view: &mut dyn SessionView) {
     let tasks = match handle.list_tree_tasks().await {
         Ok(tasks) => tasks,
@@ -1973,4 +2087,41 @@ pub(crate) fn toggle_skill_enabled(
     }
     let submitted = handle.submit_set_skill_enabled(canonical.clone(), !enabled);
     *skill_toggle_rx = Some(submitted.completion);
+}
+
+#[cfg(test)]
+mod changes_summary_tests {
+    use super::format_turn_changes_summary;
+    use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffSnapshot};
+
+    #[test]
+    fn format_turn_changes_summary_folds_control_whitespace() {
+        let snapshot = TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-1".into()),
+            revision: 1,
+            availability: ChangesAvailability::Ready,
+            files: vec![
+                FileChangeSnapshot {
+                    path: "docs/\rnotes\t2.md".into(),
+                    status: FileChangeStatus::Added,
+                    additions: None,
+                    deletions: None,
+                },
+                FileChangeSnapshot {
+                    path: "src/\tfoo\nbar\r1.rs".into(),
+                    status: FileChangeStatus::Modified,
+                    additions: Some(3),
+                    deletions: Some(1),
+                },
+            ],
+        };
+
+        let lines = format_turn_changes_summary(&snapshot);
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains('\n') && !line.contains('\r') && !line.contains('\t')));
+        assert!(lines.contains(&"  Added     docs/ notes 2.md".to_string()));
+        assert!(lines.contains(&"  Modified  src/ foo bar 1.rs  +3 \u{2212}1".to_string()));
+    }
 }

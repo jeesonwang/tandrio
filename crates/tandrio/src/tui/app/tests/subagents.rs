@@ -6588,3 +6588,128 @@ fn subagent_review_submit_upgrades_externally_reloaded_replay() {
     assert!(v.active_subagent_view().unwrap().is_live());
     assert!(v.input.is_empty());
 }
+
+#[test]
+fn changes_panel_in_subagent_shows_parent_name_or_id_and_turn_scope() {
+    use crate::ui::OverlayAck;
+    use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffSnapshot};
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_changes("parent-sess-9999");
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Enter)), None);
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), Some(OPEN_AGENT));
+    assert!(v.composer_has_focus());
+
+    v.input.insert_str("subagent draft");
+    assert!(v.handle_crossterm(key_code(KeyCode::Left)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Left)).is_none());
+    let cursor_before = v.input.cursor();
+    assert_eq!(cursor_before, "subagent dra".len());
+
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    assert!(v.overlay_open(OverlayKind::Changes));
+
+    // 1a. Neither rename nor first prompt summary available -> falls back to parent_session_id.
+    v.set_changes_parent_name(None);
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Parent session \u{00b7} parent-sess-9999"),
+        "{}",
+        v.test_backend()
+    );
+
+    // 1b. First user prompt summary fallback.
+    let prompt_fallback =
+        crate::session_ui::resolve_parent_session_name(&[ConversationItem::user("Fix login bug")]);
+    v.set_changes_parent_name(prompt_fallback.as_deref());
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Parent session \u{00b7} Fix login bug"),
+        "{}",
+        v.test_backend()
+    );
+
+    // 1c. Explicit rename takes precedence.
+    v.set_changes_parent_name(Some("Release prep"));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Parent session \u{00b7} Release prep"),
+        "{}",
+        v.test_backend()
+    );
+
+    // 2. Turn scope and new-turn loading state.
+    v.apply_event(&SessionEvent::PromptStarted {
+        prompt_id: "turn-1".into(),
+        text: "implement".into(),
+        skill_name: None,
+    });
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Current turn"), "{}", v.test_backend());
+    assert!(
+        buffer_has(&v, "Loading turn changes\u{2026}"),
+        "{}",
+        v.test_backend()
+    );
+
+    v.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-sess-9999".into(),
+        turn_id: Some("turn-1".into()),
+        revision: 1,
+        availability: ChangesAvailability::Ready,
+        files: vec![FileChangeSnapshot {
+            path: "src/sub.rs".into(),
+            status: FileChangeStatus::Modified,
+            additions: Some(4),
+            deletions: Some(2),
+        }],
+    });
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Current turn"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "src/sub.rs"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "+4 \u{2212}2"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "Loading turn changes"));
+
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "turn-1".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "done".into(),
+        },
+    });
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Last completed turn"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(buffer_has(&v, "src/sub.rs"), "{}", v.test_backend());
+
+    // Starting turn 2 shows loading state until turn-2 snapshot arrives.
+    v.apply_event(&SessionEvent::PromptStarted {
+        prompt_id: "turn-2".into(),
+        text: "next".into(),
+        skill_name: None,
+    });
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Current turn"), "{}", v.test_backend());
+    assert!(
+        buffer_has(&v, "Loading turn changes\u{2026}"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "src/sub.rs"), "{}", v.test_backend());
+
+    // 3. Esc closes modal and returns to subagent composer with draft and cursor intact.
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert!(!v.overlay_open(OverlayKind::Changes));
+    assert_eq!(v.active_subagent_path(), Some(OPEN_AGENT));
+    assert_eq!(v.input.buffer(), "subagent draft");
+    assert_eq!(v.input.cursor(), cursor_before);
+    assert!(v.composer_has_focus());
+}

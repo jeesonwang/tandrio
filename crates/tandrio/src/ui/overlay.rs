@@ -31,6 +31,7 @@ pub enum OverlayKind {
     Delete,
     Settings,
     Tasks,
+    Changes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +148,7 @@ pub enum OverlayOpen {
     Tasks {
         tasks: Vec<tools::TaskRecordSnapshot>,
     },
+    Changes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

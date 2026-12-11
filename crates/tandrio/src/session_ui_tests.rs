@@ -429,6 +429,9 @@ impl<V: SessionView> SessionView for RecordingView<V> {
             .push(snapshot.clone());
         self.inner.set_changes(snapshot);
     }
+    fn set_changes_parent_name(&mut self, name: Option<&str>) {
+        self.inner.set_changes_parent_name(name);
+    }
     fn bind_rail_tasks(&mut self, session_id: &str, generation: u64) {
         self.inner.bind_rail_tasks(session_id, generation);
     }
@@ -15215,6 +15218,9 @@ impl SessionView for SharedTuiView {
     fn set_changes(&mut self, snapshot: &tools::TurnDiffSnapshot) {
         self.0.lock().unwrap().set_changes(snapshot);
     }
+    fn set_changes_parent_name(&mut self, name: Option<&str>) {
+        self.0.lock().unwrap().set_changes_parent_name(name);
+    }
     fn needs_running_task_poll(&self) -> bool {
         self.0.lock().unwrap().needs_running_task_poll()
     }
@@ -18704,5 +18710,713 @@ mod resume_live_source_tests {
         let entry =
             crate::session_ui::entry_from_scan_meta(missing, meta, std::time::SystemTime::now());
         assert!(entry.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changes_turn_id_tracking_parent_name_and_stale_rejection() {
+        use crate::session_ui::resolve_parent_session_name;
+        use crate::tui::ChangesTurnScope;
+        use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffSnapshot};
+
+        // 1-6: Turn ID state machine, reverse-order events, stale snapshot rejection, and bind_changes reset.
+        let mut view = TuiView::headless_for_test(90, 24);
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::None);
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.bound_changes_parent_name, None);
+
+        view.bind_changes("parent-1");
+        view.set_changes_parent_name(Some("Stale title"));
+        assert_eq!(
+            view.bound_changes_parent_name.as_deref(),
+            Some("Stale title")
+        );
+
+        // Turn 1 starts, completes with Ready snapshot, then ends.
+        view.apply_event(&SessionEvent::PromptStarted {
+            prompt_id: "turn-1".into(),
+            text: "First task".into(),
+            skill_name: None,
+        });
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+        assert!(view.changes_loading_for_new_turn());
+
+        let turn1_snap = TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-1".into()),
+            revision: 2,
+            availability: ChangesAvailability::Ready,
+            files: vec![FileChangeSnapshot {
+                path: "src/lib.rs".into(),
+                status: FileChangeStatus::Modified,
+                additions: Some(4),
+                deletions: Some(1),
+            }],
+        };
+        view.set_changes(&turn1_snap);
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+
+        view.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "turn-1".into(),
+            outcome: TurnOutcome::Completed {
+                final_text: "done".into(),
+            },
+        });
+        assert_eq!(
+            view.changes_turn_scope(),
+            ChangesTurnScope::LastCompletedTurn
+        );
+        assert!(!view.changes_loading_for_new_turn());
+
+        // Turn 2 starts before turn-2 snapshot arrives -> loading becomes true while scope is CurrentTurn.
+        view.apply_event(&SessionEvent::PromptStarted {
+            prompt_id: "turn-2".into(),
+            text: "Second task".into(),
+            skill_name: None,
+        });
+        assert!(view.changes_loading_for_new_turn());
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+
+        // Turn 2 snapshot arrives -> loading becomes false.
+        view.set_changes(&TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-2".into()),
+            revision: 3,
+            availability: ChangesAvailability::Ready,
+            files: Vec::new(),
+        });
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+
+        // Error also clears active_parent_turn_id back to LastCompletedTurn.
+        view.apply_event(&SessionEvent::Error {
+            message: "transient".into(),
+        });
+        assert_eq!(
+            view.changes_turn_scope(),
+            ChangesTurnScope::LastCompletedTurn
+        );
+        assert!(!view.changes_loading_for_new_turn());
+
+        // Reverse order: turn-3 snapshot arrives before BackgroundWakeStarted { turn_id: "turn-3" }.
+        view.set_changes(&TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-3".into()),
+            revision: 4,
+            availability: ChangesAvailability::Ready,
+            files: Vec::new(),
+        });
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(
+            view.changes_turn_scope(),
+            ChangesTurnScope::LastCompletedTurn
+        );
+        view.apply_event(&SessionEvent::BackgroundWakeStarted {
+            turn_id: "turn-3".into(),
+            task_ids: vec!["task-1".into()],
+        });
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+
+        // Stale snapshot rejection: lower revision or mismatched parent_session_id is dropped.
+        view.set_changes(&TurnDiffSnapshot {
+            parent_session_id: "parent-1".into(),
+            turn_id: Some("turn-1".into()),
+            revision: 2,
+            availability: ChangesAvailability::Unavailable,
+            files: Vec::new(),
+        });
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::CurrentTurn);
+        assert!(!view.changes_loading_for_new_turn());
+        view.set_changes(&TurnDiffSnapshot {
+            parent_session_id: "other-parent".into(),
+            turn_id: Some("other-turn".into()),
+            revision: 99,
+            availability: ChangesAvailability::Unavailable,
+            files: Vec::new(),
+        });
+        assert!(!view.changes_loading_for_new_turn());
+
+        // Switching session via bind_changes resets active_parent_turn_id, changes to Loading, and parent name.
+        view.bind_changes("parent-2");
+        assert_eq!(view.changes_turn_scope(), ChangesTurnScope::None);
+        assert!(!view.changes_loading_for_new_turn());
+        assert_eq!(view.bound_changes_parent_name, None);
+
+        // 7a: resolve_parent_session_name priority: manual rename > first valid user turn > None.
+        let env_item = ConversationItem::user(format!(
+            "{}\n  <cwd>/tmp</cwd>\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        ));
+        let image_only_user = ConversationItem::User(protocol::UserItem {
+            client_message: None,
+            content: "  \n ".into(),
+            images: vec![ImageRef::path("img.png")],
+            prompt_index: None,
+            skill_invocation: None,
+            created_at: None,
+            interjection: false,
+            user_authored_text: None,
+        });
+        assert_eq!(
+            resolve_parent_session_name(&[
+                ConversationItem::system("sys"),
+                env_item.clone(),
+                ConversationItem::user("   \t\n "),
+                image_only_user.clone(),
+            ]),
+            None
+        );
+
+        let long_prompt = format!("  {}  ", "a".repeat(chat::SESSION_PREVIEW_TITLE_CHARS + 10));
+        assert_eq!(
+            resolve_parent_session_name(&[
+                ConversationItem::system("sys"),
+                env_item.clone(),
+                image_only_user.clone(),
+                ConversationItem::user(long_prompt),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: Some(protocol::SessionCreationSource::Interactive),
+                }),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: Some("Auto generated".into()),
+                    manual: false,
+                    creation_source: None,
+                }),
+            ]),
+            Some("a".repeat(chat::SESSION_PREVIEW_TITLE_CHARS))
+        );
+
+        assert_eq!(
+            resolve_parent_session_name(&[
+                ConversationItem::user("Fix login bug"),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: Some("  Release prep  ".into()),
+                    manual: true,
+                    creation_source: None,
+                }),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: Some(protocol::SessionCreationSource::Interactive),
+                }),
+            ]),
+            Some("Release prep".into())
+        );
+
+        assert_eq!(
+            resolve_parent_session_name(&[
+                ConversationItem::user("Fix login bug"),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: Some("Release prep".into()),
+                    manual: true,
+                    creation_source: None,
+                }),
+                ConversationItem::SessionMeta(SessionMetaItem {
+                    title: None,
+                    manual: false,
+                    creation_source: None,
+                }),
+            ]),
+            Some("Fix login bug".into())
+        );
+
+        // 7b: Live session loop updates bound_changes_parent_name on first user turn, /rename, and /rename --reset,
+        // and routes /changes and /changes extra cleanly.
+        let (handle, _cwd) = spawn_scripted(
+            vec![completed_text("ok")],
+            Arc::new(AtomicPermission::deny_by_default()),
+        )
+        .await;
+        let events = handle.subscribe().unwrap();
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+        let shared_tui = Arc::new(Mutex::new(TuiView::headless_for_test(90, 24)));
+        let mut view = RecordingView::with_inner(SharedTuiView(Arc::clone(&shared_tui)));
+        let systems = view.systems.clone();
+        let turn_ended = view.turn_ended.clone();
+
+        let ui = tokio::spawn(async move {
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                factory,
+                &mut view,
+            )
+            .await
+        });
+
+        assert_eq!(shared_tui.lock().unwrap().bound_changes_parent_name, None);
+
+        input_tx
+            .send(InputEvent::Line("  Fix   login\nbug  ".into()))
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            while turn_ended.load(Ordering::SeqCst) < 1 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first turn should complete");
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .bound_changes_parent_name
+                .as_deref(),
+            Some("Fix login bug")
+        );
+
+        input_tx
+            .send(InputEvent::Line("/rename Release prep".into()))
+            .unwrap();
+        wait_for_recorded(&systems, "renamed").await;
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .bound_changes_parent_name
+                .as_deref(),
+            Some("Release prep")
+        );
+
+        input_tx
+            .send(InputEvent::Line("/rename --reset".into()))
+            .unwrap();
+        wait_for_recorded(&systems, "title reset").await;
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .bound_changes_parent_name
+                .as_deref(),
+            Some("Fix login bug")
+        );
+
+        input_tx
+            .send(InputEvent::Line("/changes extra".into()))
+            .unwrap();
+        wait_for_recorded(&systems, "invalid usage for /changes; usage: /changes").await;
+
+        input_tx.send(InputEvent::Line("/changes".into())).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !shared_tui
+                .lock()
+                .unwrap()
+                .overlay_open(OverlayKind::Changes)
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("/changes must host OverlayKind::Changes on TuiView");
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .overlay(OverlayCommand::Close(OverlayKind::Changes)),
+            OverlayAck::Hosted
+        );
+        assert!(!shared_tui
+            .lock()
+            .unwrap()
+            .overlay_open(OverlayKind::Changes));
+
+        input_tx.send(InputEvent::OpenChanges).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !shared_tui
+                .lock()
+                .unwrap()
+                .overlay_open(OverlayKind::Changes)
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("InputEvent::OpenChanges must route to open_changes_overlay_or_text");
+        assert_eq!(
+            shared_tui
+                .lock()
+                .unwrap()
+                .overlay(OverlayCommand::Close(OverlayKind::Changes)),
+            OverlayAck::Hosted
+        );
+
+        // Subagent composer /changes and /changes extra handling.
+        {
+            let mut tui = shared_tui.lock().unwrap();
+            tui.set_subagents(&[tools::AgentSnapshot {
+                root_session_id: "root".into(),
+                session_id: "child-1".into(),
+                parent_session_id: "root".into(),
+                canonical_path: "/root/child-1".into(),
+                task_name: "worker".into(),
+                role_name: "default".into(),
+                status: tools::AgentStatus::Running,
+                resident: true,
+                resumable: true,
+                last_turn_id: None,
+                active_turn_id: None,
+                message: None,
+                result_truncated: false,
+                session_path: None,
+                reload_failure: None,
+                task_line: None,
+                activity_name: None,
+                activity_summary: None,
+                segment_started_at: None,
+            }]);
+            assert!(!tui.overlay_open(OverlayKind::Changes));
+            tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+            let _ = tui.handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::from(KeyCode::Enter),
+            ));
+            let _ = tui.draw();
+            assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+
+            tui.set_input("/changes extra");
+            let bad = tui.handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ));
+            assert!(bad.is_none());
+            assert_eq!(tui.input_text(), "/changes extra");
+            assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+            assert_eq!(
+                tui.toast.as_ref().map(|t| t.text.as_str()),
+                Some("Usage: /changes")
+            );
+
+            tui.set_input("/changes");
+            let open = tui.handle_crossterm(crossterm::event::Event::Key(
+                crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            ));
+            assert_eq!(open, Some(InputEvent::OpenChanges));
+            assert!(tui.input_is_empty());
+            assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+        }
+
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        let code = timeout(Duration::from_secs(3), ui)
+            .await
+            .expect("ui should finish")
+            .expect("ui task");
+        assert_eq!(code, 0);
+    }
+
+    #[tokio::test]
+    async fn changes_shadows_user_skill_without_and_with_images_in_main_composer() {
+        let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+        let mut changes_skill = review_skill();
+        changes_skill.name = "changes".into();
+        changes_skill.description = "User changes skill".into();
+        rt.skills_cache = vec![changes_skill];
+        assert!(
+            crate::tui::skill_slash_entries(&rt.skills_cache).is_empty(),
+            "user skill named `changes` must be shadowed in slash entries"
+        );
+
+        let mut view = RecordingView::with_inner(TuiView::headless_for_test(80, 24));
+        view.hosted = true;
+
+        // Without images: main composer `/changes` routes to TUI `/changes` rather than the skill.
+        view.inner.input.insert_str("/changes");
+        let plain_event = view
+            .inner
+            .handle_crossterm(enter_key())
+            .expect("plain /changes submit");
+        assert_eq!(plain_event, InputEvent::Line("/changes".into()));
+        rt.dispatch_input(plain_event, &mut view).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes without images must not invoke the user `changes` skill"
+        );
+        assert!(
+            view.overlay_open(OverlayKind::Changes),
+            "plain /changes should host OverlayKind::Changes"
+        );
+        assert_eq!(
+            view.overlay(OverlayCommand::Close(OverlayKind::Changes)),
+            OverlayAck::Hosted
+        );
+
+        // Unhosted view still falls back to system text summary.
+        let mut null_view = RecordingView::new();
+        rt.dispatch_input(InputEvent::Line("/changes".into()), &mut null_view)
+            .await;
+        assert!(
+            null_view
+                .systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == "Turn changes unavailable"),
+            "unhosted /changes should fall back to text summary"
+        );
+
+        // With image attachment via ComposerSubmit: `/changes` rejects images and never invokes skill or model prompt.
+        view.inner.input.insert_str("/changes ");
+        assert!(view
+            .inner
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/a.png")));
+        let image_event = view
+            .inner
+            .handle_crossterm(enter_key())
+            .expect("image /changes submit");
+        assert!(matches!(
+            image_event,
+            InputEvent::ComposerSubmit(ref submission)
+                if submission.command_text == "/changes" && submission.image_spans.len() == 1
+        ));
+        rt.dispatch_input(image_event, &mut view).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes with image attachment must not invoke the `changes` skill or send a prompt"
+        );
+        assert!(
+            view.toasts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|toast| toast == "This command does not accept images"),
+            "toasts={:?}",
+            *view.toasts.lock().unwrap()
+        );
+
+        // With image attachment via SteerSubmit and extra args: still rejects images cleanly.
+        let mut tui = TuiView::headless_for_test(80, 24);
+        tui.input.insert_str("/changes extra ");
+        assert!(tui
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/b.png")));
+        let steer_event = tui
+            .handle_crossterm(ctrl_enter_key())
+            .expect("steer /changes submit");
+        assert!(matches!(steer_event, InputEvent::SteerSubmit));
+        rt.dispatch_input(steer_event, &mut tui).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes extra with image via SteerSubmit must not invoke skill or send prompt"
+        );
+        assert_eq!(
+            tui.toast.as_ref().map(|t| t.text.as_str()),
+            Some("This command does not accept images")
+        );
+
+        // Even when no `changes` skill is loaded, `/changes` with images rejects images instead of prompting the model.
+        rt.skills_cache.clear();
+        tui.toast = None;
+        tui.input.insert_str("/changes ");
+        assert!(tui
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/c.png")));
+        let no_skill_event = tui
+            .handle_crossterm(enter_key())
+            .expect("no-skill image /changes submit");
+        rt.dispatch_input(no_skill_event, &mut tui).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes with images must not fall through to send_image_prompt"
+        );
+        assert_eq!(
+            tui.toast.as_ref().map(|t| t.text.as_str()),
+            Some("This command does not accept images")
+        );
+    }
+
+    #[tokio::test]
+    async fn changes_with_images_rejected_in_focused_subagent_composer() {
+        let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+        let mut changes_skill = review_skill();
+        changes_skill.name = "changes".into();
+        changes_skill.description = "User changes skill".into();
+        rt.skills_cache = vec![changes_skill];
+
+        let mut tui = TuiView::headless_for_test(90, 24);
+        tui.set_skill_slash_entries(&crate::tui::skill_slash_entries(&rt.skills_cache));
+        tui.set_subagents(&[tools::AgentSnapshot {
+            root_session_id: "root".into(),
+            session_id: "child-1".into(),
+            parent_session_id: "root".into(),
+            canonical_path: "/root/child-1".into(),
+            task_name: "worker".into(),
+            role_name: "default".into(),
+            status: tools::AgentStatus::Running,
+            resident: true,
+            resumable: true,
+            last_turn_id: None,
+            active_turn_id: None,
+            message: None,
+            result_truncated: false,
+            session_path: None,
+            reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+        }]);
+        tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+        assert!(tui.handle_crossterm(enter_key()).is_none());
+        tui.draw().unwrap();
+        assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+        assert!(tui.composer_has_focus());
+
+        tui.set_input("/changes ");
+        assert!(tui
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/subagent-changes.png")));
+        let draft_before = tui.input_text();
+        let cursor_before = tui.input.cursor();
+
+        // Enter submit in focused subagent composer routes through submit_subagent_composer.
+        let event = tui.handle_crossterm(enter_key());
+        assert!(event.is_none(), "expected None, got {event:?}");
+        assert_eq!(
+            tui.toast.as_ref().map(|t| t.text.as_str()),
+            Some("This command does not accept images")
+        );
+        assert_eq!(tui.input_text(), draft_before);
+        assert_eq!(tui.input.cursor(), cursor_before);
+        assert_eq!(tui.input.image_spans().len(), 1);
+        assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+        assert!(tui.composer_has_focus());
+        assert!(!tui.overlay_open(OverlayKind::Changes));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "/changes with image in subagent composer must not dispatch a skill or prompt request"
+        );
+
+        // Ctrl+Enter (steer path) with extra args and image also rejects via submit_subagent_composer.
+        tui.toast = None;
+        tui.set_input("/changes extra ");
+        assert!(tui
+            .input
+            .insert_image(protocol::ImageRef::path("/tmp/subagent-changes-2.png")));
+        let steer_draft = tui.input_text();
+        let steer_cursor = tui.input.cursor();
+        let steer_event = tui.handle_crossterm(ctrl_enter_key());
+        assert!(steer_event.is_none(), "expected None, got {steer_event:?}");
+        assert_eq!(
+            tui.toast.as_ref().map(|t| t.text.as_str()),
+            Some("This command does not accept images")
+        );
+        assert_eq!(tui.input_text(), steer_draft);
+        assert_eq!(tui.input.cursor(), steer_cursor);
+        assert_eq!(tui.input.image_spans().len(), 1);
+        assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+        assert!(tui.composer_has_focus());
+        assert!(!tui.overlay_open(OverlayKind::Changes));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Plain `/changes` without images emits InputEvent::OpenChanges and clears draft.
+        tui.set_input("/changes");
+        let open_event = tui.handle_crossterm(enter_key());
+        assert_eq!(open_event, Some(InputEvent::OpenChanges));
+        assert!(tui.input_is_empty());
+        assert_eq!(tui.active_subagent_path(), Some("/root/child-1"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changes_turn_ended_clears_stale_parent_name_when_items_have_no_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handle = spawn_image_session(
+            dir.path(),
+            vec![ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("ok", vec![]),
+                }],
+            }],
+        )
+        .await;
+        let events = handle.subscribe().unwrap();
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+        let shared_tui = Arc::new(Mutex::new(TuiView::headless_for_test(90, 24)));
+        let mut view = RecordingView::with_inner(SharedTuiView(Arc::clone(&shared_tui)));
+        let turn_ended = view.turn_ended.clone();
+
+        let ui = tokio::spawn(async move {
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                test_sampler_config(),
+                test_wiring(),
+                factory,
+                &mut view,
+            )
+            .await
+        });
+
+        let submit = InputEvent::ComposerSubmit(crate::ui::Submission {
+            text: "   ".into(),
+            image_spans: vec![protocol::ImageSpan {
+                id: "img-1".into(),
+                start: 0,
+                end: 0,
+                placeholder: String::new(),
+                image: protocol::ImageRef::path("/tmp/turn-ended-only.png"),
+            }],
+            command_text: String::new(),
+        });
+        input_tx.send(submit).unwrap();
+
+        timeout(Duration::from_secs(3), started.notified())
+            .await
+            .expect("turn should start");
+
+        // Inject a stale parent session name while the image-only turn is running;
+        // TurnEnded must reset it back to None via sync_changes_parent_name_from_items.
+        shared_tui
+            .lock()
+            .unwrap()
+            .set_changes_parent_name(Some("Stale fallback"));
+        release.notify_one();
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let done = turn_ended.load(Ordering::SeqCst) >= 1;
+                let cleared = shared_tui
+                    .lock()
+                    .unwrap()
+                    .bound_changes_parent_name
+                    .is_none();
+                if done && cleared {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("turn should finish and clear stale parent name");
+
+        input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+        let code = timeout(Duration::from_secs(3), ui)
+            .await
+            .expect("ui should finish")
+            .expect("ui task");
+        assert_eq!(code, 0);
+        assert_eq!(shared_tui.lock().unwrap().bound_changes_parent_name, None);
     }
 }

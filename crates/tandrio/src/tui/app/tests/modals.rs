@@ -5886,3 +5886,507 @@ fn resume_directory_error_clears_active_search_and_wraps_on_narrow_tall_pane() {
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
     assert!(!v.overlay_open(OverlayKind::Resume));
 }
+
+#[test]
+fn changes_panel_formats_sorted_rows_states_scroll_and_esc() {
+    use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffSnapshot};
+
+    // 1 & 2. Lexicographically sorted paths, status labels, +n −m with Unicode minus,
+    //    omitted counts for None/Unknown, and scope notice.
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.bind_changes("parent-1");
+    v.apply_event(&SessionEvent::PromptStarted {
+        prompt_id: "turn-1".into(),
+        text: "edit".into(),
+        skill_name: None,
+    });
+    v.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-1".into(),
+        turn_id: Some("turn-1".into()),
+        revision: 5,
+        availability: ChangesAvailability::Ready,
+        files: vec![
+            FileChangeSnapshot {
+                path: "src/z.rs".into(),
+                status: FileChangeStatus::Added,
+                additions: Some(5),
+                deletions: Some(0),
+            },
+            FileChangeSnapshot {
+                path: "src/d.rs".into(),
+                status: FileChangeStatus::Unknown,
+                additions: Some(9),
+                deletions: Some(9),
+            },
+            FileChangeSnapshot {
+                path: "src/a.rs".into(),
+                status: FileChangeStatus::Modified,
+                additions: Some(12),
+                deletions: Some(3),
+            },
+            FileChangeSnapshot {
+                path: "src/c.rs".into(),
+                status: FileChangeStatus::Modified,
+                additions: None,
+                deletions: None,
+            },
+            FileChangeSnapshot {
+                path: "src/b.rs".into(),
+                status: FileChangeStatus::Deleted,
+                additions: Some(0),
+                deletions: Some(4),
+            },
+        ],
+    });
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    assert!(v.overlay_open(OverlayKind::Changes));
+    v.draw().unwrap();
+    let rendered = buffer_text(&v);
+    assert!(rendered.contains("Changes this turn"), "{rendered}");
+    assert!(rendered.contains("Current turn"), "{rendered}");
+    assert!(
+        rendered.contains("Observed write and edit tool changes for this turn."),
+        "{rendered}"
+    );
+    assert!(rendered.contains("↑/↓ scroll"), "{rendered}");
+    assert!(rendered.contains("Esc close"), "{rendered}");
+
+    let row_a = find_row(&v, "src/a.rs").expect("row a");
+    let row_b = find_row(&v, "src/b.rs").expect("row b");
+    let row_c = find_row(&v, "src/c.rs").expect("row c");
+    let row_d = find_row(&v, "src/d.rs").expect("row d");
+    let row_z = find_row(&v, "src/z.rs").expect("row z");
+    assert!(
+        row_a < row_b && row_b < row_c && row_c < row_d && row_d < row_z,
+        "rows must be sorted by path:\n{rendered}"
+    );
+    assert!(
+        buffer_row(&v, row_a).contains("Modified"),
+        "{}",
+        buffer_row(&v, row_a)
+    );
+    assert!(
+        buffer_row(&v, row_a).contains("+12 \u{2212}3"),
+        "{}",
+        buffer_row(&v, row_a)
+    );
+    assert!(
+        buffer_row(&v, row_b).contains("Deleted"),
+        "{}",
+        buffer_row(&v, row_b)
+    );
+    assert!(
+        buffer_row(&v, row_b).contains("+0 \u{2212}4"),
+        "{}",
+        buffer_row(&v, row_b)
+    );
+    assert!(
+        buffer_row(&v, row_c).contains("Modified"),
+        "{}",
+        buffer_row(&v, row_c)
+    );
+    assert!(
+        !buffer_row(&v, row_c).contains('+') && !buffer_row(&v, row_c).contains('\u{2212}'),
+        "missing line counts must be omitted: {}",
+        buffer_row(&v, row_c)
+    );
+    assert!(
+        buffer_row(&v, row_d).contains("Unknown"),
+        "{}",
+        buffer_row(&v, row_d)
+    );
+    assert!(
+        !buffer_row(&v, row_d).contains("+9") && !buffer_row(&v, row_d).contains('\u{2212}'),
+        "Unknown status must omit counts: {}",
+        buffer_row(&v, row_d)
+    );
+    assert!(
+        buffer_row(&v, row_z).contains("Added"),
+        "{}",
+        buffer_row(&v, row_z)
+    );
+    assert!(
+        buffer_row(&v, row_z).contains("+5 \u{2212}0"),
+        "{}",
+        buffer_row(&v, row_z)
+    );
+
+    // 5. Out-of-order snapshot update (stale revision) does not overwrite newer revision while open.
+    v.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-1".into(),
+        turn_id: Some("turn-1".into()),
+        revision: 3,
+        availability: ChangesAvailability::Ready,
+        files: vec![FileChangeSnapshot {
+            path: "src/stale.rs".into(),
+            status: FileChangeStatus::Added,
+            additions: Some(1),
+            deletions: Some(0),
+        }],
+    });
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "src/stale.rs"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "src/a.rs"), "{}", v.test_backend());
+
+    // Newer revision updates open modal content.
+    v.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-1".into(),
+        turn_id: Some("turn-1".into()),
+        revision: 6,
+        availability: ChangesAvailability::Ready,
+        files: vec![FileChangeSnapshot {
+            path: "src/fresh.rs".into(),
+            status: FileChangeStatus::Added,
+            additions: Some(7),
+            deletions: Some(0),
+        }],
+    });
+    assert!(v.dirty, "open changes modal must mark dirty on update");
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "src/fresh.rs"), "{}", v.test_backend());
+
+    // 3. Loading, empty, unavailable, and incomplete render distinct messages.
+    v.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-1".into(),
+        turn_id: Some("turn-1".into()),
+        revision: 7,
+        availability: ChangesAvailability::Loading,
+        files: Vec::new(),
+    });
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Loading turn changes\u{2026}"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "No recorded changes this turn"));
+    assert!(!buffer_has(&v, "Turn changes unavailable"));
+
+    v.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-1".into(),
+        turn_id: Some("turn-1".into()),
+        revision: 8,
+        availability: ChangesAvailability::Ready,
+        files: Vec::new(),
+    });
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "No recorded changes this turn"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "Loading turn changes"));
+    assert!(!buffer_has(&v, "Turn changes unavailable"));
+
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "turn-1".into(),
+        outcome: shell::TurnOutcome::Completed {
+            final_text: "done".into(),
+        },
+    });
+    v.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-1".into(),
+        turn_id: None,
+        revision: 9,
+        availability: ChangesAvailability::Unavailable,
+        files: Vec::new(),
+    });
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Turn changes unavailable"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "No recorded changes this turn"));
+
+    v.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-1".into(),
+        turn_id: Some("turn-1".into()),
+        revision: 10,
+        availability: ChangesAvailability::Unavailable,
+        files: Vec::new(),
+    });
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Turn changes incomplete"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "No recorded changes this turn"));
+    assert!(!buffer_has(&v, "Turn changes unavailable"));
+
+    // 4. Narrow screen (width 52, rail hidden) opens via OverlayOpen::Changes,
+    //    scrolls with Down/PageDown/wheel, and Esc closes while restoring composer text & cursor.
+    let mut narrow = TuiView::headless_for_test(52, 18);
+    narrow.bind_changes("parent-narrow");
+    narrow.set_input("keep this draft");
+    for _ in 0..5 {
+        narrow.handle_crossterm(key_code(KeyCode::Left));
+    }
+    let cursor_before = narrow.input.cursor();
+    assert_eq!(cursor_before, "keep this ".len());
+
+    let many_files: Vec<FileChangeSnapshot> = (0..25)
+        .map(|i| FileChangeSnapshot {
+            path: format!("src/file_{i:02}.rs"),
+            status: FileChangeStatus::Added,
+            additions: Some(i + 1),
+            deletions: Some(0),
+        })
+        .collect();
+    narrow.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-narrow".into(),
+        turn_id: Some("turn-n".into()),
+        revision: 1,
+        availability: ChangesAvailability::Ready,
+        files: many_files,
+    });
+    narrow.draw().unwrap();
+    assert_eq!(
+        narrow.geometry.rail_area.width, 0,
+        "rail must stay hidden at width 52"
+    );
+
+    assert_eq!(
+        narrow.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    narrow.draw().unwrap();
+    assert!(
+        buffer_has(&narrow, "Changes this turn"),
+        "{}",
+        narrow.test_backend()
+    );
+    assert!(
+        buffer_has(&narrow, "Observed write and edit tool changes for this")
+            && buffer_has(&narrow, "turn."),
+        "{}",
+        narrow.test_backend()
+    );
+    assert!(
+        buffer_has(&narrow, "█"),
+        "scrollbar must paint when overflowing\n{}",
+        narrow.test_backend()
+    );
+    assert!(
+        buffer_has(&narrow, "src/file_00.rs"),
+        "{}",
+        narrow.test_backend()
+    );
+    assert!(
+        !buffer_has(&narrow, "src/file_24.rs"),
+        "{}",
+        narrow.test_backend()
+    );
+
+    // Paste and mouse drag must not leak into composer or transcript while modal is open.
+    assert!(narrow
+        .handle_crossterm(Event::Paste("leaked".into()))
+        .is_none());
+    assert_eq!(narrow.input_text(), "keep this draft");
+    assert!(narrow.handle_crossterm(mouse_down(5, 5)).is_none());
+    assert!(narrow.handle_crossterm(mouse_drag(10, 5)).is_none());
+    assert!(narrow.handle_crossterm(mouse_up(10, 5)).is_none());
+    assert!(narrow.text_selection.is_none());
+
+    // Down scroll
+    assert!(narrow.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    narrow.draw().unwrap();
+    assert!(narrow.overlays.changes.as_ref().unwrap().scroll > 0);
+    assert!(
+        !buffer_has(&narrow, "src/file_00.rs"),
+        "{}",
+        narrow.test_backend()
+    );
+
+    // PageDown scroll to reach bottom files
+    for _ in 0..5 {
+        assert!(narrow
+            .handle_crossterm(key_code(KeyCode::PageDown))
+            .is_none());
+    }
+    narrow.draw().unwrap();
+    let rendered_before_wheel = buffer_text(&narrow);
+    assert!(
+        buffer_has(&narrow, "src/file_24.rs"),
+        "{}",
+        narrow.test_backend()
+    );
+
+    // Mouse wheel up scrolls back
+    let scroll_before_wheel = narrow.overlays.changes.as_ref().unwrap().scroll;
+    assert!(narrow
+        .handle_crossterm(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .is_none());
+    assert!(narrow.overlays.changes.as_ref().unwrap().scroll < scroll_before_wheel);
+    assert!(
+        narrow.dirty,
+        "mouse wheel scroll must mark changes modal dirty"
+    );
+    narrow.draw().unwrap();
+    let top_visible = format!(
+        "src/file_{:02}.rs",
+        narrow.overlays.changes.as_ref().unwrap().scroll
+    );
+    assert!(
+        buffer_has(&narrow, &top_visible),
+        "{}",
+        narrow.test_backend()
+    );
+    assert!(
+        !buffer_has(&narrow, "src/file_24.rs"),
+        "{}",
+        narrow.test_backend()
+    );
+    assert_ne!(buffer_text(&narrow), rendered_before_wheel);
+
+    // Esc closes while restoring draft & cursor position
+    assert!(narrow.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!narrow.overlay_open(OverlayKind::Changes));
+    assert_eq!(narrow.input_text(), "keep this draft");
+    assert_eq!(narrow.input.cursor(), cursor_before);
+    assert!(narrow.composer_has_focus());
+
+    // Close button [X] also closes modal and preserves draft & cursor
+    assert_eq!(
+        narrow.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    narrow.draw().unwrap();
+    let close_rect = narrow
+        .overlays
+        .modal_chrome
+        .close_button_rect
+        .expect("close button rect");
+    assert!(narrow
+        .handle_crossterm(mouse_down(close_rect.x + 1, close_rect.y))
+        .is_none());
+    assert!(narrow
+        .handle_crossterm(mouse_up(close_rect.x + 1, close_rect.y))
+        .is_none());
+    assert!(!narrow.overlay_open(OverlayKind::Changes));
+    assert_eq!(narrow.input_text(), "keep this draft");
+    assert_eq!(narrow.input.cursor(), cursor_before);
+    assert!(narrow.composer_has_focus());
+}
+
+#[test]
+fn changes_panel_narrow_truncates_long_paths_and_ultra_narrow_omits_counts() {
+    use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffSnapshot};
+
+    let mut narrow = TuiView::headless_for_test(52, 18);
+    narrow.bind_changes("parent-narrow");
+    narrow.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-narrow".into(),
+        turn_id: Some("turn-n".into()),
+        revision: 1,
+        availability: ChangesAvailability::Ready,
+        files: vec![FileChangeSnapshot {
+            path: "crates/tandrio/src/tui/overlays/very_long_component_name_for_narrow_modal.rs"
+                .into(),
+            status: FileChangeStatus::Modified,
+            additions: Some(123),
+            deletions: Some(45),
+        }],
+    });
+    assert_eq!(
+        narrow.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    narrow.draw().unwrap();
+    let row = find_row(&narrow, "Modified").expect("modified row in narrow modal");
+    let line = buffer_row(&narrow, row);
+    assert!(line.contains("Modified  crates/tandrio/src/"), "{line}");
+    assert!(line.contains('\u{2026}'), "{line}");
+    assert!(
+        line.contains("  +123 \u{2212}45  \u{2502}"),
+        "counts must stay right-aligned inside border: {line}"
+    );
+    assert!(
+        !buffer_has(&narrow, "narrow_modal.rs"),
+        "{}",
+        narrow.test_backend()
+    );
+
+    // Ultra-narrow modal (width 24 -> content width 18 -> remaining 10 <= 2 + counts_w + 1)
+    // omits +a -d counts and shows only the truncated path.
+    let mut ultra = TuiView::headless_for_test(24, 18);
+    ultra.bind_changes("parent-ultra");
+    ultra.set_changes(&TurnDiffSnapshot {
+        parent_session_id: "parent-ultra".into(),
+        turn_id: Some("turn-u".into()),
+        revision: 1,
+        availability: ChangesAvailability::Ready,
+        files: vec![FileChangeSnapshot {
+            path: "src/very/long/nested/component_path.rs".into(),
+            status: FileChangeStatus::Modified,
+            additions: Some(12),
+            deletions: Some(3),
+        }],
+    });
+    assert_eq!(
+        ultra.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    ultra.draw().unwrap();
+    assert!(
+        buffer_has(&ultra, "Modified  src/ver\u{2026}"),
+        "{}",
+        ultra.test_backend()
+    );
+    assert!(
+        !buffer_has(&ultra, "+12") && !buffer_has(&ultra, "\u{2212}3"),
+        "ultra-narrow fallback must omit diff counts:\n{}",
+        ultra.test_backend()
+    );
+}
+
+#[test]
+fn set_permission_ask_and_preview_close_changes_overlay() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    assert!(v.overlay_open(OverlayKind::Changes));
+    assert!(v.overlays.changes.is_some());
+
+    v.set_permission_ask(Some(("bash", "echo hi")));
+    assert!(
+        !v.overlay_open(OverlayKind::Changes) && v.overlays.changes.is_none(),
+        "permission ask must close the changes overlay"
+    );
+    v.set_permission_ask(None);
+    v.draw().unwrap();
+    assert!(
+        !v.overlay_open(OverlayKind::Changes) && !buffer_has(&v, "Changes this turn"),
+        "changes overlay must remain closed after resolving permission ask"
+    );
+
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Changes)),
+        OverlayAck::Hosted
+    );
+    assert!(v.overlay_open(OverlayKind::Changes));
+    assert!(v.overlays.changes.is_some());
+
+    v.set_permission_preview("edit_file", &edit_permission_preview("src/main.rs"));
+    assert!(
+        !v.overlay_open(OverlayKind::Changes) && v.overlays.changes.is_none(),
+        "permission preview must close the changes overlay"
+    );
+    v.draw().unwrap();
+    assert!(v.permission.is_some());
+    assert!(
+        !v.overlay_open(OverlayKind::Changes) && !buffer_has(&v, "Changes this turn"),
+        "changes overlay must not render over permission preview"
+    );
+}

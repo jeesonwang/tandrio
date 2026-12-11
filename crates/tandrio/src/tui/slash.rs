@@ -1,7 +1,9 @@
 use skills::SkillInfo;
 
 use crate::extensions_ui::truncate_ellipsis;
-use crate::input::BUILTIN_SLASH_NAMES;
+use crate::input::{
+    parse_tui_changes_command, TuiChangesCommand, BUILTIN_SLASH_NAMES, TUI_ONLY_SLASH_NAMES,
+};
 
 use super::search_highlight::subsequence_indices;
 
@@ -83,7 +85,10 @@ pub fn skill_slash_entries(skills: &[SkillInfo]) -> Vec<SkillSlashEntry> {
     let mut rows: Vec<_> = skills
         .iter()
         .filter(|s| {
-            s.enabled && s.user_invocable && !BUILTIN_SLASH_NAMES.contains(&s.name.as_str())
+            s.enabled
+                && s.user_invocable
+                && !BUILTIN_SLASH_NAMES.contains(&s.name.as_str())
+                && !TUI_ONLY_SLASH_NAMES.contains(&s.name.as_str())
         })
         .map(|s| SkillSlashEntry {
             command: format!("/{}", s.name),
@@ -241,6 +246,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: "",
     },
     SlashEntry {
+        command: "/changes",
+        help: "Show files changed this turn",
+        tab: "/changes ",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/exit",
         help: "Quit the application",
         tab: "/exit ",
@@ -326,6 +337,9 @@ pub(crate) fn is_builtin_allowed_in_scope(command: &str, subagent_active: bool) 
         return true;
     }
     matches!(
+        parse_tui_changes_command(command),
+        Some(TuiChangesCommand::Open)
+    ) || matches!(
         crate::input::parse_input(command),
         crate::input::ParsedInput::Slash(ref cmd)
             if crate::input::is_subagent_allowed_command(cmd)
@@ -552,7 +566,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 25);
+        assert_eq!(slash_matches("/").len(), 26);
     }
 
     #[test]
@@ -590,6 +604,10 @@ mod tests {
             .position(|c| *c == "/settings")
             .expect("/settings");
         let tasks = names.iter().position(|c| *c == "/tasks").expect("/tasks");
+        let changes = names
+            .iter()
+            .position(|c| *c == "/changes")
+            .expect("/changes");
         let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
         assert!(
             skills < copy
@@ -599,10 +617,11 @@ mod tests {
                 && queue < steer
                 && steer < settings
                 && settings < tasks
-                && tasks < exit,
+                && tasks < changes
+                && changes < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 26);
     }
 
     #[test]
@@ -627,7 +646,8 @@ mod tests {
                 "/accept-edits",
                 "/subagents",
                 "/agents",
-                "/rename"
+                "/rename",
+                "/changes",
             ]
         );
         assert!(
@@ -833,6 +853,7 @@ mod tests {
                 ("/steer", "Toggle mid-turn queue vs steer", "/steer ", ""),
                 ("/settings", "Change session preferences", "/settings ", ""),
                 ("/tasks", "List and manage background tasks", "/tasks ", ""),
+                ("/changes", "Show files changed this turn", "/changes ", ""),
                 ("/exit", "Quit the application", "/exit ", ""),
             ]
         );
@@ -1197,5 +1218,29 @@ mod tests {
                 "subagent slash completion must hide {forbidden}: {entries:?}"
             );
         }
+    }
+
+    #[test]
+    fn changes_command_appears_in_slash_help_and_shadows_skill() {
+        assert!(slash_commands().iter().any(|e| e.command == "/changes"));
+        let (_, _, commands) = help_modal_sections("sess-1");
+        assert!(commands.iter().any(|row| row.label == "/changes"));
+
+        let subagent_matches = slash_matches_for_scope("/cha", &[], true);
+        assert!(
+            subagent_matches.iter().any(|e| e.command == "/changes"),
+            "/changes must appear in subagent slash completion: {subagent_matches:?}"
+        );
+
+        let skills = vec![
+            sample_skill("changes", true, true, None, "user changes skill"),
+            sample_skill("review", true, true, None, "Review the diff."),
+        ];
+        let skill_entries = skill_slash_entries(&skills);
+        assert!(
+            !skill_entries.iter().any(|e| e.command == "/changes"),
+            "user skill named `changes` must be shadowed by TUI /changes"
+        );
+        assert!(skill_entries.iter().any(|e| e.command == "/review"));
     }
 }
