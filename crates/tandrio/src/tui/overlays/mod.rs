@@ -349,7 +349,9 @@ impl OverlayHost {
     }
 
     pub fn close(&mut self, kind: OverlayKind) {
-        if kind == OverlayKind::Agents && self.agents.is_none() {
+        if (kind == OverlayKind::Agents && self.agents.is_none())
+            || (kind == OverlayKind::Changes && self.changes.is_none())
+        {
             return;
         }
         match kind {
