@@ -30,12 +30,12 @@ fn make_endpoint(
     backend: ApiBackend,
     model: &str,
     base_url: &str,
-    context_window: u64,
-    context_window_overridden: bool,
-    max_completion_tokens: u32,
-    max_completion_tokens_overridden: bool,
+    context_window: (u64, bool),
+    max_completion_tokens: (u32, bool),
     accepts_images: bool,
 ) -> EndpointUpdate {
+    let (context_window, context_window_overridden) = context_window;
+    let (max_completion_tokens, max_completion_tokens_overridden) = max_completion_tokens;
     EndpointUpdate {
         base_url: base_url.into(),
         api_key: None,
@@ -457,10 +457,8 @@ async fn direct_fit_switches_without_compaction_request() {
             ApiBackend::ChatCompletions,
             "old-model",
             &format!("{}/v1", old_server.uri()),
-            64_000,
-            true,
-            1_024,
-            true,
+            (64_000, true),
+            (1_024, true),
             true,
         ),
     );
@@ -471,10 +469,8 @@ async fn direct_fit_switches_without_compaction_request() {
             ApiBackend::ChatCompletions,
             "exact-model",
             &format!("{}/v1", target_server.uri()),
-            10_000,
-            true,
-            100,
-            true,
+            (10_000, true),
+            (100, true),
             true,
         ),
     );
@@ -484,10 +480,8 @@ async fn direct_fit_switches_without_compaction_request() {
             ApiBackend::ChatCompletions,
             "big-model",
             &format!("{}/v1", target_server.uri()),
-            32_000,
-            true,
-            1_024,
-            true,
+            (32_000, true),
+            (1_024, true),
             true,
         ),
     );
@@ -590,10 +584,8 @@ async fn direct_fit_switches_without_compaction_request() {
             ApiBackend::ChatCompletions,
             "same-model",
             &format!("{}/v1", shrink_server.uri()),
-            64_000,
-            true,
-            1_024,
-            true,
+            (64_000, true),
+            (1_024, true),
             true,
         ),
     );
@@ -652,10 +644,8 @@ async fn switch_skips_preflight_when_target_window_is_unoverridden_default() {
             ApiBackend::ChatCompletions,
             "old-model",
             &format!("{}/v1", old_server.uri()),
-            200_000,
-            true,
-            4_096,
-            true,
+            (200_000, true),
+            (4_096, true),
             true,
         ),
     );
@@ -665,10 +655,8 @@ async fn switch_skips_preflight_when_target_window_is_unoverridden_default() {
             ApiBackend::ChatCompletions,
             "unknown-default-model",
             &format!("{}/v1", target_server.uri()),
-            sampler::DEFAULT_CONTEXT_WINDOW,
-            false,
-            sampler::DEFAULT_MAX_COMPLETION_TOKENS,
-            false,
+            (sampler::DEFAULT_CONTEXT_WINDOW, false),
+            (sampler::DEFAULT_MAX_COMPLETION_TOKENS, false),
             true,
         ),
     );
@@ -678,10 +666,8 @@ async fn switch_skips_preflight_when_target_window_is_unoverridden_default() {
             ApiBackend::ChatCompletions,
             "unknown-zero-model",
             &format!("{}/v1", target_server.uri()),
-            0,
-            true,
-            sampler::DEFAULT_MAX_COMPLETION_TOKENS,
-            false,
+            (0, true),
+            (sampler::DEFAULT_MAX_COMPLETION_TOKENS, false),
             true,
         ),
     );
@@ -800,10 +786,8 @@ async fn switch_uses_cached_discovered_window_without_network_call() {
             ApiBackend::ChatCompletions,
             "alpha-model",
             &format!("{}/v1", alpha_server.uri()),
-            sampler::DEFAULT_CONTEXT_WINDOW,
-            false,
-            sampler::DEFAULT_MAX_COMPLETION_TOKENS,
-            false,
+            (sampler::DEFAULT_CONTEXT_WINDOW, false),
+            (sampler::DEFAULT_MAX_COMPLETION_TOKENS, false),
             true,
         ),
     );
@@ -815,10 +799,8 @@ async fn switch_uses_cached_discovered_window_without_network_call() {
             ApiBackend::ChatCompletions,
             "beta-model",
             &format!("{}/v1", beta_server.uri()),
-            200_000,
-            true,
-            4_096,
-            true,
+            (200_000, true),
+            (4_096, true),
             true,
         ),
     );
@@ -912,10 +894,8 @@ async fn switch_uses_cached_discovered_window_without_network_call() {
             ApiBackend::ChatCompletions,
             "alpha-model",
             &format!("{}/v1", alpha_v2_server.uri()),
-            sampler::DEFAULT_CONTEXT_WINDOW,
-            false,
-            sampler::DEFAULT_MAX_COMPLETION_TOKENS,
-            false,
+            (sampler::DEFAULT_CONTEXT_WINDOW, false),
+            (sampler::DEFAULT_MAX_COMPLETION_TOKENS, false),
             true,
         ),
     );
@@ -955,10 +935,8 @@ async fn switch_uses_cached_discovered_window_without_network_call() {
             ApiBackend::ChatCompletions,
             "alpha-model",
             &format!("{}/v1", alpha_v3_server.uri()),
-            sampler::DEFAULT_CONTEXT_WINDOW,
-            false,
-            sampler::DEFAULT_MAX_COMPLETION_TOKENS,
-            false,
+            (sampler::DEFAULT_CONTEXT_WINDOW, false),
+            (sampler::DEFAULT_MAX_COMPLETION_TOKENS, false),
             true,
         ),
     );
@@ -1002,10 +980,8 @@ async fn switch_rejects_invalid_target_window_config_before_compaction() {
             ApiBackend::ChatCompletions,
             "old-model",
             &format!("{}/v1", server.uri()),
-            64_000,
-            true,
-            1_024,
-            true,
+            (64_000, true),
+            (1_024, true),
             true,
         ),
     );
@@ -1015,10 +991,8 @@ async fn switch_rejects_invalid_target_window_config_before_compaction() {
             ApiBackend::ChatCompletions,
             "bad-model",
             &format!("{}/v1", server.uri()),
-            4_096,
-            true,
-            4_096,
-            true,
+            (4_096, true),
+            (4_096, true),
             true,
         ),
     );
@@ -1062,10 +1036,8 @@ async fn switch_rejects_oversized_empty_or_non_compactable_context_before_llm_ca
             ApiBackend::ChatCompletions,
             "old-model",
             &format!("{}/v1", server.uri()),
-            64_000,
-            true,
-            1_024,
-            true,
+            (64_000, true),
+            (1_024, true),
             true,
         ),
     );
@@ -1075,10 +1047,8 @@ async fn switch_rejects_oversized_empty_or_non_compactable_context_before_llm_ca
             ApiBackend::ChatCompletions,
             "tiny-o-model",
             &format!("{}/v1", server.uri()),
-            600,
-            true,
-            100,
-            true,
+            (600, true),
+            (100, true),
             true,
         ),
     );
@@ -1088,10 +1058,8 @@ async fn switch_rejects_oversized_empty_or_non_compactable_context_before_llm_ca
             ApiBackend::ChatCompletions,
             "tiny-omitted-model",
             &format!("{}/v1", server.uri()),
-            600,
-            true,
-            sampler::DEFAULT_MAX_COMPLETION_TOKENS,
-            false,
+            (600, true),
+            (sampler::DEFAULT_MAX_COMPLETION_TOKENS, false),
             true,
         ),
     );
@@ -1140,10 +1108,8 @@ async fn switch_rejects_oversized_irreducible_skeleton_before_llm_call() {
             ApiBackend::ChatCompletions,
             "old-model",
             &format!("{}/v1", server.uri()),
-            64_000,
-            true,
-            1_024,
-            true,
+            (64_000, true),
+            (1_024, true),
             true,
         ),
     );
@@ -1153,10 +1119,8 @@ async fn switch_rejects_oversized_irreducible_skeleton_before_llm_call() {
             ApiBackend::ChatCompletions,
             "tiny-model",
             &format!("{}/v1", server.uri()),
-            1_000,
-            true,
-            100,
-            true,
+            (1_000, true),
+            (100, true),
             true,
         ),
     );
@@ -1258,10 +1222,8 @@ async fn switch_compacts_on_current_model_and_commits_smaller_target() {
             ApiBackend::ChatCompletions,
             "old-200k",
             &format!("{}/v1", old_server.uri()),
-            200_000,
-            true,
-            16_384,
-            true,
+            (200_000, true),
+            (16_384, true),
             true,
         ),
     );
@@ -1272,10 +1234,8 @@ async fn switch_compacts_on_current_model_and_commits_smaller_target() {
             ApiBackend::ChatCompletions,
             "target-32k",
             &format!("{}/v1", target_server.uri()),
-            32_000,
-            true,
-            4_800,
-            true,
+            (32_000, true),
+            (4_800, true),
             true,
         ),
     );
@@ -1359,10 +1319,8 @@ async fn switch_summarizer_clamps_output_cap_to_active_model_limit() {
             ApiBackend::ChatCompletions,
             "old-small-out",
             &format!("{}/v1", old_server.uri()),
-            200_000,
-            true,
-            1_024,
-            true,
+            (200_000, true),
+            (1_024, true),
             true,
         ),
     );
@@ -1372,10 +1330,8 @@ async fn switch_summarizer_clamps_output_cap_to_active_model_limit() {
             ApiBackend::ChatCompletions,
             "target-big-out",
             &format!("{}/v1", target_server.uri()),
-            128_000,
-            true,
-            16_384,
-            true,
+            (128_000, true),
+            (16_384, true),
             true,
         ),
     );
@@ -1434,10 +1390,8 @@ async fn cross_provider_multimodal_to_text_only_switch_uses_filtered_target_view
             ApiBackend::ChatCompletions,
             "vision-model",
             &format!("{}/v1", vision_server.uri()),
-            128_000,
-            true,
-            4_096,
-            true,
+            (128_000, true),
+            (4_096, true),
             true,
         ),
     );
@@ -1449,10 +1403,8 @@ async fn cross_provider_multimodal_to_text_only_switch_uses_filtered_target_view
             ApiBackend::ChatCompletions,
             "text-model",
             &format!("{}/v1", text_server.uri()),
-            2_000,
-            true,
-            200,
-            true,
+            (2_000, true),
+            (200, true),
             false,
         ),
     );
@@ -1551,10 +1503,8 @@ async fn cross_provider_convertible_reasoning_and_backend_tool_call_compact_and_
             ApiBackend::Responses,
             "gpt-resp",
             &format!("{}/v1", responses_server.uri()),
-            64_000,
-            true,
-            2_048,
-            true,
+            (64_000, true),
+            (2_048, true),
             true,
         ),
     );
@@ -1564,10 +1514,8 @@ async fn cross_provider_convertible_reasoning_and_backend_tool_call_compact_and_
             ApiBackend::Messages,
             "claude-msg",
             &format!("{}/v1", messages_server.uri()),
-            64_000,
-            true,
-            2_048,
-            true,
+            (64_000, true),
+            (2_048, true),
             true,
         ),
     );
@@ -1690,10 +1638,8 @@ async fn switch_rejects_unconvertible_reasoning_only_and_summaryless_backend_too
             ApiBackend::ChatCompletions,
             "cur-model",
             &format!("{}/v1", server.uri()),
-            64_000,
-            true,
-            2_048,
-            true,
+            (64_000, true),
+            (2_048, true),
             true,
         ),
     );
@@ -1703,10 +1649,8 @@ async fn switch_rejects_unconvertible_reasoning_only_and_summaryless_backend_too
             ApiBackend::Messages,
             "tgt-model",
             &format!("{}/v1", server.uri()),
-            64_000,
-            true,
-            2_048,
-            true,
+            (64_000, true),
+            (2_048, true),
             true,
         ),
     );
@@ -1804,10 +1748,8 @@ async fn switch_rejects_when_compacted_candidate_still_exceeds_target_budget() {
             ApiBackend::ChatCompletions,
             "old-model",
             &format!("{}/v1", old_server.uri()),
-            200_000,
-            true,
-            16_384,
-            true,
+            (200_000, true),
+            (16_384, true),
             true,
         ),
     );
@@ -1817,10 +1759,8 @@ async fn switch_rejects_when_compacted_candidate_still_exceeds_target_budget() {
             ApiBackend::ChatCompletions,
             "target-model",
             "https://target.invalid/v1",
-            2_500,
-            true,
-            300,
-            true,
+            (2_500, true),
+            (300, true),
             true,
         ),
     );
@@ -1881,10 +1821,8 @@ async fn switch_leaves_history_and_model_unchanged_on_summarizer_failure() {
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -1894,10 +1832,8 @@ async fn switch_leaves_history_and_model_unchanged_on_summarizer_failure() {
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                3_000,
-                true,
-                300,
-                true,
+                (3_000, true),
+                (300, true),
                 true,
             ),
         );
@@ -1950,10 +1886,8 @@ async fn switch_cancel_before_and_after_compaction_commit_preserves_old_route_an
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -1963,10 +1897,8 @@ async fn switch_cancel_before_and_after_compaction_commit_preserves_old_route_an
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                3_000,
-                true,
-                300,
-                true,
+                (3_000, true),
+                (300, true),
                 true,
             ),
         );
@@ -2026,10 +1958,8 @@ async fn switch_cancel_before_and_after_compaction_commit_preserves_old_route_an
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -2039,10 +1969,8 @@ async fn switch_cancel_before_and_after_compaction_commit_preserves_old_route_an
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                3_000,
-                true,
-                300,
-                true,
+                (3_000, true),
+                (300, true),
                 true,
             ),
         );
@@ -2114,10 +2042,8 @@ async fn switch_cancel_before_and_after_compaction_commit_preserves_old_route_an
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2127,10 +2053,8 @@ async fn switch_cancel_before_and_after_compaction_commit_preserves_old_route_an
                 ApiBackend::ChatCompletions,
                 "mid-model",
                 &format!("{}/v1", old_server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2140,10 +2064,8 @@ async fn switch_cancel_before_and_after_compaction_commit_preserves_old_route_an
                 ApiBackend::ChatCompletions,
                 "target-model",
                 &format!("{}/v1", target_server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2213,10 +2135,8 @@ async fn switch_rolls_back_route_item_when_sampler_rejects_endpoint_after_compac
             ApiBackend::ChatCompletions,
             "old-model",
             "https://old.invalid/v1",
-            200_000,
-            true,
-            4_096,
-            true,
+            (200_000, true),
+            (4_096, true),
             true,
         ),
     );
@@ -2246,10 +2166,8 @@ async fn switch_rolls_back_route_item_when_sampler_rejects_endpoint_after_compac
             ApiBackend::ChatCompletions,
             "target-model",
             "https://target.invalid/v1",
-            3_000,
-            true,
-            300,
-            true,
+            (3_000, true),
+            (300, true),
             true,
         ),
     );
@@ -2327,7 +2245,7 @@ async fn switch_rolls_back_route_item_when_sampler_rejects_endpoint_after_compac
                 ConversationItem::Route(r) => Some(r.model.as_str()),
                 _ => None,
             })
-            .last(),
+            .next_back(),
         Some("old-model")
     );
     reopened.shutdown_history().await.unwrap();
@@ -2355,10 +2273,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -2368,10 +2284,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                3_000,
-                true,
-                300,
-                true,
+                (3_000, true),
+                (300, true),
                 true,
             ),
         );
@@ -2413,10 +2327,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2426,10 +2338,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "target-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2459,10 +2369,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2472,10 +2380,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "target-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2524,10 +2430,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "old-model",
                 "https://old.invalid/v1",
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2537,10 +2441,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2587,10 +2489,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "old-model",
                 "https://old.invalid/v1",
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2600,10 +2500,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2655,10 +2553,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "old-model",
                 "https://old.invalid/v1",
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2668,10 +2564,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "mid-model",
                 "https://mid.invalid/v1",
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2681,10 +2575,8 @@ async fn switch_blocks_sampling_when_compaction_or_route_commit_is_unconfirmed()
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2772,10 +2664,8 @@ async fn switch_commit_gate_rejects_post_compaction_overflow_notice_and_config_d
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -2785,10 +2675,8 @@ async fn switch_commit_gate_rejects_post_compaction_overflow_notice_and_config_d
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                3_000,
-                true,
-                300,
-                true,
+                (3_000, true),
+                (300, true),
                 true,
             ),
         );
@@ -2861,10 +2749,8 @@ async fn switch_commit_gate_rejects_post_compaction_overflow_notice_and_config_d
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -2874,10 +2760,8 @@ async fn switch_commit_gate_rejects_post_compaction_overflow_notice_and_config_d
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                sampler::DEFAULT_CONTEXT_WINDOW,
-                false,
-                sampler::DEFAULT_MAX_COMPLETION_TOKENS,
-                false,
+                (sampler::DEFAULT_CONTEXT_WINDOW, false),
+                (sampler::DEFAULT_MAX_COMPLETION_TOKENS, false),
                 true,
             ),
         );
@@ -2974,10 +2858,8 @@ async fn switch_commit_gate_rejects_post_compaction_overflow_notice_and_config_d
                 ApiBackend::ChatCompletions,
                 "old-model",
                 "https://old.invalid/v1",
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -2987,10 +2869,8 @@ async fn switch_commit_gate_rejects_post_compaction_overflow_notice_and_config_d
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -3096,10 +2976,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -3109,10 +2987,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "target-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -3183,10 +3059,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -3196,10 +3070,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "target-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -3274,10 +3146,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -3287,10 +3157,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "target-model",
                 &format!("{}/v1", target_server.uri()),
-                32_000,
-                true,
-                1_024,
-                true,
+                (32_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -3410,11 +3278,12 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 final_text: "reply-2".into()
             }
         );
-        let seen = target_seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert!(seen[0].contains("queued-1") && !seen[0].contains("queued-2"));
-        assert!(seen[1].contains("queued-2"));
-        drop(seen);
+        {
+            let seen = target_seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert!(seen[0].contains("queued-1") && !seen[0].contains("queued-2"));
+            assert!(seen[1].contains("queued-2"));
+        }
 
         // Drain OperationStarted/Finished(Compacting) check.
         let mut ops = Vec::new();
@@ -3473,10 +3342,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -3486,10 +3353,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                3_000,
-                true,
-                300,
-                true,
+                (3_000, true),
+                (300, true),
                 true,
             ),
         );
@@ -3566,10 +3431,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", old_server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -3579,10 +3442,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "target-model",
                 "https://target.invalid/v1",
-                3_000,
-                true,
-                300,
-                true,
+                (3_000, true),
+                (300, true),
                 true,
             ),
         );
@@ -3619,10 +3480,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -3632,10 +3491,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "target-model",
                 &format!("{}/v1", server.uri()),
-                64_000,
-                true,
-                1_024,
-                true,
+                (64_000, true),
+                (1_024, true),
                 true,
             ),
         );
@@ -3699,10 +3556,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "old-model",
                 &format!("{}/v1", server.uri()),
-                200_000,
-                true,
-                4_096,
-                true,
+                (200_000, true),
+                (4_096, true),
                 true,
             ),
         );
@@ -3712,10 +3567,8 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
                 ApiBackend::ChatCompletions,
                 "tiny-model",
                 &format!("{}/v1", server.uri()),
-                1_000,
-                true,
-                100,
-                true,
+                (1_000, true),
+                (100, true),
                 true,
             ),
         );
@@ -3729,4 +3582,237 @@ async fn switch_rejects_busy_operations_queues_prompts_without_preemption_and_pr
         assert_eq!(server.received_requests().await.unwrap().len(), 0);
         h.handle.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switch_with_excluded_last_turn_anchors_compaction_on_last_visible_turn() {
+    let old_server = MockServer::builder().start().await;
+    let target_server = MockServer::builder().start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("<summary_request>"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(chat_sse(&summary_body("excluded-last-turn-summary", 30))),
+        )
+        .expect(1)
+        .mount(&old_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(chat_sse("on-small-target")))
+        .expect(1)
+        .mount(&target_server)
+        .await;
+
+    let old_route = make_route(
+        "old",
+        make_endpoint(
+            ApiBackend::ChatCompletions,
+            "old-model",
+            &format!("{}/v1", old_server.uri()),
+            (64_000, true),
+            (1_024, true),
+            true,
+        ),
+    );
+    let small_route = make_route(
+        "small",
+        make_endpoint(
+            ApiBackend::ChatCompletions,
+            "small-model",
+            &format!("{}/v1", target_server.uri()),
+            (1_500, true),
+            (300, true),
+            true,
+        ),
+    );
+    let h = spawn_harness(vec![old_route.clone(), small_route], old_route).await;
+
+    // 1. Seed an older visible turn (must be compacted away), a last visible user turn (must be
+    //    preserved as anchor by both preflight and compaction), and an oversized excluded last turn.
+    let p1 = h.chat.reserve_prompt_index().await.unwrap();
+    h.chat
+        .push_indexed_user_message(format!("older turn 1: {}", "o".repeat(3_000)), p1)
+        .await
+        .unwrap();
+    h.chat
+        .push_assistant(AssistantItem {
+            content: format!("older reply 1: {}", "a".repeat(3_000)),
+            tool_calls: Vec::new(),
+            created_at: None,
+            display: None,
+            phase: None,
+            responses_tool_ids_paired: None,
+        })
+        .await
+        .unwrap();
+    let p2 = h.chat.reserve_prompt_index().await.unwrap();
+    h.chat
+        .push_indexed_user_message(format!("last visible prompt: {}", "v".repeat(200)), p2)
+        .await
+        .unwrap();
+    h.chat
+        .push_assistant(AssistantItem {
+            content: format!("last visible reply: {}", "r".repeat(200)),
+            tool_calls: Vec::new(),
+            created_at: None,
+            display: None,
+            phase: None,
+            responses_tool_ids_paired: None,
+        })
+        .await
+        .unwrap();
+    let p3 = h.chat.reserve_prompt_index().await.unwrap();
+    h.chat
+        .push_indexed_user_message(format!("excluded last prompt: {}", "e".repeat(4_000)), p3)
+        .await
+        .unwrap();
+    h.chat
+        .push_assistant(AssistantItem {
+            content: format!("excluded last reply: {}", "x".repeat(4_000)),
+            tool_calls: Vec::new(),
+            created_at: None,
+            display: None,
+            phase: None,
+            responses_tool_ids_paired: None,
+        })
+        .await
+        .unwrap();
+    h.chat.associate_prompt_id("turn-p3", p3).await.unwrap();
+    h.chat
+        .exclude_turn_from_model_context("turn-p3")
+        .await
+        .unwrap();
+
+    let res = timeout(
+        Duration::from_secs(5),
+        h.handle
+            .start_switch_model_with_recovery("small", "small-model")
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        res,
+        Ok(ModelSwitchSuccess {
+            route_name: "small".into(),
+            model_id: "small-model".into(),
+            fit_status: ModelSwitchFitStatus::Compacted,
+        })
+    );
+    assert!(
+        h.chat
+            .excluded_prompt_indexes()
+            .await
+            .unwrap()
+            .contains(&p3),
+        "excluded prompt boundary must survive compaction"
+    );
+
+    let visible = h.chat.model_context_items().await.unwrap();
+    assert!(
+        visible.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(u) if u.content.contains("last visible prompt")
+        )),
+        "compaction must preserve the last visible user turn as anchor: {visible:?}"
+    );
+    assert!(
+        visible.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(r) if r.compaction_summary
+        )),
+        "compaction summary must stay visible after omit_excluded_turns: {visible:?}"
+    );
+    assert!(visible.iter().all(|item| match item {
+        ConversationItem::User(u) => {
+            !u.content.contains("older turn 1") && !u.content.contains("excluded last prompt")
+        }
+        ConversationItem::Assistant(a) => !a.content.contains("excluded last reply"),
+        _ => true,
+    }));
+
+    let outcome = submit_prompt(&h.handle, "follow-after-excl", "follow up").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "on-small-target".into()
+        }
+    );
+    let target_reqs = target_server.received_requests().await.unwrap();
+    assert_eq!(target_reqs.len(), 1);
+    let body = String::from_utf8_lossy(&target_reqs[0].body);
+    assert!(body.contains("last visible prompt"));
+    assert!(body.contains("excluded-last-turn-summary"));
+    assert!(!body.contains("older turn 1"));
+    assert!(!body.contains("excluded last prompt"));
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_discovery_promotes_unknown_window_to_direct_fit() {
+    let server = MockServer::builder().start().await;
+    let old_route = make_route(
+        "old",
+        make_endpoint(
+            ApiBackend::ChatCompletions,
+            "old-model",
+            &format!("{}/v1", server.uri()),
+            (64_000, true),
+            (1_024, true),
+            true,
+        ),
+    );
+    let unknown_route = make_route(
+        "unknown",
+        make_endpoint(
+            ApiBackend::ChatCompletions,
+            "unknown-model",
+            &format!("{}/v1", server.uri()),
+            (sampler::DEFAULT_CONTEXT_WINDOW, false),
+            (sampler::DEFAULT_MAX_COMPLETION_TOKENS, false),
+            true,
+        ),
+    );
+    let h = spawn_harness(vec![old_route.clone(), unknown_route], old_route).await;
+    push_turns(&h.chat, 1, 200).await;
+
+    let paused = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    h.handle.set_model_switch_test_pause(Some(
+        ModelSwitchTestPause::AfterCompactBeforeRouteCommit {
+            started: Arc::clone(&paused),
+            release: Arc::clone(&release),
+        },
+    ));
+    let switch_rx = h
+        .handle
+        .start_switch_model_with_recovery("unknown", "unknown-model")
+        .unwrap();
+    timeout(Duration::from_secs(3), paused.notified())
+        .await
+        .unwrap();
+    h.handle.set_discovered_route_window_for_test(
+        "unknown",
+        "unknown-model",
+        Some(32_000),
+        Some(1_024),
+    );
+    release.notify_one();
+
+    let res = timeout(Duration::from_secs(3), switch_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        res,
+        Ok(ModelSwitchSuccess {
+            route_name: "unknown".into(),
+            model_id: "unknown-model".into(),
+            fit_status: ModelSwitchFitStatus::DirectFit,
+        })
+    );
+    h.handle.shutdown().await.unwrap();
 }

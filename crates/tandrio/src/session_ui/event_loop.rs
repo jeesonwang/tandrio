@@ -801,6 +801,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
                 view.set_ui_operation(None);
                 if let Some(res) = switch_res {
+                    let confirmed = matches!(res, Ok(Ok(_)));
                     finish_model_switch(
                         pending,
                         res,
@@ -810,6 +811,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         &mut rt.images_omitted_noted,
                         view,
                     );
+                    if confirmed {
+                        let effort_auto = rt.handle.effort_auto();
+                        if rt.status.effort_auto != effort_auto {
+                            rt.status.effort_auto = effort_auto;
+                            publish_model_footer(view, &rt.status, &rt.catalog);
+                        }
+                    }
                 }
                 maybe_clear_idle_cancelling(&rt, view);
             },

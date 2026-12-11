@@ -1020,11 +1020,12 @@ impl SamplerHandle {
             let mut runtime = lock_runtime(&self.runtime);
             runtime.context_window = context_window;
             runtime.max_completion_tokens = max_completion_tokens;
-            if !runtime.context_window_overridden && context_window > 0 {
-                runtime.discovered_context_window = Some(context_window);
+            if !runtime.context_window_overridden {
+                runtime.discovered_context_window = (context_window > 0).then_some(context_window);
             }
-            if !runtime.max_completion_tokens_overridden && max_completion_tokens > 0 {
-                runtime.discovered_max_completion_tokens = Some(max_completion_tokens);
+            if !runtime.max_completion_tokens_overridden {
+                runtime.discovered_max_completion_tokens =
+                    (max_completion_tokens > 0).then_some(max_completion_tokens);
             }
         }
         publish_model_windows(&self.windows_tx, context_window, max_completion_tokens);

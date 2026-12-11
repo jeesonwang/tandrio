@@ -318,12 +318,6 @@ pub(crate) fn preflight_target_switch(
         };
     }
 
-    let anchor_slice = chat::last_turn_anchor_index(&visible)
-        .map_or(visible.as_slice(), |anchor| &visible[anchor..]);
-    if let Err(reason) = inspect_cross_provider_history(anchor_slice, current_scope, target_scope) {
-        return TargetPreflightDecision::Reject { reason };
-    }
-
     let seed = "x".repeat(super::compact::MIN_SUMMARY_SEED_CHARS);
     let min_skeleton = match build_target_skeleton(&visible, &seed, environment) {
         Ok(skeleton) => skeleton,
@@ -1013,7 +1007,12 @@ impl super::actor::SessionActor {
                 start_old_scope,
                 budget,
             ) {
-                Ok(omitted) => final_images_omitted = omitted,
+                Ok(omitted) => {
+                    final_images_omitted = omitted;
+                    if fit_status == ModelSwitchFitStatus::SkippedUnknownWindow {
+                        fit_status = ModelSwitchFitStatus::DirectFit;
+                    }
+                }
                 Err(reason) => {
                     drop(staged);
                     return Err(fail_known(compacted, reason));
@@ -1164,7 +1163,7 @@ impl super::actor::SessionActor {
 mod tests {
     use std::collections::BTreeSet;
 
-    use chat::{TokenLedger, CONTINUATION_PREFIX};
+    use chat::CONTINUATION_PREFIX;
     use protocol::{
         ApiBackend, AuthScheme, BackendToolCallItem, ConversationItem, ImageRef, ProviderRawItem,
         ProviderScope, ReasoningItem, ToolSpec,
@@ -1428,12 +1427,6 @@ mod tests {
 
         let mut excluded = BTreeSet::new();
         excluded.insert(2);
-        // Artificially tiny old-model TokenLedger must never mask target reading view.
-        let _tiny_ledger = TokenLedger {
-            authoritative_total: Some(10),
-            last_input_tokens: Some(10),
-            ..Default::default()
-        };
         let ep_fits_after_exclusion = test_endpoint(
             ApiBackend::ChatCompletions,
             "new-model",

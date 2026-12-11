@@ -6750,11 +6750,11 @@ impl SessionActor {
     pub(super) fn current_config_revision(&self) -> u64 {
         #[cfg(any(test, feature = "test-support"))]
         {
-            return self.config_revision.wrapping_add(
+            self.config_revision.wrapping_add(
                 self.test_hooks
                     .test_config_revision_bump
                     .load(Ordering::SeqCst),
-            );
+            )
         }
         #[cfg(not(any(test, feature = "test-support")))]
         self.config_revision

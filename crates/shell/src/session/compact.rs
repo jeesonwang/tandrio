@@ -334,7 +334,6 @@ async fn compact_chat_inner(
     let result = compact_full_replace(
         ctx,
         cancel,
-        focus,
         CompactHistory {
             snapshot,
             items,
@@ -344,9 +343,12 @@ async fn compact_chat_inner(
             tool_defs: &tool_defs,
             extension_context: effective_extension_context,
         },
-        images_omitted_emitted,
-        permit,
-        target_spec,
+        CompactionParams {
+            focus,
+            images_omitted_emitted,
+            permit,
+            target_spec,
+        },
     )
     .await;
     drop(guard);
@@ -1130,20 +1132,140 @@ struct CompactionTools<'a> {
     extension_context: &'a str,
 }
 
+struct CompactionParams<'a> {
+    focus: Option<&'a str>,
+    images_omitted_emitted: &'a AtomicBool,
+    permit: Option<&'a SamplingPermit>,
+    target_spec: Option<TargetCompactionSpec<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct TargetEvalContext<'a> {
+    budget: u64,
+    tool_defs: &'a [protocol::ToolSpec],
+    extension_context: &'a str,
+    scope: &'a ProviderScope,
+    accepts_images: bool,
+    excluded: Option<&'a BTreeSet<u64>>,
+}
+
+impl TargetEvalContext<'_> {
+    fn estimate_tokens(&self, items: &[ConversationItem]) -> u64 {
+        estimate_candidate_request_tokens_excluding(
+            items,
+            self.excluded,
+            self.tool_defs,
+            self.extension_context,
+            self.scope,
+            self.accepts_images,
+        )
+    }
+}
+
+struct TargetVisiblePartition {
+    visible_items: Vec<ConversationItem>,
+    trailing_excluded: Vec<ConversationItem>,
+}
+
+fn partition_target_excluded_tail(
+    items: &[ConversationItem],
+    excluded: &BTreeSet<u64>,
+) -> TargetVisiblePartition {
+    if excluded.is_empty() {
+        return TargetVisiblePartition {
+            visible_items: items.to_vec(),
+            trailing_excluded: Vec::new(),
+        };
+    }
+    let mut skipping = false;
+    let mut visible_items = Vec::with_capacity(items.len());
+    let mut visible_raw_indices = Vec::with_capacity(items.len());
+    let mut skipped_mask = vec![false; items.len()];
+    for (raw_idx, item) in items.iter().enumerate() {
+        if let ConversationItem::User(user) = item {
+            skipping = user
+                .prompt_index
+                .is_some_and(|index| excluded.contains(&index));
+            if skipping {
+                skipped_mask[raw_idx] = true;
+                continue;
+            }
+            visible_items.push(item.clone());
+            visible_raw_indices.push(raw_idx);
+            continue;
+        }
+        if matches!(
+            item,
+            ConversationItem::System(_)
+                | ConversationItem::SessionMeta(_)
+                | ConversationItem::Route(_)
+        ) {
+            visible_items.push(item.clone());
+            visible_raw_indices.push(raw_idx);
+            continue;
+        }
+        if skipping {
+            skipped_mask[raw_idx] = true;
+            continue;
+        }
+        visible_items.push(item.clone());
+        visible_raw_indices.push(raw_idx);
+    }
+    let raw_tail_start = last_turn_anchor_index(&visible_items)
+        .map(|v_idx| visible_raw_indices[v_idx] + 1)
+        .unwrap_or_else(|| {
+            items
+                .iter()
+                .rposition(chat::is_fork_boundary_reminder)
+                .map_or(0, |idx| idx + 1)
+                .max(
+                    items
+                        .iter()
+                        .rposition(|item| {
+                            matches!(
+                                item,
+                                ConversationItem::TurnAborted(t) if t.reason == "fork_boundary"
+                            )
+                        })
+                        .map_or(0, |idx| idx + 1),
+                )
+        });
+    let mut trailing_excluded = Vec::new();
+    let mut saw_excluded_user = false;
+    for (raw_idx, item) in items.iter().enumerate().skip(raw_tail_start) {
+        if !skipped_mask[raw_idx] {
+            continue;
+        }
+        if matches!(item, ConversationItem::User(_)) {
+            saw_excluded_user = true;
+        }
+        if saw_excluded_user {
+            trailing_excluded.push(item.clone());
+        }
+    }
+    TargetVisiblePartition {
+        visible_items,
+        trailing_excluded,
+    }
+}
+
 async fn compact_full_replace(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
-    focus: Option<&str>,
     history: CompactHistory,
     inputs: CompactionTools<'_>,
-    images_omitted_emitted: &AtomicBool,
-    permit: Option<&SamplingPermit>,
-    target_spec: Option<TargetCompactionSpec<'_>>,
+    params: CompactionParams<'_>,
 ) -> Result<CompactOutcome, ChatError> {
     let CompactionTools {
         tool_defs,
         extension_context,
     } = inputs;
+    let CompactionParams {
+        focus,
+        images_omitted_emitted,
+        permit,
+        target_spec,
+    } = params;
     let CompactHistory {
         snapshot,
         items,
@@ -1153,19 +1275,27 @@ async fn compact_full_replace(
         return Ok(CompactOutcome::Cancelled);
     }
     let excluded = ctx.chat.excluded_prompt_indexes().await?;
-    if let Some(spec) = target_spec {
-        let visible = chat::omit_excluded_turns(&items, &excluded);
-        if let Err(reason) = super::model_switch::inspect_cross_provider_history(
-            &visible,
+    let (target_partition, target_require_verbatim) = if let Some(spec) = target_spec {
+        let partition = partition_target_excluded_tail(&items, &excluded);
+        let compat = match super::model_switch::inspect_cross_provider_history(
+            &partition.visible_items,
             &ctx.provider_scope,
             spec.target_scope,
         ) {
-            return Ok(CompactOutcome::Failed {
-                message: reason,
-                kind: CompactFailKind::Transient,
-            });
-        }
-    }
+            Ok(compat) => compat,
+            Err(reason) => {
+                return Ok(CompactOutcome::Failed {
+                    message: reason,
+                    kind: CompactFailKind::Transient,
+                });
+            }
+        };
+        let require_verbatim =
+            spec.require_verbatim_current_scope || compat.require_verbatim_current_scope;
+        (Some(partition), require_verbatim)
+    } else {
+        (None, false)
+    };
     let context_window = ctx.sampler.context_window();
     let (quiet_events, _quiet_rx) = session_event_channel();
     let mut prompt_text = build_summarizer_prompt(focus);
@@ -1179,12 +1309,28 @@ async fn compact_full_replace(
     let tool_defs = tool_defs.to_vec();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
     let live_environment = resolve_live_environment(ctx);
+    let fit_budget = target_spec.map_or(context_window, |spec| spec.target_budget_tokens);
+    let fit_scope = target_spec.map_or(&ctx.provider_scope, |spec| spec.target_scope);
+    let fit_accepts_images =
+        target_spec.map_or(ctx.accepts_images, |spec| spec.target_accepts_images);
+    let target_excluded = target_spec.map(|_| &excluded);
+    let eval_ctx = TargetEvalContext {
+        budget: fit_budget,
+        tool_defs: &tool_defs,
+        extension_context,
+        scope: fit_scope,
+        accepts_images: fit_accepts_images,
+        excluded: target_excluded,
+    };
     let mut cached_agents_plan: Option<Option<CompactionAgentPlan>> = None;
     let mut cached_extra_reminders: Option<Vec<String>> = None;
     let mut retained_notices: BTreeSet<u64> = if let Some(spec) = target_spec {
         let agents_plan = build_compaction_agents_plan(ctx, &items, cancel).await;
         let extra_reminders = compact_skeleton_reminders(ctx, agents_plan.as_ref()).await;
-        let target_tail_items = strip_non_target_replayable(&items, spec.target_scope);
+        let visible_items = target_partition
+            .as_ref()
+            .map_or(items.as_ref(), |p| p.visible_items.as_slice());
+        let target_tail_items = strip_non_target_replayable(visible_items, spec.target_scope);
         let initial_tail = if let Some(anchor) = last_turn_anchor_index(&target_tail_items) {
             let skeleton_tokens = assemble_compacted_history_with(
                 &target_tail_items,
@@ -1197,14 +1343,7 @@ async fn compact_full_replace(
             .map(|skeleton| {
                 let mut skeleton = chat::overlay_live_envelope(skeleton, &items);
                 protocol::apply_environment_context(&mut skeleton, live_environment.clone());
-                estimate_candidate_request_tokens_excluding(
-                    &skeleton,
-                    Some(&excluded),
-                    &tool_defs,
-                    extension_context,
-                    spec.target_scope,
-                    spec.target_accepts_images,
-                )
+                eval_ctx.estimate_tokens(&skeleton)
             })
             .unwrap_or(spec.target_budget_tokens);
             let mut tail_budget = WORKING_TAIL_TOKEN_BUDGET
@@ -1227,14 +1366,7 @@ async fn compact_full_replace(
                 };
                 check_items = chat::overlay_live_envelope(check_items, &items);
                 protocol::apply_environment_context(&mut check_items, live_environment.clone());
-                let req_tokens = estimate_candidate_request_tokens_excluding(
-                    &check_items,
-                    Some(&excluded),
-                    &tool_defs,
-                    extension_context,
-                    spec.target_scope,
-                    spec.target_accepts_images,
-                );
+                let req_tokens = eval_ctx.estimate_tokens(&check_items);
                 if req_tokens <= spec.target_budget_tokens {
                     break;
                 }
@@ -1261,14 +1393,12 @@ async fn compact_full_replace(
             .filter_map(|item| item_notice_seq(&item))
             .collect()
     };
-    let fit_budget = target_spec.map_or(context_window, |spec| spec.target_budget_tokens);
-    let fit_scope = target_spec.map_or(&ctx.provider_scope, |spec| spec.target_scope);
-    let fit_accepts_images =
-        target_spec.map_or(ctx.accepts_images, |spec| spec.target_accepts_images);
-    let target_excluded = target_spec.map(|_| &excluded);
+    let anchor_items = target_partition
+        .as_ref()
+        .map_or(items.as_ref(), |p| p.visible_items.as_slice());
     let fitted = loop {
-        let required_notices: Vec<ConversationItem> = last_turn_anchor_index(&items)
-            .map(|index| &items[index + 1..])
+        let required_notices: Vec<ConversationItem> = last_turn_anchor_index(anchor_items)
+            .map(|index| &anchor_items[index + 1..])
             .unwrap_or_default()
             .iter()
             .filter(|item| {
@@ -1305,6 +1435,7 @@ async fn compact_full_replace(
             if cancel.is_cancelled() {
                 return Ok(CompactOutcome::Cancelled);
             }
+            last_failure_was_overflow = false;
             let (stage_tool_tokens, stage_tools) = if matches!(current, CompactInputStage::Verbatim)
             {
                 (tool_tokens, tool_defs.clone())
@@ -1334,7 +1465,7 @@ async fn compact_full_replace(
             }
             if estimate_request_token_budget(&request).input_tokens() > context_window {
                 last_failure_was_overflow = true;
-                stage = if target_spec.is_some_and(|spec| spec.require_verbatim_current_scope) {
+                stage = if target_require_verbatim {
                     None
                 } else {
                     current.next()
@@ -1479,7 +1610,9 @@ async fn compact_full_replace(
                     }
                 }
             }
-            stage = if target_spec.is_some_and(|spec| spec.require_verbatim_current_scope) {
+            stage = if target_require_verbatim
+                || (target_spec.is_some() && !last_failure_was_overflow)
+            {
                 None
             } else {
                 current.next()
@@ -1509,8 +1642,8 @@ async fn compact_full_replace(
             Some(reminders) => reminders,
             None => compact_skeleton_reminders(ctx, agents_plan).await,
         };
-        let anchor_index = last_turn_anchor_index(&items);
-        let tail_source: Vec<ConversationItem> = items
+        let anchor_index = last_turn_anchor_index(anchor_items);
+        let tail_source: Vec<ConversationItem> = anchor_items
             .iter()
             .enumerate()
             .filter(|(idx, item)| {
@@ -1565,63 +1698,22 @@ async fn compact_full_replace(
             }
         };
         let mut fitted = new_items;
-        let assembled_request_tokens = estimate_candidate_request_tokens_excluding(
-            &fitted,
-            target_excluded,
-            &tool_defs,
-            extension_context,
-            fit_scope,
-            fit_accepts_images,
-        );
+        let assembled_request_tokens = eval_ctx.estimate_tokens(&fitted);
         if assembled_request_tokens > fit_budget {
-            fitted = shrink_assembled_history_excluding(
-                fitted,
-                assembled_request_tokens,
-                fit_budget,
-                &tool_defs,
-                extension_context,
-                fit_scope,
-                fit_accepts_images,
-                target_excluded,
-            );
+            fitted = shrink_assembled_history_excluding(fitted, assembled_request_tokens, eval_ctx);
         }
-        if estimate_candidate_request_tokens_excluding(
-            &fitted,
-            target_excluded,
-            &tool_defs,
-            extension_context,
-            fit_scope,
-            fit_accepts_images,
-        ) > fit_budget
-        {
+        if eval_ctx.estimate_tokens(&fitted) > fit_budget {
             if let Some(plan) = agents_plan {
-                fitted = fit_agents_md_compaction_reminder(
-                    fitted,
-                    plan,
-                    fit_budget,
-                    &tool_defs,
-                    extension_context,
-                    fit_scope,
-                    fit_accepts_images,
-                    target_excluded,
-                );
+                fitted = fit_agents_md_compaction_reminder(fitted, plan, eval_ctx);
             }
         }
-        if estimate_candidate_request_tokens_excluding(
-            &fitted,
-            target_excluded,
-            &tool_defs,
-            extension_context,
-            fit_scope,
-            fit_accepts_images,
-        ) > fit_budget
-        {
+        if eval_ctx.estimate_tokens(&fitted) > fit_budget {
             fitted = drop_extra_compaction_reminders(
                 fitted,
                 &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
             );
         }
-        let lost_notices: BTreeSet<u64> = items
+        let lost_notices: BTreeSet<u64> = anchor_items
             .iter()
             .filter_map(|item| {
                 item_notice_seq(item)
@@ -1646,14 +1738,8 @@ async fn compact_full_replace(
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
-    let candidate_tokens = estimate_candidate_request_tokens_excluding(
-        &fitted,
-        target_excluded,
-        &tool_defs,
-        extension_context,
-        fit_scope,
-        fit_accepts_images,
-    );
+    let mut fitted = fitted;
+    let candidate_tokens = eval_ctx.estimate_tokens(&fitted);
     if let Some(spec) = target_spec {
         if candidate_tokens > spec.target_budget_tokens {
             return Ok(CompactOutcome::Failed {
@@ -1664,6 +1750,9 @@ async fn compact_full_replace(
                 kind: CompactFailKind::Size,
             });
         }
+    }
+    if let Some(partition) = target_partition {
+        fitted.extend(partition.trailing_excluded);
     }
     ctx.chat.capture_rewind_history(&items).await?;
     let tools_for_budget = tool_defs.clone();
@@ -1727,14 +1816,7 @@ async fn compact_full_replace(
             drainer.on_messages_compacted(&compacted_agent_message_ids);
         }
     }
-    let request_tokens = estimate_candidate_request_tokens_excluding(
-        &committed,
-        target_excluded,
-        &tool_defs,
-        extension_context,
-        fit_scope,
-        fit_accepts_images,
-    );
+    let request_tokens = eval_ctx.estimate_tokens(&committed);
     let roots = ctx.extensions.discovery_roots();
     let remote = uses_remote_agents_paths(ctx);
     ctx.bridge.on_agents_md_compaction();
@@ -2223,12 +2305,7 @@ fn render_compaction_agents_reminder(
 fn fit_agents_md_compaction_reminder(
     mut fitted: Vec<ConversationItem>,
     plan: &CompactionAgentPlan,
-    context_window: u64,
-    tool_defs: &[protocol::ToolSpec],
-    extension_context: &str,
-    scope: &ProviderScope,
-    accepts_images: bool,
-    excluded: Option<&BTreeSet<u64>>,
+    eval: TargetEvalContext<'_>,
 ) -> Vec<ConversationItem> {
     let Some(idx) = fitted.iter().position(|item| {
         matches!(
@@ -2243,15 +2320,7 @@ fn fit_agents_md_compaction_reminder(
     if let ConversationItem::SystemReminder(r) = &mut fitted[idx] {
         r.content = manifest_only;
     }
-    if estimate_candidate_request_tokens_excluding(
-        &fitted,
-        excluded,
-        tool_defs,
-        extension_context,
-        scope,
-        accepts_images,
-    ) <= context_window
-    {
+    if eval.estimate_tokens(&fitted) <= eval.budget {
         return fitted;
     }
     let mut kept_len = plan.entries.len();
@@ -2265,15 +2334,7 @@ fn fit_agents_md_compaction_reminder(
         if let ConversationItem::SystemReminder(r) = &mut fitted[idx] {
             r.content = trimmed;
         }
-        if estimate_candidate_request_tokens_excluding(
-            &fitted,
-            excluded,
-            tool_defs,
-            extension_context,
-            scope,
-            accepts_images,
-        ) <= context_window
-        {
+        if eval.estimate_tokens(&fitted) <= eval.budget {
             break;
         }
     }
@@ -2473,40 +2534,28 @@ fn lossy_input_budget(context_window: u64, tool_tokens: u64) -> u64 {
 fn shrink_assembled_history_excluding(
     mut fitted: Vec<ConversationItem>,
     mut assembled_request_tokens: u64,
-    context_window: u64,
-    tool_defs: &[protocol::ToolSpec],
-    extension_context: &str,
-    scope: &ProviderScope,
-    accepts_images: bool,
-    excluded: Option<&BTreeSet<u64>>,
+    eval: TargetEvalContext<'_>,
 ) -> Vec<ConversationItem> {
-    if excluded.is_none_or(BTreeSet::is_empty) {
+    if eval.excluded.is_none_or(BTreeSet::is_empty) {
         return shrink_assembled_history(
             fitted,
             assembled_request_tokens,
-            context_window,
-            accepts_images,
+            eval.budget,
+            eval.accepts_images,
         );
     }
-    while assembled_request_tokens > context_window {
+    while assembled_request_tokens > eval.budget {
         let next = shrink_assembled_history(
             fitted.clone(),
             assembled_request_tokens,
-            context_window,
-            accepts_images,
+            eval.budget,
+            eval.accepts_images,
         );
         if next == fitted {
             break;
         }
         fitted = next;
-        assembled_request_tokens = estimate_candidate_request_tokens_excluding(
-            &fitted,
-            excluded,
-            tool_defs,
-            extension_context,
-            scope,
-            accepts_images,
-        );
+        assembled_request_tokens = eval.estimate_tokens(&fitted);
     }
     fitted
 }
@@ -6538,6 +6587,17 @@ mod tests {
             "commit_compact must preserve excluded prompt boundary: {excluded_after_a:?}"
         );
         let items_after_a = chat_a.items().await.unwrap();
+        let visible_after_a = chat::omit_excluded_turns(&items_after_a, &excluded_after_a);
+        assert!(
+            visible_after_a.iter().any(
+                |item| matches!(item, ConversationItem::User(u) if u.content == "visible turn 1")
+            ),
+            "visible turn 1 must be preserved as last visible anchor: {visible_after_a:?}"
+        );
+        assert!(
+            visible_after_a.iter().any(is_continuation_reminder),
+            "compaction summary must remain visible after omit_excluded_turns: {visible_after_a:?}"
+        );
         assert!(super::super::model_switch::verify_final_target_fit(
             &items_after_a,
             &excluded_after_a,
@@ -6667,5 +6727,181 @@ mod tests {
             .await
             .unwrap()
             .contains(&bp2));
+        let excluded_after_b = chat_b.excluded_prompt_indexes().await.unwrap();
+        let visible_after_b = chat::omit_excluded_turns(&items_after_b, &excluded_after_b);
+        assert!(visible_after_b.iter().any(
+            |item| matches!(item, ConversationItem::User(u) if u.content == "visible turn 1")
+        ));
+        assert!(visible_after_b.iter().any(is_continuation_reminder));
+    }
+
+    #[tokio::test]
+    async fn target_compaction_stops_on_max_tokens_and_enforces_compat_verbatim_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let current_scope = ProviderScope::new(ApiBackend::Responses, "old", "old-model");
+        let target_scope = ProviderScope::new(ApiBackend::ChatCompletions, "new", "new-model");
+        let cancel = CancellationToken::new();
+
+        // A. MaxTokens on Verbatim under target_spec must NOT degrade into Fitted or Lossy.
+        let chat_mt = ChatStateHandle::spawn(dir.path().join("mt.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        chat_mt
+            .push_indexed_user_message("u1".into(), 1)
+            .await
+            .unwrap();
+        chat_mt
+            .push_assistant(AssistantItem {
+                content: "a1".into(),
+                tool_calls: vec![protocol::ToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: "{\"path\":\"a.txt\"}".into(),
+                }],
+                created_at: None,
+                display: None,
+                phase: None,
+                responses_tool_ids_paired: None,
+            })
+            .await
+            .unwrap();
+        chat_mt
+            .push_tool_result(protocol::ToolResultItem {
+                ok: Some(true),
+                tool_call_id: "call_1".into(),
+                content: "file contents".into(),
+                images: vec![],
+                display: None,
+                outcome: None,
+                control: None,
+            })
+            .await
+            .unwrap();
+        chat_mt
+            .push_indexed_user_message("u2".into(), 2)
+            .await
+            .unwrap();
+
+        let mut truncated = ConversationResponse::assistant(
+            format!("<summary>\n{}\n</summary>", "word ".repeat(150)),
+            vec![],
+        );
+        truncated.stop_reason = Some(protocol::StopReason::MaxTokens);
+        let scripts = (0..9)
+            .map(|_| {
+                ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: truncated.clone(),
+                }])
+            })
+            .collect();
+        let (sampler_mt, probe_mt) = scripted_handle_with_limits(scripts, 64_000, 4_096);
+        let (ctx_mt, _rx_mt) = target_test_ctx(
+            dir.path(),
+            "mt.jsonl",
+            chat_mt.clone(),
+            sampler_mt,
+            current_scope.clone(),
+        );
+        let tools_snap = ctx_mt.extensions.turn_snapshot(&ctx_mt.bridge).tools;
+        let mt_out = compact_chat_for_target(
+            &ctx_mt,
+            &cancel,
+            None,
+            &tools_snap,
+            "",
+            &AtomicBool::new(false),
+            None,
+            TargetCompactionSpec {
+                target_scope: &target_scope,
+                target_accepts_images: false,
+                target_budget_tokens: 16_000,
+                summary_token_cap: 300,
+                require_verbatim_current_scope: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            mt_out,
+            CompactOutcome::Failed {
+                kind: CompactFailKind::Transient,
+                ref message,
+            } if message.contains("max_tokens")
+        ));
+        let mt_reqs = probe_mt.captured_requests();
+        assert_eq!(
+            mt_reqs.len(),
+            MAX_SUMMARY_ATTEMPTS,
+            "target compaction hitting MaxTokens must stop after Verbatim without entering Fitted/Lossy"
+        );
+        assert!(mt_reqs.iter().all(|req| matches!(
+            req.items.first(),
+            Some(ConversationItem::System(s)) if s.content == "sys"
+        )));
+
+        // B. compat.require_verbatim_current_scope protects against Fitted/Lossy fallback even if
+        //    TargetCompactionSpec.require_verbatim_current_scope was passed as false.
+        let chat_compat = ChatStateHandle::spawn(dir.path().join("compat.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        chat_compat
+            .push_indexed_user_message("u1".into(), 1)
+            .await
+            .unwrap();
+        chat_compat
+            .push_item(ConversationItem::BackendToolCall(
+                protocol::BackendToolCallItem {
+                    scope: current_scope.clone(),
+                    id: "btc-cur".into(),
+                    name: "web_search".into(),
+                    raw: protocol::ProviderRawItem::new(format!(
+                        r#"{{"type":"web_search_call","payload":"{}"}}"#,
+                        "x".repeat(2_000)
+                    ))
+                    .unwrap(),
+                    summary: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let (sampler_compat, probe_compat) = scripted_handle_with_limits(
+            vec![completed_text(&"valid summary ".repeat(50))],
+            128,
+            32,
+        );
+        let (ctx_compat, _rx_compat) = target_test_ctx(
+            dir.path(),
+            "compat.jsonl",
+            chat_compat,
+            sampler_compat,
+            current_scope,
+        );
+        let compat_out = compact_chat_for_target(
+            &ctx_compat,
+            &cancel,
+            None,
+            &tools_snap,
+            "",
+            &AtomicBool::new(false),
+            None,
+            TargetCompactionSpec {
+                target_scope: &target_scope,
+                target_accepts_images: false,
+                target_budget_tokens: 16_000,
+                summary_token_cap: 512,
+                require_verbatim_current_scope: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            compat_out,
+            CompactOutcome::Failed {
+                kind: CompactFailKind::Size,
+                ..
+            }
+        ));
+        assert!(probe_compat.captured_requests().is_empty());
     }
 }

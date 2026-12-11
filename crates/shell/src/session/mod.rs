@@ -225,6 +225,10 @@ impl DiscoveredRouteEndpointKey {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+pub(crate) type DiscoveredWindowOverrides =
+    Arc<Mutex<std::collections::HashMap<(String, String), (Option<u64>, Option<u32>)>>>;
+
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Default)]
 pub(crate) struct ActorTestHooks {
     pub(crate) shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
@@ -234,8 +238,7 @@ pub(crate) struct ActorTestHooks {
     pub(crate) accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     pub(crate) model_switch_test_pause: Arc<Mutex<Option<ModelSwitchTestPause>>>,
     pub(crate) fail_next_route_endpoint_unconfirmed: Arc<AtomicBool>,
-    pub(crate) test_discovered_window_overrides:
-        Arc<Mutex<std::collections::HashMap<(String, String), (Option<u64>, Option<u32>)>>>,
+    pub(crate) test_discovered_window_overrides: DiscoveredWindowOverrides,
     pub(crate) test_config_revision_bump: Arc<AtomicU64>,
 }
 
