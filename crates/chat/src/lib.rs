@@ -63,6 +63,7 @@ pub use persist::{
     append_route_item, ensure_private_session_dir, fill_missing_tool_results,
     history_writer_scratch_bytes, read_session_user_items, remove_session_artifacts,
     rewind_history_path, session_artifact_paths, validate_jsonl_items, JSONL_SCHEMA_VERSION,
+    MAX_JSONL_LINE_BYTES,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use projection::fault as projection_fault;
@@ -76,10 +77,10 @@ pub use session_id::{
     list_session_paths, sessions_dir, workspace_hash, SessionStorageLayout,
 };
 pub use session_preview::{
-    conversation_has_user_turn, conversation_is_unused, first_user_preview, session_file_id,
-    session_picker_meta, session_picker_title, transcript_preview_from_tail, SessionPickerMeta,
-    TranscriptPreviewLine, TranscriptSpeaker, SESSION_PREVIEW_TITLE_CHARS,
-    TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
+    conversation_has_user_turn, conversation_is_unused, first_user_preview, inspect_resume_log,
+    session_file_id, session_picker_meta, session_picker_title, transcript_preview_from_tail,
+    ResumeEligibility, SessionPickerMeta, TranscriptPreviewLine, TranscriptSpeaker,
+    SESSION_PREVIEW_TITLE_CHARS, TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
 };
 pub use usage::{
     attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,

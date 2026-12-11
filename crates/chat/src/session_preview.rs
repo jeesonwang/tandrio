@@ -1,8 +1,15 @@
 use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::SystemTime;
 
 use protocol::{ConversationItem, SessionMetaItem, UserItem};
+
+use crate::identity_batch::IdentityItemProjection;
+use crate::persist::{
+    visit_history_records, DecodedHistoryRecord, HistoryRecordSink, JSONL_SCHEMA_VERSION,
+};
+use crate::ChatError;
 
 const SESSION_PREVIEW_MAX_LINE_BYTES: usize = 64 * 1024;
 const SESSION_PREVIEW_MAX_LINES: usize = 64;
@@ -22,10 +29,163 @@ pub struct TranscriptPreviewLine {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPickerMeta {
     pub title: String,
     pub created_at: Option<SystemTime>,
     pub git_branch: Option<String>,
+}
+
+/// Strict resume eligibility derived from the formal transcript reader and V4 validator.
+#[derive(Debug)]
+pub enum ResumeEligibility {
+    Resumable(SessionPickerMeta),
+    NoValidUserTurn,
+    Unreadable(ChatError),
+}
+
+/// Inspects a session JSONL log using the shared bounded reader and V4 identity validation.
+pub fn inspect_resume_log(path: &Path) -> ResumeEligibility {
+    let mut sink = ResumeInspectSink::default();
+    match visit_history_records(path, JSONL_SCHEMA_VERSION, &mut sink) {
+        Ok(()) => sink.into_eligibility(path),
+        Err(error) => ResumeEligibility::Unreadable(error),
+    }
+}
+
+struct ResumeInspectSink {
+    version: u32,
+    has_watermark: bool,
+    saw_env: bool,
+    git_branch: Option<String>,
+    created_at_raw: Option<Option<String>>,
+    has_valid_user_turn: bool,
+    first_user_summary: Option<String>,
+    last_meta_title: Option<Option<String>>,
+    identity_items: Vec<IdentityItemProjection>,
+    tool_batches: Vec<Option<crate::ToolBatchRecord>>,
+    tool_result_bindings: Vec<Option<crate::ToolResultBinding>>,
+}
+
+impl Default for ResumeInspectSink {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            has_watermark: false,
+            saw_env: false,
+            git_branch: None,
+            created_at_raw: None,
+            has_valid_user_turn: false,
+            first_user_summary: None,
+            last_meta_title: None,
+            identity_items: Vec::new(),
+            tool_batches: Vec::new(),
+            tool_result_bindings: Vec::new(),
+        }
+    }
+}
+
+impl ResumeInspectSink {
+    fn observe_item(&mut self, item: &ConversationItem) {
+        if item.is_environment_context() {
+            if !self.saw_env {
+                self.saw_env = true;
+                if let ConversationItem::User(user) = item {
+                    self.git_branch = git_branch_from_env(&user.content);
+                }
+            }
+            return;
+        }
+        match item {
+            ConversationItem::User(user) => {
+                let summary = summarize_user_text(&user.content);
+                let is_valid_turn = summary.is_some() || !user.images.is_empty();
+                if is_valid_turn && !self.has_valid_user_turn {
+                    self.has_valid_user_turn = true;
+                    self.first_user_summary = summary;
+                    self.created_at_raw = Some(user.created_at.clone());
+                }
+            }
+            ConversationItem::SessionMeta(meta) => {
+                self.last_meta_title = Some(title_from_session_meta(meta));
+            }
+            _ => {}
+        }
+    }
+
+    fn into_eligibility(self, path: &Path) -> ResumeEligibility {
+        if !self.has_valid_user_turn {
+            return ResumeEligibility::NoValidUserTurn;
+        }
+        let title = match self.last_meta_title {
+            Some(Some(title)) => title,
+            _ => self
+                .first_user_summary
+                .unwrap_or_else(|| "Untitled session".to_string()),
+        };
+        let created_at = self
+            .created_at_raw
+            .flatten()
+            .as_deref()
+            .and_then(parse_rfc3339)
+            .or_else(|| std::fs::metadata(path).and_then(|m| m.created()).ok());
+        ResumeEligibility::Resumable(SessionPickerMeta {
+            title,
+            created_at,
+            git_branch: self.git_branch,
+        })
+    }
+}
+
+impl HistoryRecordSink for ResumeInspectSink {
+    fn record(&mut self, record: DecodedHistoryRecord) -> crate::ChatResult<ControlFlow<()>> {
+        match record {
+            DecodedHistoryRecord::Blank { .. } | DecodedHistoryRecord::MalformedLine { .. } => {}
+            DecodedHistoryRecord::SchemaHeader { version, .. } => {
+                self.version = version;
+            }
+            DecodedHistoryRecord::Watermark { .. } => {
+                self.has_watermark = true;
+            }
+            DecodedHistoryRecord::ToolBatch { record, .. } => {
+                if self.version == JSONL_SCHEMA_VERSION {
+                    let slot = self.tool_batches.last_mut().ok_or_else(|| {
+                        ChatError::PersistenceFailed("orphaned tool_batch_identity".into())
+                    })?;
+                    *slot = Some(record);
+                }
+            }
+            DecodedHistoryRecord::Item {
+                item,
+                tool_result_binding,
+                ..
+            } => {
+                if self.version == JSONL_SCHEMA_VERSION {
+                    self.identity_items
+                        .push(IdentityItemProjection::from_item(&item));
+                    self.tool_batches.push(None);
+                    self.tool_result_bindings.push(tool_result_binding);
+                }
+                self.observe_item(&item);
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn finish(&mut self) -> crate::ChatResult<()> {
+        if self.version == JSONL_SCHEMA_VERSION
+            && (self.has_watermark
+                || self.tool_batches.iter().any(Option::is_some)
+                || self.tool_result_bindings.iter().any(Option::is_some))
+        {
+            crate::identity_batch::validate_history_identities_with(
+                &self.identity_items,
+                &self.tool_batches,
+                &self.tool_result_bindings,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// True when the conversation contains a User turn with non-whitespace text or images.
@@ -304,19 +464,38 @@ fn title_from_session_meta(meta: &SessionMetaItem) -> Option<String> {
     }
 }
 
+fn summarize_user_text(content: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    for word in content.split_whitespace() {
+        if char_count >= SESSION_PREVIEW_TITLE_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+            char_count += 1;
+            if char_count >= SESSION_PREVIEW_TITLE_CHARS {
+                break;
+            }
+        }
+        for ch in word.chars() {
+            if char_count >= SESSION_PREVIEW_TITLE_CHARS {
+                break;
+            }
+            out.push(ch);
+            char_count += 1;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 fn title_from_user(user: &UserItem) -> Option<String> {
-    let normalized = user
-        .content
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if !normalized.is_empty() {
-        return Some(
-            normalized
-                .chars()
-                .take(SESSION_PREVIEW_TITLE_CHARS)
-                .collect(),
-        );
+    if let Some(summary) = summarize_user_text(&user.content) {
+        return Some(summary);
     }
     if !user.images.is_empty() {
         return Some("Untitled session".into());
@@ -794,5 +973,208 @@ mod tests {
             ],
         );
         assert_eq!(transcript_preview_from_tail(&path).unwrap(), Vec::new());
+    }
+
+    fn exact_padded_user_line(content: &str, target_bytes: usize) -> Vec<u8> {
+        let base = serde_json::to_vec(&serde_json::json!({
+            "type": "user",
+            "content": content,
+            "padding": "",
+        }))
+        .unwrap();
+        let pad_len = target_bytes
+            .checked_sub(base.len())
+            .expect("target_bytes smaller than base JSON");
+        let padded = serde_json::to_vec(&serde_json::json!({
+            "type": "user",
+            "content": content,
+            "padding": "p".repeat(pad_len),
+        }))
+        .unwrap();
+        assert_eq!(padded.len(), target_bytes);
+        padded
+    }
+
+    #[test]
+    fn inspect_resume_log_handles_long_late_and_line_limit_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let path_70k = dir.path().join("70k.jsonl");
+        write_preview_jsonl(
+            &path_70k,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::user("a".repeat(70 * 1024))),
+            ],
+        );
+        let scan_70k = super::inspect_resume_log(&path_70k);
+        assert!(matches!(scan_70k, super::ResumeEligibility::Resumable(_)));
+
+        let path_66 = dir.path().join("line66.jsonl");
+        let mut lines_66 = vec![
+            br#"{"schema_version":2}"#.to_vec(),
+            item_line(ConversationItem::system("sys")),
+        ];
+        for i in 0..63 {
+            lines_66.push(item_line(ConversationItem::assistant(
+                format!("m-{i}"),
+                Vec::new(),
+            )));
+        }
+        lines_66.push(item_line(ConversationItem::user("on line 66")));
+        assert_eq!(lines_66.len(), 66);
+        write_preview_jsonl(&path_66, lines_66);
+        let scan_66 = super::inspect_resume_log(&path_66);
+        match scan_66 {
+            super::ResumeEligibility::Resumable(meta) => assert_eq!(meta.title, "on line 66"),
+            other => panic!("expected Resumable, got {other:?}"),
+        }
+
+        let limit = crate::persist::MAX_JSONL_LINE_BYTES;
+        let padded = exact_padded_user_line("after first", limit);
+
+        let path_lf = dir.path().join("exact_lf.jsonl");
+        let mut lf_bytes = Vec::new();
+        lf_bytes.extend_from_slice(b"{\"schema_version\":2}\n");
+        lf_bytes.extend_from_slice(&item_line(ConversationItem::system("sys")));
+        lf_bytes.push(b'\n');
+        lf_bytes.extend_from_slice(&item_line(ConversationItem::user("first")));
+        lf_bytes.push(b'\n');
+        lf_bytes.extend_from_slice(&padded);
+        lf_bytes.push(b'\n');
+        std::fs::write(&path_lf, lf_bytes).unwrap();
+        assert!(matches!(
+            super::inspect_resume_log(&path_lf),
+            super::ResumeEligibility::Resumable(_)
+        ));
+
+        let path_crlf = dir.path().join("exact_crlf.jsonl");
+        let mut crlf_bytes = Vec::new();
+        crlf_bytes.extend_from_slice(b"{\"schema_version\":2}\r\n");
+        crlf_bytes.extend_from_slice(&item_line(ConversationItem::system("sys")));
+        crlf_bytes.extend_from_slice(b"\r\n");
+        crlf_bytes.extend_from_slice(&item_line(ConversationItem::user("first")));
+        crlf_bytes.extend_from_slice(b"\r\n");
+        crlf_bytes.extend_from_slice(&padded);
+        crlf_bytes.extend_from_slice(b"\r\n");
+        std::fs::write(&path_crlf, crlf_bytes).unwrap();
+        assert!(matches!(
+            super::inspect_resume_log(&path_crlf),
+            super::ResumeEligibility::Resumable(_)
+        ));
+
+        let path_over = dir.path().join("over_limit.jsonl");
+        let over_padded = exact_padded_user_line("after first", limit + 1);
+        let mut over_bytes = Vec::new();
+        over_bytes.extend_from_slice(b"{\"schema_version\":2}\n");
+        over_bytes.extend_from_slice(&item_line(ConversationItem::system("sys")));
+        over_bytes.push(b'\n');
+        over_bytes.extend_from_slice(&item_line(ConversationItem::user("first")));
+        over_bytes.push(b'\n');
+        over_bytes.extend_from_slice(&over_padded);
+        over_bytes.push(b'\n');
+        std::fs::write(&path_over, over_bytes).unwrap();
+        assert!(matches!(
+            super::inspect_resume_log(&path_over),
+            super::ResumeEligibility::Unreadable(crate::ChatError::OversizedJsonlLine { .. })
+        ));
+    }
+
+    #[test]
+    fn inspect_resume_log_distinguishes_image_only_whitespace_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let sys_only = dir.path().join("sys_only.jsonl");
+        write_preview_jsonl(
+            &sys_only,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(env_user("main")),
+            ],
+        );
+        assert!(matches!(
+            super::inspect_resume_log(&sys_only),
+            super::ResumeEligibility::NoValidUserTurn
+        ));
+
+        let whitespace_only = dir.path().join("whitespace_only.jsonl");
+        write_preview_jsonl(
+            &whitespace_only,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::user("  \n\t  ")),
+            ],
+        );
+        assert!(matches!(
+            super::inspect_resume_log(&whitespace_only),
+            super::ResumeEligibility::NoValidUserTurn
+        ));
+
+        let img_only = dir.path().join("image_only.jsonl");
+        write_preview_jsonl(
+            &img_only,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(env_user("feature")),
+                item_line(image_user()),
+            ],
+        );
+        match super::inspect_resume_log(&img_only) {
+            super::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(meta.title, "Untitled session");
+                assert_eq!(meta.git_branch.as_deref(), Some("feature"));
+            }
+            other => panic!("expected Resumable, got {other:?}"),
+        }
+
+        let blank_meta = dir.path().join("blank_meta.jsonl");
+        write_preview_jsonl(
+            &blank_meta,
+            [
+                br#"{"schema_version":2}"#.to_vec(),
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::user("  hello   world \n")),
+                item_line(session_meta(Some("Explicit"), true)),
+                item_line(session_meta(Some("   "), true)),
+            ],
+        );
+        match super::inspect_resume_log(&blank_meta) {
+            super::ResumeEligibility::Resumable(meta) => {
+                assert_eq!(meta.title, "hello world");
+            }
+            other => panic!("expected Resumable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_title_and_first_user_preview_keep_display_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4_post_user_corrupt.jsonl");
+        let wm = br#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#.to_vec();
+        write_preview_jsonl(
+            &path,
+            [
+                br#"{"schema_version":4}"#.to_vec(),
+                wm,
+                item_line(ConversationItem::system("sys")),
+                item_line(ConversationItem::user("short prompt")),
+                item_line(session_meta(Some("Explicit title"), true)),
+                br#"{"type":"tool_result","tool_call_id":"c1","content":"ok","acp_identity":123}"#
+                    .to_vec(),
+            ],
+        );
+        assert!(matches!(
+            super::inspect_resume_log(&path),
+            super::ResumeEligibility::Unreadable(_)
+        ));
+        assert_eq!(
+            session_picker_title(&path).as_deref(),
+            Some("Explicit title")
+        );
+        assert_eq!(first_user_preview(&path).as_deref(), Some("short prompt"));
     }
 }

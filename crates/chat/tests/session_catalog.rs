@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chat::{
-    create_session, cwd_hash, ensure_private_session_dir, session_manifest_path, sessions_dir,
-    write_session_manifest, ChatStateHandle, SessionCatalog, SessionStorageLayout,
-    SessionWriteLease, CATALOG_PAGE_SIZE,
+    create_session, cwd_hash, ensure_private_session_dir, inspect_resume_log,
+    session_manifest_path, sessions_dir, write_session_manifest, ChatError, ChatStateHandle,
+    ResumeEligibility, SessionCatalog, SessionStorageLayout, SessionWriteLease, CATALOG_PAGE_SIZE,
+    JSONL_SCHEMA_VERSION, MAX_JSONL_LINE_BYTES,
 };
 use protocol::{
-    ConversationItem, WorkspaceIdentity, ENVIRONMENT_CONTEXT_CLOSE_TAG,
-    ENVIRONMENT_CONTEXT_OPEN_TAG,
+    ConversationItem, ImageRef, SessionMetaItem, ToolCall, UserItem, WorkspaceIdentity,
+    ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG,
 };
 use uuid::Uuid;
 
@@ -522,5 +523,525 @@ fn local_native_hash_and_manifest_validation() {
     assert_eq!(
         catalog.snapshot(Some(cwd.path())).unwrap().session_ids,
         vec![id]
+    );
+}
+
+#[tokio::test]
+async fn long_first_prompt_and_late_user_turn_are_resumable() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let path_70_kib = dir.path().join("long_70k.jsonl");
+    let long_prompt = "p".repeat(70 * 1024);
+    let mut lines_70k = vec![
+        r#"{"schema_version":2}"#.to_string(),
+        serde_json::to_string(&ConversationItem::system("sys")).unwrap(),
+        serde_json::to_string(&ConversationItem::user(long_prompt.clone())).unwrap(),
+    ];
+    fs::write(&path_70_kib, lines_70k.join("\n") + "\n").unwrap();
+    lines_70k.clear();
+
+    let loaded_70k = ChatStateHandle::load(path_70_kib.clone(), "sys".into())
+        .await
+        .unwrap();
+    let loaded_70k_items = loaded_70k.items().await.unwrap();
+    assert!(loaded_70k_items.iter().any(|item| matches!(
+        item,
+        ConversationItem::User(user) if user.content == long_prompt
+    )));
+    loaded_70k.shutdown_history().await.unwrap();
+
+    let path_line_66 = dir.path().join("late_line_66.jsonl");
+    let mut lines_66 = vec![
+        r#"{"schema_version":2}"#.to_string(),
+        serde_json::to_string(&ConversationItem::system("sys")).unwrap(),
+    ];
+    for idx in 0..63 {
+        lines_66.push(
+            serde_json::to_string(&ConversationItem::assistant(
+                format!("bootstrap-{idx}"),
+                Vec::new(),
+            ))
+            .unwrap(),
+        );
+    }
+    lines_66.push(serde_json::to_string(&ConversationItem::user("line 66 prompt")).unwrap());
+    assert_eq!(lines_66.len(), 66);
+    fs::write(&path_line_66, lines_66.join("\n") + "\n").unwrap();
+
+    let loaded_66 = ChatStateHandle::load(path_line_66.clone(), "sys".into())
+        .await
+        .unwrap();
+    let loaded_66_items = loaded_66.items().await.unwrap();
+    assert!(loaded_66_items.iter().any(|item| matches!(
+        item,
+        ConversationItem::User(user) if user.content == "line 66 prompt"
+    )));
+    loaded_66.shutdown_history().await.unwrap();
+
+    // Legacy lightweight preview helpers miss >64 KiB and line 66+.
+    assert!(chat::session_picker_meta(&path_70_kib).is_none());
+    assert!(chat::first_user_preview(&path_70_kib).is_none());
+    assert!(chat::first_user_preview(&path_line_66).is_none());
+
+    let scan_70_kib = inspect_resume_log(&path_70_kib);
+    let scan_user_on_line_66 = inspect_resume_log(&path_line_66);
+    assert!(matches!(scan_70_kib, ResumeEligibility::Resumable(_)));
+    assert!(matches!(
+        scan_user_on_line_66,
+        ResumeEligibility::Resumable(_)
+    ));
+}
+
+fn exact_size_user_line(content: &str, target_bytes: usize) -> Vec<u8> {
+    let base = serde_json::to_vec(&serde_json::json!({
+        "type": "user",
+        "content": content,
+        "padding": "",
+    }))
+    .unwrap();
+    let pad_len = target_bytes
+        .checked_sub(base.len())
+        .expect("target_bytes smaller than base JSON");
+    let padded = serde_json::to_vec(&serde_json::json!({
+        "type": "user",
+        "content": content,
+        "padding": "p".repeat(pad_len),
+    }))
+    .unwrap();
+    assert_eq!(padded.len(), target_bytes);
+    padded
+}
+
+fn write_raw_lines(path: &Path, lines: &[&[u8]], eol: &[u8], trailing_eol: bool) {
+    let mut out = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        out.extend_from_slice(line);
+        if idx + 1 < lines.len() || trailing_eol {
+            out.extend_from_slice(eol);
+        }
+    }
+    fs::write(path, out).unwrap();
+}
+
+#[tokio::test]
+async fn resume_eligibility_matches_loader_after_first_user_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let line_limit = MAX_JSONL_LINE_BYTES;
+    assert_eq!(line_limit, 16 * 1024 * 1024);
+
+    let sys = serde_json::to_vec(&ConversationItem::system("sys")).unwrap();
+    let first_user = serde_json::to_vec(&ConversationItem::user("first user")).unwrap();
+    let exact_line = exact_size_user_line("after first user", line_limit);
+    let over_line = exact_size_user_line("after first user", line_limit + 1);
+
+    let path_lf = dir.path().join("exact_lf.jsonl");
+    write_raw_lines(
+        &path_lf,
+        &[b"{\"schema_version\":2}", &sys, &first_user, &exact_line],
+        b"\n",
+        true,
+    );
+    let loaded_lf = ChatStateHandle::load(path_lf.clone(), "sys".into()).await;
+    assert!(loaded_lf.is_ok(), "loader must accept exact 16 MiB LF");
+    loaded_lf.unwrap().shutdown_history().await.unwrap();
+    let exact_lf_is_resumable = matches!(
+        inspect_resume_log(&path_lf),
+        ResumeEligibility::Resumable(_)
+    );
+
+    let path_crlf = dir.path().join("exact_crlf.jsonl");
+    write_raw_lines(
+        &path_crlf,
+        &[b"{\"schema_version\":2}", &sys, &first_user, &exact_line],
+        b"\r\n",
+        true,
+    );
+    let loaded_crlf = ChatStateHandle::load(path_crlf.clone(), "sys".into()).await;
+    assert!(loaded_crlf.is_ok(), "loader must accept exact 16 MiB CRLF");
+    loaded_crlf.unwrap().shutdown_history().await.unwrap();
+    let exact_crlf_is_resumable = matches!(
+        inspect_resume_log(&path_crlf),
+        ResumeEligibility::Resumable(_)
+    );
+    assert!(exact_lf_is_resumable && exact_crlf_is_resumable);
+
+    for (name, eol) in [
+        ("extra_lf.jsonl", &b"\n"[..]),
+        ("extra_crlf.jsonl", &b"\r\n"[..]),
+    ] {
+        let path_extra = dir.path().join(name);
+        write_raw_lines(
+            &path_extra,
+            &[b"{\"schema_version\":2}", &sys, &first_user, &over_line],
+            eol,
+            true,
+        );
+        let load_err = ChatStateHandle::load(path_extra.clone(), "sys".into())
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(matches!(load_err, ChatError::OversizedJsonlLine { .. }));
+        let extra_byte = inspect_resume_log(&path_extra);
+        assert!(matches!(
+            extra_byte,
+            ResumeEligibility::Unreadable(ChatError::OversizedJsonlLine { .. })
+        ));
+    }
+
+    let wm = br#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":2}"#;
+    let corrupt_v4_path = dir.path().join("corrupt_after_user_v4.jsonl");
+    write_raw_lines(
+        &corrupt_v4_path,
+        &[
+            b"{\"schema_version\":4}",
+            wm,
+            &sys,
+            &first_user,
+            b"{\"broken\":",
+        ],
+        b"\n",
+        true,
+    );
+    let load_corrupt = ChatStateHandle::load(corrupt_v4_path.clone(), "sys".into())
+        .await
+        .map(|_| ());
+    assert!(matches!(load_corrupt, Err(ChatError::PersistenceFailed(_))));
+    assert!(matches!(
+        inspect_resume_log(&corrupt_v4_path),
+        ResumeEligibility::Unreadable(ChatError::PersistenceFailed(_))
+    ));
+
+    let assistant = serde_json::to_vec(&ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .unwrap();
+    let batch = br#"{"type":"tool_batch_identity","version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","turn_id":"t1","executor_id":"e1","history_epoch":0,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"c1","selected":true,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:1","sequence":1}]}"#;
+    let misaligned_result = br#"{"type":"tool_result","tool_call_id":"c1","content":"ok","acp_identity":{"version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","assistant_offset":0,"raw_index":0,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:1","provider_call_id":"wrong-call","source":"observed"}}"#;
+    let invalid_v4_path = dir.path().join("invalid_v4_binding.jsonl");
+    write_raw_lines(
+        &invalid_v4_path,
+        &[
+            b"{\"schema_version\":4}",
+            wm,
+            &sys,
+            &first_user,
+            &assistant,
+            batch,
+            misaligned_result,
+        ],
+        b"\n",
+        true,
+    );
+    let load_invalid = ChatStateHandle::load(invalid_v4_path.clone(), "sys".into())
+        .await
+        .map(|_| ());
+    assert!(matches!(load_invalid, Err(ChatError::PersistenceFailed(_))));
+    let invalid_v4_binding = inspect_resume_log(&invalid_v4_path);
+    assert!(matches!(
+        invalid_v4_binding,
+        ResumeEligibility::Unreadable(ChatError::PersistenceFailed(_))
+    ));
+
+    let env = format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<cwd>/repo</cwd>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    );
+    let env_line = serde_json::to_vec(&ConversationItem::user(env)).unwrap();
+    let system_only_path = dir.path().join("system_only.jsonl");
+    write_raw_lines(
+        &system_only_path,
+        &[b"{\"schema_version\":2}", &sys, &env_line],
+        b"\n",
+        true,
+    );
+    let loaded_sys = ChatStateHandle::load(system_only_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    loaded_sys.shutdown_history().await.unwrap();
+    let system_only = inspect_resume_log(&system_only_path);
+    assert!(matches!(system_only, ResumeEligibility::NoValidUserTurn));
+
+    let whitespace_path = dir.path().join("whitespace_only.jsonl");
+    let whitespace_user = serde_json::to_vec(&ConversationItem::user("   \n\t  ")).unwrap();
+    write_raw_lines(
+        &whitespace_path,
+        &[b"{\"schema_version\":2}", &sys, &whitespace_user],
+        b"\n",
+        true,
+    );
+    let loaded_ws = ChatStateHandle::load(whitespace_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    loaded_ws.shutdown_history().await.unwrap();
+    assert!(matches!(
+        inspect_resume_log(&whitespace_path),
+        ResumeEligibility::NoValidUserTurn
+    ));
+
+    let image_only_path = dir.path().join("image_only.jsonl");
+    let image_user = serde_json::to_vec(&ConversationItem::User(UserItem {
+        content: "  \n".into(),
+        images: vec![ImageRef::path("shot.png")],
+        prompt_index: None,
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: None,
+        user_authored_text: None,
+    }))
+    .unwrap();
+    write_raw_lines(
+        &image_only_path,
+        &[b"{\"schema_version\":2}", &sys, &image_user],
+        b"\n",
+        true,
+    );
+    let loaded_img = ChatStateHandle::load(image_only_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    loaded_img.shutdown_history().await.unwrap();
+    let image_only_title = match inspect_resume_log(&image_only_path) {
+        ResumeEligibility::Resumable(meta) => meta.title,
+        other => panic!("image-only turn must be resumable, got {other:?}"),
+    };
+    assert_eq!(image_only_title, "Untitled session");
+}
+
+#[tokio::test]
+async fn resume_eligibility_matches_loader_for_legacy_malformed_and_v4_defects() {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = serde_json::to_vec(&ConversationItem::system("sys")).unwrap();
+    let user = serde_json::to_vec(&ConversationItem::user("valid prompt")).unwrap();
+
+    // 1. Legacy v2/v3 malformed middle line -> loader accepts, scan is Resumable.
+    let mid_bad = dir.path().join("legacy_mid_bad.jsonl");
+    write_raw_lines(
+        &mid_bad,
+        &[
+            b"{\"schema_version\":2}",
+            &sys,
+            b"{\"type\":\"corrupt_middle\"}",
+            &user,
+        ],
+        b"\n",
+        true,
+    );
+    let loaded = ChatStateHandle::load(mid_bad.clone(), "sys".into())
+        .await
+        .unwrap();
+    loaded.shutdown_history().await.unwrap();
+    assert!(matches!(
+        inspect_resume_log(&mid_bad),
+        ResumeEligibility::Resumable(meta) if meta.title == "valid prompt"
+    ));
+
+    // 2. Legacy v2/v3 tolerable malformed tail -> loader accepts, scan is Resumable without mutating disk.
+    let tail_bad = dir.path().join("legacy_tail_bad.jsonl");
+    write_raw_lines(
+        &tail_bad,
+        &[
+            b"{\"schema_version\":2}",
+            &sys,
+            &user,
+            b"{\"type\":\"user\",\"content\":\"truncated",
+        ],
+        b"\n",
+        false,
+    );
+    let before_bytes = fs::read(&tail_bad).unwrap();
+    assert!(matches!(
+        inspect_resume_log(&tail_bad),
+        ResumeEligibility::Resumable(meta) if meta.title == "valid prompt"
+    ));
+    assert_eq!(fs::read(&tail_bad).unwrap(), before_bytes);
+    let loaded = ChatStateHandle::load(tail_bad.clone(), "sys".into())
+        .await
+        .unwrap();
+    loaded.shutdown_history().await.unwrap();
+
+    // 3. v4 malformed tail -> loader fails closed, scan is Unreadable.
+    let wm = br#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#;
+    let v4_tail_bad = dir.path().join("v4_tail_bad.jsonl");
+    write_raw_lines(
+        &v4_tail_bad,
+        &[
+            b"{\"schema_version\":4}",
+            wm,
+            &sys,
+            &user,
+            b"{\"type\":\"user\",\"content\":\"truncated",
+        ],
+        b"\n",
+        false,
+    );
+    assert!(ChatStateHandle::load(v4_tail_bad.clone(), "sys".into())
+        .await
+        .is_err());
+    assert!(matches!(
+        inspect_resume_log(&v4_tail_bad),
+        ResumeEligibility::Unreadable(ChatError::PersistenceFailed(_))
+    ));
+
+    // 4. Unsupported schema version -> loader fails with UnsupportedSchema, scan is Unreadable(UnsupportedSchema).
+    let future_schema = dir.path().join("future.jsonl");
+    let future_hdr = format!("{{\"schema_version\":{}}}", JSONL_SCHEMA_VERSION + 1);
+    write_raw_lines(
+        &future_schema,
+        &[future_hdr.as_bytes(), &sys, &user],
+        b"\n",
+        true,
+    );
+    let err = ChatStateHandle::load(future_schema.clone(), "sys".into())
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(err, ChatError::UnsupportedSchema { .. }));
+    assert!(matches!(
+        inspect_resume_log(&future_schema),
+        ResumeEligibility::Unreadable(ChatError::UnsupportedSchema { .. })
+    ));
+
+    // 5. v4 missing watermark -> loader fails closed, scan is Unreadable.
+    let v4_no_wm = dir.path().join("v4_no_wm.jsonl");
+    write_raw_lines(
+        &v4_no_wm,
+        &[b"{\"schema_version\":4}", &sys, &user],
+        b"\n",
+        true,
+    );
+    assert!(ChatStateHandle::load(v4_no_wm.clone(), "sys".into())
+        .await
+        .is_err());
+    assert!(matches!(
+        inspect_resume_log(&v4_no_wm),
+        ResumeEligibility::Unreadable(ChatError::PersistenceFailed(_))
+    ));
+
+    // 6. v4 invalid watermark -> loader fails closed, scan is Unreadable.
+    let v4_bad_wm = dir.path().join("v4_bad_wm.jsonl");
+    write_raw_lines(
+        &v4_bad_wm,
+        &[
+            b"{\"schema_version\":4}",
+            br#"{"type":"identity_watermark","version":99,"namespace":"bad","history_epoch":0,"next_sequence":1}"#,
+            &sys,
+            &user,
+        ],
+        b"\n",
+        true,
+    );
+    assert!(ChatStateHandle::load(v4_bad_wm.clone(), "sys".into())
+        .await
+        .is_err());
+    assert!(matches!(
+        inspect_resume_log(&v4_bad_wm),
+        ResumeEligibility::Unreadable(ChatError::PersistenceFailed(_))
+    ));
+
+    // 7. v4 batch identity defect (assistant_count mismatch) -> loader fails closed, scan is Unreadable.
+    let assistant = serde_json::to_vec(&ConversationItem::assistant(
+        "",
+        vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .unwrap();
+    let bad_batch = br#"{"type":"tool_batch_identity","version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","turn_id":"t1","executor_id":"e1","history_epoch":0,"mode":"normal","assistant_count":2,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"c1","selected":true,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:1","sequence":1}]}"#;
+    let v4_bad_batch = dir.path().join("v4_bad_batch.jsonl");
+    write_raw_lines(
+        &v4_bad_batch,
+        &[
+            b"{\"schema_version\":4}",
+            wm,
+            &sys,
+            &user,
+            &assistant,
+            bad_batch,
+        ],
+        b"\n",
+        true,
+    );
+    assert!(ChatStateHandle::load(v4_bad_batch.clone(), "sys".into())
+        .await
+        .is_err());
+    assert!(matches!(
+        inspect_resume_log(&v4_bad_batch),
+        ResumeEligibility::Unreadable(ChatError::PersistenceFailed(_))
+    ));
+
+    // 8. Image-only turn with explicit rename uses the explicit rename.
+    let img_renamed = dir.path().join("img_renamed.jsonl");
+    let img_user = serde_json::to_vec(&ConversationItem::User(UserItem {
+        content: "".into(),
+        images: vec![ImageRef::path("img.png")],
+        prompt_index: None,
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+        client_message: None,
+        user_authored_text: None,
+    }))
+    .unwrap();
+    let meta_rename = serde_json::to_vec(&ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("Screenshot review".into()),
+        manual: true,
+    }))
+    .unwrap();
+    write_raw_lines(
+        &img_renamed,
+        &[b"{\"schema_version\":2}", &sys, &img_user, &meta_rename],
+        b"\n",
+        true,
+    );
+    assert!(matches!(
+        inspect_resume_log(&img_renamed),
+        ResumeEligibility::Resumable(meta) if meta.title == "Screenshot review"
+    ));
+}
+
+#[test]
+fn legacy_title_and_first_user_preview_keep_display_semantics() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy_vs_strict.jsonl");
+    let wm = br#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#;
+    let sys = serde_json::to_vec(&ConversationItem::system("sys")).unwrap();
+    let first_user = serde_json::to_vec(&ConversationItem::user("short prompt")).unwrap();
+    let meta = serde_json::to_vec(&ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("Explicit title".into()),
+        manual: true,
+    }))
+    .unwrap();
+    let bad_v4 = br#"{"type":"tool_result","tool_call_id":"c1","content":"ok","acp_identity":123}"#;
+    write_raw_lines(
+        &path,
+        &[
+            b"{\"schema_version\":4}",
+            wm,
+            &sys,
+            &first_user,
+            &meta,
+            bad_v4,
+        ],
+        b"\n",
+        true,
+    );
+
+    assert!(matches!(
+        inspect_resume_log(&path),
+        ResumeEligibility::Unreadable(ChatError::PersistenceFailed(_))
+    ));
+    assert_eq!(
+        chat::session_picker_title(&path).as_deref(),
+        Some("Explicit title")
+    );
+    assert_eq!(
+        chat::first_user_preview(&path).as_deref(),
+        Some("short prompt")
     );
 }
