@@ -608,7 +608,13 @@ fn attach_prompt_cache_origin(
                 model_id,
                 "supports_prompt_cache_breakpoints",
             );
-            merge_origins([ttl_origin, api_origin, base_url_origin, bp_origin])
+            merge_origins([
+                ttl_origin,
+                api_origin,
+                base_url_origin,
+                bp_origin,
+                breakpoints_auto.then_some(model_origin).flatten(),
+            ])
         }
     };
     error.with_optional_origin(origin)
@@ -1238,7 +1244,16 @@ mod tests {
             .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == path && l.line == 2)));
         assert!(origins
             .iter()
+            .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == path && l.line == 3)));
+        assert!(origins
+            .iter()
             .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == path && l.line == 4)));
+
+        // Uppercase `SK-...` short token redaction matches lowercase `sk-` handling.
+        assert_eq!(
+            sanitize_config_diagnostic("unexpected token SK-UpperCase987 in header"),
+            "unexpected token <redacted> in header"
+        );
 
         // ACP active_profile mismatch + decode error + single read check
         let state = tempfile::tempdir().unwrap();
@@ -1290,5 +1305,38 @@ mod tests {
         };
         assert_eq!(loc.path, acp_path);
         assert_eq!(loc.line, 3);
+
+        // ACP remote writable_roots outside trusted_roots merges both field origins.
+        std::fs::write(
+            &acp_path,
+            concat!(
+                "auth_scheme = \"none\"\n",
+                "[[acp.workspace_profiles]]\n",
+                "name = \"remote\"\n",
+                "namespace = \"remote-ns\"\n",
+                "trusted_roots = [\"/srv/trusted\"]\n",
+                "writable_roots = [\"/srv/other\"]\n",
+                "service = \"/usr/bin/true\"\n",
+            ),
+        )
+        .unwrap();
+        let err = load_startup_config_with_acp(
+            &Cli::parse_from(["tandrio", "--acp"]),
+            &EnvSnapshot::default(),
+            state.path(),
+        )
+        .unwrap_err();
+        assert!(matches!(err.root(), ConfigError::BadAcp(_)), "{err:?}");
+        let Some(ConfigValueOrigin::Merged(origins)) = err.origin() else {
+            panic!(
+                "expected Merged origin for ACP remote writable outside trusted roots, got {err:?}"
+            );
+        };
+        assert!(origins
+            .iter()
+            .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == acp_path && l.line == 5)));
+        assert!(origins
+            .iter()
+            .any(|o| matches!(o, ConfigValueOrigin::File(l) if l.path == acp_path && l.line == 6)));
     }
 }

@@ -164,7 +164,9 @@ pub async fn run_headless_with_event_observer_exit(
         }
         TurnOutcome::WaitingUser { message, .. } => {
             let exit = write_headless_stdout(stdout, stderr, &message);
-            let _ = writeln!(stderr, "waiting for your reply");
+            if exit == HeadlessExit::Code(0) {
+                let _ = writeln!(stderr, "waiting for your reply");
+            }
             exit
         }
         TurnOutcome::RejectedInteraction { message, .. } => {
@@ -1301,7 +1303,11 @@ mod tests {
                 saved.contains(expected_saved),
                 "{label}: session JSONL must contain committed text, got: {saved}"
             );
-            let _ = stderr_buf;
+            let stderr_text = String::from_utf8_lossy(&stderr_buf.lock().unwrap()).into_owned();
+            assert!(
+                !stderr_text.contains("waiting for your reply"),
+                "{label}: broken stdout must not print waiting reply prompt, got: {stderr_text}"
+            );
         }
 
         // 1b. BrokenPipe with unclean retire() still writes cleanup diagnostics and returns BrokenPipe.

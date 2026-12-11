@@ -309,7 +309,10 @@ pub(crate) fn load_acp_document(
                     return Err(ConfigError::BadAcp(
                         "remote writable root is outside trusted roots".into(),
                     )
-                    .with_optional_origin(profile_field_origin("writable_roots")));
+                    .with_optional_origin(merge_origins([
+                        profile_field_origin("writable_roots"),
+                        profile_field_origin("trusted_roots"),
+                    ])));
                 }
                 writable_roots.push(root);
             }

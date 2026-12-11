@@ -1053,7 +1053,11 @@ fn redact_short_secret_tokens(text: &str) -> String {
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-        if at_boundary && rest.starts_with("sk-") {
+        if at_boundary
+            && rest
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sk-"))
+        {
             let tok_len = rest
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
