@@ -60,7 +60,8 @@ pub(crate) use commands::{apply_setting_cycle, show_settings};
 pub use event_loop::run_session_loop;
 #[cfg(test)]
 pub(crate) use event_loop::run_session_loop_with_factory;
-use event_loop::{run_session_loop_with_max_turns, spawn_crossterm_events};
+pub(crate) use event_loop::run_session_loop_with_max_turns;
+use event_loop::spawn_crossterm_events;
 #[cfg(test)]
 pub(crate) use event_loop::{CapturedTerminalEvent, TerminalEventCapture};
 #[cfg(test)]
@@ -399,6 +400,7 @@ mod tests {
                 queue: false,
                 compact: false,
                 rewind: false,
+                model_switch: false,
             },
             &factory,
         );
@@ -419,6 +421,7 @@ mod tests {
                 queue: true,
                 compact: false,
                 rewind: false,
+                model_switch: false,
             },
             &factory,
         );
@@ -440,6 +443,7 @@ mod tests {
                 queue: true,
                 compact: false,
                 rewind: false,
+                model_switch: false,
             },
             &factory,
         );
@@ -457,6 +461,7 @@ mod tests {
                 queue: false,
                 compact: true,
                 rewind: false,
+                model_switch: false,
             },
             &factory,
         );
@@ -474,6 +479,7 @@ mod tests {
                 queue: false,
                 compact: false,
                 rewind: true,
+                model_switch: false,
             },
             &factory,
         );
@@ -740,6 +746,7 @@ mod tests {
             &mut echoed,
             &None,
             &rewind_rx,
+            &None,
             &[disabled],
             &mut view,
             "review".into(),
@@ -768,6 +775,7 @@ mod tests {
             &mut echoed,
             &None,
             &rewind_rx,
+            &None,
             &[ready],
             &mut view,
             "review".into(),
@@ -903,6 +911,7 @@ mod tests {
                 queue: &queue,
                 compact_rx: &compact_rx,
                 rewind_rx: &rewind_rx,
+                pending_model_switch: &None,
                 skills_rx: &skills_rx,
                 reload_rx: &None,
                 skill_toggle_rx: &mut skill_toggle_rx,
@@ -933,6 +942,7 @@ mod tests {
             &mut echoed,
             &None,
             &rewind_rx,
+            &None,
             &skills,
             &mut view,
             "review".into(),
@@ -975,6 +985,7 @@ mod tests {
                 queue: &queue,
                 compact_rx: &compact_rx,
                 rewind_rx: &rewind_rx,
+                pending_model_switch: &None,
                 skills_rx: &skills_rx,
                 reload_rx: &None,
                 skill_toggle_rx: &mut skill_toggle_rx,
@@ -1546,8 +1557,22 @@ name = "GPT-5 last"
         let (handle, mut cmd_rx) = dummy_session_handle();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                if let SessionCommand::SetRoute { respond_to, .. } = cmd {
-                    let _ = respond_to.send(Ok(()));
+                match cmd {
+                    SessionCommand::SetRoute { respond_to, .. } => {
+                        let _ = respond_to.send(Ok(()));
+                    }
+                    SessionCommand::SwitchModelWithRecovery {
+                        route_name,
+                        model_id,
+                        respond_to,
+                    } => {
+                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
+                            route_name,
+                            model_id,
+                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
+                        }));
+                    }
+                    _ => {}
                 }
             }
         });
@@ -1648,15 +1673,30 @@ name = "GPT-5 last"
         let (handle, mut cmd_rx) = dummy_session_handle();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                if let SessionCommand::SetRoute {
-                    route_name,
-                    model_id,
-                    respond_to,
-                } = cmd
-                {
-                    assert_eq!(route_name, "default");
-                    assert_eq!(model_id, "gpt-5-mini");
-                    let _ = respond_to.send(Ok(()));
+                match cmd {
+                    SessionCommand::SetRoute {
+                        route_name,
+                        model_id,
+                        respond_to,
+                    } => {
+                        assert_eq!(route_name, "default");
+                        assert_eq!(model_id, "gpt-5-mini");
+                        let _ = respond_to.send(Ok(()));
+                    }
+                    SessionCommand::SwitchModelWithRecovery {
+                        route_name,
+                        model_id,
+                        respond_to,
+                    } => {
+                        assert_eq!(route_name, "default");
+                        assert_eq!(model_id, "gpt-5-mini");
+                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
+                            route_name,
+                            model_id,
+                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
+                        }));
+                    }
+                    _ => {}
                 }
             }
         });
@@ -1697,8 +1737,22 @@ name = "GPT-5 last"
         let (handle, mut cmd_rx) = dummy_session_handle();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                if let SessionCommand::SetRoute { respond_to, .. } = cmd {
-                    let _ = respond_to.send(Ok(()));
+                match cmd {
+                    SessionCommand::SetRoute { respond_to, .. } => {
+                        let _ = respond_to.send(Ok(()));
+                    }
+                    SessionCommand::SwitchModelWithRecovery {
+                        route_name,
+                        model_id,
+                        respond_to,
+                    } => {
+                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
+                            route_name,
+                            model_id,
+                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
+                        }));
+                    }
+                    _ => {}
                 }
             }
         });
@@ -1761,8 +1815,22 @@ name = "GPT-5 last"
         let (handle, mut cmd_rx) = dummy_session_handle();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                if let SessionCommand::SetRoute { respond_to, .. } = cmd {
-                    let _ = respond_to.send(Ok(()));
+                match cmd {
+                    SessionCommand::SetRoute { respond_to, .. } => {
+                        let _ = respond_to.send(Ok(()));
+                    }
+                    SessionCommand::SwitchModelWithRecovery {
+                        route_name,
+                        model_id,
+                        respond_to,
+                    } => {
+                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
+                            route_name,
+                            model_id,
+                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
+                        }));
+                    }
+                    _ => {}
                 }
             }
         });
@@ -2938,10 +3006,10 @@ id = "gpt-5-mini"
         let queue = PromptQueueView::default();
         let idle_compact: Option<oneshot::Receiver<Result<bool, String>>> = None;
         let idle_rewind: Option<oneshot::Receiver<RewindReport>> = None;
-        assert!(!session_busy(&queue, &idle_compact, &idle_rewind));
+        assert!(!session_busy(&queue, &idle_compact, &idle_rewind, &None));
 
         let (_tx, rx) = oneshot::channel();
-        assert!(session_busy(&queue, &Some(rx), &idle_rewind));
+        assert!(session_busy(&queue, &Some(rx), &idle_rewind, &None));
     }
 
     #[test]
@@ -3033,7 +3101,7 @@ id = "gpt-5-mini"
         let queue = PromptQueueView::default();
         let idle_compact: Option<oneshot::Receiver<Result<bool, String>>> = None;
         let (_tx, rx) = oneshot::channel::<RewindReport>();
-        assert!(session_busy(&queue, &idle_compact, &Some(rx)));
+        assert!(session_busy(&queue, &idle_compact, &Some(rx), &None));
     }
 
     fn unused_sampler_config() -> SamplerConfig {
@@ -3162,6 +3230,7 @@ id = "gpt-5-mini"
         let mut skills_cache = handle.skills_status();
         let mut reload_rx = None;
         let mut delete_rx = None;
+        let mut pending_model_switch = None;
         let mut pending_line = None;
         let mut pending_rewind = None;
         let mut after_cancel = AfterCancel::None;
@@ -3182,6 +3251,7 @@ id = "gpt-5-mini"
             &mut skills_cache,
             &mut reload_rx,
             &mut delete_rx,
+            &mut pending_model_switch,
             &mut pending_line,
             &mut pending_rewind,
             &mut after_cancel,
@@ -3245,6 +3315,7 @@ id = "gpt-5-mini"
         let mut skills_cache = Vec::new();
         let mut reload_rx = None;
         let mut delete_rx = None;
+        let mut pending_model_switch = None;
         let mut pending_line = None;
         let mut pending_rewind = None;
         let mut after_cancel = AfterCancel::None;
@@ -3265,6 +3336,7 @@ id = "gpt-5-mini"
             &mut skills_cache,
             &mut reload_rx,
             &mut delete_rx,
+            &mut pending_model_switch,
             &mut pending_line,
             &mut pending_rewind,
             &mut after_cancel,
@@ -3771,6 +3843,7 @@ models = [{ id = "a-model" }]
         skills_cache,
         reload_rx: None,
         delete_rx: None,
+        pending_model_switch: None,
         pending_delete: false,
         pending_rewind: None,
         after_cancel: runtime::AfterCancel::None,

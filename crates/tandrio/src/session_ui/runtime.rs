@@ -712,6 +712,14 @@ impl RouteMemory {
     }
 }
 
+pub(crate) struct PendingModelSwitch {
+    pub(crate) resolved: crate::config::ResolvedModel,
+    pub(crate) same: bool,
+    pub(crate) endpoint_changed: bool,
+    pub(crate) matched_route: Option<shell::RouteSnapshot>,
+    pub(crate) rx: oneshot::Receiver<Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>>,
+}
+
 pub(crate) struct SessionRuntime {
     pub handle: SessionHandle,
     pub permission: Arc<InteractivePermission>,
@@ -732,6 +740,7 @@ pub(crate) struct SessionRuntime {
     pub skills_cache: Vec<SkillInfo>,
     pub reload_rx: Option<oneshot::Receiver<Result<String, String>>>,
     pub delete_rx: Option<oneshot::Receiver<Result<(), shell::DeleteError>>>,
+    pub pending_model_switch: Option<PendingModelSwitch>,
     pub pending_delete: bool,
     pub pending_rewind: Option<u64>,
     pub after_cancel: AfterCancel,
@@ -776,6 +785,25 @@ impl SessionRuntime {
         hooks: Option<Arc<dyn ResumeScanTestHooks>>,
     ) {
         self.resume_scan_hooks = hooks;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn finish_pending_model_switch_for_test(
+        &mut self,
+        view: &mut dyn SessionView,
+    ) {
+        if let Some(mut pending) = self.pending_model_switch.take() {
+            let res = (&mut pending.rx).await;
+            view.set_ui_operation(None);
+            super::overlay_build::finish_model_switch(
+                pending,
+                res,
+                &self.catalog,
+                &self.route_memory,
+                &mut self.status,
+                view,
+            );
+        }
     }
 
     pub(crate) fn begin_resume_scan_generation(&mut self) -> u64 {

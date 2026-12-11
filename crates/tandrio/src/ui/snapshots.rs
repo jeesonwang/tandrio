@@ -176,11 +176,12 @@ impl PromptQueueView {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum UiOperation {
     Loading,
     Clearing,
     Forking,
+    SwitchingModel { target: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
