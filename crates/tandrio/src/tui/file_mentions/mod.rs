@@ -11,6 +11,7 @@ pub(crate) mod cache;
 #[cfg(test)]
 mod perf_tests;
 pub(crate) mod search;
+pub(crate) mod worker;
 
 #[allow(unused_imports, dead_code)]
 // Consumed by background worker & TUI completion in Tasks 2-3.
@@ -19,6 +20,14 @@ pub(crate) use cache::{CachedDirScan, DirCacheKey, MentionDirCache};
 // Consumed by background worker & TUI completion in Tasks 2-3.
 pub(crate) use search::{
     list_shallow_dir_entries, rank_bounded_mentions, MentionRankSignals, OwnedMentionHit,
+};
+#[cfg(test)]
+#[allow(unused_imports, dead_code)]
+pub(crate) use worker::MentionWorkerHooks;
+#[allow(unused_imports, dead_code)]
+// Consumed by Task 3 TUI completion integration.
+pub(crate) use worker::{
+    ComposerTarget, MentionQuery, MentionSearchEngine, MentionSearchPhase, MentionSearchUpdate,
 };
 
 #[allow(dead_code)] // Consumed by Task 2 background search worker.
@@ -31,7 +40,7 @@ pub(crate) const MAX_DIR_CACHE_ENTRIES: usize = 100;
 const MAX_MENTION_FILES: usize = 5000;
 const GIT_TIMEOUT: Duration = Duration::from_millis(500);
 
-const SKIP_DIR_NAMES: &[&str] = &[
+pub(super) const SKIP_DIR_NAMES: &[&str] = &[
     ".git",
     "node_modules",
     "target",
@@ -208,6 +217,28 @@ fn has_workspace_escape(decoded: &str) -> bool {
     false
 }
 
+pub(super) fn resolve_prefix_dir(
+    workspace_root: &Path,
+    raw_prefix: &str,
+) -> Option<(String, PathBuf)> {
+    if has_workspace_escape(raw_prefix) {
+        return None;
+    }
+    let dir_prefix = raw_prefix
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    let dir_path = if dir_prefix.is_empty() {
+        workspace_root.to_path_buf()
+    } else {
+        dir_prefix
+            .split('/')
+            .fold(workspace_root.to_path_buf(), |acc, seg| acc.join(seg))
+    };
+    Some((dir_prefix, dir_path))
+}
+
 /// Parses a raw `@` mention query into a workspace-bounded directory scope.
 #[allow(dead_code)] // Consumed by Task 2/3 prefix-scoped search.
 pub(crate) fn parse_mention_scope(workspace_root: &Path, raw_needle: &str) -> MentionScope {
@@ -222,29 +253,31 @@ pub(crate) fn parse_mention_scope(workspace_root: &Path, raw_needle: &str) -> Me
         };
     }
 
-    let (dir_prefix, local_needle) = if let Some((raw_dir, raw_local)) = decoded.rsplit_once('/') {
-        let normalized_dir = raw_dir
-            .split('/')
-            .filter(|seg| !seg.is_empty() && *seg != ".")
-            .collect::<Vec<_>>()
-            .join("/");
-        (normalized_dir, raw_local.to_string())
+    let (dir_prefix, dir_path, local_needle) = if let Some((raw_dir, raw_local)) =
+        decoded.rsplit_once('/')
+    {
+        let Some((normalized_dir, dir_path)) = resolve_prefix_dir(workspace_root, raw_dir) else {
+            return MentionScope {
+                dir_prefix: String::new(),
+                dir_path: PathBuf::new(),
+                local_needle: String::new(),
+                normalized_needle: String::new(),
+                escaped_workspace: true,
+            };
+        };
+        (normalized_dir, dir_path, raw_local.to_string())
     } else {
-        (String::new(), decoded.into_owned())
+        (
+            String::new(),
+            workspace_root.to_path_buf(),
+            decoded.into_owned(),
+        )
     };
 
     let normalized_needle = if dir_prefix.is_empty() {
         local_needle.clone()
     } else {
         format!("{dir_prefix}/{local_needle}")
-    };
-
-    let dir_path = if dir_prefix.is_empty() {
-        workspace_root.to_path_buf()
-    } else {
-        dir_prefix
-            .split('/')
-            .fold(workspace_root.to_path_buf(), |acc, seg| acc.join(seg))
     };
 
     MentionScope {
@@ -429,7 +462,7 @@ fn walk_mention_files(cwd: &Path) -> (Vec<String>, bool) {
     (files, truncated)
 }
 
-fn relative_posix(cwd: &Path, path: &Path) -> Option<String> {
+pub(super) fn relative_posix(cwd: &Path, path: &Path) -> Option<String> {
     let mut posix = String::new();
     for component in path.strip_prefix(cwd).ok()?.components() {
         let Component::Normal(name) = component else {
