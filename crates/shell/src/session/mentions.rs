@@ -15,7 +15,7 @@ use tools::{
 use super::events::{SessionEvent, SessionEventSender};
 
 const MAX_AMBIGUITY_CANDIDATES_PER_MENTION: usize = 16;
-const MAX_AMBIGUITY_CANDIDATES_PER_INPUT: usize = 32;
+const MAX_AMBIGUITY_DIRECTORY_ENTRIES: usize = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MentionInput {
@@ -185,7 +185,7 @@ pub(crate) async fn attach_for_turn(
 async fn attach_logical(input: &MentionInput, tool_ctx: &tools::ToolContext) -> AttachResult {
     let cancel = &tool_ctx.cancel;
     let mut result = AttachResult::default();
-    let mut candidates_left = MAX_AMBIGUITY_CANDIDATES_PER_INPUT;
+    let mut listing = AmbiguityListing::default();
     for mut remaining in input.lines() {
         while let Some(mention) = input.next_mention(remaining) {
             let line = remaining;
@@ -198,17 +198,46 @@ async fn attach_logical(input: &MentionInput, tool_ctx: &tools::ToolContext) -> 
             else {
                 continue;
             };
-            let Some(candidates) =
-                ambiguity_candidates(line, &mention, candidates_left, input.legacy)
-            else {
-                continue;
-            };
             let display = mention_display_path(&tool_ctx.cwd, &tool_ctx.cwd, &path);
             match tool_ctx.read_text_snapshot(&path).await {
                 Ok(tools::TextSnapshot::Present { text, .. }) => {
-                    if let Some(ambiguity) =
-                        logical_ambiguity(&candidates, &mut candidates_left, tool_ctx).await
-                    {
+                    let lookahead = BareLookahead::new(line, &mention, input.legacy);
+                    let candidates = match lookahead.bounded_candidates() {
+                        Some(candidates) => candidates,
+                        None => {
+                            let parent = lookahead.parent(&tool_ctx.cwd);
+                            if !listing.matches(&parent) {
+                                let names = tool_ctx.list_backend_dir(&parent).await.ok().and_then(
+                                    |entries| {
+                                        if entries.len() > MAX_AMBIGUITY_DIRECTORY_ENTRIES {
+                                            return None;
+                                        }
+                                        Some(
+                                            entries
+                                                .into_iter()
+                                                .filter_map(|entry| {
+                                                    entry
+                                                        .path
+                                                        .file_name()?
+                                                        .to_str()
+                                                        .map(str::to_owned)
+                                                })
+                                                .collect(),
+                                        )
+                                    },
+                                );
+                                listing.replace(parent, names);
+                            }
+                            let Some(candidates) = listing
+                                .names()
+                                .and_then(|names| lookahead.listed_candidates(names))
+                            else {
+                                continue;
+                            };
+                            candidates
+                        }
+                    };
+                    if let Some(ambiguity) = logical_ambiguity(&candidates, tool_ctx).await {
                         if let Ambiguity::Confirmed(end) = ambiguity {
                             remaining = &line[end..];
                         }
@@ -255,7 +284,7 @@ fn attach_native(
         return result;
     };
     let guard = ReadPathGuard::from_policy(policy, cwd.to_path_buf());
-    let mut candidates_left = MAX_AMBIGUITY_CANDIDATES_PER_INPUT;
+    let mut listing = AmbiguityListing::default();
     for mut remaining in input.lines() {
         while let Some(mention) = input.next_mention(remaining) {
             let line = remaining;
@@ -264,11 +293,6 @@ fn attach_native(
                 return result;
             }
             let Some(resolved) = mention_path(cwd, &mention) else {
-                continue;
-            };
-            let Some(candidates) =
-                ambiguity_candidates(line, &mention, candidates_left, input.legacy)
-            else {
                 continue;
             };
             let canon = match guarded_native_path(&resolved, &cwd_canon, &guard) {
@@ -280,12 +304,30 @@ fn attach_native(
                     continue;
                 }
             };
+            let lookahead = BareLookahead::new(line, &mention, input.legacy);
+            let candidates = match lookahead.bounded_candidates() {
+                Some(candidates) => candidates,
+                None => {
+                    let parent = lookahead.parent(cwd);
+                    if !listing.matches(&parent) {
+                        let names =
+                            native_ambiguity_names(&parent, &cwd_canon, &guard, &ctx.cancel);
+                        listing.replace(parent, names);
+                    }
+                    let Some(candidates) = listing
+                        .names()
+                        .and_then(|names| lookahead.listed_candidates(names))
+                    else {
+                        continue;
+                    };
+                    candidates
+                }
+            };
             let mut unverified = false;
             let ambiguity = candidates
                 .into_iter()
                 .rev()
                 .find_map(|(candidate, end)| {
-                    candidates_left -= 1;
                     if ctx.cancel.is_cancelled() {
                         return Some(Ambiguity::Unverified);
                     }
@@ -396,48 +438,181 @@ enum Ambiguity {
     Unverified,
 }
 
-fn ambiguity_candidates<'a>(
-    line: &'a str,
-    mention: &FileMention<'_>,
-    candidates_left: usize,
-    legacy: bool,
-) -> Option<Vec<(&'a str, usize)>> {
-    let end = mention.span.end;
-    if legacy || mention.quoted || end == line.len() {
-        return Some(Vec::new());
+#[derive(Default)]
+struct AmbiguityListing {
+    parent: Option<PathBuf>,
+    names: Option<Vec<String>>,
+}
+
+impl AmbiguityListing {
+    fn matches(&self, parent: &Path) -> bool {
+        self.parent.as_deref() == Some(parent)
     }
-    let limit = candidates_left.min(MAX_AMBIGUITY_CANDIDATES_PER_MENTION);
-    let start = mention.span.start + 1;
-    let candidates: Vec<_> = line[end..]
-        .match_indices(char::is_whitespace)
-        .map(|(offset, _)| end + offset)
-        .chain(std::iter::once(line.len()))
-        .filter(|candidate_end| *candidate_end > end)
-        .map(|candidate_end| (&line[start..candidate_end], candidate_end))
-        .filter(|(candidate, _)| !candidate.ends_with(char::is_whitespace))
-        .flat_map(|(candidate, candidate_end)| {
-            let ranged_path = candidate
-                .rsplit_once(':')
-                .and_then(|(path, suffix)| parse_line_suffix(suffix).is_some().then_some(path));
-            [Some(candidate), ranged_path]
-                .into_iter()
-                .flatten()
-                .map(move |path| (path, candidate_end))
-        })
-        .take(limit + 1)
-        .collect();
-    // Require room to check every longer candidate before considering the shorter path.
-    (candidates.len() <= limit).then_some(candidates)
+
+    fn replace(&mut self, parent: PathBuf, names: Option<Vec<String>>) {
+        self.parent = Some(parent);
+        self.names = names;
+    }
+
+    fn names(&self) -> Option<&[String]> {
+        self.names.as_deref()
+    }
+}
+
+fn native_ambiguity_names(
+    parent: &Path,
+    root: &Path,
+    guard: &ReadPathGuard,
+    cancel: &CancellationToken,
+) -> Option<Vec<String>> {
+    if guard.blocks_read(parent, &ReadGuardPhase::Preview) {
+        return None;
+    }
+    let parent = parent.canonicalize().ok()?;
+    if !parent.starts_with(root) || guard.blocks_read(&parent, &ReadGuardPhase::Preview) {
+        return None;
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let entries =
+        tools::read_dir_nofollow_limited(root, &parent, MAX_AMBIGUITY_DIRECTORY_ENTRIES).ok()?;
+    Some(
+        entries
+            .into_iter()
+            .filter_map(|entry| entry.name.into_string().ok())
+            .collect(),
+    )
+}
+
+struct BareLookahead<'a> {
+    raw: &'a str,
+    raw_start: usize,
+    bare_end: usize,
+}
+
+impl<'a> BareLookahead<'a> {
+    fn new(line: &'a str, mention: &FileMention<'_>, legacy: bool) -> Self {
+        let raw_start = mention.span.start + 1;
+        let raw = &line[raw_start..];
+        let bare_end = if legacy || mention.quoted {
+            raw.len()
+        } else {
+            mention.span.end - raw_start
+        };
+        Self {
+            raw,
+            raw_start,
+            bare_end,
+        }
+    }
+
+    fn name_start(&self) -> usize {
+        self.raw[..self.bare_end]
+            .rfind(std::path::is_separator)
+            .map_or(0, |separator| separator + 1)
+    }
+
+    fn parent(&self, cwd: &Path) -> PathBuf {
+        resolve_path(cwd, &self.raw[..self.name_start()])
+    }
+
+    fn extensions(&self, start: usize) -> impl Iterator<Item = (&'a str, usize)> + '_ {
+        self.raw[start..]
+            .match_indices(char::is_whitespace)
+            .map(move |(offset, _)| start + offset)
+            .chain(std::iter::once(self.raw.len()))
+            .filter(|end| *end > self.bare_end)
+            .map(|end| (&self.raw[..end], self.raw_start + end))
+            .filter(|(path, _)| !path.ends_with(char::is_whitespace))
+            .flat_map(|(path, end)| {
+                let ranged_path = path
+                    .rsplit_once(':')
+                    .and_then(|(path, suffix)| parse_line_suffix(suffix).is_some().then_some(path));
+                [Some(path), ranged_path]
+                    .into_iter()
+                    .flatten()
+                    .map(move |path| (path, end))
+            })
+    }
+
+    fn bounded_candidates(&self) -> Option<Vec<(&'a str, usize)>> {
+        let candidates: Vec<_> = self
+            .extensions(self.bare_end)
+            .take(MAX_AMBIGUITY_CANDIDATES_PER_MENTION + 1)
+            .collect();
+        (candidates.len() <= MAX_AMBIGUITY_CANDIDATES_PER_MENTION).then_some(candidates)
+    }
+
+    // A long prompt can contain hundreds of word boundaries. Compare its literal
+    // continuation with real child names before spending the file probe budget.
+    fn listed_candidates(&self, names: &[String]) -> Option<Vec<(&'a str, usize)>> {
+        let name_start = self.name_start();
+        let text = &self.raw[name_start..];
+        let mut candidates = Vec::new();
+        for name in names {
+            let Some(prefix) = text.get(..name.len()) else {
+                continue;
+            };
+            // Keep possible case-insensitive matches for the original guarded lookup.
+            if !prefix.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            let path_end = name_start + name.len();
+            let tail = &self.raw[path_end..];
+            let next = tail.chars().next();
+            if next.is_some_and(std::path::is_separator) && path_end >= self.bare_end {
+                // An actual directory prefix can contain further literal path components.
+                for candidate in self.extensions(path_end) {
+                    if !add_ambiguity_candidate(&mut candidates, candidate) {
+                        return None;
+                    }
+                }
+            } else if next.is_none_or(char::is_whitespace)
+                && path_end > self.bare_end
+                && !prefix.ends_with(char::is_whitespace)
+            {
+                if !add_ambiguity_candidate(
+                    &mut candidates,
+                    (&self.raw[..path_end], self.raw_start + path_end),
+                ) {
+                    return None;
+                }
+            } else if let Some(suffix) = tail.strip_prefix(':') {
+                let suffix_end = suffix.find(char::is_whitespace).unwrap_or(suffix.len());
+                let end = path_end + 1 + suffix_end;
+                if end > self.bare_end
+                    && parse_line_suffix(&suffix[..suffix_end]).is_some()
+                    && !add_ambiguity_candidate(
+                        &mut candidates,
+                        (&self.raw[..path_end], self.raw_start + end),
+                    )
+                {
+                    return None;
+                }
+            }
+        }
+        candidates.sort_unstable_by_key(|(_, end)| *end);
+        Some(candidates)
+    }
+}
+
+fn add_ambiguity_candidate<'a>(
+    candidates: &mut Vec<(&'a str, usize)>,
+    candidate: (&'a str, usize),
+) -> bool {
+    if !candidates.contains(&candidate) {
+        candidates.push(candidate);
+    }
+    candidates.len() <= MAX_AMBIGUITY_CANDIDATES_PER_MENTION
 }
 
 async fn logical_ambiguity(
     candidates: &[(&str, usize)],
-    candidates_left: &mut usize,
     ctx: &tools::ToolContext,
 ) -> Option<Ambiguity> {
     let mut unverified = false;
     for &(candidate, end) in candidates.iter().rev() {
-        *candidates_left -= 1;
         if ctx.cancel.is_cancelled() {
             return Some(Ambiguity::Unverified);
         }
@@ -681,6 +856,21 @@ mod tests {
     }
 
     #[test]
+    fn malformed_quote_and_late_nul_do_not_hide_an_independent_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("binary.dat"),
+            format!("{}\nselected\0data\n", "x".repeat(65_536)),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "readable notes").unwrap();
+        let input = r#"@"unfinished while using @"binary.dat":2 @"notes.txt""#;
+        let result = attach_mentions(dir.path(), &allow_policy(), input);
+        assert_only_independent_read(&result, "notes.txt", "readable notes");
+        assert_eq!(result.skips, [("binary.dat".into(), AttachSkip::Binary)]);
+    }
+
+    #[test]
     fn zero_width_image_keeps_mention_segments_separate() {
         let text = "@joined.txt @argument.txt";
         let image = ImageSpan {
@@ -841,49 +1031,45 @@ mod tests {
     }
 
     #[test]
-    fn native_bare_prefix_is_skipped_when_lookahead_exceeds_the_probe_limit() {
+    fn native_bare_mentions_survive_long_prose_and_many_independent_references() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("notes"), "short prefix").unwrap();
         std::fs::write(dir.path().join("independent.txt"), "independent text").unwrap();
-        for (extension_count, attach_prefix) in [(16, true), (17, false)] {
-            let text = format!(
-                "@notes{}\n@independent.txt",
-                " word".repeat(extension_count)
-            );
-            let result = attach_mentions(dir.path(), &allow_policy(), &text);
-            assert_eq!(result.blocks.len(), 1 + usize::from(attach_prefix));
-            assert_eq!(result.reads.len(), result.blocks.len());
-            assert!(result.blocks.last().unwrap().contains("independent text"));
-        }
+        let line = format!("@notes{}\n", " word".repeat(20));
+        let input = format!("{}@independent.txt followed by prose", line.repeat(40));
+        let result = attach_mentions(dir.path(), &allow_policy(), &input);
+        assert_eq!(result.blocks.len(), 41);
+        assert_eq!(result.reads.len(), result.blocks.len());
+        assert!(result.blocks.last().unwrap().contains("independent text"));
+    }
+
+    #[test]
+    fn native_ambiguity_checks_real_extensions_on_long_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes"), "short prefix").unwrap();
+        std::fs::write(dir.path().join("notes @hidden.txt"), "longer path").unwrap();
+        std::fs::write(dir.path().join("hidden.txt"), "wrong attached text").unwrap();
+        std::fs::write(dir.path().join("independent.txt"), "independent text").unwrap();
+        let input = format!("@notes @hidden.txt{} @independent.txt", " word".repeat(20));
+        let result = attach_mentions(dir.path(), &allow_policy(), &input);
+        assert_only_independent_read(&result, "independent.txt", "independent text");
     }
 
     #[tokio::test]
-    async fn long_line_ambiguity_bounds_backend_probes_and_keeps_independent_attachments() {
-        let backend = std::sync::Arc::new(MentionBackend::new(Ok(tools::TextSnapshot::Missing)));
-        let tool_ctx = logical_mention_context(backend.clone(), false);
+    async fn logical_long_prose_probes_only_listed_extensions() {
+        let backend = std::sync::Arc::new(MentionBackend::new(Ok(mention_snapshot("longer path"))));
+        let ctx = logical_mention_context(backend.clone(), false);
         let input = MentionInput::from_fragment(
             &format!(
-                "{}@\"independent.txt\"\n@other.txt",
-                "@notes ".repeat(1_000)
+                "@notes @independent.txt{} @other.txt followed by prose",
+                " word".repeat(1_000)
             ),
             0,
             &[],
         );
-        let result = attach_logical(&input, &tool_ctx).await;
-        assert_eq!(backend.candidate_probes(), 32, "longer path probes");
-        assert!(
-            result.blocks.len() < 1_000,
-            "unruled-out bare prefixes attached"
-        );
-        assert!(result
-            .blocks
-            .iter()
-            .any(|block| block.contains("independent text")));
-        assert!(result
-            .blocks
-            .iter()
-            .any(|block| block.contains("other text")));
-        assert_eq!(result.reads.len(), result.blocks.len());
+        let result = attach_logical(&input, &ctx).await;
+        assert_only_independent_read(&result, "other.txt", "other text");
+        assert!(backend.candidate_probes() < 8);
     }
 
     fn mention_snapshot(text: &str) -> tools::TextSnapshot {
@@ -1002,12 +1188,22 @@ mod tests {
 
         async fn list_dir(
             &self,
-            _: &tools::PathIdentity,
+            path: &tools::PathIdentity,
             _: &tools::BackendOperationContext,
         ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
-            Err(tools::BackendError::unsupported(
-                "directory snapshots unavailable",
-            ))
+            Ok([
+                "notes",
+                "notes @independent.txt",
+                "notes @independent.txt @other.txt",
+                "independent.txt",
+                "other.txt",
+            ]
+            .into_iter()
+            .map(|name| tools::DirectoryEntry {
+                path: path.logical_path.join(name),
+                kind: tools::DirectoryEntryKind::File,
+            })
+            .collect())
         }
     }
 

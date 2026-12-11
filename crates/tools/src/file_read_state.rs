@@ -265,7 +265,6 @@ impl FileReadDigest {
 
 const MAX_MENTION_BODY_BYTES: usize = 256 * 1024;
 const MENTION_READ_CHUNK_BYTES: usize = 64 * 1024;
-const MENTION_NUL_SCAN_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MentionReadError {
@@ -329,7 +328,6 @@ pub fn read_mention_text(
     let mut buffer = [0; MENTION_READ_CHUNK_BYTES];
     let mut carry = 0;
     let mut remaining = len;
-    let mut nul_scan_remaining = MENTION_NUL_SCAN_BYTES;
     while remaining > 0 {
         if cancel.is_cancelled() {
             return Err(MentionReadError::Unavailable);
@@ -341,11 +339,9 @@ pub fn read_mention_text(
         if read == 0 || cancel.is_cancelled() {
             return Err(MentionReadError::Unavailable);
         }
-        let scan = nul_scan_remaining.min(read);
-        if buffer[carry..carry + scan].contains(&0) {
+        if buffer[carry..carry + read].contains(&0) {
             return Err(MentionReadError::Binary);
         }
-        nul_scan_remaining -= scan;
         remaining -= read as u64;
         let bytes = &buffer[..carry + read];
         let text = match std::str::from_utf8(bytes) {
@@ -1009,6 +1005,24 @@ mod tests {
         ] {
             let read =
                 read_mention_text(bytes, bytes.len() as u64, lines, &CancellationToken::new());
+            assert_eq!(read.unwrap_err(), MentionReadError::Binary);
+        }
+    }
+
+    #[test]
+    fn mention_rejects_nul_beyond_the_initial_read() {
+        let text = format!("{}\nselected\0data\n", "x".repeat(MENTION_READ_CHUNK_BYTES));
+        for line in [1, 2] {
+            let range = MentionLines::Inclusive {
+                start: line,
+                end: line,
+            };
+            let read = read_mention_text(
+                text.as_bytes(),
+                text.len() as u64,
+                range,
+                &CancellationToken::new(),
+            );
             assert_eq!(read.unwrap_err(), MentionReadError::Binary);
         }
     }

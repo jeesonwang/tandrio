@@ -48,7 +48,7 @@ pub use agents_md::{
     STARTUP_AGENTS_MD_MAX_INLINE_BYTES,
 };
 pub use anchored::{
-    copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow,
+    copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow, read_dir_nofollow_limited,
     read_regular_bounded_nofollow, relative_to_root, rename_nofollow, unlink_nofollow,
     write_nofollow, write_nofollow_with_mode, BoundedRegularRead, SnapshotOpen,
 };

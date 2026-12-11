@@ -29,13 +29,13 @@ pub fn scan_mentions(text: &str) -> impl Iterator<Item = FileMention<'_>> {
             continue;
         };
         if let Some(contents) = token.strip_prefix('"') {
-            let Some((path, after_quote)) = quoted_path(contents) else {
-                let line_end = contents.find(['\r', '\n']).unwrap_or(contents.len());
-                rest = &contents[line_end..];
+            // On malformed syntax, resume at the next word after the opening quote.
+            // A quote from a later mention may have been mistaken for our closing quote.
+            rest = &contents[word_end(contents)..];
+            let Some((path, Some(after_quote))) = parse_quoted_path(contents) else {
                 continue;
             };
             let suffix_end = word_end(after_quote);
-            rest = &after_quote[suffix_end..];
             let lines = match &after_quote[..suffix_end] {
                 "" => MentionLines::Whole,
                 suffix => match suffix.strip_prefix(':').and_then(parse_line_suffix) {
@@ -43,6 +43,7 @@ pub fn scan_mentions(text: &str) -> impl Iterator<Item = FileMention<'_>> {
                     None => continue,
                 },
             };
+            rest = &after_quote[suffix_end..];
             if !path.is_empty() {
                 return Some(FileMention {
                     span: start..text.len() - rest.len(),
@@ -75,21 +76,19 @@ fn word_end(text: &str) -> usize {
     text.find(char::is_whitespace).unwrap_or(text.len())
 }
 
-fn quoted_path(contents: &str) -> Option<(Cow<'_, str>, &str)> {
+/// Decode text after an opening quote. The tail follows the closing quote when
+/// present. An unfinished path is available to the file picker on the same line.
+pub fn parse_quoted_path(contents: &str) -> Option<(Cow<'_, str>, Option<&str>)> {
     let mut chars = contents.char_indices().peekable();
     let mut decoded = None::<String>;
     let mut literal_start = 0;
     while let Some((offset, ch)) = chars.next() {
         match ch {
             '"' => {
-                let path = match decoded {
-                    Some(mut path) => {
-                        path.push_str(&contents[literal_start..offset]);
-                        Cow::Owned(path)
-                    }
-                    None => Cow::Borrowed(&contents[..offset]),
-                };
-                return Some((path, &contents[offset + 1..]));
+                return Some((
+                    finish_quoted_path(contents, decoded, literal_start, offset),
+                    Some(&contents[offset + 1..]),
+                ));
             }
             '\\' if matches!(chars.peek(), Some((_, '"' | '\\'))) => {
                 let (escaped_at, escaped) = chars.next().expect("peeked escape");
@@ -102,7 +101,25 @@ fn quoted_path(contents: &str) -> Option<(Cow<'_, str>, &str)> {
             _ => {}
         }
     }
-    None
+    Some((
+        finish_quoted_path(contents, decoded, literal_start, contents.len()),
+        None,
+    ))
+}
+
+fn finish_quoted_path(
+    contents: &str,
+    decoded: Option<String>,
+    literal_start: usize,
+    end: usize,
+) -> Cow<'_, str> {
+    match decoded {
+        Some(mut path) => {
+            path.push_str(&contents[literal_start..end]);
+            Cow::Owned(path)
+        }
+        None => Cow::Borrowed(&contents[..end]),
+    }
 }
 
 /// Parse the text after a colon. A nonnumeric suffix may be part of a filename.
@@ -200,10 +217,24 @@ mod tests {
     }
 
     #[test]
+    fn malformed_quote_leaves_later_mentions_available() {
+        for reference in ["@notes.txt", r#"@"notes.txt""#] {
+            let input = format!(r#"@"unfinished while using {reference}"#);
+            let mentions: Vec<_> = scan_mentions(&input).collect();
+            assert_eq!(mentions.len(), 1, "{input}");
+            assert_eq!(mentions[0].path, "notes.txt");
+            assert_eq!(&input[mentions[0].span.clone()], reference);
+        }
+        let input = r#"@"draft @notes.txt and @archive.md" @readme.md"#;
+        let paths: Vec<_> = scan_mentions(input).map(|mention| mention.path).collect();
+        assert_eq!(paths, ["draft @notes.txt and @archive.md", "readme.md"]);
+    }
+
+    #[test]
     fn quoted_encoding_round_trips_and_prose_is_ignored() {
         let path = "docs/\"plan\" \\ notes.md";
         let token = encode_quoted_mention(path, ":L3-8");
-        let text = format!("@ user@example.com \\@ignored {token} @\"unfinished @ignored");
+        let text = format!("@ user@example.com \\@ignored {token} @\"unfinished");
         let mentions: Vec<_> = scan_mentions(&text).collect();
         assert_eq!(mentions.len(), 1);
         assert_eq!(mentions[0].path, path);

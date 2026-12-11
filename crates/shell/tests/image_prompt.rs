@@ -98,11 +98,12 @@ async fn quoted_mention_attaches_only_the_selected_range() {
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(dir.path().join("docs/design notes.md"), body).unwrap();
+    std::fs::write(dir.path().join("recovered.md"), "RECOVERED_ATTACHMENT").unwrap();
     let (handle, chat, probe) =
         spawn_captured_session(dir.path().to_path_buf(), vec![completed_text("done")]).await;
     let input = r#"Read @"docs/design notes.md":3-8, exactly.
 Read @"docs/design notes.md":3-8 and @docs/design notes.md alongside @"missing file" or @missing.
-Leave @, @ user@example.com, \@docs/design and @"unterminated @docs/design in the text."#;
+Leave @, @ user@example.com, \@docs/design and @"unterminated @recovered.md in the text."#;
     let outcome = send_prompt(&handle, "quoted", input, vec![], FollowUpRoute::Queue);
     assert!(matches!(
         outcome_within(outcome, "quoted mention").await,
@@ -111,6 +112,7 @@ Leave @, @ user@example.com, \@docs/design and @"unterminated @docs/design in th
     let requests = probe.captured_requests();
     let provider_text = &user_containing(&requests[0].items, input).content;
     assert!(!provider_text.contains("WRONG_PREFIX_FILE"));
+    assert!(provider_text.contains("<attached_file path=\"recovered.md\">\nRECOVERED_ATTACHMENT\n"));
     assert!(provider_text.contains("picked-3\npicked-4\npicked-5\npicked-6\npicked-7\npicked-8"));
     assert!(!provider_text.contains("picked-2"));
     assert_eq!(

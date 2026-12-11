@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use protocol::file_mention::{parse_line_suffix, MentionLines};
+use protocol::file_mention::{parse_line_suffix, parse_quoted_path, MentionLines};
 
 const MAX_MENTION_FILES: usize = 5000;
 const GIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -40,7 +41,13 @@ pub(crate) struct MentionHit<'a> {
 }
 
 pub(crate) fn rank_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<MentionHit<'a>> {
-    let needle = mention_filter_needle(needle);
+    let needle = needle
+        .strip_prefix("@\"")
+        .and_then(parse_quoted_path)
+        .map_or_else(
+            || Cow::Borrowed(mention_filter_needle(needle)),
+            |(path, _)| path,
+        );
     if needle.is_empty() {
         return files
             .iter()
@@ -54,7 +61,7 @@ pub(crate) fn rank_mention_files<'a>(files: &'a [String], needle: &str) -> Vec<M
         .iter()
         .enumerate()
         .filter_map(|(orig, path)| {
-            fuzzy_match(path, needle)
+            fuzzy_match(path, &needle)
                 .map(|(score, indices)| (score, orig, MentionHit { path, indices }))
         })
         .collect();
@@ -142,19 +149,25 @@ pub(crate) fn mention_chip_parts(token: &str) -> Vec<(&str, MentionChipPart)> {
 }
 
 fn strip_trailing_range(rest: &str) -> &str {
-    let Some((path, suffix)) = rest.rsplit_once(':') else {
-        return rest;
-    };
-    if path.is_empty() {
-        return rest;
-    }
-    if matches!(
-        parse_line_suffix(suffix),
-        Some(MentionLines::Inclusive { .. })
-    ) {
-        path
+    let range = if let Some(contents) = rest.strip_prefix('"') {
+        parse_quoted_path(contents).and_then(|(_, tail)| {
+            let tail = tail?;
+            Some((&rest[..rest.len() - tail.len()], tail.strip_prefix(':')?))
+        })
     } else {
-        rest
+        rest.rsplit_once(':')
+    };
+    match range {
+        Some((path, suffix))
+            if !path.is_empty()
+                && matches!(
+                    parse_line_suffix(suffix),
+                    Some(MentionLines::Inclusive { .. })
+                ) =>
+        {
+            path
+        }
+        _ => rest,
     }
 }
 
@@ -595,6 +608,23 @@ mod tests {
             filter_mention_files(&files, "@src/a.rs:2-3"),
             vec!["src/a.rs"]
         );
+    }
+
+    #[test]
+    fn quoted_mention_search_uses_the_decoded_path() {
+        let files = vec![
+            "design notes.md".to_string(),
+            r#"docs/"plan" \ notes.md"#.to_string(),
+        ];
+        for query in [
+            r#"@"design notes.md""#,
+            r#"@"design notes.md":L3-L8"#,
+            r#"@"design notes"#,
+        ] {
+            assert_eq!(filter_mention_files(&files, query), ["design notes.md"]);
+        }
+        let query = protocol::file_mention::encode_quoted_mention(&files[1], ":3-8");
+        assert_eq!(filter_mention_files(&files, &query), [files[1].as_str()]);
     }
 
     #[test]

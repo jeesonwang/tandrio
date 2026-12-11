@@ -3,7 +3,9 @@ use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use protocol::file_mention::{encode_quoted_mention, scan_mentions, MentionLines};
+use protocol::file_mention::{
+    encode_quoted_mention, parse_quoted_path, scan_mentions, MentionLines,
+};
 use protocol::{ImageRef, ImageSpan};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -1312,7 +1314,7 @@ fn draft_elements(text: &str, spans: &[ImageSpan]) -> Vec<InputElement> {
     for (start, end) in starts.zip(ends) {
         if let Some(segment) = text.get(start..end) {
             elements.extend(scan_mentions(segment).filter_map(|mention| {
-                (mention.lines != MentionLines::Invalid).then_some(InputElement {
+                (mention.quoted && mention.lines != MentionLines::Invalid).then_some(InputElement {
                     kind: InputElementKind::FileRef,
                     start: start + mention.span.start,
                     end: start + mention.span.end,
@@ -1371,8 +1373,25 @@ fn parsed_mention_span_at(buffer: &str, cursor: usize) -> Option<(usize, usize)>
     Some((start + mention.span.start, start + mention.span.end))
 }
 
+fn unfinished_quoted_mention_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
+    let before = buffer.get(..cursor)?;
+    let line_start = before.rfind(['\r', '\n']).map_or(0, |offset| offset + 1);
+    let end = buffer[cursor..]
+        .find(['\r', '\n'])
+        .map_or(buffer.len(), |offset| cursor + offset);
+    let (offset, _) = before[line_start..]
+        .rmatch_indices("@\"")
+        .find(|(offset, _)| {
+            *offset == 0 || prev_char(before, line_start + offset).is_some_and(char::is_whitespace)
+        })?;
+    let start = line_start + offset;
+    matches!(parse_quoted_path(&buffer[start + 2..end]), Some((_, None))).then_some((start, end))
+}
+
 fn mention_token_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
-    if let Some(span) = parsed_mention_span_at(buffer, cursor) {
+    if let Some(span) = parsed_mention_span_at(buffer, cursor)
+        .or_else(|| unfinished_quoted_mention_at(buffer, cursor))
+    {
         return Some(span);
     }
     let cursor = cursor.min(buffer.len());
@@ -2466,6 +2485,19 @@ mod tests {
     }
 
     #[test]
+    fn can_complete_an_unfinished_quoted_path_with_spaces() {
+        let mut box_ = InputBox::default();
+        box_.insert_str(r#"Review @"docs/design notes"#);
+        assert!(box_.mention_open());
+        assert_eq!(
+            box_.mention_token(),
+            Some(("Review ".len(), box_.buffer().len()))
+        );
+        box_.complete_mention("docs/design notes.md");
+        assert_eq!(box_.buffer(), r#"Review @"docs/design notes.md" "#);
+    }
+
+    #[test]
     fn complete_mention_appends_trailing_space_outside_file_ref() {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
@@ -2657,6 +2689,18 @@ mod tests {
         assert_eq!(box_.cursor(), "@\"src/a.rs\":2-3 ".len());
         assert_eq!(box_.file_ref_ranges(), vec![(0, "@\"src/a.rs\":2-3".len())]);
         assert!(!box_.mention_open());
+    }
+
+    #[test]
+    fn recalled_bare_text_stays_editable_next_to_a_quoted_reference() {
+        let mut box_ = InputBox::default();
+        let prompt = r#"@"docs/design notes.md" ask @alice"#;
+        box_.insert_str(prompt);
+        assert_eq!(box_.take_submission().unwrap().text, prompt);
+        assert!(box_.history(-1));
+        assert_eq!(box_.file_ref_ranges(), [(0, prompt.find(" ask").unwrap())]);
+        box_.backspace();
+        assert_eq!(box_.buffer(), prompt.strip_suffix('e').unwrap());
     }
 
     #[test]
