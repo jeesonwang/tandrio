@@ -19544,6 +19544,7 @@ struct PendingSwitchRequest {
 struct ModelSwitchLoopFixture {
     _dir: tempfile::TempDir,
     input_tx: mpsc::UnboundedSender<InputEvent>,
+    event_tx: shell::SessionEventSender,
     systems: Arc<Mutex<Vec<String>>>,
     toasts: Arc<Mutex<Vec<String>>>,
     ui_ops: Arc<Mutex<Vec<Option<UiOperation>>>>,
@@ -19632,6 +19633,7 @@ model_discovery = false
         let (permission, asks_rx) = InteractivePermission::pair();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = shell::session_event_channel();
+        let event_tx_keep = event_tx.clone();
         let handle = shell::SessionHandle::from_parts(
             cmd_tx,
             event_rx,
@@ -19657,7 +19659,7 @@ model_discovery = false
         let actor_cancel_notify = Arc::clone(&cancel_notified);
 
         let actor = tokio::spawn(async move {
-            let _keep_events = event_tx;
+            let _keep_events = event_tx_keep;
             let mut held_prompts: Vec<(
                 String,
                 String,
@@ -19795,6 +19797,7 @@ model_discovery = false
         Self {
             _dir: dir,
             input_tx,
+            event_tx,
             systems,
             toasts,
             ui_ops,
@@ -20294,6 +20297,165 @@ async fn error_notices_preserve_model_and_surface_exact_compacted_and_unconfirme
             .map(|(m, _)| m.as_str()),
         Some("gpt-5")
     );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn images_omitted_noted_resets_on_confirmed_switch_and_model_windows() {
+    // 1. Direct SessionRuntime check: failure keeps images_omitted_noted=true, confirmation resets to false.
+    {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let toml = r#"
+provider = "openai"
+model = "gpt-5"
+
+[[providers]]
+id = "openai"
+api = "chat_completions"
+base_url = "https://api.example.com/v1"
+api_key = "test-key"
+
+[[providers.models]]
+id = "gpt-5"
+context_window = 128000
+max_completion_tokens = 4096
+
+[[providers.models]]
+id = "small-model"
+context_window = 8192
+max_completion_tokens = 1024
+"#;
+        let cfg = crate::config::load_config(
+            &crate::Cli::try_parse_from(["tandrio"]).expect("cli"),
+            &crate::EnvSnapshot::default(),
+            Some(toml),
+        )
+        .expect("load_config");
+        let (startup, routes) = crate::route_snapshots(&cfg);
+        let live_slot = Arc::new(Mutex::new(startup.clone()));
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = shell::session_event_channel();
+        let handle = shell::SessionHandle::from_parts(
+            cmd_tx,
+            event_rx,
+            "images-omitted-rt-test".into(),
+            dir.path().to_path_buf(),
+            dir.path().join("session.jsonl"),
+            Arc::new(AtomicPermission::allow_all()),
+        );
+        let actor = tokio::spawn(async move {
+            let mut fail_next = true;
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::SwitchModelWithRecovery {
+                    route_name,
+                    model_id,
+                    respond_to,
+                } = cmd
+                {
+                    if fail_next {
+                        fail_next = false;
+                        let _ = respond_to.send(Err(shell::ModelSwitchError::ModelUnchanged {
+                            reason: "rejected".into(),
+                        }));
+                    } else {
+                        let _ = respond_to.send(Ok(shell::ModelSwitchSuccess {
+                            route_name,
+                            model_id,
+                            fit_status: shell::ModelSwitchFitStatus::DirectFit,
+                        }));
+                    }
+                }
+            }
+        });
+
+        let mut rt = runtime_with_handle(handle);
+        rt.catalog = cfg.catalog;
+        rt.route_memory
+            .set_routes(routes, protocol::ThinkingLevel::Medium);
+        *rt.route_memory.live.lock().unwrap() = startup;
+        let _ = live_slot;
+        rt.images_omitted_noted = true;
+
+        let mut view = RecordingView::new();
+        rt.dispatch_input(InputEvent::Line("/model small-model".into()), &mut view)
+            .await;
+        rt.finish_pending_model_switch_for_test(&mut view).await;
+        assert!(
+            rt.images_omitted_noted,
+            "failed switch must not reset images_omitted_noted"
+        );
+
+        rt.dispatch_input(InputEvent::Line("/model small-model".into()), &mut view)
+            .await;
+        rt.finish_pending_model_switch_for_test(&mut view).await;
+        assert!(
+            !rt.images_omitted_noted,
+            "confirmed switch Ok(success) must reset images_omitted_noted"
+        );
+        drop(rt);
+        let _ = actor.await;
+    }
+
+    // 2. Live event_loop check: ModelWindows while pending_model_switch.is_some() resets
+    //    images_omitted_noted so mid-commit ImagesOmitted isn't swallowed, and Ok(success)
+    //    resets it again for subsequent turns.
+    let fx = ModelSwitchLoopFixture::spawn().await;
+    let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
+    wait_until(
+        || fx.notice_count("images omitted for this model") == 1,
+        "initial images omitted notice",
+    )
+    .await;
+
+    // Duplicate ImagesOmitted on the same model is suppressed while images_omitted_noted == true.
+    let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(fx.notice_count("images omitted for this model"), 1);
+
+    fx.input_tx
+        .send(InputEvent::Line("/model small-model".into()))
+        .unwrap();
+    let req = fx.next_switch().await;
+
+    // Emit ModelWindows + ImagesOmitted as SessionActor does during commit before switch_res arrives.
+    let _ = fx.event_tx.send(SessionEvent::ModelWindows {
+        context_window: 8192,
+        max_completion_tokens: 1024,
+    });
+    let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
+    wait_until(
+        || fx.notice_count("images omitted for this model") == 2,
+        "ModelWindows during pending_model_switch allows commit ImagesOmitted notice",
+    )
+    .await;
+
+    fx.update_live_route("small-model");
+    let _ = req.respond_to.send(Ok(shell::ModelSwitchSuccess {
+        route_name: req.route_name,
+        model_id: req.model_id,
+        fit_status: shell::ModelSwitchFitStatus::DirectFit,
+    }));
+    wait_until(
+        || {
+            fx.model_footers
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(id, _)| id == "small-model")
+        },
+        "footer switched to small-model",
+    )
+    .await;
+
+    let _ = fx.event_tx.send(SessionEvent::ImagesOmitted);
+    wait_until(
+        || fx.notice_count("images omitted for this model") == 3,
+        "confirmed Ok(success) reset images_omitted_noted for next turn",
+    )
+    .await;
 
     fx.shutdown().await;
 }

@@ -878,7 +878,16 @@ pub(crate) async fn handle_model_command(
     {
         let res = (&mut pending.rx).await;
         view.set_ui_operation(None);
-        finish_model_switch(pending, res, catalog, memory, status, view);
+        let mut images_omitted_noted = false;
+        finish_model_switch(
+            pending,
+            res,
+            catalog,
+            memory,
+            status,
+            &mut images_omitted_noted,
+            view,
+        );
     }
 }
 
@@ -1083,12 +1092,23 @@ pub(crate) fn finish_model_switch(
     catalog: &ProviderCatalog,
     memory: &RouteMemory,
     status: &mut StatusSnapshot,
+    images_omitted_noted: &mut bool,
     view: &mut dyn SessionView,
 ) {
     let routes = memory.routes();
-    finish_model_switch_with_routes(pending, res, catalog, &routes, memory, status, view);
+    finish_model_switch_with_routes(
+        pending,
+        res,
+        catalog,
+        &routes,
+        memory,
+        status,
+        images_omitted_noted,
+        view,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_model_switch_with_routes(
     pending: PendingModelSwitch,
     res: Result<
@@ -1099,6 +1119,7 @@ fn finish_model_switch_with_routes(
     routes: &[shell::RouteSnapshot],
     memory: &RouteMemory,
     status: &mut StatusSnapshot,
+    images_omitted_noted: &mut bool,
     view: &mut dyn SessionView,
 ) {
     let success = match res {
@@ -1112,6 +1133,7 @@ fn finish_model_switch_with_routes(
             return;
         }
     };
+    *images_omitted_noted = false;
     let PendingModelSwitch {
         resolved,
         same,

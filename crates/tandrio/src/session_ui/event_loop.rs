@@ -620,6 +620,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         max_completion_tokens,
                     } = &event
                     {
+                        if rt.pending_model_switch.is_some() {
+                            rt.images_omitted_noted = false;
+                        }
                         rt.status.context_window = *context_window;
                         rt.status.max_completion_tokens = *max_completion_tokens;
                         view.set_context_window(*context_window);
@@ -804,6 +807,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         &rt.catalog,
                         &rt.route_memory,
                         &mut rt.status,
+                        &mut rt.images_omitted_noted,
                         view,
                     );
                 }

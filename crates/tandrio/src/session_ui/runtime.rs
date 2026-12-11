@@ -801,6 +801,7 @@ impl SessionRuntime {
                 &self.catalog,
                 &self.route_memory,
                 &mut self.status,
+                &mut self.images_omitted_noted,
                 view,
             );
         }
