@@ -101,8 +101,10 @@ impl MentionDirCache {
         self.prune_expired(now);
         let seq = self.alloc_seq();
         if let Some(entry) = self.entries.get_mut(&key) {
-            entry.inserted_at = now;
-            entry.seq = seq;
+            if entry.value.deep_files.is_none() {
+                entry.inserted_at = now;
+                entry.seq = seq;
+            }
             entry.value.shallow_entries = Some(Arc::new(entries));
             if entry
                 .value
@@ -341,5 +343,19 @@ mod tests {
         assert!(cache
             .get_ranked(&key, "fresh", t0 + Duration::from_millis(2200))
             .is_none());
+
+        // insert_shallow after insert_deep does NOT extend deep_files past its 2s TTL.
+        let deep_t0 = t0 + Duration::from_secs(10);
+        let shallow_key = make_key(1);
+        cache.insert_deep(shallow_key.clone(), vec!["dir_001/deep.rs".into()], deep_t0);
+        cache.insert_shallow(
+            shallow_key.clone(),
+            vec!["dir_001/.env".into()],
+            deep_t0 + Duration::from_millis(1800),
+        );
+        assert!(cache
+            .get(&shallow_key, deep_t0 + Duration::from_millis(1999))
+            .is_some());
+        assert!(cache.get(&shallow_key, deep_t0 + DIR_CACHE_TTL).is_none());
     }
 }

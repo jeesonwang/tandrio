@@ -751,7 +751,7 @@ fn run_query_task(ctx: QueryTaskContext) {
         let progress = ctx.walk.progress.lock().unwrap_or_else(|e| e.into_inner());
         is_walk_ready(&progress)
     };
-    if !walk_already_ready {
+    if !walk_already_ready && ctx.immediate_ranked.is_none() {
         let cached_deep = {
             let cache_guard = ctx.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache_guard
@@ -1115,7 +1115,7 @@ fn default_enumerate_deep(
 
     match stream_git_mention_files(workspace_root, &canon_root, pathspec, cancel, sink) {
         GitStreamOutcome::Completed => true,
-        GitStreamOutcome::Cancelled => false,
+        GitStreamOutcome::Cancelled | GitStreamOutcome::FailedPartial => false,
         GitStreamOutcome::NotGitOrFailed => {
             walk_mention_files_streaming(workspace_root, dir_path, cancel, sink)
         }
@@ -1125,6 +1125,7 @@ fn default_enumerate_deep(
 enum GitStreamOutcome {
     Completed,
     Cancelled,
+    FailedPartial,
     NotGitOrFailed,
 }
 
@@ -1211,7 +1212,7 @@ fn stream_git_mention_files(
                 let _ = child.kill();
                 let _ = child.wait();
                 return if emitted_any {
-                    GitStreamOutcome::Completed
+                    GitStreamOutcome::FailedPartial
                 } else {
                     GitStreamOutcome::NotGitOrFailed
                 };
@@ -1220,7 +1221,8 @@ fn stream_git_mention_files(
     }
 
     match child.wait() {
-        Ok(status) if status.success() || emitted_any => GitStreamOutcome::Completed,
+        Ok(status) if status.success() => GitStreamOutcome::Completed,
+        _ if emitted_any => GitStreamOutcome::FailedPartial,
         _ => GitStreamOutcome::NotGitOrFailed,
     }
 }
