@@ -2317,6 +2317,16 @@ impl SessionHandle {
         }
     }
 
+    pub(crate) fn effective_permission_refresher(&self) -> EffectivePermissionRefresher {
+        EffectivePermissionRefresher {
+            session_id: self.session_id.clone(),
+            permission: Arc::clone(&self.permission),
+            events: self.events.clone(),
+            workspace: self.workspace.clone(),
+            workspace_trust_source: self.workspace_trust_source.clone(),
+        }
+    }
+
     /// Refresh trust and publish an effective permission mode event if the mode/trust changed.
     pub async fn refresh_effective_permission_mode(
         &self,
@@ -2325,14 +2335,52 @@ impl SessionHandle {
         super::PermissionMode,
         crate::host::WorkspaceTrust,
     ) {
-        let trust = self.workspace_trust().await;
-        let configured = self.configured_permission_mode();
+        let result = self.effective_permission_refresher().refresh().await;
+        if let Some(manager) = self.cleanup_coordinator.manager() {
+            for child in manager.live_child_permission_refreshers(&self.session_id) {
+                let _ = child.refresh().await;
+            }
+        }
+        result
+    }
+
+    pub fn cwd(&self) -> PathBuf {
+        self.cwd.clone()
+    }
+}
+
+pub(crate) struct EffectivePermissionRefresher {
+    session_id: String,
+    permission: Arc<dyn PermissionHandle>,
+    events: Option<super::WeakSessionEventSender>,
+    workspace: Option<protocol::WorkspaceIdentity>,
+    workspace_trust_source: Option<Arc<dyn crate::host::WorkspaceTrustSource>>,
+}
+
+impl EffectivePermissionRefresher {
+    pub(crate) async fn refresh(
+        &self,
+    ) -> (
+        super::PermissionMode,
+        super::PermissionMode,
+        crate::host::WorkspaceTrust,
+    ) {
+        let trust = match (&self.workspace_trust_source, &self.workspace) {
+            (None, _) => crate::host::WorkspaceTrust::Trusted,
+            (Some(source), Some(workspace)) => source.resolve(workspace).await,
+            (Some(_), None) => crate::host::WorkspaceTrust::Unknown,
+        };
+        let configured = super::PermissionMode::from_flags(
+            self.permission.bypass(),
+            self.permission.accept_edits(),
+            self.permission.auto_approve(),
+        );
         let effective = configured.effective_for_trust(trust);
         if self.workspace_trust_source.is_some() {
             if let Some(events) = self.events.as_ref() {
                 events.publish_effective_permission_if_changed(
                     &self.session_id,
-                    self.workspace(),
+                    self.workspace.as_ref(),
                     configured,
                     trust,
                 );
@@ -2340,11 +2388,9 @@ impl SessionHandle {
         }
         (configured, effective, trust)
     }
+}
 
-    pub fn cwd(&self) -> PathBuf {
-        self.cwd.clone()
-    }
-
+impl SessionHandle {
     pub fn session_path(&self) -> PathBuf {
         self.session_path.clone()
     }

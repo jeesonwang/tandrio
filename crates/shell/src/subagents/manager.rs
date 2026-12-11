@@ -3308,6 +3308,24 @@ impl AgentTreeManager {
             .resident_subagent_count()
     }
 
+    pub(crate) fn live_child_permission_refreshers(
+        &self,
+        exclude_session_id: &str,
+    ) -> Vec<crate::session::EffectivePermissionRefresher> {
+        self.shared
+            .live_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(sid, _)| sid.as_str() != exclude_session_id)
+            .filter_map(|(_, live)| {
+                live.handle
+                    .as_ref()
+                    .map(SessionHandle::effective_permission_refresher)
+            })
+            .collect()
+    }
+
     pub fn reserved_slots(&self) -> usize {
         self.shared
             .tree

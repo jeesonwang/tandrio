@@ -712,10 +712,25 @@ fn non_mcp_scope_clearly_shown(
         && unicode_width::UnicodeWidthStr::width(header.as_str()) <= width
 }
 
+fn is_scope_token_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '?' | ',' | ';' | '"' | '\'' | '`')
+}
+
 fn summary_contains_exact_token(summary: &str, target: &str) -> bool {
-    summary
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '?' | ',' | ';' | '"' | '\'' | '`'))
-        .any(|token| token == target)
+    if target.is_empty() {
+        return false;
+    }
+    summary.match_indices(target).any(|(start, _)| {
+        let before_ok = summary[..start]
+            .chars()
+            .next_back()
+            .is_none_or(is_scope_token_boundary);
+        let after_ok = summary[start + target.len()..]
+            .chars()
+            .next()
+            .is_none_or(is_scope_token_boundary);
+        before_ok && after_ok
+    })
 }
 
 fn append_ellipsis(line: &str, width: usize) -> String {

@@ -187,6 +187,7 @@ impl fmt::Debug for PermissionAsk {
 
 pub struct InteractivePermission {
     presented: Mutex<Option<uuid::Uuid>>,
+    guidance_prompt: Mutex<Option<uuid::Uuid>>,
     mode_state: PermissionModeFlags,
     grants: Mutex<HashSet<PermissionGrant>>,
     asks: mpsc::UnboundedSender<PermissionAsk>,
@@ -198,6 +199,7 @@ impl InteractivePermission {
         (
             Arc::new(Self {
                 presented: Mutex::new(None),
+                guidance_prompt: Mutex::new(None),
                 mode_state: PermissionModeFlags::new_default(),
                 grants: Mutex::new(HashSet::new()),
                 asks,
@@ -223,6 +225,18 @@ impl InteractivePermission {
 
     pub(crate) fn set_presented_prompt(&self, id: Option<uuid::Uuid>) {
         *self.presented.lock().expect("presented permission") = id;
+        let mut guidance = self.guidance_prompt.lock().expect("guidance permission");
+        if guidance.is_some() && *guidance != id {
+            *guidance = None;
+        }
+    }
+
+    pub(crate) fn guidance_prompt(&self) -> Option<uuid::Uuid> {
+        *self.guidance_prompt.lock().expect("guidance permission")
+    }
+
+    pub(crate) fn set_guidance_prompt(&self, id: Option<uuid::Uuid>) {
+        *self.guidance_prompt.lock().expect("guidance permission") = id;
     }
 
     pub fn set_bypass(&self, on: bool) {

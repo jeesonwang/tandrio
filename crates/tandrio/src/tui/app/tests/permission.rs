@@ -3177,3 +3177,80 @@ async fn toggling_permission_guidance_clears_active_text_selection() {
     rt.active_ask.take().unwrap().cancel();
     assert_eq!(req.await, tools::PermissionDecision::Cancelled);
 }
+
+#[tokio::test]
+async fn space_in_path_respects_scope_boundary_deduplication() {
+    use crate::session_ui::queue_permission_ask;
+    use tools::PermissionGrant;
+
+    let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
+    let mut rt = crate::session_ui_tests::test_runtime();
+    rt.permission = host.clone();
+    let mut view = TuiView::headless_for_test(100, 24);
+    let norm_cwd = tools::normalize_path(rt.handle.cwd());
+    view.cwd = norm_cwd.clone();
+    let spaced = norm_cwd.join("docs/design notes.md");
+
+    // 1. Exact path with spaces already in summary must NOT duplicate `Session approval:`.
+    let grant1 = PermissionGrant::Path {
+        tool: "edit_file".into(),
+        path: spaced.to_string_lossy().into_owned(),
+    };
+    let mut preview1 = tools::PermissionPreview::new("space-exact", "edit docs/design notes.md");
+    preview1.display = Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+        path: spaced.to_string_lossy().into_owned(),
+        kind: tools::EditKind::Update,
+        prior_existence_unknown: false,
+        additions: 1,
+        deletions: 0,
+        line_count: None,
+        preview: None,
+        hunks: Vec::new(),
+    }));
+    let mut req1 = Box::pin(tools::PermissionHandle::request_preview(
+        &*host,
+        "edit_file",
+        &preview1,
+        Some(grant1),
+    ));
+    let ask1 = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut req1 => panic!("must prompt"),
+    };
+    queue_permission_ask(&mut rt, &mut view, ask1);
+    view.draw().unwrap();
+    assert!(
+        !buffer_has(&view, "Session approval:"),
+        "exact space-containing path in summary must suppress duplicate Session approval line:\n{}",
+        view.test_backend()
+    );
+    rt.active_ask.take().unwrap().cancel();
+    assert_eq!(req1.await, tools::PermissionDecision::Cancelled);
+
+    // 2. Superstring path (`.bak` suffix) in summary must STILL display explicit `Session approval:`.
+    let grant2 = PermissionGrant::Path {
+        tool: "write_file".into(),
+        path: spaced.to_string_lossy().into_owned(),
+    };
+    let preview2 =
+        tools::PermissionPreview::new("space-prefix-only", "write_file docs/design notes.md.bak?");
+    let mut req2 = Box::pin(tools::PermissionHandle::request_preview(
+        &*host,
+        "write_file",
+        &preview2,
+        Some(grant2),
+    ));
+    let ask2 = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut req2 => panic!("must prompt"),
+    };
+    queue_permission_ask(&mut rt, &mut view, ask2);
+    view.draw().unwrap();
+    assert!(
+        buffer_has(&view, "Session approval: write_file docs/design notes.md"),
+        "superstring `.bak` path in summary must not suppress explicit Session approval:\n{}",
+        view.test_backend()
+    );
+    rt.active_ask.take().unwrap().cancel();
+    assert_eq!(req2.await, tools::PermissionDecision::Cancelled);
+}

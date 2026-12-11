@@ -18058,3 +18058,363 @@ async fn permission_path_and_command_grants_scope_strictly_and_stale_actions_dro
     assert_eq!(std::fs::read_to_string(cwd.join("a.rs")).unwrap(), "three");
     assert!(!cwd.join("b.rs").exists());
 }
+
+#[tokio::test]
+async fn legacy_terminal_guidance_typing_bypasses_and_does_not_poison_shortcuts() {
+    use crate::session_ui::queue_permission_ask;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use tools::{ApprovalReply, PermissionGrant, PermissionHandle, PermissionPreview};
+
+    let press = |code: KeyCode| {
+        Event::Key(KeyEvent::new_with_kind(
+            code,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ))
+    };
+
+    let (permission, mut asks) = InteractivePermission::pair();
+    let mut rt = test_runtime();
+    rt.permission = permission.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+    let mut terminal = TerminalEventCapture::default();
+
+    let owner = protocol::ExecutionOwner {
+        session_id: "root".into(),
+        turn_id: Some("turn-guidance-capture".into()),
+        executor_id: Some("root".into()),
+    };
+    let make_preview = |id: &str, cmd: &str| {
+        let mut preview = PermissionPreview::new(id, cmd);
+        preview.execution_owner = Some(owner.clone());
+        preview
+    };
+
+    // Card 0: bind `'y'` without any KeyEventKind::Release (legacy terminal behavior).
+    let req0 = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c0", "echo zero");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo zero".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask0 = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p0 = ask0.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask0);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let ev0 = terminal
+        .capture_with_guidance(press(KeyCode::Char('y')), Some(p0), false)
+        .route(&rt, &mut view)
+        .expect("y resolves p0");
+    rt.dispatch_input(ev0, &mut view).await;
+    assert_eq!(
+        req0.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::Allow)
+    );
+
+    // Card 0b: bind `Enter` and `Esc` without any KeyEventKind::Release.
+    let req0b = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c0b", "echo zerob");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo zerob".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask0b = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p0b = ask0b.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask0b);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let ev0b = terminal
+        .capture_with_guidance(press(KeyCode::Enter), Some(p0b), false)
+        .route(&rt, &mut view)
+        .expect("Enter resolves p0b");
+    rt.dispatch_input(ev0b, &mut view).await;
+    assert_eq!(
+        req0b.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::Allow)
+    );
+
+    // Card 0c: bind `Esc` without any KeyEventKind::Release.
+    let req0c = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c0c", "echo zeroc");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo zeroc".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask0c = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p0c = ask0c.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask0c);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let ev0c = terminal
+        .capture_with_guidance(press(KeyCode::Esc), Some(p0c), false)
+        .route(&rt, &mut view)
+        .expect("Esc denies p0c");
+    rt.dispatch_input(ev0c, &mut view).await;
+    assert_eq!(
+        req0c.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::Deny)
+    );
+
+    // Card 1: enter guidance via `'c'` and type `'y'`, `'a'`, `'c'`, `'n'`, `'w'`, `'1'` + Enter.
+    let req1 = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c1", "echo one");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo one".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask1 = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p1 = ask1.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask1);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let open_guidance = terminal
+        .capture_with_guidance(
+            press(KeyCode::Char('c')),
+            Some(p1),
+            permission.guidance_prompt() == Some(p1),
+        )
+        .route(&rt, &mut view)
+        .expect("c opens guidance on p1");
+    rt.dispatch_input(open_guidance, &mut view).await;
+    assert_eq!(permission.guidance_prompt(), Some(p1));
+
+    for ch in "yes check 1 and write a note".chars() {
+        assert!(terminal
+            .capture_with_guidance(
+                press(KeyCode::Char(ch)),
+                Some(p1),
+                permission.guidance_prompt() == Some(p1),
+            )
+            .route(&rt, &mut view)
+            .is_none());
+    }
+    view.draw().unwrap();
+    let rendered = view.test_backend().to_string();
+    assert!(
+        rendered.contains("yes check 1 and write a note"),
+        "all guidance characters must be captured verbatim without blocking:\n{rendered}"
+    );
+    assert!(!rendered.contains("Press Tab, then retry"));
+
+    let submit_guidance = terminal
+        .capture_with_guidance(
+            press(KeyCode::Enter),
+            Some(p1),
+            permission.guidance_prompt() == Some(p1),
+        )
+        .route(&rt, &mut view)
+        .expect("Enter in guidance must not be blocked by earlier card binding");
+    rt.dispatch_input(submit_guidance, &mut view).await;
+    assert_eq!(
+        req1.await.unwrap(),
+        ApprovalReply::DenyWithGuidance("yes check 1 and write a note".into())
+    );
+    assert_eq!(permission.guidance_prompt(), None);
+
+    // Card 2: `'a'` and `'n'` typed inside p1 guidance must NOT poison p2 shortcuts.
+    let req2 = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c2", "echo two");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo two".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask2 = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p2 = ask2.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask2);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let allow_session = terminal
+        .capture_with_guidance(
+            press(KeyCode::Char('a')),
+            Some(p2),
+            permission.guidance_prompt() == Some(p2),
+        )
+        .route(&rt, &mut view)
+        .expect("'a' on p2 must work immediately without Tab");
+    rt.dispatch_input(allow_session, &mut view).await;
+    assert_eq!(
+        req2.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::AllowSession)
+    );
+
+    // Card 3: entering guidance via `'4'` and pressing `Esc` must cancel guidance even though
+    // `Esc` was previously bound to Card 0c without Release.
+    let req3 = tokio::spawn({
+        let perm = permission.clone();
+        let preview = make_preview("c3", "echo three");
+        async move {
+            perm.request_preview_reply(
+                "bash",
+                &preview,
+                Some(PermissionGrant::Command {
+                    command: "echo three".into(),
+                }),
+            )
+            .await
+        }
+    });
+    let ask3 = timeout(Duration::from_secs(2), asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let p3 = ask3.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask3);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let open3 = terminal
+        .capture_with_guidance(
+            press(KeyCode::Char('4')),
+            Some(p3),
+            permission.guidance_prompt() == Some(p3),
+        )
+        .route(&rt, &mut view)
+        .expect("4 opens guidance on p3");
+    rt.dispatch_input(open3, &mut view).await;
+    assert_eq!(permission.guidance_prompt(), Some(p3));
+
+    let cancel_guidance = terminal
+        .capture_with_guidance(
+            press(KeyCode::Esc),
+            Some(p3),
+            permission.guidance_prompt() == Some(p3),
+        )
+        .route(&rt, &mut view)
+        .expect("Esc in guidance must cancel guidance instead of being blocked");
+    rt.dispatch_input(cancel_guidance, &mut view).await;
+    assert_eq!(permission.guidance_prompt(), None);
+    assert!(rt.active_ask.is_some());
+
+    let deny3 = terminal
+        .capture_with_guidance(
+            press(KeyCode::Char('n')),
+            Some(p3),
+            permission.guidance_prompt() == Some(p3),
+        )
+        .route(&rt, &mut view)
+        .expect("'n' on p3 must work immediately without Tab");
+    rt.dispatch_input(deny3, &mut view).await;
+    assert_eq!(
+        req3.await.unwrap(),
+        ApprovalReply::Decision(PermissionDecision::Deny)
+    );
+}
+
+#[tokio::test]
+async fn settings_cycle_permission_toast_reflects_refreshed_effective_mode() {
+    struct ToggleTrustSource {
+        trust: Mutex<shell::WorkspaceTrust>,
+    }
+
+    #[async_trait::async_trait]
+    impl shell::WorkspaceTrustSource for ToggleTrustSource {
+        async fn resolve(&self, _ws: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            *self.trust.lock().unwrap()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let trust = Arc::new(ToggleTrustSource {
+        trust: Mutex::new(shell::WorkspaceTrust::Trusted),
+    });
+    let (sampler, _probe) = scripted_handle(vec![]);
+    let (permission, _asks_rx) = InteractivePermission::pair();
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_permission_mode(shell::PermissionMode::Default)
+        .with_restore_persisted_permission_mode(false)
+        .with_workspace_trust_source(trust.clone())
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session(
+        cwd.clone(),
+        test_sampler_config(),
+        permission.clone(),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    let mut rt = runtime_with_handle(handle);
+    rt.permission = permission.clone();
+    let mut view = RecordingView::new();
+    view.hosted = true;
+
+    // Start in Trusted workspace so cached trust is Trusted.
+    assert_eq!(
+        rt.bind_and_sync_effective_permission(&mut view).await,
+        (false, false, false)
+    );
+
+    // Trust changes to Untrusted before cycling permission through the Settings menu.
+    *trust.trust.lock().unwrap() = shell::WorkspaceTrust::Untrusted;
+    rt.dispatch_input(InputEvent::CycleSetting(SettingId::Permission), &mut view)
+        .await;
+
+    assert!(permission.accept_edits());
+    let toasts = view.toasts.lock().unwrap().clone();
+    assert_eq!(
+        toasts.last().map(String::as_str),
+        Some(crate::tui::permission_cycle_notice(false, false, false)),
+        "settings permission cycle toast must reflect refreshed Untrusted effective mode: {toasts:?}"
+    );
+    let recorded_modes = view.permission_modes.lock().unwrap().clone();
+    assert_eq!(recorded_modes.last().copied(), Some((false, false, false)));
+}

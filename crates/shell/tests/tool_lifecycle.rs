@@ -3341,3 +3341,42 @@ async fn guidance_batch_rejection_harvests_started_keeps_plain_n_empty_and_rejec
     }));
     chat3.shutdown_history().await.unwrap();
 }
+
+#[tokio::test]
+async fn untrusted_parallel_bash_skips_later_calls_after_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let perm = OnceTrackingPermission::new([Some(false), Some(true)]);
+    let (mut ctx, chat, mut rx) = turn_ctx(
+        cwd,
+        perm.clone(),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    *ctx.change_turn.lock().unwrap() = "turn-parallel-bash".into();
+    ctx.executor_session_id = "session-parallel-bash".into();
+    ctx.workspace = Some(ws);
+    ctx.workspace_trust_source = Some(StaticTrustSource::new(shell::WorkspaceTrust::Untrusted));
+
+    let cancel = CancellationToken::new();
+    let batch = run_tool_calls(
+        vec![
+            tool_call("bash-0", "bash", r#"{"command":"echo first"}"#),
+            tool_call("bash-1", "bash", r#"{"command":"echo second"}"#),
+        ],
+        &ctx,
+        &cancel,
+    )
+    .await;
+    assert!(matches!(
+        batch,
+        ToolBatch::Stop(TurnOutcome::PermissionDenied)
+    ));
+    let outcomes = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&outcomes, "bash-0"), InvocationOutcome::Denied);
+    assert_eq!(outcome_for(&outcomes, "bash-1"), InvocationOutcome::Skipped);
+    assert_eq!(perm.once_count(), 1);
+    chat.shutdown_history().await.unwrap();
+}

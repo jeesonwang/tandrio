@@ -595,6 +595,12 @@ impl SessionRuntime {
         }
     }
 
+    pub(crate) fn set_guidance_editing_prompt(&mut self, id: Option<uuid::Uuid>) {
+        self.guidance_editing_prompt = id;
+        let synced = id.filter(|pid| self.permission.presented_prompt() == Some(*pid));
+        self.permission.set_guidance_prompt(synced);
+    }
+
     pub(crate) fn publish_presented_permission(&self, view: &dyn crate::ui::SessionView) {
         let id = self
             .active_ask
@@ -602,6 +608,8 @@ impl SessionRuntime {
             .filter(|ask| !ask.reply.is_closed() && view.permission_presented())
             .map(|ask| ask.prompt_id);
         self.permission.set_presented_prompt(id);
+        self.permission
+            .set_guidance_prompt(id.filter(|pid| self.guidance_editing_prompt == Some(*pid)));
     }
 
     pub(crate) fn sync_status_from_live(&mut self) {

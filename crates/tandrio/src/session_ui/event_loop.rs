@@ -201,10 +201,20 @@ pub(crate) struct TerminalEventCapture {
 }
 
 impl TerminalEventCapture {
+    #[cfg(test)]
     pub(crate) fn capture(
         &mut self,
         event: Event,
+        prompt_id: Option<uuid::Uuid>,
+    ) -> CapturedTerminalEvent {
+        self.capture_with_guidance(event, prompt_id, false)
+    }
+
+    pub(crate) fn capture_with_guidance(
+        &mut self,
+        event: Event,
         mut prompt_id: Option<uuid::Uuid>,
+        guidance_active: bool,
     ) -> CapturedTerminalEvent {
         let mut blocked_prompt = None;
         if let Event::Key(key) = &event {
@@ -212,14 +222,13 @@ impl TerminalEventCapture {
                 KeyCode::Enter if !key.modifiers.contains(KeyModifiers::CONTROL) => KeyCode::Enter,
                 KeyCode::Esc => key.code,
                 KeyCode::Tab if key.modifiers.is_empty() => key.code,
-                KeyCode::Char(
-                    ch @ ('1'..='9' | 'y' | 'Y' | 'a' | 'A' | 'c' | 'C' | 'w' | 'W' | 'n' | 'N'),
-                ) if !key.modifiers.intersects(
-                    KeyModifiers::CONTROL
-                        | KeyModifiers::ALT
-                        | KeyModifiers::SUPER
-                        | KeyModifiers::META,
-                ) =>
+                KeyCode::Char(ch @ ('1'..='9' | 'y' | 'Y' | 'a' | 'A' | 'c' | 'C' | 'n' | 'N'))
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL
+                            | KeyModifiers::ALT
+                            | KeyModifiers::SUPER
+                            | KeyModifiers::META,
+                    ) =>
                 {
                     KeyCode::Char(ch.to_ascii_lowercase())
                 }
@@ -232,6 +241,12 @@ impl TerminalEventCapture {
                 }
             };
             match key.kind {
+                KeyEventKind::Press
+                    if guidance_active && prompt_id.is_some() && code != KeyCode::Tab => {}
+                KeyEventKind::Repeat
+                    if guidance_active
+                        && prompt_id.is_some()
+                        && matches!(code, KeyCode::Char(_)) => {}
                 KeyEventKind::Press if code == KeyCode::Tab && key.modifiers.is_empty() => {
                     // Legacy terminals cannot distinguish a fresh press from a held
                     // shortcut. Tab can re-enable the blocked key for this card.
@@ -259,9 +274,12 @@ impl TerminalEventCapture {
                     prompt_id = self.keys.get(&code).copied();
                 }
                 KeyEventKind::Release => {
-                    prompt_id = self.keys.remove(&code);
+                    let released = self.keys.remove(&code);
                     if self.blocked.is_some_and(|(_, blocked)| blocked == code) {
                         self.blocked = None;
+                    }
+                    if !(guidance_active && prompt_id.is_some()) {
+                        prompt_id = released;
                     }
                 }
             }
@@ -337,7 +355,12 @@ pub(crate) fn spawn_crossterm_events(
             match event::poll(timeout) {
                 Ok(true) => match event::read() {
                     Ok(event) => {
-                        if tx.send(capture.capture(event, prompt_id)).is_err() {
+                        let guidance_active =
+                            prompt_id.is_some() && host.guidance_prompt() == prompt_id;
+                        if tx
+                            .send(capture.capture_with_guidance(event, prompt_id, guidance_active))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -996,7 +1019,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             None
                         };
                         rt.queued_asks.clear();
-                        rt.guidance_editing_prompt = None;
+                        rt.set_guidance_editing_prompt(None);
                         rt.in_flight_subagent_cancels.clear();
                         rt.in_flight_subagent_submits.clear();
                         while rt.subagent_submit_rx.try_recv().is_ok() {}

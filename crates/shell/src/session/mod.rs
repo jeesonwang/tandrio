@@ -80,11 +80,11 @@ pub use events::{
     SubscribeError,
 };
 pub use handle::DeleteError;
-pub(crate) use handle::SessionRef;
 pub use handle::{
     ActorExitProbe, ClientPromptReceipts, SessionHandle, SubagentHostHandle, SubmittedOperation,
     SubmittedPrompt, SubmittedResourcesReload, SubmittedSkill, TreeCleanupCoordinator,
 };
+pub(crate) use handle::{EffectivePermissionRefresher, SessionRef};
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,

@@ -193,6 +193,30 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
     }
 }
 
+pub(crate) async fn apply_setting_cycle_async(
+    rt: &mut SessionRuntime,
+    id: SettingId,
+    view: &mut dyn SessionView,
+) {
+    if matches!(id, SettingId::Permission) {
+        let next = cycle(&settings_snapshot(rt), id);
+        rt.permission.apply_flags(
+            next.permission_bypass,
+            next.permission_accept_edits,
+            next.permission_auto,
+        );
+        let (eff, _) = rt.refresh_and_sync_effective_permission(view).await;
+        ephemeral_info(
+            view,
+            permission_cycle_notice(eff.0, eff.1, eff.2),
+            permission_cycle_kind(eff.0, eff.1, eff.2),
+        );
+        refresh_settings_if_open(rt, view);
+        return;
+    }
+    apply_setting_cycle(rt, id, view);
+}
+
 pub(crate) fn apply_setting_cycle(
     rt: &mut SessionRuntime,
     id: SettingId,
@@ -390,7 +414,7 @@ impl SessionRuntime {
             return;
         };
         debug_assert_eq!(ask.prompt_id, prompt_id);
-        self.guidance_editing_prompt = None;
+        self.set_guidance_editing_prompt(None);
         dismiss_delete_overlay(&mut self.pending_delete, view);
         let allowed = matches!(
             decision,
@@ -437,12 +461,12 @@ impl SessionRuntime {
                 if !can_guide {
                     return;
                 }
-                self.guidance_editing_prompt = Some(prompt_id);
+                self.set_guidance_editing_prompt(Some(prompt_id));
                 view.set_permission_guidance(prompt_id, true);
             }
             crate::ui::PermissionAction::CancelGuidance => {
                 if self.guidance_editing_prompt == Some(prompt_id) {
-                    self.guidance_editing_prompt = None;
+                    self.set_guidance_editing_prompt(None);
                     view.set_permission_guidance(prompt_id, false);
                 }
             }
@@ -453,7 +477,7 @@ impl SessionRuntime {
                 let Some(ask) = self.active_ask.take() else {
                     return;
                 };
-                self.guidance_editing_prompt = None;
+                self.set_guidance_editing_prompt(None);
                 dismiss_delete_overlay(&mut self.pending_delete, view);
                 let _ = ask.respond_with_guidance(text);
                 view.permission_resolved(false);

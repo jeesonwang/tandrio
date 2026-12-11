@@ -4158,7 +4158,7 @@ fn classify_call(
 }
 
 enum PromptGate {
-    Proceed,
+    Proceed { waited: bool },
     Cancelled,
     Rejected,
 }
@@ -4168,11 +4168,10 @@ async fn wait_before_human_prompt(
     cancel: &CancellationToken,
 ) -> PromptGate {
     let Some((batch_rejection, call_seq)) = batch_pause else {
-        return PromptGate::Proceed;
+        return PromptGate::Proceed { waited: false };
     };
-    if batch_rejection.is_paused_for(call_seq)
-        && !batch_rejection.wait_unpaused_for(call_seq, cancel).await
-    {
+    let waited = batch_rejection.is_paused_for(call_seq);
+    if waited && !batch_rejection.wait_unpaused_for(call_seq, cancel).await {
         return PromptGate::Cancelled;
     }
     if cancel.is_cancelled() {
@@ -4181,7 +4180,7 @@ async fn wait_before_human_prompt(
     if batch_rejection.is_rejected_for(call_seq) {
         return PromptGate::Rejected;
     }
-    PromptGate::Proceed
+    PromptGate::Proceed { waited }
 }
 
 fn shell_failure_preflight(name: &str, failure: ShellApprovalFailure) -> Preflight {
@@ -4228,18 +4227,17 @@ async fn preflight_shell_approval(
             });
         };
 
-        let was_paused = batch_pause.is_some_and(|(batch, seq)| batch.is_paused_for(seq));
-        match wait_before_human_prompt(batch_pause, cancel).await {
+        let was_paused = match wait_before_human_prompt(batch_pause, cancel).await {
             PromptGate::Cancelled => return Err(Preflight::Cancelled),
             PromptGate::Rejected => {
-                return Err(Preflight::Ready(ExecutedCall::terminal(
+                return Err(Preflight::Ready(skipped_execution(
                     "bash",
-                    InvocationOutcome::Skipped,
-                    skipped_after_rejection_message("bash"),
+                    &ToolOrigin::Builtin,
+                    args,
                 )));
             }
-            PromptGate::Proceed => {}
-        }
+            PromptGate::Proceed { waited } => waited,
+        };
         if was_paused {
             let refreshed_trust = ctx.effective_workspace_trust().await;
             if refreshed_trust != trust {
@@ -4254,7 +4252,14 @@ async fn preflight_shell_approval(
             trust = ctx.effective_workspace_trust().await;
             continue;
         }
-        let _prompt = batch_pause.map(|(batch, seq)| batch.begin_prompt(seq));
+        let _prompt = if let Some((batch, seq)) = batch_pause {
+            let Some(guard) = batch.try_begin_prompt(seq) else {
+                continue;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let once = {
             let binding = OnceApprovalBinding::new(
                 tool_ctx.execution_owner.clone(),
@@ -4267,7 +4272,20 @@ async fn preflight_shell_approval(
                 preview: preview.clone(),
                 reason,
             };
-            let reply = await_once_permission(ctx, cancel, &preview.call_id, &request).await;
+            let reply = run_prompt_in_batch(
+                cancel,
+                batch_pause,
+                "bash",
+                &ToolOrigin::Builtin,
+                args,
+                |prompt_cancel| {
+                    let request = &request;
+                    async move {
+                        await_once_permission(ctx, &prompt_cancel, &preview.call_id, request).await
+                    }
+                },
+            )
+            .await?;
             match reply {
                 OnceApprovalReply::Confirmed(receipt) => Some((receipt, request.binding)),
                 OnceApprovalReply::Cancelled => return Err(Preflight::Cancelled),
@@ -4319,15 +4337,28 @@ async fn preflight_shell_approval(
         if let Some(PolicyVerdict::Ask(reason)) = &evidence.evaluation.verdict {
             ordinary_preview.classifier_reason = Some(reason.clone());
         }
-        match await_preview_permission(
-            ctx,
+        match run_prompt_in_batch(
             cancel,
-            &preview.call_id,
+            batch_pause,
             "bash",
-            &ordinary_preview,
-            None,
+            &ToolOrigin::Builtin,
+            args,
+            |prompt_cancel| {
+                let ordinary_preview = &ordinary_preview;
+                async move {
+                    await_preview_permission(
+                        ctx,
+                        &prompt_cancel,
+                        &preview.call_id,
+                        "bash",
+                        ordinary_preview,
+                        None,
+                    )
+                    .await
+                }
+            },
         )
-        .await
+        .await?
         {
             PermissionDecision::Cancelled => return Err(Preflight::Cancelled),
             PermissionDecision::Deny => {
@@ -4525,10 +4556,7 @@ async fn gate_and_prompt_preflight(
         if prompt.cancel.is_cancelled() {
             return Err(Box::new(Preflight::Cancelled));
         }
-        let was_paused = prompt
-            .batch_pause
-            .is_some_and(|(batch, seq)| batch.is_paused_for(seq));
-        match wait_before_human_prompt(prompt.batch_pause, prompt.cancel).await {
+        let was_paused = match wait_before_human_prompt(prompt.batch_pause, prompt.cancel).await {
             PromptGate::Cancelled => {
                 return Err(Box::new(Preflight::Cancelled));
             }
@@ -4539,8 +4567,8 @@ async fn gate_and_prompt_preflight(
                     prompt.args,
                 ))));
             }
-            PromptGate::Proceed => {}
-        }
+            PromptGate::Proceed { waited } => waited,
+        };
         let live_trust = match initial_live_trust.take() {
             Some(trust) if !was_paused => trust,
             _ => prompt.ctx.effective_workspace_trust().await,
@@ -4909,8 +4937,7 @@ async fn preflight_one_with_trust(
         return Preflight::Ready(changed_automatic_permission(&effective_name));
     } else if !trust.is_trusted() {
         loop {
-            let was_paused = batch_pause.is_some_and(|(batch, seq)| batch.is_paused_for(seq));
-            match wait_before_human_prompt(batch_pause, cancel).await {
+            let was_paused = match wait_before_human_prompt(batch_pause, cancel).await {
                 PromptGate::Cancelled => return Preflight::Cancelled,
                 PromptGate::Rejected => {
                     return Preflight::Ready(skipped_execution(
@@ -4919,8 +4946,8 @@ async fn preflight_one_with_trust(
                         args,
                     ));
                 }
-                PromptGate::Proceed => {}
-            }
+                PromptGate::Proceed { waited } => waited,
+            };
             if was_paused {
                 trust = ctx.effective_workspace_trust().await;
             }
@@ -13302,7 +13329,7 @@ pub(super) mod tests {
         let later = batch.alloc_seq();
         assert!(matches!(
             super::wait_before_human_prompt(Some((&batch, later)), &cancel).await,
-            super::PromptGate::Proceed
+            super::PromptGate::Proceed { waited: false }
         ));
 
         // An earlier call reaches its replacement prompt while the later
@@ -15241,5 +15268,175 @@ pub(super) mod tests {
         assert_eq!(mcp_calls2.load(Ordering::SeqCst), 1);
         assert_eq!(perm2.preview_count.load(Ordering::SeqCst), 0);
         chat2.shutdown_history().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn untrusted_shell_preflight_cancels_when_earlier_batch_call_rejects() {
+        use tokio::sync::Notify;
+
+        struct ShellAbortBatchPerm {
+            inner: AtomicPermission,
+            bash_once_entered: Arc<Notify>,
+            write_once_entered: Arc<Notify>,
+            write_once_release: Arc<Notify>,
+            seen_calls: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl PermissionHandle for ShellAbortBatchPerm {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<PermissionGrant>,
+            ) -> PermissionDecision {
+                PermissionDecision::Deny
+            }
+
+            async fn request_once_reply(
+                &self,
+                request: &tools::OnceApprovalRequest,
+            ) -> tools::ApprovalReply<tools::OnceApprovalReply> {
+                self.seen_calls
+                    .lock()
+                    .unwrap()
+                    .push(request.binding.call_id.clone());
+                if request.tool_name == "bash" {
+                    self.bash_once_entered.notify_waiters();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                self.write_once_entered.notify_waiters();
+                self.write_once_release.notified().await;
+                tools::ApprovalReply::Decision(tools::OnceApprovalReply::Denied)
+            }
+
+            fn set_bypass(&self, on: bool) {
+                self.inner.set_bypass(on);
+            }
+            fn bypass(&self) -> bool {
+                self.inner.bypass()
+            }
+            fn set_accept_edits(&self, on: bool) {
+                self.inner.set_accept_edits(on);
+            }
+            fn accept_edits(&self) -> bool {
+                self.inner.accept_edits()
+            }
+            fn set_auto_approve(&self, on: bool) {
+                self.inner.set_auto_approve(on);
+            }
+            fn auto_approve(&self) -> bool {
+                self.inner.auto_approve()
+            }
+            fn grant(&self, grant: PermissionGrant) {
+                self.inner.grant(grant);
+            }
+            fn is_granted(&self, grant: &PermissionGrant) -> bool {
+                self.inner.is_granted(grant)
+            }
+        }
+
+        struct CountingTrustSource {
+            trust: Mutex<crate::host::WorkspaceTrust>,
+        }
+
+        #[async_trait]
+        impl crate::host::WorkspaceTrustSource for CountingTrustSource {
+            async fn resolve(
+                &self,
+                _workspace: &protocol::WorkspaceIdentity,
+            ) -> crate::host::WorkspaceTrust {
+                *self.trust.lock().unwrap()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+        let bash_once_entered = Arc::new(Notify::new());
+        let write_once_entered = Arc::new(Notify::new());
+        let write_once_release = Arc::new(Notify::new());
+
+        let perm = Arc::new(ShellAbortBatchPerm {
+            inner: AtomicPermission::deny_by_default(),
+            bash_once_entered: Arc::clone(&bash_once_entered),
+            write_once_entered: Arc::clone(&write_once_entered),
+            write_once_release: Arc::clone(&write_once_release),
+            seen_calls: Mutex::new(Vec::new()),
+        });
+        perm.set_auto_approve(true);
+
+        let (mut ctx, chat, _rx) =
+            turn_ctx_with_events(cwd.clone(), perm.clone(), empty_policy()).await;
+        let trust = Arc::new(CountingTrustSource {
+            trust: Mutex::new(crate::host::WorkspaceTrust::Trusted),
+        });
+        ctx.workspace = Some(ws);
+        ctx.workspace_trust_source = Some(trust.clone());
+
+        let file_a = cwd.join("locked_write.txt");
+        let lock_a = ctx
+            .bridge
+            .file_op_lock()
+            .reserve_write_path(&file_a.to_string_lossy())
+            .wait()
+            .await;
+
+        let cancel = CancellationToken::new();
+        let snap = ctx.bridge.snapshot();
+        let exec = tokio::spawn({
+            let ctx = ctx.clone();
+            let cancel = cancel.clone();
+            let file_a_str = file_a.to_string_lossy().into_owned();
+            async move {
+                execute_tool_calls(
+                    vec![
+                        tool_call(
+                            "call-write",
+                            "write_file",
+                            &serde_json::json!({"path": file_a_str, "content": "denied"})
+                                .to_string(),
+                        ),
+                        tool_call(
+                            "call-bash",
+                            "bash",
+                            r#"{"command":"git push --force origin main"}"#,
+                        ),
+                    ],
+                    &ctx,
+                    &cancel,
+                    &snap,
+                )
+                .await
+            }
+        });
+
+        timeout(Duration::from_secs(2), bash_once_entered.notified())
+            .await
+            .expect("call-bash must enter preflight_shell_approval once confirmation");
+        *trust.trust.lock().unwrap() = crate::host::WorkspaceTrust::Untrusted;
+        drop(lock_a);
+
+        timeout(Duration::from_secs(2), write_once_entered.notified())
+            .await
+            .expect("call-write must enter post-lock once confirmation");
+        write_once_release.notify_one();
+
+        let outcome = timeout(Duration::from_secs(2), exec)
+            .await
+            .expect("batch must not hang waiting on cancelled bash prompt")
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            super::ToolBatch::Stop(crate::TurnOutcome::PermissionDenied)
+        ));
+        let seen = perm.seen_calls.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec!["call-bash".to_string(), "call-write".to_string()]
+        );
+        assert!(!file_a.exists());
+        chat.shutdown_history().await.unwrap();
     }
 }

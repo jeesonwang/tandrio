@@ -8,7 +8,7 @@ use crate::ui::{
 };
 use shell::SessionCommand;
 
-use super::commands::apply_setting_cycle;
+use super::commands::apply_setting_cycle_async;
 use super::overlay_build::{
     ephemeral_info, handle_subagent_copy_command, resume_picker_entries, session_operation_error,
     start_mcp_reconnect, start_skills_reload, toggle_skill_enabled, SkillToggleContext,
@@ -628,10 +628,7 @@ impl SessionRuntime {
                 None
             }
             InputEvent::CycleSetting(id) => {
-                apply_setting_cycle(self, id, view);
-                if matches!(id, crate::settings_menu::SettingId::Permission) {
-                    self.refresh_and_sync_effective_permission(view).await;
-                }
+                apply_setting_cycle_async(self, id, view).await;
                 None
             }
             InputEvent::OpenTasks => {

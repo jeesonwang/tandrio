@@ -10064,3 +10064,131 @@ async fn reliable_completion_child_cancel_during_holding_release_settles_without
     let _ = gf.manager.shutdown_descendants().await;
     let _ = gf.root_handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn root_refresh_effective_permission_mode_also_refreshes_live_child_sessions() {
+    struct StaticTrustedSource;
+
+    #[async_trait]
+    impl shell::WorkspaceTrustSource for StaticTrustedSource {
+        async fn resolve(&self, _ws: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            shell::WorkspaceTrust::Trusted
+        }
+    }
+
+    let perm = Arc::new(AtomicPermission::deny_by_default());
+    let f = HostFixture::new(
+        vec![completed("root-ready")],
+        vec![("default", vec![vec![completed("CHILD_READY")]])],
+        Arc::clone(&perm) as Arc<dyn PermissionHandle>,
+        |wiring, cwd| {
+            let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.to_path_buf(), vec![])
+                .unwrap();
+            let policy = marker_policy(cwd.to_path_buf());
+            let lock = FileOpLock::new();
+            let files = Arc::new(tools::NativeFileBackend::new(
+                ws.clone(),
+                policy.clone(),
+                lock.clone(),
+            ));
+            wiring
+                .with_policy(policy)
+                .with_file_op_lock(lock)
+                .with_backends(
+                    ws,
+                    shell::ToolBackends {
+                        files: files.clone(),
+                        commands: Arc::new(tools::NativeCommandBackend::new()),
+                        discovery_files: files,
+                    },
+                )
+                .with_workspace_trust_source(Arc::new(StaticTrustedSource))
+        },
+    )
+    .await;
+
+    f.root_handle.begin_idle_checkpoint_for_test(1);
+    let ctrl = f.control();
+    let cancel = CancellationToken::new();
+    let mut root_rx = f.root_handle.subscribe().unwrap();
+
+    ctrl.spawn_agent(
+        "trusted_worker",
+        "say ready".into(),
+        None,
+        Some(ForkTurns::None),
+        None,
+        None,
+        None,
+        "sp-trust-sync",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_status(
+        ctrl.as_ref(),
+        "/root/trusted_worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    let worker_sid = snap_by_path(ctrl.as_ref(), "/root/trusted_worker")
+        .await
+        .session_id;
+
+    // Drain prior startup events so we specifically observe the parent-triggered refresh.
+    while root_rx.try_recv().is_ok() {}
+
+    perm.set_accept_edits(true);
+    let (configured, effective, trust) = f.root_handle.refresh_effective_permission_mode().await;
+    assert_eq!(configured, shell::PermissionMode::AcceptEdits);
+    assert_eq!(effective, shell::PermissionMode::AcceptEdits);
+    assert_eq!(trust, shell::WorkspaceTrust::Trusted);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_root = false;
+    let mut saw_child = false;
+    while !(saw_root && saw_child) {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remain.is_zero(), "timed out waiting for root & child EffectivePermissionModeChanged events (saw_root={saw_root}, saw_child={saw_child})");
+        match timeout(remain, root_rx.recv()).await.unwrap().unwrap() {
+            SessionEvent::EffectivePermissionModeChanged {
+                executor_session_id,
+                configured_mode,
+                effective_mode,
+                trust,
+                ..
+            } if executor_session_id == f.root_handle.session_id() => {
+                if configured_mode == shell::PermissionMode::AcceptEdits
+                    && effective_mode == shell::PermissionMode::AcceptEdits
+                    && trust == shell::WorkspaceTrust::Trusted
+                {
+                    saw_root = true;
+                }
+            }
+            SessionEvent::SubagentTranscript {
+                correlation, event, ..
+            } if correlation.session_id == worker_sid => {
+                if let SessionEvent::EffectivePermissionModeChanged {
+                    executor_session_id,
+                    configured_mode,
+                    effective_mode,
+                    trust,
+                    ..
+                } = event.as_ref()
+                {
+                    if executor_session_id == &worker_sid
+                        && *configured_mode == shell::PermissionMode::AcceptEdits
+                        && *effective_mode == shell::PermissionMode::AcceptEdits
+                        && *trust == shell::WorkspaceTrust::Trusted
+                    {
+                        saw_child = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let _ = f.root_handle.shutdown_subagents().await;
+    let _ = f.root_handle.shutdown().await;
+}

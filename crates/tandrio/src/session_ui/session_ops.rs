@@ -1196,14 +1196,14 @@ pub(crate) fn queue_permission_ask(
         rt.queued_asks.push_back(ask);
         return;
     }
-    rt.guidance_editing_prompt = None;
+    rt.set_guidance_editing_prompt(None);
     let cwd = rt.handle.cwd();
     show_queued_permission(view, Some(&ask), &cwd);
     rt.active_ask = Some(ask);
 }
 
 pub(crate) fn promote_permission_ask(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
-    rt.guidance_editing_prompt = None;
+    rt.set_guidance_editing_prompt(None);
     drop_closed_queued(rt);
     let cwd = rt.handle.cwd();
     while let Some(next) = rt.queued_asks.pop_front() {
@@ -1220,7 +1220,7 @@ pub(crate) fn promote_permission_ask(rt: &mut SessionRuntime, view: &mut dyn Ses
 pub(crate) fn settle_idle_permissions(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
     let dropped_active = take_closed_active(rt);
     if dropped_active {
-        rt.guidance_editing_prompt = None;
+        rt.set_guidance_editing_prompt(None);
     }
     drop_closed_queued(rt);
     if rt.active_ask.is_some() {
@@ -1234,7 +1234,7 @@ pub(crate) fn settle_idle_permissions(rt: &mut SessionRuntime, view: &mut dyn Se
         if next.reply.is_closed() {
             continue;
         }
-        rt.guidance_editing_prompt = None;
+        rt.set_guidance_editing_prompt(None);
         show_queued_permission(view, Some(&next), &cwd);
         rt.active_ask = Some(next);
         return;
