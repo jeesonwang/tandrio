@@ -8,8 +8,11 @@ use serde::Deserialize;
 use crate::cli::Cli;
 
 use super::env::{first_nonempty, nonempty};
-use super::schema::{parse_file, FileConfig};
-use super::{headers_from_map, ConfigDocument, ConfigError, EnvSnapshot, ProviderCatalog};
+use super::providers::provider_location_origin;
+use super::schema::{merge_origins, parse_file, FileConfig};
+use super::{
+    headers_from_map, ConfigDocument, ConfigError, ConfigValueOrigin, EnvSnapshot, ProviderCatalog,
+};
 
 pub(crate) const DEFAULT_MODEL: &str = "gpt-5";
 
@@ -664,6 +667,7 @@ fn resolve_startup_token(
 }
 
 pub(super) fn resolve_startup(
+    doc: &ConfigDocument,
     catalog: &ProviderCatalog,
     cli: &Cli,
     env: &EnvSnapshot,
@@ -672,17 +676,58 @@ pub(super) fn resolve_startup(
     implicit_model_id: &str,
 ) -> Result<ResolvedModel, ConfigError> {
     if let Some(token) = first_nonempty([cli.model.as_deref(), env.model.as_deref()]) {
-        return resolve_startup_token(catalog, &token, configured_ids);
+        let primary = if nonempty(cli.model.as_deref()).is_some() {
+            ConfigValueOrigin::Cli("--model")
+        } else {
+            ConfigValueOrigin::Env("TANDRIO_MODEL")
+        };
+        return resolve_startup_token(catalog, &token, configured_ids).map_err(|err| {
+            let origin = merge_origins([Some(primary), doc.file_origin(&["providers"])]);
+            err.with_optional_origin(origin)
+        });
     }
     let provider_key = nonempty(file.provider.as_deref());
     let model_key = nonempty(file.model.as_deref());
     match (provider_key, model_key) {
         (Some(provider), Some(model)) => {
-            select_model_in_provider(catalog, &provider, &model, provider == "default")
+            select_model_in_provider(catalog, &provider, &model, provider == "default").map_err(
+                |err| {
+                    let origin = if catalog.providers.iter().any(|p| p.route_name == provider) {
+                        let source_index = doc
+                            .catalog_projection()
+                            .ok()
+                            .and_then(|proj| proj.file.provider_source_index(&provider));
+                        let list_origin =
+                            provider_location_origin(doc, &provider, source_index, &["models"])
+                                .or_else(|| doc.file_origin(&["providers"]));
+                        merge_origins([doc.file_origin(&["model"]), list_origin])
+                    } else {
+                        merge_origins([
+                            doc.file_origin(&["provider"]),
+                            doc.file_origin(&["providers"]),
+                        ])
+                        .or_else(|| doc.file_origin(&["model"]))
+                    };
+                    err.with_optional_origin(origin)
+                },
+            )
         }
-        (Some(provider), None) => select_first_model(catalog, &provider),
-        (None, Some(model)) => resolve_startup_token(catalog, &model, configured_ids),
-        (None, None) => select_unspecified(catalog, implicit_model_id),
+        (Some(provider), None) => select_first_model(catalog, &provider).map_err(|err| {
+            err.with_optional_origin(merge_origins([
+                doc.file_origin(&["provider"]),
+                doc.file_origin(&["providers"]),
+            ]))
+        }),
+        (None, Some(model)) => {
+            resolve_startup_token(catalog, &model, configured_ids).map_err(|err| {
+                err.with_optional_origin(merge_origins([
+                    doc.file_origin(&["model"]),
+                    doc.file_origin(&["providers"]),
+                ]))
+            })
+        }
+        (None, None) => select_unspecified(catalog, implicit_model_id)
+            .map_err(|err| err.with_optional_origin(doc.file_origin(&["providers"]))),
     }
 }
 

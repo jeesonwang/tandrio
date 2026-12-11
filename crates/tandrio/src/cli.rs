@@ -57,6 +57,15 @@ pub struct Cli {
     pub acp_state_dir: Option<PathBuf>,
 }
 
+/// Reject `--config` outside `--acp-login`.
+pub fn config_flag_conflict(cli: &Cli) -> Option<&'static str> {
+    if cli.config.is_some() && !cli.acp_login {
+        Some("`--config` requires --acp-login")
+    } else {
+        None
+    }
+}
+
 /// `--acp` is a third entry. It cannot take a prompt, print mode, or resume.
 pub fn acp_conflict(cli: &Cli) -> Option<&'static str> {
     if cli.acp_state_dir.is_some() && !cli.acp {
@@ -205,4 +214,54 @@ pub fn launch_plan(cli: &Cli, latest: Option<PathBuf>) -> Result<LaunchPlan, Res
         print: cli.print,
         resume_path: resolve_resume_path(cli.resume.is_some(), latest)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_flag_conflict_rejects_entries_without_acp_login() {
+        for argv in [
+            vec!["tandrio", "--config", "c.toml"],
+            vec!["tandrio", "-p", "hi", "--config", "c.toml"],
+            vec!["tandrio", "--acp", "--config", "c.toml"],
+            vec![
+                "tandrio",
+                "--acp-state-dir",
+                "/tmp/state",
+                "--config",
+                "c.toml",
+            ],
+            vec![
+                "tandrio",
+                "--acp",
+                "--acp-state-dir",
+                "/tmp/state",
+                "--config",
+                "c.toml",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert_eq!(
+                config_flag_conflict(&cli),
+                Some("`--config` requires --acp-login"),
+                "{argv:?}"
+            );
+        }
+
+        let allowed = Cli::try_parse_from([
+            "tandrio",
+            "--acp-login",
+            "--provider",
+            "alpha",
+            "--config",
+            "c.toml",
+        ])
+        .unwrap();
+        assert_eq!(config_flag_conflict(&allowed), None);
+
+        let absent = Cli::try_parse_from(["tandrio", "-p", "hi"]).unwrap();
+        assert_eq!(config_flag_conflict(&absent), None);
+    }
 }

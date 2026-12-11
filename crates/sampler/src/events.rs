@@ -1,5 +1,9 @@
+use std::time::Duration;
+
 use protocol::{ApiBackend, ConversationResponse, ProviderStateError, ToolCall};
 use thiserror::Error;
+
+use crate::retry::RetryReasonKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SamplingEvent {
@@ -29,7 +33,13 @@ pub enum SamplingEvent {
     Retrying {
         request_id: String,
         attempt: u32,
-        reason: String,
+        max_retries: u32,
+        delay: Duration,
+        reason: RetryReasonKind,
+    },
+    RetryAttemptStarted {
+        request_id: String,
+        attempt: u32,
     },
     Completed {
         request_id: String,

@@ -3344,3 +3344,85 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     assert!(v.active_spawned_foreground_bashes.is_empty());
     assert!(!v.can_ctrl_b_background());
 }
+
+#[test]
+fn reset_for_session_clears_active_retry_countdown_and_request_tracking() {
+    let mut v = TuiView::headless_for_test(90, 25);
+    v.begin_turn();
+    v.apply_event(&SessionEvent::Retrying {
+        request_id: "req-1".into(),
+        attempt: 2,
+        max_retries: 3,
+        delay: Duration::from_secs(4),
+        reason: sampler::RetryReasonKind::RateLimited,
+    });
+    v.apply_event(&SessionEvent::Retrying {
+        request_id: "req-2".into(),
+        attempt: 2,
+        max_retries: 3,
+        delay: Duration::from_secs(4),
+        reason: sampler::RetryReasonKind::RateLimited,
+    });
+    let active_line: String = v
+        .turn_status
+        .line(Instant::now(), 80, None)
+        .expect("active retry status line")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(
+        active_line.contains("Rate limited · retry 2/3 in "),
+        "expected active retry countdown before session switch: {active_line:?}"
+    );
+
+    v.reset_for_session();
+    assert!(
+        v.turn_status.line(Instant::now(), 80, None).is_none(),
+        "reset_for_session must clear active TurnStatus retry countdown"
+    );
+
+    // Previously retired request_id ("req-1") must no longer be ignored after session switch.
+    v.apply_event(&SessionEvent::Retrying {
+        request_id: "req-1".into(),
+        attempt: 1,
+        max_retries: 2,
+        delay: Duration::from_secs(3),
+        reason: sampler::RetryReasonKind::ServerError,
+    });
+    let after_req1: String = v
+        .turn_status
+        .line(Instant::now(), 80, None)
+        .expect("req-1 should be accepted after reset_for_session")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(
+        after_req1.contains("Server error · retry 1/2 in "),
+        "retired_retry_requests must be cleared on reset_for_session: {after_req1:?}"
+    );
+
+    // Previously active request_id ("req-2") at a lower attempt must also be accepted after reset_for_session.
+    v.reset_for_session();
+    assert!(v.turn_status.line(Instant::now(), 80, None).is_none());
+    v.apply_event(&SessionEvent::Retrying {
+        request_id: "req-2".into(),
+        attempt: 1,
+        max_retries: 2,
+        delay: Duration::from_secs(2),
+        reason: sampler::RetryReasonKind::NetworkError,
+    });
+    let after_req2: String = v
+        .turn_status
+        .line(Instant::now(), 80, None)
+        .expect("req-2 attempt 1 should be accepted after reset_for_session")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(
+        after_req2.contains("Network error · retry 1/2 in "),
+        "latest_retry_request must be cleared on reset_for_session: {after_req2:?}"
+    );
+}

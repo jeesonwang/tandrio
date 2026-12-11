@@ -392,6 +392,14 @@ pub enum SessionEvent {
         name: Option<String>,
     },
     Retrying {
+        request_id: String,
+        attempt: u32,
+        max_retries: u32,
+        delay: Duration,
+        reason: sampler::RetryReasonKind,
+    },
+    RetryAttemptStarted {
+        request_id: String,
         attempt: u32,
     },
     ToolCallPrepared {
@@ -4047,6 +4055,7 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::Error { .. }
         | SessionEvent::StreamStarted
         | SessionEvent::Retrying { .. }
+        | SessionEvent::RetryAttemptStarted { .. }
         | SessionEvent::OperationStarted { .. }
         | SessionEvent::OperationFinished { .. }
         | SessionEvent::PromptQueued { .. }
@@ -4369,6 +4378,7 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::HistoryPosition { .. }
         | SessionEvent::StreamStarted
         | SessionEvent::Retrying { .. }
+        | SessionEvent::RetryAttemptStarted { .. }
         | SessionEvent::Usage { .. }
         | SessionEvent::ModelWindows { .. }
         | SessionEvent::OperationStarted { .. }
@@ -4567,6 +4577,7 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
         }
         SessionEvent::StreamStarted
         | SessionEvent::Retrying { .. }
+        | SessionEvent::RetryAttemptStarted { .. }
         | SessionEvent::ToolPhaseChanged { .. }
         | SessionEvent::Usage { .. }
         | SessionEvent::ConfigCommitted { .. }

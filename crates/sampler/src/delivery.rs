@@ -156,8 +156,9 @@ fn sampling_bytes(event: &SamplingEvent) -> usize {
             .map(protocol::provider_state_size_bytes)
             .sum(),
         SamplingEvent::Error { error, .. } => error.to_string().len(),
-        SamplingEvent::Retrying { reason, .. } => reason.len(),
-        SamplingEvent::StreamStarted { .. } => 0,
+        SamplingEvent::Retrying { .. }
+        | SamplingEvent::RetryAttemptStarted { .. }
+        | SamplingEvent::StreamStarted { .. } => 0,
     }
 }
 
@@ -169,6 +170,7 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
         | SamplingEvent::ToolCallDelta { request_id, .. }
         | SamplingEvent::ToolCallReady { request_id, .. }
         | SamplingEvent::Retrying { request_id, .. }
+        | SamplingEvent::RetryAttemptStarted { request_id, .. }
         | SamplingEvent::Completed { request_id, .. }
         | SamplingEvent::Error { request_id, .. } => request_id,
     }

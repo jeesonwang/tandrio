@@ -64,6 +64,14 @@ fn supports_model_breakpoints(model: &str) -> bool {
             && minor.parse::<u64>().is_ok_and(|n| n >= 6))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptCacheFailureKind {
+    InvalidEndpoint,
+    BadSessionHeader,
+    UnsupportedMode,
+    UnsupportedTtl,
+}
+
 pub(crate) fn resolve_prompt_cache(
     global: bool,
     local: &PromptCacheOverrides,
@@ -72,8 +80,24 @@ pub(crate) fn resolve_prompt_cache(
     model: &str,
     warnings: &mut Vec<String>,
 ) -> Result<PromptCachePolicy, ConfigError> {
-    let url = Url::parse(base_url)
-        .map_err(|_| ConfigError::StartupFailed("invalid prompt cache endpoint".into()))?;
+    resolve_prompt_cache_detailed(global, local, api, base_url, model, warnings)
+        .map_err(|(_, err)| err)
+}
+
+pub(crate) fn resolve_prompt_cache_detailed(
+    global: bool,
+    local: &PromptCacheOverrides,
+    api: ApiBackend,
+    base_url: &str,
+    model: &str,
+    warnings: &mut Vec<String>,
+) -> Result<PromptCachePolicy, (PromptCacheFailureKind, ConfigError)> {
+    let url = Url::parse(base_url).map_err(|_| {
+        (
+            PromptCacheFailureKind::InvalidEndpoint,
+            ConfigError::StartupFailed("invalid prompt cache endpoint".into()),
+        )
+    })?;
     let host = url
         .host_str()
         .unwrap_or("")
@@ -95,8 +119,12 @@ pub(crate) fn resolve_prompt_cache(
     let session_header = match &local.prompt_cache_session_header {
         Some(header) if header.is_empty() => None,
         Some(header) => {
-            sampler::validate_header(header, "probe")
-                .map_err(|_| ConfigError::BadHeader("prompt_cache_session_header".into()))?;
+            sampler::validate_header(header, "probe").map_err(|_| {
+                (
+                    PromptCacheFailureKind::BadSessionHeader,
+                    ConfigError::BadHeader("prompt_cache_session_header".into()),
+                )
+            })?;
             Some(header.clone())
         }
         None => xai.then(|| "x-grok-conv-id".to_string()),
@@ -128,12 +156,15 @@ pub(crate) fn resolve_prompt_cache(
         local.prompt_cache_breakpoint,
     )
     .map_err(|_| {
-        let field = if supported {
-            "prompt_cache_ttl"
+        let (kind, field) = if supported {
+            (PromptCacheFailureKind::UnsupportedTtl, "prompt_cache_ttl")
         } else {
-            "prompt_cache_mode"
+            (PromptCacheFailureKind::UnsupportedMode, "prompt_cache_mode")
         };
-        ConfigError::StartupFailed(format!("unsupported {field} for this endpoint"))
+        (
+            kind,
+            ConfigError::StartupFailed(format!("unsupported {field} for this endpoint")),
+        )
     })?;
     Ok(PromptCachePolicy {
         enabled: global && local.prompt_cache.unwrap_or(true),
@@ -166,6 +197,15 @@ pub(crate) fn route_cache_diagnostic(
 pub(crate) fn resolve_catalog_cache(
     catalog: &mut ProviderCatalog,
 ) -> BTreeMap<(String, String), ConfigError> {
+    resolve_catalog_cache_detailed(catalog)
+        .into_iter()
+        .map(|(k, (_, err))| (k, err))
+        .collect()
+}
+
+pub(crate) fn resolve_catalog_cache_detailed(
+    catalog: &mut ProviderCatalog,
+) -> BTreeMap<(String, String), (PromptCacheFailureKind, ConfigError)> {
     let mut rejected = BTreeMap::new();
     catalog.providers.retain_mut(|provider| {
         let redactor = std::cell::OnceCell::new();
@@ -175,7 +215,7 @@ pub(crate) fn resolve_catalog_cache(
                 &model.prompt_cache_overrides,
             );
             let mut diagnostics = Vec::new();
-            let result = resolve_prompt_cache(
+            let result = resolve_prompt_cache_detailed(
                 catalog.prompt_cache_enabled,
                 &model.prompt_cache_overrides,
                 provider.api,
@@ -188,9 +228,9 @@ pub(crate) fn resolve_catalog_cache(
                     model.prompt_cache = policy;
                     true
                 }
-                Err(err) => {
+                Err((kind, err)) => {
                     diagnostics.push(err.to_string());
-                    rejected.insert((provider.route_name.clone(), model.id.clone()), err);
+                    rejected.insert((provider.route_name.clone(), model.id.clone()), (kind, err));
                     false
                 }
             };

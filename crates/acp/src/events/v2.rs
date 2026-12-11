@@ -556,7 +556,7 @@ impl V2Events {
             SessionEvent::Error { message } => {
                 updates.extend(notice(v2::NoticeSeverity::Error, "Error", Some(message)));
             }
-            SessionEvent::Retrying { attempt } => updates.extend(notice(
+            SessionEvent::Retrying { attempt, .. } => updates.extend(notice(
                 v2::NoticeSeverity::Info,
                 "Retrying",
                 Some(&format!("attempt {attempt}")),
@@ -684,6 +684,7 @@ impl V2Events {
                 self.assistant = None;
             }
             SessionEvent::ToolCallWriting { .. }
+            | SessionEvent::RetryAttemptStarted { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
             | SessionEvent::PromptSteered { .. }

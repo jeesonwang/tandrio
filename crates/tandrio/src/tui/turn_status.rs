@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ratatui::style::{Color, Modifier, Style};
@@ -24,7 +24,12 @@ pub(crate) enum ActivityKind {
         name: Option<String>,
     },
     Retrying {
+        request_id: String,
         attempt: u32,
+        max_retries: u32,
+        delay: Duration,
+        wait_started_at: Instant,
+        reason: sampler::RetryReasonKind,
     },
 }
 
@@ -58,6 +63,8 @@ struct VisibleLine {
 pub(crate) struct TurnStatus {
     turn_started_at: Option<Instant>,
     activity: Option<ActivityState>,
+    latest_retry_request: Option<(String, u32)>,
+    retired_retry_requests: HashSet<String>,
     running_tools: Vec<RunningToolState>,
     shell_operation: Option<OperationState<SessionOperation>>,
     ui_operation: Option<OperationState<UiOperation>>,
@@ -73,6 +80,8 @@ impl Default for TurnStatus {
         Self {
             turn_started_at: None,
             activity: None,
+            latest_retry_request: None,
+            retired_retry_requests: HashSet::new(),
             running_tools: Vec::new(),
             shell_operation: None,
             ui_operation: None,
@@ -142,8 +151,62 @@ impl TurnStatus {
                     now,
                 );
             }
-            SessionEvent::Retrying { attempt } => {
-                self.set_activity(ActivityKind::Retrying { attempt: *attempt }, now);
+            SessionEvent::Retrying {
+                request_id,
+                attempt,
+                max_retries,
+                delay,
+                reason,
+            } => {
+                if self.retired_retry_requests.contains(request_id) {
+                    return;
+                }
+                match &self.latest_retry_request {
+                    Some((active_id, active_attempt)) if active_id == request_id => {
+                        if *attempt <= *active_attempt {
+                            return;
+                        }
+                    }
+                    Some((_, _)) => {
+                        if let Some((old_id, _)) = self.latest_retry_request.take() {
+                            self.retired_retry_requests.insert(old_id);
+                        }
+                    }
+                    None => {}
+                }
+                self.latest_retry_request = Some((request_id.clone(), *attempt));
+                self.set_activity(
+                    ActivityKind::Retrying {
+                        request_id: request_id.clone(),
+                        attempt: *attempt,
+                        max_retries: *max_retries,
+                        delay: *delay,
+                        wait_started_at: now,
+                        reason: *reason,
+                    },
+                    now,
+                );
+            }
+            SessionEvent::RetryAttemptStarted {
+                request_id,
+                attempt,
+            } => {
+                let matches_latest = self.latest_retry_request.as_ref().is_some_and(
+                    |(active_id, active_attempt)| {
+                        active_id == request_id && *active_attempt == *attempt
+                    },
+                );
+                let waiting_on_retry = matches!(
+                    self.activity.as_ref().map(|a| &a.kind),
+                    Some(ActivityKind::Retrying {
+                        request_id: cur_id,
+                        attempt: cur_attempt,
+                        ..
+                    }) if cur_id == request_id && *cur_attempt == *attempt
+                );
+                if matches_latest && waiting_on_retry {
+                    self.set_activity(ActivityKind::WaitingForResponse, now);
+                }
             }
             SessionEvent::ToolCallPrepared {
                 call_id,
@@ -248,6 +311,18 @@ impl TurnStatus {
 
     pub(crate) fn set_cancelling(&mut self, now: Instant) {
         self.cancelling_started_at = Some(now);
+        if let Some((old_id, _)) = self.latest_retry_request.take() {
+            self.retired_retry_requests.insert(old_id);
+        }
+        if matches!(
+            self.activity.as_ref().map(|a| &a.kind),
+            Some(ActivityKind::Retrying { .. })
+        ) {
+            self.activity = Some(ActivityState {
+                kind: ActivityKind::WaitingForResponse,
+                started_at: now,
+            });
+        }
         self.animation_tick = 0;
         self.last_animation_frame = now;
     }
@@ -274,6 +349,8 @@ impl TurnStatus {
     pub(crate) fn clear(&mut self) {
         self.turn_started_at = None;
         self.activity = None;
+        self.latest_retry_request = None;
+        self.retired_retry_requests.clear();
         self.running_tools.clear();
         self.writing_tool_names.clear();
         self.shell_operation = None;
@@ -337,7 +414,7 @@ impl TurnStatus {
         used_tokens: Option<u64>,
         theme: ThemePreference,
     ) -> Option<Line<'static>> {
-        let visible = self.visible_line()?;
+        let visible = self.visible_line(now)?;
         let elapsed_at = if visible.operation {
             visible.started_at
         } else {
@@ -391,7 +468,7 @@ impl TurnStatus {
         Some(Line::from(spans))
     }
 
-    fn visible_line(&self) -> Option<VisibleLine> {
+    fn visible_line(&self, now: Instant) -> Option<VisibleLine> {
         let spinner =
             STATUS_SPINNER_FRAMES[self.animation_tick as usize % STATUS_SPINNER_FRAMES.len()];
         if let Some(started_at) = self.permission_started_at {
@@ -452,7 +529,7 @@ impl TurnStatus {
             });
         }
         let activity = self.activity.as_ref()?;
-        let (color, label) = activity_style_and_label(&activity.kind);
+        let (color, label) = activity_style_and_label(&activity.kind, now);
         Some(VisibleLine {
             spinner,
             color: rgb(color),
@@ -502,7 +579,7 @@ impl TurnStatus {
     }
 }
 
-fn activity_style_and_label(kind: &ActivityKind) -> ((u8, u8, u8), String) {
+fn activity_style_and_label(kind: &ActivityKind, now: Instant) -> ((u8, u8, u8), String) {
     match kind {
         ActivityKind::WaitingForResponse => (DIM, "Waiting for response…".to_string()),
         ActivityKind::Thinking => (ACCENT_PRIMARY, "Thinking…".to_string()),
@@ -510,7 +587,20 @@ fn activity_style_and_label(kind: &ActivityKind) -> ((u8, u8, u8), String) {
         ActivityKind::WritingToolCall { name, .. } => {
             (WRITING, writing_tool_label(name.as_deref()))
         }
-        ActivityKind::Retrying { attempt } => (RETRYING, format!("Retrying (attempt {attempt})…")),
+        ActivityKind::Retrying {
+            attempt,
+            max_retries,
+            delay,
+            wait_started_at,
+            reason,
+            ..
+        } => {
+            let remaining = delay.saturating_sub(now.saturating_duration_since(*wait_started_at));
+            (
+                RETRYING,
+                reason.format_retry_line(*attempt, *max_retries, remaining),
+            )
+        }
     }
 }
 
@@ -1304,5 +1394,203 @@ mod tests {
     #[test]
     fn todo_write_arguments_say_updating_todos() {
         assert_eq!(writing_tool_label(Some("todo_write")), "Updating todos…");
+    }
+
+    #[test]
+    fn retry_countdown_ticks_exits_before_response_and_drops_stale_events() {
+        let t0 = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(t0);
+
+        // 1. Apply Retrying at t0 -> countdown renders 4s -> 3s -> 0s as clock advances.
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 2,
+                max_retries: 3,
+                delay: Duration::from_secs(4),
+                reason: sampler::RetryReasonKind::RateLimited,
+            },
+            t0,
+        );
+        let at_0 = line_text(&status, t0, 80, None);
+        assert!(
+            at_0.contains("Rate limited · retry 2/3 in 4s"),
+            "at +0s expected 4s countdown: {at_0:?}"
+        );
+        let at_1500ms = line_text(&status, t0 + Duration::from_millis(1500), 80, None);
+        assert!(
+            at_1500ms.contains("Rate limited · retry 2/3 in 3s"),
+            "at +1.5s expected ceil(2.5s)=3s countdown: {at_1500ms:?}"
+        );
+        let at_4s = line_text(&status, t0 + Duration::from_secs(4), 80, None);
+        assert!(
+            at_4s.contains("Rate limited · retry 2/3 in 0s"),
+            "at +4s expected 0s countdown: {at_4s:?}"
+        );
+
+        // 2. Matching RetryAttemptStarted exits countdown immediately to Waiting for response…
+        status.apply_event(
+            &SessionEvent::RetryAttemptStarted {
+                request_id: "req-1".into(),
+                attempt: 2,
+            },
+            t0 + Duration::from_secs(4),
+        );
+        let after_start = line_text(&status, t0 + Duration::from_secs(4), 80, None);
+        assert!(
+            after_start.contains("Waiting for response…"),
+            "RetryAttemptStarted must switch to Waiting for response…: {after_start:?}"
+        );
+        assert!(
+            !after_start.contains("in 0s"),
+            "RetryAttemptStarted must exit retry label: {after_start:?}"
+        );
+
+        // 3. Stale RetryAttemptStarted or Retrying with lower attempt is ignored.
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 1,
+                max_retries: 3,
+                delay: Duration::from_secs(9),
+                reason: sampler::RetryReasonKind::ServerError,
+            },
+            t0 + Duration::from_secs(4),
+        );
+        let after_stale_lower = line_text(&status, t0 + Duration::from_secs(4), 80, None);
+        assert!(
+            after_stale_lower.contains("Waiting for response…"),
+            "lower attempt Retrying must be ignored: {after_stale_lower:?}"
+        );
+
+        // New higher attempt on req-1 works; stale RetryAttemptStarted for attempt 1 is ignored.
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 3,
+                max_retries: 3,
+                delay: Duration::from_secs(2),
+                reason: sampler::RetryReasonKind::ServerError,
+            },
+            t0 + Duration::from_secs(5),
+        );
+        status.apply_event(
+            &SessionEvent::RetryAttemptStarted {
+                request_id: "req-1".into(),
+                attempt: 1,
+            },
+            t0 + Duration::from_secs(5),
+        );
+        let still_attempt_3 = line_text(&status, t0 + Duration::from_secs(5), 80, None);
+        assert!(
+            still_attempt_3.contains("Server error · retry 3/3 in 2s"),
+            "stale RetryAttemptStarted must be ignored: {still_attempt_3:?}"
+        );
+
+        // 4. New request_id replaces old retry state, and stale old request_id events are dropped.
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-2".into(),
+                attempt: 1,
+                max_retries: 2,
+                delay: Duration::from_secs(5),
+                reason: sampler::RetryReasonKind::NetworkError,
+            },
+            t0 + Duration::from_secs(6),
+        );
+        let req2 = line_text(&status, t0 + Duration::from_secs(6), 80, None);
+        assert!(
+            req2.contains("Network error · retry 1/2 in 5s"),
+            "new request_id must replace old retry state: {req2:?}"
+        );
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-1".into(),
+                attempt: 4,
+                max_retries: 4,
+                delay: Duration::from_secs(8),
+                reason: sampler::RetryReasonKind::RateLimited,
+            },
+            t0 + Duration::from_secs(6),
+        );
+        status.apply_event(
+            &SessionEvent::RetryAttemptStarted {
+                request_id: "req-1".into(),
+                attempt: 3,
+            },
+            t0 + Duration::from_secs(6),
+        );
+        let still_req2 = line_text(&status, t0 + Duration::from_secs(6), 80, None);
+        assert!(
+            still_req2.contains("Network error · retry 1/2 in 5s"),
+            "events with superseded request_id must be ignored: {still_req2:?}"
+        );
+
+        // StreamStarted clears active retry wait back to Waiting for response…
+        status.apply_event(&SessionEvent::StreamStarted, t0 + Duration::from_secs(7));
+        assert!(line_text(&status, t0 + Duration::from_secs(7), 80, None)
+            .contains("Waiting for response…"));
+
+        // TurnEnded / Error / cancel / clear() reset retry state.
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-3".into(),
+                attempt: 1,
+                max_retries: 2,
+                delay: Duration::from_secs(3),
+                reason: sampler::RetryReasonKind::StreamInterrupted,
+            },
+            t0 + Duration::from_secs(8),
+        );
+        status.apply_event(
+            &SessionEvent::TurnEnded {
+                prompt_id: "p1".into(),
+                outcome: TurnOutcome::Empty,
+            },
+            t0 + Duration::from_secs(8),
+        );
+        assert!(status.line(t0 + Duration::from_secs(8), 80, None).is_none());
+
+        status.begin_turn(t0 + Duration::from_secs(9));
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-4".into(),
+                attempt: 1,
+                max_retries: 2,
+                delay: Duration::from_secs(3),
+                reason: sampler::RetryReasonKind::TransientError,
+            },
+            t0 + Duration::from_secs(9),
+        );
+        status.apply_event(
+            &SessionEvent::Error {
+                message: "boom".into(),
+            },
+            t0 + Duration::from_secs(9),
+        );
+        assert!(status.line(t0 + Duration::from_secs(9), 80, None).is_none());
+
+        status.begin_turn(t0 + Duration::from_secs(10));
+        status.apply_event(
+            &SessionEvent::Retrying {
+                request_id: "req-5".into(),
+                attempt: 1,
+                max_retries: 2,
+                delay: Duration::from_secs(3),
+                reason: sampler::RetryReasonKind::RateLimited,
+            },
+            t0 + Duration::from_secs(10),
+        );
+        status.set_cancelling(t0 + Duration::from_secs(10));
+        assert!(line_text(&status, t0 + Duration::from_secs(10), 80, None).contains("Cancelling…"));
+        status.clear_cancelling();
+        assert!(line_text(&status, t0 + Duration::from_secs(10), 80, None)
+            .contains("Waiting for response…"));
+
+        status.clear();
+        assert!(status
+            .line(t0 + Duration::from_secs(10), 80, None)
+            .is_none());
     }
 }

@@ -10,7 +10,7 @@ use shell::{
 };
 use tools::WaitBounds;
 
-use super::{ConfigError, ProviderCatalog};
+use super::{ConfigDocument, ConfigError, ConfigValueOrigin, ProviderCatalog};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,14 +53,17 @@ struct SubagentRoleFileConfig {
 }
 
 pub(super) fn parse_subagents_config(
+    doc: &ConfigDocument,
     raw: Option<toml::Value>,
     role_source: Option<&dyn toml_edit::TableLike>,
-    source_text: &str,
 ) -> Result<(usize, WaitBounds, RoleCatalog), ConfigError> {
+    let source_text = doc.source().raw();
     let raw = match raw {
         None => SubagentsFileConfig::default(),
-        Some(value) => SubagentsFileConfig::deserialize(value)
-            .map_err(|err| ConfigError::BadSubagentConfig(err.to_string()))?,
+        Some(value) => SubagentsFileConfig::deserialize(value).map_err(|err| {
+            ConfigError::BadSubagentConfig(err.to_string())
+                .with_optional_origin(locate_subagents_deserialize_origin(doc))
+        })?,
     };
     let max_resident_subagents = raw.max_resident.unwrap_or(DEFAULT_MAX_RESIDENT_SUBAGENTS);
     let defaults = WaitBounds::default();
@@ -69,9 +72,10 @@ pub(super) fn parse_subagents_config(
         default_ms: raw.wait_default_ms.unwrap_or(defaults.default_ms),
         max_ms: raw.wait_max_ms.unwrap_or(defaults.max_ms),
     };
-    wait_bounds
-        .validate()
-        .map_err(ConfigError::BadSubagentConfig)?;
+    wait_bounds.validate().map_err(|msg| {
+        ConfigError::BadSubagentConfig(msg)
+            .with_optional_origin(locate_wait_bounds_origin(doc, &wait_bounds))
+    })?;
 
     let mut role_catalog = RoleCatalog::builtin();
     for (key, role_cfg) in raw.roles {
@@ -79,7 +83,8 @@ pub(super) fn parse_subagents_config(
             if explicit_name != key {
                 return Err(ConfigError::BadSubagentConfig(format!(
                     "role '{key}' has mismatched name '{explicit_name}'"
-                )));
+                ))
+                .with_optional_origin(role_field_origin(doc, &key, &["name"])));
             }
         }
         let allowed_tools = match role_cfg.allowed_tools {
@@ -89,6 +94,11 @@ pub(super) fn parse_subagents_config(
                     normalized.push(agent::normalize_role_tool_name(&tool).map_err(|_| {
                         ConfigError::BadSubagentConfig(format!(
                             "role '{key}' contains an empty tool name in allowed_tools"
+                        ))
+                        .with_optional_origin(role_field_origin(
+                            doc,
+                            &key,
+                            &["allowed_tools", "tools"],
                         ))
                     })?);
                 }
@@ -104,6 +114,11 @@ pub(super) fn parse_subagents_config(
                         ConfigError::BadSubagentConfig(format!(
                             "role '{key}' contains an empty tool name in disallowed_tools"
                         ))
+                        .with_optional_origin(role_field_origin(
+                            doc,
+                            &key,
+                            &["disallowed_tools"],
+                        ))
                     })?);
                 }
                 normalized
@@ -116,6 +131,16 @@ pub(super) fn parse_subagents_config(
                 let parsed = ThinkingLevel::parse(trimmed).ok_or_else(|| {
                     ConfigError::BadSubagentConfig(format!(
                         "role '{key}' has invalid default_reasoning_effort '{raw_level}'"
+                    ))
+                    .with_optional_origin(role_field_origin(
+                        doc,
+                        &key,
+                        &[
+                            "default_reasoning_effort",
+                            "reasoning_effort",
+                            "thinking-level",
+                            "thinking_level",
+                        ],
                     ))
                 })?;
                 Some(parsed)
@@ -131,7 +156,8 @@ pub(super) fn parse_subagents_config(
                     _ => {
                         return Err(ConfigError::BadSubagentConfig(format!(
                             "role '{key}' has invalid prompt_mode '{raw_mode}'"
-                        )));
+                        ))
+                        .with_optional_origin(role_field_origin(doc, &key, &["prompt_mode"])));
                     }
                 }
             }
@@ -144,8 +170,10 @@ pub(super) fn parse_subagents_config(
                     .is_none_or(|tools| tools.iter().any(|tool| tool == "bash"))
         });
         let default_model = match role_cfg.default_model.as_deref() {
-            Some(raw) => agent::validate_role_model(raw)
-                .map_err(|err| ConfigError::BadSubagentConfig(format!("role '{key}': {err}")))?,
+            Some(raw) => agent::validate_role_model(raw).map_err(|err| {
+                ConfigError::BadSubagentConfig(format!("role '{key}': {err}"))
+                    .with_optional_origin(role_field_origin(doc, &key, &["default_model", "model"]))
+            })?,
             None => None,
         };
         let fork_turns = match role_cfg.fork_turns {
@@ -157,7 +185,8 @@ pub(super) fn parse_subagents_config(
                     _ => {
                         return Err(ConfigError::BadSubagentConfig(format!(
                             "role '{key}' has invalid fork_turns '{raw_ft}'"
-                        )));
+                        ))
+                        .with_optional_origin(role_field_origin(doc, &key, &["fork_turns"])));
                     }
                 }
             }
@@ -172,9 +201,11 @@ pub(super) fn parse_subagents_config(
                     .and_then(|table| table.get("output"));
                 parse_toml_output_schema(schema, source, source_text).map_err(|err| {
                     ConfigError::BadSubagentConfig(format!("role '{key}' output: {err}"))
+                        .with_optional_origin(role_field_origin(doc, &key, &["output"]))
                 })
             })
             .transpose()?;
+        let role_name = key.clone();
         let role = AgentRole {
             name: key,
             description: agent::sanitize_role_description(&role_cfg.description),
@@ -190,11 +221,126 @@ pub(super) fn parse_subagents_config(
             fork_turns,
             output,
         };
-        role_catalog
-            .upsert_custom(role)
-            .map_err(ConfigError::BadSubagentConfig)?;
+        role_catalog.upsert_custom(role).map_err(|msg| {
+            ConfigError::BadSubagentConfig(msg).with_optional_origin(doc.first_file_origin(&[
+                &["subagents", "roles", &role_name],
+                &["subagents", "roles"],
+                &["subagents"],
+            ]))
+        })?;
     }
     Ok((max_resident_subagents, wait_bounds, role_catalog))
+}
+
+fn role_field_origin(
+    doc: &ConfigDocument,
+    role_key: &str,
+    fields: &[&str],
+) -> Option<ConfigValueOrigin> {
+    for field in fields {
+        if let Some(origin) = doc.file_origin(&["subagents", "roles", role_key, field]) {
+            return Some(origin);
+        }
+    }
+    doc.first_file_origin(&[
+        &["subagents", "roles", role_key],
+        &["subagents", "roles"],
+        &["subagents"],
+    ])
+}
+
+fn locate_wait_bounds_origin(
+    doc: &ConfigDocument,
+    bounds: &WaitBounds,
+) -> Option<ConfigValueOrigin> {
+    if bounds.min_ms == 0 {
+        return doc.first_file_origin(&[&["subagents", "wait_min_ms"], &["subagents"]]);
+    }
+    if bounds.min_ms > bounds.default_ms {
+        return doc.first_file_origin(&[
+            &["subagents", "wait_default_ms"],
+            &["subagents", "wait_min_ms"],
+            &["subagents"],
+        ]);
+    }
+    if bounds.default_ms > bounds.max_ms {
+        return doc.first_file_origin(&[
+            &["subagents", "wait_max_ms"],
+            &["subagents", "wait_default_ms"],
+            &["subagents"],
+        ]);
+    }
+    doc.first_file_origin(&[
+        &["subagents", "wait_max_ms"],
+        &["subagents", "wait_default_ms"],
+        &["subagents", "wait_min_ms"],
+        &["subagents"],
+    ])
+}
+
+fn locate_subagents_deserialize_origin(doc: &ConfigDocument) -> Option<ConfigValueOrigin> {
+    const SUBAGENT_KEYS: &[&str] = &[
+        "max_resident",
+        "wait_min_ms",
+        "wait_default_ms",
+        "wait_max_ms",
+        "roles",
+    ];
+    const ROLE_KEYS: &[&str] = &[
+        "name",
+        "description",
+        "instructions",
+        "allowed_tools",
+        "tools",
+        "disallowed_tools",
+        "default_model",
+        "model",
+        "default_reasoning_effort",
+        "reasoning_effort",
+        "thinking-level",
+        "thinking_level",
+        "can_delegate",
+        "can_background_bash",
+        "max_turns",
+        "prompt_mode",
+        "fork_turns",
+        "output",
+    ];
+    let Some(subagents) = doc
+        .source()
+        .get("subagents")
+        .and_then(toml_edit::Item::as_table_like)
+    else {
+        return doc.file_origin(&["subagents"]);
+    };
+    if let Some((unknown, _)) = subagents
+        .iter()
+        .find(|(key, _)| !SUBAGENT_KEYS.contains(key))
+    {
+        if let Some(origin) = doc.file_origin(&["subagents", unknown]) {
+            return Some(origin);
+        }
+    }
+    if let Some(roles) = subagents
+        .get("roles")
+        .and_then(toml_edit::Item::as_table_like)
+    {
+        for (role_key, role_item) in roles.iter() {
+            let Some(role_table) = role_item.as_table_like() else {
+                if let Some(origin) = doc.file_origin(&["subagents", "roles", role_key]) {
+                    return Some(origin);
+                }
+                continue;
+            };
+            if let Some((unknown, _)) = role_table.iter().find(|(key, _)| !ROLE_KEYS.contains(key))
+            {
+                if let Some(origin) = doc.file_origin(&["subagents", "roles", role_key, unknown]) {
+                    return Some(origin);
+                }
+            }
+        }
+    }
+    doc.file_origin(&["subagents"])
 }
 
 fn parse_toml_output_schema(

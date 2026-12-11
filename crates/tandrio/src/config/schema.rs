@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
 use std::path::PathBuf;
 
 use agent::RoleCatalog;
@@ -62,6 +64,8 @@ pub struct AppConfig {
     pub tools: tools::ToolsConfig,
     pub small_model: Option<shell::RouteSnapshot>,
     pub(crate) subagent_origins: SubagentOrigins,
+    pub(crate) permission_rules_origin: Option<ConfigValueOrigin>,
+    pub(crate) writable_roots_origin: Option<ConfigValueOrigin>,
 }
 
 impl PartialEq for AppConfig {
@@ -113,6 +117,8 @@ impl PartialEq for AppConfig {
             && self.tools == other.tools
             && route_snapshots_eq(self.small_model.as_ref(), other.small_model.as_ref())
             && self.subagent_origins == other.subagent_origins
+            && self.permission_rules_origin == other.permission_rules_origin
+            && self.writable_roots_origin == other.writable_roots_origin
     }
 }
 
@@ -242,19 +248,141 @@ pub struct ConfigDiagnostic {
     pub error: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLocation {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+}
+
+impl fmt::Display for ConfigLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.path.display(), self.line, self.column)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigValueOrigin {
+    File(ConfigLocation),
+    Env(&'static str),
+    Cli(&'static str),
+    Merged(Vec<ConfigValueOrigin>),
+}
+
+impl fmt::Display for ConfigValueOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(loc) => write!(f, "{loc}"),
+            Self::Env(name) => write!(f, "env:{name}"),
+            Self::Cli(flag) => write!(f, "cli:{flag}"),
+            Self::Merged(origins) => {
+                for (idx, origin) in origins.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{origin}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupConfigDiagnostic {
+    pub io_kind: io::ErrorKind,
+    pub origin: Option<ConfigValueOrigin>,
+    pub message: String,
+}
+
+fn format_origin_part(origin: &ConfigValueOrigin) -> String {
+    match origin {
+        ConfigValueOrigin::File(loc) => loc.to_string(),
+        ConfigValueOrigin::Env(name) => format!("env {name}"),
+        ConfigValueOrigin::Cli(flag) => format!("cli {flag}"),
+        ConfigValueOrigin::Merged(origins) => origins
+            .iter()
+            .map(format_origin_part)
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+pub(crate) fn merge_origins(
+    origins: impl IntoIterator<Item = Option<ConfigValueOrigin>>,
+) -> Option<ConfigValueOrigin> {
+    let mut flat = Vec::new();
+    fn push_unique(target: &mut Vec<ConfigValueOrigin>, origin: ConfigValueOrigin) {
+        match origin {
+            ConfigValueOrigin::Merged(nested) => {
+                for item in nested {
+                    push_unique(target, item);
+                }
+            }
+            other => {
+                if !target.contains(&other) {
+                    target.push(other);
+                }
+            }
+        }
+    }
+    for item in origins.into_iter().flatten() {
+        push_unique(&mut flat, item);
+    }
+    match flat.len() {
+        0 => None,
+        1 => flat.into_iter().next(),
+        _ => Some(ConfigValueOrigin::Merged(flat)),
+    }
+}
+
+impl StartupConfigDiagnostic {
+    pub fn format_single_line(&self) -> String {
+        let msg = collapse_single_line(&self.message);
+        match &self.origin {
+            Some(ConfigValueOrigin::File(loc)) => {
+                format!("{}:{}:{}: {msg}", loc.path.display(), loc.line, loc.column)
+            }
+            Some(ConfigValueOrigin::Env(name)) => format!("env {name}: {msg}"),
+            Some(ConfigValueOrigin::Cli(flag)) => format!("cli {flag}: {msg}"),
+            Some(ConfigValueOrigin::Merged(origins)) => {
+                if origins.is_empty() {
+                    msg
+                } else {
+                    let joined = origins
+                        .iter()
+                        .map(format_origin_part)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("merged ({joined}): {msg}")
+                }
+            }
+            None => msg,
+        }
+    }
+}
+
+fn format_invalid_toml_detail(message: &str) -> String {
+    if message == "invalid TOML" || message.starts_with("invalid TOML:") {
+        message.to_string()
+    } else {
+        format!("invalid TOML: {message}")
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("missing API key")]
     MissingApiKey,
-    #[error("invalid base_url: {0}")]
+    #[error("invalid base_url: {}", sanitize_config_diagnostic(.0))]
     BadBaseUrl(String),
-    #[error("invalid models_url: {0}")]
+    #[error("invalid models_url: {}", sanitize_config_diagnostic(.0))]
     BadModelsUrl(String),
     #[error("unknown api: {0}")]
     BadApi(String),
     #[error("unknown auth_scheme: {0}")]
     BadAuthScheme(String),
-    #[error("invalid header: {0}")]
+    #[error("invalid header: {}", sanitize_config_diagnostic(.0))]
     BadHeader(String),
     #[error("invalid permission rule: {0}")]
     BadPermissionRule(String),
@@ -266,14 +394,132 @@ pub enum ConfigError {
     BadToolsConfig(String),
     #[error("invalid TOML")]
     InvalidToml,
+    #[error("{}", format_invalid_toml_detail(message))]
+    InvalidTomlDetail { message: String },
     #[error("unknown model: {0}")]
     UnknownModel(String),
     #[error("ambiguous model: {token} ({choices})")]
     AmbiguousModel { token: String, choices: String },
     #[error("{0}")]
     StartupFailed(String),
-    #[error("invalid ACP configuration: {0}")]
+    #[error("invalid ACP configuration: {}", sanitize_config_diagnostic(.0))]
     BadAcp(String),
+    #[error("{origin}: {error}")]
+    Located {
+        error: Box<ConfigError>,
+        origin: ConfigValueOrigin,
+    },
+}
+
+impl ConfigError {
+    pub fn with_origin(self, origin: ConfigValueOrigin) -> Self {
+        match self {
+            Self::Located { error, .. } => Self::Located { error, origin },
+            other => Self::Located {
+                error: Box::new(other),
+                origin,
+            },
+        }
+    }
+
+    pub(crate) fn with_optional_origin(self, origin: Option<ConfigValueOrigin>) -> Self {
+        match origin {
+            Some(origin) => self.with_origin(origin),
+            None => self,
+        }
+    }
+
+    pub fn root(&self) -> &ConfigError {
+        let mut cur = self;
+        while let Self::Located { error, .. } = cur {
+            cur = error;
+        }
+        cur
+    }
+
+    pub fn into_root(self) -> ConfigError {
+        let mut cur = self;
+        while let Self::Located { error, .. } = cur {
+            cur = *error;
+        }
+        cur
+    }
+
+    pub(crate) fn into_legacy_root(self) -> ConfigError {
+        match self.into_root() {
+            Self::InvalidTomlDetail { .. } => Self::InvalidToml,
+            other => other,
+        }
+    }
+
+    pub fn origin(&self) -> Option<&ConfigValueOrigin> {
+        match self {
+            Self::Located { origin, .. } => Some(origin),
+            _ => None,
+        }
+    }
+
+    pub fn is_invalid_toml(&self) -> bool {
+        matches!(
+            self.root(),
+            Self::InvalidToml | Self::InvalidTomlDetail { .. }
+        )
+    }
+
+    pub fn io_error_kind(&self) -> io::ErrorKind {
+        match self.root() {
+            Self::InvalidToml
+            | Self::InvalidTomlDetail { .. }
+            | Self::BadBaseUrl(_)
+            | Self::BadModelsUrl(_)
+            | Self::BadApi(_)
+            | Self::BadAuthScheme(_)
+            | Self::BadHeader(_)
+            | Self::BadPermissionRule(_)
+            | Self::BadWritableRoot(_)
+            | Self::BadSubagentConfig(_)
+            | Self::BadToolsConfig(_)
+            | Self::UnknownModel(_)
+            | Self::AmbiguousModel { .. }
+            | Self::BadAcp(_) => io::ErrorKind::InvalidData,
+            Self::MissingApiKey | Self::StartupFailed(_) => io::ErrorKind::Other,
+            Self::Located { .. } => unreachable!("root() unwraps Located"),
+        }
+    }
+
+    pub fn startup_diagnostic(&self) -> StartupConfigDiagnostic {
+        let origin = self.origin().cloned();
+        let io_kind = self.io_error_kind();
+        let message = match self.root() {
+            Self::InvalidToml => "invalid TOML configuration".to_string(),
+            Self::InvalidTomlDetail { message } => {
+                let clean = sanitize_config_diagnostic(message);
+                if clean.is_empty() {
+                    "invalid TOML configuration".to_string()
+                } else if clean.starts_with("invalid TOML configuration") {
+                    clean
+                } else if let Some(rest) = clean.strip_prefix("invalid TOML:") {
+                    format!("invalid TOML configuration:{rest}")
+                } else {
+                    format!("invalid TOML configuration: {clean}")
+                }
+            }
+            Self::MissingApiKey => "missing API key".to_string(),
+            other => {
+                let clean = sanitize_config_diagnostic(&other.to_string());
+                if clean.is_empty() {
+                    "invalid configuration".to_string()
+                } else {
+                    clean
+                }
+            }
+        };
+        StartupConfigDiagnostic {
+            io_kind,
+            origin,
+            message,
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -335,22 +581,29 @@ struct ToolsFileConfig {
 }
 
 pub(super) fn parse_tools_config(
+    doc: &super::ConfigDocument,
     raw: Option<toml::Value>,
 ) -> Result<tools::ToolsConfig, ConfigError> {
     let raw = match raw {
         None => ToolsFileConfig::default(),
-        Some(value) => ToolsFileConfig::deserialize(value)
-            .map_err(|err| ConfigError::BadToolsConfig(err.to_string()))?,
+        Some(value) => ToolsFileConfig::deserialize(value).map_err(|err| {
+            ConfigError::BadToolsConfig(err.to_string())
+                .with_optional_origin(locate_tools_deserialize_origin(doc))
+        })?,
     };
     let mode = match raw.mode.as_deref() {
-        Some(value) => tools::ToolsLoadMode::parse(value).map_err(ConfigError::BadToolsConfig)?,
+        Some(value) => tools::ToolsLoadMode::parse(value).map_err(|msg| {
+            ConfigError::BadToolsConfig(msg)
+                .with_optional_origin(doc.first_file_origin(&[&["tools", "mode"], &["tools"]]))
+        })?,
         None => tools::ToolsLoadMode::Auto,
     };
     if let Some(eager) = &raw.eager {
         if eager.iter().any(|tool| tool.trim().is_empty()) {
             return Err(ConfigError::BadToolsConfig(
                 "tools.eager contains an empty tool name".into(),
-            ));
+            )
+            .with_optional_origin(doc.first_file_origin(&[&["tools", "eager"], &["tools"]])));
         }
     }
     let mut config = tools::ToolsConfig::default().with_mode(mode);
@@ -360,71 +613,552 @@ pub(super) fn parse_tools_config(
     Ok(config.normalized())
 }
 
-pub fn print_config_error(err: &ConfigError) {
-    match err {
-        ConfigError::MissingApiKey => {
-            eprintln!("missing API key");
-            eprintln!();
-            eprintln!("Set TANDRIO_API_KEY, or add api_key to ~/.tandrio/config.toml.");
-            eprintln!("For unauthenticated endpoints set auth_scheme = \"none\".");
+fn locate_tools_deserialize_origin(doc: &super::ConfigDocument) -> Option<ConfigValueOrigin> {
+    if let Some(table) = doc
+        .source()
+        .get("tools")
+        .and_then(toml_edit::Item::as_table_like)
+    {
+        if let Some((unknown_key, _)) = table
+            .iter()
+            .find(|(key, _)| !matches!(*key, "mode" | "eager"))
+        {
+            if let Some(origin) = doc.file_origin(&["tools", unknown_key]) {
+                return Some(origin);
+            }
         }
-        ConfigError::BadBaseUrl(url) => {
-            eprintln!("invalid base_url: {url}");
-            eprintln!("base_url must be a valid http:// or https:// URL");
+        if let Some(mode_item) = table.get("mode") {
+            if !mode_item.is_str() {
+                if let Some(origin) = doc.file_origin(&["tools", "mode"]) {
+                    return Some(origin);
+                }
+            }
         }
-        ConfigError::BadModelsUrl(url) => {
-            eprintln!("invalid models_url: {url}");
-            eprintln!("models_url must be a valid http:// or https:// URL");
-        }
-        ConfigError::BadApi(api) => {
-            eprintln!("unknown api: {api}");
-            eprintln!("expected chat_completions, responses, or messages");
-        }
-        ConfigError::BadAuthScheme(scheme) => {
-            eprintln!("unknown auth_scheme: {scheme}");
-            eprintln!("expected bearer, x_api_key, or none");
-        }
-        ConfigError::BadHeader(detail) => {
-            eprintln!("invalid header: {detail}");
-        }
-        ConfigError::BadPermissionRule(detail) => {
-            eprintln!("invalid permission rule: {detail}");
-        }
-        ConfigError::BadWritableRoot(detail) => {
-            eprintln!("invalid writable root: {detail}");
-        }
-        ConfigError::BadSubagentConfig(detail) => {
-            eprintln!("invalid subagent config: {detail}");
-        }
-        ConfigError::BadToolsConfig(detail) => {
-            eprintln!("invalid tools config: {detail}");
-        }
-        ConfigError::InvalidToml => {
-            eprintln!("invalid TOML");
-        }
-        ConfigError::UnknownModel(id) => {
-            eprintln!("unknown model: {id}");
-        }
-        ConfigError::AmbiguousModel { token, choices } => {
-            eprintln!("ambiguous model: {token} ({choices})");
-        }
-        ConfigError::StartupFailed(message) => {
-            eprintln!("{message}");
-        }
-        ConfigError::BadAcp(message) => {
-            eprintln!("invalid ACP configuration: {message}");
+        if let Some(eager_item) = table.get("eager") {
+            let valid = eager_item
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(toml_edit::Value::is_str));
+            if !valid {
+                if let Some(origin) = doc.file_origin(&["tools", "eager"]) {
+                    return Some(origin);
+                }
+            }
         }
     }
-    eprintln!();
-    eprintln!("Example ~/.tandrio/config.toml:");
-    eprintln!();
-    eprintln!("    api = \"chat_completions\"");
-    eprintln!("    base_url = \"https://api.openai.com/v1\"");
-    eprintln!("    api_key = \"...\"");
-    eprintln!("    model = \"gpt-5\"");
-    eprintln!("    context_window = 256000");
-    eprintln!("    max_completion_tokens = 8192");
-    eprintln!("    auto_compact_threshold_percent = 85");
+    doc.file_origin(&["tools"])
+}
+
+const REDACTED: &str = "<redacted>";
+
+/// Redact quoted string literals, URL userinfo credentials, suspected keys/tokens,
+/// and multi-line parser excerpts so diagnostics remain single-line and secret-free.
+pub fn sanitize_config_diagnostic(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut parts = Vec::new();
+    for line in normalized.split('\n') {
+        let trimmed = line.trim();
+        if is_parser_excerpt_line(trimmed) {
+            continue;
+        }
+        let cleaned = sanitize_diagnostic_line(trimmed);
+        if !cleaned.is_empty() {
+            parts.push(cleaned);
+        }
+    }
+    collapse_single_line(&parts.join("; "))
+}
+
+fn is_parser_excerpt_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with('|') {
+        return true;
+    }
+    let after_digits = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+    if after_digits.len() < trimmed.len() && after_digits.trim_start().starts_with('|') {
+        return true;
+    }
+    if is_toml_parse_header(trimmed) {
+        return true;
+    }
+    trimmed.contains(['^', '~'])
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '^' | '~' | '-' | '+' | ' '))
+}
+
+fn is_toml_parse_header(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("TOML parse error at line ") else {
+        return false;
+    };
+    let after_line = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    if after_line.len() == rest.len() {
+        return false;
+    }
+    let Some(rest) = after_line.strip_prefix(", column ") else {
+        return false;
+    };
+    let after_col = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    after_col.len() < rest.len() && after_col.trim_matches(':').trim().is_empty()
+}
+
+fn sanitize_diagnostic_line(line: &str) -> String {
+    let step_quotes = redact_quoted_literals(line);
+    let step_urls = redact_url_userinfo(&step_quotes);
+    let step_auth = redact_auth_schemes(&step_urls);
+    let step_assign = redact_sensitive_assignments(&step_auth);
+    let step_tools = tools::redact_sensitive_text(&step_assign).replace("[REDACTED]", REDACTED);
+    let step_short_sk = redact_short_secret_tokens(&step_tools);
+    collapse_single_line(&step_short_sk)
+}
+
+fn collapse_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn redact_quoted_literals(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut idx = 0;
+    while idx < line.len() {
+        let rest = &line[idx..];
+        let ch = rest.chars().next().expect("non-empty slice");
+        if ch == '`' {
+            let after = &rest[1..];
+            if let Some(close_rel) = after.find('`') {
+                let inner = &after[..close_rel];
+                if is_safe_backtick_token(inner) {
+                    out.push('`');
+                    out.push_str(inner);
+                    out.push('`');
+                } else {
+                    out.push_str(REDACTED);
+                }
+                idx += 1 + close_rel + 1;
+                continue;
+            }
+            out.push('`');
+            idx += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let after = &rest[1..];
+            let mut escaped = false;
+            let mut closed_at = None;
+            for (rel, c) in after.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if quote == '"' && c == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if c == quote {
+                    closed_at = Some(rel);
+                    break;
+                }
+            }
+            out.push_str(REDACTED);
+            match closed_at {
+                Some(close_rel) => idx += 1 + close_rel + 1,
+                None => break,
+            }
+            continue;
+        }
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn is_safe_backtick_token(inner: &str) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    if inner.chars().count() == 1 {
+        return true;
+    }
+    if matches!(
+        inner,
+        "\\n" | "\\r" | "\\t" | "\\\"" | "\\'" | "\\\\" | ".."
+    ) {
+        return true;
+    }
+    inner.len() <= 40
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !looks_like_secret_token(inner)
+}
+
+fn looks_like_secret_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("sk-")
+        || lower.starts_with("sk_")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("ghu_")
+        || lower.starts_with("ghs_")
+        || lower.starts_with("ghr_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("glpat-")
+        || lower.starts_with("xoxb-")
+        || lower.starts_with("xoxa-")
+        || lower.starts_with("xoxp-")
+        || lower.starts_with("xoxr-")
+        || lower.starts_with("xoxs-")
+        || token.starts_with("AKIA")
+        || token.starts_with("ASIA")
+        || token.starts_with("AIza")
+        || (token.starts_with("eyJ") && token.contains('.'))
+}
+
+fn redact_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        let before = &rest[..pos];
+        let scheme_valid = !before.is_empty()
+            && before
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '.' | '-'))
+                .next()
+                .is_some_and(|scheme| {
+                    scheme
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                });
+        out.push_str(before);
+        out.push_str("://");
+        let after_scheme = &rest[pos + 3..];
+        if !scheme_valid {
+            rest = after_scheme;
+            continue;
+        }
+        let authority_end = after_scheme
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '`')
+            })
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str(REDACTED);
+            out.push('@');
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after_scheme[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_auth_schemes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0;
+    while idx < text.len() {
+        let rest = &text[idx..];
+        let at_boundary = idx == 0
+            || !text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let matched = if at_boundary {
+            if rest
+                .get(..6)
+                .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
+            {
+                Some(&rest[..6])
+            } else if rest
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case("basic"))
+            {
+                Some(&rest[..5])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(scheme) = matched {
+            let after_scheme = &rest[scheme.len()..];
+            let ws_len = after_scheme
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            if ws_len > 0 {
+                let after_ws = &after_scheme[ws_len..];
+                let tok_end = after_ws
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '"' | '\'' | ';' | ',' | ')' | ']' | '}' | '<' | '>' | '`'
+                            )
+                    })
+                    .unwrap_or(after_ws.len());
+                let token = &after_ws[..tok_end];
+                let bearer_stopword = scheme == "bearer"
+                    && matches!(
+                        token.to_ascii_lowercase().as_str(),
+                        "of" | "the"
+                            | "a"
+                            | "an"
+                            | "to"
+                            | "for"
+                            | "in"
+                            | "on"
+                            | "is"
+                            | "with"
+                            | "at"
+                            | "by"
+                    );
+                if !token.is_empty() && !bearer_stopword {
+                    out.push_str(scheme);
+                    out.push(' ');
+                    out.push_str(REDACTED);
+                    idx += scheme.len() + ws_len + tok_end;
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_sensitive_assignments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0;
+    while idx < text.len() {
+        let rest = &text[idx..];
+        let at_boundary = idx == 0
+            || !text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let first = rest.chars().next().expect("non-empty slice");
+        if at_boundary && (first.is_ascii_alphabetic() || first == '_') {
+            let key_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            let key = &rest[..key_len];
+            let after_key = &rest[key_len..];
+            let ws1 = after_key
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            let after_ws1 = &after_key[ws1..];
+            if let Some(sep) = after_ws1
+                .bytes()
+                .next()
+                .filter(|b| *b == b'=' || *b == b':')
+            {
+                let after_sep = &after_ws1[1..];
+                let ws2 = after_sep
+                    .bytes()
+                    .take_while(|b| *b == b' ' || *b == b'\t')
+                    .count();
+                let after_ws2 = &after_sep[ws2..];
+                if !after_ws2.is_empty() && is_sensitive_config_key(key) {
+                    let val_end = after_ws2
+                        .find(|c: char| {
+                            c.is_whitespace()
+                                || matches!(c, '&' | ';' | ',' | ')' | ']' | '}' | '#' | '`')
+                        })
+                        .unwrap_or(after_ws2.len());
+                    if val_end > 0 {
+                        out.push_str(key);
+                        out.push_str(&after_key[..ws1]);
+                        out.push(sep as char);
+                        out.push_str(&after_sep[..ws2]);
+                        out.push_str(REDACTED);
+                        idx += key_len + ws1 + 1 + ws2 + val_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(first);
+        idx += first.len_utf8();
+    }
+    out
+}
+
+fn is_sensitive_config_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase().replace('-', "_");
+    if matches!(
+        lower.as_str(),
+        "max_tokens" | "max_completion_tokens" | "input_tokens" | "output_tokens" | "total_tokens"
+    ) {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "api_key"
+            | "apikey"
+            | "x_api_key"
+            | "x_auth_token"
+            | "authorization"
+            | "proxy_authorization"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "secret"
+            | "secrets"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth_token"
+            | "bearer_token"
+            | "credential"
+            | "credentials"
+            | "private_key"
+            | "secret_key"
+            | "client_secret"
+            | "prompt_cache_key"
+    ) || lower.ends_with("_key")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_token")
+        || lower.ends_with("_password")
+        || lower.ends_with("_credential")
+}
+
+fn redact_short_secret_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0;
+    while idx < text.len() {
+        let rest = &text[idx..];
+        let at_boundary = idx == 0
+            || !text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        if at_boundary
+            && rest
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sk-"))
+        {
+            let tok_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            if tok_len >= 6 {
+                out.push_str(REDACTED);
+                idx += tok_len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn acp_safe_diagnostic(
+    err: &ConfigError,
+    mut diag: StartupConfigDiagnostic,
+) -> StartupConfigDiagnostic {
+    if err.is_invalid_toml() {
+        return diag;
+    }
+    let category = match err.root() {
+        ConfigError::InvalidToml | ConfigError::InvalidTomlDetail { .. } => "invalid TOML",
+        ConfigError::BadBaseUrl(_) => "invalid base_url",
+        ConfigError::BadModelsUrl(_) => "invalid models_url",
+        ConfigError::BadApi(_) => "invalid API backend",
+        ConfigError::BadAuthScheme(_) => "invalid authentication scheme",
+        ConfigError::BadHeader(_) => "invalid header",
+        ConfigError::MissingApiKey => "missing credentials",
+        ConfigError::BadPermissionRule(_) => "invalid permission rule",
+        ConfigError::BadWritableRoot(_) => "invalid writable root",
+        ConfigError::BadSubagentConfig(_) => "invalid subagent configuration",
+        ConfigError::BadToolsConfig(_) => "invalid tools configuration",
+        ConfigError::UnknownModel(_) | ConfigError::AmbiguousModel { .. } => {
+            "invalid model selection"
+        }
+        ConfigError::BadAcp(_) => "invalid ACP settings",
+        ConfigError::StartupFailed(_) => "configuration unavailable",
+        ConfigError::Located { .. } => unreachable!("root() unwraps Located"),
+    };
+    diag.message = format!("invalid ACP configuration: {category}");
+    diag
+}
+
+/// Emit a sanitized startup config error to tracing (if subscribed) and stderr.
+pub fn emit_startup_config_diagnostic(err: &ConfigError, acp: bool, stderr: &mut impl io::Write) {
+    let diag = if acp {
+        acp_safe_diagnostic(err, err.startup_diagnostic())
+    } else {
+        err.startup_diagnostic()
+    };
+    let single_line = diag.format_single_line();
+    let origin_label = diag
+        .origin
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "none".to_string());
+    tracing::error!(
+        target: "tandrio::startup",
+        io_kind = ?diag.io_kind,
+        origin = %origin_label,
+        diagnostic = %single_line,
+        "{single_line}"
+    );
+
+    if !acp
+        && !err.is_invalid_toml()
+        && err.origin().is_none()
+        && matches!(err.root(), ConfigError::MissingApiKey)
+    {
+        let _ = writeln!(stderr, "missing API key");
+        let _ = writeln!(stderr);
+        let _ = writeln!(
+            stderr,
+            "Set TANDRIO_API_KEY, or add api_key to ~/.tandrio/config.toml."
+        );
+        let _ = writeln!(
+            stderr,
+            "For unauthenticated endpoints set auth_scheme = \"none\"."
+        );
+        let _ = writeln!(stderr);
+        let _ = writeln!(stderr, "Example ~/.tandrio/config.toml:");
+        let _ = writeln!(stderr);
+        let _ = writeln!(stderr, "    api = \"chat_completions\"");
+        let _ = writeln!(stderr, "    base_url = \"https://api.openai.com/v1\"");
+        let _ = writeln!(stderr, "    api_key = \"...\"");
+        let _ = writeln!(stderr, "    model = \"gpt-5\"");
+        let _ = writeln!(stderr, "    context_window = 256000");
+        let _ = writeln!(stderr, "    max_completion_tokens = 8192");
+        let _ = writeln!(stderr, "    auto_compact_threshold_percent = 85");
+        return;
+    }
+
+    let _ = writeln!(stderr, "{single_line}");
+}
+
+pub fn print_config_error(err: &ConfigError) {
+    emit_startup_config_diagnostic(err, false, &mut io::stderr().lock());
 }
 
 pub(super) fn parse_follow_up_behavior(value: Option<&toml::Value>) -> FollowUpBehavior {

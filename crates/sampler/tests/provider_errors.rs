@@ -425,10 +425,11 @@ async fn provider_transport_retry_errors_hide_credentials_in_url() {
         .await
         .unwrap()
         .unwrap();
-    let SamplingEvent::Retrying { ref reason, .. } = event else {
+    let SamplingEvent::Retrying { reason, .. } = event else {
         panic!("expected retry")
     };
-    assert!(reason.contains("error sending request"));
+    assert_eq!(reason, sampler::RetryReasonKind::NetworkError);
+    assert_eq!(reason.display_label(), "Network error");
     for secret in ["url-user", "url-password", "url-query", "private-url-token"] {
         assert!(
             !format!("{event:?}").contains(secret),
