@@ -35,6 +35,13 @@ impl TuiView {
         (self.bypass, self.accept_edits, self.auto_approve)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_waiting_for_execution_call(&self, call_id: &str) -> bool {
+        self.waiting_for_execution_calls
+            .iter()
+            .any(|id| id == call_id)
+    }
+
     fn apply_displayed_permission_flags(&mut self, flags: (bool, bool, bool)) {
         if (self.bypass, self.accept_edits, self.auto_approve) != flags {
             self.bypass = flags.0;
@@ -340,6 +347,14 @@ impl SessionView for TuiView {
                 self.sync_subagents_overlay();
                 self.dirty = true;
             }
+        }
+        #[cfg(test)]
+        if let SessionEvent::ToolPhaseChanged {
+            call_id,
+            phase: protocol::InvocationPhase::WaitingForExecution,
+        } = event
+        {
+            self.waiting_for_execution_calls.push(call_id.clone());
         }
         if let SessionEvent::ForegroundBashSpawned { call_id } = event {
             self.foreground_bash_spawned(call_id);

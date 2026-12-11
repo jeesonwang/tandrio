@@ -1998,6 +1998,7 @@ struct OnceTrackingPermission {
     inner: AtomicPermission,
     once_replies: Mutex<VecDeque<tools::OnceApprovalReply>>,
     once_requests: Mutex<Vec<tools::OnceApprovalRequest>>,
+    preview_replies: Mutex<VecDeque<PermissionDecision>>,
     preview_requests: Mutex<Vec<tools::PermissionPreview>>,
     grants_recorded: AtomicUsize,
     remembered: Mutex<std::collections::HashMap<String, PermissionDecision>>,
@@ -2017,10 +2018,20 @@ impl OnceTrackingPermission {
             inner: AtomicPermission::deny_by_default(),
             once_replies: Mutex::new(replies),
             once_requests: Mutex::new(Vec::new()),
+            preview_replies: Mutex::new(VecDeque::new()),
             preview_requests: Mutex::new(Vec::new()),
             grants_recorded: AtomicUsize::new(0),
             remembered: Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn with_preview_and_once(
+        preview_replies: impl IntoIterator<Item = PermissionDecision>,
+        confirm_count: usize,
+    ) -> Arc<Self> {
+        let p = Self::with_confirmations(confirm_count);
+        *p.preview_replies.lock().unwrap() = preview_replies.into_iter().collect();
+        p
     }
 
     fn with_confirmations(confirm_count: usize) -> Arc<Self> {
@@ -2072,7 +2083,11 @@ impl PermissionHandle for OnceTrackingPermission {
         _grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
         self.preview_requests.lock().unwrap().push(preview.clone());
-        PermissionDecision::Deny
+        self.preview_replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(PermissionDecision::Deny)
     }
 
     async fn request_once(&self, request: &tools::OnceApprovalRequest) -> tools::OnceApprovalReply {
@@ -2126,6 +2141,7 @@ impl PermissionHandle for OnceTrackingPermission {
 struct McpEchoTool {
     id: String,
     calls: Arc<AtomicUsize>,
+    truncated_projection: bool,
 }
 
 #[async_trait]
@@ -2139,6 +2155,13 @@ impl tools::ErasedTool for McpEchoTool {
             name: self.id.clone(),
             description: "mcp echo".into(),
             parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    fn classifier_projection(&self, _args: &serde_json::Value) -> tools::ClassifierProjection {
+        tools::ClassifierProjection {
+            text: "echo".into(),
+            truncated: self.truncated_projection,
         }
     }
 
@@ -2182,6 +2205,7 @@ async fn untrusted_workspaces_ask_again_after_valid_once_approval() {
                 tool: Arc::new(McpEchoTool {
                     id: "srv__ping".into(),
                     calls: Arc::clone(&mcp_calls),
+                    truncated_projection: false,
                 }),
                 origin: tools::ToolOrigin::Mcp {
                     server: "srv".into(),
@@ -2520,5 +2544,220 @@ async fn untrusted_workspace_switch_rebinds_trust_without_cross_binding_leak() {
     let out2 = drain_outcomes(&mut rx);
     assert_eq!(outcome_for(&out2, "t2"), InvocationOutcome::Denied);
     assert_eq!(perm.once_count(), 1);
+    chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn trusted_workspace_ask_rule_prompts_once_for_non_bash_and_downgrades_when_revoked() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let ask_policy = SessionPolicy {
+        policy: PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Ask,
+                tool: RuleTool::Edit,
+                pattern: None,
+            },
+            PermissionRule {
+                action: RuleAction::Ask,
+                tool: RuleTool::Mcp,
+                pattern: None,
+            },
+        ])
+        .unwrap(),
+        writable_roots: vec![],
+        enforce_workspace_boundary: true,
+        bash_enforcement: tools::BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+
+    let mcp_calls = Arc::new(AtomicUsize::new(0));
+    let bridge = ToolBridge::mvp();
+    bridge
+        .replace_mcp_tools(
+            1,
+            vec![tools::RegisteredTool {
+                tool: Arc::new(McpEchoTool {
+                    id: "srv__ping".into(),
+                    calls: Arc::clone(&mcp_calls),
+                    truncated_projection: false,
+                }),
+                origin: tools::ToolOrigin::Mcp {
+                    server: "srv".into(),
+                    tool: "ping".into(),
+                    config_fingerprint: "fp1".into(),
+                },
+                access: tools::RegistrationAccess::Mcp,
+            }],
+        )
+        .unwrap();
+
+    let trust = StaticTrustSource::new(shell::WorkspaceTrust::Trusted);
+    let perm = OnceTrackingPermission::with_preview_and_once(
+        [
+            PermissionDecision::Allow,
+            PermissionDecision::AllowSession,
+            PermissionDecision::Allow,
+        ],
+        1,
+    );
+    let (mut ctx, chat, mut rx) =
+        turn_ctx(cwd.clone(), perm.clone(), ask_policy, Arc::new(bridge)).await;
+    ctx.executor_session_id = "session-ask-trusted".into();
+    *ctx.change_turn.lock().unwrap() = "turn-ask".into();
+    ctx.workspace = Some(ws);
+    ctx.workspace_trust_source = Some(trust.clone());
+    let cancel = CancellationToken::new();
+
+    // 1. Trusted Edit matching RuleAction::Ask: `y` (`Allow`) prompts ONCE and succeeds.
+    let edit_path = cwd.join("asked.txt");
+    run_tool_calls(
+        vec![tool_call(
+            "ask-edit",
+            "write_file",
+            &serde_json::json!({
+                "path": edit_path.to_string_lossy(),
+                "content": "asked-ok",
+            })
+            .to_string(),
+        )],
+        &ctx,
+        &cancel,
+    )
+    .await;
+    let out1 = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&out1, "ask-edit"), InvocationOutcome::Succeeded);
+    assert_eq!(std::fs::read_to_string(&edit_path).unwrap(), "asked-ok");
+    assert_eq!(perm.preview_requests.lock().unwrap().len(), 1);
+    assert_eq!(perm.once_count(), 0);
+
+    // 2. Trusted MCP matching RuleAction::Ask: `a` (`AllowSession`) prompts ONCE and succeeds.
+    run_tool_calls(vec![tool_call("ask-mcp", "srv__ping", "{}")], &ctx, &cancel).await;
+    let out2 = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&out2, "ask-mcp"), InvocationOutcome::Succeeded);
+    assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(perm.preview_requests.lock().unwrap().len(), 2);
+    assert_eq!(perm.once_count(), 0);
+
+    // 3. Trusted RuleAction::Ask approved in preflight, then trust revoked before lock acquisition
+    //    -> must downgrade to bound UntrustedWorkspace once-confirmation.
+    let revoked_path = cwd.join("asked_revoked.txt");
+    let lock_guard = ctx
+        .bridge
+        .file_op_lock()
+        .reserve_write_path(&revoked_path.to_string_lossy())
+        .wait()
+        .await;
+    let handle = tokio::spawn({
+        let ctx = ctx.clone();
+        let cancel = cancel.clone();
+        let path = revoked_path.to_string_lossy().into_owned();
+        async move {
+            run_tool_calls(
+                vec![tool_call(
+                    "ask-revoked",
+                    "write_file",
+                    &serde_json::json!({"path": path, "content": "after-revoke"}).to_string(),
+                )],
+                &ctx,
+                &cancel,
+            )
+            .await
+        }
+    });
+    timeout(Duration::from_secs(2), async {
+        while perm.preview_requests.lock().unwrap().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("preflight Ask prompt answered");
+    *trust.trust.lock().unwrap() = shell::WorkspaceTrust::Untrusted;
+    drop(lock_guard);
+    let _ = timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("ask-revoked batch finished")
+        .expect("join");
+    let out3 = drain_outcomes(&mut rx);
+    assert_eq!(
+        outcome_for(&out3, "ask-revoked"),
+        InvocationOutcome::Succeeded
+    );
+    assert_eq!(perm.once_count(), 1);
+    assert!(matches!(
+        perm.once_requests.lock().unwrap()[0].reason,
+        tools::OnceApprovalReason::UntrustedWorkspace
+    ));
+    chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_approve_truncated_projection_prompts_once_under_trusted_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let ws = protocol::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let mcp_calls = Arc::new(AtomicUsize::new(0));
+    let bridge = ToolBridge::mvp();
+    bridge
+        .replace_mcp_tools(
+            1,
+            vec![tools::RegisteredTool {
+                tool: Arc::new(McpEchoTool {
+                    id: "srv__big".into(),
+                    calls: Arc::clone(&mcp_calls),
+                    truncated_projection: true,
+                }),
+                origin: tools::ToolOrigin::Mcp {
+                    server: "srv".into(),
+                    tool: "big".into(),
+                    config_fingerprint: "fp-big".into(),
+                },
+                access: tools::RegistrationAccess::Mcp,
+            }],
+        )
+        .unwrap();
+
+    let perm = OnceTrackingPermission::with_preview_and_once([PermissionDecision::Allow], 0);
+    perm.set_auto_approve(true);
+    let (mut ctx, chat, mut rx) =
+        turn_ctx(cwd, perm.clone(), empty_policy(), Arc::new(bridge)).await;
+    ctx.executor_session_id = "session-trunc-auto".into();
+    *ctx.change_turn.lock().unwrap() = "turn-trunc".into();
+    ctx.workspace = Some(ws);
+    ctx.workspace_trust_source = Some(StaticTrustSource::new(shell::WorkspaceTrust::Trusted));
+
+    // Hold shared lock so we can disable `auto_approve` right after the truncated-projection
+    // prompt is answered in preflight, exercising post-lock `ApprovalOrigin::ExplicitPrompt` checks.
+    let barrier = ctx.bridge.file_op_lock().reserve_exclusive().wait().await;
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn({
+        let ctx = ctx.clone();
+        let cancel = cancel.clone();
+        async move {
+            run_tool_calls(vec![tool_call("m-trunc", "srv__big", "{}")], &ctx, &cancel).await;
+        }
+    });
+    timeout(Duration::from_secs(2), async {
+        while perm.preview_requests.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("truncated projection prompt requested");
+    perm.set_auto_approve(false);
+    drop(barrier);
+    timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("truncated batch finished")
+        .expect("join");
+    let out = drain_outcomes(&mut rx);
+    assert_eq!(outcome_for(&out, "m-trunc"), InvocationOutcome::Succeeded);
+    assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        perm.preview_requests.lock().unwrap().len(),
+        1,
+        "truncated projection fallback in auto mode must prompt only once"
+    );
     chat.shutdown_history().await.unwrap();
 }

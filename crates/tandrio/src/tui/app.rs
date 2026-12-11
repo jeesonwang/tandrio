@@ -398,6 +398,8 @@ pub struct TuiView {
     exit_warnings: Vec<String>,
     #[cfg(test)]
     draw_count: usize,
+    #[cfg(test)]
+    waiting_for_execution_calls: Vec<String>,
 }
 
 impl TuiView {
@@ -575,6 +577,8 @@ impl TuiView {
             exit_warnings: Vec::new(),
             #[cfg(test)]
             draw_count: 0,
+            #[cfg(test)]
+            waiting_for_execution_calls: Vec::new(),
         }
     }
 

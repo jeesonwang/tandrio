@@ -3555,6 +3555,7 @@ fn check_live_post_lock_permission(
     effective_name: &str,
     grant: Option<&tools::PermissionGrant>,
     evaluated: &PolicyEvaluation,
+    previously_approved: Option<&PolicyEvaluation>,
     approval_origin: ApprovalOrigin,
     trust: crate::host::WorkspaceTrust,
     origin: &ToolOrigin,
@@ -3571,6 +3572,14 @@ fn check_live_post_lock_permission(
     if !trust.is_trusted() {
         return base;
     }
+    let ask_unchanged = match (&evaluated.verdict, previously_approved) {
+        (Some(PolicyVerdict::Ask(curr)), Some(prev)) => {
+            matches!(&prev.verdict, Some(PolicyVerdict::Ask(old)) if old == curr)
+                && prev.ask_matches == evaluated.ask_matches
+        }
+        (Some(PolicyVerdict::Ask(_)), None) => false,
+        _ => true,
+    };
     match base {
         LiveAutoCheck::NeedsHumanPrompt
             if approval_origin == ApprovalOrigin::AutoFastPath
@@ -3589,8 +3598,7 @@ fn check_live_post_lock_permission(
             LiveAutoCheck::StillAllowed
         }
         LiveAutoCheck::NeedsHumanPrompt
-            if approval_origin == ApprovalOrigin::ExplicitPrompt
-                && !matches!(evaluated.verdict, Some(PolicyVerdict::Ask(_))) =>
+            if approval_origin == ApprovalOrigin::ExplicitPrompt && ask_unchanged =>
         {
             LiveAutoCheck::StillAllowed
         }
@@ -4686,7 +4694,7 @@ async fn preflight_one_with_trust(
                         admission.grant.clone(),
                     )
                     .await,
-                    ApprovalOrigin::ExplicitOrStatic,
+                    ApprovalOrigin::ExplicitPrompt,
                 )
             } else {
                 let verdict = {
@@ -5505,6 +5513,7 @@ async fn execute_prepared_attempt(
                 &name,
                 prepared.recheck_grant.as_ref(),
                 &check_eval,
+                Some(&latest_evaluated),
                 approval_origin,
                 live_trust,
                 &prepared.origin,
@@ -12652,6 +12661,100 @@ pub(super) mod tests {
             ),
             super::LiveAutoCheck::ExplicitDenied(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn post_lock_explicit_prompt_permits_unchanged_ask_but_reprompts_new_ask_or_untrusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let perm = Arc::new(AtomicPermission::deny_by_default());
+        let (ctx, chat, _rx) = turn_ctx_with_events(cwd, perm, empty_policy()).await;
+
+        let ask_match = tools::AskMatch {
+            rule_index: 0,
+            scope: tools::rules::ApprovalScope::CallWide,
+        };
+        let prev_ask = tools::PolicyEvaluation {
+            verdict: Some(tools::PolicyVerdict::Ask("confirm mcp".into())),
+            ask_matches: vec![ask_match.clone()],
+        };
+        let same_ask = prev_ask.clone();
+        let new_ask = tools::PolicyEvaluation {
+            verdict: Some(tools::PolicyVerdict::Ask("new rule".into())),
+            ask_matches: vec![tools::AskMatch {
+                rule_index: 1,
+                scope: tools::rules::ApprovalScope::CallWide,
+            }],
+        };
+        let none_eval = tools::PolicyEvaluation::default();
+        let mcp_origin = ToolOrigin::Mcp {
+            server: "srv".into(),
+            tool: "ping".into(),
+            config_fingerprint: "fp".into(),
+        };
+
+        // 1. Same PolicyVerdict::Ask already approved in preflight -> StillAllowed under Trusted.
+        assert_eq!(
+            super::check_live_post_lock_permission(
+                &ctx,
+                "srv__ping",
+                None,
+                &same_ask,
+                Some(&prev_ask),
+                super::ApprovalOrigin::ExplicitPrompt,
+                crate::host::WorkspaceTrust::Trusted,
+                &mcp_origin,
+                "srv__ping",
+            ),
+            super::LiveAutoCheck::StillAllowed
+        );
+
+        // 2. Newly emerged Ask that was NOT approved in preflight -> must re-prompt.
+        assert_eq!(
+            super::check_live_post_lock_permission(
+                &ctx,
+                "srv__ping",
+                None,
+                &same_ask,
+                Some(&none_eval),
+                super::ApprovalOrigin::ExplicitPrompt,
+                crate::host::WorkspaceTrust::Trusted,
+                &mcp_origin,
+                "srv__ping",
+            ),
+            super::LiveAutoCheck::NeedsHumanPrompt
+        );
+        assert_eq!(
+            super::check_live_post_lock_permission(
+                &ctx,
+                "srv__ping",
+                None,
+                &new_ask,
+                Some(&prev_ask),
+                super::ApprovalOrigin::ExplicitPrompt,
+                crate::host::WorkspaceTrust::Trusted,
+                &mcp_origin,
+                "srv__ping",
+            ),
+            super::LiveAutoCheck::NeedsHumanPrompt
+        );
+
+        // 3. Trust revoked to Untrusted -> must prompt with once confirmation even for unchanged Ask.
+        assert_eq!(
+            super::check_live_post_lock_permission(
+                &ctx,
+                "srv__ping",
+                None,
+                &same_ask,
+                Some(&prev_ask),
+                super::ApprovalOrigin::ExplicitPrompt,
+                crate::host::WorkspaceTrust::Untrusted,
+                &mcp_origin,
+                "srv__ping",
+            ),
+            super::LiveAutoCheck::NeedsHumanPrompt
+        );
+        chat.shutdown_history().await.unwrap();
     }
 
     #[tokio::test]

@@ -16788,20 +16788,47 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
 ) {
     struct MutableTrustSource {
         trust: Mutex<shell::WorkspaceTrust>,
+        calls: AtomicUsize,
+        resolved: tokio::sync::Notify,
+    }
+
+    impl MutableTrustSource {
+        fn new(initial: shell::WorkspaceTrust) -> Arc<Self> {
+            Arc::new(Self {
+                trust: Mutex::new(initial),
+                calls: AtomicUsize::new(0),
+                resolved: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        async fn wait_for_calls(&self, min_calls: usize) {
+            loop {
+                let notified = self.resolved.notified();
+                if self.call_count() >= min_calls {
+                    return;
+                }
+                notified.await;
+            }
+        }
     }
 
     #[async_trait::async_trait]
     impl shell::WorkspaceTrustSource for MutableTrustSource {
         async fn resolve(&self, _workspace: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
-            *self.trust.lock().unwrap()
+            let value = *self.trust.lock().unwrap();
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.resolved.notify_waiters();
+            value
         }
     }
 
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().canonicalize().unwrap();
-    let trust = Arc::new(MutableTrustSource {
-        trust: Mutex::new(shell::WorkspaceTrust::Untrusted),
-    });
+    let trust = MutableTrustSource::new(shell::WorkspaceTrust::Untrusted);
 
     // 1. Startup with `--bypass` flags in an Untrusted workspace renders status bar as `default`,
     //    even while configured bypass flag remains preserved on InteractivePermission.
@@ -16983,13 +17010,45 @@ async fn effective_permission_mode_renders_default_when_untrusted_and_downgrades
     .await
     .expect("trusted bypass startup must render always-approve");
 
+    // Ensure startup trust resolution has settled before capturing pre-prompt count.
+    let calls_before_go = trust.call_count();
     input_tx2.send(InputEvent::Line("go".into())).unwrap();
-    // Wait a moment so preflight passes under Trusted while `held_lock` blocks execution.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Wait deterministically until preflight has resolved trust under `Trusted` AND the tool call
+    // has entered `WaitingForExecution` behind `held_lock`.
+    timeout(Duration::from_secs(3), async {
+        while !tui2
+            .lock()
+            .unwrap()
+            .has_waiting_for_execution_call("call-barrier")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("call-barrier must finish preflight and wait on held execution lock");
+    timeout(
+        Duration::from_secs(3),
+        trust.wait_for_calls(calls_before_go + 1),
+    )
+    .await
+    .expect("preflight must resolve workspace trust before WaitingForExecution");
+    assert!(
+        tui2.lock().unwrap().permission.is_none(),
+        "trusted preflight must pass without prompting before trust revocation"
+    );
+
+    let calls_at_barrier = trust.call_count();
     *trust.trust.lock().unwrap() = shell::WorkspaceTrust::Untrusted;
     drop(held_lock);
 
     // Real TuiView must now show `default` on status line AND present a once-only card omitting `a`!
+    timeout(
+        Duration::from_secs(3),
+        trust.wait_for_calls(calls_at_barrier + 1),
+    )
+    .await
+    .expect("post-lock trust check must re-resolve workspace trust after barrier release");
     timeout(Duration::from_secs(3), async {
         loop {
             let (rendered, is_once) = {
