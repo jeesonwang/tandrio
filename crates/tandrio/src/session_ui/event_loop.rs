@@ -212,13 +212,14 @@ impl TerminalEventCapture {
                 KeyCode::Enter if !key.modifiers.contains(KeyModifiers::CONTROL) => KeyCode::Enter,
                 KeyCode::Esc => key.code,
                 KeyCode::Tab if key.modifiers.is_empty() => key.code,
-                KeyCode::Char(ch @ ('1'..='9' | 'y' | 'Y' | 'a' | 'A' | 'w' | 'W' | 'n' | 'N'))
-                    if !key.modifiers.intersects(
-                        KeyModifiers::CONTROL
-                            | KeyModifiers::ALT
-                            | KeyModifiers::SUPER
-                            | KeyModifiers::META,
-                    ) =>
+                KeyCode::Char(
+                    ch @ ('1'..='9' | 'y' | 'Y' | 'a' | 'A' | 'c' | 'C' | 'w' | 'W' | 'n' | 'N'),
+                ) if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::META,
+                ) =>
                 {
                     KeyCode::Char(ch.to_ascii_lowercase())
                 }
@@ -310,6 +311,10 @@ impl CapturedTerminalEvent {
             (Some(prompt_id), InputEvent::Line(line)) => {
                 Some(InputEvent::PermissionLine { prompt_id, line })
             }
+            (Some(captured_id), InputEvent::PermissionAction { prompt_id, action }) => (captured_id
+                == prompt_id)
+                .then_some(InputEvent::PermissionAction { prompt_id, action }),
+            (None, InputEvent::PermissionAction { .. }) => None,
             (_, input) => Some(input),
         }
     }
@@ -391,6 +396,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         queue: PromptQueueView::default(),
         active_ask: None,
         queued_asks: std::collections::VecDeque::new(),
+        guidance_editing_prompt: None,
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
@@ -990,6 +996,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             None
                         };
                         rt.queued_asks.clear();
+                        rt.guidance_editing_prompt = None;
                         rt.in_flight_subagent_cancels.clear();
                         rt.in_flight_subagent_submits.clear();
                         while rt.subagent_submit_rx.try_recv().is_ok() {}

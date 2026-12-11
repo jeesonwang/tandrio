@@ -989,7 +989,7 @@ fn layout_40x10_and_80x24_keep_required_rows() {
     });
     let _ = wide.draw_at(now);
     assert!(buffer_has(&wide, "Permission required"));
-    assert!(buffer_has(&wide, "Always allow"));
+    assert!(buffer_has(&wide, "Allow for this session") && !buffer_has(&wide, "Always allow"));
     assert!(buffer_has(&wide, "Waiting for approval") || buffer_has(&wide, "Responding"));
     assert!(
         !buffer_has(&wide, NEW_MESSAGES_CUE) && !buffer_has(&wide, JUMP_TO_BOTTOM_CUE),

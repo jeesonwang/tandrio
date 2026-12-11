@@ -1435,8 +1435,8 @@ fn footer_shows_overlay_hints() {
     assert!(
         buffer_has(&v, "y allow once")
             && buffer_has(&v, "a allow for session")
-            && buffer_has(&v, "w always allow")
-            && buffer_has(&v, "n/Esc cancel"),
+            && !buffer_has(&v, "w always allow")
+            && buffer_has(&v, "n/Esc deny"),
         "{}",
         v.test_backend()
     );

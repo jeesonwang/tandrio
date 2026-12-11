@@ -1,6 +1,6 @@
 use ratatui::text::Line;
 
-use super::super::card::ScreenLayout;
+use super::super::card::{PermissionOptionRenderRow, ScreenLayout};
 use super::super::slash::SlashEntryView;
 use super::*;
 
@@ -10,8 +10,8 @@ pub(super) struct CardPresentation {
     pub(super) header_lines: Vec<String>,
     pub(super) body_lines: Vec<Line<'static>>,
     pub(super) footer_lines: Vec<Line<'static>>,
+    pub(super) permission_footer_rows: Vec<PermissionOptionRenderRow>,
     pub(super) selected: Option<usize>,
-    pub(super) hovered: Option<usize>,
     pub(super) is_permission: bool,
     pub(super) scrollbar: Option<(usize, usize)>,
 }
@@ -31,23 +31,33 @@ impl TuiView {
         let mut card_header_lines = Vec::new();
         let mut card_body_lines = Vec::new();
         let mut card_footer_lines = Vec::new();
+        let mut card_permission_footer_rows = Vec::new();
         let mut card_selected = None;
-        let mut card_hovered = None;
         let mut card_is_permission = false;
         let mut card_scrollbar = None;
         if let Some(state) = self.permission.as_ref().filter(|_| screen.card.height > 0) {
             let perm_inner = permission_content_width(screen.card.width as usize);
             card_header_lines = vec![state.header_tool_line()];
             card_body_lines = permission_overlay::body_rows(state, perm_inner);
+            card_permission_footer_rows = state.footer_rows(perm_inner);
+            let footer_owners: Vec<usize> = card_permission_footer_rows
+                .iter()
+                .map(|row| row.option_index)
+                .collect();
+            let layout_selected = if state.guidance_active {
+                1
+            } else {
+                state.selected
+            };
             card_selected = Some(state.selected);
-            card_hovered = state.hovered;
             let layout = layout_permission_card(
                 screen.card,
                 2,
                 card_body_lines.len(),
-                state.option_count() as u16,
+                &footer_owners,
                 state.body_scroll,
-                state.selected,
+                layout_selected,
+                !state.guidance_active,
             );
             if let Some(state) = self.permission.as_mut() {
                 let vis = layout.body.height as usize;
@@ -400,8 +410,8 @@ impl TuiView {
             header_lines: card_header_lines,
             body_lines: card_body_lines,
             footer_lines: card_footer_lines,
+            permission_footer_rows: card_permission_footer_rows,
             selected: card_selected,
-            hovered: card_hovered,
             is_permission: card_is_permission,
             scrollbar: card_scrollbar,
         }

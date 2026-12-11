@@ -46,6 +46,23 @@ pub enum QueueEditThen {
     Steer,
 }
 
+/// User intent emitted by the interactive permission approval card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PermissionAction {
+    /// Approve the current tool call once.
+    AllowOnce,
+    /// Approve the permission grant scope for the remainder of the session.
+    AllowSession,
+    /// Deny the current tool call.
+    Deny,
+    /// Enter inline denial guidance editing mode on the active card.
+    EditGuidance,
+    /// Return from inline guidance editing back to the option choices.
+    CancelGuidance,
+    /// Deny the call and submit follow-up guidance text for the next turn.
+    SubmitGuidance(String),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputEvent {
     /// An ordinary input line. To capture a permission answer, use
@@ -55,6 +72,11 @@ pub enum InputEvent {
     PermissionLine {
         prompt_id: uuid::Uuid,
         line: String,
+    },
+    /// A typed permission action captured for a particular presented permission prompt.
+    PermissionAction {
+        prompt_id: uuid::Uuid,
+        action: PermissionAction,
     },
     ComposerSubmit(Submission),
     ResumeSession(PathBuf),

@@ -43,6 +43,7 @@ impl PermissionAsk {
 
     pub(crate) fn allows_reusable(&self) -> bool {
         !self.is_once()
+            && self.grant.is_some()
             && self
                 .preview
                 .as_ref()
@@ -89,7 +90,11 @@ impl PermissionAsk {
             .as_ref()
             .and_then(|preview| preview.execution_owner.as_ref())
             .is_some_and(|owner| {
-                !owner.session_id.is_empty()
+                !owner.session_id.trim().is_empty()
+                    && owner
+                        .executor_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty())
                     && owner
                         .turn_id
                         .as_deref()
@@ -98,9 +103,10 @@ impl PermissionAsk {
     }
 
     /// Denies the prompt while attaching follow-up user guidance for the next turn.
-    /// Returns `false` if the text is blank or the underlying channel is already closed.
+    /// Returns `false` if the text is blank, the request has no active turn owner, or
+    /// the underlying channel is already closed.
     pub fn respond_with_guidance(self, text: String) -> bool {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || !self.has_active_turn() {
             return false;
         }
         match self.reply {
@@ -693,5 +699,46 @@ mod tests {
         };
         drop(abandoned_fut);
         assert!(!stale_ask.respond_with_guidance("too late".into()));
+    }
+
+    #[test]
+    fn allows_reusable_and_active_turn_require_grant_and_full_owner() {
+        let (reply, _rx) = oneshot::channel();
+        let mut preview = tools::PermissionPreview::new("c1", "echo hi");
+        preview.execution_owner = Some(protocol::ExecutionOwner {
+            session_id: "sess".into(),
+            turn_id: Some("turn".into()),
+            executor_id: Some("   ".into()),
+        });
+        let ask = PermissionAsk {
+            prompt_id: uuid::Uuid::now_v7(),
+            name: "bash".into(),
+            summary: "echo hi".into(),
+            preview: Some(preview.clone()),
+            grant: None,
+            reply: PermissionAskReply::Standard(reply),
+        };
+        assert!(!ask.allows_reusable());
+        assert!(!ask.has_active_turn());
+        assert!(!ask.respond_with_guidance("try again".into()));
+
+        let (reply2, _rx2) = oneshot::channel();
+        preview.execution_owner = Some(protocol::ExecutionOwner {
+            session_id: "sess".into(),
+            turn_id: Some("turn".into()),
+            executor_id: Some("root".into()),
+        });
+        let ask2 = PermissionAsk {
+            prompt_id: uuid::Uuid::now_v7(),
+            name: "bash".into(),
+            summary: "echo hi".into(),
+            preview: Some(preview),
+            grant: Some(PermissionGrant::Command {
+                command: "echo hi".into(),
+            }),
+            reply: PermissionAskReply::Standard(reply2),
+        };
+        assert!(ask2.allows_reusable());
+        assert!(ask2.has_active_turn());
     }
 }

@@ -345,6 +345,7 @@ pub(crate) struct SessionRuntime {
     pub queue: PromptQueueView,
     pub active_ask: Option<PermissionAsk>,
     pub queued_asks: VecDeque<PermissionAsk>,
+    pub guidance_editing_prompt: Option<uuid::Uuid>,
     pub cancel_wait: Option<CancelWait>,
     pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: Option<oneshot::Receiver<RewindReport>>,

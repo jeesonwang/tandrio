@@ -365,50 +365,138 @@ impl SessionRuntime {
         }
     }
 
+    fn active_presented_ask(
+        &self,
+        prompt_id: uuid::Uuid,
+        view: &dyn SessionView,
+    ) -> Option<&crate::permission_ui::PermissionAsk> {
+        let ask = self
+            .active_ask
+            .as_ref()
+            .filter(|ask| ask.prompt_id == prompt_id && !ask.reply.is_closed())?;
+        if self.permission.presented_prompt() != Some(prompt_id) || !view.permission_presented() {
+            return None;
+        }
+        Some(ask)
+    }
+
+    fn resolve_active_permission_decision(
+        &mut self,
+        prompt_id: uuid::Uuid,
+        decision: PermissionDecision,
+        view: &mut dyn SessionView,
+    ) {
+        let Some(ask) = self.active_ask.take() else {
+            return;
+        };
+        debug_assert_eq!(ask.prompt_id, prompt_id);
+        self.guidance_editing_prompt = None;
+        dismiss_delete_overlay(&mut self.pending_delete, view);
+        let allowed = matches!(
+            decision,
+            PermissionDecision::Allow | PermissionDecision::AllowSession
+        );
+        if ask.is_once() {
+            ask.respond_once(allowed);
+        } else {
+            let _ = ask.respond_standard(decision);
+        }
+        view.permission_resolved(allowed);
+        super::session_ops::promote_permission_ask(self, view);
+    }
+
+    pub(crate) fn answer_permission_action(
+        &mut self,
+        prompt_id: uuid::Uuid,
+        action: crate::ui::PermissionAction,
+        view: &mut dyn SessionView,
+    ) {
+        let Some(ask) = self.active_presented_ask(prompt_id, view) else {
+            return;
+        };
+        let reusable = ask.allows_reusable();
+        let can_guide = ask.has_active_turn();
+        match action {
+            crate::ui::PermissionAction::AllowOnce => {
+                self.resolve_active_permission_decision(prompt_id, PermissionDecision::Allow, view);
+            }
+            crate::ui::PermissionAction::AllowSession => {
+                if !reusable {
+                    return;
+                }
+                self.resolve_active_permission_decision(
+                    prompt_id,
+                    PermissionDecision::AllowSession,
+                    view,
+                );
+            }
+            crate::ui::PermissionAction::Deny => {
+                self.resolve_active_permission_decision(prompt_id, PermissionDecision::Deny, view);
+            }
+            crate::ui::PermissionAction::EditGuidance => {
+                if !can_guide {
+                    return;
+                }
+                self.guidance_editing_prompt = Some(prompt_id);
+                view.set_permission_guidance(prompt_id, true);
+            }
+            crate::ui::PermissionAction::CancelGuidance => {
+                if self.guidance_editing_prompt == Some(prompt_id) {
+                    self.guidance_editing_prompt = None;
+                    view.set_permission_guidance(prompt_id, false);
+                }
+            }
+            crate::ui::PermissionAction::SubmitGuidance(text) => {
+                if !can_guide || text.trim().is_empty() {
+                    return;
+                }
+                let Some(ask) = self.active_ask.take() else {
+                    return;
+                };
+                self.guidance_editing_prompt = None;
+                dismiss_delete_overlay(&mut self.pending_delete, view);
+                let _ = ask.respond_with_guidance(text);
+                view.permission_resolved(false);
+                super::session_ops::promote_permission_ask(self, view);
+            }
+        }
+    }
+
     pub(crate) fn answer_permission_line(
         &mut self,
         prompt_id: uuid::Uuid,
         line: &str,
         view: &mut dyn SessionView,
     ) {
-        let Some(ask) = self
-            .active_ask
-            .as_ref()
-            .filter(|ask| ask.prompt_id == prompt_id && !ask.reply.is_closed())
-        else {
+        let Some(ask) = self.active_presented_ask(prompt_id, view) else {
             return;
         };
-        if self.permission.presented_prompt() != Some(prompt_id) || !view.permission_presented() {
+        if self.guidance_editing_prompt == Some(prompt_id) {
+            if !line.trim().is_empty() {
+                self.answer_permission_action(
+                    prompt_id,
+                    crate::ui::PermissionAction::SubmitGuidance(line.to_string()),
+                    view,
+                );
+            }
             return;
         }
-        let once = ask.is_once();
         let reusable = ask.allows_reusable();
-        let answer = line.trim();
-        let decision = match answer {
-            "1" if !reusable => PermissionDecision::Allow,
-            "2" if !reusable => PermissionDecision::Deny,
-            "y" | "Y" => PermissionDecision::Allow,
-            "a" | "A" if reusable => PermissionDecision::AllowSession,
-            "w" | "W" if reusable => PermissionDecision::Allow,
-            "n" | "N" => PermissionDecision::Deny,
+        let can_guide = ask.has_active_turn();
+        let action = match line.trim() {
+            "y" | "Y" => crate::ui::PermissionAction::AllowOnce,
+            "a" | "A" if reusable => crate::ui::PermissionAction::AllowSession,
+            "n" | "N" => crate::ui::PermissionAction::Deny,
+            "c" | "C" if can_guide => crate::ui::PermissionAction::EditGuidance,
+            "1" => crate::ui::PermissionAction::AllowOnce,
+            "2" if reusable => crate::ui::PermissionAction::AllowSession,
+            "2" => crate::ui::PermissionAction::Deny,
+            "3" if reusable => crate::ui::PermissionAction::Deny,
+            "3" if can_guide => crate::ui::PermissionAction::EditGuidance,
+            "4" if reusable && can_guide => crate::ui::PermissionAction::EditGuidance,
             _ => return,
         };
-        let Some(ask) = self.active_ask.take() else {
-            return;
-        };
-        dismiss_delete_overlay(&mut self.pending_delete, view);
-        let allowed = matches!(
-            decision,
-            PermissionDecision::Allow | PermissionDecision::AllowSession
-        );
-        if once {
-            ask.respond_once(allowed);
-        } else if ask.respond_standard(decision).is_ok() && matches!(answer, "w" | "W") {
-            self.permission.set_bypass(true);
-            self.sync_effective_permission_view(view);
-        }
-        view.permission_resolved(allowed);
-        super::session_ops::promote_permission_ask(self, view);
+        self.answer_permission_action(prompt_id, action, view);
     }
 
     pub(crate) async fn handle_line(

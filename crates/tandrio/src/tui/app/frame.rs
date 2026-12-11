@@ -270,19 +270,14 @@ impl TuiView {
         };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
-        let permission_choices = self
-            .permission
-            .as_ref()
-            .map(PermissionCardState::choices)
-            .unwrap_or_default();
         let CardPresentation {
             layout: card_layout,
             title: card_title,
             header_lines: card_header_lines,
             body_lines: card_body_lines,
             footer_lines: card_footer_lines,
+            permission_footer_rows: card_permission_footer_rows,
             selected: card_selected,
-            hovered: card_hovered,
             is_permission: card_is_permission,
             scrollbar: card_scrollbar,
         } = self.prepare_card(
@@ -325,6 +320,13 @@ impl TuiView {
                 .map(|c| c.body.width as usize)
                 .unwrap_or(0);
             rename_overlay::cursor_col(overlay, width)
+        });
+        let guidance_cursor_col = self.permission.as_ref().and_then(|state| {
+            let width = draw_card
+                .as_ref()
+                .map(|c| c.footer.width as usize)
+                .unwrap_or(0);
+            permission_overlay::guidance_cursor_col(state, width)
         });
         let draw_scrollbar = card_scrollbar;
         let draw_status = if screen.status.height > 0 {
@@ -646,18 +648,31 @@ impl TuiView {
                             layout,
                             &card_header_lines,
                             &card_body_lines,
-                            permission_choices,
-                            card_selected.unwrap_or(0),
-                            card_hovered,
+                            &card_permission_footer_rows,
                         );
+                        if let Some(col) = guidance_cursor_col {
+                            if layout.footer.height > 0 && layout.footer.width > 0 {
+                                let x = layout
+                                    .footer
+                                    .x
+                                    .saturating_add(col)
+                                    .min(layout.footer.right().saturating_sub(1));
+                                let y = layout.footer.bottom().saturating_sub(1);
+                                f.set_cursor_position(Position::new(x, y));
+                            }
+                        }
                         if permission_resize_needed {
                             let hint_area = if layout.header.height > 0 {
                                 layout.header
                             } else {
                                 layout.outer
                             };
+                            let w = hint_area.width as usize;
+                            let hint = truncate_cols("Resize · Esc deny", w);
+                            let pad =
+                                " ".repeat(w.saturating_sub(UnicodeWidthStr::width(hint.as_str())));
                             f.render_widget(
-                                Paragraph::new("Resize · Esc cancel").style(
+                                Paragraph::new(format!("{hint}{pad}")).style(
                                     Style::default()
                                         .fg(rgb(FG))
                                         .bg(rgb(super::super::PERMISSION_BG)),
@@ -888,13 +903,21 @@ impl TuiView {
             ghost: &ghost,
             overlay_height: self.overlay_view_height(),
         });
+        let perm_inner = permission_content_width(pass.screen.card.width as usize);
+        let footer_owners = state.footer_row_owners(perm_inner);
+        let layout_selected = if state.guidance_active {
+            1
+        } else {
+            state.selected
+        };
         Some(layout_permission_card(
             pass.screen.card,
             2,
             pass.request.permission_body_lines,
-            state.option_count() as u16,
+            &footer_owners,
             state.body_scroll,
-            state.selected,
+            layout_selected,
+            !state.guidance_active,
         ))
     }
 
@@ -934,7 +957,9 @@ impl TuiView {
             0
         };
         let permission_footer_lines = if let Some(state) = &self.permission {
-            state.option_count() as u16
+            state
+                .footer_row_owners(permission_content_width(column_width))
+                .len() as u16
         } else {
             1
         };

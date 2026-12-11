@@ -72,6 +72,14 @@ impl SessionRuntime {
                 }
                 None
             }
+            InputEvent::PermissionAction { prompt_id, action } => {
+                if self.replace_phase.is_none()
+                    && !delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    self.answer_permission_action(prompt_id, action, view);
+                }
+                None
+            }
             InputEvent::Line(line) => {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)

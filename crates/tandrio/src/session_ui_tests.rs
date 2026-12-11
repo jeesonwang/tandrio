@@ -366,6 +366,20 @@ impl<V: SessionView> SessionView for RecordingView<V> {
             ask.map(|(name, summary)| (name.to_string(), summary.to_string()));
         self.inner.set_permission_ask(ask);
     }
+    fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+        *self.permission_ask.lock().expect("permission_ask") = card.map(|card| {
+            let summary = card
+                .preview
+                .as_ref()
+                .map(tools::plain_text_preview)
+                .unwrap_or_else(|| card.summary.clone());
+            (card.name.clone(), summary)
+        });
+        self.inner.set_permission_card(card);
+    }
+    fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+        self.inner.set_permission_guidance(prompt_id, active);
+    }
     fn permission_resolved(&mut self, allowed: bool) {
         self.inner.permission_resolved(allowed);
     }
@@ -749,6 +763,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         queue: PromptQueueView::default(),
         active_ask: None,
         queued_asks: std::collections::VecDeque::new(),
+        guidance_editing_prompt: None,
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
@@ -3829,7 +3844,7 @@ async fn permission_a_grants_path_and_allows() {
 }
 
 #[tokio::test]
-async fn permission_w_enables_bypass_and_allows_current_call() {
+async fn permission_w_keeps_request_pending_and_slash_always_approve_enables_bypass() {
     let (permission, asks_rx) = InteractivePermission::pair();
     let hit = Arc::new(tokio::sync::Notify::new());
     let wrapped = Arc::new(NotifyOnRequest {
@@ -3881,14 +3896,33 @@ async fn permission_w_enables_bypass_and_allows_current_call() {
         "presented permission",
     )
     .await;
+    // Old `w` leaves the request pending and does not turn on bypass.
     input_tx.send(permission.capture_line("w")).unwrap();
+    sleep(Duration::from_millis(60)).await;
+    assert!(!permission.bypass());
+    assert!(!cwd.join("created.txt").exists());
+    assert!(permission.presented_prompt().is_some());
+
+    // Approve first call once with `y`, deny second call with `n` to end turn,
+    // then enable bypass cleanly via `/always-approve`.
+    input_tx.send(permission.capture_line("y")).unwrap();
     timeout(Duration::from_secs(2), async {
-        while !cwd.join("created.txt").exists() || !cwd.join("second.txt").exists() {
+        while !cwd.join("created.txt").exists() {
             sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("always-approved write should finish before exit");
+    .expect("y allows current call");
+    wait_fork_cond(
+        || permission.presented_prompt().is_some(),
+        "second permission ask",
+    )
+    .await;
+    input_tx.send(permission.capture_line("n")).unwrap();
+    input_tx
+        .send(InputEvent::Line("/always-approve".into()))
+        .unwrap();
+    wait_fork_cond(|| permission.bypass(), "bypass enabled via /always-approve").await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
 
     let code = timeout(Duration::from_secs(5), ui)
@@ -3897,14 +3931,8 @@ async fn permission_w_enables_bypass_and_allows_current_call() {
         .expect("ui task");
     assert_eq!(code, 0);
     assert!(cwd.join("created.txt").exists());
-    assert!(cwd.join("second.txt").exists());
+    assert!(!cwd.join("second.txt").exists());
     assert!(permission.bypass());
-    assert!(
-        timeout(Duration::from_millis(50), hit.notified())
-            .await
-            .is_err(),
-        "later protected calls must not request permission after always allow"
-    );
 }
 
 #[tokio::test]
@@ -15000,6 +15028,15 @@ impl SessionView for SharedTuiView {
     fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
         self.0.lock().unwrap().set_permission_preview(name, preview);
     }
+    fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+        self.0.lock().unwrap().set_permission_card(card);
+    }
+    fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+        self.0
+            .lock()
+            .unwrap()
+            .set_permission_guidance(prompt_id, active);
+    }
     fn permission_resolved(&mut self, allowed: bool) {
         self.0.lock().unwrap().permission_resolved(allowed);
     }
@@ -17730,4 +17767,292 @@ async fn interactive_and_scoped_child_permission_guidance_continues_from_parent_
     assert!(!scoped_root_perm.is_granted(&stale_grant));
 
     root_handle.shutdown_tree_with_report().await.unwrap();
+}
+
+#[tokio::test]
+async fn permission_w_does_not_enable_bypass_and_guidance_c_edits_and_runs_ahead_of_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let target = cwd.join("blocked.txt");
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let write_call = tool_call(
+        "call-write-w",
+        "write_file",
+        &serde_json::json!({
+            "path": target.to_string_lossy(),
+            "content": "should-not-write"
+        })
+        .to_string(),
+    );
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("", vec![write_call]),
+        }]),
+        completed_text("followed c guidance"),
+        completed_text("ran queued prompt"),
+    ]);
+    let (perm, mut asks_rx) = InteractivePermission::pair();
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        sampler,
+        chat,
+        perm.scoped_for_session(),
+        test_wiring(),
+    );
+    let mut rt = test_runtime();
+    rt.permission = perm.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+
+    let mut events = handle.subscribe().unwrap();
+    let _first = handle
+        .submit_prompt("initial write request".into())
+        .unwrap();
+
+    let ask = timeout(Duration::from_secs(2), asks_rx.recv())
+        .await
+        .expect("permission ask arrives")
+        .expect("ask open");
+    let pid = ask.prompt_id;
+    crate::session_ui::queue_permission_ask(&mut rt, &mut view, ask);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+
+    // Enqueue queued follow-up prompt before rejecting with guidance.
+    let queued_reply = handle
+        .submit_prompt("queued prompt after c".into())
+        .unwrap();
+
+    // `w` / `W` must NOT approve or turn on bypass.
+    rt.dispatch_input(perm.capture_line("w"), &mut view).await;
+    rt.dispatch_input(perm.capture_line("W"), &mut view).await;
+    assert!(!perm.bypass());
+    assert_eq!(rt.active_ask.as_ref().map(|a| a.prompt_id), Some(pid));
+
+    // Press `c` to enter guidance editor, then submit guidance text.
+    let enter_c = view
+        .handle_crossterm(crate::tui::test_support::key('c'))
+        .expect("c enters guidance");
+    rt.dispatch_input(enter_c, &mut view).await;
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("Esc back"));
+
+    for ch in "use summary only".chars() {
+        assert!(view
+            .handle_crossterm(crate::tui::test_support::key(ch))
+            .is_none());
+    }
+    let submit = view
+        .handle_crossterm(crate::tui::test_support::key_enter())
+        .expect("Enter submits non-blank guidance");
+    rt.dispatch_input(submit, &mut view).await;
+
+    let first_outcome = timeout(Duration::from_secs(3), async {
+        while let Some(ev) = events.recv().await {
+            if let SessionEvent::TurnEnded { outcome, .. } = ev {
+                return outcome;
+            }
+        }
+        panic!("event stream ended");
+    })
+    .await
+    .expect("first turn ended");
+    assert!(matches!(first_outcome, TurnOutcome::PermissionDenied));
+
+    let queued_outcome = timeout(Duration::from_secs(3), queued_reply.completion)
+        .await
+        .expect("queued prompt completed")
+        .expect("queued reply");
+    assert!(matches!(queued_outcome, TurnOutcome::Completed { .. }));
+    assert!(!target.exists());
+
+    let recorded = probe.requests.lock().unwrap();
+    assert!(recorded.len() >= 3);
+    assert!(recorded[1].items.iter().any(|item| {
+        matches!(item, ConversationItem::User(u) if u.content == "use summary only" && !u.interjection)
+    }));
+    assert!(recorded[2].items.iter().any(|item| {
+        matches!(item, ConversationItem::User(u) if u.content == "queued prompt after c")
+    }));
+}
+
+#[tokio::test]
+async fn permission_path_and_command_grants_scope_strictly_and_stale_actions_drop() {
+    use crate::session_ui::queue_permission_ask;
+    use crate::ui::PermissionAction;
+
+    let (permission, mut asks_rx) = InteractivePermission::pair();
+    let (handle, cwd) = spawn_scripted(
+        vec![
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call("w1", "write_file", r#"{"path":"a.rs","content":"one"}"#),
+                    tool_call("w2", "write_file", r#"{"path":"a.rs","content":"two"}"#),
+                    tool_call("w3", "write_file", r#"{"path":"b.rs","content":"three"}"#),
+                ],
+            ),
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "e1",
+                    "edit_file",
+                    r#"{"file_path":"a.rs","old_string":"two","new_string":"three"}"#,
+                )],
+            ),
+            completed_text("edit done"),
+            completed_with_calls(
+                "",
+                vec![
+                    tool_call("b1", "bash", r#"{"command":"echo first"}"#),
+                    tool_call("b2", "bash", r#"{"command":"echo first"}"#),
+                    tool_call("b3", "bash", r#"{"command":"echo second"}"#),
+                ],
+            ),
+            completed_text("all scoped tools complete"),
+        ],
+        permission.clone(),
+    )
+    .await;
+
+    let mut rt = runtime_with_handle(handle);
+    rt.permission = permission.clone();
+    let mut view = TuiView::headless_for_test(90, 24);
+    let turn1 = rt.handle.submit_prompt("write files".into()).unwrap();
+
+    // 1. write_file a.rs -> allow for this session via `a`.
+    let ask_w1 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_id = ask_w1.prompt_id;
+    assert_eq!(ask_w1.name, "write_file");
+    queue_permission_ask(&mut rt, &mut view, ask_w1);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    assert!(
+        !view
+            .test_backend()
+            .to_string()
+            .contains("Session approval:"),
+        "write_file a.rs already clearly shows its target:\n{}",
+        view.test_backend()
+    );
+    let act_a = view
+        .handle_crossterm(crate::tui::test_support::key('a'))
+        .expect("a emits AllowSession");
+    rt.dispatch_input(act_a, &mut view).await;
+
+    // w2 (write_file a.rs) must reuse the session grant without prompting; next ask MUST be w3 (write_file b.rs).
+    let ask_w3 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_w3.name, "write_file");
+    assert!(
+        ask_w3.summary.contains("b.rs"),
+        "expected b.rs, got {}",
+        ask_w3.summary
+    );
+    queue_permission_ask(&mut rt, &mut view, ask_w3);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let act_deny_w3 = view
+        .handle_crossterm(crate::tui::test_support::key('n'))
+        .expect("n emits Deny");
+    rt.dispatch_input(act_deny_w3, &mut view).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), turn1.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::PermissionDenied
+    ));
+
+    // 2. e1 (edit_file a.rs) must still prompt because tool differs from write_file.
+    let turn2 = rt.handle.submit_prompt("edit a.rs".into()).unwrap();
+    let ask_e1 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_e1.name, "edit_file");
+    queue_permission_ask(&mut rt, &mut view, ask_e1);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let act_y_e1 = view
+        .handle_crossterm(crate::tui::test_support::key('y'))
+        .expect("y emits AllowOnce");
+    rt.dispatch_input(act_y_e1, &mut view).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(3), turn2.completion)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+
+    // 3. b1 (bash `echo first`) -> allow for this session via `a`.
+    let turn3 = rt.handle.submit_prompt("run bash commands".into()).unwrap();
+    let ask_b1 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_b1.name, "bash");
+    assert!(ask_b1.summary.contains("echo first"));
+    queue_permission_ask(&mut rt, &mut view, ask_b1);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+    let act_a_b1 = view
+        .handle_crossterm(crate::tui::test_support::key('a'))
+        .expect("a emits AllowSession");
+    rt.dispatch_input(act_a_b1, &mut view).await;
+
+    // b2 (`echo first`) must auto-run without prompt; next prompt MUST be b3 (`echo second`).
+    let ask_b3 = timeout(Duration::from_secs(3), asks_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask_b3.name, "bash");
+    assert!(ask_b3.summary.contains("echo second"));
+    let p_b3 = ask_b3.prompt_id;
+    queue_permission_ask(&mut rt, &mut view, ask_b3);
+    view.draw().unwrap();
+    rt.publish_presented_permission(&view);
+
+    // Stale PermissionActions for an old prompt_id must not grant b3 or open guidance editor.
+    for action in [
+        PermissionAction::AllowSession,
+        PermissionAction::EditGuidance,
+        PermissionAction::SubmitGuidance("hijack".into()),
+    ] {
+        rt.dispatch_input(
+            InputEvent::PermissionAction {
+                prompt_id: stale_id,
+                action,
+            },
+            &mut view,
+        )
+        .await;
+    }
+    assert_eq!(rt.active_ask.as_ref().map(|a| a.prompt_id), Some(p_b3));
+    assert!(!permission.is_granted(&PermissionGrant::Command {
+        command: "echo second".into()
+    }));
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("Esc deny"));
+
+    let act_y_b3 = view
+        .handle_crossterm(crate::tui::test_support::key('y'))
+        .expect("y allows b3 once");
+    rt.dispatch_input(act_y_b3, &mut view).await;
+
+    let outcome = timeout(Duration::from_secs(3), turn3.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(std::fs::read_to_string(cwd.join("a.rs")).unwrap(), "three");
+    assert!(!cwd.join("b.rs").exists());
 }

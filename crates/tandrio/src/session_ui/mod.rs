@@ -1047,6 +1047,15 @@ mod tests {
         fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
             self.inner.set_permission_ask(ask);
         }
+        fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+            self.inner.set_permission_preview(name, preview);
+        }
+        fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+            self.inner.set_permission_card(card);
+        }
+        fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+            self.inner.set_permission_guidance(prompt_id, active);
+        }
         fn permission_resolved(&mut self, allowed: bool) {
             self.inner.permission_resolved(allowed);
         }
@@ -3339,6 +3348,15 @@ id = "gpt-5-mini"
             fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
                 self.inner.set_permission_ask(ask);
             }
+            fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+                self.inner.set_permission_preview(name, preview);
+            }
+            fn set_permission_card(&mut self, card: Option<&crate::ui::PermissionCardSnapshot>) {
+                self.inner.set_permission_card(card);
+            }
+            fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
+                self.inner.set_permission_guidance(prompt_id, active);
+            }
             fn permission_resolved(&mut self, allowed: bool) {
                 self.inner.permission_resolved(allowed);
             }
@@ -3775,6 +3793,7 @@ models = [{ id = "a-model" }]
         queue: PromptQueueView::default(),
         active_ask: None,
         queued_asks: std::collections::VecDeque::new(),
+        guidance_editing_prompt: None,
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,

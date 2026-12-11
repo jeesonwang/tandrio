@@ -8,16 +8,17 @@ use ratatui::text::{Line, Span};
 use super::overlay_blocks_modified_char;
 use crate::tui::app::{compose_style, truncate_cols, TuiView};
 use crate::tui::card::{
-    permission_digit_index, permission_option_line, permission_title, wrap_card_lines,
-    PermissionCardState, PERMISSION_DOUBLE_CLICK_MS,
+    permission_digit_index, permission_title, truncate_width, wrap_card_lines, PermissionCardState,
+    PermissionChoice, PERMISSION_DOUBLE_CLICK_MS,
 };
 use crate::tui::clipboard::CopyKind;
+use crate::tui::input_box::edit_window;
 use crate::tui::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
     TextPoint, TextSelection,
 };
 use crate::tui::{LineStyle, ACCENT_PRIMARY, FG};
-use crate::ui::{InputEvent, SessionView, ToastKind};
+use crate::ui::{InputEvent, PermissionAction, SessionView, ToastKind};
 
 #[derive(Clone, Debug)]
 pub(crate) struct PermissionTextSelectionState {
@@ -27,25 +28,174 @@ pub(crate) struct PermissionTextSelectionState {
     pub lines: Vec<Option<SelectableLine>>,
 }
 
+fn emit_choice_event(view: &mut TuiView, choice: PermissionChoice) -> Option<InputEvent> {
+    let prompt_id = view.permission.as_ref().and_then(|state| state.prompt_id);
+    if let Some(prompt_id) = prompt_id {
+        return Some(InputEvent::PermissionAction {
+            prompt_id,
+            action: choice.action(),
+        });
+    }
+    if choice.key == 'c' {
+        if let Some(state) = view.permission.as_mut().filter(|s| s.can_guide) {
+            state.guidance_active = true;
+            state.hovered = None;
+            return None;
+        }
+    }
+    Some(InputEvent::Line(choice.submit.into()))
+}
+
+fn scroll_guidance_or_card_body(view: &mut TuiView, step: i32) {
+    if view.permission.as_ref().is_some_and(|s| s.edit_preview) {
+        if !view.subagent_view_stack.is_empty() {
+            view.scroll_subagent_view(step);
+        } else {
+            view.scroll_by(step);
+        }
+    } else {
+        scroll(view, step);
+    }
+}
+
+fn handle_guidance_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> {
+    match key.code {
+        KeyCode::PageUp => {
+            let step = if view.permission.as_ref().is_some_and(|s| s.edit_preview) {
+                view.transcript_page_step()
+            } else {
+                page(view) as i32
+            };
+            scroll_guidance_or_card_body(view, -step);
+            return None;
+        }
+        KeyCode::PageDown => {
+            let step = if view.permission.as_ref().is_some_and(|s| s.edit_preview) {
+                view.transcript_page_step()
+            } else {
+                page(view) as i32
+            };
+            scroll_guidance_or_card_body(view, step);
+            return None;
+        }
+        _ => {}
+    }
+    if overlay_blocks_modified_char(&key) {
+        return None;
+    }
+    let prompt_id = view.permission.as_ref()?.prompt_id;
+    match key.code {
+        KeyCode::Esc => {
+            view.last_permission_click = None;
+            view.permission_press = None;
+            if let Some(prompt_id) = prompt_id {
+                Some(InputEvent::PermissionAction {
+                    prompt_id,
+                    action: PermissionAction::CancelGuidance,
+                })
+            } else {
+                if let Some(state) = view.permission.as_mut() {
+                    state.guidance_active = false;
+                }
+                None
+            }
+        }
+        KeyCode::Enter
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            let text = view
+                .permission
+                .as_ref()
+                .map(|s| s.guidance_editor.buffer.clone())
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                return None;
+            }
+            if let Some(prompt_id) = prompt_id {
+                Some(InputEvent::PermissionAction {
+                    prompt_id,
+                    action: PermissionAction::SubmitGuidance(text),
+                })
+            } else {
+                Some(InputEvent::Line(text))
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(state) = view.permission.as_mut() {
+                state.guidance_editor.backspace();
+            }
+            None
+        }
+        KeyCode::Delete => {
+            if let Some(state) = view.permission.as_mut() {
+                state.guidance_editor.delete();
+            }
+            None
+        }
+        KeyCode::Left => {
+            if let Some(state) = view.permission.as_mut() {
+                state.guidance_editor.move_left();
+            }
+            None
+        }
+        KeyCode::Right => {
+            if let Some(state) = view.permission.as_mut() {
+                state.guidance_editor.move_right();
+            }
+            None
+        }
+        KeyCode::Home => {
+            if let Some(state) = view.permission.as_mut() {
+                state.guidance_editor.move_home();
+            }
+            None
+        }
+        KeyCode::End => {
+            if let Some(state) = view.permission.as_mut() {
+                state.guidance_editor.move_end();
+            }
+            None
+        }
+        KeyCode::Char(c) if !c.is_control() => {
+            if let Some(state) = view.permission.as_mut() {
+                state.guidance_editor.insert_char(c);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent> {
+    if view
+        .permission
+        .as_ref()
+        .is_some_and(|state| state.guidance_active)
+    {
+        return handle_guidance_key(view, key);
+    }
     let state = view.permission.as_ref()?;
+    let choices = state.choices();
     let shortcut = match key.code {
-        KeyCode::Char(ch) => permission_digit_index(ch).or_else(|| {
-            state
-                .choices()
-                .iter()
-                .position(|choice| choice.key == ch.to_ascii_lowercase())
-        }),
+        KeyCode::Char(ch) => permission_digit_index(ch)
+            .filter(|&idx| idx < choices.len())
+            .or_else(|| {
+                choices
+                    .iter()
+                    .position(|choice| choice.key == ch.to_ascii_lowercase())
+            }),
         _ => None,
     };
     if !context_visible(view)
         && shortcut
-            .and_then(|idx| state.choices().get(idx))
+            .and_then(|idx| choices.get(idx))
             .is_some_and(|c| c.key != 'n')
     {
         SessionView::toast(
             view,
-            "Resize to review command · Esc cancel",
+            "Resize to review command · Esc deny",
             Duration::from_secs(3),
             ToastKind::Info,
         );
@@ -110,9 +260,21 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
             move_selection(view, 1);
             None
         }
+        KeyCode::Left | KeyCode::Right => None,
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => None,
         KeyCode::Enter => submit_selection(view),
-        KeyCode::Esc => Some(InputEvent::Line("n".into())),
+        KeyCode::Esc => {
+            view.last_permission_click = None;
+            view.permission_press = None;
+            if let Some(prompt_id) = view.permission.as_ref().and_then(|s| s.prompt_id) {
+                Some(InputEvent::PermissionAction {
+                    prompt_id,
+                    action: PermissionAction::Deny,
+                })
+            } else {
+                Some(InputEvent::Line("n".into()))
+            }
+        }
         KeyCode::Char(_) => submit_index(view, shortcut?),
         _ => None,
     }
@@ -257,22 +419,34 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
         insert(layout.body, row, text, joiner);
     }
 
-    for (row, (idx, _)) in layout.row_hits.iter().enumerate() {
-        let line = permission_option_line(
-            state.choices(),
-            *idx,
-            state.selected == *idx,
-            state.hovered == Some(*idx),
-            layout.footer.width as usize,
+    let footer_rows = state.footer_rows(layout.footer.width as usize);
+    for (row, entry) in layout
+        .visible_footer
+        .clone()
+        .filter_map(|idx| footer_rows.get(idx))
+        .enumerate()
+    {
+        insert(
+            layout.footer,
+            row,
+            entry.text.clone(),
+            SelectionJoiner::Newline,
         );
-        let text = line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect::<String>();
-        insert(layout.footer, row, text, SelectionJoiner::Newline);
     }
     Some((area, lines))
+}
+
+pub(crate) fn guidance_cursor_col(state: &PermissionCardState, width: usize) -> Option<u16> {
+    if !state.guidance_active || width == 0 {
+        return None;
+    }
+    let budget = width.saturating_sub(2);
+    let (_, col) = edit_window(
+        &state.guidance_editor.buffer,
+        state.guidance_editor.cursor,
+        budget,
+    );
+    Some(2u16.saturating_add(col as u16))
 }
 
 pub(crate) fn move_selection(view: &mut TuiView, delta: i32) {
@@ -291,14 +465,17 @@ pub(crate) fn submit_selection(view: &mut TuiView) -> Option<InputEvent> {
 
 pub(crate) fn submit_index(view: &mut TuiView, idx: usize) -> Option<InputEvent> {
     let state = view.permission.as_ref()?;
-    let choice = state.choices().get(idx)?;
+    if state.guidance_active {
+        return None;
+    }
+    let choice = *state.choices().get(idx)?;
     if choice.key != 'n' && !view.permission_presented() {
         return None;
     }
     if choice.key != 'n' && !context_visible(view) {
         SessionView::toast(
             view,
-            "Resize to review command · Esc cancel",
+            "Resize to review command · Esc deny",
             Duration::from_secs(3),
             ToastKind::Info,
         );
@@ -308,7 +485,7 @@ pub(crate) fn submit_index(view: &mut TuiView, idx: usize) -> Option<InputEvent>
     state.select(idx);
     view.last_permission_click = None;
     view.permission_press = None;
-    Some(InputEvent::Line(state.submit_key().into()))
+    emit_choice_event(view, choice)
 }
 
 pub(crate) fn handle_hover(view: &mut TuiView, col: u16, row: u16) {
@@ -489,6 +666,146 @@ fn expand_hint(width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
         .collect()
 }
 
+fn scope_rows(label: &str, width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
+    wrap_card_lines(&format!("Session approval: {label}"), width)
+        .into_iter()
+        .map(|text| {
+            (
+                Line::from(Span::styled(text, Style::default().fg(rgb(ACCENT_PRIMARY)))),
+                SelectionJoiner::Newline,
+            )
+        })
+        .collect()
+}
+
+fn header_shows_full_text(text: &str, needle: &str, width: usize) -> bool {
+    !needle.is_empty()
+        && unicode_width::UnicodeWidthStr::width(text) <= width
+        && text.contains(needle)
+}
+
+fn non_mcp_scope_clearly_shown(
+    state: &PermissionCardState,
+    label: &str,
+    collapsed_truncated: bool,
+    width: usize,
+) -> bool {
+    if collapsed_truncated {
+        return false;
+    }
+    if state.command.as_deref() == Some(label) {
+        return true;
+    }
+    let Some((grant_tool, grant_target)) = label.split_once(' ') else {
+        return false;
+    };
+    let header = state.header_tool_line();
+    let tool_matches = header == grant_tool
+        || (grant_tool == "edit_file" && header.starts_with("Edit"))
+        || (grant_tool == "write_file" && header.starts_with("Write"))
+        || state.summary.contains(grant_tool);
+    tool_matches
+        && !grant_target.is_empty()
+        && summary_contains_exact_token(&state.summary, grant_target)
+        && unicode_width::UnicodeWidthStr::width(header.as_str()) <= width
+}
+
+fn summary_contains_exact_token(summary: &str, target: &str) -> bool {
+    summary
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, '?' | ',' | ';' | '"' | '\'' | '`'))
+        .any(|token| token == target)
+}
+
+fn append_ellipsis(line: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if line.ends_with('…') {
+        return line.to_string();
+    }
+    let with_ellipsis = format!("{line}…");
+    if unicode_width::UnicodeWidthStr::width(with_ellipsis.as_str()) <= width {
+        with_ellipsis
+    } else {
+        let head = truncate_width(line, width.saturating_sub(1));
+        format!("{head}…")
+    }
+}
+
+fn mcp_body_rows(
+    state: &PermissionCardState,
+    mcp: &tools::McpDisplay,
+    width: usize,
+    mut rows: Vec<(Line<'static>, SelectionJoiner)>,
+) -> Vec<(Line<'static>, SelectionJoiner)> {
+    const COLLAPSED_MCP_ROWS: usize = 3;
+    const EXPANDED_MCP_ARGS_CAP: usize = 4096;
+
+    let clean_args = crate::tui::transcript::sanitize_user_visible(&mcp.arguments_preview);
+    let header_clear = state
+        .grant_label
+        .as_deref()
+        .is_some_and(|label| header_shows_full_text(&state.header_tool_line(), label, width));
+
+    if !state.expanded {
+        let base = if clean_args.is_empty() {
+            "Current arguments: (none)".to_string()
+        } else {
+            format!("Current arguments: {clean_args}")
+        };
+        let mut wrapped = wrap_card_lines(&base, width);
+        let needs_collapse = wrapped.len() > COLLAPSED_MCP_ROWS || mcp.arguments_truncated;
+        if wrapped.len() > COLLAPSED_MCP_ROWS {
+            wrapped.truncate(COLLAPSED_MCP_ROWS);
+        }
+        if needs_collapse {
+            if let Some(last) = wrapped.last_mut() {
+                *last = append_ellipsis(last, width);
+            }
+        }
+        for line in wrapped {
+            rows.push((
+                Line::from(Span::styled(line, Style::default().fg(rgb(FG)))),
+                SelectionJoiner::Newline,
+            ));
+        }
+        if state.can_allow_session && !header_clear {
+            if let Some(label) = state.grant_label.as_deref() {
+                rows.extend(scope_rows(label, width));
+            }
+        }
+        if needs_collapse {
+            rows.extend(expand_hint(width));
+        }
+        return rows;
+    }
+
+    let ui_truncated = clean_args.len() > EXPANDED_MCP_ARGS_CAP;
+    let clamped = if ui_truncated {
+        tools::clamp_display_text(&clean_args, EXPANDED_MCP_ARGS_CAP)
+    } else {
+        clean_args
+    };
+    let arg_text = if clamped.is_empty() {
+        if mcp.arguments_truncated {
+            "Current arguments: (none)…".to_string()
+        } else {
+            "Current arguments: (none)".to_string()
+        }
+    } else if ui_truncated || mcp.arguments_truncated {
+        format!("Current arguments: {clamped}…")
+    } else {
+        format!("Current arguments: {clamped}")
+    };
+    rows.extend(plain_rows(&arg_text, width));
+    if state.can_allow_session {
+        if let Some(label) = state.grant_label.as_deref() {
+            rows.extend(scope_rows(label, width));
+        }
+    }
+    rows
+}
+
 fn body_rows_with_joiners(
     state: &PermissionCardState,
     width: usize,
@@ -508,6 +825,9 @@ fn body_rows_with_joiners(
             .collect(),
         None => Vec::new(),
     };
+    if let Some(mcp) = state.mcp_display.as_ref() {
+        return mcp_body_rows(state, mcp, width, prefix_rows);
+    }
     let detail_rows = if let Some(command) = &state.command {
         let logical = crate::tui::tool_renderers::command_line(command);
         crate::tui::render::wrap_logical_line(&logical, width)
@@ -533,6 +853,13 @@ fn body_rows_with_joiners(
         plain_rows(details, width)
     } else {
         prefix_rows.extend(plain_rows(&state.summary, width));
+        if state.can_allow_session {
+            if let Some(label) = state.grant_label.as_deref() {
+                if state.expanded || !non_mcp_scope_clearly_shown(state, label, false, width) {
+                    prefix_rows.extend(scope_rows(label, width));
+                }
+            }
+        }
         return prefix_rows;
     };
     let description_rows =
@@ -542,23 +869,39 @@ fn body_rows_with_joiners(
             Vec::new()
         };
     const COLLAPSED_BODY: usize = 4;
-    if !state.expanded && description_rows.len() + detail_rows.len() > COLLAPSED_BODY + 1 {
+    let total_details = detail_rows.len();
+    if !state.expanded && description_rows.len() + total_details > COLLAPSED_BODY + 1 {
         let desc_keep = if state.details.is_some() {
             // Keep the delivery mode and target visible even for a long message.
             description_rows.len().min(COLLAPSED_BODY - 1)
         } else {
             COLLAPSED_BODY
-                .saturating_sub(detail_rows.len())
+                .saturating_sub(total_details)
                 .min(description_rows.len())
         };
         let detail_keep = COLLAPSED_BODY - desc_keep;
+        let command_truncated = detail_keep < total_details;
         prefix_rows.extend(description_rows.into_iter().take(desc_keep));
         prefix_rows.extend(detail_rows.into_iter().take(detail_keep));
+        if state.can_allow_session {
+            if let Some(label) = state.grant_label.as_deref() {
+                if !non_mcp_scope_clearly_shown(state, label, command_truncated, width) {
+                    prefix_rows.extend(scope_rows(label, width));
+                }
+            }
+        }
         prefix_rows.extend(expand_hint(width));
         return prefix_rows;
     }
     prefix_rows.extend(description_rows);
     prefix_rows.extend(detail_rows);
+    if state.can_allow_session {
+        if let Some(label) = state.grant_label.as_deref() {
+            if state.expanded || !non_mcp_scope_clearly_shown(state, label, false, width) {
+                prefix_rows.extend(scope_rows(label, width));
+            }
+        }
+    }
     prefix_rows
 }
 

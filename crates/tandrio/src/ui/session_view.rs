@@ -28,6 +28,18 @@ pub struct RailTaskSnapshot {
     pub records: Option<Vec<tools::TaskRecordSnapshot>>,
 }
 
+/// Snapshot of an active permission ask passed to the UI.
+#[derive(Clone, Debug)]
+pub struct PermissionCardSnapshot {
+    pub prompt_id: uuid::Uuid,
+    pub name: String,
+    pub summary: String,
+    pub preview: Option<tools::PermissionPreview>,
+    pub can_allow_session: bool,
+    pub can_guide: bool,
+    pub grant_label: Option<String>,
+}
+
 pub trait SessionView: Send {
     fn echo_user(&mut self, text: &str);
     fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
@@ -45,10 +57,23 @@ pub trait SessionView: Send {
             text = format!("{reason}\n{}", tools::sanitize_display_text(&text));
         }
         if !preview.requirement.allows_reusable() {
-            text.push_str("\n1/y Allow once · 2/n Reject");
+            text.push_str("\n1/y Allow once · 2/n Deny");
         }
         self.set_permission_ask(Some((name, &text)));
     }
+    fn set_permission_card(&mut self, card: Option<&PermissionCardSnapshot>) {
+        match card {
+            Some(card) => {
+                if let Some(preview) = card.preview.as_ref() {
+                    self.set_permission_preview(&card.name, preview);
+                } else {
+                    self.set_permission_ask(Some((&card.name, &card.summary)));
+                }
+            }
+            None => self.set_permission_ask(None),
+        }
+    }
+    fn set_permission_guidance(&mut self, _prompt_id: uuid::Uuid, _active: bool) {}
     /// Text hosts present synchronously. The terminal waits for a committed frame.
     fn permission_presented(&self) -> bool {
         true

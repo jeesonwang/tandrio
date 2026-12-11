@@ -1095,7 +1095,7 @@ pub(crate) fn apply_replaced_session_to_view(
     items: &[ConversationItem],
 ) {
     view.set_queue(queue);
-    view.set_permission_ask(None);
+    view.set_permission_card(None);
     view.set_subagents(&[]);
     view.set_running_tasks(&[]);
     view.bind_rail_tasks("", 0);
@@ -1129,17 +1129,58 @@ pub(crate) async fn confirm_delete(
     *delete_rx = Some(handle.spawn_delete());
 }
 
-pub(crate) fn show_queued_permission(view: &mut dyn SessionView, ask: Option<&PermissionAsk>) {
+pub(crate) fn permission_grant_label(
+    grant: Option<&tools::PermissionGrant>,
+    cwd: &Path,
+) -> Option<String> {
+    let grant = grant?;
+    match grant {
+        tools::PermissionGrant::Path { tool, path } => {
+            let norm_cwd = tools::normalize_path(cwd.to_path_buf());
+            let display = tools::workspace_display_path(&norm_cwd, path);
+            let display = tools::sanitize_display_text(&display);
+            Some(format!("{tool} {display}"))
+        }
+        tools::PermissionGrant::Command { command } => Some(tools::sanitize_display_text(command)),
+        tools::PermissionGrant::McpTool { server, tool, .. } => Some(format!(
+            "{} / {}",
+            tools::sanitize_display_text(server),
+            tools::sanitize_display_text(tool)
+        )),
+    }
+}
+
+pub(crate) fn permission_card_snapshot(
+    ask: &PermissionAsk,
+    cwd: &Path,
+) -> crate::ui::PermissionCardSnapshot {
+    let can_allow_session = ask.allows_reusable();
+    crate::ui::PermissionCardSnapshot {
+        prompt_id: ask.prompt_id,
+        name: ask.display_name(),
+        summary: ask.summary.clone(),
+        preview: ask.preview.clone(),
+        can_allow_session,
+        can_guide: ask.has_active_turn(),
+        grant_label: if can_allow_session {
+            permission_grant_label(ask.grant.as_ref(), cwd)
+        } else {
+            None
+        },
+    }
+}
+
+pub(crate) fn show_queued_permission(
+    view: &mut dyn SessionView,
+    ask: Option<&PermissionAsk>,
+    cwd: &Path,
+) {
     match ask {
         Some(ask) => {
-            let name = ask.display_name();
-            if let Some(preview) = ask.preview.as_ref() {
-                view.set_permission_preview(&name, preview);
-            } else {
-                view.set_permission_ask(Some((&name, &ask.summary)));
-            }
+            let snapshot = permission_card_snapshot(ask, cwd);
+            view.set_permission_card(Some(&snapshot));
         }
-        None => view.set_permission_ask(None),
+        None => view.set_permission_card(None),
     }
 }
 
@@ -1155,25 +1196,32 @@ pub(crate) fn queue_permission_ask(
         rt.queued_asks.push_back(ask);
         return;
     }
-    show_queued_permission(view, Some(&ask));
+    rt.guidance_editing_prompt = None;
+    let cwd = rt.handle.cwd();
+    show_queued_permission(view, Some(&ask), &cwd);
     rt.active_ask = Some(ask);
 }
 
 pub(crate) fn promote_permission_ask(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    rt.guidance_editing_prompt = None;
     drop_closed_queued(rt);
+    let cwd = rt.handle.cwd();
     while let Some(next) = rt.queued_asks.pop_front() {
         if next.reply.is_closed() {
             continue;
         }
-        show_queued_permission(view, Some(&next));
+        show_queued_permission(view, Some(&next), &cwd);
         rt.active_ask = Some(next);
         return;
     }
-    view.set_permission_ask(None);
+    view.set_permission_card(None);
 }
 
 pub(crate) fn settle_idle_permissions(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
     let dropped_active = take_closed_active(rt);
+    if dropped_active {
+        rt.guidance_editing_prompt = None;
+    }
     drop_closed_queued(rt);
     if rt.active_ask.is_some() {
         return;
@@ -1181,16 +1229,18 @@ pub(crate) fn settle_idle_permissions(rt: &mut SessionRuntime, view: &mut dyn Se
     if !dropped_active && rt.queued_asks.is_empty() {
         return;
     }
+    let cwd = rt.handle.cwd();
     while let Some(next) = rt.queued_asks.pop_front() {
         if next.reply.is_closed() {
             continue;
         }
-        show_queued_permission(view, Some(&next));
+        rt.guidance_editing_prompt = None;
+        show_queued_permission(view, Some(&next), &cwd);
         rt.active_ask = Some(next);
         return;
     }
     if dropped_active {
-        view.set_permission_ask(None);
+        view.set_permission_card(None);
     }
 }
 
