@@ -3,7 +3,7 @@
 日期：2026-11-30  
 状态：待评审  
 范围：`Cargo.toml`、`crates/tools`、`crates/shell`  
-参考：`Qwen Code (HEAD c66e3b5a)`：`packages/core/src/core/coreToolScheduler.ts:1760`（`isToolCallConcurrencySafe`）、`packages/core/src/utils/shellAstParser.ts`（`isShellCommandReadOnlyAST` / `classifyShellCommandSafety`）、`packages/core/src/utils/shell-safety-rules.ts`、`packages/core/src/utils/git-config-safety.ts`
+参考：`Qwen Code (HEAD 4e151380)`：`packages/core/src/core/coreToolScheduler.ts:1792-1826`（`isToolCallConcurrencySafe`）、`packages/core/src/utils/shellReadOnlyChecker.ts`（`isShellCommandReadOnly`）、`packages/core/src/utils/shellAstParser.ts`（`isShellCommandReadOnlyAST` / `classifyShellCommandSafety`）、`packages/core/src/utils/shell-safety-rules.ts`、`packages/core/src/utils/git-config-safety.ts`
 
 ## 1. 背景与动机（Intent & Why）
 
@@ -12,7 +12,7 @@
 本次改造目标是在派发前基于 **Shell AST 结构** 判断 `bash` 命令是否只读：
 
 - **不采纳 Codex 直接信任模型的做法**（Codex 无条件认为 shell 可并行），而是严格依据命令内容判定，只有确认为只读的命令才允许并发；语法错误、未知命令、写操作或环境风险一律 fail-closed 按独占串行（`Exclusive`）处理。
-- **不采纳 Qwen 已标 `@deprecated` 的字符串匹配版 `isShellCommandReadOnly`**（Qwen Code 的 `coreToolScheduler.ts:1787` 因 `web-tree-sitter` WASM 异步初始化限制而暂时退回同步正则版）；Tandrio 为原生 Rust 工程，直接引入原生 `tree-sitter` 与 `tree-sitter-bash` 即可**纯同步、微秒级**运行完整 AST 形状判定，避免正则版在引号、嵌套替换、续行和换行拆分上的结构性缺陷。
+- **与 Qwen Code 调度器有意识地取不同保守度**：Qwen Code 的调度分区（`coreToolScheduler.ts:1792-1826`，于 `coreToolScheduler.ts:1819` 调用同步正则版 `isShellCommandReadOnly`）是**故意**使用同步正则版判定只读的，原因有二——分区必须同步运行，且正则版刻意比 AST 版更保守；AST 版（`isShellCommandReadOnlyAST` / `isShellCommandReadOnlyASTInDirectory`）在 Qwen 中用于权限判定等场景（见 `permission-manager.ts:740-742`、`memory-scoped-agent-config.ts:350`、`hosted-monitor-session.ts:80`），而非调度分区。另外 Qwen 调度分区有一条例外：`source === 'code_mode'` 来源的 shell 调用（`canonicalName === ToolNames.SHELL && kind === Kind.Execute`，`coreToolScheduler.ts:1803-1810`；若入参被 hook 替换则 `isConcurrencySafe` 于 `L1878-1888` 屏蔽 `source` 使豁免失效，headless 分区亦不传 `source`）在调度分区中无条件并发。Tandrio 为原生 Rust 工程，直接引入原生 `tree-sitter` 与 `tree-sitter-bash` 在调度侧做**纯同步、微秒级** AST 判定——允许并发的命令范围比 Qwen 的同步正则调度器更宽（保守程度低于 Qwen 调度器，并非填补 Qwen 调度器的短板），以换取对 `rg`/`sort`/`tree`/`uniq`/`printf`、`2>&1` 等常见只读命令的更高并行度并规避正则版解析缺陷，同时在 Tandrio 侧额外通过移除 `cd`/顶层赋值、本地 `.git/config` 探测与 `ShellState.exports` 校验收紧安全边界。
 
 同时，摸底现状发现两项必须在本设计内一并闭环的基础设施缺口：
 1. `FileOpLock`（[file_op_lock.rs](file:///Users/wjs/work/ossp/tandrio/crates/tools/src/file_op_lock.rs#L23-L41)）仅有路径粒度的 `SharedPath` / `WritePath` 与全局独占 `Exclusive`，缺少“全局共享读（`SharedRead`）”模式；
