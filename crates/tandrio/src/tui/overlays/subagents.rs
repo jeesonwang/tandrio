@@ -458,6 +458,7 @@ mod tests {
             activity_summary: None,
             segment_started_at: None,
             waiting_for_approval: false,
+            can_background_bash: true,
         }
     }
 

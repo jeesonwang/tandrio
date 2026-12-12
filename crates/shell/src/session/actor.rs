@@ -10248,7 +10248,7 @@ impl SessionActor {
                     }
                     let bash = self.turn_ctx.bridge.bash.clone();
                     tokio::spawn(async move {
-                        let result = bash.transfer().await;
+                        let result = bash.transfer_all().await;
                         let _ = respond_to.send(result);
                     });
                 }

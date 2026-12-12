@@ -3126,6 +3126,7 @@ mod tests {
             activity_summary: Some("original activity".into()),
             segment_started_at: Some(now().to_rfc3339()),
             waiting_for_approval: false,
+            can_background_bash: true,
         };
         t.push_entry(subagent_row_entry(
             EntryId(99),
@@ -3227,6 +3228,7 @@ mod tests {
             activity_summary: None,
             segment_started_at: Some(now().to_rfc3339()),
             waiting_for_approval: false,
+            can_background_bash: true,
         };
         t.push_entry(subagent_row_entry(
             EntryId(101),

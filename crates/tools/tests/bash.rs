@@ -3057,3 +3057,81 @@ async fn task_output_length_zero_and_continuous_utf8_json_cap_pagination_regress
 
     log_store.quiesce_for_delete().await;
 }
+
+#[tokio::test]
+async fn transfer_all_partial_success_on_capacity_full_keeps_overflow_in_foreground() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = Arc::new(fg_tool().with_background_max_runtime(Duration::from_secs(5)));
+
+    // Occupy 30 of 32 active background slots, leaving 2 slots free.
+    let mut prefill = Vec::new();
+    for _ in 0..30 {
+        prefill.push(tool.tasks.reserve_capacity().expect("slot available"));
+    }
+
+    let mut handles = Vec::new();
+    for i in 0..3 {
+        let runner = Arc::clone(&tool);
+        let context = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+            .with_call_id(format!("fg-call-{i}"))
+            .with_read_only_bash(true);
+        handles.push(tokio::spawn(async move {
+            runner
+                .run(
+                    &context,
+                    BashArgs {
+                        command: "sleep 30".into(),
+                        timeout: None,
+                        description: None,
+                        block_until_ms: None,
+                    },
+                )
+                .await
+        }));
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tool.registry.active_calls().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all 3 foreground bash processes must spawn");
+
+    let outcome = tool
+        .registry
+        .transfer_all()
+        .await
+        .expect("transfer_all must return partial outcome");
+    assert_eq!(outcome.task_ids.len(), 2, "{outcome:?}");
+    assert_eq!(outcome.remaining_foreground, 1, "{outcome:?}");
+    assert!(
+        outcome
+            .failure_reason
+            .as_deref()
+            .is_some_and(|msg| msg.contains("32")),
+        "{outcome:?}"
+    );
+    assert_eq!(tool.registry.active_calls().len(), 1);
+
+    // Free 1 background slot and verify the remaining foreground command can now move too.
+    drop(prefill.pop());
+    let second = tool
+        .registry
+        .transfer_all()
+        .await
+        .expect("remaining foreground command should move after slot freed");
+    assert_eq!(second.task_ids.len(), 1, "{second:?}");
+    assert_eq!(second.remaining_foreground, 0, "{second:?}");
+    assert!(tool.registry.active_calls().is_empty());
+
+    for handle in handles {
+        let res = handle.await.unwrap();
+        assert!(res.ok, "{}", res.prompt_text);
+    }
+
+    for id in outcome.task_ids.into_iter().chain(second.task_ids) {
+        let _ = tool.tasks.kill(&id).await;
+    }
+    drop(prefill);
+}

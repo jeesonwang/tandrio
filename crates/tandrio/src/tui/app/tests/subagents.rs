@@ -43,7 +43,7 @@ fn deterministic_uuid(key: &str) -> String {
     format!("00000000-0000-4000-{mid:04x}-{tail:012x}")
 }
 
-fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshot {
+pub(super) fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshot {
     let canonical_path = canonical_agent_path(id);
     let task_name = canonical_path.rsplit('/').next().unwrap_or(id).to_string();
     AgentSnapshot {
@@ -67,6 +67,7 @@ fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshot {
         activity_summary: None,
         segment_started_at: None,
         waiting_for_approval: false,
+        can_background_bash: true,
     }
 }
 
@@ -6011,7 +6012,7 @@ fn subagent_composer_ignores_empty_enter_ctrl_o_and_up_and_blocks_root_shortcuts
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Up)), None);
     assert!(!v.overlays.queue_focused());
 
-    // Blocked root shortcuts in subagent view: Shift+Tab, Ctrl+R, Ctrl+D, Ctrl+B.
+    // Blocked root shortcuts in subagent view: Shift+Tab, Ctrl+R, Ctrl+D.
     assert_eq!(v.handle_crossterm(key_code(KeyCode::BackTab)), None);
     assert!(
         v.toast
@@ -6043,14 +6044,39 @@ fn subagent_composer_ignores_empty_enter_ctrl_o_and_up_and_blocks_root_shortcuts
         .as_ref()
         .is_some_and(|t| t.text.contains("Only available in root session")));
     v.toast = None;
+    // Root's foreground bash ("bash-1") does not trigger Ctrl+B in subagent view; without child
+    // foreground bashes Ctrl+B is a silent no-op (cursor left) with no root-only warning.
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
     );
-    assert!(v
-        .toast
-        .as_ref()
-        .is_some_and(|t| t.text.contains("Only available in root session")));
+    assert!(v.toast.is_none());
+
+    // Once the viewed subagent spawns a foreground bash, Ctrl+B targets that subagent.
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        written: None,
+        source: None,
+        generation: 0,
+        agent_id: "sid-a".into(),
+        correlation: shell::AgentEventCorrelation {
+            root_session_id: "root-session-1".into(),
+            parent_session_id: Some("root-session-1".into()),
+            session_id: "sid-a".into(),
+            agent_path: "/root/a".into(),
+            turn_id: Some("turn-a".into()),
+            tool_call_id: None,
+        },
+        event: Box::new(SessionEvent::ForegroundBashSpawned {
+            call_id: "child-bash-1".into(),
+        }),
+    });
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        Some(InputEvent::BackgroundSubagentBash {
+            root_session_id: "root-session-1".into(),
+            session_id: "sid-a".into(),
+        })
+    );
 
     // Ctrl+. and ? remain available for help.
     assert_eq!(

@@ -2,7 +2,7 @@
 
 日期：2026-11-30  
 状态：待评审  
-范围：`Cargo.toml`、`crates/tools`、`crates/shell`  
+范围：`Cargo.toml`、`crates/tools`、`crates/shell`、`crates/tandrio`  
 参考：`Qwen Code (HEAD 4e151380)`：`packages/core/src/core/coreToolScheduler.ts:1792-1826`（`isToolCallConcurrencySafe`）、`packages/core/src/utils/shellReadOnlyChecker.ts`（`isShellCommandReadOnly`）、`packages/core/src/utils/shellAstParser.ts`（`isShellCommandReadOnlyAST` / `classifyShellCommandSafety`）、`packages/core/src/utils/shell-safety-rules.ts`、`packages/core/src/utils/git-config-safety.ts`
 
 ## 1. 背景与动机（Intent & Why）
@@ -16,7 +16,7 @@
 
 同时，摸底现状发现两项必须在本设计内一并闭环的基础设施缺口：
 1. `FileOpLock`（[file_op_lock.rs](file:///Users/wjs/work/ossp/tandrio/crates/tools/src/file_op_lock.rs#L23-L41)）仅有路径粒度的 `SharedPath` / `WritePath` 与全局独占 `Exclusive`，缺少“全局共享读（`SharedRead`）”模式；
-2. `BashRegistry`（[bridge.rs](file:///Users/wjs/work/ossp/tandrio/crates/tools/src/bridge.rs#L124-L219)）仍按单槽位 `ActiveBashCallState` / `ForegroundSlot` 存储前台任务，若两个前台只读 `bash` 并发，后者会覆盖前者，导致前者的 `ForegroundBashCleared` 丢失（`Ctrl+B` 状态卡死）且 `kill()` 漏杀进程组；同时，只读并发 `bash` 不应写回会话 `ShellState`（`cwd` / `exports`）。
+2. `BashRegistry`（[bridge.rs](file:///Users/wjs/work/ossp/tandrio/crates/tools/src/bridge.rs#L34-L620)）按单槽位 `ActiveBashCallState` / `ForegroundSlot` 存储前台任务时，若两个前台只读 `bash` 并发，后者会覆盖前者，导致前者的 `ForegroundBashCleared` 丢失（`Ctrl+B` 状态卡死）且 `kill()` 漏杀进程组；同时，只读并发 `bash` 不应写回会话 `ShellState`（`cwd` / `exports`）。
 
 ---
 
@@ -223,7 +223,7 @@ enum WaitKind {
 
 ### 5.3 `crates/tools`：并发前台 `BashRegistry` 与只读无状态回写
 
-#### 5.3.1 `BashRegistry` 多活前台支持（[bridge.rs](file:///Users/wjs/work/ossp/tandrio/crates/tools/src/bridge.rs#L39-L435)）
+#### 5.3.1 `BashRegistry` 多活前台支持（[bridge.rs](file:///Users/wjs/work/ossp/tandrio/crates/tools/src/bridge.rs#L39-L620)）
 
 将 `BashRegistry` 内部单槽位状态升级为按 `call_id` 索引的多活集合：
 - **状态表**：`state: Arc<Mutex<Vec<ForegroundBashEntry>>>`（保留插入序），每个条目记录 `call_id: String` 与状态（`Spawned { pgid, transfer_tx }` / `Transferring` / `Transferred` / `Finishing`）；
@@ -235,10 +235,9 @@ enum WaitKind {
   3. `kill()`：在持有 `state` 锁期间遍历所有处于 `Spawned` 的条目并向每个 `-pgid` 发送 `libc::SIGTERM`，随后取消 `slots` 中所有活跃 `CancellationToken`；
   4. `kill_active_call(target_call_id)`：精准查找 `call_id == target_call_id` 且处于 `Spawned` 的条目并发送 `SIGTERM`；
   5. `active_calls()`：返回所有处于 `Spawned` 状态的 `call_id` 列表；
-  6. `transfer()`：扫描当前表中的 `Spawned` 条目数：
-     - 等于 `1`：仅将该唯一 `Spawned` 条目切换为 `Transferring` 并发送 `TransferRequest`（此时即便同表中有其他刚切为 `Transferred` 或 `Finishing` 的任务也不会干扰）；
-     - 大于 `1`：返回 `Err(TransferError::Other("multiple foreground bash commands are running".into()))`（与 TUI 仅在 `active_spawned_foreground_bashes.len() == 1` 时允许 `Ctrl+B` 的约束一致，后端形成兜底闭环）；
-     - 等于 `0`：若存在 `Transferring` / `Transferred` 条目返回 `AlreadyTransferred`，否则若存在 `Finishing` 条目返回 `AlreadyFinishing`，否则返回 `NoActiveSpawnedBash`；
+  6. `transfer()` / `transfer_all()`：
+     - `transfer()` 保留原有单条转移契约（`Spawned == 1` 才允许，大于 `1` 返回 `Other("multiple foreground bash commands are running")`）；
+     - `transfer_all()`（供 TUI `Ctrl+B` 使用）按插入顺序逐条尝试将当前所有 `Spawned` 条目转入后台：后台槽位（32 上限）满或单条失败时仅将失败条目通过 `rollback_transfer` 留回前台并累计 `remaining_foreground`，**绝不整批回滚**已转入后台的任务；等待前一条期间若兄弟条目已自然结束/转移则跳过，不计入 `remaining_foreground`；TUI 作用域绑定到当前正在查看的会话（根会话或活跃子代理视图），并在转后台成功返回时释放 `SharedRead` 锁。
   7. 保留遗留兼容方法 `register(pgid)` / `clear(pgid)` 的原有语义（以兼容旧测试）。
 
 #### 5.3.2 `ToolContext.read_only_bash` 与 `BashTool` 跳过状态捕获（[tool.rs](file:///Users/wjs/work/ossp/tandrio/crates/tools/src/tool.rs#L94-L185)、[bash.rs](file:///Users/wjs/work/ossp/tandrio/crates/tools/src/implementations/bash.rs#L1489-L2160)）
@@ -296,6 +295,7 @@ enum WaitKind {
 4. **`bash` 取消收尾策略**：只读 `bash` 在 `Coordinator` 中仍标记为 `slot.mutating = true`，保证取消时等待 `SIGTERM -> SIGKILL` 与 ACP `release()` 完成，不直接裸 `abort()`。
 5. **同批次前序可变槽位防 TOCTOU（Builder Check & 审核修订）**：当同批 `0..index` 存在尚未完成且锁键可变或仍在等待 preflight 的槽位（`!s.finished && (s.lock_key.is_mutating() || pending.contains(&k))`，不看 `s.mutating`）时，后序 `bash` 传入 `GitConfigProbe::UnavailableFailClosed`（不阻塞权限弹窗，也不误串行化 `[git status, git diff]`，仅对排在写操作之后的 `git diff`/`git status` 保守降级为 `Exclusive`）。
 6. **跨回合 `ShellState.exports` 防护（Builder Check & 审核修订）**：保持 `ShellState` 仅含 `cwd` + `exports: String` 不变，新增 `ShellState::parse_exports()` 与差分敏感的 `has_unsafe_shell_env_override`；纯高危键在 `exports` 或宿主环境中非空即拦截，用户配置键（如 `RIPGREP_CONFIG_PATH`、`GIT_CONFIG_GLOBAL`）仅在会话内被修改时拦截，无法解析时整体 fail-closed 退回 `Exclusive`，放行时以 `.envs(pairs)` 叠加传给 `git -C <cwd> config` 探测子进程。
+7. **`SharedRead` 并发度与多条前台 `Ctrl+B` 交互约定**：不对 `SharedRead` 增设并发上限（由模型同批调用数自然限定）；多条只读命令并发时，`Ctrl+B` 作用域绑定当前查看的会话（根会话或活跃子代理视图，且对 `can_background_bash = false` 的只读角色子代理隐藏入口并拒绝触发），通过 `transfer_all()` 逐条将全部前台命令转入后台，遇到 32 后台槽位上限时保留无法转移的条目在前台而不整批回滚，并在 toast 中明确报告成功/留存条数。
 
 ### 既有测试适配说明
 
@@ -312,7 +312,7 @@ enum WaitKind {
    - `SharedRead` 与 `SharedRead` / `SharedPath` 并发就绪（`is_ready() == true`）；
    - `SharedRead` 与 `WritePath` / `Exclusive` 严格互斥；
    - 排队中的 `WritePath` 阻塞后续 `SharedRead`，防止写饥饿与读写乱序；
-   - `BashRegistry` 两个并发 `register_foreground` 各自触发 `ForegroundBashSpawned` / `ForegroundBashCleared`、不互相覆盖；并发 2 个时 `transfer()` 拒绝；退出 1 个后剩余 1 个可正常 `transfer()`；`kill()` 信号终止所有活跃并发前台进程组。
+   - `BashRegistry` 两个并发 `register_foreground` 各自触发 `ForegroundBashSpawned` / `ForegroundBashCleared`、不互相覆盖；并发 2 个时 `transfer()` 拒绝而 `transfer_all()` 逐条全部转入后台（32 上限满时转不走的留前台不整批回滚）；退出 1 个后剩余 1 个可正常 `transfer()`；`kill()` 信号终止所有活跃并发前台进程组。
 3. **`crates/tools` — `BashTool` `read_only_bash` 状态隔离测试**：
    - `read_only_bash = true` 时继承读取前序 `ShellState.cwd` / `exports`，但不创建/修改 `ShellState` 且运行可观察命令不污染会话状态。
 4. **`crates/shell` — `tool_calls.rs` 端到端批次并发与读写栅栏集成测试**：

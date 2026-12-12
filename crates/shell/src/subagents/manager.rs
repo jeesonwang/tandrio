@@ -411,6 +411,8 @@ pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
             | SessionEvent::ToolFinished { .. }
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
+            | SessionEvent::ForegroundBashSpawned { .. }
+            | SessionEvent::ForegroundBashCleared { .. }
             | SessionEvent::TurnEnded { .. }
             | SessionEvent::EffectivePermissionModeChanged { .. }
     )
@@ -6496,6 +6498,87 @@ impl AgentTreeManager {
         }
 
         Ok(HostCancelOutcome::Confirmed)
+    }
+
+    pub async fn background_agent_bash(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
+        let (_fence_token, barrier_cancel) = self
+            .shared
+            .fence
+            .admit_start_with_barrier()
+            .map_err(|err| tools::TransferError::Other(err.to_string()))?;
+        let (runtime_gen, pin) = {
+            let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            ensure_open_non_root_host_target(
+                &state,
+                &self.shared.root_session_id,
+                root_session_id,
+                target_session_id,
+            )
+            .map_err(|err| tools::TransferError::Other(err.to_string()))?;
+            let Some(rt) = state.runtimes_by_session.get(target_session_id) else {
+                return Err(tools::TransferError::NoActiveSpawnedBash);
+            };
+            if rt.stopping {
+                return Err(tools::TransferError::Other("subagent is shutting down".into()));
+            }
+            let Some(pin) = rt.try_pin_residency() else {
+                return Err(tools::TransferError::Other("subagent is shutting down".into()));
+            };
+            (rt.runtime_gen, pin)
+        };
+
+        let session_ref = {
+            let handles = self
+                .shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            handles
+                .get(target_session_id)
+                .filter(|live| live.runtime_gen == runtime_gen)
+                .map(|live| live.session_ref.clone())
+        };
+        let Some(session_ref) = session_ref else {
+            drop(pin);
+            return Err(tools::TransferError::Other("session actor closed".into()));
+        };
+        if session_ref.command_sender().is_closed() {
+            drop(pin);
+            return Err(tools::TransferError::Other("session actor closed".into()));
+        }
+
+        let (tx, rx) = oneshot::channel();
+        if session_ref
+            .command_sender()
+            .send(SessionCommand::BackgroundActiveBash { respond_to: tx })
+            .is_err()
+        {
+            drop(pin);
+            return Err(tools::TransferError::Other("session actor closed".into()));
+        }
+        drop(pin);
+
+        let wait = tokio::select! {
+            biased;
+            _ = barrier_cancel.cancelled() => {
+                return Err(tools::TransferError::Other("subagent is shutting down".into()));
+            }
+            _ = self.shared.shutdown_cancel.cancelled() => {
+                return Err(tools::TransferError::Other("subagent is shutting down".into()));
+            }
+            res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => res,
+        };
+        match wait {
+            Err(_) => Err(tools::TransferError::Other(
+                "timed out waiting for background bash transfer".into(),
+            )),
+            Ok(Err(_)) => Err(tools::TransferError::Other("session actor closed".into())),
+            Ok(Ok(outcome)) => outcome,
+        }
     }
 
     pub async fn submit_user_message(

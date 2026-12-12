@@ -1807,11 +1807,14 @@ async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_cal
         "ForegroundBashSpawned must carry real call_id"
     );
 
-    let task_id = s
+    let transfer = s
         .handle
         .background_active_bash()
         .await
         .expect("background_active_bash ok");
+    assert_eq!(transfer.task_ids.len(), 1);
+    assert_eq!(transfer.remaining_foreground, 0);
+    let task_id = transfer.task_ids[0].clone();
     assert!(!task_id.is_empty());
 
     let cleared_call_id = loop {
@@ -1954,11 +1957,14 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
     );
 
     // Live background transfer
-    let task_id = s
+    let transfer = s
         .handle
         .background_active_bash()
         .await
         .expect("background_active_bash must succeed");
+    assert_eq!(transfer.task_ids.len(), 1);
+    assert_eq!(transfer.remaining_foreground, 0);
+    let task_id = transfer.task_ids[0].clone();
     assert!(!task_id.is_empty());
 
     let cleared_call_id = loop {

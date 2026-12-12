@@ -255,6 +255,10 @@ impl TreeNode {
             activity_summary: self.activity_summary.clone(),
             segment_started_at: self.segment_started_at.clone(),
             waiting_for_approval: resident && waiting_for_approval,
+            can_background_bash: self
+                .creation_config
+                .as_ref()
+                .is_none_or(|cfg| cfg.can_background_bash),
         }
     }
 }

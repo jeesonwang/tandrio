@@ -10879,7 +10879,11 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
             match cmd {
                 SessionCommand::BackgroundActiveBash { respond_to } => {
                     transfer_clone.store(true, Ordering::SeqCst);
-                    let _ = respond_to.send(Ok("task-ctrl-b-1".into()));
+                    let _ = respond_to.send(Ok(tools::BackgroundTransferOutcome {
+                        task_ids: vec!["task-ctrl-b-1".into()],
+                        remaining_foreground: 0,
+                        failure_reason: None,
+                    }));
                 }
                 SessionCommand::ListTasks { respond_to } => {
                     let _ = respond_to.send(Ok(vec![tools::TaskRecordSnapshot {
@@ -10995,6 +10999,138 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
         .lock()
         .unwrap()
         .contains(&"task-ctrl-b-1".to_string()));
+}
+
+#[tokio::test]
+async fn ctrl_b_toasts_multi_command_background_and_partial_capacity_outcomes() {
+    let mut rt = test_runtime();
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    let (tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_events, events_rx) = session_event_channel();
+    rt.handle = SessionHandle::from_parts(
+        tx,
+        events_rx,
+        "session-ctrl-b-multi".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/ctrl-b-multi.jsonl"),
+        Arc::new(AtomicPermission::allow_all()),
+    );
+
+    let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        Ok(tools::BackgroundTransferOutcome {
+            task_ids: vec!["t1".into(), "t2".into(), "t3".into()],
+            remaining_foreground: 0,
+            failure_reason: None,
+        }),
+        Ok(tools::BackgroundTransferOutcome {
+            task_ids: vec!["t4".into(), "t5".into()],
+            remaining_foreground: 1,
+            failure_reason: Some("capacity full: Maximum active background tasks (32) reached".into()),
+        }),
+        Ok(tools::BackgroundTransferOutcome {
+            task_ids: vec![],
+            remaining_foreground: 0,
+            failure_reason: None,
+        }),
+    ])));
+    let responses_clone = Arc::clone(&responses);
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            if let SessionCommand::BackgroundActiveBash { respond_to } = cmd {
+                let next = responses_clone.lock().unwrap().pop_front().unwrap();
+                let _ = respond_to.send(next);
+            }
+        }
+    });
+
+    rt.dispatch_input(InputEvent::BackgroundActiveBash, &mut view)
+        .await;
+    assert_eq!(
+        view.toasts.lock().unwrap().as_slice(),
+        ["3 commands moved to background"]
+    );
+    assert_eq!(
+        view.toast_kinds.lock().unwrap().as_slice(),
+        [ToastKind::Info]
+    );
+
+    rt.dispatch_input(InputEvent::BackgroundActiveBash, &mut view)
+        .await;
+    let toasts = view.toasts.lock().unwrap().clone();
+    assert_eq!(toasts.len(), 2);
+    assert!(
+        toasts[1].starts_with("2 commands moved to background; 1 stayed in foreground"),
+        "{toasts:?}"
+    );
+    assert_eq!(view.toast_kinds.lock().unwrap()[1], ToastKind::Danger);
+
+    rt.dispatch_input(InputEvent::BackgroundActiveBash, &mut view)
+        .await;
+    let toasts = view.toasts.lock().unwrap().clone();
+    assert_eq!(toasts.len(), 3);
+    assert_eq!(
+        toasts[2],
+        "failed to background bash: no active spawned bash process to background"
+    );
+    assert_eq!(view.toast_kinds.lock().unwrap()[2], ToastKind::Danger);
+}
+
+#[tokio::test]
+async fn ctrl_b_in_subagent_view_routes_to_subagent_and_reports_toast() {
+    let snap = test_subagent_snapshot(
+        "root-bg-sub",
+        "sid-worker",
+        "/root/worker",
+        tools::AgentStatus::Running,
+        Some("turn-w1"),
+    );
+    let control = Arc::new(MockSubagentControl::new(vec![snap]));
+    control
+        .bg_bash_results
+        .lock()
+        .unwrap()
+        .push_back(Ok(tools::BackgroundTransferOutcome {
+            task_ids: vec!["sub-t1".into(), "sub-t2".into(), "sub-t3".into()],
+            remaining_foreground: 0,
+            failure_reason: None,
+        }));
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "root-bg-sub".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/root-bg-sub.jsonl"),
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .with_test_agent_control(Arc::clone(&control) as Arc<dyn tools::AgentControl>);
+
+    let mut rt = runtime_with_handle(handle);
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    rt.dispatch_input(
+        InputEvent::BackgroundSubagentBash {
+            root_session_id: "root-bg-sub".into(),
+            session_id: "sid-worker".into(),
+        },
+        &mut view,
+    )
+    .await;
+
+    assert_eq!(
+        control.bg_bash_calls.lock().unwrap().as_slice(),
+        [("root-bg-sub".to_string(), "sid-worker".to_string())]
+    );
+    assert_eq!(
+        view.toasts.lock().unwrap().as_slice(),
+        ["3 commands moved to background"]
+    );
+    assert_eq!(
+        view.toast_kinds.lock().unwrap().as_slice(),
+        [ToastKind::Info]
+    );
 }
 
 #[tokio::test]
@@ -15821,6 +15957,10 @@ struct MockSubagentControl {
         >,
     >,
     cancel_entered: Notify,
+    bg_bash_calls: Mutex<Vec<(String, String)>>,
+    bg_bash_results: Mutex<
+        std::collections::VecDeque<Result<tools::BackgroundTransferOutcome, tools::TransferError>>,
+    >,
 }
 
 impl MockSubagentControl {
@@ -15834,6 +15974,8 @@ impl MockSubagentControl {
             cancel_args: Mutex::new(Vec::new()),
             cancel_rx: Mutex::new(std::collections::VecDeque::new()),
             cancel_entered: Notify::new(),
+            bg_bash_calls: Mutex::new(Vec::new()),
+            bg_bash_results: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -15983,6 +16125,27 @@ impl tools::AgentControl for MockSubagentControl {
     ) -> Result<tools::KillOutcome, tools::SubagentError> {
         Err(tools::SubagentError::Runtime("unused".into()))
     }
+    async fn background_subagent_bash(
+        &self,
+        root_session_id: &str,
+        target_session_id: &str,
+    ) -> Result<tools::BackgroundTransferOutcome, tools::TransferError> {
+        self.bg_bash_calls
+            .lock()
+            .unwrap()
+            .push((root_session_id.to_string(), target_session_id.to_string()));
+        self.bg_bash_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Ok(tools::BackgroundTransferOutcome {
+                    task_ids: vec!["sub-t1".into()],
+                    remaining_foreground: 0,
+                    failure_reason: None,
+                })
+            })
+    }
 }
 
 fn test_subagent_snapshot(
@@ -16013,6 +16176,7 @@ fn test_subagent_snapshot(
         activity_summary: None,
         segment_started_at: None,
         waiting_for_approval: false,
+        can_background_bash: true,
     }
 }
 
@@ -21162,6 +21326,7 @@ mod resume_live_source_tests {
                 activity_summary: None,
                 segment_started_at: None,
                 waiting_for_approval: false,
+                can_background_bash: true,
             }]);
             assert!(!tui.overlay_open(OverlayKind::Changes));
             tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
@@ -21352,6 +21517,7 @@ mod resume_live_source_tests {
             activity_summary: None,
             segment_started_at: None,
             waiting_for_approval: false,
+            can_background_bash: true,
         }]);
         tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
         assert!(tui.handle_crossterm(enter_key()).is_none());

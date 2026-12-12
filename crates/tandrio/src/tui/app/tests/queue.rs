@@ -89,6 +89,7 @@ fn draft_navigation_entering_child_aborts_root_queue_edit_with_drain() {
         activity_summary: None,
         segment_started_at: None,
         waiting_for_approval: false,
+        can_background_bash: true,
     }]);
     v.set_input("root stash");
     open_row_for_edit(&mut v, queued_view("q", "queued"));

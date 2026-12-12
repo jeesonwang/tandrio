@@ -1854,6 +1854,7 @@ fn seeded_record(
             activity_summary: None,
             segment_started_at: None,
             waiting_for_approval: false,
+            can_background_bash: true,
         },
         created_at: "2026-10-08T00:00:00.000Z".into(),
         updated_at: "2026-10-08T00:00:00.000Z".into(),

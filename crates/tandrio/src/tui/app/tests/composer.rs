@@ -3167,7 +3167,7 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
         None
     );
 
-    // Spawn 2 foreground bashes -> Precondition 7 fails (len == 2 != 1)
+    // Spawn 2 foreground bashes -> can_ctrl_b_background is true (moves all to background)
     v.apply_event(&SessionEvent::ForegroundBashSpawned {
         call_id: "call-1".into(),
     });
@@ -3175,11 +3175,11 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
         call_id: "call-2".into(),
     });
     assert_eq!(v.active_spawned_foreground_bashes.len(), 2);
-    assert!(!v.can_ctrl_b_background());
-    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert!(v.can_ctrl_b_background());
+    assert!(action_str(&v).contains("Ctrl+B Background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
-        None
+        Some(InputEvent::BackgroundActiveBash)
     );
 
     // Clear one bash so len == 1
@@ -3279,10 +3279,79 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
     );
     v.clear_input();
 
-    // 8. Subagent transcript view open
-    v.open_live_subagent("child-agent".into());
+    // 8. Subagent transcript view open: root's foreground bashes do NOT enable Ctrl+B in child view;
+    // child's own foreground bashes enable Ctrl+B scoped to that child.
+    let mut child_snap = crate::tui::app::tests::subagents::snapshot(
+        "/root/child-agent",
+        tools::AgentStatus::Running,
+    );
+    child_snap.root_session_id = "root-sid".into();
+    child_snap.session_id = "child-sid".into();
+    child_snap.active_turn_id = Some("turn-1".into());
+    v.set_subagents(&[child_snap]);
+    v.open_live_subagent("/root/child-agent".into());
     assert!(!v.subagent_view_stack.is_empty());
     assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        written: None,
+        source: None,
+        generation: 0,
+        agent_id: "child-sid".into(),
+        correlation: shell::AgentEventCorrelation {
+            root_session_id: "root-sid".into(),
+            parent_session_id: Some("root-sid".into()),
+            session_id: "child-sid".into(),
+            agent_path: "/root/child-agent".into(),
+            turn_id: Some("turn-1".into()),
+            tool_call_id: None,
+        },
+        event: Box::new(SessionEvent::ForegroundBashSpawned {
+            call_id: "child-bash-1".into(),
+        }),
+    });
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        written: None,
+        source: None,
+        generation: 0,
+        agent_id: "child-sid".into(),
+        correlation: shell::AgentEventCorrelation {
+            root_session_id: "root-sid".into(),
+            parent_session_id: Some("root-sid".into()),
+            session_id: "child-sid".into(),
+            agent_path: "/root/child-agent".into(),
+            turn_id: Some("turn-1".into()),
+            tool_call_id: None,
+        },
+        event: Box::new(SessionEvent::ForegroundBashSpawned {
+            call_id: "child-bash-2".into(),
+        }),
+    });
+    assert!(v.can_ctrl_b_background());
+    assert!(action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        Some(InputEvent::BackgroundSubagentBash {
+            root_session_id: "root-sid".into(),
+            session_id: "child-sid".into(),
+        })
+    );
+    // Child with can_background_bash = false hides Ctrl+B hint and ignores Ctrl+B even with spawned bash.
+    let mut fg_only_snap = crate::tui::app::tests::subagents::snapshot(
+        "/root/child-agent",
+        tools::AgentStatus::Running,
+    );
+    fg_only_snap.root_session_id = "root-sid".into();
+    fg_only_snap.session_id = "child-sid".into();
+    fg_only_snap.active_turn_id = Some("turn-1".into());
+    fg_only_snap.can_background_bash = false;
+    v.set_subagents(&[fg_only_snap]);
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
@@ -3892,6 +3961,7 @@ fn stale_results_from_switched_workspace_or_composer_are_dropped() {
         activity_summary: None,
         segment_started_at: None,
         waiting_for_approval: false,
+        can_background_bash: true,
     };
     v.set_subagents(&[snap]);
 

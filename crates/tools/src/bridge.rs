@@ -90,6 +90,13 @@ impl Default for ActiveBashCallState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundTransferOutcome {
+    pub task_ids: Vec<String>,
+    pub remaining_foreground: usize,
+    pub failure_reason: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct TransferRequest {
     pub reply_to: tokio::sync::oneshot::Sender<Result<String, TransferError>>,
@@ -156,6 +163,7 @@ pub struct BashRegistry {
     can_background_bash: Arc<AtomicBool>,
     slots: Arc<Mutex<Vec<ForegroundSlot>>>,
     next: Arc<AtomicU64>,
+    transfer_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for BashRegistry {
@@ -172,6 +180,7 @@ impl BashRegistry {
             can_background_bash: Arc::new(AtomicBool::new(true)),
             slots: Arc::new(Mutex::new(Vec::new())),
             next: Arc::new(AtomicU64::new(0)),
+            transfer_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -441,8 +450,8 @@ impl BashRegistry {
                 "background bash is disabled for this role".into(),
             ));
         }
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        {
+        let _transfer_guard = self.transfer_lock.lock().await;
+        let rx = {
             let mut entries = self.entries.lock().expect("bash registry");
             let spawned_count = entries
                 .iter()
@@ -454,53 +463,160 @@ impl BashRegistry {
                 ));
             }
             if spawned_count == 0 {
-                if entries.iter().any(|entry| {
-                    matches!(
-                        entry,
-                        ForegroundBashEntry::Transferring { .. }
-                            | ForegroundBashEntry::Transferred { .. }
-                    )
-                }) {
-                    return Err(TransferError::AlreadyTransferred);
-                }
-                if entries
-                    .iter()
-                    .any(|entry| matches!(entry, ForegroundBashEntry::Finishing { .. }))
-                {
-                    return Err(TransferError::AlreadyFinishing);
-                }
-                return Err(TransferError::NoActiveSpawnedBash);
+                return Err(no_spawned_error(&entries));
             }
             let idx = entries
                 .iter()
                 .position(|entry| matches!(entry, ForegroundBashEntry::Spawned { .. }))
                 .expect("spawned_count == 1");
-            let placeholder = ForegroundBashEntry::Finishing {
-                call_id: String::new(),
-                pgid: 0,
-            };
-            let ForegroundBashEntry::Spawned {
-                call_id,
-                pgid,
-                transfer_tx,
-            } = std::mem::replace(&mut entries[idx], placeholder)
-            else {
-                unreachable!("position matched Spawned");
-            };
-            entries[idx] = ForegroundBashEntry::Transferring {
-                call_id: call_id.clone(),
-            };
-            let req = TransferRequest { reply_to: tx };
-            if transfer_tx.send(req).is_err() {
-                entries[idx] = ForegroundBashEntry::Finishing { call_id, pgid };
-                return Err(TransferError::AlreadyFinishing);
-            }
-        }
+            begin_transfer_at(&mut entries, idx)?
+        };
         match rx.await {
             Ok(res) => res,
             Err(_) => Err(TransferError::AlreadyFinishing),
         }
     }
+
+    /// Move all currently spawned foreground bash commands to the background one by one.
+    /// Items that cannot be moved (for example because the background task limit is full)
+    /// stay in the foreground without rolling back already-moved items.
+    pub async fn transfer_all(&self) -> Result<BackgroundTransferOutcome, TransferError> {
+        if !self.can_background_bash() {
+            return Err(TransferError::Other(
+                "background bash is disabled for this role".into(),
+            ));
+        }
+        let _transfer_guard = self.transfer_lock.lock().await;
+        let target_call_ids: Vec<String> = {
+            let entries = self.entries.lock().expect("bash registry");
+            let ids: Vec<String> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    ForegroundBashEntry::Spawned { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            if ids.is_empty() {
+                return Err(no_spawned_error(&entries));
+            }
+            ids
+        };
+
+        let mut task_ids = Vec::new();
+        let mut remaining_foreground = 0usize;
+        let mut failure_reason: Option<String> = None;
+        let mut last_non_foreground_err: Option<TransferError> = None;
+
+        for target_call_id in target_call_ids {
+            let rx = {
+                let mut entries = self.entries.lock().expect("bash registry");
+                match entries
+                    .iter()
+                    .position(|entry| entry.call_id() == target_call_id)
+                {
+                    Some(idx) if matches!(entries[idx], ForegroundBashEntry::Spawned { .. }) => {
+                        match begin_transfer_at(&mut entries, idx) {
+                            Ok(rx) => rx,
+                            Err(err) => {
+                                last_non_foreground_err = Some(err);
+                                continue;
+                            }
+                        }
+                    }
+                    Some(idx)
+                        if matches!(
+                            entries[idx],
+                            ForegroundBashEntry::Transferring { .. }
+                                | ForegroundBashEntry::Transferred { .. }
+                        ) =>
+                    {
+                        last_non_foreground_err = Some(TransferError::AlreadyTransferred);
+                        continue;
+                    }
+                    _ => {
+                        last_non_foreground_err = Some(TransferError::AlreadyFinishing);
+                        continue;
+                    }
+                }
+            };
+
+            match rx.await {
+                Ok(Ok(task_id)) => task_ids.push(task_id),
+                Ok(Err(
+                    err @ (TransferError::AlreadyFinishing
+                    | TransferError::AlreadyTransferred
+                    | TransferError::NoActiveSpawnedBash),
+                )) => {
+                    last_non_foreground_err = Some(err);
+                }
+                Err(_) => {
+                    last_non_foreground_err = Some(TransferError::AlreadyFinishing);
+                }
+                Ok(Err(err)) => {
+                    remaining_foreground += 1;
+                    if failure_reason.is_none() {
+                        failure_reason = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        if task_ids.is_empty() && remaining_foreground == 0 {
+            return Err(last_non_foreground_err.unwrap_or(TransferError::AlreadyFinishing));
+        }
+
+        Ok(BackgroundTransferOutcome {
+            task_ids,
+            remaining_foreground,
+            failure_reason,
+        })
+    }
+}
+
+fn no_spawned_error(entries: &[ForegroundBashEntry]) -> TransferError {
+    if entries.iter().any(|entry| {
+        matches!(
+            entry,
+            ForegroundBashEntry::Transferring { .. } | ForegroundBashEntry::Transferred { .. }
+        )
+    }) {
+        return TransferError::AlreadyTransferred;
+    }
+    if entries
+        .iter()
+        .any(|entry| matches!(entry, ForegroundBashEntry::Finishing { .. }))
+    {
+        return TransferError::AlreadyFinishing;
+    }
+    TransferError::NoActiveSpawnedBash
+}
+
+fn begin_transfer_at(
+    entries: &mut [ForegroundBashEntry],
+    idx: usize,
+) -> Result<tokio::sync::oneshot::Receiver<Result<String, TransferError>>, TransferError> {
+    let placeholder = ForegroundBashEntry::Finishing {
+        call_id: String::new(),
+        pgid: 0,
+    };
+    let ForegroundBashEntry::Spawned {
+        call_id,
+        pgid,
+        transfer_tx,
+    } = std::mem::replace(&mut entries[idx], placeholder)
+    else {
+        unreachable!("position matched Spawned");
+    };
+    entries[idx] = ForegroundBashEntry::Transferring {
+        call_id: call_id.clone(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let req = TransferRequest { reply_to: tx };
+    if transfer_tx.send(req).is_err() {
+        entries[idx] = ForegroundBashEntry::Finishing { call_id, pgid };
+        return Err(TransferError::AlreadyFinishing);
+    }
+    Ok(rx)
 }
 
 /// Whether the committed session evidence can seed another tool batch.

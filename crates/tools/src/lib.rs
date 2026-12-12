@@ -72,8 +72,8 @@ pub use backends::{
     TOOL_STATUS,
 };
 pub use bridge::{
-    ActiveBashCallState, BashRegistry, FileReadInitialization, ForegroundBashGuard, ToolBridge,
-    TransferError, TransferRequest,
+    ActiveBashCallState, BackgroundTransferOutcome, BashRegistry, FileReadInitialization,
+    ForegroundBashGuard, ToolBridge, TransferError, TransferRequest,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use changes::inject_write_fault;

@@ -803,3 +803,160 @@ async fn clear_does_not_remove_finishing_entry_for_different_pgid() {
     drop(guard1);
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn transfer_all_moves_all_concurrent_foreground_bashes_and_keeps_overflow_on_capacity_full() {
+    let registry = std::sync::Arc::new(tools::BashRegistry::new());
+    let (sink, _rx) = tools::TaskEventSink::channel();
+    registry.set_event_sink(sink);
+
+    // 1. Multiple concurrent foreground bashes all succeed via transfer_all.
+    let (mut rx1, mut guard1) = registry.register_foreground("call-1".into(), 201);
+    let (rx2, mut guard2) = registry.register_foreground("call-2".into(), 202);
+    let (rx3, mut guard3) = registry.register_foreground("call-3".into(), 203);
+
+    let reg = std::sync::Arc::clone(&registry);
+    let handle = tokio::spawn(async move { reg.transfer_all().await });
+
+    let req1 = rx1.try_recv().ok();
+    let req1 = match req1 {
+        Some(r) => r,
+        None => tokio::time::timeout(std::time::Duration::from_millis(200), rx1)
+            .await
+            .unwrap()
+            .unwrap(),
+    };
+    registry.mark_transferred("call-1");
+    guard1.mark_transferred();
+    let _ = req1.reply_to.send(Ok("task-1".into()));
+
+    let req2 = tokio::time::timeout(std::time::Duration::from_millis(200), rx2)
+        .await
+        .unwrap()
+        .unwrap();
+    registry.mark_transferred("call-2");
+    guard2.mark_transferred();
+    let _ = req2.reply_to.send(Ok("task-2".into()));
+
+    let req3 = tokio::time::timeout(std::time::Duration::from_millis(200), rx3)
+        .await
+        .unwrap()
+        .unwrap();
+    registry.mark_transferred("call-3");
+    guard3.mark_transferred();
+    let _ = req3.reply_to.send(Ok("task-3".into()));
+
+    let outcome = handle.await.unwrap().expect("transfer_all must succeed");
+    assert_eq!(
+        outcome,
+        tools::BackgroundTransferOutcome {
+            task_ids: vec!["task-1".into(), "task-2".into(), "task-3".into()],
+            remaining_foreground: 0,
+            failure_reason: None,
+        }
+    );
+    drop(guard1);
+    drop(guard2);
+    drop(guard3);
+
+    // 2. Partial capacity full + naturally finishing sibling: no whole-batch rollback.
+    let (rx_a, mut guard_a) = registry.register_foreground("call-a".into(), 301);
+    let (rx_b, guard_b) = registry.register_foreground("call-b".into(), 302);
+    let (rx_c, guard_c) = registry.register_foreground("call-c".into(), 303);
+
+    let reg2 = std::sync::Arc::clone(&registry);
+    let handle2 = tokio::spawn(async move { reg2.transfer_all().await });
+
+    let req_a = tokio::time::timeout(std::time::Duration::from_millis(200), rx_a)
+        .await
+        .unwrap()
+        .unwrap();
+    // Simulate call-b finishing naturally while call-a is transferring.
+    drop(rx_b);
+    drop(guard_b);
+    registry.mark_transferred("call-a");
+    guard_a.mark_transferred();
+    let _ = req_a.reply_to.send(Ok("task-a".into()));
+
+    let req_c = tokio::time::timeout(std::time::Duration::from_millis(200), rx_c)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_new_tx_c, _new_rx_c) = tokio::sync::oneshot::channel();
+    registry.rollback_transfer("call-c", 303, _new_tx_c);
+    let _ = req_c.reply_to.send(Err(tools::TransferError::CapacityFull(
+        "Maximum active background tasks (32) reached".into(),
+    )));
+
+    let partial = handle2.await.unwrap().expect("partial outcome");
+    assert_eq!(partial.task_ids, vec!["task-a".to_string()]);
+    assert_eq!(partial.remaining_foreground, 1);
+    assert!(
+        partial
+            .failure_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("32")),
+        "{partial:?}"
+    );
+    assert_eq!(registry.active_calls(), vec!["call-c".to_string()]);
+
+    drop(guard_a);
+    drop(guard_c);
+
+    // 3. Disabled role fails fast.
+    let disabled = std::sync::Arc::new(tools::BashRegistry::new());
+    disabled.set_can_background_bash(false);
+    assert_eq!(
+        disabled.transfer_all().await,
+        Err(tools::TransferError::Other(
+            "background bash is disabled for this role".into()
+        ))
+    );
+
+    // 4. Overlapping transfer_all calls serialize cleanly without splitting the batch.
+    let reg_serial = std::sync::Arc::new(tools::BashRegistry::new());
+    let (rx_s1, mut guard_s1) = reg_serial.register_foreground("call-s1".into(), 401);
+    let (rx_s2, mut guard_s2) = reg_serial.register_foreground("call-s2".into(), 402);
+
+    let reg_s_first = std::sync::Arc::clone(&reg_serial);
+    let first_call = tokio::spawn(async move { reg_s_first.transfer_all().await });
+    let req_s1 = tokio::time::timeout(std::time::Duration::from_millis(200), rx_s1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Launch an overlapping second transfer_all while call-s1 is in Transferring state.
+    let reg_s_second = std::sync::Arc::clone(&reg_serial);
+    let second_call = tokio::spawn(async move { reg_s_second.transfer_all().await });
+    tokio::task::yield_now().await;
+
+    reg_serial.mark_transferred("call-s1");
+    guard_s1.mark_transferred();
+    let _ = req_s1.reply_to.send(Ok("task-s1".into()));
+
+    let req_s2 = tokio::time::timeout(std::time::Duration::from_millis(200), rx_s2)
+        .await
+        .unwrap()
+        .unwrap();
+    reg_serial.mark_transferred("call-s2");
+    guard_s2.mark_transferred();
+    let _ = req_s2.reply_to.send(Ok("task-s2".into()));
+
+    let first_outcome = first_call.await.unwrap().expect("first transfer_all succeeds");
+    assert_eq!(
+        first_outcome.task_ids,
+        vec!["task-s1".to_string(), "task-s2".to_string()]
+    );
+    assert_eq!(first_outcome.remaining_foreground, 0);
+
+    let second_outcome = second_call.await.unwrap();
+    assert!(
+        matches!(
+            second_outcome,
+            Err(tools::TransferError::AlreadyTransferred | tools::TransferError::NoActiveSpawnedBash)
+        ),
+        "second serialized call must not steal items from the first batch: {second_outcome:?}"
+    );
+    drop(guard_s1);
+    drop(guard_s2);
+}

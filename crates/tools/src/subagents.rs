@@ -89,6 +89,7 @@ impl AgentSnapshot {
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
+            can_background_bash: self.can_background_bash,
         }
     }
 }
@@ -532,6 +533,12 @@ pub struct AgentSnapshot {
     pub segment_started_at: Option<String>,
     #[serde(default, skip_serializing)]
     pub waiting_for_approval: bool,
+    #[serde(default = "default_true", skip_serializing)]
+    pub can_background_bash: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -695,6 +702,14 @@ pub trait AgentControl: Send + Sync {
         owner_session_id: Option<&str>,
         task_id: &str,
     ) -> Result<KillOutcome, SubagentError>;
+
+    async fn background_subagent_bash(
+        &self,
+        _root_session_id: &str,
+        _target_session_id: &str,
+    ) -> Result<crate::bridge::BackgroundTransferOutcome, crate::bridge::TransferError> {
+        Err(crate::bridge::TransferError::Other("unsupported".into()))
+    }
 
     async fn association(
         &self,

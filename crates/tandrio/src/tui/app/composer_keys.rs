@@ -30,24 +30,23 @@ impl TuiView {
         let is_exact_ctrl_b = (key.code == KeyCode::Char('\u{0002}') && key.modifiers.is_empty())
             || (matches!(key.code, KeyCode::Char('b' | 'B'))
                 && key.modifiers == KeyModifiers::CONTROL);
-        if is_exact_ctrl_b
-            && !self.subagent_view_stack.is_empty()
-            && !self.modal_overlay_open()
-            && self.permission.is_none()
-            && self.focus == Focus::Input
-            && !self.slash_card_open()
-            && !self.mention_card_open()
-            && self.input.is_empty()
-        {
-            self.toast(
-                "Only available in root session",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
-        }
         if is_exact_ctrl_b && self.can_ctrl_b_background() {
-            return Some(InputEvent::BackgroundActiveBash);
+            if self.subagent_view_stack.is_empty() {
+                return Some(InputEvent::BackgroundActiveBash);
+            }
+            let (root_session_id, session_id, _, _) = self.active_subagent_target()?;
+            if session_id.is_empty() {
+                self.toast(
+                    "Subagent session unavailable",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+                return None;
+            }
+            return Some(InputEvent::BackgroundSubagentBash {
+                root_session_id,
+                session_id,
+            });
         }
         if self.apply_readline_key(&key) {
             return None;

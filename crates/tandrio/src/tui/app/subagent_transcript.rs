@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::*;
 
@@ -10,7 +10,7 @@ pub(crate) struct SubagentTranscriptView {
     pub(crate) transcript: TranscriptModel,
     /// Still accepts `SubagentTranscript`. File replay and an unload while
     /// open both clear this.
-    live: bool,
+    pub(super) live: bool,
     missing: bool,
     follow: bool,
     scroll: usize,
@@ -20,6 +20,7 @@ pub(crate) struct SubagentTranscriptView {
     pub(super) selection: Option<InteractionTarget>,
     pub(super) activity_units: Vec<ActivityUnit>,
     pub(super) activity_state: ActivityState,
+    pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
 }
 
 const ID_SUFFIX_CHARS: usize = 8;
@@ -58,7 +59,7 @@ impl SubagentTranscriptView {
         }
     }
 
-    fn matches_snapshot(&self, snapshot: &tools::AgentSnapshot) -> bool {
+    pub(super) fn matches_snapshot(&self, snapshot: &tools::AgentSnapshot) -> bool {
         if !self.session_id.is_empty() && !snapshot.session_id.is_empty() {
             self.session_id == snapshot.session_id
         } else {
@@ -250,6 +251,7 @@ impl TuiView {
         for view in &mut self.subagent_view_stack {
             if view.matches_correlation(correlation) && view.live {
                 apply_child_event(&mut view.transcript, event);
+                apply_foreground_bash_event(&mut view.active_spawned_foreground_bashes, event);
                 painted = true;
             }
         }
@@ -318,6 +320,7 @@ impl TuiView {
             // non-resident snapshot still accepts the child stream.
             if !resident && self.subagent_seen_resident.contains(&key) {
                 view.live = false;
+                view.active_spawned_foreground_bashes.clear();
             }
         }
         let open_keys: HashSet<String> = self
@@ -945,6 +948,7 @@ impl TuiView {
         for view in &mut self.subagent_view_stack {
             if view.matches_key_or_path(key, agent_path) {
                 view.live = false;
+                view.active_spawned_foreground_bashes.clear();
             }
         }
         self.subagent_mirrors.remove(key);
@@ -1009,7 +1013,15 @@ impl TuiView {
             }
         }
         transcript.sync_subagent_rows(&self.subagents);
-        self.install_subagent_view(session_id, agent_path, transcript, true, false);
+        let active_bashes = collect_active_foreground_bashes(&events);
+        self.install_subagent_view(
+            session_id,
+            agent_path,
+            transcript,
+            true,
+            false,
+            active_bashes,
+        );
     }
 
     fn open_replayed_subagent_entry(
@@ -1024,7 +1036,14 @@ impl TuiView {
         self.subagent_mirrors.remove(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
         transcript.replace_items_with_subagents(&items, &self.subagents);
-        self.install_subagent_view(session_id, agent_path, transcript, false, false);
+        self.install_subagent_view(
+            session_id,
+            agent_path,
+            transcript,
+            false,
+            false,
+            BTreeSet::new(),
+        );
     }
 
     fn open_missing_subagent_entry(&mut self, session_id: String, agent_path: String) {
@@ -1033,7 +1052,14 @@ impl TuiView {
         }
         self.subagent_mirrors.remove(&agent_path);
         let transcript = self.fresh_child_transcript(&agent_path);
-        self.install_subagent_view(session_id, agent_path, transcript, false, true);
+        self.install_subagent_view(
+            session_id,
+            agent_path,
+            transcript,
+            false,
+            true,
+            BTreeSet::new(),
+        );
     }
 
     fn active_draft_key(&self) -> String {
@@ -1255,6 +1281,7 @@ impl TuiView {
             }
             view.live = true;
             view.missing = false;
+            view.active_spawned_foreground_bashes = collect_active_foreground_bashes(&events);
             upgraded_targets.push((view.session_id.clone(), view.agent_path.clone()));
             upgraded = true;
         }
@@ -1334,6 +1361,7 @@ impl TuiView {
         transcript: TranscriptModel,
         live: bool,
         missing: bool,
+        active_spawned_foreground_bashes: BTreeSet<String>,
     ) {
         self.save_active_session_draft();
         // Keep only strict tree ancestors of `agent_path` on the stack so
@@ -1370,6 +1398,7 @@ impl TuiView {
             selection: None,
             activity_units: Vec::new(),
             activity_state: ActivityState::default(),
+            active_spawned_foreground_bashes,
         });
         self.sync_subagent_scope();
         self.restore_active_session_draft();
@@ -1662,7 +1691,7 @@ impl TuiView {
             && !self.input.has_pending_continuation()
     }
 
-    fn active_subagent_target(&self) -> Option<(String, String, String, Option<String>)> {
+    pub(super) fn active_subagent_target(&self) -> Option<(String, String, String, Option<String>)> {
         let view = self.active_subagent_view()?;
         let snap = self.subagents.iter().find(|row| view.matches_snapshot(row));
         let root_session_id = if !self.root_session_id.is_empty() {
@@ -2908,6 +2937,29 @@ fn check_turn_slice_persisted_with_end(
     } else {
         (TurnPersistMatch::Unpersisted, None)
     }
+}
+
+fn apply_foreground_bash_event(active: &mut BTreeSet<String>, event: &SessionEvent) {
+    match event {
+        SessionEvent::ForegroundBashSpawned { call_id } => {
+            active.insert(call_id.clone());
+        }
+        SessionEvent::ForegroundBashCleared { call_id } => {
+            active.remove(call_id);
+        }
+        SessionEvent::TurnEnded { .. } => {
+            active.clear();
+        }
+        _ => {}
+    }
+}
+
+fn collect_active_foreground_bashes(events: &[SessionEvent]) -> BTreeSet<String> {
+    let mut active = BTreeSet::new();
+    for event in events {
+        apply_foreground_bash_event(&mut active, event);
+    }
+    active
 }
 
 fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent) {

@@ -531,6 +531,7 @@ mod tests {
             activity_summary: activity.map(|(_, summary)| summary.to_string()),
             segment_started_at: started.map(str::to_string),
             waiting_for_approval: false,
+            can_background_bash: true,
         }
     }
 

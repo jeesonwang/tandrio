@@ -148,6 +148,14 @@ impl TuiView {
         self.dirty = true;
     }
 
+    pub(crate) fn active_foreground_bash_count(&self) -> usize {
+        match self.subagent_view_stack.last() {
+            Some(view) if view.live => view.active_spawned_foreground_bashes.len(),
+            Some(_) => 0,
+            None => self.active_spawned_foreground_bashes.len(),
+        }
+    }
+
     pub(crate) fn can_ctrl_b_background(&self) -> bool {
         if self.modal_overlay_open() || self.permission.is_some() {
             return false;
@@ -164,12 +172,17 @@ impl TuiView {
         if !self.input.is_empty() {
             return false;
         }
-        if !self.subagent_view_stack.is_empty() {
-            return false;
+        if let Some(view) = self.subagent_view_stack.last() {
+            if !view.live
+                || self
+                    .subagents
+                    .iter()
+                    .find(|row| view.matches_snapshot(row))
+                    .is_some_and(|row| !row.can_background_bash)
+            {
+                return false;
+            }
         }
-        if self.active_spawned_foreground_bashes.len() != 1 {
-            return false;
-        }
-        true
+        self.active_foreground_bash_count() > 0
     }
 }

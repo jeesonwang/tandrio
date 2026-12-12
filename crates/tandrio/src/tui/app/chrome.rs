@@ -250,6 +250,12 @@ impl TuiView {
                     compact.push("? Help");
                 }
             }
+            if self.can_ctrl_b_background() {
+                full.push("Ctrl+B Background");
+                if compact.is_empty() {
+                    compact.push("Ctrl+B Background");
+                }
+            }
             return ActionHints::parts(full, compact);
         }
         let mut full = Vec::new();
