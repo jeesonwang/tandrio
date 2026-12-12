@@ -126,8 +126,6 @@ pub enum OverlayOpen {
         current: String,
         levels: Vec<String>,
     },
-    /// Constructed by Task 3 `/permissions` command handler; currently only constructed in tests.
-    #[cfg_attr(not(test), allow(dead_code))]
     Permissions {
         current: shell::PermissionMode,
     },

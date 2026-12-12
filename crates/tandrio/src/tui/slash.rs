@@ -108,22 +108,10 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: "",
     },
     SlashEntry {
-        command: "/always-approve",
-        help: "Toggle always-approve mode (skip all permission prompts)",
-        tab: "/always-approve ",
-        ghost: "",
-    },
-    SlashEntry {
-        command: "/accept-edits",
-        help: "Toggle accept-edits mode (auto-approve file edits)",
-        tab: "/accept-edits ",
-        ghost: "",
-    },
-    SlashEntry {
-        command: "/auto",
-        help: "Toggle auto mode (classifier auto-approves safe actions)",
-        tab: "/auto ",
-        ghost: "",
+        command: "/permissions",
+        help: "Switch permission mode for this session",
+        tab: "/permissions ",
+        ghost: " [default|accept-edits|auto|always-approve]",
     },
     SlashEntry {
         command: "/new",
@@ -566,7 +554,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 26);
+        assert_eq!(slash_matches("/").len(), 24);
     }
 
     #[test]
@@ -621,7 +609,7 @@ mod tests {
                 && changes < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 24);
     }
 
     #[test]
@@ -639,16 +627,12 @@ mod tests {
     #[test]
     fn slash_fuzzy_matches_command_subsequence_not_help() {
         let names: Vec<_> = slash_matches("/ae").iter().map(|e| e.command).collect();
+        assert_eq!(names, vec!["/subagents", "/agents", "/rename", "/changes"]);
+        let pm_names: Vec<_> = slash_matches("/pm").iter().map(|e| e.command).collect();
+        assert_eq!(pm_names, vec!["/permissions"]);
         assert_eq!(
-            names,
-            vec![
-                "/always-approve",
-                "/accept-edits",
-                "/subagents",
-                "/agents",
-                "/rename",
-                "/changes",
-            ]
+            slash_argument_ghost("/permissions ", "/permissions ".len()),
+            "[default|accept-edits|auto|always-approve]"
         );
         assert!(
             slash_matches("/skip").is_empty(),
@@ -660,7 +644,7 @@ mod tests {
         );
         assert!(slash_matches("/a")
             .iter()
-            .any(|entry| entry.command == "/accept-edits"));
+            .any(|entry| entry.command == "/agents"));
         assert!(!slash_matches("/a")
             .iter()
             .any(|entry| entry.command == "/help"));
@@ -771,22 +755,10 @@ mod tests {
                     ""
                 ),
                 (
-                    "/always-approve",
-                    "Toggle always-approve mode (skip all permission prompts)",
-                    "/always-approve ",
-                    ""
-                ),
-                (
-                    "/accept-edits",
-                    "Toggle accept-edits mode (auto-approve file edits)",
-                    "/accept-edits ",
-                    ""
-                ),
-                (
-                    "/auto",
-                    "Toggle auto mode (classifier auto-approves safe actions)",
-                    "/auto ",
-                    ""
+                    "/permissions",
+                    "Switch permission mode for this session",
+                    "/permissions ",
+                    " [default|accept-edits|auto|always-approve]"
                 ),
                 ("/new", "Start a new session", "/new ", ""),
                 ("/resume", "Resume a previous session", "/resume ", ""),
@@ -1106,7 +1078,6 @@ mod tests {
                 "/rewind".to_string(),
                 "/reload".to_string(),
                 "/rename".to_string(),
-                "/always-approve".to_string(),
                 "/review".to_string()
             ]
         );
@@ -1212,13 +1183,17 @@ mod tests {
             "/new",
             "/fork",
             "/rewind",
-            "/always-approve",
+            "/permissions",
         ] {
             assert!(
                 !entries.iter().any(|entry| entry.command == forbidden),
                 "subagent slash completion must hide {forbidden}: {entries:?}"
             );
         }
+        assert_eq!(
+            slash_argument_ghost_for_scope("/permissions ", 13, true),
+            ""
+        );
     }
 
     #[test]

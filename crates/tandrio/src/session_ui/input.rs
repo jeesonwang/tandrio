@@ -718,6 +718,7 @@ impl SessionRuntime {
                 self.permission
                     .apply_flags(bypass, accept_edits, auto_approve);
                 let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
+                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Permissions));
                 ephemeral_info(
                     view,
                     permission_cycle_notice(eff.0, eff.1, eff.2),

@@ -1408,13 +1408,23 @@ fn completed_slash_command_paints_primary_accent_in_composer() {
 #[test]
 fn slash_fuzzy_accept_edits_and_argument_ghost() {
     let mut v = TuiView::headless_for_test(80, 24);
-    for ch in "/ae".chars() {
+    for ch in "/pm".chars() {
         v.handle_crossterm(key(ch));
     }
     let _ = v.draw();
+    assert!(buffer_has(&v, "/permissions"), "{}", v.test_backend());
+    v.clear_input();
+    for ch in "/permissions ".chars() {
+        v.handle_crossterm(key(ch));
+    }
+    let _ = v.draw();
+    assert_eq!(v.input.buffer(), "/permissions ");
     assert!(
-        buffer_has(&v, "/always-approve") && buffer_has(&v, "/accept-edits"),
-        "{}",
+        (0..v.test_backend().buffer().area().height).any(|y| {
+            let row = buffer_row(&v, y);
+            row.contains("/permissions [default|accept-edits|auto|always-approve]")
+        }),
+        "permissions ghost missing\n{}",
         v.test_backend()
     );
     v.clear_input();

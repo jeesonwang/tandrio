@@ -1513,12 +1513,44 @@ fn parse_slash_commands() {
         ParsedInput::Slash(SlashCommand::Exit)
     ));
     assert!(matches!(
+        parse_input("/permissions"),
+        ParsedInput::Slash(SlashCommand::Permissions { mode: None })
+    ));
+    assert!(matches!(
+        parse_input("/permissions default"),
+        ParsedInput::Slash(SlashCommand::Permissions {
+            mode: Some(shell::PermissionMode::Default)
+        })
+    ));
+    assert!(matches!(
+        parse_input("/permissions accept-edits"),
+        ParsedInput::Slash(SlashCommand::Permissions {
+            mode: Some(shell::PermissionMode::AcceptEdits)
+        })
+    ));
+    assert!(matches!(
+        parse_input("/permissions auto"),
+        ParsedInput::Slash(SlashCommand::Permissions {
+            mode: Some(shell::PermissionMode::Auto)
+        })
+    ));
+    assert!(matches!(
+        parse_input("/permissions always-approve"),
+        ParsedInput::Slash(SlashCommand::Permissions {
+            mode: Some(shell::PermissionMode::Bypass)
+        })
+    ));
+    assert!(matches!(
         parse_input("/always-approve"),
-        ParsedInput::Slash(SlashCommand::AlwaysApprove)
+        ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/always-approve"
     ));
     assert!(matches!(
         parse_input("/accept-edits"),
-        ParsedInput::Slash(SlashCommand::AcceptEdits)
+        ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/accept-edits"
+    ));
+    assert!(matches!(
+        parse_input("/auto"),
+        ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/auto"
     ));
     assert!(matches!(
         parse_input("/clear"),
@@ -1634,7 +1666,7 @@ fn parse_slash_commands() {
         ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/review a  \"b c\""
     ));
     assert!(matches!(
-        parse_input(" /always-approve"),
+        parse_input(" /permissions"),
         ParsedInput::Prompt(_)
     )); // 前导空格不当命令
     assert!(matches!(parse_input("hello"), ParsedInput::Prompt(s) if s == "hello"));
@@ -4041,7 +4073,7 @@ async fn permission_w_keeps_request_pending_and_slash_always_approve_enables_byp
     assert!(permission.presented_prompt().is_some());
 
     // Approve first call once with `y`, deny second call with `n` to end turn,
-    // then enable bypass cleanly via `/always-approve`.
+    // then enable bypass cleanly via `/permissions always-approve`.
     input_tx.send(permission.capture_line("y")).unwrap();
     timeout(Duration::from_secs(2), async {
         while !cwd.join("created.txt").exists() {
@@ -4057,9 +4089,13 @@ async fn permission_w_keeps_request_pending_and_slash_always_approve_enables_byp
     .await;
     input_tx.send(permission.capture_line("n")).unwrap();
     input_tx
-        .send(InputEvent::Line("/always-approve".into()))
+        .send(InputEvent::Line("/permissions always-approve".into()))
         .unwrap();
-    wait_fork_cond(|| permission.bypass(), "bypass enabled via /always-approve").await;
+    wait_fork_cond(
+        || permission.bypass(),
+        "bypass enabled via /permissions always-approve",
+    )
+    .await;
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
 
     let code = timeout(Duration::from_secs(5), ui)
@@ -4417,166 +4453,280 @@ async fn slash_help_then_exit_returns_zero() {
 }
 
 #[tokio::test]
-async fn injected_permission_receives_slash_always_approve() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_id, path) = chat::create_session_file(dir.path()).unwrap();
-    drop(
-        ChatStateHandle::spawn(path.clone(), "sys".into())
-            .await
-            .unwrap(),
-    );
-    let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    input_tx
-        .send(InputEvent::Line("/always-approve".into()))
-        .unwrap();
-    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-    let code = timeout(
-        Duration::from_secs(5),
-        run_session_ui_with_input(
-            dir.path().to_path_buf(),
-            test_sampler_config(),
-            permission.clone(),
-            asks_rx,
-            Some(path),
-            None,
-            Some(input_rx),
-            test_wiring(),
-        ),
-    )
-    .await
-    .expect("ui should finish");
-    assert_eq!(code, 0);
-    assert!(permission.bypass());
-}
-
-#[tokio::test]
-async fn injected_permission_receives_slash_accept_edits() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_id, path) = chat::create_session_file(dir.path()).unwrap();
-    drop(
-        ChatStateHandle::spawn(path.clone(), "sys".into())
-            .await
-            .unwrap(),
-    );
-    let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    input_tx
-        .send(InputEvent::Line("/accept-edits".into()))
-        .unwrap();
-    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-    let code = timeout(
-        Duration::from_secs(5),
-        run_session_ui_with_input(
-            dir.path().to_path_buf(),
-            test_sampler_config(),
-            permission.clone(),
-            asks_rx,
-            Some(path),
-            None,
-            Some(input_rx),
-            test_wiring(),
-        ),
-    )
-    .await
-    .expect("ui should finish");
-    assert_eq!(code, 0);
-    assert!(permission.accept_edits());
-}
-
-#[tokio::test]
-async fn slash_always_approve_and_accept_edits_toggle_off() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_id, path) = chat::create_session_file(dir.path()).unwrap();
-    drop(
-        ChatStateHandle::spawn(path.clone(), "sys".into())
-            .await
-            .unwrap(),
-    );
-    let (permission, asks_rx) = InteractivePermission::pair();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
-    input_tx
-        .send(InputEvent::Line("/always-approve".into()))
-        .unwrap();
-    input_tx
-        .send(InputEvent::Line("/always-approve".into()))
-        .unwrap();
-    input_tx
-        .send(InputEvent::Line("/accept-edits".into()))
-        .unwrap();
-    input_tx
-        .send(InputEvent::Line("/accept-edits".into()))
-        .unwrap();
-    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
-    let code = timeout(
-        Duration::from_secs(5),
-        run_session_ui_with_input(
-            dir.path().to_path_buf(),
-            test_sampler_config(),
-            permission.clone(),
-            asks_rx,
-            Some(path),
-            None,
-            Some(input_rx),
-            test_wiring(),
-        ),
-    )
-    .await
-    .expect("ui should finish");
-    assert_eq!(code, 0);
-    assert!(!permission.bypass());
-    assert!(!permission.accept_edits());
-}
-
-#[tokio::test]
-async fn slash_permission_modes_notice_uses_always_approve_not_auto_approve() {
+async fn slash_permissions_sets_modes_idempotently_and_rejects_removed_commands() {
     let (handle, _cwd) = spawn_scripted(
         vec![completed_text("ok")],
         Arc::new(AtomicPermission::deny_by_default()),
     )
     .await;
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let systems = view.systems.clone();
+    let toasts = view.toasts.clone();
+    let turn_begun = view.turn_begun.clone();
+    let ui_permission = permission.clone();
     let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
-    let (ui, input_tx, systems, toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            ui_permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        )
+        .await
+    });
 
     input_tx
-        .send(InputEvent::Line("/always-approve".into()))
+        .send(InputEvent::Line("/permissions always-approve".into()))
         .unwrap();
     wait_for_recorded(
         &systems,
         "\u{26A0} Always-approve ON: all tool actions auto-run",
     )
     .await;
+    assert!(permission.bypass() && !permission.accept_edits() && !permission.auto_approve());
+
     input_tx
-        .send(InputEvent::Line("/always-approve".into()))
+        .send(InputEvent::Line("/permissions auto".into()))
         .unwrap();
-    wait_for_recorded(&systems, "\u{2713} Always-approve: off").await;
+    wait_for_recorded(
+        &systems,
+        "\u{26A0} Auto ON: workspace edits and safe tools auto-run",
+    )
+    .await;
+    assert!(!permission.bypass() && !permission.accept_edits() && permission.auto_approve());
+
     input_tx
-        .send(InputEvent::Line("/accept-edits".into()))
+        .send(InputEvent::Line("/permissions auto".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let count = systems
+                .lock()
+                .expect("systems")
+                .iter()
+                .filter(|s| {
+                    s.as_str() == "\u{26A0} Auto ON: workspace edits and safe tools auto-run"
+                })
+                .count();
+            if count >= 2 {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("idempotent /permissions auto notice");
+    assert!(!permission.bypass() && !permission.accept_edits() && permission.auto_approve());
+
+    input_tx
+        .send(InputEvent::Line("/permissions accept-edits".into()))
         .unwrap();
     wait_for_recorded(&systems, "\u{26A0} Accept-edits ON: file edits auto-run").await;
+    assert!(!permission.bypass() && permission.accept_edits() && !permission.auto_approve());
+
     input_tx
-        .send(InputEvent::Line("/accept-edits".into()))
+        .send(InputEvent::Line("/permissions default".into()))
         .unwrap();
-    wait_for_recorded(&systems, "\u{2713} Accept-edits: off").await;
+    wait_for_recorded(&systems, "\u{2713} Permission mode: Default").await;
+    assert!(!permission.bypass() && !permission.accept_edits() && !permission.auto_approve());
+
+    input_tx
+        .send(InputEvent::Line("/permissions".into()))
+        .unwrap();
+    wait_for_recorded(&systems, "› default — Ask before edits and commands").await;
+    wait_for_recorded(&systems, "  accept-edits — Auto-approve file edits").await;
+    wait_for_recorded(
+        &systems,
+        "  auto — Auto-approve workspace edits and safe tools",
+    )
+    .await;
+    wait_for_recorded(&systems, "  always-approve — Skip all permission prompts").await;
+
+    for removed in ["/auto", "/accept-edits", "/always-approve"] {
+        input_tx.send(InputEvent::Line(removed.into())).unwrap();
+        wait_for_recorded(&systems, &format!("unknown command: {removed}")).await;
+    }
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
 
     let code = timeout(Duration::from_secs(2), ui)
         .await
-        .expect("permission mode toggles should finish")
+        .expect("permissions command sequence should finish")
         .expect("ui task");
     assert_eq!(code, 0);
-
-    let systems = systems.lock().expect("systems").clone();
-    let toasts = toasts.lock().expect("toasts").clone();
+    assert!(!permission.bypass() && !permission.accept_edits() && !permission.auto_approve());
+    assert_eq!(turn_begun.load(Ordering::SeqCst), 0);
     assert!(
-        systems
-            .iter()
-            .all(|text| !text.contains("auto-approve") && !text.contains("enabled")),
-        "dump path must use always-approve on/off, not auto-approve enabled: {systems:?}"
+        toasts.lock().expect("toasts").is_empty(),
+        "NullView path must not toast"
     );
+}
+
+#[tokio::test]
+async fn permissions_command_respects_untrusted_workspace_effective_mode() {
+    struct FixedUntrustedSource;
+    #[async_trait::async_trait]
+    impl shell::WorkspaceTrustSource for FixedUntrustedSource {
+        async fn resolve(&self, _workspace: &protocol::WorkspaceIdentity) -> shell::WorkspaceTrust {
+            shell::WorkspaceTrust::Untrusted
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().canonicalize().unwrap();
+    let (sampler, _probe) = scripted_handle(vec![]);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    permission.set_bypass(true);
+    let wiring = test_wiring()
+        .with_storage(chat::SessionStorageLayout {
+            root: cwd.join("sessions"),
+        })
+        .with_permission_mode(shell::PermissionMode::Bypass)
+        .with_restore_persisted_permission_mode(false)
+        .with_workspace_trust_source(Arc::new(FixedUntrustedSource))
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session(
+        cwd.clone(),
+        test_sampler_config(),
+        permission.clone(),
+        None,
+        wiring.clone(),
+    )
+    .await
+    .unwrap();
+    let events = handle.subscribe().unwrap();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let tui = Arc::new(Mutex::new(TuiView::headless_for_test(100, 30)));
+    let ui = {
+        let tui = Arc::clone(&tui);
+        tokio::spawn(async move {
+            let mut view = SharedTuiView(tui);
+            run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                None,
+                test_sampler_config(),
+                wiring,
+                hanging_factory(Arc::new(AtomicUsize::new(0))),
+                &mut view,
+            )
+            .await
+        })
+    };
+
+    input_tx
+        .send(InputEvent::Line("/permissions".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let open_current = tui
+                .lock()
+                .unwrap()
+                .overlays
+                .permissions
+                .as_ref()
+                .map(|state| state.current);
+            if open_current == Some(shell::PermissionMode::Default) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("untrusted workspace /permissions must open OverlayOpen::Permissions with Default");
+
+    {
+        let mut guard = tui.lock().unwrap();
+        let _ = guard.draw();
+        let rendered = guard.test_backend().to_string();
+        assert!(
+            rendered.contains("› default") && !rendered.contains("› always-approve"),
+            "untrusted workspace card must mark default, not always-approve:\n{rendered}"
+        );
+    }
+
+    input_tx
+        .send(InputEvent::Line("/permissions always-approve".into()))
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let done = {
+                let guard = tui.lock().unwrap();
+                guard.overlays.permissions.is_none()
+                    && guard
+                        .toast
+                        .as_ref()
+                        .is_some_and(|t| t.text == "\u{2713} Permission mode: Default")
+            };
+            if done {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(
+        "untrusted /permissions always-approve must report Default instead of Always-approve ON",
+    );
+
+    {
+        let mut guard = tui.lock().unwrap();
+        let _ = guard.draw();
+        let rendered = guard.test_backend().to_string();
+        assert!(
+            !rendered.contains("Always-approve ON"),
+            "untrusted workspace must not render Always-approve ON:\n{rendered}"
+        );
+    }
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("untrusted permissions test should finish")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn shift_tab_closes_open_permissions_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_file = dir.path().join("config.toml");
+    std::fs::write(&config_file, "model = \"gpt-5\"\n").unwrap();
+    let mut rt = runtime_at(config_file.as_path());
+    let mut view = TuiView::headless_for_test(100, 30);
+
+    rt.dispatch_input(InputEvent::Line("/permissions".into()), &mut view)
+        .await;
+    assert!(view.overlay_open(OverlayKind::Permissions));
+    view.draw().unwrap();
+    let open_screen = view.test_backend().to_string();
     assert!(
-        toasts.is_empty(),
-        "NullView dump path must not toast: {toasts:?}"
+        open_screen.contains("› default"),
+        "expected open permissions card marker:\n{open_screen}"
+    );
+
+    rt.dispatch_input(InputEvent::CyclePermission, &mut view)
+        .await;
+    assert!(!view.overlay_open(OverlayKind::Permissions));
+    view.draw().unwrap();
+    let closed_screen = view.test_backend().to_string();
+    assert!(
+        !closed_screen.contains("› default")
+            && !closed_screen.contains("Ask before edits and commands"),
+        "Shift+Tab must close open permissions card:\n{closed_screen}"
     );
 }
 
@@ -13624,11 +13774,11 @@ async fn tui_permission_cycle_auto_label_status_footer_and_card_classifier_reaso
         .await;
     assert!(!rt.permission.bypass() && !rt.permission.auto_approve());
 
-    // 3. /auto slash command toggles Auto ON and OFF directly
-    rt.dispatch_input(InputEvent::Line("/auto".into()), &mut view)
+    // 3. /permissions switches Auto ON and back to Default directly
+    rt.dispatch_input(InputEvent::Line("/permissions auto".into()), &mut view)
         .await;
     assert!(rt.permission.auto_approve());
-    rt.dispatch_input(InputEvent::Line("/auto".into()), &mut view)
+    rt.dispatch_input(InputEvent::Line("/permissions default".into()), &mut view)
         .await;
     assert!(!rt.permission.auto_approve());
 
@@ -14669,8 +14819,14 @@ async fn tui_reset_commands_clear_auto_mode_and_update_view() {
     input_tx.send(InputEvent::Line("hello".into())).unwrap();
     wait_cond(|| turn_ended.load(Ordering::SeqCst) >= 1, "turn 1 finished").await;
     assert!(perm_check.auto_approve());
-    input_tx.send(InputEvent::Line("/auto".into())).unwrap();
-    wait_cond(|| !perm_check.auto_approve(), "downgrade /auto -> default").await;
+    input_tx
+        .send(InputEvent::Line("/permissions default".into()))
+        .unwrap();
+    wait_cond(
+        || !perm_check.auto_approve(),
+        "downgrade /permissions default",
+    )
+    .await;
     let _ = systems;
 
     // Non-empty /new must NOT re-enable startup definition.permission_mode = Auto and must refresh view

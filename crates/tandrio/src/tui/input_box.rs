@@ -1954,10 +1954,10 @@ mod tests {
             Some("/exit")
         );
         assert_eq!(box_.buffer(), "/");
-        box_.select_slash(slash_index(&box_, "/accept-edits"));
+        box_.select_slash(slash_index(&box_, "/permissions"));
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
-            Some("/accept-edits")
+            Some("/permissions")
         );
         assert_eq!(box_.buffer(), "/");
     }
@@ -1992,11 +1992,6 @@ mod tests {
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/rename")
-        );
-        box_.move_slash(1);
-        assert_eq!(
-            box_.selected_slash().as_ref().map(|e| e.command()),
-            Some("/always-approve")
         );
         box_.move_slash(1);
         assert_eq!(

@@ -36,7 +36,6 @@ pub use git_header::*;
 pub use input_box::*;
 pub use markdown::*;
 pub(crate) use overlays::changes::sanitize_single_line_display;
-#[allow(unused_imports)] // Re-exported for Task 3 `/permissions` command handling.
 pub(crate) use overlays::permissions::PERMISSION_CHOICES;
 pub(crate) use rail::changes_snapshot_applies;
 pub use render::*;

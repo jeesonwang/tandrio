@@ -6159,7 +6159,7 @@ fn subagent_slash_menu_filters_forbidden_and_blocks_manual_forbidden_submit() {
         "/compact",
         "/new",
         "/fork",
-        "/always-approve",
+        "/permissions",
     ] {
         assert!(
             !painted.contains(forbidden),
@@ -6180,6 +6180,8 @@ fn subagent_slash_menu_filters_forbidden_and_blocks_manual_forbidden_submit() {
         "/new",
         "/fork",
         "/fork --worktree alt",
+        "/permissions",
+        "/permissions auto",
         "/mcps reconnect foo",
         "/skills reload",
     ] {

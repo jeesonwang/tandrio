@@ -3754,11 +3754,11 @@ id = "gpt-5-mini"
             );
         }
 
-        // 1. Start with --bypass, disable bypass at runtime, replace via /new, /clear, and resume.
+        // 1. Start with --bypass, switch to default via /permissions, replace via /new, /clear, and resume.
         run_case(
             &["tandrio", "--bypass"],
             "Bypass",
-            "/always-approve",
+            "/permissions default",
             (true, false, false),
             (false, false, false),
         )
@@ -3768,7 +3768,7 @@ id = "gpt-5-mini"
         run_case(
             &["tandrio"],
             "Default",
-            "/accept-edits",
+            "/permissions accept-edits",
             (false, false, false),
             (false, true, false),
         )

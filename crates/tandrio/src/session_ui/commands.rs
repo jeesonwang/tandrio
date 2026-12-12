@@ -16,10 +16,7 @@ use crate::input::{
 use crate::settings_menu::{
     cycle, startup_choices, startup_selection, SettingId, SettingsSnapshot,
 };
-use crate::tui::{
-    permission_auto_kind, permission_auto_notice, permission_cycle_kind, permission_cycle_notice,
-    permission_toggle_kind, permission_toggle_notice, SystemKind, ToastKind,
-};
+use crate::tui::{permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind};
 use crate::ui::{
     OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh, SessionView,
 };
@@ -612,36 +609,34 @@ impl SessionRuntime {
             ParsedInput::Slash(SlashCommand::Help) => {
                 show_help(view, &self.handle.session_id());
             }
-            ParsedInput::Slash(SlashCommand::AlwaysApprove) => {
-                self.permission.set_bypass(!self.permission.bypass());
-                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
-                ephemeral_info(
-                    view,
-                    permission_toggle_notice(true, eff.0),
-                    permission_toggle_kind(true, eff.0),
-                );
-            }
-            ParsedInput::Slash(SlashCommand::AcceptEdits) => {
-                self.permission
-                    .set_accept_edits(!self.permission.accept_edits());
-                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
-                ephemeral_info(
-                    view,
-                    permission_toggle_notice(false, eff.1),
-                    permission_toggle_kind(false, eff.1),
-                );
-            }
-            ParsedInput::Slash(SlashCommand::Auto) => {
-                self.permission
-                    .set_auto_approve(!self.permission.auto_approve());
-                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
-                let auto_on = eff.2;
-                ephemeral_info(
-                    view,
-                    permission_auto_notice(auto_on),
-                    permission_auto_kind(auto_on),
-                );
-            }
+            ParsedInput::Slash(SlashCommand::Permissions { mode }) => match mode {
+                None => {
+                    let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
+                    let current = shell::PermissionMode::from_flags(eff.0, eff.1, eff.2);
+                    if matches!(
+                        view.overlay(OverlayCommand::Open(OverlayOpen::Permissions { current })),
+                        OverlayAck::Unhosted
+                    ) {
+                        for (choice_mode, token, detail) in crate::tui::PERMISSION_CHOICES {
+                            let prefix = if choice_mode == current { "› " } else { "  " };
+                            view.system(&format!("{prefix}{token} — {detail}"), SystemKind::Info);
+                        }
+                    }
+                }
+                Some(target) => {
+                    let (bypass, accept_edits, auto_approve) = target.flags();
+                    self.permission
+                        .apply_flags(bypass, accept_edits, auto_approve);
+                    let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
+                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Permissions));
+                    refresh_settings_if_open(self, view);
+                    ephemeral_info(
+                        view,
+                        permission_cycle_notice(eff.0, eff.1, eff.2),
+                        permission_cycle_kind(eff.0, eff.1, eff.2),
+                    );
+                }
+            },
             ParsedInput::Slash(SlashCommand::Resume) => {
                 open_session_picker(self, view);
             }

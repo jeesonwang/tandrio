@@ -242,8 +242,9 @@ pub fn permission_toggle_kind(always_approve: bool, on: bool) -> ToastKind {
 
 pub fn permission_cycle_kind(bypass: bool, accept_edits: bool, auto_approve: bool) -> ToastKind {
     match permission_label(bypass, accept_edits, auto_approve) {
-        "always-approve" => ToastKind::Danger,
-        "auto" | "accept-edits" => ToastKind::Permission,
+        "always-approve" => permission_toggle_kind(true, true),
+        "auto" => permission_auto_kind(true),
+        "accept-edits" => permission_toggle_kind(false, true),
         _ => ToastKind::Info,
     }
 }
