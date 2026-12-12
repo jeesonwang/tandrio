@@ -194,9 +194,7 @@ impl CommandExecutor {
                     DeferredCommandAction::Close,
                 ))
             }
-            SlashCommand::AlwaysApprove => self.toggle_mode(cell, PermissionMode::Bypass).await,
-            SlashCommand::AcceptEdits => self.toggle_mode(cell, PermissionMode::AcceptEdits).await,
-            SlashCommand::Auto => self.toggle_mode(cell, PermissionMode::Auto).await,
+            SlashCommand::Permissions { mode } => self.permissions(cell, mode).await,
             SlashCommand::New | SlashCommand::Clear => self.create_session(cell).await,
             SlashCommand::Delete => {
                 cell.arm_lifecycle_hold();
@@ -264,28 +262,28 @@ impl CommandExecutor {
         ))
     }
 
-    async fn toggle_mode(
+    async fn permissions(
         &self,
         cell: &SessionCell,
-        target: PermissionMode,
+        mode: Option<PermissionMode>,
     ) -> AcpResult<CommandResult> {
-        let snapshot = cell
-            .handle()
-            .config_snapshot()
-            .await
-            .map_err(ProtocolError::internal)?;
-        let next = if snapshot.mode == target {
-            "default"
-        } else {
-            match target {
-                PermissionMode::Default => "default",
-                PermissionMode::AcceptEdits => "accept-edits",
-                PermissionMode::Auto => "auto",
-                PermissionMode::Bypass => "bypass",
-            }
+        let Some(target) = mode else {
+            let snapshot = cell
+                .handle()
+                .config_snapshot()
+                .await
+                .map_err(ProtocolError::internal)?;
+            return Ok(done(format!(
+                "permission mode {}",
+                snapshot.mode.as_slash_str()
+            )));
         };
-        cell.apply_config("mode", next).await?;
-        Ok(done(format!("permission mode {next}")))
+        let config_val = match target {
+            PermissionMode::Bypass => "bypass",
+            other => other.as_slash_str(),
+        };
+        cell.apply_config("mode", config_val).await?;
+        Ok(done(format!("permission mode {}", target.as_slash_str())))
     }
 
     async fn compact(&self, cell: &SessionCell, focus: Option<String>) -> AcpResult<CommandResult> {

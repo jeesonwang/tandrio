@@ -4,9 +4,9 @@
 pub enum SlashCommand {
     Help,
     Exit,
-    AlwaysApprove,
-    AcceptEdits,
-    Auto,
+    Permissions {
+        mode: Option<crate::PermissionMode>,
+    },
     New,
     Clear,
     Delete,
@@ -71,9 +71,19 @@ pub fn parse_input(line: &str) -> ParsedInput {
         return ParsedInput::Slash(match cmd {
             "/help" => SlashCommand::Help,
             "/exit" | "/quit" => SlashCommand::Exit,
-            "/always-approve" => SlashCommand::AlwaysApprove,
-            "/accept-edits" => SlashCommand::AcceptEdits,
-            "/auto" => SlashCommand::Auto,
+            "/permissions" => match (parts.next(), parts.next()) {
+                (None, _) => SlashCommand::Permissions { mode: None },
+                (Some(raw), None) => crate::PermissionMode::parse_slash(raw)
+                    .map(|mode| SlashCommand::Permissions { mode: Some(mode) })
+                    .unwrap_or(SlashCommand::InvalidUsage {
+                        command: "/permissions",
+                        usage: PERMISSIONS_USAGE,
+                    }),
+                _ => SlashCommand::InvalidUsage {
+                    command: "/permissions",
+                    usage: PERMISSIONS_USAGE,
+                },
+            },
             "/new" if parts.next().is_none() => SlashCommand::New,
             "/new" => SlashCommand::InvalidUsage {
                 command: "/new",
@@ -186,6 +196,7 @@ const MCP_USAGE: &str = "/mcps [reconnect <server>]";
 const SKILLS_USAGE: &str = "/skills [reload | <name> [args]]";
 pub const FORK_USAGE: &str = "/fork [--worktree | --no-worktree] [title]";
 pub const RENAME_USAGE: &str = "/rename [title | --reset]";
+pub const PERMISSIONS_USAGE: &str = "/permissions [default|accept-edits|auto|always-approve]";
 const MODEL_USAGE: &str = "/model [provider/id]";
 const EFFORT_USAGE: &str = "/effort [level]";
 pub const SKILL_GONE: &str = "unknown command: /skill; use /skills <name> [args] or /<name>";
@@ -193,9 +204,7 @@ pub const SKILL_GONE: &str = "unknown command: /skill; use /skills <name> [args]
 pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "help",
     "exit",
-    "always-approve",
-    "accept-edits",
-    "auto",
+    "permissions",
     "new",
     "clear",
     "delete",
@@ -422,9 +431,11 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
         "Close the session after this reply is written",
         None,
     ),
-    ("always-approve", "Toggle bypass permission mode", None),
-    ("accept-edits", "Toggle accept-edits permission mode", None),
-    ("auto", "Toggle auto permission mode", None),
+    (
+        "permissions",
+        "Show or set permission mode",
+        Some("[default|accept-edits|auto|always-approve]"),
+    ),
     ("new", "Create a new session", None),
     ("clear", "Create a new session", None),
     (
@@ -491,9 +502,6 @@ mod tests {
         for (line, expected) in [
             ("/help ignored", "Help"),
             ("/quit ignored", "Exit"),
-            ("/always-approve ignored", "AlwaysApprove"),
-            ("/accept-edits ignored", "AcceptEdits"),
-            ("/auto ignored", "Auto"),
             ("/rewind ignored", "Rewind"),
         ] {
             let ParsedInput::Slash(command) = parse_input(line) else {
@@ -569,9 +577,7 @@ mod tests {
             &[
                 "help",
                 "exit",
-                "always-approve",
-                "accept-edits",
-                "auto",
+                "permissions",
                 "new",
                 "clear",
                 "delete",
@@ -1009,7 +1015,8 @@ mod tests {
             "/skills reload",
             "/compact",
             "/new",
-            "/always-approve",
+            "/permissions",
+            "/permissions auto",
         ] {
             let ParsedInput::Slash(cmd) = parse_input(rejected) else {
                 panic!("expected slash command: {rejected}");
@@ -1017,6 +1024,63 @@ mod tests {
             assert!(
                 !is_subagent_allowed_command(&cmd),
                 "subagent scope must reject {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_permissions_and_reject_removed_permission_commands() {
+        for bare in ["/permissions", "/permissions   "] {
+            assert!(
+                matches!(
+                    parse_input(bare),
+                    ParsedInput::Slash(SlashCommand::Permissions { mode: None })
+                ),
+                "{bare}"
+            );
+        }
+        for (line, expected_mode) in [
+            ("/permissions default", crate::PermissionMode::Default),
+            (
+                "/permissions accept-edits",
+                crate::PermissionMode::AcceptEdits,
+            ),
+            ("/permissions auto", crate::PermissionMode::Auto),
+            ("/permissions always-approve", crate::PermissionMode::Bypass),
+        ] {
+            assert!(
+                matches!(
+                    parse_input(line),
+                    ParsedInput::Slash(SlashCommand::Permissions { mode: Some(m) }) if m == expected_mode
+                ),
+                "{line}"
+            );
+        }
+        for invalid in [
+            "/permissions bypass",
+            "/permissions always-allow",
+            "/permissions accept-edit",
+            "/permissions AUTO",
+            "/permissions auto extra",
+        ] {
+            assert!(
+                matches!(
+                    parse_input(invalid),
+                    ParsedInput::Slash(SlashCommand::InvalidUsage {
+                        command: "/permissions",
+                        usage: PERMISSIONS_USAGE,
+                    })
+                ),
+                "{invalid}"
+            );
+        }
+        for removed in ["/auto", "/accept-edits", "/always-approve"] {
+            assert!(
+                matches!(
+                    parse_input(removed),
+                    ParsedInput::Slash(SlashCommand::Unknown(ref raw)) if raw == removed
+                ),
+                "{removed}"
             );
         }
     }

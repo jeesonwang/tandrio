@@ -440,7 +440,7 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
         shell::SessionConfigChange::EffortAuto(true)
     ));
 
-    // 2. CommandExecutor /auto and /effort auto
+    // 2. CommandExecutor /permissions and /effort auto
     let mut rig = AcpTestRig::start_with_routes(ProtocolFlavor::V2, route.clone(), vec![]).await;
     assert!(rig.initialize().await.get("result").is_some());
     let created = rig
@@ -451,13 +451,7 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
     let cell = service.session(&session_id).unwrap();
     let executor = CommandExecutor::from_service(service);
 
-    let auto_res = executor.execute("/auto", &cell).await.unwrap();
-    assert_eq!(auto_res.text(), "permission mode auto");
-    let snap = cell.handle().config_snapshot().await.unwrap();
-    assert_eq!(snap.mode, PermissionMode::Auto);
-
-    let toggle_back = executor.execute("/auto", &cell).await.unwrap();
-    assert_eq!(toggle_back.text(), "permission mode default");
+    assert_permissions_command_idempotency(&executor, &cell).await;
 
     let effort_set = executor.execute("/effort auto", &cell).await.unwrap();
     assert_eq!(effort_set.text(), "effort auto");
@@ -818,6 +812,79 @@ async fn acp_projects_small_model_separates_attachments_and_verifies_remote_edit
                 .is_some_and(|pending| pending.contains("src/lib.rs"))
         }),
         "safe remote write must NEVER invoke Layer 3 classifier"
+    );
+}
+
+async fn assert_permissions_command_idempotency(
+    executor: &CommandExecutor,
+    cell: &acp::SessionCell,
+) {
+    let read_res = executor.execute("/permissions", cell).await.unwrap();
+    assert_eq!(read_res.text(), "permission mode default");
+
+    let auto_res = executor.execute("/permissions auto", cell).await.unwrap();
+    assert_eq!(auto_res.text(), "permission mode auto");
+    let snap = cell.handle().config_snapshot().await.unwrap();
+    assert_eq!(snap.mode, PermissionMode::Auto);
+
+    let auto_again = executor.execute("/permissions auto", cell).await.unwrap();
+    assert_eq!(auto_again.text(), "permission mode auto");
+    let snap = cell.handle().config_snapshot().await.unwrap();
+    assert_eq!(snap.mode, PermissionMode::Auto);
+
+    let accept_edits_res = executor
+        .execute("/permissions accept-edits", cell)
+        .await
+        .unwrap();
+    assert_eq!(accept_edits_res.text(), "permission mode accept-edits");
+    let snap = cell.handle().config_snapshot().await.unwrap();
+    assert_eq!(snap.mode, PermissionMode::AcceptEdits);
+
+    let bypass_res = executor
+        .execute("/permissions always-approve", cell)
+        .await
+        .unwrap();
+    assert_eq!(bypass_res.text(), "permission mode always-approve");
+    let snap = cell.handle().config_snapshot().await.unwrap();
+    assert_eq!(snap.mode, PermissionMode::Bypass);
+
+    let default_res = executor
+        .execute("/permissions default", cell)
+        .await
+        .unwrap();
+    assert_eq!(default_res.text(), "permission mode default");
+    let snap = cell.handle().config_snapshot().await.unwrap();
+    assert_eq!(snap.mode, PermissionMode::Default);
+
+    let legacy_auto = executor.execute("/auto", cell).await.unwrap();
+    assert_eq!(legacy_auto.text(), "unknown command: /auto");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_permissions_command_reads_and_sets_modes_idempotently() {
+    let route = route_for("provider/a", "main-model", "https://example.test/v1");
+    let mut rig = AcpTestRig::start_with_routes(ProtocolFlavor::V2, route, vec![]).await;
+    assert!(rig.initialize().await.get("result").is_some());
+    let created = rig
+        .call("session/new", json!({"cwd": rig.cwd(), "mcpServers": []}))
+        .await;
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_string();
+    let service: SessionLifecycleService = rig.gateway().lifecycle();
+    let cell = service.session(&session_id).unwrap();
+    let executor = CommandExecutor::from_service(service);
+
+    assert_permissions_command_idempotency(&executor, &cell).await;
+
+    let invalid = executor
+        .execute("/permissions bypass", &cell)
+        .await
+        .unwrap();
+    assert_eq!(
+        invalid.text(),
+        format!(
+            "invalid usage for /permissions; usage: {}",
+            shell::slash_commands::PERMISSIONS_USAGE
+        )
     );
 }
 

@@ -42,10 +42,22 @@ fn commands_and_skills_refresh_catalog() {
         skill("quiet", true, false),
     ]);
     assert!(catalog_names.iter().any(|name| name == "compact"));
+    assert!(catalog_names.iter().any(|name| name == "permissions"));
+    assert!(!catalog_names.iter().any(|name| name == "auto"));
+    assert!(!catalog_names.iter().any(|name| name == "accept-edits"));
+    assert!(!catalog_names.iter().any(|name| name == "always-approve"));
     assert!(!catalog_names.iter().any(|name| name == disabled_skill));
     assert!(!catalog_names.iter().any(|name| name == "quiet"));
     assert!(catalog_names.iter().any(|name| name == "ship"));
     let hints = acp::CommandCatalog::from_skills(&[skill("ship", true, true)]);
+    let permissions = hints
+        .iter()
+        .find(|command| command.name == "permissions")
+        .expect("permissions");
+    assert_eq!(
+        permissions.hint.as_deref(),
+        Some("[default|accept-edits|auto|always-approve]")
+    );
     let compact = hints
         .iter()
         .find(|command| command.name == "compact")

@@ -1070,12 +1070,15 @@ impl ChildConfigResolver for TestChildResolver {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn layer3_never_passes_automatic_only_fence_and_child_inherits_auto() {
-    // 0. SlashCommand::Auto & BUILTIN_SLASH_NAMES checks.
+    // 0. SlashCommand::Permissions & BUILTIN_SLASH_NAMES checks.
     assert!(matches!(
-        parse_input("/auto"),
-        ParsedInput::Slash(SlashCommand::Auto)
+        parse_input("/permissions auto"),
+        ParsedInput::Slash(SlashCommand::Permissions {
+            mode: Some(shell::PermissionMode::Auto)
+        })
     ));
-    assert!(BUILTIN_SLASH_NAMES.contains(&"auto"));
+    assert!(BUILTIN_SLASH_NAMES.contains(&"permissions"));
+    assert!(!BUILTIN_SLASH_NAMES.contains(&"auto"));
 
     // 1. Verify CallAdmission::automatic == false and automatic_only == true returns
     //    changed_automatic_permission for spawn_agent, send_agent_message, remote edits,
