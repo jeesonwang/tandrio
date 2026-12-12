@@ -74,6 +74,8 @@ pub(crate) use overlay_build::{
     status_overlay_from, toggle_skill_enabled, try_invoke_skill, SkillReloadContext,
     SkillToggleContext,
 };
+#[cfg(test)]
+use overlay_build::reload_model_catalog_with_origins;
 pub(crate) use overlay_build::{is_removed_skill_slash, unknown_skill_parts};
 pub(crate) use runtime::RouteMemory;
 #[cfg(test)]
@@ -1544,6 +1546,52 @@ name = "GPT-5 last"
             view.toasts,
             vec!["duplicate model id: default/gpt-5".to_string()]
         );
+    }
+
+    #[test]
+    fn model_and_settings_deduplicate_repeated_config_warnings_in_session() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+api_key = "test-key"
+extra_headers = { "x-old" = "1" }
+[[models]]
+id = "gpt-5"
+"#,
+        );
+        let mut catalog = fallback_catalog("gpt-5");
+        let mut shown = HashSet::new();
+        let mut view = ModelProbe::hosted();
+        let inputs = crate::config::ProcessEndpointInputs::default();
+
+        assert!(reload_model_catalog_with_origins(
+            Some(path.as_path()),
+            "gpt-5",
+            &mut catalog,
+            &inputs,
+            None,
+            &mut shown,
+            &mut view,
+        )
+        .is_some());
+        assert_eq!(
+            view.toasts,
+            vec!["provider default: extra_headers is deprecated; use headers".to_string()]
+        );
+
+        // Second reload in the same session suppresses the already-shown warning.
+        assert!(reload_model_catalog_with_origins(
+            Some(path.as_path()),
+            "gpt-5",
+            &mut catalog,
+            &inputs,
+            None,
+            &mut shown,
+            &mut view,
+        )
+        .is_some());
+        assert_eq!(view.toasts.len(), 1, "{:?}", view.toasts);
     }
 
     #[test]
@@ -3136,6 +3184,7 @@ id = "gpt-5-mini"
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             context_window: 256_000,
             context_window_overridden: true,
@@ -3914,6 +3963,7 @@ models = [{ id = "a-model" }]
         follow_up: FollowUpBehavior::Queue,
         running_key: None,
         echoed: std::collections::HashSet::new(),
+        shown_config_warnings: std::collections::HashSet::new(),
         reported_completed_tasks: std::collections::HashSet::new(),
         startup_model: "a-model".into(),
         startup_choices: vec!["a-model".into()],

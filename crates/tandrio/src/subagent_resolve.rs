@@ -162,7 +162,7 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             .policy
             .to_policy()
             .map_err(|_| ReloadConfigError::ConfigChanged)?;
-        let mut route = route_from_parts(&saved.route, request);
+        let mut route = route_from_parts(&saved.route, request, &saved.cwd);
         let (global, mut routes) = self
             .catalog_routes
             .lock()
@@ -305,6 +305,7 @@ fn env_missing(name: &str) -> bool {
 fn route_from_parts(
     route: &shell::PersistedRouteSettings,
     request: ProviderRequest,
+    cwd: &std::path::Path,
 ) -> RouteSnapshot {
     RouteSnapshot {
         route_name: route.provider_id.clone(),
@@ -316,6 +317,7 @@ fn route_from_parts(
             auth_scheme: route.auth_scheme,
             headers: request.headers,
             header_values: sampler::HeaderValues::Config,
+            command_cwd: Some(cwd.to_path_buf()),
             query_params: request.query_params,
             model: route.model_id.clone(),
             context_window: route.context_window,
@@ -369,19 +371,31 @@ mod tests {
             include_stream_options: false,
         };
 
-        let route = route_from_parts(&settings, ProviderRequest::default());
+        let route = route_from_parts(
+            &settings,
+            ProviderRequest::default(),
+            std::path::Path::new("."),
+        );
         assert_eq!(route.parallel_tool_calls, Some(false));
         assert_eq!(route.endpoint.parallel_tool_calls, Some(false));
         assert!(route.endpoint.parallel_tool_calls_overridden);
 
         settings.parallel_tool_calls = Some(true);
-        let route = route_from_parts(&settings, ProviderRequest::default());
+        let route = route_from_parts(
+            &settings,
+            ProviderRequest::default(),
+            std::path::Path::new("."),
+        );
         assert_eq!(route.parallel_tool_calls, Some(true));
         assert_eq!(route.endpoint.parallel_tool_calls, Some(true));
         assert!(route.endpoint.parallel_tool_calls_overridden);
 
         settings.parallel_tool_calls = None;
-        let route = route_from_parts(&settings, ProviderRequest::default());
+        let route = route_from_parts(
+            &settings,
+            ProviderRequest::default(),
+            std::path::Path::new("."),
+        );
         assert_eq!(route.parallel_tool_calls, None);
         assert_eq!(route.endpoint.parallel_tool_calls, None);
         assert!(!route.endpoint.parallel_tool_calls_overridden);

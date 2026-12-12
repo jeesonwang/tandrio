@@ -1053,6 +1053,7 @@ fn model_fixture_route(model: &str) -> shell::RouteSnapshot {
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             model: model.into(),
             context_window: 32_000,

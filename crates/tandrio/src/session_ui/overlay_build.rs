@@ -689,7 +689,7 @@ pub(crate) fn session_operation_error(view: &mut dyn SessionView, text: &str) {
     }
 }
 
-struct ReloadedCatalog {
+pub(super) struct ReloadedCatalog {
     origins: BTreeMap<String, ProviderOrigin>,
     preserved_route_headers: Option<(Vec<(String, String)>, sampler::HeaderValues)>,
 }
@@ -702,15 +702,26 @@ pub(crate) fn reload_model_catalog(
     inputs: &ProcessEndpointInputs,
     view: &mut dyn SessionView,
 ) -> bool {
-    reload_model_catalog_with_origins(path, current_model, catalog, inputs, None, view).is_some()
+    let mut shown_warnings = HashSet::new();
+    reload_model_catalog_with_origins(
+        path,
+        current_model,
+        catalog,
+        inputs,
+        None,
+        &mut shown_warnings,
+        view,
+    )
+    .is_some()
 }
 
-fn reload_model_catalog_with_origins(
+pub(super) fn reload_model_catalog_with_origins(
     path: Option<&Path>,
     current_model: &str,
     catalog: &mut ProviderCatalog,
     inputs: &ProcessEndpointInputs,
     active: Option<&shell::RouteSnapshot>,
+    shown_warnings: &mut HashSet<String>,
     view: &mut dyn SessionView,
 ) -> Option<ReloadedCatalog> {
     let cli = inputs.cli();
@@ -784,7 +795,9 @@ fn reload_model_catalog_with_origins(
     match loaded {
         Ok((loaded, origins, preserved_route_headers)) => {
             for warning in &loaded.warnings {
-                model_notice(view, warning);
+                if shown_warnings.insert(warning.clone()) {
+                    model_notice(view, warning);
+                }
             }
             *catalog = loaded;
             Some(ReloadedCatalog {
@@ -860,6 +873,7 @@ pub(crate) async fn handle_model_command(
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
 ) {
+    let mut shown_warnings = HashSet::new();
     if let Some(mut pending) = start_model_switch(
         handle,
         id,
@@ -871,6 +885,7 @@ pub(crate) async fn handle_model_command(
         reload_rx,
         config_path,
         catalog,
+        &mut shown_warnings,
         memory,
         status,
         view,
@@ -904,6 +919,7 @@ pub(crate) async fn start_model_switch(
     reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
     config_path: Option<&Path>,
     catalog: &mut ProviderCatalog,
+    shown_warnings: &mut HashSet<String>,
     memory: &mut RouteMemory,
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
@@ -921,6 +937,7 @@ pub(crate) async fn start_model_switch(
                 catalog,
                 &inputs,
                 Some(&memory.configuration_for_call(false).chosen),
+                shown_warnings,
                 view,
             );
             if let Some(reloaded) = reloaded {

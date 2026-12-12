@@ -498,6 +498,7 @@ impl acp::CredentialSource for LocalCredentials {
             auth_scheme: protocol::AuthScheme::None,
             headers: vec![],
             header_values: Default::default(),
+            command_cwd: None,
             query_params: vec![],
             context_window: 64000,
             context_window_overridden: true,

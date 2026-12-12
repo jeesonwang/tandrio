@@ -7,7 +7,7 @@ use crate::client::{
     RedirectScope, SamplingHttpClient,
 };
 use crate::config::SamplerConfig;
-use crate::headers::{resolve_request_headers, HeaderValues};
+use crate::headers::{resolve_request_headers, resolve_request_headers_in_dir, HeaderValues};
 
 const MODELS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -97,8 +97,13 @@ async fn fetch_model_capabilities(
     let mut builder = client.get(&url).timeout(MODELS_DISCOVERY_TIMEOUT);
     let mut same_origin_only = false;
     if inherit_request_config {
-        let resolved = resolve_request_headers(&config.headers, config.header_values).await;
-        same_origin_only = resolved.has_dynamic_values;
+        let resolved = resolve_request_headers_in_dir(
+            &config.headers,
+            config.header_values,
+            config.command_cwd.as_deref(),
+        )
+        .await;
+        same_origin_only = resolved.requires_same_origin_redirect();
         if same_origin_only && !client.tracks_redirects() {
             tracing::debug!("model discovery dynamic headers require redirect-tracking client");
             return None;
@@ -386,6 +391,7 @@ mod tests {
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             context_window: crate::config::DEFAULT_CONTEXT_WINDOW,
             context_window_overridden: false,
@@ -1331,7 +1337,7 @@ mod tests {
         inh.models_url = Some(format!("{}/catalog", inh_catalog.uri()));
         inh.models_inherit_request_config = true;
         inh.header_values = crate::headers::HeaderValues::Config;
-        inh.headers = vec![("uSeR-AgEnT".into(), "TANDRIO_HV_MODELS_UA".into())];
+        inh.headers = vec![("uSeR-AgEnT".into(), "$TANDRIO_HV_MODELS_UA".into())];
         apply_discovered_model_capabilities(&mut inh).await;
         assert_eq!(inh.context_window, 98_304);
     }
@@ -1358,7 +1364,7 @@ mod tests {
         cross.context_window = 11_111;
         cross.max_completion_tokens = 2_222;
         cross.header_values = crate::headers::HeaderValues::Config;
-        cross.headers = vec![("X-Dyn".into(), "TANDRIO_HV_MODELS_REDIRECT".into())];
+        cross.headers = vec![("X-Dyn".into(), "$TANDRIO_HV_MODELS_REDIRECT".into())];
         apply_discovered_model_capabilities(&mut cross).await;
         assert_eq!(cross.context_window, 11_111);
         assert_eq!(cross.max_completion_tokens, 2_222);
@@ -1388,7 +1394,7 @@ mod tests {
         same.context_window = 11_111;
         same.max_completion_tokens = 2_222;
         same.header_values = crate::headers::HeaderValues::Config;
-        same.headers = vec![("X-Dyn".into(), "TANDRIO_HV_MODELS_REDIRECT".into())];
+        same.headers = vec![("X-Dyn".into(), "$TANDRIO_HV_MODELS_REDIRECT".into())];
         apply_discovered_model_capabilities(&mut same).await;
         assert_eq!(same.context_window, 77_777);
         assert_eq!(same.max_completion_tokens, 3_333);
@@ -1406,7 +1412,7 @@ mod tests {
         invalid.context_window = 11_111;
         invalid.max_completion_tokens = 2_222;
         invalid.header_values = crate::headers::HeaderValues::Config;
-        invalid.headers = vec![("X-Bad".into(), "TANDRIO_HV_MODELS_BAD".into())];
+        invalid.headers = vec![("X-Bad".into(), "$TANDRIO_HV_MODELS_BAD".into())];
         apply_discovered_model_capabilities(&mut invalid).await;
         assert_eq!(invalid.context_window, 11_111);
         assert_eq!(invalid.max_completion_tokens, 2_222);

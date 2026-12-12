@@ -267,7 +267,7 @@ async fn real_source_overlay_replaces_all_headers_and_shared_disable_never_falls
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let env = EnvVar::new("ENV_HEADER_CANARY");
-    let text=format!("{}headers={{x-old='SOURCE_HEADER_CANARY',x-env='{}'}}\nquery_params={{token='QUERY_CANARY'}}\n{}",named("alpha","SOURCE_KEY_CANARY",&old_url),env.0,named("beta","OTHER_KEY_CANARY","https://other.example/v1"));
+    let text=format!("{}headers={{x-old='SOURCE_HEADER_CANARY',x-env='${{{}}}'}}\nquery_params={{token='QUERY_CANARY'}}\n{}",named("alpha","SOURCE_KEY_CANARY",&old_url),env.0,named("beta","OTHER_KEY_CANARY","https://other.example/v1"));
     std::fs::write(&path, &text).unwrap();
     let source = Arc::new(loader(&path, None));
     let catalog = Arc::new(CatalogAccess::default());
@@ -1138,4 +1138,33 @@ async fn pc_review_cache_rejected_install_leaves_old_overlay_and_grant() {
     assert_eq!(catalog.snapshot().overrides["alpha"].base_url, valid);
     auth.begin_turn(&scope).unwrap();
     serve.await.unwrap();
+}
+
+#[test]
+fn acp_credential_source_forwards_legacy_header_warnings_and_merges_compat_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let text = format!(
+        "{}extra_headers = {{ \"x-old\" = \"from-extra\", \"x-win\" = \"lose\" }}\nenv_http_headers = {{ \"x-env\" = \"ACP_LEGACY_ENV\" }}\nheaders = {{ \"X-Win\" = \"from-headers\" }}\n",
+        named("alpha", "KEY_CANARY", "https://a.example/v1"),
+    );
+    std::fs::write(&path, text).unwrap();
+    let source = loader(&path, None);
+    let state = source.reload("alpha").unwrap();
+    assert_eq!(
+        state.warnings(),
+        &[
+            "provider alpha: extra_headers is deprecated; use headers".to_string(),
+            "provider alpha: env_http_headers is deprecated; use headers with \"$VAR\" or \"${VAR}\"".to_string(),
+        ]
+    );
+    let cfg = state.sampler_config(&scope("alpha")).unwrap();
+    assert_eq!(
+        cfg.headers,
+        vec![
+            ("x-old".to_string(), "from-extra".to_string()),
+            ("X-Win".to_string(), "from-headers".to_string()),
+            ("x-env".to_string(), "${ACP_LEGACY_ENV}".to_string()),
+        ]
+    );
 }

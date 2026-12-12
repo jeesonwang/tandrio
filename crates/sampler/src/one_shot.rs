@@ -23,7 +23,9 @@ use crate::client::{
 };
 use crate::config::SamplerConfig;
 use crate::events::{is_context_overflow_hint, SamplingError};
-use crate::headers::{resolve_request_headers, ResolvedRequestHeaders};
+use crate::headers::{
+    invalidate_header_command_keys, resolve_request_headers_in_dir, ResolvedRequestHeaders,
+};
 use crate::provider_error::normalize_provider_error;
 use crate::redact::ErrorRedactor;
 use crate::retry::{classify_stream_payload, classify_with_retry_hint, to_error, RetryClass};
@@ -542,7 +544,7 @@ async fn complete_once_inner_with_deadline(
             }
             Err(error) => return Err(error.clone()),
         };
-        let mut redactor = ErrorRedactor::from_config(config);
+        let mut redactor = ErrorRedactor::from_config_for_request(config);
         let (body, encode_charges) = encode_one_shot_body(
             config,
             request,
@@ -558,10 +560,15 @@ async fn complete_once_inner_with_deadline(
             biased;
             _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
             _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
-            resolved = resolve_request_headers(&config.headers, config.header_values) => resolved,
+            resolved = resolve_request_headers_in_dir(
+                &config.headers,
+                config.header_values,
+                config.command_cwd.as_deref(),
+            ) => resolved,
         };
-        redactor.add_header_values(&headers.pairs);
-        run_single_attempt(
+        redactor.add_resolved_headers(&headers);
+        let retry_body = (!headers.command_keys.is_empty()).then(|| body.clone());
+        let first_attempt = run_single_attempt(
             client,
             &endpoint.url,
             config,
@@ -570,11 +577,45 @@ async fn complete_once_inner_with_deadline(
             encode_charges,
             deadline,
             cancel,
-            budget,
+            budget.clone(),
             &headers,
             &redactor,
         )
-        .await
+        .await;
+        match first_attempt {
+            Err(OneShotSamplingError::Sampling(
+                SamplingError::Auth { status: 401, .. } | SamplingError::Api { status: 401, .. },
+            )) if retry_body.is_some() =>
+            {
+                invalidate_header_command_keys(&headers.command_keys);
+                let retry_headers = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+                    _ = tokio::time::sleep_until(deadline) => return Err(OneShotSamplingError::Timeout),
+                    resolved = resolve_request_headers_in_dir(
+                        &config.headers,
+                        config.header_values,
+                        config.command_cwd.as_deref(),
+                    ) => resolved,
+                };
+                redactor.add_resolved_headers(&retry_headers);
+                run_single_attempt(
+                    client,
+                    &endpoint.url,
+                    config,
+                    request,
+                    retry_body.expect("checked"),
+                    Vec::new(),
+                    deadline,
+                    cancel,
+                    budget,
+                    &retry_headers,
+                    &redactor,
+                )
+                .await
+            }
+            other => other,
+        }
     }
     .await;
     match result {
@@ -643,7 +684,8 @@ async fn run_single_attempt(
         _ => None,
     };
     let identified = body.get("prompt_cache_key").is_some();
-    let same_origin_only = identified || headers.has_dynamic_values;
+    let requires_same_origin = headers.requires_same_origin_redirect();
+    let same_origin_only = identified || requires_same_origin;
     let redirect_scope = if guard.is_some() {
         RedirectScope::FixedEndpoint
     } else {
@@ -654,7 +696,11 @@ async fn run_single_attempt(
             message: if guard.is_some() {
                 "named tool requests require shared_sampling_client or SamplingHttpClient::from_builder"
             } else {
-                untracked_redirect_client_message(identified, headers.has_dynamic_values)
+                untracked_redirect_client_message(
+                    identified,
+                    headers.has_dynamic_values,
+                    requires_same_origin && !headers.has_dynamic_values,
+                )
             }
             .into(),
         }
@@ -706,7 +752,13 @@ async fn run_single_attempt(
             }
             .into());
         }
-        return Err(blocked_redirect_error(status, identified, headers.has_dynamic_values).into());
+        return Err(blocked_redirect_error(
+            status,
+            identified,
+            headers.has_dynamic_values,
+            requires_same_origin && !headers.has_dynamic_values,
+        )
+        .into());
     }
     if status != 200 {
         let error = build_http_error(response, status, deadline, cancel, guard.is_some()).await?;

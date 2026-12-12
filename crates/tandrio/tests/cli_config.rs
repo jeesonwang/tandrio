@@ -495,33 +495,71 @@ id = "m2"
 }
 
 #[test]
-fn headers_duplicate_case_variants_follow_key_order() {
-    let file = r#"
+fn headers_duplicate_case_variants_are_config_error() {
+    let top_level = r#"
 api_key = "k"
 model = "m"
-headers = { "x-tenant" = "lower-wins", "X-Tenant" = "upper-loses" }
-
-[[models]]
-id = "m"
-headers = { "x-model" = "m-lower-wins", "X-Model" = "m-upper-loses" }
+headers = { "x-tenant" = "a", "X-Tenant" = "b" }
 "#;
-    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
-    let provider = &cfg.catalog.providers[0];
-    assert_eq!(
-        provider.headers,
-        vec![("x-tenant".to_string(), "lower-wins".to_string())]
-    );
-    assert_eq!(
-        provider.models[0].headers,
-        vec![("x-model".to_string(), "m-lower-wins".to_string())]
-    );
-    assert_eq!(
-        cfg.headers,
-        vec![
-            ("x-tenant".to_string(), "lower-wins".to_string()),
-            ("x-model".to_string(), "m-lower-wins".to_string()),
-        ]
-    );
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(top_level)),
+        Err(ConfigError::BadHeader(_))
+    ));
+
+    let named = r#"
+[[providers]]
+id = "p"
+base_url = "https://p.example/v1"
+api_key = "k"
+headers = { "x-tenant" = "a", "X-Tenant" = "b" }
+
+[[providers.models]]
+id = "m"
+"#;
+    assert!(matches!(
+        load_config(&empty_cli(), &EnvSnapshot::default(), Some(named)),
+        Err(ConfigError::BadHeader(_))
+    ));
+
+    let model_dup = r#"
+[[providers]]
+id = "p"
+base_url = "https://p.example/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "bad-m"
+headers = { "x-model" = "a", "X-Model" = "b" }
+
+[[providers.models]]
+id = "good-m"
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(model_dup)).unwrap();
+    assert_eq!(cfg.model, "good-m");
+    assert!(cfg
+        .catalog
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("invalid header for model")));
+}
+
+#[test]
+fn headers_protected_header_is_config_error() {
+    for protected in ["Content-Type", "host", "Transfer-Encoding"] {
+        let file = format!(
+            r#"
+api_key = "k"
+headers = {{ "{protected}" = "val" }}
+"#
+        );
+        assert!(
+            matches!(
+                load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file)),
+                Err(ConfigError::BadHeader(_))
+            ),
+            "protected header {protected} should fail load_config"
+        );
+    }
 }
 
 #[test]
@@ -579,15 +617,15 @@ headers = { "x-ok" = "1" }
 }
 
 #[test]
-fn headers_legacy_keys_warn_and_are_ignored() {
+fn headers_legacy_keys_warn_and_merge_as_compatibility_layer() {
     let file = r#"
 [[providers]]
 id = "relay"
 base_url = "https://relay.example/v1"
 api_key = "k"
-extra_headers = { "x-old" = "old-val" }
-env_http_headers = { "x-env" = "TANDRIO_MISSING_LEGACY_ENV" }
-headers = { "x-new" = "new-val" }
+extra_headers = { "x-old" = "old-val", "x-bang" = "!lit", "x-dollar" = "$100", "x-override" = "from-extra" }
+env_http_headers = { "x-env" = "TANDRIO_LEGACY_ENV_TOK", "x-override" = "OVERRIDE_ENV" }
+headers = { "x-new" = "new-val", "X-Override" = "from-headers" }
 
 [[providers.models]]
 id = "m"
@@ -595,10 +633,17 @@ id = "m"
     let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
     assert_eq!(
         cfg.headers,
-        vec![("x-new".to_string(), "new-val".to_string())]
+        vec![
+            ("x-bang".to_string(), "$!lit".to_string()),
+            ("x-dollar".to_string(), "$$100".to_string()),
+            ("x-old".to_string(), "old-val".to_string()),
+            ("X-Override".to_string(), "from-headers".to_string()),
+            ("x-env".to_string(), "${TANDRIO_LEGACY_ENV_TOK}".to_string()),
+            ("x-new".to_string(), "new-val".to_string()),
+        ]
     );
-    let extra_warn = "provider relay: extra_headers is no longer supported; use headers";
-    let env_warn = "provider relay: env_http_headers is no longer supported; use headers with an environment variable name as the value";
+    let extra_warn = "provider relay: extra_headers is deprecated; use headers";
+    let env_warn = "provider relay: env_http_headers is deprecated; use headers with \"$VAR\" or \"${VAR}\"";
     assert_eq!(
         cfg.catalog
             .warnings
@@ -646,8 +691,8 @@ id = "gpt-5"
         vec!["openai"]
     );
     assert!(cfg.headers.is_empty());
-    let default_extra = "provider default: extra_headers is no longer supported; use headers";
-    let default_env = "provider default: env_http_headers is no longer supported; use headers with an environment variable name as the value";
+    let default_extra = "provider default: extra_headers is deprecated; use headers";
+    let default_env = "provider default: env_http_headers is deprecated; use headers with \"$VAR\" or \"${VAR}\"";
     assert_eq!(
         cfg.catalog
             .warnings
@@ -699,9 +744,9 @@ extra_headers = {{ "x-anon-old" = "1" }}
     for expected in [
         default_extra,
         default_env,
-        "provider broken: extra_headers is no longer supported; use headers",
-        "provider broken: env_http_headers is no longer supported; use headers with an environment variable name as the value",
-        "provider <unknown>: extra_headers is no longer supported; use headers",
+        "provider broken: extra_headers is deprecated; use headers",
+        "provider broken: env_http_headers is deprecated; use headers with \"$VAR\" or \"${VAR}\"",
+        "provider <unknown>: extra_headers is deprecated; use headers",
     ] {
         assert_eq!(
             broken_cfg
@@ -1119,6 +1164,7 @@ fn unused_sampler_config() -> SamplerConfig {
         auth_scheme: AuthScheme::Bearer,
         headers: Vec::new(),
         header_values: Default::default(),
+        command_cwd: None,
         query_params: Vec::new(),
         context_window: 256_000,
         context_window_overridden: true,
@@ -2047,7 +2093,7 @@ api = "chat_completions"
 base_url = "https://top.example/v1"
 api_key = "sk-test-secret"
 model = "top-model"
-headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
+headers = { "x-env" = "$TANDRIO_TASK6_HEADER" }
 "#;
     let top_path = write_startup_file(top_home.path(), top_text);
     let top = load_startup_config(&empty_cli(), &blank_env(), Some(top_home.path())).unwrap();
@@ -2110,7 +2156,7 @@ headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
         .endpoint
         .headers
         .iter()
-        .any(|(name, value)| name == "x-env" && value == "TANDRIO_TASK6_HEADER"));
+        .any(|(name, value)| name == "x-env" && value == "$TANDRIO_TASK6_HEADER"));
     let resolved_v1 = sampler::resolve_request_headers(
         &top_resolved.route.endpoint.headers,
         top_resolved.route.endpoint.header_values,
@@ -2134,7 +2180,7 @@ headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
         .endpoint
         .headers
         .iter()
-        .any(|(name, value)| name == "x-env" && value == "TANDRIO_TASK6_HEADER"));
+        .any(|(name, value)| name == "x-env" && value == "$TANDRIO_TASK6_HEADER"));
     let resolved_v2 = sampler::resolve_request_headers(
         &top_rotated.route.endpoint.headers,
         top_rotated.route.endpoint.header_values,
@@ -2159,16 +2205,16 @@ headers = { "x-env" = "TANDRIO_TASK6_HEADER" }
     let top_unset = top_resolver
         .resolve(&top_saved)
         .await
-        .expect("unset header env stays literal fallback at request boundary");
+        .expect("unset header env omits header at request boundary");
     let resolved_unset = sampler::resolve_request_headers(
         &top_unset.route.endpoint.headers,
         top_unset.route.endpoint.header_values,
     )
     .await;
-    assert!(resolved_unset
+    assert!(!resolved_unset
         .pairs
         .iter()
-        .any(|(name, value)| name == "x-env" && value == "TANDRIO_TASK6_HEADER"));
+        .any(|(name, _)| name == "x-env"));
     env_guard.put("TANDRIO_TASK6_HEADER", "hdr-secret-v1");
     let top_model = top_text.replace("model = \"top-model\"", "model = \"top-model-2\"");
     std::fs::write(&top_path, top_model).unwrap();

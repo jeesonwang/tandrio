@@ -21,6 +21,7 @@ fn cfg(server: &MockServer) -> SamplerConfig {
         auth_scheme: AuthScheme::XApiKey,
         headers: vec![("anthropic-version".to_string(), "2023-06-01".to_string())],
         header_values: Default::default(),
+        command_cwd: None,
         query_params: Vec::new(),
         context_window: 256_000,
         context_window_overridden: true,

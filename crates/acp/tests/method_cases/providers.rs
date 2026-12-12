@@ -46,6 +46,7 @@ fn source() -> (Arc<MemorySource>, ProviderScope) {
         auth_scheme: AuthScheme::Bearer,
         headers: vec![],
         header_values: Default::default(),
+        command_cwd: None,
         query_params: vec![],
         context_window: 64_000,
         context_window_overridden: true,

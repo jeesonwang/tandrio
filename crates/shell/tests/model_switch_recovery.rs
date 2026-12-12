@@ -43,6 +43,7 @@ fn make_endpoint(
         auth_scheme: AuthScheme::None,
         headers: Vec::new(),
         header_values: Default::default(),
+        command_cwd: None,
         query_params: Vec::new(),
         model: model.into(),
         context_window,

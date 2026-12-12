@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::{default_auth_scheme, ApiBackend, AuthScheme, PromptCacheOverrides, ThinkingLevel};
-use sampler::{validate_header, validate_http_url};
+use sampler::{validate_configured_header_name, validate_http_url};
 use serde::Deserialize;
 
 use crate::cli::Cli;
@@ -61,6 +61,10 @@ pub(crate) struct ProviderFile {
     auth_scheme: Option<String>,
     #[serde(default)]
     pub(crate) headers: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) legacy_extra_headers: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) legacy_env_http_headers: BTreeMap<String, String>,
     #[serde(default)]
     query_params: BTreeMap<String, String>,
     model_discovery: Option<bool>,
@@ -83,6 +87,10 @@ pub(crate) struct CatalogFile {
     pub(crate) models: Vec<ModelFileEntry>,
     #[serde(default)]
     pub(crate) headers: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) legacy_extra_headers: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(crate) legacy_env_http_headers: BTreeMap<String, String>,
     #[serde(default)]
     query_params: BTreeMap<String, String>,
     model_discovery: Option<bool>,
@@ -266,7 +274,8 @@ pub(super) fn load_provider_catalog_with_key_and_failures(
 pub(super) fn catalog_source(values: &toml::Table) -> Result<CatalogProjection, ConfigError> {
     let mut warnings = Vec::new();
     let mut table = values.clone();
-    collect_legacy_header_warnings(&mut table, "default", &mut warnings);
+    let (legacy_extra_headers, legacy_env_http_headers) =
+        collect_legacy_header_warnings(&mut table, "default", &mut warnings);
     let providers = table.remove("providers");
     let models = table.remove("models");
     strip_bad_number(&mut table, "context_window", &mut warnings);
@@ -274,26 +283,45 @@ pub(super) fn catalog_source(values: &toml::Table) -> Result<CatalogProjection, 
     strip_bad_number(&mut table, "auto_compact_threshold_percent", &mut warnings);
     let mut file = CatalogFile::deserialize(toml::Value::Table(table))
         .map_err(|_| ConfigError::InvalidToml)?;
+    file.legacy_extra_headers = legacy_extra_headers;
+    file.legacy_env_http_headers = legacy_env_http_headers;
     file.models = model_entries(models, "", &mut warnings);
     file.providers = provider_entries(providers, &mut warnings);
     Ok(CatalogProjection { file, warnings })
+}
+
+fn extract_legacy_string_map(value: toml::Value) -> BTreeMap<String, String> {
+    let toml::Value::Table(table) = value else {
+        return BTreeMap::new();
+    };
+    table
+        .into_iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+        .collect()
 }
 
 fn collect_legacy_header_warnings(
     table: &mut toml::map::Map<String, toml::Value>,
     route_name: &str,
     warnings: &mut Vec<String>,
-) {
-    if table.remove("extra_headers").is_some() {
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let extra = if let Some(val) = table.remove("extra_headers") {
         warnings.push(format!(
-            "provider {route_name}: extra_headers is no longer supported; use headers"
+            "provider {route_name}: extra_headers is deprecated; use headers"
         ));
-    }
-    if table.remove("env_http_headers").is_some() {
+        extract_legacy_string_map(val)
+    } else {
+        BTreeMap::new()
+    };
+    let env = if let Some(val) = table.remove("env_http_headers") {
         warnings.push(format!(
-            "provider {route_name}: env_http_headers is no longer supported; use headers with an environment variable name as the value"
+            "provider {route_name}: env_http_headers is deprecated; use headers with \"$VAR\" or \"${{VAR}}\""
         ));
-    }
+        extract_legacy_string_map(val)
+    } else {
+        BTreeMap::new()
+    };
+    (extra, env)
 }
 
 impl CatalogFile {
@@ -403,7 +431,8 @@ fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> V
         } else {
             id.as_str()
         };
-        collect_legacy_header_warnings(&mut table, route_name, warnings);
+        let (legacy_extra_headers, legacy_env_http_headers) =
+            collect_legacy_header_warnings(&mut table, route_name, warnings);
         let mut provider = match ProviderFile::deserialize(toml::Value::Table(table)) {
             Ok(provider) => provider,
             Err(_) => {
@@ -415,6 +444,8 @@ fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> V
                 continue;
             }
         };
+        provider.legacy_extra_headers = legacy_extra_headers;
+        provider.legacy_env_http_headers = legacy_env_http_headers;
         provider.source_index = source_index;
         provider.models = model_entries(models, &provider.id, warnings);
         providers.push(provider);
@@ -464,6 +495,8 @@ fn assemble_catalog(
             api_key_env: None,
             auth_scheme: file.auth_scheme,
             headers: file.headers,
+            legacy_extra_headers: file.legacy_extra_headers,
+            legacy_env_http_headers: file.legacy_env_http_headers,
             query_params: file.query_params,
             model_discovery: file.model_discovery,
             models_url: file.models_url,
@@ -506,6 +539,8 @@ fn assemble_catalog(
             api_key_env: provider.api_key_env,
             auth_scheme: provider.auth_scheme,
             headers: provider.headers,
+            legacy_extra_headers: provider.legacy_extra_headers,
+            legacy_env_http_headers: provider.legacy_env_http_headers,
             query_params: provider.query_params,
             model_discovery: provider.model_discovery,
             models_url: provider.models_url,
@@ -545,6 +580,8 @@ struct ProviderParts {
     api_key_env: Option<String>,
     auth_scheme: Option<String>,
     headers: BTreeMap<String, String>,
+    legacy_extra_headers: BTreeMap<String, String>,
+    legacy_env_http_headers: BTreeMap<String, String>,
     query_params: BTreeMap<String, String>,
     model_discovery: Option<bool>,
     models_url: Option<String>,
@@ -727,27 +764,37 @@ fn assemble_provider(
         );
         return None;
     }
-    let headers = match validate_headers_with_key(&parts.headers) {
+    let headers = match resolve_provider_headers_with_key(
+        &parts.legacy_extra_headers,
+        &parts.legacy_env_http_headers,
+        &parts.headers,
+    ) {
         Ok(headers) => headers,
-        Err((bad_key, ConfigError::BadHeader(detail))) => {
+        Err((field_key, bad_key, ConfigError::BadHeader(detail))) => {
             warnings.push(format!(
                 "invalid header for provider {route_name}: {detail}"
             ));
             push_failure(
                 &mut failures,
                 ConfigError::BadHeader(detail),
-                Some("headers"),
+                Some(field_key),
                 Some(&bad_key),
                 4,
             );
             return None;
         }
-        Err((_, err)) => {
+        Err((field_key, _, err)) => {
             warnings.push(err.to_string());
-            push_failure(&mut failures, err, Some("headers"), None, 4);
+            push_failure(&mut failures, err, Some(field_key), None, 4);
             return None;
         }
     };
+    collect_unsupported_command_warnings_for_platform(
+        &headers,
+        &route_name,
+        cfg!(unix),
+        warnings,
+    );
     let synthesize_when_empty = parts.implicit;
     let images_when_input_omitted = parts.implicit;
     let models = parse_provider_models(
@@ -1001,6 +1048,8 @@ fn file_config_from_catalog(file: &CatalogFile) -> FileConfig {
         api_key: file.api_key.clone(),
         models: file.models.clone(),
         headers: file.headers.clone(),
+        legacy_extra_headers: file.legacy_extra_headers.clone(),
+        legacy_env_http_headers: file.legacy_env_http_headers.clone(),
         query_params: file.query_params.clone(),
         model_discovery: file.model_discovery,
         models_url: file.models_url.clone(),
@@ -1107,8 +1156,13 @@ fn resolve_legacy_endpoint(
         });
         return Err(ConfigError::MissingApiKey.with_optional_origin(origin));
     }
-    let _headers = validate_headers_with_key(&file.headers).map_err(|(bad_key, err)| {
-        err.with_optional_origin(doc.first_file_origin(&[&["headers", &bad_key], &["headers"]]))
+    let _headers = resolve_provider_headers_with_key(
+        &file.legacy_extra_headers,
+        &file.legacy_env_http_headers,
+        &file.headers,
+    )
+    .map_err(|(field_key, bad_key, err)| {
+        err.with_optional_origin(doc.first_file_origin(&[&[field_key, &bad_key], &[field_key]]))
     })?;
     if let Some(models_url) = file
         .models_url
@@ -1178,6 +1232,8 @@ fn rebuild_legacy_default(
         api_key_env: None,
         auth_scheme: file.auth_scheme.clone(),
         headers: file.headers.clone(),
+        legacy_extra_headers: file.legacy_extra_headers.clone(),
+        legacy_env_http_headers: file.legacy_env_http_headers.clone(),
         query_params: file.query_params.clone(),
         model_discovery: file.model_discovery,
         models_url: file.models_url.clone(),
@@ -1309,6 +1365,8 @@ fn apply_provider_endpoint_overrides(
         api_key_env: None,
         auth_scheme: file.auth_scheme.clone(),
         headers: file.headers.clone(),
+        legacy_extra_headers: file.legacy_extra_headers.clone(),
+        legacy_env_http_headers: file.legacy_env_http_headers.clone(),
         query_params: file.query_params.clone(),
         model_discovery: file.model_discovery,
         models_url: file.models_url.clone(),
@@ -1337,17 +1395,106 @@ fn apply_provider_endpoint_overrides(
 pub(super) fn validate_headers_with_key(
     map: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, String)>, (String, ConfigError)> {
-    let mut headers = Vec::with_capacity(map.len());
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(map.len());
     for (name, value) in map {
-        validate_header(name, "")
+        validate_configured_header_name(name)
             .map_err(|detail| (name.clone(), ConfigError::BadHeader(detail)))?;
-        upsert_header(&mut headers, name.clone(), value.clone());
+        if headers
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            return Err((
+                name.clone(),
+                ConfigError::BadHeader(format!(
+                    "duplicate header name {name:?} (case-insensitive)"
+                )),
+            ));
+        }
+        headers.push((name.clone(), value.clone()));
     }
     Ok(headers)
 }
 
-/// Validate header names by `BTreeMap` key order, keeping the last case-insensitive
-/// entry and its raw string value without expanding environment variables or commands.
+fn escape_template_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    if let Some(first) = chars.next() {
+        if first == '!' {
+            out.push_str("$!");
+        } else if first == '$' {
+            out.push_str("$$");
+        } else {
+            out.push(first);
+        }
+    }
+    for ch in chars {
+        if ch == '$' {
+            out.push_str("$$");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+pub(super) type HeaderPair = (String, String);
+pub(super) type HeaderResolutionError = (&'static str, String, ConfigError);
+
+pub(super) fn resolve_provider_headers_with_key(
+    legacy_extra: &BTreeMap<String, String>,
+    legacy_env: &BTreeMap<String, String>,
+    headers: &BTreeMap<String, String>,
+) -> Result<Vec<HeaderPair>, HeaderResolutionError> {
+    let extra = validate_headers_with_key(legacy_extra)
+        .map_err(|(k, err)| ("extra_headers", k, err))?
+        .into_iter()
+        .map(|(k, v)| (k, escape_template_literal(&v)))
+        .collect::<Vec<_>>();
+    let env = validate_headers_with_key(legacy_env)
+        .map_err(|(k, err)| ("env_http_headers", k, err))?
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let trimmed = v.trim();
+            is_valid_env_var_name(trimmed).then(|| (k, format!("${{{trimmed}}}")))
+        })
+        .collect::<Vec<_>>();
+    let current =
+        validate_headers_with_key(headers).map_err(|(k, err)| ("headers", k, err))?;
+    let merged = merge_headers(&extra, &env);
+    Ok(merge_headers(&merged, &current))
+}
+
+pub(super) fn collect_unsupported_command_warnings_for_platform(
+    headers: &[(String, String)],
+    route_name: &str,
+    is_unix: bool,
+    warnings: &mut Vec<String>,
+) {
+    if is_unix {
+        return;
+    }
+    if headers.iter().any(|(_, value)| value.starts_with('!')) {
+        let msg = format!(
+            "provider {route_name}: command headers (!cmd) are not supported on this platform and will be omitted"
+        );
+        if !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    }
+}
+
+/// Validate header names by `BTreeMap` key order, rejecting protected headers
+/// and case-insensitive duplicates, keeping raw string values without expanding
+/// environment variables or commands.
 pub(crate) fn headers_from_map(
     map: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, String)>, ConfigError> {
@@ -2340,9 +2487,9 @@ id = "m"
         let catalog =
             load_process_catalog(Some(text), &settings_cli(), &EnvSnapshot::default()).unwrap();
         for expected in [
-            "provider default: extra_headers is no longer supported; use headers",
-            "provider default: env_http_headers is no longer supported; use headers with an environment variable name as the value",
-            "provider relay: extra_headers is no longer supported; use headers",
+            "provider default: extra_headers is deprecated; use headers",
+            "provider default: env_http_headers is deprecated; use headers with \"$VAR\" or \"${VAR}\"",
+            "provider relay: extra_headers is deprecated; use headers",
         ] {
             assert_eq!(
                 catalog
@@ -2355,6 +2502,37 @@ id = "m"
                 catalog.warnings
             );
         }
+    }
+
+    #[test]
+    fn non_unix_command_headers_emit_load_warning() {
+        let mut warnings = Vec::new();
+        super::collect_unsupported_command_warnings_for_platform(
+            &[("x-dyn".to_string(), "!pass show tok".to_string())],
+            "relay",
+            false,
+            &mut warnings,
+        );
+        super::collect_unsupported_command_warnings_for_platform(
+            &[("x-other".to_string(), "!other cmd".to_string())],
+            "relay",
+            false,
+            &mut warnings,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings,
+            vec!["provider relay: command headers (!cmd) are not supported on this platform and will be omitted"]
+        );
+
+        let mut unix_warnings = Vec::new();
+        super::collect_unsupported_command_warnings_for_platform(
+            &[("x-dyn".to_string(), "!pass show tok".to_string())],
+            "relay",
+            true,
+            &mut unix_warnings,
+        );
+        assert!(unix_warnings.is_empty());
     }
 
     #[test]

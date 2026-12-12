@@ -157,6 +157,7 @@ fn scripted_handle_inner(
             auth_scheme: protocol::AuthScheme::None,
             headers: Vec::new(),
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             model: "scripted".into(),
             context_window,

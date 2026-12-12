@@ -259,6 +259,7 @@ async fn start(flavor: ProtocolFlavor) -> AcpTestRig {
             auth_scheme: protocol::AuthScheme::None,
             headers: vec![],
             header_values: Default::default(),
+            command_cwd: None,
             query_params: vec![],
             model: "tandrio".into(),
             context_window: 64000,

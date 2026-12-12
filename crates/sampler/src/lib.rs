@@ -30,7 +30,8 @@ pub use budget::{
     OutputBudgetShortfall, RequestTokenEstimate,
 };
 pub use client::{
-    endpoint_url, shared_sampling_client, validate_header, validate_http_url, SamplingHttpClient,
+    endpoint_url, shared_sampling_client, validate_configured_header_name, validate_header,
+    validate_http_url, SamplingHttpClient,
 };
 pub use config::{
     derive_provider_scope, CacheTraceFields, ProviderScopeError, SamplerConfig,
@@ -41,8 +42,9 @@ pub use handle::{
     EndpointUpdate, EndpointUpdateFailure, NativeTurnBinding, SamplerHandle, TurnSampling,
 };
 pub use headers::{
-    invalidate_header_commands, resolve_request_headers, HeaderValues, ResolvedRequestHeaders,
-    DEFAULT_USER_AGENT,
+    invalidate_header_command_keys, invalidate_header_commands, is_protected_header_name,
+    is_sensitive_header_name, resolve_request_headers, resolve_request_headers_in_dir,
+    HeaderValues, ResolvedRequestHeaders, DEFAULT_USER_AGENT,
 };
 pub use models::{discover_standard_models, DiscoveredModel, DiscoveryRequest};
 pub use one_shot::{

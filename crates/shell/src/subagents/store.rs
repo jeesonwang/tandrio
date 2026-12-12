@@ -913,6 +913,7 @@ mod tests {
             auth_scheme: AuthScheme::None,
             headers: Vec::new(),
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             model: "test-model".to_string(),
             context_window: 64_000,

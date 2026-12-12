@@ -1194,6 +1194,7 @@ impl ChildSessionFactory {
                     config.auto_compact_threshold_percent,
                 )
                 .map_err(HostError::Resume)?;
+                built.command_cwd.get_or_insert_with(|| config.cwd.clone());
                 if self.sampling_access.is_some() && !config.route.route_name.is_empty() {
                     built.provider_scope = protocol::ProviderScope::new(
                         built.api_backend,
@@ -1381,6 +1382,7 @@ mod tests {
                 auth_scheme: AuthScheme::None,
                 headers: Vec::new(),
                 header_values: Default::default(),
+                command_cwd: None,
                 query_params: Vec::new(),
                 model: model_id.to_string(),
                 context_window,

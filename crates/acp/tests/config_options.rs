@@ -12,6 +12,7 @@ fn snapshot() -> CommittedConfig {
         auth_scheme: AuthScheme::None,
         headers: vec![],
         header_values: Default::default(),
+        command_cwd: None,
         query_params: vec![],
         model: "same/model".into(),
         context_window: 32000,

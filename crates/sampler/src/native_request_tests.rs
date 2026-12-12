@@ -548,6 +548,8 @@ async fn pc_fallback_options_then_basic() {
         let mut format = Full;
         let empty_headers = ResolvedRequestHeaders {
             pairs: Vec::new(),
+            dynamic_pairs: Vec::new(),
+            command_keys: Vec::new(),
             has_dynamic_values: false,
         };
         let result = send_encoded(
@@ -848,7 +850,7 @@ async fn headers_native_request_config_header_is_redacted_in_events() {
     config.auth_scheme = protocol::AuthScheme::None;
     config.model_discovery = false;
     config.header_values = crate::headers::HeaderValues::Config;
-    config.headers = vec![("X-Secret".into(), "TANDRIO_HV_NATIVE_REDACT".into())];
+    config.headers = vec![("X-Secret".into(), "$TANDRIO_HV_NATIVE_REDACT".into())];
     config.provider_scope = derive_provider_scope(
         ApiBackend::ChatCompletions,
         None,
@@ -913,7 +915,7 @@ async fn headers_native_request_config_header_is_redacted_in_events() {
     invalid_cfg.auth_scheme = protocol::AuthScheme::None;
     invalid_cfg.model_discovery = false;
     invalid_cfg.header_values = crate::headers::HeaderValues::Config;
-    invalid_cfg.headers = vec![("X-Bad".into(), "TANDRIO_HV_NATIVE_BAD".into())];
+    invalid_cfg.headers = vec![("X-Bad".into(), "$TANDRIO_HV_NATIVE_BAD".into())];
     invalid_cfg.provider_scope = derive_provider_scope(
         ApiBackend::ChatCompletions,
         None,
@@ -973,7 +975,7 @@ async fn headers_native_request_dynamic_redirect_stays_on_origin() {
     cfg.model_discovery = false;
     cfg.prompt_cache.enabled = false;
     cfg.header_values = crate::headers::HeaderValues::Config;
-    cfg.headers = vec![("X-Secret".into(), "TANDRIO_HV_NATIVE_REDIRECT".into())];
+    cfg.headers = vec![("X-Secret".into(), "$TANDRIO_HV_NATIVE_REDIRECT".into())];
     cfg.provider_scope =
         derive_provider_scope(ApiBackend::ChatCompletions, None, &cfg.model, &cfg.base_url)
             .unwrap();
@@ -1029,4 +1031,65 @@ async fn headers_native_request_dynamic_redirect_stays_on_origin() {
         Some(SamplingEvent::Completed { .. })
     ));
     assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headers_native_request_401_invalidates_command_and_retries_once() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer native-tok-1"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("expired"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer native-tok-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = configuration();
+    cfg.base_url = server.uri();
+    cfg.auth_scheme = protocol::AuthScheme::None;
+    cfg.model_discovery = false;
+    cfg.header_values = crate::headers::HeaderValues::Config;
+    cfg.command_cwd = Some(dir.path().to_path_buf());
+    cfg.headers = vec![(
+        "Authorization".into(),
+        "!if [ -f bumped ]; then echo Bearer native-tok-2; else touch bumped; echo Bearer native-tok-1; fi".into(),
+    )];
+    cfg.provider_scope =
+        derive_provider_scope(ApiBackend::ChatCompletions, None, &cfg.model, &cfg.base_url)
+            .unwrap();
+
+    let handle = crate::SamplerHandle::spawn(cfg.clone());
+    let mut rx = handle.subscribe();
+    handle.submit(
+        "refresh-401".into(),
+        ConversationRequest::new(
+            cfg.provider_scope,
+            vec![ConversationItem::user("hi")],
+            vec![],
+        ),
+    );
+    let events = collect_native_events(&mut rx).await;
+    assert!(
+        matches!(events.last(), Some(SamplingEvent::Completed { .. })),
+        "expected completion after 401 command refresh, got {events:?}"
+    );
+    assert!(events
+        .iter()
+        .all(|ev| !matches!(ev, SamplingEvent::Retrying { .. })));
+    server.verify().await;
 }

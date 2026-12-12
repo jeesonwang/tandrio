@@ -79,6 +79,7 @@ fn config_for(server: &MockServer, backend: ApiBackend, auth: AuthScheme) -> Sam
         auth_scheme: auth,
         headers: vec![],
         header_values: Default::default(),
+        command_cwd: None,
         query_params: vec![],
         context_window: 256_000,
         context_window_overridden: true,
@@ -791,6 +792,7 @@ async fn http_401_and_403_with_stalled_body_returns_auth_not_timeout() {
             auth_scheme: AuthScheme::Bearer,
             headers: vec![],
             header_values: Default::default(),
+            command_cwd: None,
             query_params: vec![],
             context_window: 256_000,
             context_window_overridden: true,
@@ -979,6 +981,7 @@ async fn stalled_4xx_5xx_error_bodies_do_not_turn_into_timeout_and_401_ignores_r
             auth_scheme: AuthScheme::Bearer,
             headers: vec![],
             header_values: Default::default(),
+            command_cwd: None,
             query_params: vec![],
             context_window: 256_000,
             context_window_overridden: true,
@@ -1471,7 +1474,7 @@ async fn headers_one_shot_config_mode_resolves_env_and_redacts_errors() {
 
     let mut cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::Bearer);
     cfg.header_values = sampler::HeaderValues::Config;
-    cfg.headers = vec![("X-Secret".into(), "TANDRIO_HV_ONESHOT".into())];
+    cfg.headers = vec![("X-Secret".into(), "${TANDRIO_HV_ONESHOT}".into())];
     let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
     let err = complete_once(
         shared_sampling_client(),
@@ -1531,7 +1534,7 @@ async fn headers_one_shot_invalid_dynamic_value_is_config_error() {
 
     let mut cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
     cfg.header_values = sampler::HeaderValues::Config;
-    cfg.headers = vec![("X-Bad".into(), "TANDRIO_HV_ONESHOT_INVALID".into())];
+    cfg.headers = vec![("X-Bad".into(), "$TANDRIO_HV_ONESHOT_INVALID".into())];
     let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
     let err = complete_once(
         shared_sampling_client(),
@@ -1584,8 +1587,9 @@ async fn headers_one_shot_authorization_fallback_and_omission() {
     let _empty = TestEnvGuard::set("TANDRIO_HV_OS_AUTH_EMPTY", "");
 
     let mut cases: Vec<(&str, &str)> = vec![
+        ("Bearer $TANDRIO_HV_OS_AUTH_MISSING", "Bearer isolated-secret-key"),
+        ("${TANDRIO_HV_OS_AUTH_EMPTY}", "Bearer isolated-secret-key"),
         ("TANDRIO_HV_OS_AUTH_MISSING", "TANDRIO_HV_OS_AUTH_MISSING"),
-        ("TANDRIO_HV_OS_AUTH_EMPTY", "TANDRIO_HV_OS_AUTH_EMPTY"),
         ("", "Bearer isolated-secret-key"),
     ];
     #[cfg(unix)]
@@ -1629,7 +1633,7 @@ async fn headers_one_shot_dynamic_redirect_stays_on_origin() {
 
     let mut cfg = config_for(&origin, ApiBackend::ChatCompletions, AuthScheme::None);
     cfg.header_values = sampler::HeaderValues::Config;
-    cfg.headers = vec![("X-Secret".into(), "TANDRIO_HV_ONESHOT_REDIRECT".into())];
+    cfg.headers = vec![("X-Secret".into(), "$TANDRIO_HV_ONESHOT_REDIRECT".into())];
     let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
     let cancel = CancellationToken::new();
     let timeout = Duration::from_secs(5);
@@ -1696,6 +1700,178 @@ async fn headers_one_shot_dynamic_redirect_stays_on_origin() {
         .unwrap();
     assert_eq!(resp.response.text(), "ok");
     assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn headers_one_shot_protected_header_is_config_error() {
+    let server = start_mock_server().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mut cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
+    cfg.header_values = sampler::HeaderValues::Config;
+    cfg.headers = vec![("Content-Type".into(), "text/plain".into())];
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let err = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &req,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert!(matches!(
+        err,
+        OneShotSamplingError::Sampling(SamplingError::Config { .. })
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn headers_one_shot_literal_sensitive_header_stays_on_origin_and_non_sensitive_not_redacted() {
+    let origin = start_mock_server().await;
+    let other = start_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("x-token", "sk-literal-secret"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/redirected", other.uri()).as_str()),
+        )
+        .expect(1)
+        .mount(&origin)
+        .await;
+
+    let mut cfg = config_for(&origin, ApiBackend::ChatCompletions, AuthScheme::None);
+    cfg.header_values = sampler::HeaderValues::Literal;
+    cfg.headers = vec![("X-Token".into(), "sk-literal-secret".into())];
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let err = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &req,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert!(matches!(
+        err,
+        OneShotSamplingError::Sampling(SamplingError::Api { status: 307, .. })
+    ));
+    assert!(!format!("{err:?}").contains("sk-literal-secret"));
+    assert!(other.received_requests().await.unwrap().is_empty());
+
+    // Non-sensitive literal header (X-Tenant = "acme") must not redact "acme" in error messages.
+    let err_server = start_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("x-tenant", "acme"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_string(r#"{"error":{"message":"acme quota exceeded"}}"#),
+        )
+        .expect(1)
+        .mount(&err_server)
+        .await;
+    let mut cfg2 = config_for(&err_server, ApiBackend::ChatCompletions, AuthScheme::None);
+    cfg2.header_values = sampler::HeaderValues::Config;
+    cfg2.headers = vec![("X-Tenant".into(), "acme".into())];
+    let req2 = request_for(cfg2.provider_scope.clone(), "hi", Temperature::ZERO);
+    let err2 = complete_once(
+        shared_sampling_client(),
+        &cfg2,
+        &req2,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    let rendered = format!("{err2:?}");
+    assert!(rendered.contains("acme quota exceeded"), "{rendered}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headers_one_shot_401_invalidates_command_and_retries_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer tok-1"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("expired"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", "Bearer tok-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"refreshed\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = config_for(&server, ApiBackend::ChatCompletions, AuthScheme::None);
+    cfg.header_values = sampler::HeaderValues::Config;
+    cfg.command_cwd = Some(dir.path().to_path_buf());
+    cfg.headers = vec![(
+        "Authorization".into(),
+        "!if [ -f bumped ]; then echo Bearer tok-2; else touch bumped; echo Bearer tok-1; fi".into(),
+    )];
+    let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let resp = complete_once(
+        shared_sampling_client(),
+        &cfg,
+        &req,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.response.text(), "refreshed");
+
+    // A second 401 after refresh stops without infinite looping.
+    let fail_server = start_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("still-unauthorized"))
+        .expect(2)
+        .mount(&fail_server)
+        .await;
+    let mut fail_cfg = config_for(&fail_server, ApiBackend::ChatCompletions, AuthScheme::None);
+    fail_cfg.header_values = sampler::HeaderValues::Config;
+    fail_cfg.command_cwd = Some(dir.path().to_path_buf());
+    fail_cfg.headers = vec![("Authorization".into(), "!echo Bearer always-bad".into())];
+    let fail_req = request_for(fail_cfg.provider_scope.clone(), "hi", Temperature::ZERO);
+    let fail_err = complete_once(
+        shared_sampling_client(),
+        &fail_cfg,
+        &fail_req,
+        64,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err()
+    .error;
+    assert!(matches!(
+        fail_err,
+        OneShotSamplingError::Sampling(SamplingError::Auth { status: 401, .. })
+    ));
 }
 
 fn named_request(cfg: &SamplerConfig) -> ConversationRequest {

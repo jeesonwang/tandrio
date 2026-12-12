@@ -80,6 +80,8 @@ pub struct SamplerConfig {
     pub headers: Vec<(String, String)>,
     /// How `headers` values are interpreted at request resolution time.
     pub header_values: crate::headers::HeaderValues,
+    /// Optional workspace directory used as the working directory for `!cmd` headers.
+    pub command_cwd: Option<std::path::PathBuf>,
     /// Query params merged into every endpoint URL, overriding same-name
     /// keys already present in `base_url`.
     pub query_params: Vec<(String, String)>,
@@ -364,6 +366,7 @@ mod tests {
             auth_scheme: AuthScheme::Bearer,
             headers: vec![("x-api-key".into(), "hdr-secret".into())],
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             context_window_overridden: false,

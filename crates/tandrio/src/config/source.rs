@@ -14,8 +14,8 @@ use crate::cli::Cli;
 
 use super::mcp_servers::recovery_value;
 use super::prompt_cache::merge_cache_overrides;
-use super::providers::CatalogFile;
-use super::{headers_from_map, merge_headers, ConfigDocument, EnvSnapshot, ProviderCatalog};
+use super::providers::{resolve_provider_headers_with_key, CatalogFile};
+use super::{merge_headers, ConfigDocument, EnvSnapshot, ProviderCatalog};
 
 #[cfg(test)]
 pub(crate) type ConfigReader = dyn Fn(&Path) -> std::io::Result<String> + Send + Sync;
@@ -175,9 +175,12 @@ impl<'a> ConfigSources<'a> {
         model_id: &str,
     ) -> Result<ProviderRequest, ReloadConfigError> {
         let (view, source) = self.provider(provider_id)?;
+        let legacy_extra = view_map_with_mode(view, "extra_headers", false)?;
+        let legacy_env = view_map_with_mode(view, "env_http_headers", false)?;
         let provider_map = view_map_with_mode(view, "headers", true)?;
         let provider_headers =
-            headers_from_map(&provider_map).map_err(|_| ReloadConfigError::ConfigChanged)?;
+            resolve_provider_headers_with_key(&legacy_extra, &legacy_env, &provider_map)
+                .map_err(|_| ReloadConfigError::ConfigChanged)?;
         let (provider_cache, models, raw_count) = source
             .parsed_models_for(provider_id, model_id)
             .ok_or(ReloadConfigError::ConfigChanged)?;

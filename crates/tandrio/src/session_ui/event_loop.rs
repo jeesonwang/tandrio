@@ -464,6 +464,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         follow_up,
         running_key: None,
         echoed: HashSet::new(),
+        shown_config_warnings: HashSet::new(),
         reported_completed_tasks: HashSet::new(),
         startup_choices: vec![startup_model.clone()],
         startup_model,
@@ -509,7 +510,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     branch_polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     for warning in &rt.catalog.warnings {
-        model_notice(view, warning);
+        if rt.shown_config_warnings.insert(warning.clone()) {
+            model_notice(view, warning);
+        }
     }
     if let Some(notice) = endpoint_override_notice {
         ephemeral_info(view, notice, ToastKind::Info);

@@ -30,6 +30,21 @@ impl ErrorRedactor {
         )
     }
 
+    /// Build a redactor for an outbound HTTP request. Static non-sensitive
+    /// headers are omitted so benign values (e.g., `X-Tenant = "acme"`) do not
+    /// redact normal error messages; call [`Self::add_resolved_headers`] after
+    /// resolving request headers.
+    pub(crate) fn from_config_for_request(config: &SamplerConfig) -> Self {
+        Self::from_endpoint_parts(
+            config.api_key.as_deref(),
+            &[],
+            &config.query_params,
+            &config.base_url,
+            config.api_backend,
+            config.models_url.as_deref(),
+        )
+    }
+
     pub fn from_endpoint_parts(
         api_key: Option<&str>,
         headers: &[(String, String)],
@@ -69,6 +84,28 @@ impl ErrorRedactor {
             return;
         }
         self.collect_header_values(headers);
+        self.sort_and_dedup();
+    }
+
+    /// Add dynamic header values and sensitive literal header values from a
+    /// resolved request header set, keeping non-sensitive literals out of error
+    /// redaction.
+    pub fn add_resolved_headers(&mut self, resolved: &crate::headers::ResolvedRequestHeaders) {
+        if resolved.dynamic_pairs.is_empty() && resolved.pairs.is_empty() {
+            return;
+        }
+        if !resolved.dynamic_pairs.is_empty() {
+            self.collect_header_values(&resolved.dynamic_pairs);
+        }
+        let sensitive_literals: Vec<(String, String)> = resolved
+            .pairs
+            .iter()
+            .filter(|(name, _)| crate::headers::is_sensitive_header_name(name))
+            .cloned()
+            .collect();
+        if !sensitive_literals.is_empty() {
+            self.collect_header_values(&sensitive_literals);
+        }
         self.sort_and_dedup();
     }
 

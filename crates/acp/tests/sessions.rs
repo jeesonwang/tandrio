@@ -680,6 +680,7 @@ fn image_route_for_replay() -> shell::RouteSnapshot {
             auth_scheme: protocol::AuthScheme::None,
             headers: vec![],
             header_values: Default::default(),
+            command_cwd: None,
             query_params: vec![],
             model: "images".into(),
             context_window: 64000,

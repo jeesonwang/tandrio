@@ -48,6 +48,7 @@ fn test_route(model_id: &str) -> RouteSnapshot {
             auth_scheme: AuthScheme::None,
             headers: Vec::new(),
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             model: model_id.to_string(),
             context_window: 128_000,

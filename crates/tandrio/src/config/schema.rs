@@ -536,6 +536,10 @@ pub(super) struct FileConfig {
     pub(super) models: Vec<ModelFileEntry>,
     #[serde(default)]
     pub(super) headers: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(super) legacy_extra_headers: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(super) legacy_env_http_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) query_params: BTreeMap<String, String>,
     pub(super) model_discovery: Option<bool>,

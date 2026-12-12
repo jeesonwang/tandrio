@@ -55,6 +55,7 @@ fn config(server: &MockServer) -> SamplerConfig {
         auth_scheme: AuthScheme::Bearer,
         headers: vec![],
         header_values: Default::default(),
+        command_cwd: None,
         query_params: vec![],
         context_window: 256000,
         context_window_overridden: true,

@@ -621,6 +621,7 @@ fn sampler_placeholder(route: &RouteSnapshot, auto_compact: u8) -> SamplerConfig
         auth_scheme: route.endpoint.auth_scheme,
         headers: Vec::new(),
         header_values: Default::default(),
+        command_cwd: None,
         query_params: Vec::new(),
         context_window: route.endpoint.context_window,
         context_window_overridden: route.endpoint.context_window_overridden,

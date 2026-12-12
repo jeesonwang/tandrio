@@ -6019,10 +6019,16 @@ impl SessionActor {
 
     async fn replace_route_catalog(
         &mut self,
-        routes: Vec<RouteSnapshot>,
+        mut routes: Vec<RouteSnapshot>,
         default_thinking_level: protocol::ThinkingLevel,
         origins: Option<RouteCatalogOrigins>,
     ) -> Result<(), String> {
+        for route in &mut routes {
+            route
+                .endpoint
+                .command_cwd
+                .get_or_insert_with(|| self.turn_ctx.cwd.clone());
+        }
         if let Some(global) = origins.as_ref().and_then(|o| o.prompt_cache_enabled) {
             self.turn_ctx
                 .sampler
@@ -11158,6 +11164,7 @@ mod tests {
             auth_scheme: protocol::AuthScheme::Bearer,
             headers: vec![],
             header_values: Default::default(),
+            command_cwd: None,
             query_params: vec![],
             context_window: 32000,
             context_window_overridden: true,

@@ -475,6 +475,7 @@ mod tests {
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             context_window_overridden: false,

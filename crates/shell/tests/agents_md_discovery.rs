@@ -38,6 +38,7 @@ fn test_sampler_config() -> sampler::SamplerConfig {
         auth_scheme: protocol::AuthScheme::Bearer,
         headers: Vec::new(),
         header_values: Default::default(),
+        command_cwd: None,
         query_params: Vec::new(),
         context_window: 256_000,
         context_window_overridden: true,

@@ -901,6 +901,7 @@ fn route() -> shell::RouteSnapshot {
             auth_scheme: protocol::AuthScheme::None,
             headers: vec![],
             header_values: Default::default(),
+            command_cwd: None,
             query_params: vec![],
             model: "prompt-cancel-fixture".into(),
             context_window: 32_000,

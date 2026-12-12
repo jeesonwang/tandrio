@@ -768,6 +768,7 @@ pub(crate) struct SessionRuntime {
     pub follow_up: FollowUpBehavior,
     pub running_key: Option<TurnKey>,
     pub echoed: HashSet<String>,
+    pub shown_config_warnings: HashSet<String>,
     pub reported_completed_tasks: HashSet<String>,
     pub startup_model: String,
     pub startup_choices: Vec<String>,

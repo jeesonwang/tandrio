@@ -405,6 +405,7 @@ impl SessionFactory for ShellSessionFactory {
             scope.auth_scheme = endpoint.auth_scheme;
             scope.headers = endpoint.headers.clone();
             scope.header_values = endpoint.header_values;
+            scope.command_cwd = endpoint.command_cwd.clone();
             scope.query_params = endpoint.query_params.clone();
             scope.context_window = endpoint.context_window;
             scope.context_window_overridden = endpoint.context_window_overridden;
@@ -422,6 +423,9 @@ impl SessionFactory for ShellSessionFactory {
                 route.route_name.clone(),
                 route.model_id.clone(),
             );
+        }
+        if scope.command_cwd.is_none() {
+            scope.command_cwd = bindings.workspace.roots().first().cloned();
         }
         let files = self.session_files(&bindings)?;
         let mut tool_backends = bindings.backends.clone();
@@ -625,6 +629,7 @@ fn sampler_scope(start: &SessionStart) -> SamplerConfig {
         auth_scheme: AuthScheme::None,
         headers,
         header_values: sampler::HeaderValues::Literal,
+        command_cwd: None,
         query_params: Vec::new(),
         context_window: DEFAULT_CONTEXT_WINDOW,
         context_window_overridden: false,
@@ -681,6 +686,7 @@ fn sampler_config_from_route_fallback(config: &ChildSessionConfig) -> SamplerCon
         auth_scheme: AuthScheme::None,
         headers: Vec::new(),
         header_values: Default::default(),
+        command_cwd: None,
         query_params: Vec::new(),
         context_window: DEFAULT_CONTEXT_WINDOW,
         context_window_overridden: false,
@@ -729,6 +735,7 @@ fn route_snapshot(name: &str, overlay: &ProviderEndpointOverride) -> AcpResult<R
             auth_scheme: AuthScheme::None,
             headers: Vec::new(),
             header_values: sampler::HeaderValues::Literal,
+            command_cwd: None,
             query_params: Vec::new(),
             model: "tandrio".into(),
             context_window: DEFAULT_CONTEXT_WINDOW,

@@ -27,10 +27,17 @@ pub(crate) fn blocked_redirect_error(
     status: u16,
     cache_identified: bool,
     has_dynamic_values: bool,
+    has_sensitive_headers: bool,
 ) -> crate::SamplingError {
-    let message = match (cache_identified, has_dynamic_values) {
-        (true, false) => "cross-origin redirect blocked for an identified cache request",
-        (false, true) => "cross-origin redirect blocked for a request with dynamic headers",
+    let message = match (cache_identified, has_dynamic_values, has_sensitive_headers) {
+        (true, false, false) => "cross-origin redirect blocked for an identified cache request",
+        (false, true, _) => "cross-origin redirect blocked for a request with dynamic headers",
+        (false, false, true) => {
+            "cross-origin redirect blocked for a request with sensitive headers"
+        }
+        (true, false, true) => {
+            "cross-origin redirect blocked for an identified cache request with sensitive headers"
+        }
         _ => "cross-origin redirect blocked for an identified cache request with dynamic headers",
     };
     crate::SamplingError::Api {
@@ -44,8 +51,9 @@ pub(crate) fn blocked_redirect_error(
 pub(crate) fn untracked_redirect_client_message(
     cache_identified: bool,
     has_dynamic_values: bool,
+    has_sensitive_headers: bool,
 ) -> &'static str {
-    match (cache_identified, has_dynamic_values) {
+    match (cache_identified, has_dynamic_values || has_sensitive_headers) {
         (true, false) => {
             "cache-identified one-shot requests require shared_sampling_client or SamplingHttpClient::from_builder"
         }
@@ -288,12 +296,25 @@ pub fn validate_header(name: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a user-configured header name, rejecting HTTP transport/framing and
+/// `Content-Type` headers that cannot be overridden by config.
+pub fn validate_configured_header_name(name: &str) -> Result<(), String> {
+    validate_header(name, "")?;
+    if crate::headers::is_protected_header_name(name) {
+        return Err(format!("header {name:?} is protected and cannot be configured"));
+    }
+    Ok(())
+}
+
 pub fn apply_headers(
     builder: RequestBuilder,
     headers: &[(String, String)],
 ) -> Result<RequestBuilder, String> {
     let mut merged = HeaderMap::new();
     for (name, value) in headers {
+        if crate::headers::is_protected_header_name(name) {
+            return Err(format!("header {name:?} is protected and cannot be configured"));
+        }
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| format!("invalid header name {name:?}: {e}"))?;
         let value = HeaderValue::from_str(value)

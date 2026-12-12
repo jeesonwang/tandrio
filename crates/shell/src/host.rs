@@ -2221,12 +2221,41 @@ impl AgentHost {
             .cloned()
             .ok_or_else(|| HostError::Resume("workspace has no root".into()))?;
         let auto_compact = sampler.auto_compact_threshold_percent;
-        let sampler_config = match &wiring.routing.active_route {
+        let mut sampler_config = match &wiring.routing.active_route {
             Some(active) => {
                 sampler_config_from_route(active, auto_compact).map_err(HostError::Resume)?
             }
             None => sampler,
         };
+        sampler_config
+            .command_cwd
+            .get_or_insert_with(|| cwd.clone());
+        for route in &mut wiring.routing.routes {
+            route
+                .endpoint
+                .command_cwd
+                .get_or_insert_with(|| cwd.clone());
+        }
+        if let Some(route) = &mut wiring.routing.startup_route {
+            route
+                .endpoint
+                .command_cwd
+                .get_or_insert_with(|| cwd.clone());
+        }
+        if let crate::aux_model::SmallModelRoute::Available(route) =
+            &mut wiring.runtime.small_model
+        {
+            route
+                .endpoint
+                .command_cwd
+                .get_or_insert_with(|| cwd.clone());
+        }
+        if let Some(route) = &mut wiring.routing.active_route {
+            route
+                .endpoint
+                .command_cwd
+                .get_or_insert_with(|| cwd.clone());
+        }
         wiring.routing.provider_scope = sampler_config.provider_scope.clone();
         let assemble =
             wiring.subagents.subagents_enabled && wiring.subagents.child_config_resolver.is_some();
@@ -3023,6 +3052,7 @@ mod tests {
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             context_window: 256_000,
             context_window_overridden: true,

@@ -67,6 +67,7 @@ fn unused_sampler_config() -> SamplerConfig {
         auth_scheme: AuthScheme::Bearer,
         headers: Vec::new(),
         header_values: Default::default(),
+        command_cwd: None,
         query_params: Vec::new(),
         context_window: 256_000,
         context_window_overridden: true,

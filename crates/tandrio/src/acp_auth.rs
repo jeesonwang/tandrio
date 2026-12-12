@@ -182,6 +182,7 @@ impl CredentialSource for AppCredentialSource {
                 auth_scheme: cfg.auth,
                 headers: cfg.headers,
                 header_values: sampler::HeaderValues::Config,
+                command_cwd: None,
                 query_params: cfg.query_params,
                 context_window: cfg.context_window,
                 context_window_overridden: cfg.context_window_overridden,
@@ -225,6 +226,11 @@ impl CredentialSource for AppCredentialSource {
                 &config.prompt_cache_overrides,
                 &mut warnings,
             )?;
+            for warning in &cfg.catalog.warnings {
+                if !warnings.contains(warning) {
+                    warnings.push(warning.clone());
+                }
+            }
             configs.push(config);
         }
         Ok(CredentialState::new(provider, configs)?.with_warnings(warnings))

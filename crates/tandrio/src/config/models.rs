@@ -276,6 +276,17 @@ fn model_from_entry(
             return None;
         }
     };
+    let warning_route = if provider_id.is_empty() {
+        "default"
+    } else {
+        provider_id
+    };
+    super::providers::collect_unsupported_command_warnings_for_platform(
+        &headers,
+        warning_route,
+        cfg!(unix),
+        warnings,
+    );
     let name = model
         .name
         .as_deref()

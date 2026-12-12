@@ -169,7 +169,9 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
                 rt.startup_choices = match catalog {
                     Ok(catalog) => {
                         for warning in &catalog.warnings {
-                            model_notice(view, warning);
+                            if rt.shown_config_warnings.insert(warning.clone()) {
+                                model_notice(view, warning);
+                            }
                         }
                         let (selected, labels, writes) =
                             startup_selection(&model, provider.as_deref(), &catalog);
@@ -982,6 +984,7 @@ impl SessionRuntime {
                     &self.reload_rx,
                     self.config_path.as_deref(),
                     &mut self.catalog,
+                    &mut self.shown_config_warnings,
                     &mut self.route_memory,
                     &mut self.status,
                     view,

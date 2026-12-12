@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -33,20 +34,74 @@ impl HeaderValues {
     }
 }
 
+/// Return `true` if `name` is a protected transport/framing/content-type
+/// header that must not be configured by user or model overrides.
+pub fn is_protected_header_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "content-type"
+            | "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "expect"
+            | "proxy-connection"
+            | "proxy-authorization"
+    )
+}
+
+/// Return `true` if `name` is likely to carry credentials or session secrets.
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "x-api-key" | "cookie" | "set-cookie"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("auth")
+        || lower.contains("private")
+        || lower.contains("credential")
+        || lower.contains("password")
+}
+
 /// Effective request headers resolved for a single logical request or attempt.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedRequestHeaders {
     pub pairs: Vec<(String, String)>,
+    pub dynamic_pairs: Vec<(String, String)>,
+    pub command_keys: Vec<(Option<PathBuf>, String)>,
     pub has_dynamic_values: bool,
+}
+
+impl ResolvedRequestHeaders {
+    pub fn requires_same_origin_redirect(&self) -> bool {
+        self.has_dynamic_values
+            || self
+                .pairs
+                .iter()
+                .any(|(name, value)| !value.is_empty() && is_sensitive_header_name(name))
+    }
 }
 
 impl std::fmt::Debug for ResolvedRequestHeaders {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedRequestHeaders")
             .field("pair_count", &self.pairs.len())
+            .field("dynamic_pair_count", &self.dynamic_pairs.len())
+            .field("command_key_count", &self.command_keys.len())
             .field("has_dynamic_values", &self.has_dynamic_values)
             .finish()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CommandCacheKey {
+    cwd: Option<PathBuf>,
+    cmd_text: String,
 }
 
 struct HeaderCommandCache {
@@ -61,8 +116,9 @@ struct CacheInner {
 
 struct CacheState {
     generation: u64,
-    entries: HashMap<String, CacheEntry>,
-    in_flight: HashMap<String, InFlightEntry>,
+    key_generations: HashMap<CommandCacheKey, u64>,
+    entries: HashMap<CommandCacheKey, CacheEntry>,
+    in_flight: HashMap<CommandCacheKey, InFlightEntry>,
 }
 
 enum CacheEntry {
@@ -88,7 +144,8 @@ impl Drop for WaiterCountGuard {
 struct InFlightDropGuard {
     inner: Arc<CacheInner>,
     generation: u64,
-    cmd_text: String,
+    key_generation: u64,
+    key: CommandCacheKey,
     tx: watch::Sender<Option<Option<String>>>,
     disarmed: bool,
 }
@@ -97,15 +154,16 @@ impl InFlightDropGuard {
     fn finish(mut self, outcome: Option<String>) {
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.generation == self.generation {
-                state.in_flight.remove(&self.cmd_text);
+            let current_key_gen = state.key_generations.get(&self.key).copied().unwrap_or(0);
+            if state.generation == self.generation && current_key_gen == self.key_generation {
+                state.in_flight.remove(&self.key);
                 let entry = match &outcome {
                     Some(value) => CacheEntry::Value(value.clone()),
                     None => {
                         CacheEntry::FailedUntil(tokio::time::Instant::now() + self.inner.backoff)
                     }
                 };
-                state.entries.insert(self.cmd_text.clone(), entry);
+                state.entries.insert(self.key.clone(), entry);
             }
         }
         self.disarmed = true;
@@ -120,8 +178,9 @@ impl Drop for InFlightDropGuard {
         }
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.generation == self.generation {
-                state.in_flight.remove(&self.cmd_text);
+            let current_key_gen = state.key_generations.get(&self.key).copied().unwrap_or(0);
+            if state.generation == self.generation && current_key_gen == self.key_generation {
+                state.in_flight.remove(&self.key);
             }
         }
         self.tx.send_replace(Some(None));
@@ -136,6 +195,7 @@ impl HeaderCommandCache {
                 backoff,
                 state: Mutex::new(CacheState {
                     generation: 0,
+                    key_generations: HashMap::new(),
                     entries: HashMap::new(),
                     in_flight: HashMap::new(),
                 }),
@@ -146,34 +206,61 @@ impl HeaderCommandCache {
     fn invalidate(&self) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
+        state.key_generations.clear();
         state.entries.clear();
         state.in_flight.clear();
     }
 
+    fn invalidate_keys(&self, keys: &[CommandCacheKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            let next_gen = state
+                .key_generations
+                .get(key)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            state.key_generations.insert(key.clone(), next_gen);
+            state.entries.remove(key);
+            state.in_flight.remove(key);
+        }
+    }
+
     #[cfg(test)]
     fn in_flight_waiters(&self, cmd_text: &str) -> Option<usize> {
+        let key = CommandCacheKey {
+            cwd: None,
+            cmd_text: cmd_text.to_string(),
+        };
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .in_flight
-            .get(cmd_text)
+            .get(&key)
             .map(|entry| entry.waiters.load(Ordering::SeqCst))
     }
 
-    async fn resolve_command(&self, cmd_text: &str) -> Option<String> {
+    async fn resolve_command(&self, cmd_text: &str, cwd: Option<&Path>) -> Option<String> {
+        let key = CommandCacheKey {
+            cwd: cwd.map(Path::to_path_buf),
+            cmd_text: cmd_text.to_string(),
+        };
         let (rx, _waiter_guard) = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = tokio::time::Instant::now();
-            if let Some(entry) = state.entries.get(cmd_text) {
+            if let Some(entry) = state.entries.get(&key) {
                 match entry {
                     CacheEntry::Value(value) => return Some(value.clone()),
                     CacheEntry::FailedUntil(until) if now < *until => return None,
                     CacheEntry::FailedUntil(_) => {
-                        state.entries.remove(cmd_text);
+                        state.entries.remove(&key);
                     }
                 }
             }
 
-            if let Some(in_flight) = state.in_flight.get(cmd_text) {
+            if let Some(in_flight) = state.in_flight.get(&key) {
                 in_flight.waiters.fetch_add(1, Ordering::SeqCst);
                 (
                     in_flight.rx.clone(),
@@ -185,10 +272,11 @@ impl HeaderCommandCache {
                 // Register the shared watch entry before spawning so concurrent
                 // callers and early cancellations share the same execution.
                 let generation = state.generation;
+                let key_generation = state.key_generations.get(&key).copied().unwrap_or(0);
                 let (tx, rx) = watch::channel(None);
                 let waiters = Arc::new(AtomicUsize::new(1));
                 state.in_flight.insert(
-                    cmd_text.to_string(),
+                    key.clone(),
                     InFlightEntry {
                         rx: rx.clone(),
                         waiters: Arc::clone(&waiters),
@@ -197,7 +285,8 @@ impl HeaderCommandCache {
                 let guard = InFlightDropGuard {
                     inner: Arc::clone(&self.inner),
                     generation,
-                    cmd_text: cmd_text.to_string(),
+                    key_generation,
+                    key,
                     tx,
                     disarmed: false,
                 };
@@ -205,7 +294,12 @@ impl HeaderCommandCache {
                 // the cache lock before spawning so shutdown can drop it immediately.
                 drop(state);
                 tokio::spawn(async move {
-                    let outcome = execute_shell_command(&guard.cmd_text, guard.inner.timeout).await;
+                    let outcome = execute_shell_command(
+                        &guard.key.cmd_text,
+                        guard.key.cwd.as_deref(),
+                        guard.inner.timeout,
+                    )
+                    .await;
                     guard.finish(outcome);
                 });
                 (rx, WaiterCountGuard { waiters })
@@ -238,12 +332,23 @@ pub async fn resolve_request_headers(
     raw: &[(String, String)],
     mode: HeaderValues,
 ) -> ResolvedRequestHeaders {
-    resolve_request_headers_with_cache(raw, mode, global_cache()).await
+    resolve_request_headers_in_dir(raw, mode, None).await
+}
+
+/// Resolve raw request headers under `mode` with an explicit command working
+/// directory, omitting entries whose resolved values are empty.
+pub async fn resolve_request_headers_in_dir(
+    raw: &[(String, String)],
+    mode: HeaderValues,
+    cwd: Option<&Path>,
+) -> ResolvedRequestHeaders {
+    resolve_request_headers_with_cache(raw, mode, cwd, global_cache()).await
 }
 
 async fn resolve_request_headers_with_cache(
     raw: &[(String, String)],
     mode: HeaderValues,
+    cwd: Option<&Path>,
     cache: &HeaderCommandCache,
 ) -> ResolvedRequestHeaders {
     // Coalesce case-insensitive duplicate header names before evaluating so
@@ -259,6 +364,8 @@ async fn resolve_request_headers_with_cache(
                 .collect();
             ResolvedRequestHeaders {
                 pairs,
+                dynamic_pairs: Vec::new(),
+                command_keys: Vec::new(),
                 has_dynamic_values: false,
             }
         }
@@ -266,18 +373,33 @@ async fn resolve_request_headers_with_cache(
             let resolved_items = futures::future::join_all(
                 effective
                     .into_iter()
-                    .map(|(name, value)| resolve_config_entry(name, value, cache)),
+                    .map(|(name, value)| resolve_config_entry(name, value, cwd, cache)),
             )
             .await;
 
             let mut pairs = Vec::with_capacity(resolved_items.len());
+            let mut dynamic_pairs = Vec::new();
+            let mut command_keys: Vec<(Option<PathBuf>, String)> = Vec::new();
             let mut has_dynamic_values = false;
-            for (name, value, is_dynamic) in resolved_items.into_iter().flatten() {
-                has_dynamic_values |= is_dynamic;
-                pairs.push((name, value));
+            for item in resolved_items {
+                if let Some(cmd_key) = item.command_key {
+                    let tuple = (cmd_key.cwd, cmd_key.cmd_text);
+                    if !command_keys.contains(&tuple) {
+                        command_keys.push(tuple);
+                    }
+                }
+                if let Some((name, value, is_dynamic)) = item.resolved {
+                    has_dynamic_values |= is_dynamic;
+                    if is_dynamic {
+                        dynamic_pairs.push((name.clone(), value.clone()));
+                    }
+                    pairs.push((name, value));
+                }
             }
             ResolvedRequestHeaders {
                 pairs,
+                dynamic_pairs,
+                command_keys,
                 has_dynamic_values,
             }
         }
@@ -299,38 +421,142 @@ fn coalesce_raw_headers(raw: &[(String, String)]) -> Vec<(&str, &str)> {
     effective
 }
 
+struct ResolvedConfigEntry {
+    resolved: Option<(String, String, bool)>,
+    command_key: Option<CommandCacheKey>,
+}
+
 async fn resolve_config_entry(
     name: &str,
     value: &str,
+    cwd: Option<&Path>,
     cache: &HeaderCommandCache,
-) -> Option<(String, String, bool)> {
+) -> ResolvedConfigEntry {
     if value.is_empty() {
-        return None;
+        return ResolvedConfigEntry {
+            resolved: None,
+            command_key: None,
+        };
     }
     if let Some(cmd_raw) = value.strip_prefix('!') {
         let cmd_text = cmd_raw.trim();
-        let output = cache.resolve_command(cmd_text).await?;
-        return Some((name.to_string(), output, true));
+        let command_key = if cmd_text.is_empty() {
+            None
+        } else {
+            Some(CommandCacheKey {
+                cwd: cwd.map(Path::to_path_buf),
+                cmd_text: cmd_text.to_string(),
+            })
+        };
+        let output = cache.resolve_command(cmd_text, cwd).await;
+        return ResolvedConfigEntry {
+            resolved: output.map(|value| (name.to_string(), value, true)),
+            command_key,
+        };
     }
-    let (resolved, is_dynamic) = resolve_env_or_literal(value);
-    Some((name.to_string(), resolved, is_dynamic))
+    let resolved = resolve_template_value(value).map(|(val, is_dynamic)| (name.to_string(), val, is_dynamic));
+    ResolvedConfigEntry {
+        resolved,
+        command_key: None,
+    }
 }
 
-fn resolve_env_or_literal(value: &str) -> (String, bool) {
-    if !value.contains(['=', '\0']) {
-        if let Ok(env_val) = std::env::var(value) {
-            if !env_val.is_empty() {
-                return (env_val, true);
+fn is_valid_env_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+}
+
+fn is_valid_env_cont(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_valid_env_start(first) && chars.all(is_valid_env_cont)
+}
+
+fn resolve_template_value(value: &str) -> Option<(String, bool)> {
+    let mut out = String::with_capacity(value.len());
+    let mut used_env = false;
+    let mut idx = 0;
+
+    while idx < value.len() {
+        let rest = &value[idx..];
+        let Some(dollar_rel) = rest.find('$') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..dollar_rel]);
+        let after_dollar = idx + dollar_rel + 1;
+        let tail = &value[after_dollar..];
+        if let Some(escaped) = tail.chars().next() {
+            if escaped == '$' || escaped == '!' {
+                out.push(escaped);
+                idx = after_dollar + escaped.len_utf8();
+                continue;
+            }
+            if escaped == '{' {
+                if let Some(close_rel) = tail[1..].find('}') {
+                    let name = &tail[1..1 + close_rel];
+                    if is_valid_env_name(name) {
+                        let env_val = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+                        out.push_str(&env_val);
+                        used_env = true;
+                    } else {
+                        out.push_str(&value[idx + dollar_rel..after_dollar + 1 + close_rel + 1]);
+                    }
+                    idx = after_dollar + 1 + close_rel + 1;
+                    continue;
+                }
+                out.push('$');
+                idx = after_dollar;
+                continue;
+            }
+            if is_valid_env_start(escaped) {
+                let name_len = tail
+                    .char_indices()
+                    .take_while(|(_, ch)| is_valid_env_cont(*ch))
+                    .last()
+                    .map(|(offset, ch)| offset + ch.len_utf8())
+                    .unwrap_or(0);
+                let name = &tail[..name_len];
+                let env_val = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+                out.push_str(&env_val);
+                used_env = true;
+                idx = after_dollar + name_len;
+                continue;
             }
         }
+        out.push('$');
+        idx = after_dollar;
     }
-    (value.to_string(), false)
+
+    if out.is_empty() {
+        None
+    } else {
+        Some((out, used_env))
+    }
 }
 
 /// Advance the header command cache generation and clear cached values and
 /// failure backoffs.
 pub fn invalidate_header_commands() {
     global_cache().invalidate();
+}
+
+/// Invalidate only the specified `(cwd, cmd_text)` entries and their failure
+/// backoffs, leaving unrelated cached commands intact.
+pub fn invalidate_header_command_keys(keys: &[(Option<PathBuf>, String)]) {
+    let mapped: Vec<CommandCacheKey> = keys
+        .iter()
+        .map(|(cwd, cmd_text)| CommandCacheKey {
+            cwd: cwd.clone(),
+            cmd_text: cmd_text.clone(),
+        })
+        .collect();
+    global_cache().invalidate_keys(&mapped);
 }
 
 #[cfg(unix)]
@@ -399,13 +625,24 @@ impl Drop for ProcessGroupGuard {
 }
 
 #[cfg(unix)]
-async fn execute_shell_command(cmd_text: &str, timeout: Duration) -> Option<String> {
+async fn execute_shell_command(
+    cmd_text: &str,
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Option<String> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
     if cmd_text.is_empty() {
         tracing::debug!(category = "empty_command", "header command is empty");
         return None;
+    }
+
+    if let Some(dir) = cwd {
+        if !std::fs::metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            tracing::warn!(category = "invalid_cwd", "header command failed");
+            return None;
+        }
     }
 
     let mut cmd = tokio::process::Command::new("/bin/sh");
@@ -416,6 +653,9 @@ async fn execute_shell_command(cmd_text: &str, timeout: Duration) -> Option<Stri
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
 
     let child = match cmd.spawn() {
         Ok(child) => child,
@@ -483,7 +723,11 @@ async fn execute_shell_command(cmd_text: &str, timeout: Duration) -> Option<Stri
 }
 
 #[cfg(not(unix))]
-async fn execute_shell_command(_cmd_text: &str, _timeout: Duration) -> Option<String> {
+async fn execute_shell_command(
+    _cmd_text: &str,
+    _cwd: Option<&Path>,
+    _timeout: Duration,
+) -> Option<String> {
     tracing::warn!(category = "unsupported_platform", "header command failed");
     None
 }
@@ -601,7 +845,7 @@ mod tests {
         {
             let first = runtime();
             first.block_on(async {
-                let mut pending = std::pin::pin!(cache.resolve_command(command));
+                let mut pending = std::pin::pin!(cache.resolve_command(command, None));
                 poll_fn(|cx| {
                     assert!(pending.as_mut().poll(cx).is_pending());
                     Poll::Ready(())
@@ -612,7 +856,7 @@ mod tests {
 
         let second = runtime();
         assert_eq!(
-            second.block_on(cache.resolve_command(command)).as_deref(),
+            second.block_on(cache.resolve_command(command, None)).as_deref(),
             Some("restarted")
         );
     }
@@ -622,9 +866,13 @@ mod tests {
     async fn headers_regression_rejects_oversized_command_output() {
         let cache = HeaderCommandCache::new(COMMAND_TIMEOUT, FAILURE_BACKOFF);
         let value = "printf '%65537s' x";
-        assert!(cache.resolve_command(value).await.is_none());
+        let key = CommandCacheKey {
+            cwd: None,
+            cmd_text: value.to_string(),
+        };
+        assert!(cache.resolve_command(value, None).await.is_none());
         assert!(matches!(
-            cache.inner.state.lock().unwrap().entries.get(value),
+            cache.inner.state.lock().unwrap().entries.get(&key),
             Some(CacheEntry::FailedUntil(_))
         ));
     }
@@ -664,19 +912,40 @@ mod tests {
         let _env_missing = EnvGuard::remove("TANDRIO_HV_CFG_MISSING");
         let _env_empty = EnvGuard::set("TANDRIO_HV_CFG_EMPTY", "");
 
+        // Bare names are always literal in Config mode.
+        let bare_res = resolve_request_headers(
+            &[("X-Bare".to_string(), "TANDRIO_HV_CFG_SET".to_string())],
+            HeaderValues::Config,
+        )
+        .await;
+        assert_eq!(
+            bare_res.pairs,
+            vec![("X-Bare".to_string(), "TANDRIO_HV_CFG_SET".to_string())]
+        );
+        assert!(!bare_res.has_dynamic_values);
+        assert!(bare_res.dynamic_pairs.is_empty());
+
+        // Explicit $NAME and ${NAME} templates expand non-empty variables.
         let set_res = resolve_request_headers(
-            &[("X-Tok".to_string(), "TANDRIO_HV_CFG_SET".to_string())],
+            &[
+                ("Authorization".to_string(), "Bearer $TANDRIO_HV_CFG_SET".to_string()),
+                ("X-Braced".to_string(), "${TANDRIO_HV_CFG_SET}/v1".to_string()),
+            ],
             HeaderValues::Config,
         )
         .await;
         assert_eq!(
             set_res.pairs,
-            vec![("X-Tok".to_string(), "resolved-secret".to_string())]
+            vec![
+                ("Authorization".to_string(), "Bearer resolved-secret".to_string()),
+                ("X-Braced".to_string(), "resolved-secret/v1".to_string()),
+            ]
         );
         assert!(set_res.has_dynamic_values);
+        assert_eq!(set_res.dynamic_pairs.len(), 2);
 
         let same_res = resolve_request_headers(
-            &[("X-Same".to_string(), "TANDRIO_HV_CFG_SAME".to_string())],
+            &[("X-Same".to_string(), "$TANDRIO_HV_CFG_SAME".to_string())],
             HeaderValues::Config,
         )
         .await;
@@ -686,31 +955,43 @@ mod tests {
         );
         assert!(same_res.has_dynamic_values);
 
+        // Missing or empty env vars omit the header completely.
         let missing_res = resolve_request_headers(
-            &[("X-Miss".to_string(), "TANDRIO_HV_CFG_MISSING".to_string())],
+            &[
+                ("X-Miss".to_string(), "Bearer $TANDRIO_HV_CFG_MISSING".to_string()),
+                ("X-Empty".to_string(), "${TANDRIO_HV_CFG_EMPTY}".to_string()),
+            ],
             HeaderValues::Config,
         )
         .await;
-        assert_eq!(
-            missing_res.pairs,
-            vec![("X-Miss".to_string(), "TANDRIO_HV_CFG_MISSING".to_string())]
-        );
+        assert!(missing_res.pairs.is_empty());
         assert!(!missing_res.has_dynamic_values);
 
-        let empty_res = resolve_request_headers(
-            &[("X-Empty".to_string(), "TANDRIO_HV_CFG_EMPTY".to_string())],
+        // Escapes: $$ -> $, $! -> !, and invalid/unclosed placeholders stay literal.
+        let escaped_res = resolve_request_headers(
+            &[
+                ("X-Dollar".to_string(), "$$100".to_string()),
+                ("X-Bang".to_string(), "$!not-a-cmd".to_string()),
+                ("X-Unclosed".to_string(), "${UNCLOSED".to_string()),
+                ("X-Bad".to_string(), "${bad-name} $123".to_string()),
+            ],
             HeaderValues::Config,
         )
         .await;
         assert_eq!(
-            empty_res.pairs,
-            vec![("X-Empty".to_string(), "TANDRIO_HV_CFG_EMPTY".to_string())]
+            escaped_res.pairs,
+            vec![
+                ("X-Dollar".to_string(), "$100".to_string()),
+                ("X-Bang".to_string(), "!not-a-cmd".to_string()),
+                ("X-Unclosed".to_string(), "${UNCLOSED".to_string()),
+                ("X-Bad".to_string(), "${bad-name} $123".to_string()),
+            ]
         );
-        assert!(!empty_res.has_dynamic_values);
+        assert!(!escaped_res.has_dynamic_values);
 
         let overridden_res = resolve_request_headers(
             &[
-                ("X-Override".to_string(), "TANDRIO_HV_CFG_SET".to_string()),
+                ("X-Override".to_string(), "$TANDRIO_HV_CFG_SET".to_string()),
                 ("x-override".to_string(), "static-final".to_string()),
             ],
             HeaderValues::Config,
@@ -761,12 +1042,14 @@ mod tests {
         let cmd = counter_cmd(&count_file, "echo \"  tok  \"");
         let raw = vec![("X-Dyn".to_string(), cmd)];
 
-        let first = resolve_request_headers_with_cache(&raw, HeaderValues::Config, &cache).await;
+        let first =
+            resolve_request_headers_with_cache(&raw, HeaderValues::Config, None, &cache).await;
         assert_eq!(first.pairs, vec![("X-Dyn".to_string(), "tok".to_string())]);
         assert!(first.has_dynamic_values);
         assert_eq!(runs(&count_file), 1);
 
-        let second = resolve_request_headers_with_cache(&raw, HeaderValues::Config, &cache).await;
+        let second =
+            resolve_request_headers_with_cache(&raw, HeaderValues::Config, None, &cache).await;
         assert_eq!(second.pairs, vec![("X-Dyn".to_string(), "tok".to_string())]);
         assert!(second.has_dynamic_values);
         assert_eq!(runs(&count_file), 1);
@@ -781,15 +1064,97 @@ mod tests {
         let cmd = counter_cmd(&count_file, "exit 1");
         let raw = vec![("X-Fail".to_string(), cmd)];
 
-        let first = resolve_request_headers_with_cache(&raw, HeaderValues::Config, &cache).await;
+        let first =
+            resolve_request_headers_with_cache(&raw, HeaderValues::Config, None, &cache).await;
         assert!(first.pairs.is_empty());
         assert!(!first.has_dynamic_values);
         assert_eq!(runs(&count_file), 1);
 
-        let second = resolve_request_headers_with_cache(&raw, HeaderValues::Config, &cache).await;
+        let second =
+            resolve_request_headers_with_cache(&raw, HeaderValues::Config, None, &cache).await;
         assert!(second.pairs.is_empty());
         assert!(!second.has_dynamic_values);
         assert_eq!(runs(&count_file), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hv_command_cwd_isolates_cache_and_checks_directory() {
+        let cache = HeaderCommandCache::new(Duration::from_secs(10), Duration::from_secs(30));
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        std::fs::write(dir_a.path().join("tok.txt"), "token-a").unwrap();
+        std::fs::write(dir_b.path().join("tok.txt"), "token-b").unwrap();
+
+        let raw = vec![("X-Cwd".to_string(), "!cat tok.txt".to_string())];
+        let res_a = resolve_request_headers_with_cache(
+            &raw,
+            HeaderValues::Config,
+            Some(dir_a.path()),
+            &cache,
+        )
+        .await;
+        let res_b = resolve_request_headers_with_cache(
+            &raw,
+            HeaderValues::Config,
+            Some(dir_b.path()),
+            &cache,
+        )
+        .await;
+        assert_eq!(res_a.pairs, vec![("X-Cwd".to_string(), "token-a".to_string())]);
+        assert_eq!(res_b.pairs, vec![("X-Cwd".to_string(), "token-b".to_string())]);
+
+        // Invalidate only dir_a's key; dir_b stays cached.
+        std::fs::write(dir_a.path().join("tok.txt"), "token-a-2").unwrap();
+        std::fs::write(dir_b.path().join("tok.txt"), "token-b-2").unwrap();
+        cache.invalidate_keys(&[CommandCacheKey {
+            cwd: Some(dir_a.path().to_path_buf()),
+            cmd_text: "cat tok.txt".to_string(),
+        }]);
+        let res_a2 = resolve_request_headers_with_cache(
+            &raw,
+            HeaderValues::Config,
+            Some(dir_a.path()),
+            &cache,
+        )
+        .await;
+        let res_b2 = resolve_request_headers_with_cache(
+            &raw,
+            HeaderValues::Config,
+            Some(dir_b.path()),
+            &cache,
+        )
+        .await;
+        assert_eq!(res_a2.pairs, vec![("X-Cwd".to_string(), "token-a-2".to_string())]);
+        assert_eq!(res_b2.pairs, vec![("X-Cwd".to_string(), "token-b".to_string())]);
+
+        // Missing/non-existent directory omits header cleanly.
+        let missing_dir = dir_a.path().join("does-not-exist");
+        let res_missing = resolve_request_headers_with_cache(
+            &raw,
+            HeaderValues::Config,
+            Some(&missing_dir),
+            &cache,
+        )
+        .await;
+        assert!(res_missing.pairs.is_empty());
+    }
+
+    #[test]
+    fn hv_protected_and_sensitive_header_classifiers() {
+        assert!(is_protected_header_name("Content-Type"));
+        assert!(is_protected_header_name("HOST"));
+        assert!(is_protected_header_name("Transfer-Encoding"));
+        assert!(!is_protected_header_name("Authorization"));
+        assert!(!is_protected_header_name("X-Tenant"));
+
+        assert!(is_sensitive_header_name("Authorization"));
+        assert!(is_sensitive_header_name("x-api-key"));
+        assert!(is_sensitive_header_name("X-Relay-Token"));
+        assert!(is_sensitive_header_name("X-Custom-Secret"));
+        assert!(is_sensitive_header_name("x-private"));
+        assert!(!is_sensitive_header_name("X-Tenant"));
+        assert!(!is_sensitive_header_name("User-Agent"));
     }
 
     #[cfg(unix)]
@@ -816,7 +1181,8 @@ mod tests {
         let cache_clone = Arc::clone(&cache);
         let raw_clone = raw.clone();
         let handle = tokio::spawn(async move {
-            resolve_request_headers_with_cache(&raw_clone, HeaderValues::Config, &cache_clone).await
+            resolve_request_headers_with_cache(&raw_clone, HeaderValues::Config, None, &cache_clone)
+                .await
         });
 
         wait_for_file(&ready_file).await;
@@ -859,7 +1225,7 @@ mod tests {
 
         // Timed out commands enter backoff without re-running immediately.
         let backed_off =
-            resolve_request_headers_with_cache(&raw, HeaderValues::Config, &cache).await;
+            resolve_request_headers_with_cache(&raw, HeaderValues::Config, None, &cache).await;
         assert!(backed_off.pairs.is_empty());
         assert!(!backed_off.has_dynamic_values);
         assert_eq!(runs(&count_file), 1);
@@ -890,8 +1256,13 @@ mod tests {
             let cache_clone = Arc::clone(&cache);
             let raw_clone = raw.clone();
             handles.push(tokio::spawn(async move {
-                resolve_request_headers_with_cache(&raw_clone, HeaderValues::Config, &cache_clone)
-                    .await
+                resolve_request_headers_with_cache(
+                    &raw_clone,
+                    HeaderValues::Config,
+                    None,
+                    &cache_clone,
+                )
+                .await
             }));
         }
 
@@ -985,12 +1356,12 @@ mod tests {
         let c1a = Arc::clone(&cache);
         let r1a = raw1.clone();
         let h1 = tokio::spawn(async move {
-            resolve_request_headers_with_cache(&r1a, HeaderValues::Config, &c1a).await
+            resolve_request_headers_with_cache(&r1a, HeaderValues::Config, None, &c1a).await
         });
         let c1b = Arc::clone(&cache);
         let r1b = raw1.clone();
         let h2 = tokio::spawn(async move {
-            resolve_request_headers_with_cache(&r1b, HeaderValues::Config, &c1b).await
+            resolve_request_headers_with_cache(&r1b, HeaderValues::Config, None, &c1b).await
         });
 
         wait_for_file(&started1).await;
@@ -1022,12 +1393,12 @@ mod tests {
         let c2a = Arc::clone(&cache);
         let r2a = raw2.clone();
         let w1 = tokio::spawn(async move {
-            resolve_request_headers_with_cache(&r2a, HeaderValues::Config, &c2a).await
+            resolve_request_headers_with_cache(&r2a, HeaderValues::Config, None, &c2a).await
         });
         let c2b = Arc::clone(&cache);
         let r2b = raw2.clone();
         let w2 = tokio::spawn(async move {
-            resolve_request_headers_with_cache(&r2b, HeaderValues::Config, &c2b).await
+            resolve_request_headers_with_cache(&r2b, HeaderValues::Config, None, &c2b).await
         });
 
         wait_for_file(&started2).await;
@@ -1041,7 +1412,7 @@ mod tests {
         let c2c = Arc::clone(&cache);
         let r2c = raw2.clone();
         let w3 = tokio::spawn(async move {
-            resolve_request_headers_with_cache(&r2c, HeaderValues::Config, &c2c).await
+            resolve_request_headers_with_cache(&r2c, HeaderValues::Config, None, &c2c).await
         });
         wait_for_waiters(&cache, &cmd2_text, 1).await;
 
@@ -1086,7 +1457,7 @@ mod tests {
         let c_old = Arc::clone(&cache);
         let r_old = raw1.clone();
         let old_waiter = tokio::spawn(async move {
-            resolve_request_headers_with_cache(&r_old, HeaderValues::Config, &c_old).await
+            resolve_request_headers_with_cache(&r_old, HeaderValues::Config, None, &c_old).await
         });
         wait_for_file(&started1).await;
         wait_for_waiters(&cache, &cmd1_text, 1).await;
@@ -1096,7 +1467,7 @@ mod tests {
         let c_new = Arc::clone(&cache);
         let r_new = raw1.clone();
         let new_waiter = tokio::spawn(async move {
-            resolve_request_headers_with_cache(&r_new, HeaderValues::Config, &c_new).await
+            resolve_request_headers_with_cache(&r_new, HeaderValues::Config, None, &c_new).await
         });
         wait_for_file(&started2).await;
         wait_for_waiters(&cache, &cmd1_text, 1).await;
@@ -1117,7 +1488,8 @@ mod tests {
         );
         assert!(old_res.has_dynamic_values);
 
-        let follow = resolve_request_headers_with_cache(&raw1, HeaderValues::Config, &cache).await;
+        let follow =
+            resolve_request_headers_with_cache(&raw1, HeaderValues::Config, None, &cache).await;
         assert_eq!(
             follow.pairs,
             vec![("X-Fence".to_string(), "new-val".to_string())]
@@ -1145,7 +1517,8 @@ mod tests {
         let c_fail_old = Arc::clone(&cache);
         let r_fail_old = fail_raw.clone();
         let old_fail_waiter = tokio::spawn(async move {
-            resolve_request_headers_with_cache(&r_fail_old, HeaderValues::Config, &c_fail_old).await
+            resolve_request_headers_with_cache(&r_fail_old, HeaderValues::Config, None, &c_fail_old)
+                .await
         });
         wait_for_file(&fail_started1).await;
         wait_for_waiters(&cache, &fail_cmd_text, 1).await;
@@ -1158,7 +1531,7 @@ mod tests {
         assert!(!old_fail_res.has_dynamic_values);
 
         let recovered =
-            resolve_request_headers_with_cache(&fail_raw, HeaderValues::Config, &cache).await;
+            resolve_request_headers_with_cache(&fail_raw, HeaderValues::Config, None, &cache).await;
         assert_eq!(
             recovered.pairs,
             vec![("X-Fence-Fail".to_string(), "recovered-val".to_string())]

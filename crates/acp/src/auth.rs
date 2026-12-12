@@ -1024,6 +1024,7 @@ fn discovered_credentials(
             auth_scheme: protocol::AuthScheme::None,
             headers: overlay.headers.pairs().to_vec(),
             header_values: sampler::HeaderValues::Literal,
+            command_cwd: None,
             query_params: Vec::new(),
             context_window: window,
             context_window_overridden: model.context_window.is_some(),
@@ -1162,6 +1163,9 @@ fn validate_config(provider: &str, config: &SamplerConfig) -> Result<(), AuthErr
         sampler::validate_http_url(url).map_err(|_| AuthError::InvalidConfiguration)?;
     }
     for (name, value) in &config.headers {
+        if sampler::is_protected_header_name(name) {
+            return Err(AuthError::InvalidConfiguration);
+        }
         let checked_value = match config.header_values {
             sampler::HeaderValues::Literal => value.as_str(),
             sampler::HeaderValues::Config => "",
@@ -1197,6 +1201,7 @@ mod tests {
             auth_scheme: protocol::AuthScheme::None,
             headers,
             header_values,
+            command_cwd: None,
             query_params: Vec::new(),
             context_window: 64_000,
             context_window_overridden: true,

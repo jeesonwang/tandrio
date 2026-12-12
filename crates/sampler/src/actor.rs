@@ -26,7 +26,7 @@ use crate::handle::{
     lock_endpoint, lock_runtime, publish_model_windows, spawn_model_discovery, EndpointUpdate,
     SamplerCommand, SamplerRuntimeConfig,
 };
-use crate::headers::{resolve_request_headers, ResolvedRequestHeaders};
+use crate::headers::ResolvedRequestHeaders;
 use crate::provider_error::{normalize_provider_error, truncate_provider_error_body};
 use crate::redact::ErrorRedactor;
 use crate::retry::{
@@ -460,6 +460,7 @@ pub(crate) fn config_from_endpoint_update(
         auth_scheme: update.auth_scheme,
         headers: update.headers.clone(),
         header_values: update.header_values,
+        command_cwd: update.command_cwd.clone(),
         query_params: update.query_params.clone(),
         context_window: update.context_window,
         context_window_overridden: update.context_window_overridden,
@@ -1018,16 +1019,20 @@ async fn run_request(
         return;
     }
 
-    let mut redactor = ErrorRedactor::from_config(&config);
-    let headers = tokio::select! {
+    let mut redactor = ErrorRedactor::from_config_for_request(&config);
+    let mut headers = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             terminal.error(SamplingError::Cancelled);
             return;
         }
-        resolved = resolve_request_headers(&config.headers, config.header_values) => resolved,
+        resolved = crate::headers::resolve_request_headers_in_dir(
+            &config.headers,
+            config.header_values,
+            config.command_cwd.as_deref(),
+        ) => resolved,
     };
-    redactor.add_header_values(&headers.pairs);
+    redactor.add_resolved_headers(&headers);
     let initial = cache_limit.format();
     let mut format = RequestCacheFormat {
         initial,
@@ -1036,8 +1041,12 @@ async fn run_request(
         accepted_directly: false,
     };
     let mut retry_wait: Option<RetryWaitState> = None;
-    for attempt in 0..=MAX_RETRIES {
-        if attempt > 0 {
+    let mut refreshed_commands_on_401 = false;
+    let mut emit_retry_started = false;
+    let mut attempt: u32 = 0;
+    while attempt <= MAX_RETRIES {
+        if emit_retry_started {
+            emit_retry_started = false;
             retry_wait.take();
             if cancel.is_cancelled() {
                 terminal.error(SamplingError::Cancelled);
@@ -1090,6 +1099,27 @@ async fn run_request(
                 terminal.error(SamplingError::Cancelled);
                 return;
             }
+            AttemptOutcome::Fatal(
+                SamplingError::Auth { status: 401, .. } | SamplingError::Api { status: 401, .. },
+            ) if !refreshed_commands_on_401 && !headers.command_keys.is_empty() =>
+            {
+                refreshed_commands_on_401 = true;
+                crate::headers::invalidate_header_command_keys(&headers.command_keys);
+                headers = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        terminal.error(SamplingError::Cancelled);
+                        return;
+                    }
+                    resolved = crate::headers::resolve_request_headers_in_dir(
+                        &config.headers,
+                        config.header_values,
+                        config.command_cwd.as_deref(),
+                    ) => resolved,
+                };
+                redactor.add_resolved_headers(&headers);
+                continue;
+            }
             AttemptOutcome::Fatal(error) => {
                 terminal.error(redactor.error(error));
                 return;
@@ -1135,6 +1165,8 @@ async fn run_request(
                     }
                     _ = tokio::time::sleep_until(deadline) => {}
                 }
+                attempt += 1;
+                emit_retry_started = true;
             }
         }
     }
@@ -1355,12 +1387,13 @@ async fn send_encoded(
                 }
             }
         }
-        let same_origin_only = cache_identified || headers.has_dynamic_values;
+        let same_origin_only = cache_identified || headers.requires_same_origin_redirect();
         if same_origin_only && !client.tracks_redirects() {
             return Err(AttemptOutcome::Fatal(SamplingError::Config {
                 message: untracked_redirect_client_message(
                     cache_identified,
                     headers.has_dynamic_values,
+                    headers.requires_same_origin_redirect() && !headers.has_dynamic_values,
                 )
                 .into(),
             }));
@@ -1386,6 +1419,7 @@ async fn send_encoded(
                 status,
                 cache_identified,
                 headers.has_dynamic_values,
+                headers.requires_same_origin_redirect() && !headers.has_dynamic_values,
             )));
         }
         let redirected = redirect == RedirectOutcome::Followed;
@@ -1801,6 +1835,7 @@ mod tests {
             auth_scheme: AuthScheme::Bearer,
             headers: Vec::new(),
             header_values: Default::default(),
+            command_cwd: None,
             query_params: Vec::new(),
             context_window,
             context_window_overridden: false,
