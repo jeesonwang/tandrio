@@ -235,7 +235,7 @@ async fn responses_full_fork_reuses_parent_request_surface_and_delivers_structur
                     function(WAIT_CALL, "wait_agent", json!({"timeout_ms":5_000}))
                 } else {
                     function(SPAWN_CALL, "spawn_agent", json!({
-                        "task_name":"cache_probe", "agent_type":"reviewer", "fork_turns":"all", "message":"Run the child cache fixture."
+                        "task_name":"cache_probe", "agent_type":"structured_checker", "fork_turns":"all", "message":"Run the child cache fixture."
                     }))
                 }
             } else {
@@ -255,7 +255,33 @@ async fn responses_full_fork_reuses_parent_request_surface_and_delivers_structur
 
     let state = tempfile::tempdir().unwrap();
     let config = state.path().join(".tandrio");
-    std::fs::create_dir(&config).unwrap();
+    let agents_dir = config.join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("structured_checker.md"),
+        r#"---
+name: structured_checker
+description: Structured check
+output:
+  type: object
+  required: [overall_correctness, explanation, confidence]
+  additionalProperties: false
+  properties:
+    overall_correctness:
+      type: string
+      enum: [correct, incorrect]
+    explanation:
+      type: string
+    confidence:
+      type: number
+      minimum: 0
+      maximum: 1
+---
+
+Return structured JSON.
+"#,
+    )
+    .unwrap();
     std::fs::write(
         config.join("config.toml"),
         format!(

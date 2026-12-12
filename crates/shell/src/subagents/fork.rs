@@ -1417,6 +1417,7 @@ mod tests {
                 auth_scheme: AuthScheme::None,
                 headers: Vec::new(),
                 header_values: Default::default(),
+                command_cwd: None,
                 query_params: Vec::new(),
                 model: model_id.to_string(),
                 context_window,
@@ -3114,5 +3115,128 @@ mod tests {
                 "{label}: {preview_sys}"
             );
         }
+    }
+
+    #[test]
+    fn fork_restrictions_summary_includes_output_only_when_declared() {
+        let dir = tempfile::tempdir().unwrap();
+        let route = test_route(
+            "openai",
+            "gpt-5",
+            ApiBackend::ChatCompletions,
+            false,
+            None,
+            &[],
+            64_000,
+            false,
+        );
+        let parent_profile = agent::PromptProfile::default()
+            .with_interaction_mode(agent::InteractionMode::Headless)
+            .with_agents_md(false);
+        let parent_cfg = crate::subagents::config::ChildSessionConfig {
+            cwd: dir.path().to_path_buf(),
+            prompt_profile: parent_profile.clone(),
+            route: route.clone(),
+            routes: vec![route.clone()],
+            thinking_level: None,
+            policy: SessionPolicy::default(),
+            mcp_servers: BTreeMap::new(),
+            skills: skills::SkillsConfig::default(),
+            discovery_roots: skills::DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 50,
+            role: crate::subagents::config::default_child_role(),
+            effective_tool_scope: ToolScope::All,
+            can_background_bash: true,
+            initial_items: None,
+            fork_surface: None,
+            reload_spec: crate::subagents::config::PersistedChildConfig {
+                version: crate::AGENT_RECORD_VERSION,
+                cwd: dir.path().to_path_buf(),
+                definition: crate::subagents::config::PersistedAgentDefinition::from_prompt_profile(
+                    &parent_profile,
+                ),
+                policy: crate::subagents::config::PersistedSessionPolicy::from_policy(
+                    &SessionPolicy::default(),
+                ),
+                skills: skills::SkillsConfig::default(),
+                discovery_roots: skills::DiscoveryRoots::default(),
+                auto_compact_threshold_percent: 85,
+                max_turns: 50,
+                route: crate::subagents::config::PersistedRouteSettings::from_route(&route, None),
+                provider: ConfigRef {
+                    source: ConfigSourceRef::Ephemeral,
+                    selector: "provider:openai".to_string(),
+                    revision: "rev-1".to_string(),
+                },
+                mcp: BTreeMap::new(),
+                credential_refs: Vec::new(),
+                role_name: "default".to_string(),
+                role_instructions: String::new(),
+                effective_tool_scope: ToolScope::All,
+                tools_config: tools::ToolsConfig::default(),
+                can_delegate: true,
+                can_background_bash: true,
+                fork_turns: ForkTurns::All,
+                output: None,
+                fork_surface_path: None,
+                wait_bounds: tools::WaitBounds::default(),
+                max_resident_subagents: crate::subagents::config::DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            },
+        };
+
+        let reviewer = RoleCatalog::builtin().get("reviewer").unwrap().clone();
+        assert!(reviewer.output.is_none());
+        let reviewer_cfg = build_child_config_for_spawn_with_source(
+            &parent_cfg,
+            &SubagentOrigins::default(),
+            reviewer,
+            ForkTurns::All,
+            route.clone(),
+            None,
+            None,
+            false,
+            None,
+            false,
+        );
+        let reviewer_summary =
+            build_fork_restrictions_summary(&reviewer_cfg).expect("reviewer summary");
+        assert!(
+            !reviewer_summary.contains("required JSON output schema"),
+            "{reviewer_summary}"
+        );
+
+        let schema = agent::RoleOutputSchema::from_json(serde_json::json!({
+            "type": "object",
+            "properties": { "verdict": { "type": "string" } },
+            "required": ["verdict"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let structured_role = AgentRole {
+            name: "structured_auditor".to_string(),
+            description: "Audit with JSON output".to_string(),
+            output: Some(schema),
+            ..Default::default()
+        };
+        let structured_cfg = build_child_config_for_spawn_with_source(
+            &parent_cfg,
+            &SubagentOrigins::default(),
+            structured_role,
+            ForkTurns::All,
+            route,
+            None,
+            None,
+            false,
+            None,
+            false,
+        );
+        let structured_summary =
+            build_fork_restrictions_summary(&structured_cfg).expect("structured summary");
+        assert!(
+            structured_summary.contains("required JSON output schema: ")
+                && structured_summary.contains("(return only the JSON value)"),
+            "{structured_summary}"
+        );
     }
 }

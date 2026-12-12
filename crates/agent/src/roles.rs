@@ -613,17 +613,10 @@ mod tests {
             )
         );
         assert_eq!(reviewer.default_reasoning_effort, Some(ThinkingLevel::High));
-        assert_eq!(reviewer.fork_turns, None);
+        assert_eq!(reviewer.fork_turns, Some(ForkTurns::None));
         assert!(reviewer.can_delegate);
         assert!(!reviewer.can_background_bash);
-        let schema = reviewer.output.as_ref().expect("reviewer output schema");
-        let schema = serde_json::to_value(schema).unwrap();
-        assert_eq!(
-            schema["properties"]["overall_correctness"]["enum"],
-            json!(["correct", "incorrect"])
-        );
-        assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["properties"]["findings"]["type"], "array");
+        assert!(reviewer.output.is_none());
         let reviewer_scope = reviewer.tool_scope();
         assert!(reviewer_scope.allows("read_file"));
         assert!(reviewer_scope.allows("bash"));
@@ -789,27 +782,106 @@ mod tests {
         );
     }
 
+    fn sample_review_output_schema() -> RoleOutputSchema {
+        RoleOutputSchema::from_json(json!({
+            "type": "object",
+            "required": ["overall_correctness", "explanation", "confidence"],
+            "additionalProperties": false,
+            "properties": {
+                "overall_correctness": {
+                    "type": "string",
+                    "enum": ["correct", "incorrect"],
+                    "description": "Whether the change is correct (no bugs/blockers)"
+                },
+                "explanation": {
+                    "type": "string",
+                    "description": "Plain-text verdict summary, 1-3 sentences"
+                },
+                "confidence": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "description": "Verdict confidence (0.0-1.0)"
+                },
+                "findings": {
+                    "type": "array",
+                    "description": "Issues found, if any; omit when there are none",
+                    "items": {
+                        "type": "object",
+                        "required": [
+                            "title",
+                            "body",
+                            "priority",
+                            "confidence",
+                            "file_path",
+                            "line_start",
+                            "line_end"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                            "title": {
+                                "type": "string",
+                                "maxLength": 80,
+                                "description": "Imperative finding title"
+                            },
+                            "body": {
+                                "type": "string",
+                                "description": "One paragraph: bug, trigger condition, impact"
+                            },
+                            "priority": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 3,
+                                "description": "P0 blocks release, P1 fix next cycle, P2 fix eventually, P3 nice to have"
+                            },
+                            "confidence": {
+                                "type": "number",
+                                "minimum": 0,
+                                "maximum": 1,
+                                "description": "Confidence it is a real bug (0.0-1.0)"
+                            },
+                            "file_path": {
+                                "type": "string",
+                                "description": "Path to the affected file"
+                            },
+                            "line_start": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "First line (1-indexed)"
+                            },
+                            "line_end": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Last line (1-indexed, at most 10 lines)"
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap()
+    }
+
     #[test]
-    fn reviewer_output_checks_declared_schema() {
-        let catalog = RoleCatalog::builtin();
-        let schema = catalog.get("reviewer").unwrap().output.as_ref().unwrap();
+    fn role_output_checks_declared_schema() {
+        let schema = sample_review_output_schema();
         assert!(validate_role_output_json(
-            schema,
+            &schema,
             r#"{"overall_correctness":"correct","explanation":"Clean.","confidence":0.95}"#
         )
         .is_ok());
         assert!(validate_role_output_json(
-            schema,
+            &schema,
             r#"{"overall_correctness":"maybe","explanation":"x","confidence":0.5}"#
         )
         .is_err());
         assert!(validate_role_output_json(
-            schema,
+            &schema,
             r#"{"overall_correctness":"correct","explanation":"x"}"#
         )
         .is_err());
         assert!(validate_role_output_json(
-            schema,
+            &schema,
             r#"{"overall_correctness":"correct","explanation":"x","confidence":0.5,"extra":1}"#
         )
         .is_err());
@@ -822,16 +894,16 @@ mod tests {
                 "line_start": 1, "line_end": 30,
             }]
         });
-        assert!(validate_role_output_json(schema, &review.to_string()).is_ok());
+        assert!(validate_role_output_json(&schema, &review.to_string()).is_ok());
         review["findings"][0]["priority"] = json!(4);
-        let err = validate_role_output_json(schema, &review.to_string()).unwrap_err();
+        let err = validate_role_output_json(&schema, &review.to_string()).unwrap_err();
         assert!(err.contains("/findings/0/priority"), "{err}");
 
         let huge_enum = format!(
             r#"{{"overall_correctness":"{}","explanation":"x","confidence":0.5}}"#,
             "E".repeat(9_000)
         );
-        let err = validate_role_output_json(schema, &huge_enum).unwrap_err();
+        let err = validate_role_output_json(&schema, &huge_enum).unwrap_err();
         assert!(
             err.len() <= 512,
             "diagnostic must stay bounded: {}",
@@ -840,11 +912,10 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_output_rejects_values_rounded_into_the_confidence_range() {
-        let catalog = RoleCatalog::builtin();
-        let schema = catalog.get("reviewer").unwrap().output.as_ref().unwrap();
+    fn role_output_rejects_values_rounded_into_the_confidence_range() {
+        let schema = sample_review_output_schema();
         let err = validate_role_output_json(
-            schema,
+            &schema,
             r#"{"overall_correctness":"correct","explanation":"OK","confidence":1.0000000000000001}"#,
         )
         .unwrap_err();
@@ -855,11 +926,10 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_output_treats_objects_as_objects_with_precise_numbers_enabled() {
-        let catalog = RoleCatalog::builtin();
-        let schema = catalog.get("reviewer").unwrap().output.as_ref().unwrap();
+    fn role_output_treats_objects_as_objects_with_precise_numbers_enabled() {
+        let schema = sample_review_output_schema();
         let err = validate_role_output_json(
-            schema,
+            &schema,
             r#"{"overall_correctness":"correct","explanation":"OK","confidence":{"$serde_json::private::Number":"0.5"}}"#,
         )
         .unwrap_err();

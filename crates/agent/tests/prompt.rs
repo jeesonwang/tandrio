@@ -386,7 +386,26 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
             default_ms: 20_000,
             max_ms: 120_000,
         },
-        available_roles: vec![explorer.clone(), reviewer.clone()],
+        available_roles: vec![
+            explorer.clone(),
+            reviewer.clone(),
+            agent::AgentRole {
+                name: "structured_auditor".to_string(),
+                description: "Audit with JSON output".to_string(),
+                output: Some(
+                    agent::RoleOutputSchema::from_json(serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "verdict": { "type": "string" }
+                        },
+                        "required": ["verdict"],
+                        "additionalProperties": false
+                    }))
+                    .unwrap(),
+                ),
+                ..Default::default()
+            },
+        ],
         available_models: vec![agent::ModelOptionInfo {
             token: "deep-model".to_string(),
             reasoning_efforts: vec![protocol::ThinkingLevel::High],
@@ -414,6 +433,18 @@ fn prompt_reflects_exact_registered_tools_roles_and_models() {
     assert!(root_prompt.contains("reviewer"));
     assert!(root_prompt.contains("fork_turns: `none`"));
     assert!(root_prompt.contains("output: structured JSON"));
+    let reviewer_line = root_prompt
+        .lines()
+        .find(|line| line.contains("- `reviewer`:"))
+        .expect("reviewer role line in root prompt");
+    assert!(
+        reviewer_line.contains("fork_turns: `none`"),
+        "{reviewer_line}"
+    );
+    assert!(
+        !reviewer_line.contains("output: structured JSON"),
+        "{reviewer_line}"
+    );
 }
 
 #[test]
@@ -1142,11 +1173,45 @@ fn prompt_md_uses_standard_markdown_fences() {
 fn structured_output_prompt_and_fork_boundary_restrictions_render() {
     let catalog = agent::RoleCatalog::builtin();
     let reviewer = catalog.get("reviewer").unwrap();
-    let caps = agent::AgentCapabilities {
+    let reviewer_caps = agent::AgentCapabilities {
         self_path: "/root/review".to_string(),
         role_name: reviewer.name.clone(),
         role_instructions: reviewer.instructions.clone(),
         role_output: reviewer.output.clone(),
+        registered_tools: std::collections::BTreeSet::from(["read_file".to_string()]),
+        max_resident_subagents: 0,
+        ..Default::default()
+    };
+    let reviewer_prompt = agent::render_system_prompt_with_capabilities_and_agents_and_git(
+        &PromptProfile::default(),
+        Some(&reviewer_caps),
+        "",
+        false,
+    );
+    assert!(
+        !reviewer_prompt.contains("## Structured Output Format"),
+        "{reviewer_prompt}"
+    );
+
+    let custom_schema = agent::RoleOutputSchema::from_json(serde_json::json!({
+        "type": "object",
+        "required": ["overall_correctness", "explanation", "confidence"],
+        "additionalProperties": false,
+        "properties": {
+            "overall_correctness": {
+                "type": "string",
+                "enum": ["correct", "incorrect"]
+            },
+            "explanation": { "type": "string" },
+            "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+    }))
+    .unwrap();
+    let caps = agent::AgentCapabilities {
+        self_path: "/root/review".to_string(),
+        role_name: "structured_auditor".to_string(),
+        role_instructions: "Audit changes.".to_string(),
+        role_output: Some(custom_schema),
         registered_tools: std::collections::BTreeSet::from(["read_file".to_string()]),
         max_resident_subagents: 0,
         ..Default::default()
@@ -1204,12 +1269,83 @@ fn prompt_v1_render_matrix() {
 
     let fixed_date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
     let catalog = agent::RoleCatalog::builtin();
-    let reviewer_schema = catalog
-        .get("reviewer")
-        .unwrap()
-        .output
-        .clone()
-        .expect("reviewer output schema");
+    let reviewer_schema = agent::RoleOutputSchema::from_json(serde_json::json!({
+        "type": "object",
+        "required": ["overall_correctness", "explanation", "confidence"],
+        "additionalProperties": false,
+        "properties": {
+            "overall_correctness": {
+                "type": "string",
+                "enum": ["correct", "incorrect"],
+                "description": "Whether the change is correct (no bugs/blockers)"
+            },
+            "explanation": {
+                "type": "string",
+                "description": "Plain-text verdict summary, 1-3 sentences"
+            },
+            "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Verdict confidence (0.0-1.0)"
+            },
+            "findings": {
+                "type": "array",
+                "description": "Issues found, if any; omit when there are none",
+                "items": {
+                    "type": "object",
+                    "required": [
+                        "title",
+                        "body",
+                        "priority",
+                        "confidence",
+                        "file_path",
+                        "line_start",
+                        "line_end"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "maxLength": 80,
+                            "description": "Imperative finding title"
+                        },
+                        "body": {
+                            "type": "string",
+                            "description": "One paragraph: bug, trigger condition, impact"
+                        },
+                        "priority": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 3,
+                            "description": "P0 blocks release, P1 fix next cycle, P2 fix eventually, P3 nice to have"
+                        },
+                        "confidence": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1,
+                            "description": "Confidence it is a real bug (0.0-1.0)"
+                        },
+                        "file_path": {
+                            "type": "string",
+                            "description": "Path to the affected file"
+                        },
+                        "line_start": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "First line (1-indexed)"
+                        },
+                        "line_end": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Last line (1-indexed, at most 10 lines)"
+                        }
+                    }
+                }
+            }
+        }
+    }))
+    .expect("custom output schema");
     let primary_roles: Vec<agent::AgentRole> = catalog.roles().into_iter().cloned().collect();
     let models = vec![agent::ModelOptionInfo {
         token: "v1-model".to_string(),

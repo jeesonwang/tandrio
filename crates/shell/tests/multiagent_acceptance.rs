@@ -76,6 +76,34 @@ fn read_jsonl_items(path: &Path) -> Vec<ConversationItem> {
         .collect()
 }
 
+fn role_catalog_with_structured_checker() -> RoleCatalog {
+    let mut roles = RoleCatalog::builtin();
+    let schema = agent::RoleOutputSchema::from_json(json!({
+        "type": "object",
+        "required": ["overall_correctness", "explanation", "confidence"],
+        "additionalProperties": false,
+        "properties": {
+            "overall_correctness": {
+                "type": "string",
+                "enum": ["correct", "incorrect"]
+            },
+            "explanation": { "type": "string" },
+            "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+    }))
+    .unwrap();
+    roles
+        .register(AgentRole {
+            name: "structured_checker".to_string(),
+            description: "Structured check".to_string(),
+            fork_turns: Some(ForkTurns::None),
+            output: Some(schema),
+            ..Default::default()
+        })
+        .unwrap();
+    roles
+}
+
 fn assert_store_deleted_except_lock_anchors(dir: &Path) {
     if !dir.exists() {
         return;
@@ -7659,17 +7687,17 @@ async fn structured_result_preserves_json_within_the_agent_message_limit() {
     let fixture = HostFixture::new(
         vec![
             calls_response(vec![tool_call("start-review", "spawn_agent", json!({
-                "task_name":"review", "agent_type":"reviewer", "message":"Review tests and return your findings."
+                "task_name":"review", "agent_type":"structured_checker", "message":"Review tests and return your findings."
             }))]),
             completed("Review started."),
             calls_response(vec![tool_call("start-large-review", "spawn_agent", json!({
-                "task_name":"large_review", "agent_type":"reviewer", "message":"Review the rest of the tests."
+                "task_name":"large_review", "agent_type":"structured_checker", "message":"Review the rest of the tests."
             }))]),
             completed("Review read."),
         ],
-        vec![("reviewer", vec![vec![completed(&output)], vec![completed(&oversized)]])],
+        vec![("structured_checker", vec![vec![completed(&output)], vec![completed(&oversized)]])],
         Arc::new(AtomicPermission::allow_all()),
-        |wiring, _| wiring,
+        |wiring, _| wiring.with_role_catalog(role_catalog_with_structured_checker()),
     ).await;
     let _ = prompt_outcome(&fixture.root_handle, "start", "Delegate a review.").await;
     let is_review_result = |item: &ConversationItem| {
@@ -7746,13 +7774,10 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
     let invalid_json = "NOT VALID JSON {unclosed";
     let invalid_review =
         r#"{"overall_correctness":"correct","explanation":"clean","confidence":0.95,"extra":true}"#;
-    let mut roles = RoleCatalog::builtin();
-    let mut reviewer = roles.get("reviewer").unwrap().clone();
-    reviewer.fork_turns = Some(ForkTurns::None);
-    roles.upsert_md_override(reviewer, "test reviewer").unwrap();
+    let roles = role_catalog_with_structured_checker();
     let f = HostFixture::new(
         vec![
-            // The reviewer's clean-fork default allows an explicit model.
+            // The reviewer's clean-fork default allows an explicit model and returns free text.
             calls_response(vec![tool_call(
                 "sp-rev-ok",
                 "spawn_agent",
@@ -7805,14 +7830,28 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
                     }),
                 ),
             ]),
-            // 3. Spawn `reviewer` returning invalid JSON -> Errored without retry, <= 8 KiB explanation + raw text.
+            // 3. Spawn `structured_checker` for valid JSON -> Completed, and invalid JSON/schema -> Errored without retry.
+            calls_response(vec![tool_call(
+                "sp-chk-ok",
+                "spawn_agent",
+                json!({
+                    "task_name": "chk_ok",
+                    "message": "structured ok",
+                    "agent_type": "structured_checker"
+                }),
+            )]),
+            calls_response(vec![tool_call(
+                "wt-1b",
+                "wait_agent",
+                json!({"timeout_ms": 5000}),
+            )]),
             calls_response(vec![tool_call(
                 "sp-rev-bad-json",
                 "spawn_agent",
                 json!({
                     "task_name": "rev_bad_json",
                     "message": "review bad json",
-                    "agent_type": "reviewer"
+                    "agent_type": "structured_checker"
                 }),
             )]),
             calls_response(vec![tool_call(
@@ -7826,7 +7865,7 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
                 json!({
                     "task_name": "rev_bad_schema",
                     "message": "review with an extra field",
-                    "agent_type": "reviewer"
+                    "agent_type": "structured_checker"
                 }),
             )]),
             calls_response(vec![tool_call(
@@ -7836,16 +7875,19 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
             )]),
             completed("all-checked"),
         ],
-        vec![(
-            "reviewer",
-            vec![
-                vec![completed(
-                    r#"{"overall_correctness":"correct","explanation":"clean","confidence":0.95}"#,
-                )],
-                vec![completed(invalid_json)],
-                vec![completed(invalid_review)],
-            ],
-        )],
+        vec![
+            ("reviewer", vec![vec![completed("Correct. No issues found.")]]),
+            (
+                "structured_checker",
+                vec![
+                    vec![completed(
+                        r#"{"overall_correctness":"correct","explanation":"clean","confidence":0.95}"#,
+                    )],
+                    vec![completed(invalid_json)],
+                    vec![completed(invalid_review)],
+                ],
+            ),
+        ],
         Arc::new(AtomicPermission::allow_all()),
         move |w, _| {
             let startup = plain_route("startup", "startup-model", 64_000, true);
@@ -7862,8 +7904,10 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
 
     let ctrl = f.control();
     let rev_ok = wait_for_status(ctrl.as_ref(), "/root/rev_ok", AgentStatus::Completed).await;
+    assert_eq!(rev_ok.message.as_deref(), Some("Correct. No issues found."));
+    let chk_ok = wait_for_status(ctrl.as_ref(), "/root/chk_ok", AgentStatus::Completed).await;
     assert_eq!(
-        rev_ok.message.as_deref(),
+        chk_ok.message.as_deref(),
         Some(r#"{"overall_correctness":"correct","explanation":"clean","confidence":0.95}"#)
     );
     let rev_bad = wait_for_status(ctrl.as_ref(), "/root/rev_bad_json", AgentStatus::Errored).await;
@@ -7875,7 +7919,7 @@ async fn v2_delta_fork_precedence_model_rejection_and_structured_role_output() {
     // No retry prompt was issued for invalid structured output.
     {
         let probes = f.child_probes.lock().unwrap();
-        for probe in &probes["reviewer"][1..] {
+        for probe in &probes["structured_checker"][1..] {
             assert_eq!(probe.captured_requests().len(), 1);
         }
     }
@@ -8154,6 +8198,7 @@ async fn p1_deferred_tool_call_spawn_binds_fork_surface_and_survives_cold_reload
     .with_route_catalog(vec![route], ThinkingLevel::Medium)
     .with_subagent_origins(builtin_origins(&["startup"]))
     .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_role_catalog(role_catalog_with_structured_checker())
     .with_max_resident_subagents(1)
     .with_sampler_override(root_sampler)
     .with_policy(marker_policy(cwd.clone()))
@@ -8323,6 +8368,7 @@ async fn p2_fork_all_effort_override_no_role_instructions_and_bounded_structured
     .with_route_catalog(vec![route], ThinkingLevel::Medium)
     .with_subagent_origins(builtin_origins(&["startup"]))
     .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_role_catalog(role_catalog_with_structured_checker())
     .with_max_resident_subagents(1)
     .with_sampler_override(root_sampler)
     .with_policy(marker_policy(cwd.clone()))
@@ -8436,7 +8482,7 @@ async fn p2_fork_all_effort_override_no_role_instructions_and_bounded_structured
     ctrl.spawn_agent(
         "rev",
         "review with oversized enum".into(),
-        Some("reviewer"),
+        Some("structured_checker"),
         Some(ForkTurns::None),
         None,
         None,
@@ -8888,7 +8934,7 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_jso
                     "fork_turns": "all"
                 }),
             )]),
-            // Spawn reviewer with fork_turns="all" to check the schema in <fork_context>.
+            // Spawn built-in reviewer with fork_turns="all" to verify it does NOT embed JSON schema.
             calls_response(vec![tool_call(
                 "sp-rev-all",
                 "spawn_agent",
@@ -8896,6 +8942,17 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_jso
                     "task_name": "rev_all",
                     "message": "review cleanly",
                     "agent_type": "reviewer",
+                    "fork_turns": "all"
+                }),
+            )]),
+            // Spawn custom structured_checker with fork_turns="all" to check the schema in <fork_context>.
+            calls_response(vec![tool_call(
+                "sp-structured-all",
+                "spawn_agent",
+                json!({
+                    "task_name": "structured_all",
+                    "message": "check structured output",
+                    "agent_type": "structured_checker",
                     "fork_turns": "all"
                 }),
             )]),
@@ -8933,6 +8990,7 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_jso
     .with_aux_llm_client(Arc::new(ComplexDifficultyAuxClient))
     .with_subagent_origins(builtin_origins(&["startup"]))
     .with_storage(chat::SessionStorageLayout { root: sessions_dir })
+    .with_role_catalog(role_catalog_with_structured_checker())
     .with_max_resident_subagents(4)
     .with_sampler_override(root_sampler)
     .with_policy(marker_policy(cwd.clone()))
@@ -8945,7 +9003,8 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_jso
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| vec![completed("ex-fallback")]),
-            "reviewer" => vec![completed(
+            "reviewer" => vec![completed("Correct. Looks good.")],
+            "structured_checker" => vec![completed(
                 r#"{"overall_correctness":"correct","explanation":"ok","confidence":0.9}"#,
             )],
             _ => vec![completed("none-ok")],
@@ -8983,6 +9042,12 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_jso
     wait_for_status(ctrl.as_ref(), "/root/none_worker", AgentStatus::Completed).await;
     wait_for_status(ctrl.as_ref(), "/root/ex_bridge", AgentStatus::Completed).await;
     let rev_snap = wait_for_status(ctrl.as_ref(), "/root/rev_all", AgentStatus::Completed).await;
+    let structured_snap = wait_for_status(
+        ctrl.as_ref(),
+        "/root/structured_all",
+        AgentStatus::Completed,
+    )
+    .await;
 
     // [P2 #2]: `none` child inherited `High` promoted by `effort_auto` on parent's sampling request!
     let none_probe = child_probes.lock().unwrap()["default"][0].clone();
@@ -9019,9 +9084,9 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_jso
         bridge_res.content
     );
 
-    // Reviewer under `all` gets its declared JSON Schema in <fork_context>.
+    // Built-in reviewer under `all` must NOT receive a required JSON output schema in <fork_context>.
     let rev_history = read_jsonl_items(Path::new(rev_snap.session_path.as_deref().unwrap()));
-    let fork_ctx = rev_history
+    let rev_fork_ctx = rev_history
         .iter()
         .find_map(|item| match item {
             ConversationItem::SystemReminder(r) if is_fork_boundary_reminder(item) => {
@@ -9031,7 +9096,25 @@ async fn p2_none_inherits_effort_auto_explorer_tool_call_denied_and_reviewer_jso
         })
         .expect("missing <fork_context> for reviewer");
     assert!(
-        fork_ctx.contains("\"additionalProperties\":false")
+        !rev_fork_ctx.contains("required JSON output schema"),
+        "built-in reviewer must not inject JSON output schema in <fork_context>: {rev_fork_ctx}"
+    );
+
+    // Custom role declaring `output` under `all` gets its declared JSON Schema in <fork_context>.
+    let structured_history =
+        read_jsonl_items(Path::new(structured_snap.session_path.as_deref().unwrap()));
+    let fork_ctx = structured_history
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::SystemReminder(r) if is_fork_boundary_reminder(item) => {
+                Some(r.content.as_str())
+            }
+            _ => None,
+        })
+        .expect("missing <fork_context> for structured_checker");
+    assert!(
+        fork_ctx.contains("required JSON output schema:")
+            && fork_ctx.contains("\"additionalProperties\":false")
             && fork_ctx
                 .contains("\"required\":[\"overall_correctness\",\"explanation\",\"confidence\"]")
             && fork_ctx.contains("\"enum\":[\"correct\",\"incorrect\"]"),

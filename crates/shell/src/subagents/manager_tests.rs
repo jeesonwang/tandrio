@@ -15438,7 +15438,7 @@ async fn structured_output_terminal_state_resolved_before_terminal_route_settles
         WaitBounds::default(),
         vec![],
         vec![(
-            "reviewer",
+            "structured_auditor",
             vec![
                 vec![completed_text_response(&invalid_output)],
                 vec![completed_text_response(&oversized_output)],
@@ -15447,6 +15447,29 @@ async fn structured_output_terminal_state_resolved_before_terminal_route_settles
         )],
     )
     .await;
+    {
+        let schema = agent::RoleOutputSchema::from_json(serde_json::json!({
+            "type": "object",
+            "required": ["overall_correctness", "explanation", "confidence"],
+            "additionalProperties": false,
+            "properties": {
+                "overall_correctness": { "type": "string", "enum": ["correct", "incorrect"] },
+                "explanation": { "type": "string" },
+                "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+        }))
+        .unwrap();
+        let mut catalog = h.manager.shared.role_catalog.write().unwrap();
+        catalog
+            .register(agent::AgentRole {
+                name: "structured_auditor".to_string(),
+                description: "Structured audit".to_string(),
+                fork_turns: Some(ForkTurns::None),
+                output: Some(schema),
+                ..Default::default()
+            })
+            .unwrap();
+    }
     h.begin_root_checkpoint(1);
     let cancel = CancellationToken::new();
 
@@ -15476,7 +15499,7 @@ async fn structured_output_terminal_state_resolved_before_terminal_route_settles
                 &h.root_id,
                 task_name,
                 format!("review {idx}"),
-                Some("reviewer"),
+                Some("structured_auditor"),
                 Some(ForkTurns::None),
                 None,
                 None,

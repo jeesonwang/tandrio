@@ -61,7 +61,7 @@ In a full-history fork, use the most recent runtime-provided `<fork_context>` re
 - Available roles:
   - `default`: General-purpose subagent; takes any task
   - `explorer`: Read-only research: find code and answer codebase questions (default reasoning: `low`)
-  - `reviewer`: Code review; read-only; report in a fixed format when done (default reasoning: `high`, output: structured JSON)
+  - `reviewer`: Code review; read-only; report verdict and prioritized findings (default reasoning: `high`, fork_turns: `none`)
 - Available models:
   - `v1-model` (reasoning efforts: low, high)
 

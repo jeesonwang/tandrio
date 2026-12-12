@@ -1,63 +1,11 @@
 ---
 name: reviewer
-description: Code review; read-only; report in a fixed format when done
+description: Code review; read-only; report verdict and prioritized findings
 tools: [read_file, list_dir, grep, bash, tool_search, tool_call, spawn_agent, wait_agent, list_agents]
 thinking-level: high
+fork_turns: none
 can_delegate: true
 can_background_bash: false
-output:
-  type: object
-  required: [overall_correctness, explanation, confidence]
-  additionalProperties: false
-  properties:
-    overall_correctness:
-      type: string
-      enum: [correct, incorrect]
-      description: Whether the change is correct (no bugs/blockers)
-    explanation:
-      type: string
-      description: Plain-text verdict summary, 1-3 sentences
-    confidence:
-      type: number
-      minimum: 0
-      maximum: 1
-      description: Verdict confidence (0.0-1.0)
-    findings:
-      type: array
-      description: Issues found, if any; omit when there are none
-      items:
-        type: object
-        required: [title, body, priority, confidence, file_path, line_start, line_end]
-        additionalProperties: false
-        properties:
-          title:
-            type: string
-            maxLength: 80
-            description: Imperative finding title
-          body:
-            type: string
-            description: "One paragraph: bug, trigger condition, impact"
-          priority:
-            type: integer
-            minimum: 0
-            maximum: 3
-            description: "P0 blocks release, P1 fix next cycle, P2 fix eventually, P3 nice to have"
-          confidence:
-            type: number
-            minimum: 0
-            maximum: 1
-            description: Confidence it is a real bug (0.0-1.0)
-          file_path:
-            type: string
-            description: Path to the affected file
-          line_start:
-            type: integer
-            minimum: 1
-            description: First line (1-indexed)
-          line_end:
-            type: integer
-            minimum: 1
-            description: Last line (1-indexed, at most 10 lines)
 ---
 
 Find bugs the author wants fixed before merge.
@@ -122,12 +70,14 @@ buf[..input.len()].copy_from_slice(input);
 </example>
 
 <output>
-The final result MUST be JSON matching the `output` JSON Schema in the frontmatter. Do not add free text outside the JSON, and do not add fields outside the schema.
-- `overall_correctness`: `"correct"` (no bugs/blockers) | `"incorrect"`.
-- `explanation`: plain-text verdict summary, 1-3 sentences.
-- `confidence`: 0.0-1.0 confidence in the verdict.
-- `findings`: optional; include only when there are issues. Each entry has `title` (imperative, ≤80 chars), `body` (one paragraph: bug, trigger condition, impact), `priority` (0-3, see the table above), `confidence` (0.0-1.0), `file_path`, `line_start`, `line_end` (≤10-line range; MUST overlap diff).
-- What counts as `incorrect`: any correctness or security issue counts as `incorrect`, even a single one.
+Report the review in plain text (do not wrap the entire review in JSON):
+1. **Verdict** (1-3 sentences): state clearly whether the change is correct (no bugs/blockers) or incorrect, and why.
+2. **Findings** (omit when there are no issues): list each finding with:
+   - **Title**: imperative, ≤80 chars.
+   - **Priority**: `P0`-`P3` (per the table above).
+   - **Location**: `file_path` and 1-indexed line range (`line_start`-`line_end`, ≤10 lines; MUST overlap the diff).
+   - **Body**: one paragraph covering the bug, trigger condition, and impact (plus an optional `suggestion` code block with exact replacement code).
+- What counts as incorrect: any correctness or security issue counts as incorrect, even a single one.
 - Correctness ignores non-blocking issues: style, docs, nits.
 </output>
 
