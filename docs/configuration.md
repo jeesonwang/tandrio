@@ -144,9 +144,9 @@ Provider opaque state (Messages thinking signatures, Responses raw output items)
 
 `/rewind` opens a picker of rewindable user prompts (including turns captured into a sidecar before compaction) and defaults to the latest. Confirmation is a card (`y` / `n` / Esc); it does not write into the transcript. Success toasts `rewound` and truncates only conversation history; workspace files are unchanged. Incomplete rewind transactions are recovered from a journal.
 
-## Auxiliary `[small_model]`, `--auto` / `/auto`, and `/effort auto`
+## Auxiliary `[small_model]`, `--auto` / `/permissions auto`, and `/effort auto`
 
-`[small_model]` points auxiliary tasks (session auto-title generation, `/effort auto` prompt difficulty estimation, and Stage 1 of `--auto` / `/auto` approval classification) at a configured provider/model pair:
+`[small_model]` points auxiliary tasks (session auto-title generation, `/effort auto` prompt difficulty estimation, and Stage 1 of `--auto` / `/permissions auto` approval classification) at a configured provider/model pair:
 
 ```toml
 [[providers]]
@@ -164,7 +164,7 @@ model = "qwen3:8b"
 
 When using the implicit top-level provider (no `[[providers]]` array), set `provider = "default"` and list the model under `[[models]]`. Invalid `[small_model]` shapes or unknown provider/model ids emit a warning in `ProviderCatalog.warnings` and fall back to the main session model without aborting startup. Under ACP, any distinct `small_model` provider authorizes only its auxiliary scope on demand via `ConnectionAuth::register_aux_scope` and `ConnectionAuth::aux_sampling_access`, honoring connection disables, endpoint overrides, and revocation without granting main-turn or subagent login bypass.
 
-- **`--auto` and `/auto`:** Auto-approval runs three layers:
+- **`--auto` and `/permissions auto`:** Auto-approval runs three layers:
   - **Layer 1:** Built-in workspace-scoped `write_file`/`edit_file` fast-path (excluding protected paths, external writable roots / out-of-workspace targets, and unverifiable targets, which escalate to Layer 3).
   - **Layer 2:** `AUTO_SAFE_TOOLS` built-in read-only/metadata allowlist (`read_file`, `list_dir`, `grep`, `get_task_output`, `kill_task`, `load_skill`, `todo_write`, `ask_user`, `tool_search`, `list_agents`, `wait_agent`, `interrupt_agent`), excluding `bash`, file edits, MCP tools, `spawn_agent`, and `send_agent_message`.
   - **Layer 3:** The classifier uses a redacted transcript and tool context, including user-authored prompt text. It excludes assistant prose, tool outputs, embedded attachments, skill bodies, and detected credentials. The first request uses `[small_model]` with a 10s timeout when distinct from the active main model, or the active main model with a 30s timeout when unconfigured or identical. When the first result is `block`, a 30s review runs on the same endpoint. When a distinct small-model request fails with evidence of insufficient context, a 30s review can run on the active main model. All requests require a structured tool response. An unresolved block or unavailable classifier prompts the user with the `Auto check:` reason. Headless `-p --auto` denies the call when manual approval is unavailable.
