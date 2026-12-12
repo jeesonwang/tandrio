@@ -646,6 +646,10 @@ impl SessionRuntime {
                 open_session_picker(self, view);
             }
             ParsedInput::Slash(SlashCommand::Fork { worktree, title }) => {
+                if self.active_ask.is_some() || !self.queued_asks.is_empty() {
+                    session_operation_error(view, "cannot fork while a permission prompt is pending");
+                    return None;
+                }
                 if self.reload_rx.is_some() {
                     session_operation_error(view, "cannot fork while reload is running");
                     return None;
@@ -674,10 +678,13 @@ impl SessionRuntime {
                     return None;
                 }
                 let cwd = self.handle.cwd();
-                let in_git =
-                    tokio::task::spawn_blocking(move || crate::worktree::is_git_repo(&cwd))
-                        .await
-                        .unwrap_or(false);
+                let (in_git, dirty) = tokio::task::spawn_blocking(move || {
+                    let in_git = crate::worktree::is_git_repo(&cwd);
+                    let dirty = in_git && crate::worktree::is_git_dirty(&cwd);
+                    (in_git, dirty)
+                })
+                .await
+                .unwrap_or((false, false));
                 match worktree {
                     Some(true) if !in_git => {
                         session_operation_error(
@@ -690,6 +697,7 @@ impl SessionRuntime {
                         start_fork_replace(
                             &self.handle,
                             wt,
+                            wt && dirty,
                             title,
                             &self.factory,
                             &mut self.replace_phase,
@@ -701,6 +709,7 @@ impl SessionRuntime {
                         start_fork_replace(
                             &self.handle,
                             false,
+                            false,
                             title,
                             &self.factory,
                             &mut self.replace_phase,
@@ -710,11 +719,13 @@ impl SessionRuntime {
                     None => {
                         if view.overlay(OverlayCommand::Open(OverlayOpen::Fork {
                             title: title.clone(),
+                            dirty,
                         })) == OverlayAck::Unhosted
                         {
                             self.cancel_resume_scan();
                             start_fork_replace(
                                 &self.handle,
+                                false,
                                 false,
                                 title,
                                 &self.factory,

@@ -35,8 +35,10 @@ pub(crate) enum PostReplaceAction {
     None,
     Forked {
         source_id: String,
+        source_cwd: PathBuf,
         title: Option<String>,
         into_worktree: bool,
+        source_dirty: bool,
     },
 }
 
@@ -538,8 +540,13 @@ pub(crate) fn host_session_factory(
         let raw_writable_roots = raw_writable_roots.clone();
         Box::pin(async move {
             let resume = resume_path.is_some();
-            let config = memory.configuration_for_call(resume);
+            let mut config = memory.configuration_for_call(resume);
             let percent = live.load(Ordering::SeqCst);
+            config.chosen.endpoint.command_cwd = Some(target_cwd.clone());
+            config.startup.endpoint.command_cwd = Some(target_cwd.clone());
+            for route in &mut config.routes {
+                route.endpoint.command_cwd = Some(target_cwd.clone());
+            }
             let sampler = sampler_config_from_route(&config.chosen, percent)?;
             let mut wiring = wiring;
             retarget_wiring_policy(&mut wiring, &default_cwd, &target_cwd, &raw_writable_roots)?;
@@ -691,8 +698,50 @@ pub(crate) fn storage_layout_for_session_path(
 
 pub(crate) fn format_retained_worktree_error(err: &str, path: &Path) -> String {
     let display = path.display().to_string();
-    let quoted = format!("'{}'", display.replace('\'', "'\\''"));
+    let quoted = crate::worktree::shell_quote_path(path);
     format!("{err} (worktree retained at {display}; remove with `git worktree remove {quoted}`)")
+}
+
+pub(crate) fn derive_auto_fork_title(items: &[ConversationItem]) -> Option<(String, bool)> {
+    const FORK_SUFFIX: &str = " (fork)";
+    let mut last_meta: Option<(Option<String>, bool)> = None;
+    for item in items {
+        if let ConversationItem::SessionMeta(meta) = item {
+            if !meta.is_creation_source_only() {
+                let clean = meta
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(|title| {
+                        title
+                            .chars()
+                            .take(chat::SESSION_PREVIEW_TITLE_CHARS)
+                            .collect::<String>()
+                    });
+                last_meta = Some((clean, meta.manual));
+            }
+        }
+    }
+    let (base, manual) = match last_meta {
+        Some((Some(title), manual)) => (title, manual),
+        _ => (
+            super::overlay_build::first_user_title_from_items(items)?,
+            false,
+        ),
+    };
+    if base.ends_with(FORK_SUFFIX) {
+        return None;
+    }
+    let max_base_chars = chat::SESSION_PREVIEW_TITLE_CHARS.saturating_sub(FORK_SUFFIX.chars().count());
+    let truncated: String = base.chars().take(max_base_chars).collect();
+    let trimmed = truncated.trim_end();
+    let title = if trimmed.is_empty() {
+        "fork".to_string()
+    } else {
+        format!("{trimmed}{FORK_SUFFIX}")
+    };
+    Some((title, manual))
 }
 
 struct WorktreeRollbackGuard(Option<crate::worktree::CreatedWorktree>);
@@ -888,6 +937,7 @@ async fn execute_fork_replace(
 pub(crate) fn start_fork_replace(
     handle: &SessionHandle,
     worktree: bool,
+    source_dirty: bool,
     title: Option<String>,
     factory: &SessionFactory,
     replace_phase: &mut Option<SessionReplacePhase>,
@@ -910,8 +960,10 @@ pub(crate) fn start_fork_replace(
         abandon_path: None,
         post_replace: PostReplaceAction::Forked {
             source_id: handle.session_id(),
+            source_cwd: handle.cwd(),
             title,
             into_worktree: worktree,
+            source_dirty,
         },
     };
     let future = Box::pin(execute_fork_replace(
@@ -1380,7 +1432,13 @@ fn drop_closed_queued(rt: &mut SessionRuntime) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU8;
+    use std::sync::Arc;
+
+    use protocol::ConversationItem;
+
     use super::format_tree_cleanup_warnings;
+    use crate::permission_ui::InteractivePermission;
 
     #[test]
     fn format_tree_cleanup_warnings_keeps_timeout_alongside_unconfirmed_paths() {
@@ -1660,5 +1718,110 @@ mod tests {
             !wt_root.exists(),
             "confirmed unpublished fork must still roll back detached worktree after UI drop"
         );
+    }
+
+    #[test]
+    fn derive_auto_fork_title_appends_fork_without_duplicating_and_respects_limit() {
+        assert_eq!(super::derive_auto_fork_title(&[]), None);
+
+        let user_only = vec![ConversationItem::user("fix login race")];
+        assert_eq!(
+            super::derive_auto_fork_title(&user_only),
+            Some(("fix login race (fork)".into(), false))
+        );
+
+        let manual = vec![
+            ConversationItem::user("fix login race"),
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("Original Title".into()),
+                manual: true,
+                creation_source: None,
+            }),
+        ];
+        assert_eq!(
+            super::derive_auto_fork_title(&manual),
+            Some(("Original Title (fork)".into(), true))
+        );
+
+        let already_forked = vec![
+            ConversationItem::user("fix login race"),
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("Original Title (fork)".into()),
+                manual: true,
+                creation_source: None,
+            }),
+        ];
+        assert_eq!(super::derive_auto_fork_title(&already_forked), None);
+
+        let long_base = "a".repeat(chat::SESSION_PREVIEW_TITLE_CHARS + 10);
+        let long_items = vec![ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some(long_base),
+            manual: true,
+            creation_source: None,
+        })];
+        let (title, manual_flag) = super::derive_auto_fork_title(&long_items).unwrap();
+        assert!(manual_flag);
+        assert!(title.ends_with(" (fork)"), "{title}");
+        assert!(
+            title.chars().count() <= chat::SESSION_PREVIEW_TITLE_CHARS,
+            "len={} > max={}",
+            title.chars().count(),
+            chat::SESSION_PREVIEW_TITLE_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn host_session_factory_updates_command_cwd_for_target_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_cwd = std::fs::canonicalize(dir.path()).unwrap().join("src-dir");
+        let target_cwd = std::fs::canonicalize(dir.path()).unwrap().join("wt-dir");
+        let storage_root = std::fs::canonicalize(dir.path()).unwrap().join("storage");
+        std::fs::create_dir_all(&default_cwd).unwrap();
+        std::fs::create_dir_all(&target_cwd).unwrap();
+
+        let mut sampler = crate::session_ui_tests::test_sampler_config();
+        sampler.command_cwd = Some(default_cwd.clone());
+        let mut wiring = crate::session_ui_tests::test_wiring()
+            .with_storage(chat::SessionStorageLayout { root: storage_root });
+        let memory = super::RouteMemory::install(&mut wiring, &sampler);
+        let original_startup_cmd_cwd = memory.startup.endpoint.command_cwd.clone();
+        let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+        let (permission, _asks_rx) = InteractivePermission::pair();
+        let factory = super::host_session_factory(
+            default_cwd,
+            memory.clone(),
+            permission,
+            None,
+            wiring,
+            live,
+            Vec::new(),
+        );
+
+        let mut prepared = factory(super::SessionOpenTarget {
+            cwd: Some(target_cwd.clone()),
+            resume_path: None,
+        })
+        .await
+        .expect("spawn target session");
+        let handle = prepared.guard.handle_ref().unwrap();
+        assert_eq!(handle.cwd(), target_cwd);
+        assert_eq!(
+            memory
+                .live_config
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("live config")
+                .route
+                .endpoint
+                .command_cwd,
+            Some(target_cwd)
+        );
+        assert_eq!(
+            memory.live.lock().unwrap().endpoint.command_cwd,
+            original_startup_cmd_cwd
+        );
+        assert_eq!(memory.startup.endpoint.command_cwd, original_startup_cmd_cwd);
+        prepared.guard.discard().await;
     }
 }

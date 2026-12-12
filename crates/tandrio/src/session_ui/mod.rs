@@ -82,7 +82,7 @@ pub(crate) use runtime::RouteMemory;
 pub(crate) use runtime::{
     AfterCancel, CancelWait, ResumeScanTestHooks, ResumeScanWorker, SessionRuntime, StatusSnapshot,
 };
-pub(crate) use session_ops::host_session_factory;
+pub(crate) use session_ops::{host_session_factory, storage_layout_for_session_path};
 #[cfg(test)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,

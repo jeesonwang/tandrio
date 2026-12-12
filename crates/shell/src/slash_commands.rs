@@ -437,7 +437,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ("resume", "List resumable sessions", None),
     (
         "fork",
-        "Fork this session into a new session",
+        "Fork this session with an optional title",
         Some("[--worktree | --no-worktree] [title]"),
     ),
     ("mcp", "List MCP servers", Some("[reconnect <server>]")),

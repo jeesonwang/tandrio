@@ -32,8 +32,9 @@ pub mod usage;
 
 pub use actor::PendingTaskCacheKey;
 pub use catalog::{
-    session_activity_timestamp, session_manifest_path, write_session_manifest, CatalogPage,
-    CatalogSnapshot, SessionCatalog, SessionDescriptor, CATALOG_PAGE_SIZE,
+    read_manifest_parent_session_id, session_activity_timestamp, session_manifest_path,
+    set_manifest_parent_session_id, write_session_manifest, CatalogPage, CatalogSnapshot,
+    SessionCatalog, SessionDescriptor, CATALOG_PAGE_SIZE,
 };
 pub use changes::{
     changes_lock_path, changes_path_for, read_changes_bytes, with_changes_lock,

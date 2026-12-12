@@ -139,7 +139,7 @@ const COMMANDS: &[SlashEntry] = &[
     },
     SlashEntry {
         command: "/fork",
-        help: "Fork this session",
+        help: "Fork this session with an optional title",
         tab: "/fork ",
         ghost: " [--worktree | --no-worktree] [title]",
     },
@@ -792,7 +792,7 @@ mod tests {
                 ("/resume", "Resume a previous session", "/resume ", ""),
                 (
                     "/fork",
-                    "Fork this session",
+                    "Fork this session with an optional title",
                     "/fork ",
                     " [--worktree | --no-worktree] [title]"
                 ),
@@ -1210,6 +1210,7 @@ mod tests {
             "/steer",
             "/compact",
             "/new",
+            "/fork",
             "/rewind",
             "/always-approve",
         ] {

@@ -72,7 +72,10 @@ fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
         OverlayOpen::Rename {
             initial: "session-title".into(),
         },
-        OverlayOpen::Fork { title: None },
+        OverlayOpen::Fork {
+            title: None,
+            dirty: false,
+        },
     ] {
         let mut v = TuiView::headless_for_test(80, 24);
         v.apply_event(&SessionEvent::TodosUpdated {

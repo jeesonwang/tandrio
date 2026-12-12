@@ -313,7 +313,7 @@ impl TuiView {
                 Some(title) => format!("Fork session · {title}"),
                 None => "Fork session".to_string(),
             };
-            card_body_lines = fork_overlay::render(inner_w);
+            card_body_lines = fork_overlay::render(overlay, inner_w);
             let n = card_body_lines.len();
             card_layout = Some(layout_card(screen.card, 0, n, 0, 0));
             card_selected = Some(selected);

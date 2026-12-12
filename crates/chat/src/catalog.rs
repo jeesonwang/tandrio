@@ -53,6 +53,8 @@ struct SessionManifestFile {
     child: bool,
     #[serde(default)]
     directory_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_session_id: Option<String>,
 }
 
 struct StoredSnapshot {
@@ -443,10 +445,37 @@ pub fn write_session_manifest(
         updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         child: child || path_is_child_history(session_path),
         directory_hash,
+        parent_session_id: None,
     };
     let bytes = serde_json::to_vec(&manifest)?;
     persist::write_private_bytes(&session_manifest_path(session_path), &bytes)?;
     Ok(())
+}
+
+/// Record `parent_session_id` on an existing session manifest while preserving
+/// existing fields such as `child: false`.
+pub fn set_manifest_parent_session_id(
+    session_path: &Path,
+    parent_session_id: &str,
+) -> ChatResult<()> {
+    let manifest_path = session_manifest_path(session_path);
+    let bytes = match read_catalog_file(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut manifest: SessionManifestFile = serde_json::from_slice(&bytes)?;
+    manifest.parent_session_id = Some(parent_session_id.to_string());
+    let updated = serde_json::to_vec(&manifest)?;
+    persist::write_private_bytes(&manifest_path, &updated)?;
+    Ok(())
+}
+
+/// Read the recorded `parent_session_id` from a session manifest, if present.
+pub fn read_manifest_parent_session_id(session_path: &Path) -> Option<String> {
+    read_manifest(session_path)?
+        .ok()
+        .and_then(|manifest| manifest.parent_session_id)
 }
 
 /// Persist a manifest for a session whose cwd is proved by the caller-supplied
@@ -572,4 +601,54 @@ fn cwd_from_environment(content: &str) -> Option<PathBuf> {
         .replace("&amp;", "&");
     let path = PathBuf::from(unescaped);
     path.is_absolute().then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_parent_session_id_round_trips_and_tolerates_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("workspace");
+        fs::create_dir_all(&ws_dir).unwrap();
+        let ws_canon = ws_dir.canonicalize().unwrap();
+        let workspace = WorkspaceIdentity::new("native".into(), ws_canon, Vec::new()).unwrap();
+        let session_path = dir.path().join("forked-1.jsonl");
+        fs::write(&session_path, "").unwrap();
+
+        write_session_manifest(&session_path, &workspace, false).unwrap();
+        assert_eq!(read_manifest_parent_session_id(&session_path), None);
+
+        set_manifest_parent_session_id(&session_path, "src-1").unwrap();
+        assert_eq!(
+            read_manifest_parent_session_id(&session_path).as_deref(),
+            Some("src-1")
+        );
+        let manifest = read_manifest(&session_path).unwrap().unwrap();
+        assert!(!manifest.child);
+        assert_eq!(manifest.session_id, "forked-1");
+
+        // Legacy manifest without parent_session_id still deserializes cleanly.
+        let legacy_path = dir.path().join("legacy-1.jsonl");
+        let legacy_json = serde_json::json!({
+            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "session_id": "legacy-1",
+            "namespace": "native",
+            "roots": [workspace.roots()[0].display().to_string()],
+            "title": null,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "child": false,
+            "directory_hash": "hash"
+        });
+        fs::write(
+            session_manifest_path(&legacy_path),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_manifest_parent_session_id(&legacy_path), None);
+        let parsed = read_manifest(&legacy_path).unwrap().unwrap();
+        assert_eq!(parsed.session_id, "legacy-1");
+        assert!(!parsed.child);
+    }
 }

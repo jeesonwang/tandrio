@@ -8,12 +8,17 @@ use crate::ui::InputEvent;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForkState {
     pub title: Option<String>,
+    pub dirty: bool,
     pub selected: usize,
 }
 
 impl ForkState {
-    pub fn new(title: Option<String>) -> Self {
-        Self { title, selected: 0 }
+    pub fn new(title: Option<String>, dirty: bool) -> Self {
+        Self {
+            title,
+            dirty,
+            selected: 0,
+        }
     }
 }
 
@@ -47,7 +52,12 @@ pub(crate) fn move_selection(state: &mut ForkState, delta: i32) {
     state.selected = (state.selected as i32).saturating_add(delta).clamp(0, 1) as usize;
 }
 
-pub(crate) fn render(content_w: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(state: &ForkState, content_w: usize) -> Vec<Line<'static>> {
+    let worktree_detail = if state.dirty {
+        "uncommitted changes stay (clean HEAD)"
+    } else {
+        "clean HEAD under ~/.tandrio/worktrees"
+    };
     vec![
         plain_selection_row_with_detail(
             "Use current directory",
@@ -57,9 +67,9 @@ pub(crate) fn render(content_w: usize) -> Vec<Line<'static>> {
         ),
         plain_selection_row_with_detail(
             "Create new Git worktree",
-            "Create an isolated checkout under ~/.tandrio/worktrees",
+            worktree_detail,
             content_w,
-            false,
+            true,
         ),
     ]
 }

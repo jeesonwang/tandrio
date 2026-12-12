@@ -40,7 +40,7 @@ use shell::{
 use skills::{discover, DiscoveryRoots, SkillInfo, SkillsConfig};
 use tools::{AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle};
 
-fn test_wiring() -> SessionWiring {
+pub(crate) fn test_wiring() -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
         "test",
@@ -193,7 +193,7 @@ async fn responses_read_and_search_finish_on_their_original_tui_rows() {
     );
 }
 
-fn test_sampler_config() -> SamplerConfig {
+pub(crate) fn test_sampler_config() -> SamplerConfig {
     SamplerConfig {
         base_url: "https://example.invalid/v1".into(),
         api_key: Some("k".into()),
@@ -283,6 +283,7 @@ struct RecordingView<V: SessionView = NullView> {
     tasks_open: Arc<AtomicBool>,
     exit_warnings: Arc<Mutex<Vec<String>>>,
     fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
+    fork_overlay_dirty: Arc<Mutex<Vec<bool>>>,
     headers: Arc<Mutex<Vec<PathBuf>>>,
     bound_changes: Arc<Mutex<Vec<String>>>,
     changes_snapshots: Arc<Mutex<Vec<tools::TurnDiffSnapshot>>>,
@@ -328,6 +329,7 @@ impl<V: SessionView> RecordingView<V> {
             tasks_open: Arc::new(AtomicBool::new(false)),
             exit_warnings: Arc::new(Mutex::new(Vec::new())),
             fork_overlays: Arc::new(Mutex::new(Vec::new())),
+            fork_overlay_dirty: Arc::new(Mutex::new(Vec::new())),
             headers: Arc::new(Mutex::new(Vec::new())),
             bound_changes: Arc::new(Mutex::new(Vec::new())),
             changes_snapshots: Arc::new(Mutex::new(Vec::new())),
@@ -688,11 +690,15 @@ impl<V: SessionView> SessionView for RecordingView<V> {
                 self.tasks_open.store(false, Ordering::SeqCst);
                 OverlayAck::Hosted
             }
-            OverlayCommand::Open(OverlayOpen::Fork { title }) => {
+            OverlayCommand::Open(OverlayOpen::Fork { title, dirty }) => {
                 self.fork_overlays
                     .lock()
                     .expect("fork_overlays")
                     .push(Some(title));
+                self.fork_overlay_dirty
+                    .lock()
+                    .expect("fork_overlay_dirty")
+                    .push(dirty);
                 if self.hosted {
                     OverlayAck::Hosted
                 } else {
@@ -12092,6 +12098,8 @@ struct ForkUiHarness {
     systems: Arc<Mutex<Vec<String>>>,
     toasts: Arc<Mutex<Vec<String>>>,
     fork_overlays: Arc<Mutex<Vec<Option<Option<String>>>>>,
+    fork_overlay_dirty: Arc<Mutex<Vec<bool>>>,
+    exit_warnings: Arc<Mutex<Vec<String>>>,
     headers: Arc<Mutex<Vec<PathBuf>>>,
     bound_changes: Arc<Mutex<Vec<String>>>,
     changes_snapshots: Arc<Mutex<Vec<tools::TurnDiffSnapshot>>>,
@@ -12195,6 +12203,8 @@ async fn spawn_fork_session_with_sampler(
     let systems = view.systems.clone();
     let toasts = view.toasts.clone();
     let fork_overlays = view.fork_overlays.clone();
+    let fork_overlay_dirty = view.fork_overlay_dirty.clone();
+    let exit_warnings = view.exit_warnings.clone();
     let headers = view.headers.clone();
     let bound_changes = view.bound_changes.clone();
     let changes_snapshots = view.changes_snapshots.clone();
@@ -12214,6 +12224,8 @@ async fn spawn_fork_session_with_sampler(
         systems,
         toasts,
         fork_overlays,
+        fork_overlay_dirty,
+        exit_warnings,
         headers,
         bound_changes,
         changes_snapshots,
@@ -12443,16 +12455,41 @@ async fn fork_without_title_inherits_source_title() {
     let layout = chat::SessionStorageLayout {
         root: storage_root.clone(),
     };
-    let forked_path = chat::SessionTransactions::new(layout)
-        .resolve_path(&forked_id)
-        .unwrap();
+    let txns = chat::SessionTransactions::new(layout);
+    let forked_path = txns.resolve_path(&forked_id).unwrap();
     assert_eq!(
         chat::session_picker_title(&forked_path).as_deref(),
-        Some("Original Title")
+        Some("Original Title (fork)")
+    );
+    assert_eq!(
+        chat::read_manifest_parent_session_id(&forked_path).as_deref(),
+        Some(h.source_id.as_str())
     );
     assert_eq!(
         chat::session_picker_title(&h.source_path).as_deref(),
         Some("Original Title")
+    );
+
+    // Forking the already "(fork)"-suffixed session without title does not stack "(fork)".
+    let second_bound = h.bound_changes.lock().unwrap().len();
+    h.input_tx
+        .send(InputEvent::Line("/fork --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || h.bound_changes.lock().unwrap().len() > second_bound,
+        "second fork completed",
+    )
+    .await;
+    let second_fork_id = h.bound_changes.lock().unwrap().last().unwrap().clone();
+    assert_ne!(second_fork_id, forked_id);
+    let second_fork_path = txns.resolve_path(&second_fork_id).unwrap();
+    assert_eq!(
+        chat::session_picker_title(&second_fork_path).as_deref(),
+        Some("Original Title (fork)")
+    );
+    assert_eq!(
+        chat::read_manifest_parent_session_id(&second_fork_path).as_deref(),
+        Some(forked_id.as_str())
     );
 
     finish_fork_harness(h).await;
@@ -12525,11 +12562,24 @@ async fn fork_into_git_worktree_creates_clean_checkout_and_switches_cwd() {
     let systems = h.systems.lock().unwrap().clone();
     assert!(
         systems.iter().any(|msg| {
-            msg.contains(&h.source_id) && msg.contains(&switched_cwd.display().to_string())
+            msg.contains(&h.source_id)
+                && msg.contains(&switched_cwd.display().to_string())
+                && msg.contains("git worktree remove")
+                && msg.contains(&format!("return from {} via /resume", repo.display()))
+                && msg.contains(&format!("uncommitted changes stay in {}", repo.display()))
         }),
-        "expected confirmation citing source id {} and worktree path {}: {systems:?}",
+        "expected confirmation citing source id {}, worktree path {}, cleanup, return hint, and dirty notice: {systems:?}",
         h.source_id,
         switched_cwd.display()
+    );
+
+    let forked_id = h.bound_changes.lock().unwrap().last().unwrap().clone();
+    let forked_path = chat::SessionTransactions::new(chat::SessionStorageLayout { root: storage_root })
+        .resolve_path(&forked_id)
+        .unwrap();
+    assert_eq!(
+        chat::read_manifest_parent_session_id(&forked_path).as_deref(),
+        Some(h.source_id.as_str())
     );
 
     finish_fork_harness(h).await;
@@ -12571,6 +12621,7 @@ async fn fork_in_git_repo_without_flag_opens_picker_and_confirm_proceeds() {
         h.fork_overlays.lock().unwrap().as_slice(),
         &[Some(Some("Picked title".to_string()))]
     );
+    assert_eq!(h.fork_overlay_dirty.lock().unwrap().as_slice(), &[false]);
 
     let initial_bound = h.bound_changes.lock().unwrap().len();
     h.input_tx
@@ -13081,6 +13132,255 @@ async fn fork_does_not_inherit_source_session_temporary_bash_grants() {
         .expect("ui join");
     assert_eq!(code, 0);
     let _ = crate::worktree::remove_worktree(&repo, &switched_cwd);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_picker_marks_dirty_git_repo_and_rejects_pending_permission_prompt() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    init_fork_git_repo(&repo);
+
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let layout = chat::SessionStorageLayout {
+        root: storage_root.clone(),
+    };
+
+    let cmd_json = r#"{"command":"printf 'ok\n'"}"#;
+    let sampler = test_sampler_config();
+    let (sampler_handle, _probe) = scripted_handle(vec![
+        completed_text("hello"),
+        completed_with_calls("", vec![tool_call("b1", "bash", cmd_json)]),
+        completed_text("done"),
+    ]);
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let mut wiring = test_wiring()
+        .with_storage(layout)
+        .with_sampler_override(sampler_handle);
+    let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
+    let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let factory = super::session_ui::host_session_factory(
+        repo.clone(),
+        route_memory,
+        permission.clone(),
+        None,
+        wiring.clone(),
+        live,
+        Vec::new(),
+    );
+    let handle = AgentHost::new_session_with_max_turns(
+        repo.clone(),
+        sampler.clone(),
+        permission.scoped_for_session(),
+        None,
+        None,
+        wiring.clone(),
+    )
+    .await
+    .expect("spawn session");
+    let events = handle.subscribe().expect("subscribe");
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    let fork_overlays = view.fork_overlays.clone();
+    let fork_overlay_dirty = view.fork_overlay_dirty.clone();
+    let permission_ask = view.permission_ask.clone();
+    let toasts = view.toasts.clone();
+    let turn_ended = view.turn_ended.clone();
+
+    let ui_permission = permission.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            ui_permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            sampler,
+            wiring,
+            factory,
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(
+        || turn_ended.load(Ordering::SeqCst) >= 1,
+        "first turn end",
+    )
+    .await;
+
+    // Clean repo -> picker receives dirty = false.
+    input_tx.send(InputEvent::Line("/fork".into())).unwrap();
+    wait_fork_cond(
+        || !fork_overlay_dirty.lock().unwrap().is_empty(),
+        "clean fork picker",
+    )
+    .await;
+    assert_eq!(fork_overlay_dirty.lock().unwrap().as_slice(), &[false]);
+    input_tx.send(InputEvent::ForkCancel).unwrap();
+    wait_fork_cond(
+        || fork_overlays.lock().unwrap().last() == Some(&None),
+        "picker closed",
+    )
+    .await;
+
+    // Dirty repo -> picker receives dirty = true.
+    std::fs::write(repo.join("tracked.txt"), "dirty\n").unwrap();
+    input_tx.send(InputEvent::Line("/fork".into())).unwrap();
+    wait_fork_cond(
+        || fork_overlay_dirty.lock().unwrap().len() >= 2,
+        "dirty fork picker",
+    )
+    .await;
+    assert_eq!(
+        fork_overlay_dirty.lock().unwrap().as_slice(),
+        &[false, true]
+    );
+    input_tx.send(InputEvent::ForkCancel).unwrap();
+    wait_fork_cond(
+        || fork_overlays.lock().unwrap().len() >= 4,
+        "dirty picker closed",
+    )
+    .await;
+
+    // Pending permission prompt -> ForkConfirm rejects explicitly.
+    input_tx.send(InputEvent::Line("run bash".into())).unwrap();
+    wait_fork_cond(
+        || permission_ask.lock().unwrap().is_some(),
+        "permission ask active",
+    )
+    .await;
+    input_tx
+        .send(InputEvent::ForkConfirm {
+            worktree: false,
+            title: None,
+        })
+        .unwrap();
+    wait_fork_cond(
+        || {
+            toasts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|msg| msg.contains("permission prompt is pending"))
+        },
+        "ForkConfirm rejected while permission prompt pending",
+    )
+    .await;
+
+    // Deny permission so turn ends cleanly, then exit.
+    wait_fork_cond(
+        || permission.presented_prompt().is_some(),
+        "presented prompt",
+    )
+    .await;
+    input_tx.send(permission.capture_line("n")).unwrap();
+    wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 2, "turn 2 end").await;
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(10), ui)
+        .await
+        .expect("ui exit timeout")
+        .expect("ui join");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_managed_worktree_session_cleans_clean_and_warns_on_dirty() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    init_fork_git_repo(&repo);
+
+    // 1. Clean managed worktree session deleted via `/delete` -> auto-removed with no warning.
+    let storage_dir1 = tempfile::tempdir().unwrap();
+    let storage_root1 = std::fs::canonicalize(storage_dir1.path()).unwrap();
+    let h1 = spawn_fork_session(
+        repo.clone(),
+        &storage_root1,
+        vec![completed_text("hello")],
+        false,
+    )
+    .await;
+    h1.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h1.turn_ended.load(Ordering::SeqCst) >= 1, "turn 1").await;
+    h1.input_tx
+        .send(InputEvent::Line("/fork --worktree clean-wt".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h1.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|msg| msg.contains("Forked from"))
+        },
+        "clean worktree fork",
+    )
+    .await;
+    let wt1_cwd = h1.headers.lock().unwrap().last().unwrap().clone();
+    assert!(wt1_cwd.is_dir());
+    let exit_warnings1 = h1.exit_warnings.clone();
+    h1.input_tx.send(InputEvent::DeleteConfirm).unwrap();
+    let code1 = timeout(Duration::from_secs(10), h1.ui)
+        .await
+        .expect("delete exit")
+        .expect("join");
+    assert_eq!(code1, 0);
+    assert!(!wt1_cwd.exists(), "clean worktree must be auto-removed");
+    assert!(
+        exit_warnings1.lock().unwrap().is_empty(),
+        "clean delete should not warn: {:?}",
+        exit_warnings1.lock().unwrap()
+    );
+
+    // 2. Dirty managed worktree session deleted via `/delete` -> retained with actionable warning.
+    let storage_dir2 = tempfile::tempdir().unwrap();
+    let storage_root2 = std::fs::canonicalize(storage_dir2.path()).unwrap();
+    let h2 = spawn_fork_session(
+        repo.clone(),
+        &storage_root2,
+        vec![completed_text("hello")],
+        false,
+    )
+    .await;
+    h2.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h2.turn_ended.load(Ordering::SeqCst) >= 1, "turn 1").await;
+    h2.input_tx
+        .send(InputEvent::Line("/fork --worktree dirty-wt".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h2.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|msg| msg.contains("Forked from"))
+        },
+        "dirty worktree fork",
+    )
+    .await;
+    let wt2_cwd = h2.headers.lock().unwrap().last().unwrap().clone();
+    std::fs::write(wt2_cwd.join("wip.txt"), "uncommitted\n").unwrap();
+    let exit_warnings2 = h2.exit_warnings.clone();
+    h2.input_tx.send(InputEvent::DeleteConfirm).unwrap();
+    let code2 = timeout(Duration::from_secs(10), h2.ui)
+        .await
+        .expect("delete exit")
+        .expect("join");
+    assert_eq!(code2, 0);
+    assert!(wt2_cwd.is_dir(), "dirty worktree must be retained");
+    let warnings = exit_warnings2.lock().unwrap().clone();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("retained worktree") && w.contains("git worktree remove")),
+        "expected retained worktree warning: {warnings:?}"
+    );
+    let _ = crate::worktree::remove_worktree(&repo, &wt2_cwd);
 }
 
 #[tokio::test]

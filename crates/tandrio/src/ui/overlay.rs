@@ -127,6 +127,7 @@ pub enum OverlayOpen {
     },
     Fork {
         title: Option<String>,
+        dirty: bool,
     },
     Rename {
         initial: String,

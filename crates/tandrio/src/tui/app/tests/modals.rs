@@ -80,11 +80,13 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
         title: Some("Alt path".into()),
+        dirty: false,
     }));
     let _ = v.draw();
     assert!(buffer_has(&v, "Fork session"));
     assert!(buffer_has(&v, "Use current directory"));
     assert!(buffer_has(&v, "Create new Git worktree"));
+    assert!(buffer_has(&v, "clean HEAD under ~/.tandrio/worktrees"));
 
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
@@ -97,7 +99,10 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
 
     v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
         title: Some("WT path".into()),
+        dirty: true,
     }));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "uncommitted changes stay (clean HEAD)"));
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
@@ -108,7 +113,10 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
     );
     assert!(!v.overlay_open(OverlayKind::Fork));
 
-    v.overlay(OverlayCommand::Open(OverlayOpen::Fork { title: None }));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        title: None,
+        dirty: false,
+    }));
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Esc)),
         Some(InputEvent::ForkCancel)

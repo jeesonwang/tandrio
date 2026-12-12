@@ -34,13 +34,13 @@ use super::runtime::{
 };
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui,
-    current_agent_should_drop_permissions, delete_pending, dismiss_delete_overlay,
-    drop_agent_permission_asks_for_session, finish_session_loop, format_retained_worktree_error,
-    handle_exit_with_warnings, host_session_factory, install_prepared_session,
-    maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting, queue_permission_ask,
-    remember_exit_after_cancel, settle_idle_permissions, shutdown_exit_with_warnings,
-    take_turn_ended_restore, PostReplaceAction, SessionFactory, SessionReplacePhase,
-    TurnEndedRestore,
+    current_agent_should_drop_permissions, delete_pending, derive_auto_fork_title,
+    dismiss_delete_overlay, drop_agent_permission_asks_for_session, finish_session_loop,
+    format_retained_worktree_error, handle_exit_with_warnings, host_session_factory,
+    install_prepared_session, maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting,
+    queue_permission_ask, remember_exit_after_cancel, settle_idle_permissions,
+    shutdown_exit_with_warnings, take_turn_ended_restore, PostReplaceAction, SessionFactory,
+    SessionReplacePhase, TurnEndedRestore,
 };
 use super::TerminalEvents;
 
@@ -982,7 +982,25 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             }, if rt.delete_rx.is_some() => {
                 match deleted {
-                    Some(Ok(Ok(()))) => return finish_session_loop(view, rt.replace_phase, 0),
+                    Some(Ok(Ok(()))) => {
+                        let deleted_path = rt.handle.session_path();
+                        let deleted_cwd = rt.handle.cwd();
+                        if let Ok(outcome) = tokio::task::spawn_blocking(move || {
+                            crate::worktree::cleanup_managed_worktree_for_deleted_session(
+                                &deleted_path,
+                                &deleted_cwd,
+                            )
+                        })
+                        .await
+                        {
+                            if let Some(warning) =
+                                crate::worktree::format_managed_worktree_cleanup_warning(&outcome)
+                            {
+                                view.add_exit_warnings(vec![warning]);
+                            }
+                        }
+                        return finish_session_loop(view, rt.replace_phase, 0);
+                    }
                     Some(Ok(Err(err))) => {
                         let msg = format!("delete failed: {}", err.message);
                         session_operation_error(view, &msg);
@@ -1104,6 +1122,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         while rt.subagent_cancel_rx.try_recv().is_ok() {}
                         rail_tasks.cancel();
                         rt.cancel_resume_scan();
+                        let forked_worktree_root = prepared.worktree_root.clone();
                         install_prepared_session(
                             &mut rt.handle,
                             &mut events,
@@ -1156,10 +1175,22 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             PostReplaceAction::None => {}
                             PostReplaceAction::Forked {
                                 source_id,
+                                source_cwd,
                                 title,
                                 into_worktree,
+                                source_dirty,
                             } => {
-                                if let Some(clean) = title
+                                let forked_path = rt.handle.session_path();
+                                if let Err(err) =
+                                    chat::set_manifest_parent_session_id(&forked_path, &source_id)
+                                {
+                                    tracing::warn!(
+                                        %err,
+                                        session = %rt.handle.session_id(),
+                                        "failed to persist fork parent_session_id"
+                                    );
+                                }
+                                let meta_to_write = if let Some(clean) = title
                                     .as_deref()
                                     .and_then(crate::input::sanitize_fork_title)
                                 {
@@ -1167,12 +1198,17 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                         .chars()
                                         .take(chat::SESSION_PREVIEW_TITLE_CHARS)
                                         .collect();
+                                    Some((truncated, true))
+                                } else {
+                                    replaced_items.as_deref().and_then(derive_auto_fork_title)
+                                };
+                                if let Some((resolved_title, manual)) = meta_to_write {
                                     if let Err(err) = rt
                                         .handle
                                         .push_item(protocol::ConversationItem::SessionMeta(
                                             protocol::SessionMetaItem {
-                                                title: Some(truncated),
-                                                manual: true,
+                                                title: Some(resolved_title),
+                                                manual,
                                                 creation_source: None,
                                             },
                                         ))
@@ -1187,9 +1223,21 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                     }
                                 }
                                 let notice = if into_worktree {
+                                    let wt_root = forked_worktree_root
+                                        .unwrap_or_else(|| rt.handle.cwd());
+                                    let clean_cmd = crate::worktree::shell_quote_path(&wt_root);
+                                    let dirty_note = if source_dirty {
+                                        format!(
+                                            " · uncommitted changes stay in {}",
+                                            source_cwd.display()
+                                        )
+                                    } else {
+                                        String::new()
+                                    };
                                     format!(
-                                        "Forked from {source_id} into worktree {} · you can continue here",
-                                        rt.handle.cwd().display()
+                                        "Forked from {source_id} into worktree {} (return from {} via /resume; cleanup: `git worktree remove {clean_cmd}`{dirty_note})",
+                                        rt.handle.cwd().display(),
+                                        source_cwd.display()
                                     )
                                 } else {
                                     format!(

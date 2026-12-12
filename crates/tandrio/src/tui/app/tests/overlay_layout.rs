@@ -70,6 +70,7 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
             OverlayKind::Fork,
             OverlayOpen::Fork {
                 title: Some("Branch".into()),
+                dirty: false,
             },
         ),
         (
@@ -296,6 +297,7 @@ fn lightweight_fork_card_keeps_choices_and_mouse_hits_aligned_after_resize() {
         let mut v = TuiView::headless_for_test(118, 34);
         v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
             title: Some("Branch".into()),
+            dirty: false,
         }));
         v.handle_crossterm(key_code(KeyCode::Down));
         v.test_backend_mut().resize(width, height);
@@ -330,7 +332,10 @@ fn lightweight_operation_errors_stay_above_the_composer() {
             OverlayOpen::Rename {
                 initial: "title".into(),
             },
-            OverlayOpen::Fork { title: None },
+            OverlayOpen::Fork {
+                title: None,
+                dirty: false,
+            },
         ] {
             let mut v = TuiView::headless_for_test(width, height);
             v.overlay(OverlayCommand::Open(open));

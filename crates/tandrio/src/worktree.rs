@@ -38,6 +38,16 @@ pub(crate) fn is_git_repo(cwd: &Path) -> bool {
     git_stdout(cwd, &["rev-parse", "--show-toplevel"]).is_ok()
 }
 
+pub(crate) fn is_git_dirty(cwd: &Path) -> bool {
+    git_stdout(cwd, &["status", "--porcelain", "--untracked-files=normal"])
+        .is_ok_and(|out| !out.is_empty())
+}
+
+pub(crate) fn shell_quote_path(path: &Path) -> String {
+    let display = path.display().to_string();
+    format!("'{}'", display.replace('\'', "'\\''"))
+}
+
 fn allocate_bucket(worktree_base: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(worktree_base).map_err(|err| {
         format!(
@@ -82,9 +92,21 @@ pub(crate) fn create_detached_worktree(
     let relative_cwd = source_cwd
         .strip_prefix(&source_root)
         .map_err(|_| "working directory is outside the repository root".to_string())?;
-    let repo_name = source_root
+    let repo_name_os = source_root
         .file_name()
         .ok_or_else(|| "repository root has no directory name".to_string())?;
+    let repo_name = repo_name_os
+        .to_str()
+        .ok_or_else(|| "repository directory name is not valid UTF-8".to_string())?;
+    if repo_name.is_empty()
+        || repo_name == "."
+        || repo_name == ".."
+        || repo_name.contains('/')
+        || repo_name.contains('\\')
+        || repo_name.chars().any(char::is_control)
+    {
+        return Err(format!("invalid repository directory name: {repo_name:?}"));
+    }
     let head_sha = git_stdout(
         &source_root,
         &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
@@ -339,6 +361,271 @@ pub(crate) fn remove_worktree(source_root: &Path, worktree_root: &Path) -> Resul
     }
 }
 
+struct ManagedWorktreeLocation {
+    worktree_root: PathBuf,
+    relative_subdir: PathBuf,
+}
+
+fn parse_managed_worktree_path(
+    worktrees_base: &Path,
+    candidate: &Path,
+) -> Option<ManagedWorktreeLocation> {
+    let canon_base = fs::canonicalize(worktrees_base).ok()?;
+    let canon_candidate = fs::canonicalize(candidate).ok()?;
+    let rel = canon_candidate.strip_prefix(&canon_base).ok()?;
+    let mut comps = rel.components();
+    let bucket = match comps.next()? {
+        std::path::Component::Normal(s) => s.to_str()?,
+        _ => return None,
+    };
+    if bucket.len() != 8 || !bucket.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    let repo_name = match comps.next()? {
+        std::path::Component::Normal(s) => s,
+        _ => return None,
+    };
+    let worktree_root = canon_base.join(bucket).join(repo_name);
+    let relative_subdir: PathBuf = comps.collect();
+    Some(ManagedWorktreeLocation {
+        worktree_root,
+        relative_subdir,
+    })
+}
+
+fn verify_linked_worktree_source_root(worktree_root: &Path) -> Option<PathBuf> {
+    let dot_git = worktree_root.join(".git");
+    let dot_git_meta = fs::symlink_metadata(&dot_git).ok()?;
+    if !dot_git_meta.is_file() || dot_git_meta.file_type().is_symlink() {
+        return None;
+    }
+    let admin_dir = parse_gitdir_file(&dot_git)?;
+    if !fs::symlink_metadata(&admin_dir)
+        .ok()
+        .is_some_and(|meta| meta.is_dir())
+    {
+        return None;
+    }
+    let worktrees_dir = admin_dir.parent()?;
+    if worktrees_dir.file_name() != Some(std::ffi::OsStr::new("worktrees")) {
+        return None;
+    }
+    let common_dir = fs::canonicalize(worktrees_dir.parent()?).ok()?;
+    if common_dir.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return None;
+    }
+    if !admin_dir_points_to_target(&admin_dir, &canonicalize_root_variants(worktree_root)) {
+        return None;
+    }
+    let source_root = fs::canonicalize(common_dir.parent()?).ok()?;
+    if fs::canonicalize(source_root.join(".git")).ok().as_ref() != Some(&common_dir) {
+        return None;
+    }
+    Some(source_root)
+}
+
+pub(crate) fn resolve_managed_worktree_origin(
+    worktrees_base: &Path,
+    candidate: &Path,
+) -> Option<PathBuf> {
+    let loc = parse_managed_worktree_path(worktrees_base, candidate)?;
+    let source_root = verify_linked_worktree_source_root(&loc.worktree_root)?;
+    let origin = if loc.relative_subdir.as_os_str().is_empty() {
+        source_root.clone()
+    } else {
+        source_root.join(loc.relative_subdir)
+    };
+    let canonical_origin = fs::canonicalize(origin).ok()?;
+    if !canonical_origin.starts_with(&source_root) {
+        return None;
+    }
+    Some(canonical_origin)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ManagedWorktreeCleanup {
+    NotManaged,
+    StillReferenced,
+    Removed(PathBuf),
+    RetainedDirty { root: PathBuf },
+    RetainedUnreferencedCommits { root: PathBuf, head_sha: String },
+    RetainedUnverifiable { root: PathBuf, reason: String },
+    RemoveFailed { root: PathBuf, error: String },
+}
+
+fn dir_has_other_session_files(
+    dir: &Path,
+    exclude_file_name: Option<&std::ffi::OsStr>,
+) -> Result<bool, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("read session directory {}: {err}", dir.display())),
+    };
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("read session directory {}: {err}", dir.display()))?;
+        let path = entry.path();
+        if exclude_file_name.is_some_and(|excluded| path.file_name() == Some(excluded)) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".jsonl") && !name.ends_with(".rewind.jsonl") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_other_session_files(
+    session_path: &Path,
+    layout: &chat::SessionStorageLayout,
+    loc: &ManagedWorktreeLocation,
+) -> Result<bool, String> {
+    if let Some(parent) = session_path.parent() {
+        if dir_has_other_session_files(parent, session_path.file_name())? {
+            return Ok(true);
+        }
+    }
+    if !loc.relative_subdir.as_os_str().is_empty() {
+        let root_hash = chat::cwd_hash(&loc.worktree_root)
+            .map_err(|err| format!("compute worktree root hash: {err}"))?;
+        let root_sessions_dir = layout.root.join(".tandrio").join("sessions").join(root_hash);
+        if dir_has_other_session_files(&root_sessions_dir, None)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn cleanup_managed_worktree_for_deleted_session(
+    session_path: &Path,
+    session_cwd: &Path,
+) -> ManagedWorktreeCleanup {
+    let Ok(layout) = crate::session_ui::storage_layout_for_session_path(session_path) else {
+        return ManagedWorktreeCleanup::NotManaged;
+    };
+    let worktrees_base = layout.root.join(".tandrio").join("worktrees");
+    let Some(loc) = parse_managed_worktree_path(&worktrees_base, session_cwd) else {
+        return ManagedWorktreeCleanup::NotManaged;
+    };
+    let Some(source_root) = verify_linked_worktree_source_root(&loc.worktree_root) else {
+        return ManagedWorktreeCleanup::RetainedUnverifiable {
+            root: loc.worktree_root,
+            reason: "cannot verify source repository registration".into(),
+        };
+    };
+    match has_other_session_files(session_path, &layout, &loc) {
+        Ok(true) => return ManagedWorktreeCleanup::StillReferenced,
+        Ok(false) => {}
+        Err(reason) => {
+            return ManagedWorktreeCleanup::RetainedUnverifiable {
+                root: loc.worktree_root,
+                reason,
+            };
+        }
+    }
+    match git_stdout(
+        &loc.worktree_root,
+        &["status", "--porcelain", "--untracked-files=normal"],
+    ) {
+        Ok(status) if !status.is_empty() => {
+            return ManagedWorktreeCleanup::RetainedDirty {
+                root: loc.worktree_root,
+            };
+        }
+        Ok(_) => {}
+        Err(reason) => {
+            return ManagedWorktreeCleanup::RetainedUnverifiable {
+                root: loc.worktree_root,
+                reason,
+            };
+        }
+    }
+    let head_sha = match git_stdout(
+        &loc.worktree_root,
+        &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+    ) {
+        Ok(sha) => sha,
+        Err(reason) => {
+            return ManagedWorktreeCleanup::RetainedUnverifiable {
+                root: loc.worktree_root,
+                reason,
+            };
+        }
+    };
+    match git_stdout(
+        &loc.worktree_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--contains",
+            &head_sha,
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    ) {
+        Ok(refs) if refs.is_empty() => {
+            return ManagedWorktreeCleanup::RetainedUnreferencedCommits {
+                root: loc.worktree_root,
+                head_sha,
+            };
+        }
+        Ok(_) => {}
+        Err(reason) => {
+            return ManagedWorktreeCleanup::RetainedUnverifiable {
+                root: loc.worktree_root,
+                reason,
+            };
+        }
+    }
+    match remove_worktree(&source_root, &loc.worktree_root) {
+        Ok(()) => ManagedWorktreeCleanup::Removed(loc.worktree_root),
+        Err(error) => ManagedWorktreeCleanup::RemoveFailed {
+            root: loc.worktree_root,
+            error,
+        },
+    }
+}
+
+pub(crate) fn format_managed_worktree_cleanup_warning(
+    outcome: &ManagedWorktreeCleanup,
+) -> Option<String> {
+    match outcome {
+        ManagedWorktreeCleanup::NotManaged
+        | ManagedWorktreeCleanup::StillReferenced
+        | ManagedWorktreeCleanup::Removed(_) => None,
+        ManagedWorktreeCleanup::RetainedDirty { root } => Some(format!(
+            "retained worktree {} (has uncommitted changes); remove manually with `git worktree remove {}`",
+            root.display(),
+            shell_quote_path(root)
+        )),
+        ManagedWorktreeCleanup::RetainedUnreferencedCommits { root, head_sha } => Some(format!(
+            "retained worktree {} (detached commit {} is not on any branch); rescue with `git -C {} branch <name>` or remove with `git worktree remove {}`",
+            root.display(),
+            &head_sha[..head_sha.len().min(12)],
+            shell_quote_path(root),
+            shell_quote_path(root)
+        )),
+        ManagedWorktreeCleanup::RetainedUnverifiable { root, reason } => Some(format!(
+            "retained worktree {} ({reason}); remove manually with `git worktree remove {}`",
+            root.display(),
+            shell_quote_path(root)
+        )),
+        ManagedWorktreeCleanup::RemoveFailed { root, error } => Some(format!(
+            "failed to remove worktree {}: {error}; remove manually with `git worktree remove {}`",
+            root.display(),
+            shell_quote_path(root)
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +841,200 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(!wt_dir.exists());
+    }
+
+    #[test]
+    fn is_git_dirty_detects_tracked_and_untracked_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!is_git_dirty(temp.path()));
+
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join("tracked.txt"), "v1\n").unwrap();
+        git_stdout(&repo, &["add", "tracked.txt"]).unwrap();
+        git_stdout(&repo, &["commit", "-m", "initial"]).unwrap();
+        assert!(!is_git_dirty(&repo));
+
+        fs::write(repo.join("tracked.txt"), "v2\n").unwrap();
+        assert!(is_git_dirty(&repo));
+        git_stdout(&repo, &["checkout", "--", "tracked.txt"]).unwrap();
+        assert!(!is_git_dirty(&repo));
+
+        fs::write(repo.join("untracked.txt"), "hi\n").unwrap();
+        assert!(is_git_dirty(&repo));
+    }
+
+    #[test]
+    fn resolve_managed_worktree_origin_verifies_bidirectional_link_and_subdirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let sub = repo.join("crates").join("app");
+        fs::create_dir_all(&sub).unwrap();
+        init_git_repo(&repo);
+        fs::write(sub.join("lib.rs"), "pub fn a() {}\n").unwrap();
+        git_stdout(&repo, &["add", "."]).unwrap();
+        git_stdout(&repo, &["commit", "-m", "init"]).unwrap();
+
+        let base = temp.path().join("worktrees");
+        let created = create_detached_worktree(&base, &sub).expect("create worktree");
+        let canon_repo = fs::canonicalize(&repo).unwrap();
+        let canon_sub = fs::canonicalize(&sub).unwrap();
+
+        assert_eq!(
+            resolve_managed_worktree_origin(&base, &created.root),
+            Some(canon_repo.clone())
+        );
+        assert_eq!(
+            resolve_managed_worktree_origin(&base, &created.cwd),
+            Some(canon_sub)
+        );
+        assert_eq!(resolve_managed_worktree_origin(&base, &canon_repo), None);
+
+        // Wrong bucket length is ignored even with valid worktree.
+        assert_eq!(
+            resolve_managed_worktree_origin(&temp.path().join("other"), &created.root),
+            None
+        );
+
+        // Forged .git pointer to real repo admin dir without reverse link is rejected.
+        let forged_root = base.join("1234abcd").join("forged");
+        fs::create_dir_all(&forged_root).unwrap();
+        let real_admin_dirs = find_worktree_admin_dirs(&repo, &created.root)
+            .unwrap()
+            .verified_dirs;
+        fs::write(
+            forged_root.join(".git"),
+            format!("gitdir: {}\n", real_admin_dirs[0].display()),
+        )
+        .unwrap();
+        assert_eq!(resolve_managed_worktree_origin(&base, &forged_root), None);
+
+        #[cfg(unix)]
+        {
+            let outside_trusted = temp.path().join("outside-trusted");
+            fs::create_dir_all(&outside_trusted).unwrap();
+            std::os::unix::fs::symlink(&outside_trusted, repo.join("escape-link")).unwrap();
+            fs::create_dir_all(created.root.join("escape-link")).unwrap();
+            assert_eq!(
+                resolve_managed_worktree_origin(&base, &created.root.join("escape-link")),
+                None
+            );
+        }
+
+        remove_worktree(&created.source_root, &created.root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_managed_worktree_respects_siblings_dirty_and_detached_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage_root = temp.path().join("storage");
+        let repo = temp.path().join("my-repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git_stdout(&repo, &["add", "."]).unwrap();
+        git_stdout(&repo, &["commit", "-m", "init"]).unwrap();
+
+        let worktrees_base = storage_root.join(".tandrio").join("worktrees");
+        let wt1 = create_detached_worktree(&worktrees_base, &repo).unwrap();
+        let session_dir = storage_root.join(".tandrio").join("sessions").join("hash1");
+        fs::create_dir_all(&session_dir).unwrap();
+        let s1 = session_dir.join("s1.jsonl");
+        let s2 = session_dir.join("s2.jsonl");
+        fs::write(&s2, "{}\n").unwrap();
+
+        // Still referenced by sibling s2.jsonl -> retained quietly.
+        assert_eq!(
+            cleanup_managed_worktree_for_deleted_session(&s1, &wt1.cwd),
+            ManagedWorktreeCleanup::StillReferenced
+        );
+        assert!(wt1.root.is_dir());
+
+        // Remove sibling -> only rewind sidecar left -> clean worktree is removed.
+        fs::remove_file(&s2).unwrap();
+        fs::write(session_dir.join("s1.rewind.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            cleanup_managed_worktree_for_deleted_session(&s1, &wt1.cwd),
+            ManagedWorktreeCleanup::Removed(wt1.root.clone())
+        );
+        assert!(!wt1.root.exists());
+
+        // Dirty worktree is retained with warning.
+        let wt2 = create_detached_worktree(&worktrees_base, &repo).unwrap();
+        let session_dir2 = storage_root.join(".tandrio").join("sessions").join("hash2");
+        fs::create_dir_all(&session_dir2).unwrap();
+        let s3 = session_dir2.join("s3.jsonl");
+        fs::write(wt2.root.join("untracked.txt"), "wip\n").unwrap();
+        let outcome = cleanup_managed_worktree_for_deleted_session(&s3, &wt2.cwd);
+        assert_eq!(
+            outcome,
+            ManagedWorktreeCleanup::RetainedDirty {
+                root: wt2.root.clone()
+            }
+        );
+        let warning = format_managed_worktree_cleanup_warning(&outcome).unwrap();
+        assert!(warning.contains("git worktree remove"), "{warning}");
+        assert!(wt2.root.is_dir());
+        remove_worktree(&wt2.source_root, &wt2.root).unwrap();
+
+        // Unreferenced detached commit is retained until pointed to by a branch.
+        let wt3 = create_detached_worktree(&worktrees_base, &repo).unwrap();
+        let session_dir3 = storage_root.join(".tandrio").join("sessions").join("hash3");
+        fs::create_dir_all(&session_dir3).unwrap();
+        let s4 = session_dir3.join("s4.jsonl");
+        fs::write(wt3.root.join("a.txt"), "v2\n").unwrap();
+        git_stdout(&wt3.root, &["add", "a.txt"]).unwrap();
+        git_stdout(&wt3.root, &["commit", "-m", "detached"]).unwrap();
+        let detached_sha = git_stdout(&wt3.root, &["rev-parse", "HEAD"]).unwrap();
+
+        let outcome = cleanup_managed_worktree_for_deleted_session(&s4, &wt3.cwd);
+        assert_eq!(
+            outcome,
+            ManagedWorktreeCleanup::RetainedUnreferencedCommits {
+                root: wt3.root.clone(),
+                head_sha: detached_sha,
+            }
+        );
+        let warning = format_managed_worktree_cleanup_warning(&outcome).unwrap();
+        assert!(warning.contains("detached commit"), "{warning}");
+        assert!(warning.contains("branch"), "{warning}");
+        assert!(wt3.root.is_dir());
+
+        // Creating a branch on that commit makes it safe to clean up.
+        git_stdout(&wt3.root, &["branch", "save-work"]).unwrap();
+        assert_eq!(
+            cleanup_managed_worktree_for_deleted_session(&s4, &wt3.cwd),
+            ManagedWorktreeCleanup::Removed(wt3.root.clone())
+        );
+        assert!(!wt3.root.exists());
+
+        // Deleting a subdir session retains the worktree while a root-level session remains.
+        let sub_dir = repo.join("nested");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(sub_dir.join("s.txt"), "sub\n").unwrap();
+        git_stdout(&repo, &["add", "nested"]).unwrap();
+        git_stdout(&repo, &["commit", "-m", "add nested"]).unwrap();
+        let wt4 = create_detached_worktree(&worktrees_base, &sub_dir).unwrap();
+        let root_hash = chat::cwd_hash(&wt4.root).unwrap();
+        let sub_hash = chat::cwd_hash(&wt4.cwd).unwrap();
+        let root_sessions_dir = storage_root.join(".tandrio").join("sessions").join(root_hash);
+        let sub_sessions_dir = storage_root.join(".tandrio").join("sessions").join(sub_hash);
+        fs::create_dir_all(&root_sessions_dir).unwrap();
+        fs::create_dir_all(&sub_sessions_dir).unwrap();
+        let root_session = root_sessions_dir.join("root.jsonl");
+        let sub_session = sub_sessions_dir.join("sub.jsonl");
+        fs::write(&root_session, "{}\n").unwrap();
+        assert_eq!(
+            cleanup_managed_worktree_for_deleted_session(&sub_session, &wt4.cwd),
+            ManagedWorktreeCleanup::StillReferenced
+        );
+        assert!(wt4.root.is_dir());
+        fs::remove_file(&root_session).unwrap();
+        assert_eq!(
+            cleanup_managed_worktree_for_deleted_session(&sub_session, &wt4.cwd),
+            ManagedWorktreeCleanup::Removed(wt4.root.clone())
+        );
+        assert!(!wt4.root.exists());
     }
 }

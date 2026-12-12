@@ -232,8 +232,8 @@ impl OverlayHost {
                 });
                 OverlayAck::Hosted
             }
-            OverlayOpen::Fork { title } => {
-                self.fork = Some(ForkState::new(title));
+            OverlayOpen::Fork { title, dirty } => {
+                self.fork = Some(ForkState::new(title, dirty));
                 OverlayAck::Hosted
             }
             OverlayOpen::Rename { initial } => {

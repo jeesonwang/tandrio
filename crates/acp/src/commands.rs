@@ -208,7 +208,10 @@ impl CommandExecutor {
             SlashCommand::Compact { focus } => self.compact(cell, focus).await,
             SlashCommand::Rewind => self.rewind_menu(cell).await,
             SlashCommand::Resume => self.resume_list(cell),
-            SlashCommand::Fork { .. } => Ok(done("use session/fork to fork this session".into())),
+            SlashCommand::Fork { .. } => Ok(done(
+                "use session/fork to fork this session (slash flags and title are ignored; create any worktree on the client, pass its cwd, and use /rename afterwards)"
+                    .into(),
+            )),
             SlashCommand::McpList => Ok(done(mcp_text(cell))),
             SlashCommand::McpReconnect(server) => self.reconnect(cell, server).await,
             SlashCommand::SkillsList => Ok(done(skills_text(cell))),

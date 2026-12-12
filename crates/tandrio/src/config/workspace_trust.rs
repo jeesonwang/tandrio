@@ -6,12 +6,38 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct UserWorkspaceTrustSource {
     config_path: Option<PathBuf>,
+    worktrees_root: Option<PathBuf>,
 }
 
 impl UserWorkspaceTrustSource {
     /// Creates a trust source reading the given user config path (`None` resolves to `Unknown`).
     pub fn new(config_path: Option<PathBuf>) -> Self {
-        Self { config_path }
+        let worktrees_root = config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("worktrees"));
+        Self {
+            config_path,
+            worktrees_root,
+        }
+    }
+
+    /// Overrides the managed worktrees root used to inherit trust from source repositories.
+    #[cfg(test)]
+    pub fn with_worktrees_root(mut self, worktrees_root: PathBuf) -> Self {
+        self.worktrees_root = Some(worktrees_root);
+        self
+    }
+
+    fn root_is_trusted(&self, root: &Path, canonical_trusted: &HashSet<PathBuf>) -> bool {
+        if canonical_trusted.contains(root) {
+            return true;
+        }
+        let Some(worktrees_root) = self.worktrees_root.as_deref() else {
+            return false;
+        };
+        crate::worktree::resolve_managed_worktree_origin(worktrees_root, root)
+            .is_some_and(|origin| canonical_trusted.contains(&origin))
     }
 }
 
@@ -76,7 +102,10 @@ impl shell::WorkspaceTrustSource for UserWorkspaceTrustSource {
             }
         }
 
-        if ws_roots.iter().all(|root| canonical_trusted.contains(root)) {
+        if ws_roots
+            .iter()
+            .all(|root| self.root_is_trusted(root, &canonical_trusted))
+        {
             shell::WorkspaceTrust::Trusted
         } else if had_non_not_found_error {
             shell::WorkspaceTrust::Unknown
@@ -277,5 +306,110 @@ mod tests {
         } else {
             assert_eq!(resolved, WorkspaceTrust::Unknown);
         }
+    }
+
+    #[tokio::test]
+    async fn managed_worktree_inherits_source_repo_trust_without_trusting_subdirs_or_forged_links()
+    {
+        use std::path::Path;
+        use std::process::Command;
+
+        fn git(dir: &Path, args: &[&str]) {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let trusted_repo = temp.path().join("trusted-repo");
+        let untrusted_repo = temp.path().join("untrusted-repo");
+        let sub = trusted_repo.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&untrusted_repo).unwrap();
+
+        for repo in [&trusted_repo, &untrusted_repo] {
+            git(repo, &["init"]);
+            git(repo, &["config", "user.name", "Test User"]);
+            git(repo, &["config", "user.email", "test@example.com"]);
+        }
+        std::fs::write(sub.join("lib.rs"), "pub fn x() {}\n").unwrap();
+        std::fs::write(untrusted_repo.join("a.txt"), "hi\n").unwrap();
+        for repo in [&trusted_repo, &untrusted_repo] {
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-m", "init"]);
+        }
+
+        let user_cfg = config_path(&home);
+        std::fs::create_dir_all(user_cfg.parent().unwrap()).unwrap();
+        let canon_trusted = trusted_repo.canonicalize().unwrap();
+        std::fs::write(
+            &user_cfg,
+            format!(
+                "[workspace]\ntrusted_roots = [{:?}]\n",
+                canon_trusted.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let worktrees_root = user_cfg.parent().unwrap().join("worktrees");
+        let wt_trusted = crate::worktree::create_detached_worktree(&worktrees_root, &sub)
+            .expect("create trusted worktree");
+        let wt_untrusted =
+            crate::worktree::create_detached_worktree(&worktrees_root, &untrusted_repo)
+                .expect("create untrusted worktree");
+
+        let source = UserWorkspaceTrustSource::new(Some(user_cfg.clone()))
+            .with_worktrees_root(worktrees_root.clone());
+
+        // Worktree root resolves back to trusted_repo root -> Trusted.
+        let wt_root_ws =
+            WorkspaceIdentity::new("native".into(), wt_trusted.root.clone(), vec![]).unwrap();
+        assert_eq!(source.resolve(&wt_root_ws).await, WorkspaceTrust::Trusted);
+
+        // Worktree subdir resolves back to trusted_repo/sub (NOT in trusted_roots) -> Untrusted.
+        let wt_sub_ws =
+            WorkspaceIdentity::new("native".into(), wt_trusted.cwd.clone(), vec![]).unwrap();
+        assert_eq!(source.resolve(&wt_sub_ws).await, WorkspaceTrust::Untrusted);
+
+        // Worktree from untrusted repo -> Untrusted.
+        let wt_untrusted_ws =
+            WorkspaceIdentity::new("native".into(), wt_untrusted.root.clone(), vec![]).unwrap();
+        assert_eq!(
+            source.resolve(&wt_untrusted_ws).await,
+            WorkspaceTrust::Untrusted
+        );
+
+        // Forged .git pointer inside managed worktrees dir -> Untrusted.
+        let forged = worktrees_root.join("deadbeef").join("trusted-repo");
+        std::fs::create_dir_all(&forged).unwrap();
+        let real_wt_admin = canon_trusted
+            .join(".git")
+            .join("worktrees")
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(
+            forged.join(".git"),
+            format!("gitdir: {}\n", real_wt_admin.display()),
+        )
+        .unwrap();
+        let forged_ws = WorkspaceIdentity::new("native".into(), forged, vec![]).unwrap();
+        assert_eq!(source.resolve(&forged_ws).await, WorkspaceTrust::Untrusted);
+
+        crate::worktree::remove_worktree(&wt_trusted.source_root, &wt_trusted.root).unwrap();
+        crate::worktree::remove_worktree(&wt_untrusted.source_root, &wt_untrusted.root).unwrap();
     }
 }

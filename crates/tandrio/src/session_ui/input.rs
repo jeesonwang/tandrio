@@ -353,6 +353,10 @@ impl SessionRuntime {
             }
             InputEvent::ForkConfirm { worktree, title } => {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Fork));
+                if self.active_ask.is_some() || !self.queued_asks.is_empty() {
+                    session_operation_error(view, "cannot fork while a permission prompt is pending");
+                    return None;
+                }
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
@@ -386,12 +390,15 @@ impl SessionRuntime {
                     session_operation_error(view, "cannot fork an empty session");
                     return None;
                 }
-                if worktree {
+                let dirty = if worktree {
                     let cwd = self.handle.cwd();
-                    let in_git =
-                        tokio::task::spawn_blocking(move || crate::worktree::is_git_repo(&cwd))
-                            .await
-                            .unwrap_or(false);
+                    let (in_git, dirty) = tokio::task::spawn_blocking(move || {
+                        let in_git = crate::worktree::is_git_repo(&cwd);
+                        let dirty = in_git && crate::worktree::is_git_dirty(&cwd);
+                        (in_git, dirty)
+                    })
+                    .await
+                    .unwrap_or((false, false));
                     if !in_git {
                         session_operation_error(
                             view,
@@ -399,10 +406,14 @@ impl SessionRuntime {
                         );
                         return None;
                     }
-                }
+                    dirty
+                } else {
+                    false
+                };
                 start_fork_replace(
                     &self.handle,
                     worktree,
+                    dirty,
                     title,
                     &self.factory,
                     &mut self.replace_phase,
@@ -430,7 +441,7 @@ impl SessionRuntime {
                     session_operation_error(view, "The session is outside this history list.");
                     return None;
                 }
-                match chat::delete_history_at_path(path).await {
+                match chat::delete_history_at_path(path.clone()).await {
                     Ok(deleted) => {
                         let notice = if deleted {
                             "session deleted"
@@ -438,6 +449,25 @@ impl SessionRuntime {
                             "session already deleted"
                         };
                         ephemeral_info(view, notice, ToastKind::Info);
+                        if deleted {
+                            let deleted_cwd = self.handle.cwd();
+                            if let Ok(outcome) = tokio::task::spawn_blocking(move || {
+                                crate::worktree::cleanup_managed_worktree_for_deleted_session(
+                                    &path,
+                                    &deleted_cwd,
+                                )
+                            })
+                            .await
+                            {
+                                if let Some(warning) =
+                                    crate::worktree::format_managed_worktree_cleanup_warning(
+                                        &outcome,
+                                    )
+                                {
+                                    session_operation_error(view, &warning);
+                                }
+                            }
+                        }
                         self.rescan_resume_picker(view);
                     }
                     Err(chat::ChatError::WriterActive) => {

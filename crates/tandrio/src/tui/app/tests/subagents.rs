@@ -6127,7 +6127,14 @@ fn subagent_slash_menu_filters_forbidden_and_blocks_manual_forbidden_submit() {
     assert!(v.slash_card_open());
     v.draw().expect("draw slash menu");
     let painted = buffer_text(&v);
-    for forbidden in ["/queue", "/steer", "/compact", "/new", "/always-approve"] {
+    for forbidden in [
+        "/queue",
+        "/steer",
+        "/compact",
+        "/new",
+        "/fork",
+        "/always-approve",
+    ] {
         assert!(
             !painted.contains(forbidden),
             "subagent slash card must hide {forbidden}:\n{painted}"
@@ -6145,6 +6152,8 @@ fn subagent_slash_menu_filters_forbidden_and_blocks_manual_forbidden_submit() {
         "/steer",
         "/compact",
         "/new",
+        "/fork",
+        "/fork --worktree alt",
         "/mcps reconnect foo",
         "/skills reload",
     ] {
