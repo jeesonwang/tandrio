@@ -465,6 +465,7 @@ mod tests {
         refresh.observe_running(&[tools::RunningTaskSnapshot {
             id: "live".into(),
             command: "sleep".into(),
+            started_at_ms: 0,
         }]);
         refresh.request(&handle);
         let pending = query(&mut commands).await;
@@ -590,6 +591,7 @@ mod tests {
         refresh.observe_running(&[tools::RunningTaskSnapshot {
             id: "live".into(),
             command: "sleep".into(),
+            started_at_ms: 0,
         }]);
         refresh.request(&handle);
         let reply = query(&mut commands).await;
@@ -740,6 +742,7 @@ mod tests {
         let running = [tools::RunningTaskSnapshot {
             id: "t1".into(),
             command: "cargo test".into(),
+            started_at_ms: 0,
         }];
         refresh.observe_running(&running);
         let ready = refresh

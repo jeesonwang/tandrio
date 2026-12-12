@@ -102,10 +102,12 @@ fn rail_visual_preview_all_sections_and_states() {
         tools::RunningTaskSnapshot {
             id: "1".into(),
             command: "cargo test --lib --offline".into(),
+            started_at_ms: 0,
         },
         tools::RunningTaskSnapshot {
             id: "2".into(),
             command: "python scripts/check_rail_output.py".into(),
+            started_at_ms: 0,
         },
     ]);
 

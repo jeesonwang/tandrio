@@ -3891,6 +3891,7 @@ fn stale_results_from_switched_workspace_or_composer_are_dropped() {
         activity_name: None,
         activity_summary: None,
         segment_started_at: None,
+        waiting_for_approval: false,
     };
     v.set_subagents(&[snap]);
 

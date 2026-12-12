@@ -15,6 +15,7 @@ impl TuiView {
         let point = Position::new(column, row);
         if self
             .rail_control_arm
+            .as_ref()
             .is_some_and(|arm| !arm.rect.contains(point))
         {
             self.cancel_rail_control_arm();

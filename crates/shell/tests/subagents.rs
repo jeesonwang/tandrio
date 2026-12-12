@@ -1249,6 +1249,7 @@ async fn child_slots_and_extensions_are_isolated() {
             caller_taint: None,
             inbox_drainer: None,
             waiting_counter: None,
+            waiting_notifier: None,
             child_control_slot: None,
         })
         .await
@@ -1811,6 +1812,7 @@ fn spawn_req(
         caller_taint: None,
         inbox_drainer: None,
         waiting_counter: None,
+        waiting_notifier: None,
         child_control_slot: None,
     }
 }

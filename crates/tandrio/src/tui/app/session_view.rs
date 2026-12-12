@@ -289,6 +289,10 @@ impl TuiView {
         self.rail_frame_valid && !self.modal_card_open() && !self.rail_running_cells.is_empty()
     }
 
+    fn rail_elapsed_active(&self) -> bool {
+        self.rail_frame_valid && !self.modal_card_open() && self.rail_has_elapsed_rows
+    }
+
     fn dismiss_overlays_for_permission(&mut self) {
         self.invalidate_rail_frame();
         self.overlays.help = None;
@@ -952,6 +956,8 @@ impl SessionView for TuiView {
         self.rail_task_group = Default::default();
         self.rail_subagent_group = Default::default();
         self.rail_running_cells.clear();
+        self.rail_has_elapsed_rows = false;
+        self.last_rail_elapsed_sec = None;
         self.rail_frame_valid = false;
         self.rail_task_demand = false;
         self.rail_task_refresh_requested = false;
@@ -987,6 +993,7 @@ impl SessionView for TuiView {
                 .as_ref()
                 .is_some_and(|history| history.loading())
             || self.rail_animation_active()
+            || self.rail_elapsed_active()
             || self.mention_engine.has_in_flight()
     }
 
@@ -1011,7 +1018,9 @@ impl SessionView for TuiView {
             self.last_animation_frame = now;
         }
         let status_animate = self.turn_status.advance(now);
-        if self.dirty || tool_animate || status_animate {
+        let elapsed_animate = self.rail_elapsed_active()
+            && self.last_rail_elapsed_sec != Some(chrono::Utc::now().timestamp());
+        if self.dirty || tool_animate || status_animate || elapsed_animate {
             let _ = self.draw_frame(now);
         }
     }

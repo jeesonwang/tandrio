@@ -565,6 +565,7 @@ mod tests {
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
+            waiting_for_approval: false,
         };
 
         for snap in [

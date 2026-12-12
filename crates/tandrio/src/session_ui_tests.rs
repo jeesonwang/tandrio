@@ -15712,6 +15712,7 @@ fn test_subagent_snapshot(
         activity_name: None,
         activity_summary: None,
         segment_started_at: None,
+        waiting_for_approval: false,
     }
 }
 
@@ -20860,6 +20861,7 @@ mod resume_live_source_tests {
                 activity_name: None,
                 activity_summary: None,
                 segment_started_at: None,
+                waiting_for_approval: false,
             }]);
             assert!(!tui.overlay_open(OverlayKind::Changes));
             tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
@@ -21049,6 +21051,7 @@ mod resume_live_source_tests {
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
+            waiting_for_approval: false,
         }]);
         tui.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
         assert!(tui.handle_crossterm(enter_key()).is_none());

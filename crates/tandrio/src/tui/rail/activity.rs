@@ -22,6 +22,7 @@ pub(crate) enum RailFilter {
 pub(crate) enum RailItemState {
     Pending,
     Running,
+    WaitingApproval,
     Draining,
     Completed,
     Errored,
@@ -36,15 +37,44 @@ pub(crate) struct RailActivityRow {
     pub(crate) key: String,
     pub(crate) label: String,
     pub(crate) state: RailItemState,
+    pub(crate) disambiguator: Option<String>,
+    pub(crate) started_at_ms: Option<i64>,
+    pub(crate) sort_ts_ms: u64,
 }
 
 impl RailActivityRow {
     pub(crate) fn is_active(&self) -> bool {
         matches!(
             self.state,
-            RailItemState::Pending | RailItemState::Running | RailItemState::Draining
+            RailItemState::Pending
+                | RailItemState::Running
+                | RailItemState::WaitingApproval
+                | RailItemState::Draining
         )
     }
+}
+
+pub(crate) fn format_compact_elapsed(started_at_ms: i64, now_ms: i64) -> String {
+    let secs = now_ms.saturating_sub(started_at_ms).max(0) / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h{mins}m")
+        }
+    }
+}
+
+fn parse_rfc3339_ms(raw: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw?.trim())
+        .ok()
+        .map(|dt| dt.timestamp_millis())
 }
 
 /// User choices retained independently of periodic activity snapshots.
@@ -99,25 +129,89 @@ pub(crate) fn subagent_rows(snaps: &[AgentSnapshot]) -> Vec<RailActivityRow> {
         .collect();
     agents.sort_by(|a, b| a.canonical_path.split('/').cmp(b.canonical_path.split('/')));
     agents.dedup_by(|a, b| a.canonical_path == b.canonical_path);
-    agents
+    let mut rows: Vec<RailActivityRow> = agents
         .into_iter()
-        .map(|snap| RailActivityRow {
-            key: snap.canonical_path.clone(),
-            label: first_label(&[
-                snap.task_line.as_deref().unwrap_or(""),
-                &snap.task_name,
-                &snap.canonical_path,
-            ]),
-            state: match snap.status {
+        .map(|snap| {
+            let state = match snap.status {
+                AgentStatus::PendingInit if snap.waiting_for_approval => {
+                    RailItemState::WaitingApproval
+                }
+                AgentStatus::Running if snap.waiting_for_approval => {
+                    RailItemState::WaitingApproval
+                }
                 AgentStatus::PendingInit => RailItemState::Pending,
                 AgentStatus::Running => RailItemState::Running,
                 AgentStatus::Completed => RailItemState::Completed,
                 AgentStatus::Errored => RailItemState::Errored,
                 AgentStatus::Interrupted => RailItemState::Interrupted,
                 AgentStatus::Shutdown => RailItemState::Shutdown,
-            },
+            };
+            let active = matches!(
+                state,
+                RailItemState::Pending
+                    | RailItemState::Running
+                    | RailItemState::WaitingApproval
+                    | RailItemState::Draining
+            );
+            RailActivityRow {
+                key: snap.canonical_path.clone(),
+                label: first_label(&[
+                    snap.task_line.as_deref().unwrap_or(""),
+                    &snap.task_name,
+                    &snap.canonical_path,
+                ]),
+                state,
+                disambiguator: None,
+                started_at_ms: active
+                    .then(|| parse_rfc3339_ms(snap.segment_started_at.as_deref()))
+                    .flatten(),
+                sort_ts_ms: 0,
+            }
         })
-        .collect()
+        .collect();
+    disambiguate_subagents(&mut rows);
+    rows
+}
+
+fn disambiguate_subagents(rows: &mut [RailActivityRow]) {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for row in rows.iter() {
+        *counts.entry(row.label.clone()).or_insert(0) += 1;
+    }
+    let mut leaf_counts_by_label: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, usize>,
+    > = std::collections::HashMap::new();
+    for row in rows.iter() {
+        if counts.get(&row.label).copied().unwrap_or(0) > 1 {
+            let leaf = row.key.rsplit('/').next().unwrap_or(&row.key).to_string();
+            *leaf_counts_by_label
+                .entry(row.label.clone())
+                .or_default()
+                .entry(leaf)
+                .or_insert(0) += 1;
+        }
+    }
+    for row in rows.iter_mut() {
+        if counts.get(&row.label).copied().unwrap_or(0) > 1 {
+            let leaf = row.key.rsplit('/').next().unwrap_or(&row.key);
+            let leaf_collides = leaf_counts_by_label
+                .get(&row.label)
+                .and_then(|map| map.get(leaf))
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let suffix = if leaf_collides {
+                row.key.strip_prefix("/root/").unwrap_or(&row.key)
+            } else {
+                leaf
+            };
+            let cleaned = clean_inline(suffix);
+            if !cleaned.is_empty() {
+                row.disambiguator = Some(cleaned);
+            }
+        }
+    }
 }
 
 /// Project authoritative task records without reading logs or affecting processes.
@@ -125,18 +219,58 @@ pub(crate) fn background_task_rows(tasks: &[TaskRecordSnapshot]) -> Vec<RailActi
     let mut tasks: Vec<_> = tasks.iter().rev().collect();
     tasks.sort_by(|a, b| a.id.cmp(&b.id));
     tasks.dedup_by(|a, b| a.id == b.id);
-    tasks
+    let mut rows: Vec<RailActivityRow> = tasks
         .into_iter()
-        .map(|task| RailActivityRow {
-            key: task.id.clone(),
-            label: first_label(&[
-                &task.command,
-                task.description.as_deref().unwrap_or(""),
-                "Background task",
-            ]),
-            state: task_state(task),
+        .map(|task| {
+            let state = task_state(task);
+            let active = matches!(
+                state,
+                RailItemState::Pending
+                    | RailItemState::Running
+                    | RailItemState::WaitingApproval
+                    | RailItemState::Draining
+            );
+            RailActivityRow {
+                key: task.id.clone(),
+                label: first_label(&[
+                    &task.command,
+                    task.description.as_deref().unwrap_or(""),
+                    "Background task",
+                ]),
+                state,
+                disambiguator: None,
+                started_at_ms: (active && task.started_at_ms > 0)
+                    .then_some(task.started_at_ms as i64),
+                sort_ts_ms: task.finished_at_ms.unwrap_or(task.started_at_ms),
+            }
         })
-        .collect()
+        .collect();
+    finalize_background_task_rows(&mut rows);
+    rows
+}
+
+pub(crate) fn finalize_background_task_rows(rows: &mut [RailActivityRow]) {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for row in rows.iter() {
+        *counts.entry(row.label.clone()).or_insert(0) += 1;
+    }
+    for row in rows.iter_mut() {
+        row.disambiguator = if counts.get(&row.label).copied().unwrap_or(0) > 1 {
+            let cleaned = clean_inline(&row.key);
+            (!cleaned.is_empty()).then_some(cleaned)
+        } else {
+            None
+        };
+    }
+    rows.sort_by(|a, b| match (a.is_active(), b.is_active()) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => a.key.cmp(&b.key),
+        (false, false) => b
+            .sort_ts_ms
+            .cmp(&a.sort_ts_ms)
+            .then_with(|| a.key.cmp(&b.key)),
+    });
 }
 
 fn first_label(candidates: &[&str]) -> String {
@@ -197,6 +331,7 @@ mod tests {
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
+            waiting_for_approval: false,
         }
     }
 
@@ -464,15 +599,71 @@ mod tests {
 
     #[test]
     fn rail_activity_background_tasks_deduplicate_ids_and_sort_stably() {
-        let rows = background_task_rows(&[
-            task("task-z", TaskPhase::Terminal),
-            task("task-a", TaskPhase::Running),
-            task("task-z", TaskPhase::Draining),
-        ]);
-        assert_eq!(rows.len(), 2);
+        let mut t1 = task("task-z", TaskPhase::Terminal);
+        t1.finished_at_ms = Some(100);
+        let mut t2 = task("task-m", TaskPhase::Terminal);
+        t2.finished_at_ms = Some(300);
+        let mut t3 = task("task-z", TaskPhase::Draining);
+        t3.started_at_ms = 500;
+        let t4 = task("task-a", TaskPhase::Running);
+        let rows = background_task_rows(&[t1, t2, t4, t3]);
+        assert_eq!(rows.len(), 3);
+        // Active first by id ascending ("task-a", "task-z"), then terminal by finished desc ("task-m").
         assert_eq!(rows[0].key, "task-a");
         assert_eq!(rows[1].key, "task-z");
         assert_eq!(rows[1].state, RailItemState::Draining);
+        assert_eq!(rows[2].key, "task-m");
+        assert_eq!(rows[2].state, RailItemState::Unknown);
+        // Terminal task timestamp is ordered descending before older terminal tasks.
+        let mut done_old = task("task-1", TaskPhase::Terminal);
+        done_old.finished_at_ms = Some(10);
+        let mut done_new = task("task-2", TaskPhase::Terminal);
+        done_new.finished_at_ms = Some(200);
+        let done_rows = background_task_rows(&[done_old, done_new]);
+        assert_eq!(done_rows[0].key, "task-2");
+        assert_eq!(done_rows[1].key, "task-1");
+    }
+
+    #[test]
+    fn rail_activity_waiting_approval_and_elapsed_and_disambiguation() {
+        assert_eq!(format_compact_elapsed(1_000, 1_000), "0s");
+        assert_eq!(format_compact_elapsed(5_000, 1_000), "0s");
+        assert_eq!(format_compact_elapsed(0, 45_999), "45s");
+        assert_eq!(format_compact_elapsed(0, 59_000), "59s");
+        assert_eq!(format_compact_elapsed(0, 60_000), "1m");
+        assert_eq!(format_compact_elapsed(0, 185_000), "3m");
+        assert_eq!(format_compact_elapsed(0, 3_600_000), "1h");
+        assert_eq!(format_compact_elapsed(0, 3_720_000), "1h2m");
+
+        let mut wait = agent("/root/a1", AgentStatus::Running);
+        wait.task_line = Some("Reviewer".into());
+        wait.waiting_for_approval = true;
+        wait.segment_started_at = Some("2026-10-13T12:00:00Z".into());
+
+        let mut interrupted = agent("/root/b2", AgentStatus::Interrupted);
+        interrupted.task_line = Some("Reviewer".into());
+
+        let mut unique = agent("/root/nested/b2", AgentStatus::Running);
+        unique.task_line = Some("Unique task".into());
+
+        let rows = subagent_rows(&[wait, interrupted, unique]);
+        assert_eq!(rows[0].state, RailItemState::WaitingApproval);
+        assert!(rows[0].is_active());
+        assert_eq!(rows[0].disambiguator.as_deref(), Some("a1"));
+        assert!(rows[0].started_at_ms.is_some());
+        assert_eq!(rows[1].state, RailItemState::Interrupted);
+        assert!(!rows[1].is_active());
+        assert_eq!(rows[1].disambiguator.as_deref(), Some("b2"));
+        assert_eq!(rows[2].disambiguator, None);
+
+        // Nested leaf collision uses relative path without `/root/`.
+        let mut n1 = agent("/root/p1/worker", AgentStatus::Running);
+        n1.task_line = Some("Same".into());
+        let mut n2 = agent("/root/p2/worker", AgentStatus::Running);
+        n2.task_line = Some("Same".into());
+        let nested = subagent_rows(&[n1, n2]);
+        assert_eq!(nested[0].disambiguator.as_deref(), Some("p1/worker"));
+        assert_eq!(nested[1].disambiguator.as_deref(), Some("p2/worker"));
     }
 
     #[test]

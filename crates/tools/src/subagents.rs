@@ -83,6 +83,7 @@ impl AgentSnapshot {
             message: self.message.clone(),
             result_truncated: self.result_truncated,
             session_path: self.session_path.clone(),
+            waiting_for_approval: self.waiting_for_approval,
             reload_failure: self.reload_failure.clone(),
             task_line: None,
             activity_name: None,
@@ -529,6 +530,8 @@ pub struct AgentSnapshot {
     pub activity_summary: Option<String>,
     #[serde(default)]
     pub segment_started_at: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub waiting_for_approval: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -364,12 +364,13 @@ impl PreparedPresentationCache {
             let state = shared.tree.lock().unwrap_or_else(|e| e.into_inner());
             let sid = &self.entry.association.agent_id;
             let matched = state.nodes_by_session.get(sid).is_some_and(|node| {
-                let resident = state.runtimes_by_session.contains_key(sid);
-                let active_turn_id = state
-                    .runtimes_by_session
-                    .get(sid)
-                    .and_then(|rt| rt.active_turn_id.clone());
-                node.to_snapshot(resident, active_turn_id) == self.entry.association.snapshot
+                let runtime = state.runtimes_by_session.get(sid);
+                let resident = runtime.is_some();
+                let active_turn_id = runtime.and_then(|rt| rt.active_turn_id.clone());
+                let waiting_for_approval = runtime
+                    .is_some_and(|rt| rt.permission_waiting_count.load(Ordering::SeqCst) > 0);
+                node.to_snapshot(resident, active_turn_id, waiting_for_approval)
+                    == self.entry.association.snapshot
             });
             (matched, ())
         };
@@ -3349,12 +3350,12 @@ impl AgentTreeManager {
     pub fn snapshot(&self, session_id: &str) -> Option<AgentSnapshot> {
         let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
         let node = state.nodes_by_session.get(session_id)?;
-        let resident = state.runtimes_by_session.contains_key(session_id);
-        let active_turn_id = state
-            .runtimes_by_session
-            .get(session_id)
-            .and_then(|rt| rt.active_turn_id.clone());
-        Some(node.to_snapshot(resident, active_turn_id))
+        let runtime = state.runtimes_by_session.get(session_id);
+        let resident = runtime.is_some();
+        let active_turn_id = runtime.and_then(|rt| rt.active_turn_id.clone());
+        let waiting_for_approval =
+            runtime.is_some_and(|rt| rt.permission_waiting_count.load(Ordering::SeqCst) > 0);
+        Some(node.to_snapshot(resident, active_turn_id, waiting_for_approval))
     }
 
     pub fn pending_inbox_len(&self, session_id: &str) -> usize {
@@ -3722,6 +3723,14 @@ impl AgentTreeManager {
             None
         };
 
+        let waiting_notifier: Arc<dyn Fn(&str) + Send + Sync> = {
+            let shared = Arc::downgrade(&self.shared);
+            Arc::new(move |sid: &str| {
+                if let Some(shared) = shared.upgrade() {
+                    emit_subagent_updated(&shared, sid);
+                }
+            })
+        };
         let req = SpawnRequest {
             parent_cache_seed,
             parent_cache_lineage: fork_snap.cache_lineage,
@@ -3747,6 +3756,7 @@ impl AgentTreeManager {
             caller_taint: None,
             inbox_drainer: Some(node_drainer),
             waiting_counter: Some(Arc::clone(&waiting_counter)),
+            waiting_notifier: Some(waiting_notifier),
             child_control_slot,
         };
 
@@ -5219,6 +5229,14 @@ impl AgentTreeManager {
         if let Some(live_providers) = self.shared.config_resolver.live_catalog_provider_origins() {
             reload_origins.providers = live_providers;
         }
+        let waiting_notifier: Arc<dyn Fn(&str) + Send + Sync> = {
+            let shared = Arc::downgrade(&self.shared);
+            Arc::new(move |sid: &str| {
+                if let Some(shared) = shared.upgrade() {
+                    emit_subagent_updated(&shared, sid);
+                }
+            })
+        };
         let reload_req = ReloadRequest {
             pending_task_cache_key,
             config,
@@ -5239,6 +5257,7 @@ impl AgentTreeManager {
             caller_taint: Some(Arc::clone(&caller_taint)),
             inbox_drainer: Some(node_drainer),
             waiting_counter: Some(waiting_counter),
+            waiting_notifier: Some(waiting_notifier),
             child_control_slot,
         };
 
@@ -7294,12 +7313,12 @@ impl AgentTreeManager {
                     )
             })
             .map(|(sid, node)| {
-                let resident = state.runtimes_by_session.contains_key(sid);
-                let active_turn_id = state
-                    .runtimes_by_session
-                    .get(sid)
-                    .and_then(|rt| rt.active_turn_id.clone());
-                node.to_snapshot(resident, active_turn_id)
+                let runtime = state.runtimes_by_session.get(sid);
+                let resident = runtime.is_some();
+                let active_turn_id = runtime.and_then(|rt| rt.active_turn_id.clone());
+                let waiting_for_approval = runtime
+                    .is_some_and(|rt| rt.permission_waiting_count.load(Ordering::SeqCst) > 0);
+                node.to_snapshot(resident, active_turn_id, waiting_for_approval)
             })
             .collect();
         out.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
@@ -9888,12 +9907,12 @@ fn emit_subagent_updated(shared: &Arc<SharedTree>, session_id: &str) {
         if !is_committed {
             return;
         }
-        let resident = state.runtimes_by_session.contains_key(session_id);
-        let active_turn_id = state
-            .runtimes_by_session
-            .get(session_id)
-            .and_then(|rt| rt.active_turn_id.clone());
-        node.to_snapshot(resident, active_turn_id)
+        let runtime = state.runtimes_by_session.get(session_id);
+        let resident = runtime.is_some();
+        let active_turn_id = runtime.and_then(|rt| rt.active_turn_id.clone());
+        let waiting_for_approval =
+            runtime.is_some_and(|rt| rt.permission_waiting_count.load(Ordering::SeqCst) > 0);
+        node.to_snapshot(resident, active_turn_id, waiting_for_approval)
     };
     if matches!(
         events.send(SessionEvent::SubagentUpdated { snapshot }),
@@ -11251,7 +11270,7 @@ fn node_to_record(node: &mut TreeNode, resident: bool) -> Result<AgentRecord, Su
         SubagentError::Persistence("missing creation_config on child node".into())
     })?;
     node.persist_seq = node.persist_seq.saturating_add(1);
-    let snapshot = node.to_snapshot(resident, None);
+    let snapshot = node.to_snapshot(resident, None, false);
     Ok(AgentRecord {
         history_only: node.history_only,
         version: AGENT_RECORD_VERSION,
@@ -11304,7 +11323,7 @@ fn node_to_record_readonly(node: &TreeNode, resident: bool) -> Result<AgentRecor
         reload_failure: node.reload_failure,
         undelivered_result_reason: node.undelivered_result_reason.clone(),
         creation_config,
-        snapshot: node.to_snapshot(resident, None),
+        snapshot: node.to_snapshot(resident, None, false),
         created_at: node.created_at.clone(),
         updated_at: node.updated_at.clone(),
         last_used_seq: node.last_used_seq,
@@ -11335,13 +11354,13 @@ fn targeted_association(
     let record = if parent == root {
         let state = shared.tree.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(node) = state.nodes_by_session.get(id).filter(|n| !n.is_root()) {
-            let resident = state.runtimes_by_session.contains_key(id);
-            let live_turn = state
-                .runtimes_by_session
-                .get(id)
-                .and_then(|rt| rt.active_turn_id.clone());
+            let runtime = state.runtimes_by_session.get(id);
+            let resident = runtime.is_some();
+            let live_turn = runtime.and_then(|rt| rt.active_turn_id.clone());
+            let waiting_for_approval =
+                runtime.is_some_and(|rt| rt.permission_waiting_count.load(Ordering::SeqCst) > 0);
             let mut snapshot = node
-                .to_snapshot(resident, live_turn.clone())
+                .to_snapshot(resident, live_turn.clone(), waiting_for_approval)
                 .clone_for_projection(minimal);
             if let Some(turn_id) = live_turn {
                 snapshot.last_turn_id = Some(turn_id);

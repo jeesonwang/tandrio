@@ -313,6 +313,8 @@ pub struct TuiView {
     pub(crate) rail_task_group: super::rail::activity::RailGroupState,
     rail_subagent_group: super::rail::activity::RailGroupState,
     rail_running_cells: Vec<Position>,
+    rail_has_elapsed_rows: bool,
+    last_rail_elapsed_sec: Option<i64>,
     /// Activation eligibility is revoked on a failed frame without losing geometry.
     rail_frame_valid: bool,
     /// Set only by successful-frame visibility integration; false until committed.
@@ -518,6 +520,8 @@ impl TuiView {
             rail_task_group: Default::default(),
             rail_subagent_group: Default::default(),
             rail_running_cells: Vec::new(),
+            rail_has_elapsed_rows: false,
+            last_rail_elapsed_sec: None,
             rail_frame_valid: false,
             rail_task_demand: false,
             rail_task_refresh_requested: false,

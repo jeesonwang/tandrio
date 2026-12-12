@@ -137,6 +137,8 @@ pub(crate) fn remove_staged_artifacts_sync(session_path: &Path, images_dir: &Pat
     }
 }
 
+pub type WaitingNotifier = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SpawnRequest {
     pub parent_cache_lineage: chat::CacheLineage,
@@ -163,6 +165,7 @@ pub struct SpawnRequest {
     pub caller_taint: Option<Arc<CallerTaintSession>>,
     pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
     pub waiting_counter: Option<Arc<AtomicUsize>>,
+    pub waiting_notifier: Option<WaitingNotifier>,
     pub child_control_slot: Option<Arc<dyn AgentControl>>,
 }
 
@@ -189,6 +192,7 @@ pub struct ReloadRequest {
     pub caller_taint: Option<Arc<CallerTaintSession>>,
     pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
     pub waiting_counter: Option<Arc<AtomicUsize>>,
+    pub waiting_notifier: Option<WaitingNotifier>,
     pub child_control_slot: Option<Arc<dyn AgentControl>>,
 }
 
@@ -817,6 +821,7 @@ impl ChildSessionFactory {
                 caller_taint,
                 req.inbox_drainer,
                 req.waiting_counter,
+                req.waiting_notifier,
                 req.child_control_slot,
                 Some(overrides),
                 inherited_reads,
@@ -876,6 +881,7 @@ impl ChildSessionFactory {
             caller_taint,
             req.inbox_drainer,
             req.waiting_counter,
+            req.waiting_notifier,
             req.child_control_slot,
             None,
             Default::default(),
@@ -993,6 +999,7 @@ impl ChildSessionFactory {
         caller_taint: Option<Arc<CallerTaintSession>>,
         inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
         waiting_counter: Option<Arc<AtomicUsize>>,
+        waiting_notifier: Option<WaitingNotifier>,
         child_control_slot: Option<Arc<dyn AgentControl>>,
         precomputed_overrides: Option<Option<ChildBridgeOverrides>>,
         inherited_reads: tools::FileReadSnapshot,
@@ -1076,12 +1083,18 @@ impl ChildSessionFactory {
             _ => parent_delivery.clone(),
         };
 
-        let permission = Arc::new(ChildPermissionHandle::new(
+        let mut child_permission = ChildPermissionHandle::new(
             Arc::clone(&self.permission),
             agent_path.clone(),
             child_session_id.clone(),
             waiting_counter,
-        )) as Arc<dyn PermissionHandle>;
+        );
+        if let Some(notifier) = waiting_notifier {
+            let sid = child_session_id.clone();
+            child_permission =
+                child_permission.with_waiting_notifier(Arc::new(move || notifier(&sid)));
+        }
+        let permission = Arc::new(child_permission) as Arc<dyn PermissionHandle>;
 
         let explicit_discovery = self.inherited.as_ref().is_some_and(|inherited| {
             crate::discovery_backend::uses_explicit_discovery(
@@ -1557,6 +1570,7 @@ mod tests {
                 caller_taint: None,
                 inbox_drainer: Some(drainer.clone()),
                 waiting_counter: Some(Arc::clone(&waiting_counter)),
+                waiting_notifier: None,
                 child_control_slot: None,
             })
             .await
@@ -1717,6 +1731,7 @@ mod tests {
                 caller_taint: None,
                 inbox_drainer: None,
                 waiting_counter: None,
+                waiting_notifier: None,
                 child_control_slot: None,
             })
             .await
@@ -1795,6 +1810,7 @@ mod tests {
                     caller_taint: None,
                     inbox_drainer: None,
                     waiting_counter: None,
+                    waiting_notifier: None,
                     child_control_slot: None,
                 },
                 Arc::clone(&handle_slot),
@@ -1844,6 +1860,7 @@ mod tests {
                 caller_taint: None,
                 inbox_drainer: None,
                 waiting_counter: None,
+                waiting_notifier: None,
                 child_control_slot: None,
             },
             Arc::clone(&handle_slot2),
@@ -2007,6 +2024,7 @@ mod tests {
                 caller_taint: None,
                 inbox_drainer: None,
                 waiting_counter: None,
+                waiting_notifier: None,
                 child_control_slot: None,
             })
             .await
@@ -2063,6 +2081,7 @@ mod tests {
                 caller_taint: None,
                 inbox_drainer: None,
                 waiting_counter: None,
+                waiting_notifier: None,
                 child_control_slot: Some(Arc::clone(&slot)),
             })
             .await
@@ -2161,6 +2180,7 @@ mod tests {
                 caller_taint: None,
                 inbox_drainer: None,
                 waiting_counter: None,
+                waiting_notifier: None,
                 child_control_slot: None,
             })
             .await
@@ -2209,6 +2229,7 @@ mod tests {
                 caller_taint: None,
                 inbox_drainer: None,
                 waiting_counter: None,
+                waiting_notifier: None,
                 child_control_slot: None,
             })
             .await
@@ -2384,6 +2405,7 @@ mod tests {
                         caller_taint: None,
                         inbox_drainer: None,
                         waiting_counter: None,
+                        waiting_notifier: None,
                         child_control_slot: None,
                     },
                     slot.clone(),
@@ -2574,6 +2596,7 @@ mod tests {
                     caller_taint: None,
                     inbox_drainer: None,
                     waiting_counter: None,
+                    waiting_notifier: None,
                     child_control_slot: None,
                 })
                 .await
@@ -2652,6 +2675,7 @@ mod tests {
                     caller_taint: None,
                     inbox_drainer: None,
                     waiting_counter: None,
+                    waiting_notifier: None,
                     child_control_slot: None,
                 })
                 .await
@@ -2726,6 +2750,7 @@ mod tests {
                     caller_taint: None,
                     inbox_drainer: None,
                     waiting_counter: None,
+                    waiting_notifier: None,
                     child_control_slot: None,
                 })
                 .await
@@ -2812,6 +2837,7 @@ mod tests {
                     caller_taint: None,
                     inbox_drainer: None,
                     waiting_counter: None,
+                    waiting_notifier: None,
                     child_control_slot: None,
                 })
                 .await
@@ -2892,6 +2918,7 @@ mod tests {
                     caller_taint: None,
                     inbox_drainer: None,
                     waiting_counter: None,
+                    waiting_notifier: None,
                     child_control_slot: None,
                 })
                 .await
@@ -2959,6 +2986,7 @@ mod tests {
                     caller_taint: None,
                     inbox_drainer: None,
                     waiting_counter: None,
+                    waiting_notifier: None,
                     child_control_slot: None,
                 })
                 .await

@@ -225,7 +225,12 @@ impl TreeNode {
         self.parent_session_id.is_none() || self.canonical_path == AgentPath::ROOT_STR
     }
 
-    pub fn to_snapshot(&self, resident: bool, active_turn_id: Option<String>) -> AgentSnapshot {
+    pub fn to_snapshot(
+        &self,
+        resident: bool,
+        active_turn_id: Option<String>,
+        waiting_for_approval: bool,
+    ) -> AgentSnapshot {
         AgentSnapshot {
             root_session_id: self.root_session_id.clone(),
             session_id: self.session_id.clone(),
@@ -249,6 +254,7 @@ impl TreeNode {
             activity_name: self.activity_name.clone(),
             activity_summary: self.activity_summary.clone(),
             segment_started_at: self.segment_started_at.clone(),
+            waiting_for_approval: resident && waiting_for_approval,
         }
     }
 }

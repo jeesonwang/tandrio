@@ -30,6 +30,7 @@ impl TuiView {
         self.rail_frame_valid = false;
         self.rail_task_demand = false;
         self.rail_running_cells.clear();
+        self.rail_has_elapsed_rows = false;
     }
 
     pub(super) fn commit_frame(
@@ -83,6 +84,10 @@ impl TuiView {
         self.geometry.rail_lists = rail_paint.lists;
         self.geometry.todo_list_area = todo_hit;
         self.rail_running_cells = rail_paint.running_cells;
+        self.rail_has_elapsed_rows = rail_paint.has_elapsed_rows;
+        self.last_rail_elapsed_sec = rail_paint
+            .has_elapsed_rows
+            .then(|| chrono::Utc::now().timestamp());
         self.rail_task_demand = rail_task_demand;
         self.rail_frame_valid = true;
         for (kind, scroll) in rail_scrolls {

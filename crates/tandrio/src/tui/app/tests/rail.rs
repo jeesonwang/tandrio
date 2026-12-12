@@ -78,6 +78,7 @@ fn running_agent(task: &str) -> AgentSnapshot {
         activity_name: None,
         activity_summary: None,
         segment_started_at: None,
+        waiting_for_approval: false,
     }
 }
 
@@ -426,6 +427,7 @@ fn rail_paints_changes_and_running() {
     v.set_running_tasks(&[tools::RunningTaskSnapshot {
         id: "task-1".to_string(),
         command: "cargo test".to_string(),
+        started_at_ms: 0,
     }]);
     v.draw().unwrap();
     assert_eq!(v.geometry.transcript_area.width, 45, "{}", v.test_backend());
@@ -1779,9 +1781,12 @@ fn rail_retains_terminal_titles_and_closes_without_history() {
 
         let squeezed = rail_plan(3, false, &[], &todos, &view.changes, &[]);
         assert!(!squeezed.closed);
-        assert_eq!(squeezed.todo, RailTodoMode::Card);
-        assert!(rail_plan_changes(&squeezed).is_none());
-        assert_eq!(squeezed.occupied_rows(), 3);
+        assert_eq!(squeezed.todo, RailTodoMode::Summary);
+        assert_eq!(
+            rail_plan_changes(&squeezed),
+            Some(crate::tui::rail::RailChanges::Status(label))
+        );
+        assert_eq!(squeezed.occupied_rows(), 2);
 
         let one = rail_plan(1, false, &[], &[], &view.changes, &[]);
         assert!(!one.closed);
@@ -1830,6 +1835,7 @@ fn rail_child_view_keeps_the_parent_column() {
     view.set_running_tasks(&[tools::RunningTaskSnapshot {
         id: "task-parent".to_string(),
         command: "cargo test".to_string(),
+        started_at_ms: 0,
     }]);
     view.draw().expect("parent rail");
     assert!(rail_is_open(&view), "{}", view.test_backend());
@@ -2058,6 +2064,7 @@ fn rail_presentation_empty_unavailable_does_not_hold_the_column_open() {
         v.set_running_tasks(&[tools::RunningTaskSnapshot {
             id: "bg".into(),
             command: "sleep 9".into(),
+            started_at_ms: 0,
         }]);
         v.draw().unwrap();
         assert!(buffer_has(&v, "sleep 9"));
@@ -2075,6 +2082,7 @@ fn rail_presentation_empty_unavailable_yields_before_live_content() {
     let running = [tools::RunningTaskSnapshot {
         id: "bg".into(),
         command: "sleep 9".into(),
+        started_at_ms: 0,
     }];
     let roomy = rail_plan(4, false, &[], &[], &changes, &running);
     assert_eq!(
@@ -2128,6 +2136,7 @@ fn rail_presentation_all_blocks_keep_gutters_after_resize() {
             v.set_running_tasks(&[tools::RunningTaskSnapshot {
                 id: "bg".into(),
                 command: "中文👩‍💻long-command-".repeat(8),
+                started_at_ms: 0,
             }]);
             for height in [40, 24, 16, 40] {
                 v.test_backend_mut().resize(width, height);
@@ -2252,7 +2261,7 @@ fn rail_control_click_uses_committed_hit_geometry_without_changing_focus() {
                     crate::tui::rail::activity::RailGroupKind::Subagents,
                 )
         })
-        .copied()
+        .cloned()
         .unwrap();
     assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
     assert!(v.rail_control_arm.is_some());
@@ -2295,7 +2304,7 @@ fn clicking_rail_changes_summary_opens_changes_panel() {
         .rail_controls
         .iter()
         .find(|(control, _)| *control == RailControl::OpenChanges)
-        .copied()
+        .cloned()
         .expect("rail changes control rect");
 
     // Press inside and release outside cancels arm and returns None.

@@ -1,8 +1,10 @@
 use super::*;
-use crate::tui::rail::activity::{RailFilter, RailGroupKind, RailItemState};
+use crate::tui::rail::activity::{
+    format_compact_elapsed, RailFilter, RailGroupKind, RailItemState,
+};
 use crate::tui::rail::{RailActivityGroupPlan, RailControl};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct RailControlArm {
     pub(super) control: RailControl,
     pub(super) rect: Rect,
@@ -25,7 +27,7 @@ impl TuiView {
             .iter()
             .find(|(_, rect)| rect.contains(position))
             .map(|(control, rect)| RailControlArm {
-                control: *control,
+                control: control.clone(),
                 rect: *rect,
                 geometry_generation: self.geometry.rail_generation,
                 session_epoch: self.session_epoch,
@@ -56,6 +58,13 @@ impl TuiView {
                 self.cancel_esc_arm();
                 return Some(InputEvent::OpenChanges);
             }
+            RailControl::OpenSubagent(canonical_path) => {
+                self.cancel_esc_arm();
+                self.subagent_open_from_list = false;
+                self.subagent_open_request = Some(canonical_path);
+                self.dirty = true;
+                return None;
+            }
             RailControl::ToggleGroup(k) | RailControl::ToggleFilter(k) => k,
         };
         let plan = self.plan_rail_at(self.geometry.rail_area.height);
@@ -74,7 +83,7 @@ impl TuiView {
                     self.rail_task_refresh_requested = true;
                 }
             }
-            RailControl::OpenChanges => unreachable!(),
+            RailControl::OpenChanges | RailControl::OpenSubagent(_) => unreachable!(),
         }
         self.dirty = true;
         None
@@ -120,6 +129,7 @@ pub(super) struct RailActivityPaint {
     pub(super) controls: Vec<(RailControl, Rect)>,
     pub(super) lists: Vec<(RailGroupKind, Rect)>,
     pub(super) running_cells: Vec<Position>,
+    pub(super) has_elapsed_rows: bool,
 }
 
 /// Translate content-relative planned geometry into the final rail content area.
@@ -140,6 +150,7 @@ pub(super) fn paint_activity_group(
     plan: &RailActivityGroupPlan,
     area: Rect,
     tick: u64,
+    now_ms: i64,
     theme: ThemePreference,
 ) -> RailActivityPaint {
     let mut paint = RailActivityPaint::default();
@@ -202,17 +213,57 @@ pub(super) fn paint_activity_group(
                         .push(Position::new(list.x, list.y + offset as u16));
                     (FRAMES[tick as usize % FRAMES.len()], RUNNING)
                 }
+                RailItemState::WaitingApproval => ("◆", WRITING),
                 RailItemState::Completed => ("✓", ACCENT_SUCCESS),
                 RailItemState::Errored => ("!", ACCENT_ERROR),
                 RailItemState::Interrupted => ("∥", MUTED),
                 RailItemState::Shutdown => ("×", MUTED),
                 RailItemState::Unknown => ("?", MUTED),
             };
-            let label = truncate_ellipsis(&row.label, width.saturating_sub(2));
-            paint.lines.push(Line::from(vec![
+            let elapsed_suffix = if row.is_active() {
+                row.started_at_ms
+                    .map(|started| format!(" {}", format_compact_elapsed(started, now_ms)))
+            } else {
+                None
+            };
+            if elapsed_suffix.is_some() {
+                paint.has_elapsed_rows = true;
+            }
+            let disambiguator_suffix = row.disambiguator.as_deref().map(|d| format!(" ({d})"));
+            let body_width = width.saturating_sub(2);
+            let e_cols = elapsed_suffix
+                .as_deref()
+                .map_or(0, UnicodeWidthStr::width);
+            let e_str = if e_cols < body_width {
+                elapsed_suffix.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let e_used = UnicodeWidthStr::width(e_str.as_str());
+            let d_str = match disambiguator_suffix {
+                Some(d) if body_width > e_used + UnicodeWidthStr::width(d.as_str()) + 1 => d,
+                _ => String::new(),
+            };
+            let d_used = UnicodeWidthStr::width(d_str.as_str());
+            let label_budget = body_width.saturating_sub(e_used + d_used);
+            let label = truncate_ellipsis(&row.label, label_budget);
+            let mut spans = vec![
                 Span::styled(icon, Style::default().fg(rgb(color))),
                 Span::styled(format!(" {label}"), Style::default().fg(rgb(fg))),
-            ]));
+            ];
+            if !d_str.is_empty() {
+                spans.push(Span::styled(d_str, Style::default().fg(rgb(MUTED))));
+            }
+            if !e_str.is_empty() {
+                spans.push(Span::styled(e_str, Style::default().fg(rgb(MUTED))));
+            }
+            paint.lines.push(Line::from(spans));
+            if plan.kind == RailGroupKind::Subagents {
+                paint.controls.push((
+                    RailControl::OpenSubagent(row.key.clone()),
+                    Rect::new(list.x, list.y + offset as u16, list.width, 1),
+                ));
+            }
         }
     }
     let link = placed(plan.link, area);

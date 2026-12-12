@@ -1008,6 +1008,7 @@ mod tests {
                 activity_name: None,
                 activity_summary: None,
                 segment_started_at: None,
+                waiting_for_approval: false,
             },
             created_at: "2026-11-24T00:00:00.000Z".to_string(),
             updated_at: "2026-11-24T00:00:00.000Z".to_string(),

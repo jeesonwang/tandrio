@@ -668,8 +668,24 @@ fn expand_hint(width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
         .collect()
 }
 
-fn scope_rows(label: &str, width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
-    wrap_card_lines(&format!("Session approval: {label}"), width)
+fn child_agent_scope(state: &PermissionCardState) -> Option<&str> {
+    state
+        .source_agent_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.source_agent_id.as_deref().filter(|s| !s.is_empty()))
+}
+
+fn scope_rows(
+    state: &PermissionCardState,
+    label: &str,
+    width: usize,
+) -> Vec<(Line<'static>, SelectionJoiner)> {
+    let text = match child_agent_scope(state) {
+        Some(agent) => format!("Applies to: {label} (subagent {agent} session only)"),
+        None => format!("Session approval: {label}"),
+    };
+    wrap_card_lines(&text, width)
         .into_iter()
         .map(|text| {
             (
@@ -786,9 +802,9 @@ fn mcp_body_rows(
                 SelectionJoiner::Newline,
             ));
         }
-        if state.can_allow_session && !header_clear {
+        if state.can_allow_session && (child_agent_scope(state).is_some() || !header_clear) {
             if let Some(label) = state.grant_label.as_deref() {
-                rows.extend(scope_rows(label, width));
+                rows.extend(scope_rows(state, label, width));
             }
         }
         if needs_collapse {
@@ -817,7 +833,7 @@ fn mcp_body_rows(
     rows.extend(plain_rows(&arg_text, width));
     if state.can_allow_session {
         if let Some(label) = state.grant_label.as_deref() {
-            rows.extend(scope_rows(label, width));
+            rows.extend(scope_rows(state, label, width));
         }
     }
     rows
@@ -872,8 +888,11 @@ fn body_rows_with_joiners(
         prefix_rows.extend(plain_rows(&state.summary, width));
         if state.can_allow_session {
             if let Some(label) = state.grant_label.as_deref() {
-                if state.expanded || !non_mcp_scope_clearly_shown(state, label, false, width) {
-                    prefix_rows.extend(scope_rows(label, width));
+                if child_agent_scope(state).is_some()
+                    || state.expanded
+                    || !non_mcp_scope_clearly_shown(state, label, false, width)
+                {
+                    prefix_rows.extend(scope_rows(state, label, width));
                 }
             }
         }
@@ -902,8 +921,10 @@ fn body_rows_with_joiners(
         prefix_rows.extend(detail_rows.into_iter().take(detail_keep));
         if state.can_allow_session {
             if let Some(label) = state.grant_label.as_deref() {
-                if !non_mcp_scope_clearly_shown(state, label, collapsed_truncated, width) {
-                    prefix_rows.extend(scope_rows(label, width));
+                if child_agent_scope(state).is_some()
+                    || !non_mcp_scope_clearly_shown(state, label, collapsed_truncated, width)
+                {
+                    prefix_rows.extend(scope_rows(state, label, width));
                 }
             }
         }
@@ -914,8 +935,11 @@ fn body_rows_with_joiners(
     prefix_rows.extend(detail_rows);
     if state.can_allow_session {
         if let Some(label) = state.grant_label.as_deref() {
-            if state.expanded || !non_mcp_scope_clearly_shown(state, label, false, width) {
-                prefix_rows.extend(scope_rows(label, width));
+            if child_agent_scope(state).is_some()
+                || state.expanded
+                || !non_mcp_scope_clearly_shown(state, label, false, width)
+            {
+                prefix_rows.extend(scope_rows(state, label, width));
             }
         }
     }

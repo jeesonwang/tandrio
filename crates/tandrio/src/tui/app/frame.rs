@@ -398,25 +398,25 @@ impl TuiView {
             );
         }
         let palette = todo_palette(theme);
+        let rail_now_ms = chrono::Utc::now().timestamp_millis();
+        let rail_ctx = RailPaintCtx {
+            todos: &self.todos,
+            palette,
+            scroll: self.todo_scroll,
+            tick: self.animation_tick,
+            now_ms: rail_now_ms,
+            theme,
+        };
         let mut rail_paint = rail_frame
             .as_ref()
-            .map(|frame| {
-                rail_content_lines(
-                    frame,
-                    screen.rail,
-                    &self.todos,
-                    palette,
-                    self.todo_scroll,
-                    self.animation_tick,
-                    theme,
-                )
-            })
+            .map(|frame| rail_content_lines(frame, screen.rail, &rail_ctx))
             .unwrap_or_default();
         let rail_obscured = self.modal_card_open();
         if rail_obscured {
             rail_paint.controls.clear();
             rail_paint.lists.clear();
             rail_paint.running_cells.clear();
+            rail_paint.has_elapsed_rows = false;
         }
         let rail_task_demand = rail_frame.as_ref().is_some_and(|frame| {
             frame.activity_groups().any(|plan| {
@@ -1138,14 +1138,19 @@ fn rail_content_rect(rail: Rect) -> Rect {
     )
 }
 
-fn rail_content_lines(
-    frame: &RailFrame,
-    rail: Rect,
-    todos: &[tools::TodoItem],
+struct RailPaintCtx<'a> {
+    todos: &'a [tools::TodoItem],
     palette: TodoPalette,
     scroll: usize,
     tick: u64,
+    now_ms: i64,
     theme: ThemePreference,
+}
+
+fn rail_content_lines(
+    frame: &RailFrame,
+    rail: Rect,
+    ctx: &RailPaintCtx<'_>,
 ) -> RailActivityPaint {
     let width = usize::from(rail_content_rect(rail).width);
     if width == 0 || rail.height == 0 || frame.closed {
@@ -1159,11 +1164,18 @@ fn rail_content_lines(
         }
         match piece {
             RailPiece::Activity(plan) => {
-                let group = paint_activity_group(plan, rail_content_rect(rail), tick, theme);
+                let group = paint_activity_group(
+                    plan,
+                    rail_content_rect(rail),
+                    ctx.tick,
+                    ctx.now_ms,
+                    ctx.theme,
+                );
                 rows.extend(group.lines);
                 paint.controls.extend(group.controls);
                 paint.lists.extend(group.lists);
                 paint.running_cells.extend(group.running_cells);
+                paint.has_elapsed_rows |= group.has_elapsed_rows;
             }
             RailPiece::Changes(changes) => {
                 paint_changes(&mut rows, *changes, width);
@@ -1174,12 +1186,12 @@ fn rail_content_lines(
             }
             RailPiece::Todo => {
                 let lines = match frame.todo {
-                    RailTodoMode::Summary => render_todo_summary(todos, width, palette),
+                    RailTodoMode::Summary => render_todo_summary(ctx.todos, width, ctx.palette),
                     RailTodoMode::Card => render_todo_list_in(
-                        todos,
+                        ctx.todos,
                         Rect::new(0, 0, width as u16, frame.todo_rows),
-                        palette,
-                        scroll,
+                        ctx.palette,
+                        ctx.scroll,
                     ),
                     RailTodoMode::Absent | RailTodoMode::LeftStack => Vec::new(),
                 };

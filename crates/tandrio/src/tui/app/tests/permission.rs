@@ -252,6 +252,7 @@ async fn once_permission_keys_mouse_and_line_offer_only_the_two_displayed_choice
     view.set_running_tasks(&[tools::RunningTaskSnapshot {
         id: "rail-task".into(),
         command: "echo rail fixture".into(),
+        started_at_ms: 0,
     }]);
     view.draw().unwrap();
     let rail = view.geometry.rail_area;
@@ -3255,4 +3256,47 @@ async fn space_in_path_respects_scope_boundary_deduplication() {
     );
     rt.active_ask.take().unwrap().cancel();
     assert_eq!(req2.await, tools::PermissionDecision::Cancelled);
+}
+
+#[test]
+fn child_permission_card_always_states_subagent_session_only_scope() {
+    use crate::ui::PermissionCardSnapshot;
+    use tools::{PermissionPreview, ToolDisplayData};
+
+    let mut v = TuiView::headless_for_test(90, 24);
+    let snap = PermissionCardSnapshot {
+        prompt_id: uuid::Uuid::now_v7(),
+        name: "bash".into(),
+        summary: "cargo test".into(),
+        preview: Some(PermissionPreview {
+            requirement: Default::default(),
+            call_id: "c-child-scope".into(),
+            summary: "cargo test".into(),
+            display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: "cargo test".into(),
+                task_id: None,
+                terminal_id: None,
+            })),
+            source_agent_id: Some("sess-worker".into()),
+            execution_owner: None,
+            source_agent_path: Some("/root/worker-1".into()),
+            source_session_id: Some("sess-worker".into()),
+            classifier_reason: None,
+        }),
+        can_allow_session: true,
+        can_guide: true,
+        grant_label: Some("cargo test".into()),
+    };
+    v.set_permission_card(Some(&snap));
+    v.draw().unwrap();
+    let rendered = buffer_text(&v);
+    assert!(
+        rendered.contains("Applies to: cargo test")
+            && rendered.contains("(subagent /root/worker-1 session only)"),
+        "child ask must explicitly scope session grant to subagent session:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("Session approval:"),
+        "child ask should use `Applies to:` wording rather than ambiguous root wording:\n{rendered}"
+    );
 }

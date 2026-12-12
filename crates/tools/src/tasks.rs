@@ -319,6 +319,7 @@ pub struct TaskSnapshot {
 pub struct RunningTaskSnapshot {
     pub id: String,
     pub command: String,
+    pub started_at_ms: u64,
 }
 
 pub struct BackgroundTask {
@@ -1091,6 +1092,7 @@ impl TaskRegistry {
             rows.push(RunningTaskSnapshot {
                 id: id.clone(),
                 command: task.command.clone(),
+                started_at_ms: task.started_at_ms,
             });
         }
         rows.sort_by(|left, right| left.id.cmp(&right.id));

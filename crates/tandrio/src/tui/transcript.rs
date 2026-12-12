@@ -3125,6 +3125,7 @@ mod tests {
             activity_name: Some("shell".into()),
             activity_summary: Some("original activity".into()),
             segment_started_at: Some(now().to_rfc3339()),
+            waiting_for_approval: false,
         };
         t.push_entry(subagent_row_entry(
             EntryId(99),
@@ -3225,6 +3226,7 @@ mod tests {
             activity_name: None,
             activity_summary: None,
             segment_started_at: Some(now().to_rfc3339()),
+            waiting_for_approval: false,
         };
         t.push_entry(subagent_row_entry(
             EntryId(101),

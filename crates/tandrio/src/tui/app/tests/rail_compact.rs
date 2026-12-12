@@ -70,6 +70,7 @@ fn rail_compact_long_groups_keep_every_logical_row_and_controls() {
             .map(|i| tools::RunningTaskSnapshot {
                 id: format!("task-{i:02}"),
                 command: format!("command {i}"),
+                started_at_ms: 0,
             })
             .collect::<Vec<_>>(),
     );
@@ -77,7 +78,18 @@ fn rail_compact_long_groups_keep_every_logical_row_and_controls() {
     assert!(buffer_has(&v, "Subagents 23"));
     assert!(buffer_has(&v, "Background Tasks"));
     assert_eq!(v.geometry.rail_lists.len(), 2);
-    assert_eq!(v.geometry.rail_controls.len(), 4);
+    let non_row_controls = v
+        .geometry
+        .rail_controls
+        .iter()
+        .filter(|(c, _)| !matches!(c, RailControl::OpenSubagent(_)))
+        .count();
+    assert_eq!(non_row_controls, 4);
+    assert!(v
+        .geometry
+        .rail_controls
+        .iter()
+        .any(|(c, _)| matches!(c, RailControl::OpenSubagent(_))));
     for (_, rect) in &v.geometry.rail_controls {
         assert!(v.geometry.rail_area.contains(Position::new(rect.x, rect.y)));
         assert!(rect.bottom() <= v.geometry.rail_area.bottom());
@@ -394,6 +406,7 @@ fn rail_compact_stale_cache_keeps_new_activity_visible_and_retry_demanded() {
         let running = [tools::RunningTaskSnapshot {
             id: "new-task".into(),
             command: "new active command".into(),
+            started_at_ms: 0,
         }];
         refresh.observe_running(&running);
         v.set_running_tasks(&running);
@@ -603,7 +616,7 @@ fn rail_compact_review_short_terminal_keeps_background_history_controls() {
         Arc::new(Mutex::new(String::new())),
         TaskStatus::Exited(0),
     ));
-    let mut v = TuiView::headless_for_test(80, 7);
+    let mut v = TuiView::headless_for_test(80, 8);
     v.set_subagents(&agents(1, 1));
     bind_unknown(&mut v);
     v.set_rail_task_snapshot(&RailTaskSnapshot {
@@ -632,7 +645,7 @@ fn rail_compact_review_short_terminal_keeps_failed_refresh_visible() {
         Arc::new(Mutex::new(String::new())),
         TaskStatus::Running,
     ));
-    let mut v = TuiView::headless_for_test(80, 8);
+    let mut v = TuiView::headless_for_test(80, 9);
     v.set_subagents(&agents(1, 1));
     bind_unknown(&mut v);
     let mut snapshot = RailTaskSnapshot {
@@ -659,12 +672,20 @@ fn rail_compact_review_short_terminal_keeps_failed_refresh_visible() {
     );
 
     v.set_subagents(&[]);
-    let lone_task = v.plan_rail_at(3);
+    let lone_task = v.plan_rail_at(4);
     let group = lone_task
         .activity_groups()
         .next()
-        .expect("status and controls fit");
+        .expect("status, one item, and controls fit under Tier-2");
     assert_eq!(group.status_area.height, 1);
+    assert_eq!(group.list.height, 1);
+    assert_eq!(group.link.height, 1);
+    v.set_running_tasks(&[]);
+    snapshot.refresh_version += 1;
+    snapshot.records = None;
+    v.set_rail_task_snapshot(&snapshot);
+    let empty_failed = v.plan_rail_at(3);
+    assert!(!empty_failed.closed);
     assert_eq!(group.link.height, 1);
 }
 
@@ -750,7 +771,7 @@ fn rail_compact_mouse_cancel_events_before_and_after_redraw_never_restore_intent
         ] {
             let mut v = mouse_fixture();
             let control = RailControl::ToggleFilter(RailGroupKind::Subagents);
-            let p = control_position(&v, control);
+            let p = control_position(&v, control.clone());
             v.handle_crossterm(mouse_down(p.x, p.y));
             assert!(v.rail_control_arm.is_some(), "{event}");
             match event {
@@ -876,7 +897,7 @@ fn rail_compact_mouse_drag_out_and_back_and_blank_gestures_stay_captured() {
 fn rail_compact_mouse_animation_preserves_click_but_moved_geometry_cancels() {
     let mut v = mouse_fixture();
     let c = RailControl::ToggleFilter(RailGroupKind::BackgroundTasks);
-    let p = control_position(&v, c);
+    let p = control_position(&v, c.clone());
     v.handle_crossterm(mouse_down(p.x, p.y));
     let generation = v.geometry.rail_generation;
     v.tick(v.last_animation_frame + TOOL_ANIMATION_INTERVAL);
@@ -1213,4 +1234,103 @@ fn rail_compact_mouse_completion_covered_cell_keeps_original_wheel_owner() {
     v.handle_crossterm(mouse_scroll(list.x, list.y, true));
     assert_ne!(v.input.selected_slash().unwrap().command(), after_card);
     assert_eq!(v.rail_task_group.scroll, 0);
+}
+
+#[test]
+fn rail_compact_waiting_approval_elapsed_refresh_and_click_navigation() {
+    use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    let started = (Utc::now() - ChronoDuration::seconds(125))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut wait = running_agent("Inspect auth flow");
+    wait.canonical_path = "/root/auth-1".into();
+    wait.session_id = "sid-auth-1".into();
+    wait.waiting_for_approval = true;
+    wait.segment_started_at = Some(started);
+
+    let mut interrupted = running_agent("Paused worker");
+    interrupted.canonical_path = "/root/paused-2".into();
+    interrupted.session_id = "sid-paused-2".into();
+    interrupted.status = AgentStatus::Interrupted;
+
+    v.set_subagents(&[wait, interrupted]);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Subagents 2"));
+    assert!(buffer_has(&v, "◆ Inspect auth"));
+    assert!(buffer_has(&v, "2m"));
+    assert!(!buffer_has(&v, "Paused worker"));
+    // Static WaitingApproval row with elapsed time has no spinner, yet needs_frame() stays true.
+    assert!(v.rail_running_cells.is_empty());
+    assert!(v.needs_frame());
+
+    // Clicking the subagent row requests opening that subagent transcript.
+    let wait_y = find_row(&v, "◆ Inspect auth").unwrap();
+    let (_, row_rect) = v
+        .geometry
+        .rail_controls
+        .iter()
+        .find(|(c, _)| matches!(c, RailControl::OpenSubagent(p) if p == "/root/auth-1"))
+        .expect("clickable OpenSubagent control")
+        .clone();
+    assert_eq!(row_rect.y, wait_y);
+    assert!(v.handle_crossterm(mouse_down(row_rect.x + 1, row_rect.y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(row_rect.x + 1, row_rect.y)).is_none());
+    v.draw().unwrap();
+    assert_eq!(v.active_subagent_path(), Some("/root/auth-1"));
+
+    // Return to root and collapse: elapsed wake ceases; expand when idle -> placeholder is not clickable.
+    v.set_subagents(&[AgentSnapshot {
+        status: AgentStatus::Interrupted,
+        waiting_for_approval: false,
+        ..running_agent("Paused worker")
+    }]);
+    v.draw().unwrap();
+    assert!(!v.needs_frame());
+    click_control(&mut v, RailControl::ToggleGroup(RailGroupKind::Subagents));
+    assert!(buffer_has(&v, "No active subagents"));
+    assert!(!v
+        .geometry
+        .rail_controls
+        .iter()
+        .any(|(c, _)| matches!(c, RailControl::OpenSubagent(_))));
+}
+
+#[test]
+fn rail_compact_collision_disambiguation_and_elapsed_stay_within_27_cols() {
+    use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    let started = (Utc::now() - ChronoDuration::seconds(45))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut a = running_agent("Very long identical reviewer task name");
+    a.canonical_path = "/root/a1".into();
+    a.session_id = "sid-a1".into();
+    a.segment_started_at = Some(started.clone());
+
+    let mut b = running_agent("Very long identical reviewer task name");
+    b.canonical_path = "/root/b2".into();
+    b.session_id = "sid-b2".into();
+    b.segment_started_at = Some(started);
+
+    let mut u = running_agent("Unique task");
+    u.canonical_path = "/root/u3".into();
+    u.session_id = "sid-u3".into();
+
+    v.set_subagents(&[a, b, u]);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "(a1)"));
+    assert!(buffer_has(&v, "(b2)"));
+    assert!(!buffer_has(&v, "(u3)"));
+    let rail = v.geometry.rail_area;
+    for y in rail.y..rail.bottom() {
+        let mut row = String::new();
+        let mut x = rail.x + 2;
+        while x < rail.right() - 1 {
+            let symbol = v.test_backend().buffer()[(x, y)].symbol();
+            row.push_str(symbol);
+            x += UnicodeWidthStr::width(symbol).max(1) as u16;
+        }
+        assert!(UnicodeWidthStr::width(row.as_str()) <= 27, "row={row:?}");
+    }
 }

@@ -792,6 +792,7 @@ fn child_spawn_req(config: ChildSessionConfig) -> SpawnRequest {
         caller_taint: None,
         inbox_drainer: None,
         waiting_counter: None,
+        waiting_notifier: None,
         child_control_slot: None,
     }
 }
@@ -812,6 +813,7 @@ fn child_reload_req(config: ChildSessionConfig, session_path: PathBuf) -> Reload
         caller_taint: None,
         inbox_drainer: None,
         waiting_counter: None,
+        waiting_notifier: None,
         child_control_slot: None,
     }
 }

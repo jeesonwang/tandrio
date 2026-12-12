@@ -1868,6 +1868,7 @@ fn sample_record(
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
+            waiting_for_approval: false,
         },
         created_at: stamp.into(),
         updated_at: stamp.into(),

@@ -15391,6 +15391,7 @@ async fn pc_request_warm_eviction() {
                 caller_taint: None,
                 inbox_drainer: None,
                 waiting_counter: None,
+                waiting_notifier: None,
                 child_control_slot: None,
             })
             .await

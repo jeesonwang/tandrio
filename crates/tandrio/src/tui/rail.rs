@@ -8,8 +8,8 @@ use tools::{
 use crate::tui::todo_list::todo_list_rows;
 use crate::ui::{RailTaskLoadState, RailTaskSnapshot};
 use activity::{
-    background_task_rows, subagent_rows, RailActivityRow, RailFilter, RailGroupKind,
-    RailGroupState, RailItemState,
+    background_task_rows, finalize_background_task_rows, subagent_rows, RailActivityRow,
+    RailFilter, RailGroupKind, RailGroupState, RailItemState,
 };
 use ratatui::layout::Rect;
 
@@ -35,10 +35,11 @@ pub(crate) enum RailTodoMode {
     LeftStack,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RailControl {
     ToggleGroup(RailGroupKind),
     ToggleFilter(RailGroupKind),
+    OpenSubagent(String),
     OpenChanges,
 }
 
@@ -62,8 +63,8 @@ pub(crate) struct RailActivityGroupPlan {
 
 #[derive(Clone, Copy)]
 enum ActivityMinimum {
-    List,
-    Controls,
+    ThreeItems,
+    OneItem,
 }
 
 impl RailActivityGroupPlan {
@@ -106,13 +107,22 @@ impl RailActivityGroupPlan {
         }
     }
 
+    fn chrome_rows(&self) -> usize {
+        if self.expanded {
+            2 + usize::from(self.status.is_some())
+        } else {
+            1
+        }
+    }
+
     fn minimum_rows(&self, minimum: ActivityMinimum) -> usize {
-        match (self.expanded, minimum) {
-            (true, ActivityMinimum::List) => {
-                2 + usize::from(self.status.is_some()) + usize::from(self.body_rows() > 0)
-            }
-            (true, ActivityMinimum::Controls) => 2 + usize::from(self.status.is_some()),
-            _ => 1,
+        if !self.expanded {
+            return 1;
+        }
+        let chrome = self.chrome_rows();
+        match minimum {
+            ActivityMinimum::ThreeItems => chrome + self.body_rows().min(3),
+            ActivityMinimum::OneItem => chrome + usize::from(self.body_rows() > 0),
         }
     }
 
@@ -268,23 +278,24 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
     // and withhold its old total rather than presenting it as authoritative.
     if records.is_none() || status.is_some() {
         for task in input.running {
-            if let Err(index) = tasks.binary_search_by(|row| row.key.cmp(&task.id)) {
+            if !tasks.iter().any(|row| row.key == task.id) {
                 let label = clean_inline(&task.command);
-                tasks.insert(
-                    index,
-                    RailActivityRow {
-                        key: task.id.clone(),
-                        label: if label.is_empty() {
-                            "Background task".into()
-                        } else {
-                            label
-                        },
-                        state: RailItemState::Running,
+                tasks.push(RailActivityRow {
+                    key: task.id.clone(),
+                    label: if label.is_empty() {
+                        "Background task".into()
+                    } else {
+                        label
                     },
-                );
+                    state: RailItemState::Running,
+                    disambiguator: None,
+                    started_at_ms: (task.started_at_ms > 0).then_some(task.started_at_ms as i64),
+                    sort_ts_ms: task.started_at_ms,
+                });
             }
         }
     }
+    finalize_background_task_rows(&mut tasks);
     let total = if status.is_none() {
         records.map(|_| tasks.len())
     } else {
@@ -314,7 +325,7 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
     let card_rows = todo_list_rows(input.todos);
     let mut todo_card = card_rows > 0 && !input.todo_hidden;
     let mut blanks = true;
-    let mut activity_minimum = ActivityMinimum::List;
+    let mut activity_minimum = ActivityMinimum::ThreeItems;
     loop {
         if status_only && card_rows == 0 && subagents.is_none() && running.is_none() {
             return closed_frame(false);
@@ -393,46 +404,44 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
         let agent_slack = agent_height.saturating_sub(agent_min);
         let task_slack = task_height.saturating_sub(task_min);
         if agent_slack > 0 || task_slack > 0 {
-            // When only one list row fits, prefer actual items, then the All view
-            // the user opened, then the group reporting a refresh status.
-            let priority = |group: &RailActivityGroupPlan| {
-                (
-                    !group.rows.is_empty(),
-                    group.filter == RailFilter::All,
-                    group.status.is_some(),
-                )
-            };
-            let shrink_agents = match activity_minimum {
-                ActivityMinimum::List => agent_slack >= task_slack,
-                ActivityMinimum::Controls => {
-                    agent_slack > 0
-                        && (task_slack == 0
-                            || subagents.as_ref().map(priority) <= running.as_ref().map(priority))
+            let mut remaining = excess;
+            while remaining > 0 {
+                let a_slack = agent_height.saturating_sub(agent_min);
+                let t_slack = task_height.saturating_sub(task_min);
+                if a_slack == 0 && t_slack == 0 {
+                    break;
                 }
-            };
-            if shrink_agents {
-                agent_height -= excess.min(agent_slack);
-            } else {
-                task_height -= excess.min(task_slack);
+                let a_list = subagents
+                    .as_ref()
+                    .filter(|_| a_slack > 0)
+                    .map(|p| agent_height.saturating_sub(p.chrome_rows()));
+                let t_list = running
+                    .as_ref()
+                    .filter(|_| t_slack > 0)
+                    .map(|p| task_height.saturating_sub(p.chrome_rows()));
+                match (a_list, t_list) {
+                    (Some(a), Some(t)) if a >= t => agent_height -= 1,
+                    (Some(_), Some(_)) => task_height -= 1,
+                    (Some(_), None) => agent_height -= 1,
+                    (None, Some(_)) => task_height -= 1,
+                    (None, None) => break,
+                }
+                remaining -= 1;
             }
         } else if blanks {
             blanks = false;
+        } else if status_only && changes.is_some() {
+            changes = None;
         } else if let Some(RailChanges::Badge {
             bordered: bordered @ true,
             ..
         }) = &mut changes
         {
             *bordered = false;
-        } else if changes.is_some() {
-            changes = None;
         } else if todo_card {
             todo_card = false;
-        } else if matches!(activity_minimum, ActivityMinimum::List)
-            && running
-                .as_ref()
-                .is_some_and(|plan| subagents.is_some() || plan.status.is_some())
-        {
-            activity_minimum = ActivityMinimum::Controls;
+        } else if matches!(activity_minimum, ActivityMinimum::ThreeItems) {
+            activity_minimum = ActivityMinimum::OneItem;
         } else {
             return closed_frame(card_rows > 0);
         }
@@ -521,6 +530,7 @@ mod tests {
             activity_name: activity.map(|(name, _)| name.to_string()),
             activity_summary: activity.map(|(_, summary)| summary.to_string()),
             segment_started_at: started.map(str::to_string),
+            waiting_for_approval: false,
         }
     }
 
@@ -563,6 +573,7 @@ mod tests {
         RunningTaskSnapshot {
             id: id.to_string(),
             command: command.to_string(),
+            started_at_ms: 0,
         }
     }
 
@@ -839,15 +850,32 @@ mod tests {
             changes_block(&roomy),
             Some(RailChanges::Badge { bordered: true, .. })
         ));
+        // Two-tier height budget: at height 6, Changes degrades to 1-row borderless summary
+        // and Todo degrades to 1-row summary (neither summary is dropped), fitting in 5 rows.
         let tight = show(6, &[], &todos, false, &changes, &running);
         assert!(!tight.closed);
-        assert_eq!(tight.todo, RailTodoMode::Card);
+        assert_eq!(tight.todo, RailTodoMode::Summary);
         assert!(has_running(&tight));
-        assert_eq!(changes_block(&tight), None);
-        assert_eq!(tight.occupied_rows(), 6);
-        let summary = show(4, &[], &todos, false, &changes, &running);
+        assert_eq!(
+            changes_block(&tight),
+            Some(RailChanges::Badge {
+                files: 1,
+                totals: Some((3, 1)),
+                bordered: false,
+            })
+        );
+        assert_eq!(tight.occupied_rows(), 5);
+        // At height 7 (`running 3 + todo card 3 + borderless changes 1 = 7`), Todo card fits!
+        let medium = show(7, &[], &todos, false, &changes, &running);
+        assert_eq!(medium.todo, RailTodoMode::Card);
+        assert!(matches!(
+            changes_block(&medium),
+            Some(RailChanges::Badge { bordered: false, .. })
+        ));
+        let summary = show(5, &[], &todos, false, &changes, &running);
         assert_eq!(summary.todo, RailTodoMode::Summary);
         assert!(has_running(&summary));
+        assert!(changes_block(&summary).is_some());
         let hidden = show(20, &[], &todos, true, &empty_changes(), &[]);
         assert_eq!(hidden.todo, RailTodoMode::Summary);
         assert_eq!(hidden.todo_rows, 1);
@@ -993,13 +1021,15 @@ mod tests {
             bordered: true,
         });
 
-        for height in [7, 8, 10, 13, 15] {
+        for height in [8, 10, 13, 15] {
             let frame = show(height, &subagents, &todos, false, &changes, &running);
-            assert!(!frame.closed);
+            assert!(!frame.closed, "height={height}");
             assert!(has_running(&frame));
             assert!(!subagent_lines(&frame).is_empty());
+            assert!(changes_block(&frame).is_some());
             assert!(frame.occupied_rows() <= height as usize);
         }
+        assert!(show(7, &subagents, &todos, false, &changes, &running).closed);
         let roomy = show(15, &subagents, &todos, false, &changes, &running);
         assert_eq!(roomy.todo, RailTodoMode::Card);
         assert!(roomy.separate_blocks);
@@ -1051,5 +1081,85 @@ mod tests {
 
         let empty = show(20, &subagents, &[], false, &empty_changes(), &[]);
         assert_eq!(empty.changes_area, ratatui::layout::Rect::default());
+    }
+
+    #[test]
+    fn rail_two_tier_height_budget_splits_evenly_and_preserves_summaries() {
+        let subagents: Vec<AgentSnapshot> = (0..10)
+            .map(|i| {
+                agent(
+                    &format!("a-{i:02}"),
+                    AgentStatus::Running,
+                    Some(&format!("Subagent {i}")),
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let running: Vec<RunningTaskSnapshot> = (0..10)
+            .map(|i| task(&format!("t-{i:02}"), &format!("cmd-{i}")))
+            .collect();
+        // 5 todos -> card takes 7 rows (5 items + 2 borders), summary takes 1 row.
+        let todos: Vec<TodoItem> = (0..5).map(|i| todo(&format!("todo {i}"))).collect();
+        let changes_ready = changes(
+            ChangesAvailability::Ready,
+            vec![file("only.rs", FileChangeStatus::Added, Some(3), Some(1))],
+        );
+
+        // Height 26 (no blanks? Subagents 5 + Todo 7 + Changes 1 + Tasks 5 = 18;
+        // 26 - 3 blanks - 7 todo - 3 changes = 13 -> split 6/7 between groups!).
+        let balanced = show(26, &subagents, &todos, false, &changes_ready, &running);
+        let b_groups: Vec<_> = balanced.activity_groups().collect();
+        let diff = b_groups[0].list.height.abs_diff(b_groups[1].list.height);
+        assert!(diff <= 1, "water-filling split must stay balanced: {b_groups:?}");
+
+        // Height 18 (typical 80x24 rail budget):
+        // Tier-1 keeps 3 items (5 rows) per group + Todo card (7 rows) + Changes 1-row summary = 18.
+        let h18 = show(18, &subagents, &todos, false, &changes_ready, &running);
+        assert!(!h18.closed);
+        assert!(!h18.separate_blocks);
+        assert_eq!(h18.todo, RailTodoMode::Card);
+        assert_eq!(
+            changes_block(&h18),
+            Some(RailChanges::Badge {
+                files: 1,
+                totals: Some((3, 1)),
+                bordered: false,
+            })
+        );
+        for g in h18.activity_groups() {
+            assert_eq!(g.visible.len(), 3);
+        }
+
+        // Height 12: Todo degrades to 1-row summary, Changes summary stays visible, both groups keep 3 items.
+        let h12 = show(12, &subagents, &todos, false, &changes_ready, &running);
+        assert!(!h12.closed);
+        assert_eq!(h12.todo, RailTodoMode::Summary);
+        assert!(matches!(
+            changes_block(&h12),
+            Some(RailChanges::Badge { bordered: false, .. })
+        ));
+        for g in h12.activity_groups() {
+            assert_eq!(g.visible.len(), 3);
+        }
+
+        // Height 8: Tier-2 shrinks both groups evenly to 1 item (3 rows each), preserving both summaries.
+        let h8 = show(8, &subagents, &todos, false, &changes_ready, &running);
+        assert!(!h8.closed);
+        assert_eq!(h8.todo, RailTodoMode::Summary);
+        assert!(matches!(
+            changes_block(&h8),
+            Some(RailChanges::Badge { bordered: false, .. })
+        ));
+        for g in h8.activity_groups() {
+            assert_eq!(g.visible.len(), 1);
+        }
+        assert_eq!(h8.occupied_rows(), 8);
+
+        // Height 7: cannot fit Tier-2 + both summaries -> closes rail and moves Todo to LeftStack.
+        let h7 = show(7, &subagents, &todos, false, &changes_ready, &running);
+        assert!(h7.closed);
+        assert_eq!(h7.todo, RailTodoMode::LeftStack);
     }
 }

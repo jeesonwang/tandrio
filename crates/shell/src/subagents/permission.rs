@@ -10,21 +10,36 @@ use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPre
 
 struct PermissionWaitGuard {
     counter: Option<Arc<AtomicUsize>>,
+    on_waiting_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl PermissionWaitGuard {
-    fn new(counter: Option<Arc<AtomicUsize>>) -> Self {
+    fn new(
+        counter: Option<Arc<AtomicUsize>>,
+        on_waiting_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         if let Some(ref counter) = counter {
-            counter.fetch_add(1, Ordering::SeqCst);
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(ref notify) = on_waiting_change {
+                    notify();
+                }
+            }
         }
-        Self { counter }
+        Self {
+            counter,
+            on_waiting_change,
+        }
     }
 }
 
 impl Drop for PermissionWaitGuard {
     fn drop(&mut self) {
         if let Some(ref counter) = self.counter {
-            counter.fetch_sub(1, Ordering::SeqCst);
+            if counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+                if let Some(ref notify) = self.on_waiting_change {
+                    notify();
+                }
+            }
         }
     }
 }
@@ -40,6 +55,7 @@ pub struct ChildPermissionHandle {
     agent_path: String,
     session_id: String,
     waiting_counter: Option<Arc<AtomicUsize>>,
+    on_waiting_change: Option<Arc<dyn Fn() + Send + Sync>>,
     grants: Mutex<HashSet<PermissionGrant>>,
     child_committed: tokio::sync::watch::Sender<bool>,
 }
@@ -56,9 +72,15 @@ impl ChildPermissionHandle {
             agent_path,
             session_id,
             waiting_counter,
+            on_waiting_change: None,
             grants: Mutex::new(HashSet::new()),
             child_committed: tokio::sync::watch::channel(true).0,
         }
+    }
+
+    pub fn with_waiting_notifier(mut self, notifier: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_waiting_change = Some(notifier);
+        self
     }
 
     fn attributed(&self, summary: &str) -> String {
@@ -93,7 +115,10 @@ impl PermissionHandle for ChildPermissionHandle {
             preview: self.attributed_preview(&request.preview),
             ..request.clone()
         };
-        let _guard = PermissionWaitGuard::new(self.waiting_counter.clone());
+        let _guard = PermissionWaitGuard::new(
+            self.waiting_counter.clone(),
+            self.on_waiting_change.clone(),
+        );
         self.inner.request_once(&request).await
     }
 
@@ -108,7 +133,10 @@ impl PermissionHandle for ChildPermissionHandle {
             preview: self.attributed_preview(&request.preview),
             ..request.clone()
         };
-        let _guard = PermissionWaitGuard::new(self.waiting_counter.clone());
+        let _guard = PermissionWaitGuard::new(
+            self.waiting_counter.clone(),
+            self.on_waiting_change.clone(),
+        );
         self.inner.request_once_reply(&request).await
     }
 
@@ -133,7 +161,10 @@ impl PermissionHandle for ChildPermissionHandle {
         }
         let preview = self.attributed_preview(preview);
         let decision = {
-            let _guard = PermissionWaitGuard::new(self.waiting_counter.clone());
+            let _guard = PermissionWaitGuard::new(
+                self.waiting_counter.clone(),
+                self.on_waiting_change.clone(),
+            );
             self.inner
                 .request_preview(name, &preview, grant.clone())
                 .await
@@ -159,7 +190,10 @@ impl PermissionHandle for ChildPermissionHandle {
             return tools::ApprovalReply::Decision(PermissionDecision::Cancelled);
         }
         let preview = self.attributed_preview(preview);
-        let _guard = PermissionWaitGuard::new(self.waiting_counter.clone());
+        let _guard = PermissionWaitGuard::new(
+            self.waiting_counter.clone(),
+            self.on_waiting_change.clone(),
+        );
         self.inner
             .request_preview_reply(name, &preview, grant)
             .await
@@ -248,7 +282,7 @@ mod tests {
     use tokio::sync::Notify;
     use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
 
-    use super::ChildPermissionHandle;
+    use super::{ChildPermissionHandle, PermissionWaitGuard};
 
     struct ScriptedSessionDecisionPerm {
         decision: PermissionDecision,
@@ -574,6 +608,54 @@ mod tests {
         handle.abort();
         let _ = handle.await;
         assert_eq!(counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn child_permission_waiting_notifier_fires_only_on_zero_boundary() {
+        let entered_one = Arc::new(Notify::new());
+        let release_one = Arc::new(Notify::new());
+        let parent_one = Arc::new(
+            ScriptedSessionDecisionPerm::new(PermissionDecision::Allow)
+                .with_gate(entered_one.clone(), release_one.clone()),
+        );
+        let counter = Arc::new(AtomicUsize::new(0));
+        let transitions = Arc::new(AtomicUsize::new(0));
+        let child = Arc::new(
+            ChildPermissionHandle::new(
+                parent_one,
+                "/root/build".into(),
+                "sess-notify".into(),
+                Some(counter.clone()),
+            )
+            .with_waiting_notifier(Arc::new({
+                let transitions = Arc::clone(&transitions);
+                move || {
+                    transitions.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+        );
+
+        let guard1 = PermissionWaitGuard::new(
+            child.waiting_counter.clone(),
+            child.on_waiting_change.clone(),
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(transitions.load(Ordering::SeqCst), 1);
+
+        let guard2 = PermissionWaitGuard::new(
+            child.waiting_counter.clone(),
+            child.on_waiting_change.clone(),
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        assert_eq!(transitions.load(Ordering::SeqCst), 1);
+
+        drop(guard2);
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(transitions.load(Ordering::SeqCst), 1);
+
+        drop(guard1);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        assert_eq!(transitions.load(Ordering::SeqCst), 2);
     }
 }
 
