@@ -85,10 +85,10 @@ use super::overlays::{
     changes as changes_overlay, copy as copy_overlay, delete as delete_overlay,
     effort as effort_overlay, fork as fork_overlay, help as help_overlay, mcps as mcps_overlay,
     model as model_overlay, overlay_blocks_modified_char, permission as permission_overlay,
-    queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
-    rewind as rewind_overlay, settings as settings_overlay, skills as skills_overlay,
-    status as status_overlay, subagents as subagents_overlay, tasks as tasks_overlay, OverlayCtx,
-    OverlayHost, OverlayLayout, QueueState, RewindState,
+    permissions as permissions_overlay, queue as queue_overlay, rename as rename_overlay,
+    resume as resume_overlay, rewind as rewind_overlay, settings as settings_overlay,
+    skills as skills_overlay, status as status_overlay, subagents as subagents_overlay,
+    tasks as tasks_overlay, OverlayCtx, OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -767,6 +767,7 @@ impl TuiView {
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
+            || self.overlays.permissions.is_some()
             || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()

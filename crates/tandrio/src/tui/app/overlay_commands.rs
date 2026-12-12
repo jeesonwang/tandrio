@@ -117,6 +117,14 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
+                OverlayOpen::Permissions { current } => {
+                    self.cancel_esc_arm();
+                    self.dismiss_peer_modals(OverlayKind::Permissions);
+                    let ack = self.overlays.open(OverlayOpen::Permissions { current });
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
                 OverlayOpen::Fork { title, dirty } => {
                     self.cancel_esc_arm();
                     self.dismiss_peer_modals(OverlayKind::Fork);
@@ -294,6 +302,12 @@ impl TuiView {
                     OverlayKind::Effort => {
                         self.cancel_esc_arm();
                         self.overlays.close(OverlayKind::Effort);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Permissions => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Permissions);
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }

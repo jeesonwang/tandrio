@@ -300,6 +300,34 @@ impl TuiView {
             card_selected = (!overlay.levels.is_empty()).then_some(selected);
         } else if let Some(overlay) = self
             .overlays
+            .permissions
+            .as_ref()
+            .filter(|_| screen.card.height > 0)
+        {
+            let selected = overlay.selected;
+            let n = permissions_overlay::PERMISSION_CHOICES.len();
+            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
+            card_title = "Permissions".to_string();
+            card_body_lines = permissions_overlay::render(overlay, content_w);
+            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            let vis = probe.body.height as usize;
+            let scroll = if vis > 0 && selected >= vis {
+                selected.saturating_add(1).saturating_sub(vis)
+            } else {
+                0
+            };
+            card_scrollbar = scrollbar_thumb(scroll, n, vis);
+            card_layout = Some(layout_card(
+                screen.card,
+                0,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = Some(selected);
+        } else if let Some(overlay) = self
+            .overlays
             .fork
             .as_ref()
             .filter(|_| screen.card.height > 0)

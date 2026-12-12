@@ -71,6 +71,7 @@ impl TuiView {
             status_rows,
             model_rows,
             effort_rows,
+            permissions_rows,
             fork_rows,
             rename_rows,
             rewind_rows,
@@ -97,6 +98,7 @@ impl TuiView {
             .max(status_rows)
             .max(model_rows)
             .max(effort_rows)
+            .max(permissions_rows)
             .max(fork_rows)
             .max(rename_rows)
             .max(mention_rows);

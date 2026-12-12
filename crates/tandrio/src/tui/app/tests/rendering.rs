@@ -66,6 +66,9 @@ fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
             current: "medium".into(),
             levels: vec!["low".into(), "medium".into(), "high".into()],
         },
+        OverlayOpen::Permissions {
+            current: shell::PermissionMode::Auto,
+        },
         OverlayOpen::Copy {
             items: vec!["first-assistant-text".into(), "last-assistant-text".into()],
         },
@@ -130,6 +133,20 @@ fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
                     .effort
                     .as_ref()
                     .expect("effort overlay stays open");
+                assert_eq!(state.selected, idx);
+            }
+            OverlayOpen::Permissions { .. } => {
+                let (idx, hit) = layout
+                    .row_hits
+                    .last()
+                    .cloned()
+                    .expect("permissions overlay must expose row_hits");
+                v.handle_crossterm(mouse_down(hit.x, hit.y));
+                let state = v
+                    .overlays
+                    .permissions
+                    .as_ref()
+                    .expect("permissions overlay stays open");
                 assert_eq!(state.selected, idx);
             }
             OverlayOpen::Copy { .. } => {

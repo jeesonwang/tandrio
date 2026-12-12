@@ -305,6 +305,7 @@ impl TuiView {
         self.overlays.close(OverlayKind::Changes);
         self.overlays.model = None;
         self.overlays.effort = None;
+        self.overlays.permissions = None;
         self.overlays.fork = None;
         self.overlays.rename = None;
         self.overlays.yield_queue();

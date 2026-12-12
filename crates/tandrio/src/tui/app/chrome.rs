@@ -440,7 +440,7 @@ impl TuiView {
         } else if let Some(state) = self.overlays.effort.as_ref() {
             let action = state.levels.get(state.selected).map(|_| "Enter select");
             list_action_hints(false, action, "Esc close")
-        } else if self.overlays.fork.is_some() {
+        } else if self.overlays.permissions.is_some() || self.overlays.fork.is_some() {
             list_action_hints(false, Some("Enter select"), "Esc close")
         } else if self.overlays.rename.is_some() {
             ActionHints::new("Esc cancel", "Esc")

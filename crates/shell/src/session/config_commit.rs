@@ -49,6 +49,27 @@ impl PermissionMode {
             Self::Default
         }
     }
+
+    /// Returns the canonical `/permissions <mode>` token for this mode.
+    pub const fn as_slash_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "accept-edits",
+            Self::Auto => "auto",
+            Self::Bypass => "always-approve",
+        }
+    }
+
+    /// Parses a canonical `/permissions <mode>` token into a `PermissionMode`.
+    pub fn parse_slash(raw: &str) -> Option<Self> {
+        match raw {
+            "default" => Some(Self::Default),
+            "accept-edits" => Some(Self::AcceptEdits),
+            "auto" => Some(Self::Auto),
+            "always-approve" => Some(Self::Bypass),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub enum SessionConfigChange {
@@ -270,4 +291,33 @@ pub(crate) fn route_allocation_bound(route: &super::RouteSnapshot, limit: usize)
             &(&route.route_name, &route.model_id, &route.thinking_map),
             limit,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PermissionMode;
+
+    #[test]
+    fn permission_mode_slash_roundtrip_and_strict_tokens() {
+        for (mode, token) in [
+            (PermissionMode::Default, "default"),
+            (PermissionMode::AcceptEdits, "accept-edits"),
+            (PermissionMode::Auto, "auto"),
+            (PermissionMode::Bypass, "always-approve"),
+        ] {
+            assert_eq!(mode.as_slash_str(), token);
+            assert_eq!(PermissionMode::parse_slash(token), Some(mode));
+        }
+        for invalid in [
+            "",
+            "bypass",
+            "always-allow",
+            "accept-edit",
+            "AUTO",
+            "Default",
+            " default",
+        ] {
+            assert_eq!(PermissionMode::parse_slash(invalid), None, "{invalid}");
+        }
+    }
 }

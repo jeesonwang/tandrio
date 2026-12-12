@@ -24,6 +24,7 @@ pub enum OverlayKind {
     Agents,
     Model,
     Effort,
+    Permissions,
     Fork,
     Rename,
     Queue,
@@ -124,6 +125,11 @@ pub enum OverlayOpen {
     Effort {
         current: String,
         levels: Vec<String>,
+    },
+    /// Constructed by Task 3 `/permissions` command handler; currently only constructed in tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Permissions {
+        current: shell::PermissionMode,
     },
     Fork {
         title: Option<String>,

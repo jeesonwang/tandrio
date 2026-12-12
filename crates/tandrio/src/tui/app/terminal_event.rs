@@ -82,6 +82,7 @@ impl TuiView {
                         || self.overlays.status.is_some()
                         || self.overlays.model.is_some()
                         || self.overlays.effort.is_some()
+                        || self.overlays.permissions.is_some()
                         || self.overlays.fork.is_some()
                         || self.overlays.rename.is_some();
                     if self.permission.is_none() && other_modal {
@@ -92,6 +93,7 @@ impl TuiView {
                         self.overlays.status = None;
                         self.overlays.model = None;
                         self.overlays.effort = None;
+                        self.overlays.permissions = None;
                         self.overlays.fork = None;
                         self.overlays.rename = None;
                         return None;
@@ -109,6 +111,7 @@ impl TuiView {
                 self.overlays.subagents = None;
                 self.overlays.model = None;
                 self.overlays.effort = None;
+                self.overlays.permissions = None;
                 self.overlays.fork = None;
                 self.overlays.rename = None;
                 self.overlays.unfocus_queue();
@@ -232,6 +235,7 @@ impl TuiView {
                     || self.overlays.subagents.is_some()
                     || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()
+                    || self.overlays.permissions.is_some()
                     || self.overlays.fork.is_some()
                     || self.overlays.tasks.is_some()
                     || self.overlays.changes.is_some()

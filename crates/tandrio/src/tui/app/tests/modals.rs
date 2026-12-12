@@ -1054,6 +1054,48 @@ fn effort_card_enter_on_other_emits_level() {
 }
 
 #[test]
+fn permissions_card_enter_on_current_closes_without_command() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+        current: shell::PermissionMode::Auto,
+    }));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "Permissions"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "› auto"), "{}", v.test_backend());
+    assert!(
+        buffer_has(&v, "Auto-approve workspace edits and safe tools"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert!(v.overlays.permissions.is_none());
+}
+
+#[test]
+fn permissions_card_mouse_click_and_enter_behavior() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+        current: shell::PermissionMode::Default,
+    }));
+    let _ = v.draw();
+    let layout = v
+        .geometry
+        .card_layout
+        .clone()
+        .expect("permissions card layout");
+    assert_eq!(layout.row_hits.len(), 4);
+    let (_, row_rect) = layout.row_hits[3];
+    assert!(v
+        .handle_crossterm(mouse_down(row_rect.x + 1, row_rect.y))
+        .is_none());
+    assert_eq!(v.overlays.permissions.as_ref().map(|s| s.selected), Some(3));
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(ref line)) if line == "/permissions always-approve"
+    ));
+}
+
+#[test]
 fn model_overlay_enter_on_current_closes() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {

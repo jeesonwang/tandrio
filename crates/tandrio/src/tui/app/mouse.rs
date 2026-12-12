@@ -405,6 +405,7 @@ impl TuiView {
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
+            || self.overlays.permissions.is_some()
             || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()
@@ -537,6 +538,15 @@ impl TuiView {
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
                         if !overlay.levels.is_empty() && idx < overlay.levels.len() {
+                            overlay.selected = idx;
+                            self.dirty = true;
+                        }
+                    }
+                } else if let Some(overlay) = self.overlays.permissions.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        if idx < permissions_overlay::PERMISSION_CHOICES.len() {
                             overlay.selected = idx;
                             self.dirty = true;
                         }

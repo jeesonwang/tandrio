@@ -176,6 +176,7 @@ impl TuiView {
             || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
+            || self.overlays.permissions.is_some()
             || self.overlays.fork.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.tasks.is_some()
@@ -460,6 +461,7 @@ impl TuiView {
         self.overlays.close(OverlayKind::Agents);
         self.overlays.model = None;
         self.overlays.effort = None;
+        self.overlays.permissions = None;
         self.overlays.fork = None;
         self.overlays.rename = None;
         self.overlays.settings = None;

@@ -67,6 +67,12 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
             },
         ),
         (
+            OverlayKind::Permissions,
+            OverlayOpen::Permissions {
+                current: shell::PermissionMode::Auto,
+            },
+        ),
+        (
             OverlayKind::Fork,
             OverlayOpen::Fork {
                 title: Some("Branch".into()),
@@ -173,6 +179,7 @@ fn lightweight_operation_cards_stay_above_the_composer() {
                     kind,
                     OverlayKind::Model
                         | OverlayKind::Effort
+                        | OverlayKind::Permissions
                         | OverlayKind::Copy
                         | OverlayKind::Rename
                         | OverlayKind::Fork

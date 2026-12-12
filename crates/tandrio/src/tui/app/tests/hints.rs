@@ -1,5 +1,7 @@
 use super::*;
-use crate::tui::overlays::{CopyState, EffortState, ModelState, RenameState, StatusState};
+use crate::tui::overlays::{
+    CopyState, EffortState, ModelState, PermissionsState, RenameState, StatusState,
+};
 
 fn action_text(v: &TuiView, width: usize) -> String {
     let line = v.prepare_action_line(width, v.slash_card_open(), v.mention_card_open());
@@ -344,6 +346,14 @@ fn model_and_effort_hints_only_advertise_select_and_close() {
     assert_eq!(action_text(&v, 80), "Enter select · Esc close");
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.overlays.effort.is_none());
+
+    v.overlays.permissions = Some(PermissionsState::new(shell::PermissionMode::Auto));
+    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
+    v.overlays.permissions.as_mut().unwrap().selected = 0;
+    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
+    v.overlays.permissions.as_mut().unwrap().selected = 2;
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    assert!(v.overlays.permissions.is_none());
 }
 
 #[test]

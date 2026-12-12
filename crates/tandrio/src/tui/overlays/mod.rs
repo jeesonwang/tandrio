@@ -7,6 +7,7 @@ pub(crate) mod help;
 pub(crate) mod mcps;
 pub(crate) mod model;
 pub(crate) mod permission;
+pub(crate) mod permissions;
 pub(crate) mod prompt_history;
 pub(crate) mod queue;
 pub(crate) mod rename;
@@ -43,6 +44,7 @@ pub(crate) use fork::ForkState;
 pub(crate) use help::HelpState;
 pub(crate) use mcps::McpsState;
 pub(crate) use model::ModelState;
+pub(crate) use permissions::PermissionsState;
 pub(crate) use queue::QueueState;
 pub(crate) use rename::RenameState;
 pub(crate) use resume::ResumeState;
@@ -69,6 +71,7 @@ pub(crate) struct OverlayLayout {
     pub status_rows: usize,
     pub model_rows: usize,
     pub effort_rows: usize,
+    pub permissions_rows: usize,
     pub fork_rows: usize,
     pub rename_rows: usize,
     pub rewind_rows: usize,
@@ -88,6 +91,7 @@ pub(crate) struct OverlayHost {
     pub last_opened_subagent_session_id: Option<String>,
     pub model: Option<ModelState>,
     pub effort: Option<EffortState>,
+    pub permissions: Option<PermissionsState>,
     pub fork: Option<ForkState>,
     pub rename: Option<RenameState>,
     pub queue: Option<QueueState>,
@@ -121,6 +125,7 @@ impl Default for OverlayHost {
             last_opened_subagent_session_id: None,
             model: None,
             effort: None,
+            permissions: None,
             fork: None,
             rename: None,
             queue: None,
@@ -230,6 +235,10 @@ impl OverlayHost {
                     levels,
                     selected,
                 });
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Permissions { current } => {
+                self.permissions = Some(PermissionsState::new(current));
                 OverlayAck::Hosted
             }
             OverlayOpen::Fork { title, dirty } => {
@@ -365,6 +374,7 @@ impl OverlayHost {
             OverlayKind::Agents => self.agents = None,
             OverlayKind::Model => self.model = None,
             OverlayKind::Effort => self.effort = None,
+            OverlayKind::Permissions => self.permissions = None,
             OverlayKind::Fork => self.fork = None,
             OverlayKind::Rename => self.rename = None,
             OverlayKind::Queue => self.hide_queue(),
@@ -405,6 +415,7 @@ impl OverlayHost {
         self.agents = None;
         self.model = None;
         self.effort = None;
+        self.permissions = None;
         self.fork = None;
         self.rename = None;
         self.hide_queue();
@@ -495,6 +506,7 @@ impl OverlayHost {
             OverlayKind::Agents => self.agents.is_some(),
             OverlayKind::Model => self.model.is_some(),
             OverlayKind::Effort => self.effort.is_some(),
+            OverlayKind::Permissions => self.permissions.is_some(),
             OverlayKind::Fork => self.fork.is_some(),
             OverlayKind::Rename => self.rename.is_some(),
             OverlayKind::Queue => self.queue.is_some(),
@@ -687,6 +699,20 @@ impl OverlayHost {
             }
             return event;
         }
+        if self.permissions.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let close_current = !blocked
+                && matches!(key.code, KeyCode::Enter)
+                && self
+                    .permissions
+                    .as_ref()
+                    .is_some_and(permissions::is_current);
+            let event = permissions::handle_key(self.permissions.as_mut().unwrap(), key, ctx);
+            if (!blocked && matches!(key.code, KeyCode::Esc)) || close_current {
+                self.permissions = None;
+            }
+            return event;
+        }
         if self.fork.is_some() {
             let event = fork::handle_key(self.fork.as_mut().unwrap(), key, ctx);
             if matches!(
@@ -786,6 +812,8 @@ impl OverlayHost {
             model::move_selection(state, delta);
         } else if let Some(state) = self.effort.as_mut() {
             effort::move_selection(state, delta);
+        } else if let Some(state) = self.permissions.as_mut() {
+            permissions::move_selection(state, delta);
         } else if let Some(state) = self.fork.as_mut() {
             fork::move_selection(state, delta);
         } else if let Some(state) = self.tasks.as_mut() {
@@ -879,6 +907,11 @@ impl OverlayHost {
                 .as_ref()
                 .map(|overlay| overlay.levels.len())
                 .unwrap_or(0),
+            permissions_rows: self
+                .permissions
+                .as_ref()
+                .map(|_| permissions::PERMISSION_CHOICES.len())
+                .unwrap_or(0),
             fork_rows: self.fork.as_ref().map(|_| 2).unwrap_or(0),
             rename_rows: self.rename.as_ref().map(|_| 1).unwrap_or(0),
             rewind_rows: self
@@ -925,6 +958,7 @@ impl OverlayHost {
         self.agents = None;
         self.model = None;
         self.effort = None;
+        self.permissions = None;
         self.fork = None;
         self.rename = None;
         if keep == OverlayKind::Queue {
