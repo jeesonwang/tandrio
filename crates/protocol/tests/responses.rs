@@ -696,6 +696,230 @@ fn assistant_phase_encodes_on_responses_and_deserializes_legacy_without_phase() 
 }
 
 #[test]
+fn assistant_phase_preserves_unknown_roundtrip_and_omits_unknown_on_wire() {
+    let custom: ConversationItem =
+        serde_json::from_str(r#"{"type":"assistant","content":"draft","phase":"planning_step"}"#)
+            .unwrap();
+    assert!(matches!(
+        custom,
+        ConversationItem::Assistant(ref a)
+            if a.phase == Some(AssistantPhase::Other("planning_step".into()))
+    ));
+    let serialized = serde_json::to_value(&custom).unwrap();
+    assert_eq!(serialized["phase"], "planning_step");
+    assert!(
+        serde_json::from_str::<ConversationItem>(
+            r#"{"type":"assistant","content":"bad","phase":"   "}"#
+        )
+        .is_err()
+    );
+    assert_eq!(AssistantPhase::parse(""), None);
+    assert_eq!(AssistantPhase::parse(" \t "), None);
+
+    let target = scope(ApiBackend::Responses, "openai", "gpt-test");
+    let body = encode_responses(&ConversationRequest::new(
+        target,
+        vec![ConversationItem::user("go"), custom],
+        vec![],
+    ))
+    .unwrap();
+    let assistant_msgs: Vec<_> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["type"] == "message" && v["role"] == "assistant")
+        .collect();
+    assert_eq!(assistant_msgs.len(), 1);
+    assert!(assistant_msgs[0].get("phase").is_none());
+}
+
+#[test]
+fn assistant_phase_replay_is_gated_by_matching_route_and_model() {
+    // Same route/model replays known phase.
+    let same_route = vec![
+        ConversationItem::Route(RouteItem {
+            provider: "codex".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+        }),
+        ConversationItem::user("go"),
+        ConversationItem::assistant_with_phase(
+            "Scanning...",
+            vec![],
+            Some(AssistantPhase::Commentary),
+        ),
+    ];
+    let body = encode_responses(&ConversationRequest::new(
+        scope(ApiBackend::Responses, "https://api.openai.com/v1", "gpt-5"),
+        same_route,
+        vec![],
+    ))
+    .unwrap();
+    let msg = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["type"] == "message" && v["role"] == "assistant")
+        .unwrap();
+    assert_eq!(msg["phase"], "commentary");
+
+    // Switching to another Responses provider with the same model omits prior route's phase.
+    let switched_provider = vec![
+        ConversationItem::Route(RouteItem {
+            provider: "codex".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+        }),
+        ConversationItem::user("go"),
+        ConversationItem::assistant_with_phase(
+            "Scanning...",
+            vec![],
+            Some(AssistantPhase::Commentary),
+        ),
+        ConversationItem::Route(RouteItem {
+            provider: "other-gateway".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+        }),
+        ConversationItem::user("continue"),
+    ];
+    let body = encode_responses(&ConversationRequest::new(
+        scope(ApiBackend::Responses, "https://other.example/v1", "gpt-5"),
+        switched_provider,
+        vec![],
+    ))
+    .unwrap();
+    let msg = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["type"] == "message" && v["role"] == "assistant")
+        .unwrap();
+    assert!(msg.get("phase").is_none());
+
+    // Pre-route compacted assistant followed by a new route omits phase.
+    let pre_route_compacted = vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant_with_phase(
+            "Before switch",
+            vec![],
+            Some(AssistantPhase::PartialAnswer),
+        ),
+        ConversationItem::Route(RouteItem {
+            provider: "other-gateway".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+        }),
+        ConversationItem::user("continue"),
+    ];
+    let body = encode_responses(&ConversationRequest::new(
+        scope(ApiBackend::Responses, "https://other.example/v1", "gpt-5"),
+        pre_route_compacted,
+        vec![],
+    ))
+    .unwrap();
+    let msg = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["type"] == "message" && v["role"] == "assistant")
+        .unwrap();
+    assert!(msg.get("phase").is_none());
+
+    // Request model mismatch against last route (e.g. aux model) omits phase.
+    let aux_mismatch = vec![
+        ConversationItem::Route(RouteItem {
+            provider: "codex".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+        }),
+        ConversationItem::user("go"),
+        ConversationItem::assistant_with_phase(
+            "Scanning...",
+            vec![],
+            Some(AssistantPhase::Commentary),
+        ),
+    ];
+    let body = encode_responses(&ConversationRequest::new(
+        scope(
+            ApiBackend::Responses,
+            "https://api.openai.com/v1",
+            "gpt-5-mini",
+        ),
+        aux_mismatch,
+        vec![],
+    ))
+    .unwrap();
+    let msg = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["type"] == "message" && v["role"] == "assistant")
+        .unwrap();
+    assert!(msg.get("phase").is_none());
+
+    // Switch A -> B -> A replays only A's assistant phase.
+    let roundtrip_route = vec![
+        ConversationItem::Route(RouteItem {
+            provider: "codex".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+        }),
+        ConversationItem::assistant_with_phase("From A", vec![], Some(AssistantPhase::Commentary)),
+        ConversationItem::Route(RouteItem {
+            provider: "other".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+        }),
+        ConversationItem::assistant_with_phase("From B", vec![], Some(AssistantPhase::Commentary)),
+        ConversationItem::Route(RouteItem {
+            provider: "codex".into(),
+            model: "gpt-5".into(),
+            thinking: None,
+        }),
+    ];
+    let body = encode_responses(&ConversationRequest::new(
+        scope(ApiBackend::Responses, "https://api.openai.com/v1", "gpt-5"),
+        roundtrip_route,
+        vec![],
+    ))
+    .unwrap();
+    let assistant_msgs: Vec<_> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["type"] == "message" && v["role"] == "assistant")
+        .collect();
+    assert_eq!(assistant_msgs.len(), 2);
+    assert_eq!(assistant_msgs[0]["phase"], "commentary");
+    assert!(assistant_msgs[1].get("phase").is_none());
+}
+
+#[test]
+fn conversation_response_answer_text_excludes_only_commentary() {
+    let response = ConversationResponse::with_items(vec![
+        ConversationItem::assistant_with_phase(
+            "Scanning...",
+            vec![],
+            Some(AssistantPhase::Commentary),
+        ),
+        ConversationItem::assistant_with_phase(
+            "Part 1. ",
+            vec![],
+            Some(AssistantPhase::PartialAnswer),
+        ),
+        ConversationItem::assistant_with_phase(
+            "Custom. ",
+            vec![],
+            Some(AssistantPhase::Other("draft".into())),
+        ),
+        ConversationItem::assistant("Done.", vec![]),
+    ]);
+    assert_eq!(response.text(), "Scanning...Part 1. Custom. Done.");
+    assert_eq!(response.answer_text(), "Part 1. Custom. Done.");
+}
+
+#[test]
 fn stop_reason_pause_turn_serializes_as_snake_case() {
     let encoded = serde_json::to_string(&StopReason::PauseTurn).unwrap();
     assert_eq!(encoded, r#""pause_turn""#);

@@ -9610,18 +9610,23 @@ async fn pause_turn_respects_max_turns_limit() {
 }
 
 #[tokio::test]
-async fn pause_turn_folds_mid_turn_steer_without_resetting_continuation_cap() {
+async fn pause_turn_mid_turn_user_steer_resets_continuation_cap_and_clears_last_paused_text() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let mut scripts = vec![ScriptedResponse::Gated {
         started: started.clone(),
         release: release.clone(),
         events: vec![paused_event(
-            "Scanning...",
-            Some(AssistantPhase::Commentary),
+            "Partial answer before steer",
+            Some(AssistantPhase::PartialAnswer),
         )],
     }];
-    scripts.extend((0..11).map(|_| paused_text("still working", None)));
+    // After user steer resets the 8-continuation cap: 1 initial + 8 continuations = 9 post-steer
+    // samples (10 submits total). Using Commentary-only post-steer also proves user steer cleared
+    // last_paused_text so the pre-steer partial answer is not returned.
+    scripts.extend(
+        (0..12).map(|_| paused_text("still scanning...", Some(AssistantPhase::Commentary))),
+    );
 
     let (h, probe, _) = spawn_session(scripts).await;
     let mut ev = h.subscribe().unwrap();
@@ -9650,12 +9655,7 @@ async fn pause_turn_folds_mid_turn_steer_without_resetting_continuation_cap() {
         .await
         .expect("p1 oneshot timed out")
         .unwrap();
-    assert_eq!(
-        p1_outcome,
-        TurnOutcome::Completed {
-            final_text: "still working".into(),
-        }
-    );
+    assert_eq!(p1_outcome, TurnOutcome::Empty);
     assert_eq!(
         timeout(Duration::from_secs(2), steer_rx)
             .await
@@ -9666,7 +9666,7 @@ async fn pause_turn_folds_mid_turn_steer_without_resetting_continuation_cap() {
         }
     );
 
-    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 10);
     let mut events = recv_until_ended(&mut ev).await;
     while let Ok(Some(extra)) = timeout(Duration::from_millis(50), ev.recv()).await {
         events.push(extra);
@@ -9679,6 +9679,13 @@ async fn pause_turn_folds_mid_turn_steer_without_resetting_continuation_cap() {
         1
     );
     assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SessionEvent::Notice { text } if text.contains("paused-turn continuation limit")
+        )),
+        "hitting pause cap must emit a user-visible notice"
+    );
+    assert!(
         !events.iter().any(
             |e| matches!(e, SessionEvent::PromptStarted { prompt_id, .. } if prompt_id == "s1")
         ),
@@ -9686,9 +9693,198 @@ async fn pause_turn_folds_mid_turn_steer_without_resetting_continuation_cap() {
     );
 
     let reqs = probe.captured_requests();
-    assert_eq!(reqs.len(), 9);
+    assert_eq!(reqs.len(), 10);
     assert!(request_has_text(&reqs[1], "focus on lib.rs"));
     assert!(has_interjection_reminder(&reqs[1].items));
+}
+
+#[tokio::test]
+async fn pause_turn_commentary_only_cap_returns_empty_and_emits_notice() {
+    let scripts: Vec<_> = (0..12)
+        .map(|_| paused_text("Scanning repo...", Some(AssistantPhase::Commentary)))
+        .collect();
+    let (h, probe, _) = spawn_session(scripts).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let outcome = prompt_and_wait(&h, "p-commentary-cap", "go").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    assert_eq!(outcome, TurnOutcome::Empty);
+
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SessionEvent::Notice { text } if text.contains("paused-turn continuation limit")
+    )));
+}
+
+#[tokio::test]
+async fn pause_turn_commentary_does_not_overwrite_prior_partial_answer_on_cap() {
+    let mut scripts = vec![paused_text(
+        "Partial answer.",
+        Some(AssistantPhase::PartialAnswer),
+    )];
+    scripts.extend((0..10).map(|_| paused_text("Still checking...", Some(AssistantPhase::Commentary))));
+    let (h, probe, _) = spawn_session(scripts).await;
+    let mut ev = h.subscribe().unwrap();
+
+    let outcome = prompt_and_wait(&h, "p-partial-commentary-cap", "go").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "Partial answer.".into(),
+        }
+    );
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SessionEvent::Notice { text } if text.contains("paused-turn continuation limit")
+    )));
+}
+
+#[tokio::test]
+async fn pause_turn_truncated_or_failed_tool_does_not_reset_consecutive_cap() {
+    // Subcase A: MaxTokens truncated tool call never executes and must not reset the 8-cap.
+    let mut scripts_a: Vec<_> = (0..5).map(|_| paused_text("phase1", None)).collect();
+    let mut truncated_resp = ConversationResponse::with_items(vec![ConversationItem::assistant(
+        "",
+        vec![tool_call("c-trunc", "list_dir", r#"{"target_directory":"."#)],
+    )]);
+    truncated_resp.stop_reason = Some(StopReason::MaxTokens);
+    scripts_a.push(ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: truncated_resp,
+    }]));
+    // Remaining consecutive budget is 3 (5 + 3 = 8), so 4th post-tool PauseTurn stops cleanly.
+    scripts_a.extend((0..6).map(|_| paused_text("phase2", None)));
+
+    let (h_a, probe_a, _) = spawn_session(scripts_a).await;
+    let out_a = prompt_and_wait(&h_a, "p-trunc-no-reset", "go").await;
+    // 5 pauses + 1 truncated tool + 3 pauses + 1 capped pause = 10 submits.
+    assert_eq!(probe_a.submits.load(Ordering::SeqCst), 10);
+    assert_eq!(
+        out_a,
+        TurnOutcome::Completed {
+            final_text: "phase2".into(),
+        }
+    );
+
+    // Subcase B: Unknown/failed tool call (ok == false) must not reset the 8-cap.
+    let mut scripts_b: Vec<_> = (0..5).map(|_| paused_text("phase1", None)).collect();
+    scripts_b.push(completed_with_calls(
+        "",
+        vec![tool_call("c-bad", "nonexistent_tool", r#"{}"#)],
+    ));
+    scripts_b.extend((0..6).map(|_| paused_text("phase2", None)));
+
+    let (h_b, probe_b, _) = spawn_session(scripts_b).await;
+    let out_b = prompt_and_wait(&h_b, "p-failed-tool-no-reset", "go").await;
+    assert_eq!(probe_b.submits.load(Ordering::SeqCst), 10);
+    assert_eq!(
+        out_b,
+        TurnOutcome::Completed {
+            final_text: "phase2".into(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn pause_turn_total_cap_stops_alternating_pause_and_tool_loop() {
+    // 4 cycles of (7 PauseTurn + 1 succeeded list_dir) = 28 pauses requested.
+    // Total pause cap is 24: 7 + 7 + 7 + 3 = 24 continuations; the 25th PauseTurn stops cleanly.
+    let mut scripts = Vec::new();
+    for round in 0..4 {
+        for step in 0..7 {
+            scripts.push(paused_text(
+                &format!("r{round}-s{step}"),
+                Some(AssistantPhase::Commentary),
+            ));
+        }
+        scripts.push(completed_with_calls(
+            "",
+            vec![tool_call(
+                &format!("c-{round}"),
+                "list_dir",
+                r#"{"target_directory":"."}"#,
+            )],
+        ));
+    }
+    scripts.push(completed_text("should-not-run"));
+
+    let (h, probe, _) = spawn_session(scripts).await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p-total-pause-cap", "go").await;
+    // 3 full cycles * (7 pauses + 1 tool) = 24 submits (21 pauses)
+    // + 3 more pause continuations + 1 capped pause = 28 submits total.
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 28);
+    assert_eq!(outcome, TurnOutcome::Empty);
+    let events = recv_until_ended(&mut ev).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SessionEvent::Notice { text } if text.contains("paused-turn continuation limit")
+    )));
+}
+
+#[tokio::test]
+async fn pause_turn_top_auto_compact_clears_last_paused_text() {
+    let mut empty_stop = ConversationResponse::with_items(vec![]);
+    empty_stop.stop_reason = Some(StopReason::Stop);
+
+    // Context window 6000; seed history well below auto-compact threshold so Sample 1 runs first,
+    // persists a large PartialAnswer that pushes estimated tokens over the auto-compact threshold,
+    // triggering top-of-loop auto-compact before Sample 2.
+    let (h, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            paused_text(&"A".repeat(18_000), Some(AssistantPhase::PartialAnswer)),
+            completed_compact_summary("auto-compacted-after-pause"),
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: empty_stop,
+            }]),
+        ],
+        6000,
+    )
+    .await;
+    seed_user_turns_with(&chat, 2, &"x".repeat(800)).await;
+
+    let outcome = prompt_and_wait(&h, "p-top-compact-clears", "go").await;
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 3);
+    assert_eq!(summarizer_submit_count(&probe), 1);
+    assert_eq!(outcome, TurnOutcome::Empty);
+}
+
+#[tokio::test]
+async fn pause_turn_cancel_between_resamples_returns_cancelled_not_completed() {
+    let sample2_started = Arc::new(Notify::new());
+    let sample2_release = Arc::new(Notify::new());
+    let (h, probe, _) = spawn_session(vec![
+        paused_text("Partial answer.", Some(AssistantPhase::PartialAnswer)),
+        ScriptedResponse::Gated {
+            started: sample2_started.clone(),
+            release: sample2_release.clone(),
+            events: vec![completed_event("should not finish")],
+        },
+    ])
+    .await;
+
+    let rx = send_prompt(&h, "p-cancel-pause", "go", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), sample2_started.notified())
+        .await
+        .expect("second sample should start after PauseTurn");
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    sample2_release.notify_one();
+
+    let outcome = timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("cancelled turn timed out")
+        .unwrap();
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    assert_eq!(outcome, TurnOutcome::Cancelled);
 }
 
 #[tokio::test]

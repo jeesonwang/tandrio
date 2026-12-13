@@ -49,6 +49,13 @@ pub fn encode_responses_with_options(
     // A recorded pairing is usable only while the corresponding scoped reasoning
     // is still in the wire input. Older histories have no sample boundaries.
     let mut reasoning_index: Option<usize> = None;
+    let last_route = items.iter().rev().find_map(|item| match item {
+        ConversationItem::Route(route) => Some((route.provider.as_str(), route.model.as_str())),
+        _ => None,
+    });
+    let current_route_matches_request = last_route
+        .is_none_or(|(_, model)| model == req.provider_scope.model);
+    let mut active_route: Option<(&str, &str)> = None;
 
     for (index, item) in items.iter().enumerate() {
         match item {
@@ -76,14 +83,22 @@ pub fn encode_responses_with_options(
                 }));
             }
             ConversationItem::Assistant(a) => {
+                let can_replay_phase = req.provider_scope.backend == ApiBackend::Responses
+                    && current_route_matches_request
+                    && match last_route {
+                        Some(target) => active_route == Some(target),
+                        None => true,
+                    };
                 if !a.content.is_empty() {
                     let mut msg = json!({
                         "type": "message",
                         "role": "assistant",
                         "content": [{ "type": "output_text", "text": a.content }],
                     });
-                    if let Some(phase) = a.phase {
-                        msg["phase"] = json!(phase);
+                    if can_replay_phase {
+                        if let Some(phase) = a.phase.as_ref().filter(|phase| phase.is_known()) {
+                            msg["phase"] = json!(phase);
+                        }
                     }
                     input.push(msg);
                 }
@@ -158,7 +173,10 @@ pub fn encode_responses_with_options(
                 strip_responses_output_only_fields(&mut wire);
                 input.push(wire);
             }
-            ConversationItem::Route(_) => reasoning_index = None,
+            ConversationItem::Route(route) => {
+                reasoning_index = None;
+                active_route = Some((route.provider.as_str(), route.model.as_str()));
+            }
             ConversationItem::SessionMeta(_) => continue,
             ConversationItem::BackgroundTaskNotice(notice) => {
                 reasoning_index = None;

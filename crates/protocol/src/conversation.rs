@@ -256,12 +256,63 @@ pub struct AssistantStreamSpan {
     pub byte_offset: usize,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssistantPhase {
     Commentary,
     PartialAnswer,
     FinalAnswer,
+    Other(String),
+}
+
+impl AssistantPhase {
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.trim().is_empty() {
+            return None;
+        }
+        Some(match raw {
+            "commentary" => Self::Commentary,
+            "partial_answer" => Self::PartialAnswer,
+            "final_answer" => Self::FinalAnswer,
+            other => Self::Other(other.to_string()),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Commentary => "commentary",
+            Self::PartialAnswer => "partial_answer",
+            Self::FinalAnswer => "final_answer",
+            Self::Other(other) => other.as_str(),
+        }
+    }
+
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Other(_))
+    }
+
+    pub fn is_commentary(&self) -> bool {
+        matches!(self, Self::Commentary)
+    }
+}
+
+impl Serialize for AssistantPhase {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AssistantPhase {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom("assistant phase must not be empty"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -820,6 +871,24 @@ impl ConversationResponse {
             .iter()
             .filter_map(|item| match item {
                 ConversationItem::Assistant(a) if !a.content.is_empty() => Some(a.content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    /// Concatenate assistant text eligible as a final answer, excluding items
+    /// explicitly tagged as `AssistantPhase::Commentary`.
+    pub fn answer_text(&self) -> String {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Assistant(a)
+                    if !a.content.is_empty()
+                        && !a.phase.as_ref().is_some_and(AssistantPhase::is_commentary) =>
+                {
+                    Some(a.content.as_str())
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()

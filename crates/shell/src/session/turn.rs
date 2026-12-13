@@ -1085,15 +1085,27 @@ pub(crate) struct PreparedTurnInput {
     pub(crate) is_background_wake: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SafePointInjection {
+    user_steer: bool,
+    agent_message: bool,
+}
+
+impl SafePointInjection {
+    fn any(self) -> bool {
+        self.user_steer || self.agent_message
+    }
+}
+
 async fn inject_at_safe_point(
     ctx: &TurnCtx,
     target: &TurnKey,
     cancel: &CancellationToken,
     identical_tool_calls: &mut IdenticalToolCallRun,
     close_if_empty: bool,
-) -> Result<bool, TurnOutcome> {
-    let injected = if let Some(drainer) = &ctx.inbox_drainer {
-        let user_injected = super::steer::inject_pending_steers_with_empty_pause(
+) -> Result<SafePointInjection, TurnOutcome> {
+    let injection = if let Some(drainer) = &ctx.inbox_drainer {
+        let mut user_steer = super::steer::inject_pending_steers_with_empty_pause(
             ctx,
             target,
             cancel,
@@ -1110,35 +1122,52 @@ async fn inject_at_safe_point(
             .ok()
             .and_then(|guard| guard.clone())
             .unwrap_or_else(|| target.prompt_id.clone());
-        let agent_injected = drainer
-            .drain_ready(true, close_if_empty && !user_injected, &turn_id)
+        let mut agent_message = drainer
+            .drain_ready(true, close_if_empty && !user_steer, &turn_id)
             .await
-            .map_err(|message| TurnOutcome::Error { message })?;
-        let mut any_injected = user_injected || agent_injected > 0;
-        if close_if_empty && !any_injected {
+            .map_err(|message| TurnOutcome::Error { message })?
+            > 0;
+        if close_if_empty && !user_steer && !agent_message {
             let late_user = super::steer::inject_pending_steers_with_empty_pause(
                 ctx, target, cancel, true, true,
             )
             .await?;
             if late_user {
-                any_injected = true;
-                let _ = drainer
+                user_steer = true;
+                agent_message |= drainer
                     .drain_ready(true, false, &turn_id)
                     .await
-                    .map_err(|message| TurnOutcome::Error { message })?;
+                    .map_err(|message| TurnOutcome::Error { message })?
+                    > 0;
             }
         }
-        any_injected
+        SafePointInjection {
+            user_steer,
+            agent_message,
+        }
     } else {
-        super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty).await?
+        SafePointInjection {
+            user_steer: super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty)
+                .await?,
+            agent_message: false,
+        }
     };
-    if injected {
+    if injection.any() {
         identical_tool_calls.reset();
     }
-    Ok(injected)
+    Ok(injection)
 }
 
 pub(crate) const MAX_PAUSED_TURN_CONTINUATIONS: u32 = 8;
+pub(crate) const MAX_TOTAL_PAUSED_TURN_CONTINUATIONS: u32 = 24;
+pub(crate) const PAUSE_TURN_CAP_NOTICE: &str =
+    "Model reached the paused-turn continuation limit and stopped.";
+
+fn emit_pause_turn_cap_notice(ctx: &TurnCtx) {
+    let _ = ctx.events.send(SessionEvent::Notice {
+        text: PAUSE_TURN_CAP_NOTICE.to_string(),
+    });
+}
 
 fn empty_or_last_paused(last_paused_text: &Option<String>) -> TurnOutcome {
     match last_paused_text {
@@ -1354,6 +1383,7 @@ async fn process_conversation_turn_inner(
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut loop_turn_count = 1u32;
     let mut paused_turn_continuations = 0u32;
+    let mut total_paused_turn_continuations = 0u32;
     let mut last_paused_text: Option<String> = None;
     let mut turn = CompactTurnState {
         successful: 0,
@@ -1363,10 +1393,11 @@ async fn process_conversation_turn_inner(
     let images_omitted_emitted = AtomicBool::new(false);
     loop {
         match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, false).await {
-            Ok(true) => {
+            Ok(injection) if injection.user_steer => {
+                paused_turn_continuations = 0;
                 last_paused_text = None;
             }
-            Ok(false) => {}
+            Ok(_) => {}
             Err(outcome) => return outcome,
         }
         if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
@@ -1481,6 +1512,7 @@ async fn process_conversation_turn_inner(
                     if request_tokens > window {
                         ctx.compact.suppress_sticky();
                     }
+                    last_paused_text = None;
                     continue;
                 }
                 Ok(CompactOutcome::NothingToCompact) => {
@@ -1700,7 +1732,19 @@ async fn process_conversation_turn_inner(
         };
         drop(_current);
 
-        let final_text = response.text();
+        let answer_text = response.answer_text();
+        let has_visible_answer = !answer_text.trim().is_empty();
+        let is_commentary_only = !has_visible_answer
+            && response.items.iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::Assistant(a)
+                        if !a.content.trim().is_empty()
+                            && a.phase
+                                .as_ref()
+                                .is_some_and(protocol::AssistantPhase::is_commentary)
+                )
+            });
         repair_assistant_tool_arguments(&mut response.items);
         let tool_calls = response.tool_calls();
         let stop_reason = response.stop_reason;
@@ -1735,7 +1779,8 @@ async fn process_conversation_turn_inner(
         // produced no output after filling at least 99% of it. Cached tokens are
         // already inside input_tokens. Compact before persisting either case.
         let pause_turn_capped = stop_reason == Some(StopReason::PauseTurn)
-            && paused_turn_continuations >= MAX_PAUSED_TURN_CONTINUATIONS;
+            && (paused_turn_continuations >= MAX_PAUSED_TURN_CONTINUATIONS
+                || total_paused_turn_continuations >= MAX_TOTAL_PAUSED_TURN_CONTINUATIONS);
         if !pause_turn_capped {
             if let Some(input) = reported_overflow_input(&response, window) {
                 if turn.allow(CompactTrigger::Hard, ctx.compact.load(), input) {
@@ -1780,28 +1825,38 @@ async fn process_conversation_turn_inner(
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
             }
-            if stop_reason == Some(StopReason::PauseTurn)
-                && paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS
-            {
+            if stop_reason == Some(StopReason::PauseTurn) && !pause_turn_capped {
                 if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
                     return empty_or_last_paused(&last_paused_text);
                 }
                 paused_turn_continuations += 1;
+                total_paused_turn_continuations += 1;
                 loop_turn_count += 1;
                 continue;
             }
             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                if pause_turn_capped {
+                    emit_pause_turn_cap_notice(&ctx);
+                }
                 return empty_or_last_paused(&last_paused_text);
             }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
                 .await
             {
-                Ok(true) => {
-                    last_paused_text = None;
+                Ok(injection) if injection.any() => {
+                    if injection.user_steer {
+                        paused_turn_continuations = 0;
+                        last_paused_text = None;
+                    }
                     loop_turn_count += 1;
                     continue;
                 }
-                Ok(false) => return empty_or_last_paused(&last_paused_text),
+                Ok(_) => {
+                    if pause_turn_capped {
+                        emit_pause_turn_cap_notice(&ctx);
+                    }
+                    return empty_or_last_paused(&last_paused_text);
+                }
                 Err(outcome) => return outcome,
             }
         }
@@ -1828,22 +1883,34 @@ async fn process_conversation_turn_inner(
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
             }
-            let has_visible_text = !final_text.trim().is_empty();
             if stop_reason == Some(StopReason::PauseTurn)
-                && paused_turn_continuations < MAX_PAUSED_TURN_CONTINUATIONS
+                && !pause_turn_capped
                 && ctx.max_turns.is_none_or(|limit| loop_turn_count < limit)
             {
-                if has_visible_text {
-                    last_paused_text = Some(final_text);
+                if has_visible_answer {
+                    last_paused_text = Some(answer_text);
                 }
                 paused_turn_continuations += 1;
+                total_paused_turn_continuations += 1;
                 loop_turn_count += 1;
                 continue;
             }
-            let effective_final_text = if has_visible_text {
-                final_text
-            } else {
-                last_paused_text.take().unwrap_or(final_text)
+            let terminal_outcome = |last_paused: &Option<String>| {
+                if has_visible_answer {
+                    TurnOutcome::Completed {
+                        final_text: answer_text.clone(),
+                    }
+                } else if let Some(text) = last_paused {
+                    TurnOutcome::Completed {
+                        final_text: text.clone(),
+                    }
+                } else if is_commentary_only || pause_turn_capped {
+                    TurnOutcome::Empty
+                } else {
+                    TurnOutcome::Completed {
+                        final_text: String::new(),
+                    }
+                }
             };
             if stop_reason != Some(StopReason::PauseTurn) {
                 let chat_request = match ctx
@@ -1919,11 +1986,10 @@ async fn process_conversation_turn_inner(
                             if cancel.is_cancelled() {
                                 return TurnOutcome::Cancelled;
                             }
+                            let fallback = terminal_outcome(&last_paused_text);
                             last_paused_text = None;
                             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
-                                return TurnOutcome::Completed {
-                                    final_text: effective_final_text,
-                                };
+                                return fallback;
                             }
                             loop_turn_count += 1;
                             continue;
@@ -1938,28 +2004,32 @@ async fn process_conversation_turn_inner(
                 }
             }
             if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
-                return TurnOutcome::Completed {
-                    final_text: effective_final_text,
-                };
+                if pause_turn_capped {
+                    emit_pause_turn_cap_notice(&ctx);
+                }
+                return terminal_outcome(&last_paused_text);
             }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
                 .await
             {
-                Ok(true) => {
-                    last_paused_text = None;
+                Ok(injection) if injection.any() => {
+                    if injection.user_steer {
+                        paused_turn_continuations = 0;
+                        last_paused_text = None;
+                    }
                     loop_turn_count += 1;
                     continue;
                 }
-                Ok(false) => {
-                    return TurnOutcome::Completed {
-                        final_text: effective_final_text,
+                Ok(_) => {
+                    if pause_turn_capped {
+                        emit_pause_turn_cap_notice(&ctx);
                     }
+                    return terminal_outcome(&last_paused_text);
                 }
                 Err(outcome) => return outcome,
             }
         }
 
-        paused_turn_continuations = 0;
         last_paused_text = None;
 
         let step_tool_name = effective_step_tool_name(&tool_calls);
@@ -2036,14 +2106,17 @@ async fn process_conversation_turn_inner(
                 d.abort_discard().await;
             }
             if stop_reason == Some(StopReason::MaxTokens) {
-                fail_truncated_tool_calls_with_batch(
-                    tool_calls,
-                    Some(reliable_batch),
-                    &ctx,
-                    &exec.tools,
-                    &cancel,
+                super::tool_calls::ToolBatchExecution::from_batch(
+                    fail_truncated_tool_calls_with_batch(
+                        tool_calls,
+                        Some(reliable_batch),
+                        &ctx,
+                        &exec.tools,
+                        &cancel,
+                    )
+                    .await,
+                    false,
                 )
-                .await
             } else {
                 execute_batch_with_reads(
                     tool_calls,
@@ -2060,14 +2133,17 @@ async fn process_conversation_turn_inner(
                 Some(d) => d.abort_truncated(&tool_calls).await,
                 None => std::collections::HashMap::new(),
             };
-            fail_truncated_tool_calls_with_prepared(
-                tool_calls,
-                &ctx,
-                &exec.tools,
-                &cancel,
-                &early_prepared_ids,
+            super::tool_calls::ToolBatchExecution::from_batch(
+                fail_truncated_tool_calls_with_prepared(
+                    tool_calls,
+                    &ctx,
+                    &exec.tools,
+                    &cancel,
+                    &early_prepared_ids,
+                )
+                .await,
+                false,
             )
-            .await
         } else {
             let dispatcher = stream_dispatcher.take().unwrap_or_else(|| {
                 StreamToolDispatcher::with_reads(&ctx, &cancel, &exec.tools, reads.clone())
@@ -2078,7 +2154,13 @@ async fn process_conversation_turn_inner(
         };
         drop(surface_batch_guard);
         match batch {
-            ToolBatch::Continue => {
+            super::tool_calls::ToolBatchExecution {
+                batch: ToolBatch::Continue,
+                any_succeeded,
+            } => {
+                if any_succeeded {
+                    paused_turn_continuations = 0;
+                }
                 if let Some((prepared, received)) = output_barrier {
                     let send_failed = {
                         let mut failure = None;
@@ -2105,7 +2187,10 @@ async fn process_conversation_turn_inner(
                 }
                 loop_turn_count = next_turn;
             }
-            ToolBatch::Stop(outcome) => {
+            super::tool_calls::ToolBatchExecution {
+                batch: ToolBatch::Stop(outcome),
+                ..
+            } => {
                 if let Some(outcome) = budget_turn_outcome(&ctx.events) {
                     return outcome;
                 }
@@ -5973,5 +6058,162 @@ mod tests {
             msg.contains("$HOME/.agents/skills/review/SKILL.md: denied"),
             "{msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn pause_turn_agent_inbox_message_does_not_reset_cap_or_clear_last_paused_text() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use tokio_util::sync::CancellationToken;
+
+        use mock_inbox::{MockDrainer, MockTiming};
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("agent-pause.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let active_permits = Arc::new(AtomicUsize::new(0));
+        let drainer = Arc::new(MockDrainer::new(chat.clone(), active_permits.clone()));
+        drainer.pop_one_per_drain.store(true, Ordering::SeqCst);
+        // Push three Notes with pop_one_per_drain=true:
+        // - note-1 drains during pre-turn idle drain (L1210),
+        // - note-2 drains at loop top before sample 1,
+        // - note-3 drains at loop top between sample 1 and sample 2 (mid-PauseTurn).
+        drainer.push(MockTiming::Note, "note-1", "pre-turn note");
+        drainer.push(MockTiming::Note, "note-2", "before sample 1");
+        drainer.push(MockTiming::Note, "note-3", "mid-pause subagent notice");
+
+        let paused_item = |text: &str, phase: Option<protocol::AssistantPhase>| {
+            let mut resp = ConversationResponse::with_items(vec![
+                ConversationItem::assistant_with_phase(text, vec![], phase),
+            ]);
+            resp.stop_reason = Some(protocol::StopReason::PauseTurn);
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: resp,
+            }])
+        };
+
+        // Sample 1 produces a PartialAnswer, samples 2..12 produce Commentary-only PauseTurn.
+        // Because note-2 is an agent inbox message (not a user steer), it must neither reset the
+        // 8-continuation cap (total submits stays 9) nor clear last_paused_text ("Partial answer.").
+        let mut scripts = vec![paused_item(
+            "Partial answer.",
+            Some(protocol::AssistantPhase::PartialAnswer),
+        )];
+        scripts.extend((0..11).map(|_| {
+            paused_item("Scanning...", Some(protocol::AssistantPhase::Commentary))
+        }));
+
+        let (sampler, probe) = scripted_handle_with_limits(scripts, 100_000, 100);
+        let (events, _rx) = crate::session::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let rewind = Arc::new(crate::session::RewindState::new(jsonl.clone()));
+        let current_turn_id = Arc::new(Mutex::new(None));
+        let change_turn = crate::session::TurnCtx::idle_change_turn();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let crate::session::SessionCommand::LeasePendingSteers { respond_to, .. } = cmd {
+                    let _ = respond_to.send(None);
+                }
+            }
+        });
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat.clone(),
+            bridge,
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::Responses, "test", "gpt-5"),
+            policy: tools::SessionPolicy::default(),
+            events,
+            max_turns: Some(100),
+            rewind: Arc::clone(&rewind),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx,
+            test_hooks: crate::session::TurnTestHooks::default(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "sess-child".into(),
+            change_turn: Arc::clone(&change_turn),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: Arc::clone(&current_turn_id),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+            workspace: None,
+            tandrio_home: None,
+            protected_skill_roots: Vec::new(),
+            repo_root: None,
+            auto_title_enabled: false,
+            aux_model: super::TurnCtx::idle_aux_model(),
+            effort_auto: super::TurnCtx::idle_effort_auto(),
+            agents_md_enabled: true,
+            discovery_files: None,
+            role_catalog: crate::session::TurnCtx::idle_role_catalog(),
+            system_prompt_spec: None,
+            agents_md_dirty: crate::session::TurnCtx::idle_agents_md_dirty(),
+            agents_md_dirty_epoch: crate::session::TurnCtx::idle_agents_md_dirty_epoch(),
+            request_surfaces: crate::session::TurnCtx::idle_request_surfaces(),
+            inherited_fork_surface: None,
+            workspace_trust_source: None,
+            pending_approval_guidance: crate::session::TurnCtx::idle_pending_approval_guidance(),
+        };
+
+        let outcome = super::process_conversation_turn(
+            super::PreparedTurnInput {
+                persisted_prompt_index: None,
+                mention_input: None,
+                content: "go".into(),
+                user_authored_text: None,
+                images: Vec::new(),
+                skill_invocation: None,
+                is_background_wake: false,
+            },
+            CancellationToken::new(),
+            CancellationToken::new(),
+            ctx,
+            super::TurnExecution {
+                tools: tools::ToolSnapshot::default(),
+                extension_context: String::new(),
+            },
+            super::TurnKey {
+                prompt_id: "p-agent-pause".into(),
+                generation: 1,
+            },
+            None,
+        )
+        .await;
+
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 9);
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                final_text: "Partial answer.".into(),
+            }
+        );
+        let reqs = probe.captured_requests();
+        assert!(reqs[1].items.iter().any(|item| matches!(
+            item,
+            ConversationItem::AgentMessage(msg) if msg.message_id == "note-3"
+        )));
     }
 }

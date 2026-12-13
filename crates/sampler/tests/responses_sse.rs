@@ -1498,7 +1498,9 @@ fn compact_output_preserves_interleaved_message_phases_and_tool_group() {
         .items
         .iter()
         .map(|item| match item {
-            ConversationItem::Assistant(a) => (a.content.as_str(), a.phase, a.tool_calls.len()),
+            ConversationItem::Assistant(a) => {
+                (a.content.as_str(), a.phase.clone(), a.tool_calls.len())
+            }
             other => panic!("unexpected item {other:?}"),
         })
         .collect();
@@ -1506,12 +1508,118 @@ fn compact_output_preserves_interleaved_message_phases_and_tool_group() {
         assistants,
         [
             ("Checking.", Some(AssistantPhase::Commentary), 0),
-            ("Looking.", None, 0),
+            ("Looking.", Some(AssistantPhase::Other("future_phase".into())), 0),
             ("Ready.", Some(AssistantPhase::FinalAnswer), 1),
         ]
     );
     assert_eq!(response.tool_calls()[0].arguments, "{}");
     assert_ne!(response.stop_reason, Some(StopReason::PauseTurn));
+}
+
+#[test]
+fn minimal_stream_web_search_call_completed_event_maps_to_pause_turn() {
+    // Minimal stream with response.web_search_call.completed and no output_item.done/output array.
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.web_search_call.completed",
+        r#"{"type":"response.web_search_call.completed","output_index":0,"item_id":"ws_1"}"#,
+    );
+    assert!(acc.saw_output);
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::PauseTurn)
+    );
+
+    // Minimal stream with output_item.added carrying status="completed" web_search_call.
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.output_item.added",
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_2","status":"completed"}}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::PauseTurn)
+    );
+
+    // When visible text also arrives, response.web_search_call.completed stays Stop.
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.web_search_call.completed",
+        r#"{"type":"response.web_search_call.completed","output_index":0,"item_id":"ws_3"}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.output_text.delta",
+        r#"{"type":"response.output_text.delta","delta":"Search result summary."}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    );
+    assert_eq!(
+        acc.into_response().unwrap().stop_reason,
+        Some(StopReason::Stop)
+    );
+}
+
+#[test]
+fn unknown_assistant_phase_is_preserved_in_output_and_minimal_stream() {
+    // Terminal output_item.done preserves unknown phase verbatim.
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.output_item.done",
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_u1","role":"assistant","phase":"planning_step","content":[{"type":"output_text","text":"Plan."}]}}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert!(matches!(
+        &response.items[..],
+        [ConversationItem::Assistant(a)]
+            if a.content == "Plan." && a.phase == Some(AssistantPhase::Other("planning_step".into()))
+    ));
+
+    // Minimal stream (output_item.added + delta, no output_item.done/output) also preserves unknown phase.
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.output_item.added",
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_u2","phase":"draft_phase"}}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.output_text.delta",
+        r#"{"type":"response.output_text.delta","output_index":0,"item_id":"msg_u2","delta":"Draft."}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert!(matches!(
+        &response.items[..],
+        [ConversationItem::Assistant(a)]
+            if a.content == "Draft." && a.phase == Some(AssistantPhase::Other("draft_phase".into()))
+    ));
 }
 
 #[test]

@@ -2425,7 +2425,7 @@ fn collect_auto_title_context(
                     tool_calls: Vec::new(),
                     created_at: None,
                     display: None,
-                    phase: assistant.phase,
+                    phase: assistant.phase.clone(),
                     responses_tool_ids_paired: None,
                 })
             }

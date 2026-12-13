@@ -244,12 +244,7 @@ fn parse_done_item(raw_data: &str) -> Option<(u32, Box<RawValue>)> {
 }
 
 fn parse_assistant_phase(raw: Option<&str>) -> Option<AssistantPhase> {
-    match raw {
-        Some("commentary") => Some(AssistantPhase::Commentary),
-        Some("partial_answer") => Some(AssistantPhase::PartialAnswer),
-        Some("final_answer") => Some(AssistantPhase::FinalAnswer),
-        _ => None,
-    }
+    raw.and_then(AssistantPhase::parse)
 }
 
 #[derive(Default)]
@@ -391,6 +386,7 @@ pub struct ResponsesAccumulator {
     pub fault: Option<StreamFault>,
     pub scope: ProviderScope,
     end_turn: Option<bool>,
+    completed_web_search: bool,
     refused: bool,
     streamed_items: BTreeMap<u64, StreamedItem>,
     current_message: Option<u64>,
@@ -419,6 +415,7 @@ impl ResponsesAccumulator {
             fault: None,
             scope,
             end_turn: None,
+            completed_web_search: false,
             refused: false,
             streamed_items: BTreeMap::new(),
             current_message: None,
@@ -561,6 +558,13 @@ impl ResponsesAccumulator {
                     self.current_message = Some(index);
                     return Ok(vec![]);
                 }
+                if item["type"].as_str() == Some("web_search_call") {
+                    if item["status"].as_str() == Some("completed") {
+                        self.completed_web_search = true;
+                        self.saw_output = true;
+                    }
+                    return Ok(vec![]);
+                }
                 if item["type"].as_str() != Some("function_call") {
                     return Ok(vec![]);
                 }
@@ -623,6 +627,11 @@ impl ResponsesAccumulator {
                     arguments_delta: Some(chunk.to_string()),
                 }])
             }
+            "response.web_search_call.completed" => {
+                self.completed_web_search = true;
+                self.saw_output = true;
+                Ok(vec![])
+            }
             "response.output_item.done" => {
                 let mut tool_done = None;
                 if let Some((index, raw)) = parse_done_item(raw_data) {
@@ -642,6 +651,14 @@ impl ResponsesAccumulator {
                             Some(u64::from(index)),
                             captured.value["id"].as_str().filter(|id| !id.is_empty()),
                         );
+                    }
+                    if captured.value["type"].as_str() == Some("web_search_call")
+                        && matches!(
+                            captured.value["status"].as_str(),
+                            None | Some("completed")
+                        )
+                    {
+                        self.completed_web_search = true;
                     }
                     if captured.value["type"].as_str() == Some("function_call") {
                         let tool_slot = self.index_map.get(&index).and_then(|&s| self.tools.get(s));
@@ -831,11 +848,12 @@ impl ResponsesAccumulator {
             stop_reason: self.stop_reason,
         };
         if response.stop_reason == Some(StopReason::Stop) {
+            let completed_web_search = output.completed_web_search || self.completed_web_search;
             if output.refused || self.refused {
                 response.stop_reason = Some(StopReason::ProviderRefusal);
             } else if response.tool_calls().is_empty()
                 && (self.end_turn == Some(false)
-                    || (output.completed_web_search && response.text().trim().is_empty()))
+                    || (completed_web_search && response.text().trim().is_empty()))
             {
                 response.stop_reason = Some(StopReason::PauseTurn);
             }
@@ -878,6 +896,10 @@ impl ResponsesAccumulator {
             .map(|item| {
                 std::mem::size_of::<StreamedItem>()
                     .saturating_add(item.message_id.as_ref().map_or(0, String::len))
+                    .saturating_add(match &item.phase {
+                        Some(AssistantPhase::Other(s)) => s.len(),
+                        _ => 0,
+                    })
                     .saturating_add(
                         item.text_ranges
                             .len()

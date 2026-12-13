@@ -324,6 +324,28 @@ pub enum ToolBatch {
     Stop(TurnOutcome),
 }
 
+#[derive(Debug)]
+pub(crate) struct ToolBatchExecution {
+    pub(crate) batch: ToolBatch,
+    pub(crate) any_succeeded: bool,
+}
+
+impl ToolBatchExecution {
+    pub(crate) fn from_batch(batch: ToolBatch, any_succeeded: bool) -> Self {
+        Self {
+            batch,
+            any_succeeded,
+        }
+    }
+
+    fn stop(outcome: TurnOutcome) -> Self {
+        Self {
+            batch: ToolBatch::Stop(outcome),
+            any_succeeded: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MutationLockKey {
     None,
@@ -2039,14 +2061,14 @@ impl StreamToolDispatcher {
     }
 
     pub async fn finish_batch(self, final_calls: Vec<ToolCall>) -> ToolBatch {
-        self.finish_native_batch(final_calls, None).await
+        self.finish_native_batch(final_calls, None).await.batch
     }
 
     pub(crate) async fn finish_native_batch(
         mut self,
         final_calls: Vec<ToolCall>,
         batch: Option<&chat::ToolBatchRecord>,
-    ) -> ToolBatch {
+    ) -> ToolBatchExecution {
         if batch.is_some_and(|b| {
             b.mode != chat::ToolBatchMode::Normal
                 || b.entries.len() != final_calls.len()
@@ -2056,7 +2078,7 @@ impl StreamToolDispatcher {
                 })
         }) {
             self.abort_discard().await;
-            return ToolBatch::Stop(TurnOutcome::Error {
+            return ToolBatchExecution::stop(TurnOutcome::Error {
                 message: "tool batch metadata mismatch".into(),
             });
         }
@@ -2191,7 +2213,7 @@ impl StreamToolDispatcher {
                     if message == "content budget exceeded" {
                         fail_content_budget(&self.ctx, &self.batch_cancel);
                     }
-                    return ToolBatch::Stop(TurnOutcome::Error {
+                    return ToolBatchExecution::stop(TurnOutcome::Error {
                         message: message.into(),
                     });
                 }
@@ -2267,7 +2289,7 @@ impl StreamToolDispatcher {
         drop(self.done_tx);
         coord.wait_remaining(&self.batch_cancel, force_cancel).await;
         let stop = end == DispatchEnd::Rejected || coord.rejected;
-        persist_slots(
+        persist_slots_with_stats(
             coord.slots,
             &self.ctx,
             &self.parent_cancel,
@@ -2349,7 +2371,9 @@ pub async fn execute_tool_calls_with_batch(
     if let Err(outcome) = super::file_read_history::ensure_file_reads_restored(ctx, cancel).await {
         return ToolBatch::Stop(outcome);
     }
-    execute_batch_with_reads(calls, batch, ctx, cancel, tools, committed_reads(ctx)).await
+    execute_batch_with_reads(calls, batch, ctx, cancel, tools, committed_reads(ctx))
+        .await
+        .batch
 }
 
 pub(crate) fn committed_reads(ctx: &TurnCtx) -> BatchFileReads {
@@ -2365,7 +2389,7 @@ pub(crate) async fn execute_batch_with_reads(
     parent: &CancellationToken,
     tools: &tools::ToolSnapshot,
     reads: BatchFileReads,
-) -> ToolBatch {
+) -> ToolBatchExecution {
     let cancel = &parent.child_token();
     let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
     if let Some(batch) = batch {
@@ -2377,7 +2401,7 @@ pub(crate) async fn execute_batch_with_reads(
                     .zip(calls.iter())
                     .any(|(entry, call)| entry.provider_call_id != call.id)
             {
-                return ToolBatch::Stop(TurnOutcome::Error {
+                return ToolBatchExecution::stop(TurnOutcome::Error {
                     message: "tool batch metadata mismatch".into(),
                 });
             }
@@ -2388,7 +2412,7 @@ pub(crate) async fn execute_batch_with_reads(
                     continue;
                 }
                 let Some(reserved) = entry.display_id.as_deref() else {
-                    return ToolBatch::Stop(TurnOutcome::Error {
+                    return ToolBatchExecution::stop(TurnOutcome::Error {
                         message: "tool display identity allocation failed".into(),
                     });
                 };
@@ -2400,7 +2424,7 @@ pub(crate) async fn execute_batch_with_reads(
                 ) {
                     Ok(id) => id,
                     Err(_) => {
-                        return ToolBatch::Stop(TurnOutcome::Error {
+                        return ToolBatchExecution::stop(TurnOutcome::Error {
                             message: "tool display identity allocation failed".into(),
                         });
                     }
@@ -2443,7 +2467,7 @@ pub(crate) async fn execute_batch_with_reads(
         for (index, call) in calls.iter().enumerate() {
             if !emit_prepared(ctx, call, tools, &reviewed, &coord.slots[index].display_id) {
                 fail_content_budget(ctx, cancel);
-                return ToolBatch::Stop(TurnOutcome::Error {
+                return ToolBatchExecution::stop(TurnOutcome::Error {
                     message: "content budget exceeded".into(),
                 });
             }
@@ -2464,14 +2488,14 @@ pub(crate) async fn execute_batch_with_reads(
         drop(done_tx);
         coord.wait_remaining(cancel, force_cancel).await;
         let stop = end == DispatchEnd::Rejected || coord.rejected;
-        return persist_slots(coord.slots, ctx, cancel, force_cancel, stop).await;
+        return persist_slots_with_stats(coord.slots, ctx, cancel, force_cancel, stop).await;
     }
 
     let mut dispatcher = StreamToolDispatcher::with_reads(ctx, cancel, tools, reads);
     for call in &calls {
         dispatcher.push(call.clone());
     }
-    dispatcher.finish_batch(calls).await
+    dispatcher.finish_native_batch(calls, None).await
 }
 
 fn ensure_prepared(
@@ -6694,13 +6718,26 @@ async fn probe_logical_dirs(
     }
 }
 
+#[cfg(test)]
 async fn persist_slots(
-    mut slots: Vec<Slot>,
+    slots: Vec<Slot>,
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     force_cancel: bool,
     rejected: bool,
 ) -> ToolBatch {
+    persist_slots_with_stats(slots, ctx, cancel, force_cancel, rejected)
+        .await
+        .batch
+}
+
+async fn persist_slots_with_stats(
+    mut slots: Vec<Slot>,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    force_cancel: bool,
+    rejected: bool,
+) -> ToolBatchExecution {
     let mut local_targets = Vec::new();
     let mut logical_targets = Vec::new();
     for slot in &mut slots {
@@ -6910,9 +6947,9 @@ async fn persist_slots(
                     let _ = ctx.events.send(SessionEvent::Error {
                         message: message.clone(),
                     });
-                    return ToolBatch::Stop(TurnOutcome::Error { message });
+                    return ToolBatchExecution::stop(TurnOutcome::Error { message });
                 }
-                return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+                return ToolBatchExecution::stop(persistence_outcome(&ctx.events, error));
             }
         };
         if visible && !slot.bridged && slot.name == "tool_search" {
@@ -6979,20 +7016,20 @@ async fn persist_slots(
         }
     }
     if let Err(error) = persist_agents_md_reminder(ctx, &discovered).await {
-        return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+        return ToolBatchExecution::stop(persistence_outcome(&ctx.events, error));
     }
     if ctx.events.budget_failed() {
-        return ToolBatch::Stop(TurnOutcome::Error {
+        return ToolBatchExecution::stop(TurnOutcome::Error {
             message: "content budget exceeded".into(),
         });
     }
     // Recheck after asynchronous persistence: a real cancellation may arrive
     // while a denied or skipped result is being committed.
     if force_cancel || cancel.is_cancelled() {
-        return ToolBatch::Stop(TurnOutcome::Cancelled);
+        return ToolBatchExecution::stop(TurnOutcome::Cancelled);
     }
     if rejected {
-        return ToolBatch::Stop(TurnOutcome::PermissionDenied);
+        return ToolBatchExecution::stop(TurnOutcome::PermissionDenied);
     }
     for slot in &slots {
         let Some(control) = slot
@@ -7013,29 +7050,35 @@ async fn persist_slots(
                     .await
                     .is_err()
                 {
-                    return ToolBatch::Stop(TurnOutcome::Error {
+                    return ToolBatchExecution::stop(TurnOutcome::Error {
                         message: "failed to persist the question".into(),
                     });
                 }
                 let _ = ctx.events.send(SessionEvent::TextDelta {
                     text: message.clone(),
                 });
-                return ToolBatch::Stop(TurnOutcome::WaitingUser {
+                return ToolBatchExecution::stop(TurnOutcome::WaitingUser {
                     question_id,
                     message,
                 });
             }
             tools::ToolControl::Rejected { code, message } => {
-                return ToolBatch::Stop(TurnOutcome::RejectedInteraction { code, message });
+                return ToolBatchExecution::stop(TurnOutcome::RejectedInteraction {
+                    code,
+                    message,
+                });
             }
             tools::ToolControl::ShellStateChanged => {
-                return ToolBatch::Stop(TurnOutcome::Error {
+                return ToolBatchExecution::stop(TurnOutcome::Error {
                     message: "unhandled shell execution recheck".into(),
                 });
             }
         }
     }
-    ToolBatch::Continue
+    let any_succeeded = slots
+        .iter()
+        .any(|slot| slot.outcome.as_ref().is_some_and(|outcome| outcome.ok));
+    ToolBatchExecution::from_batch(ToolBatch::Continue, any_succeeded)
 }
 
 fn slot_pauses(slot: &Slot) -> bool {

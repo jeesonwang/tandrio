@@ -125,7 +125,11 @@ pub fn item_heap_bytes(item: &ConversationItem, copying: bool) -> usize {
                     })
                     .sum::<usize>(),
             )
-            .saturating_add(v.display.as_ref().map_or(0, |v| display(v, copying))),
+            .saturating_add(v.display.as_ref().map_or(0, |v| display(v, copying)))
+            .saturating_add(match &v.phase {
+                Some(crate::AssistantPhase::Other(s)) => text(s, copying),
+                _ => 0,
+            }),
         ConversationItem::ToolResult(v) => text(&v.tool_call_id, copying)
             .saturating_add(text(&v.content, copying))
             .saturating_add(images(&v.images, v.images.capacity(), copying))
