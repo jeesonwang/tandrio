@@ -66,6 +66,7 @@ pub(super) fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshot {
         activity_name: None,
         activity_summary: None,
         segment_started_at: None,
+        segment_elapsed_ms: None,
         waiting_for_approval: false,
         can_background_bash: true,
     }
@@ -247,7 +248,7 @@ fn subagent_view_isolated_from_parent() {
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: running });
     v.draw().expect("draw");
     let painted = buffer_text(&v);
-    assert!(painted.contains("Subagent"), "{painted}");
+    assert!(painted.contains(r#"Agent "aa11" running"#), "{painted}");
     assert!(painted.contains("running"), "{painted}");
     assert!(!painted.contains("CHILD-RESULT"), "{painted}");
     assert!(!painted.contains("CHILD-STREAM"), "{painted}");
@@ -961,48 +962,48 @@ fn subagent_row_replaces_the_tool_card() {
         "spawn-1",
         "spawn_agent",
         true,
-        &spawn_preview("/root/agent_aa11_secret", "pending_init", "msg-1"),
+        &spawn_preview("/root/reviewer_correctness", "pending_init", "msg-1"),
     ));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
-    let row = row_text(&v, "Subagent");
-    assert!(row.contains("pending_init"), "{row}");
+    let row = row_text(&v, "reviewer_correctness");
+    assert!(row.contains("starting"), "{row}");
     assert!(!row.contains("Inspect auth middleware"), "{row}");
     assert!(
         !painted.contains("spawn_agent"),
         "tool name leaked\n{painted}"
     );
     assert!(
-        !painted.contains("agent_aa11_secret"),
+        !painted.contains("/root/reviewer_correctness"),
         "agent id leaked\n{painted}"
     );
     assert!(!painted.contains("agent_id"), "{painted}");
-    let row_y = find_row(&v, "Subagent").expect("row");
+    let row_y = find_row(&v, "reviewer_correctness").expect("row");
     let after_y = find_row(&v, "PARENT-AFTER-SLOT").expect("later parent text");
     assert!(
         row_y < after_y,
         "reserved slot fell to the end: row {row_y} text {after_y}\n{painted}"
     );
-    let mut accepted = snapshot("/root/agent_aa11_secret", AgentStatus::PendingInit);
+    let mut accepted = snapshot("/root/reviewer_correctness", AgentStatus::PendingInit);
     accepted.task_line = Some("Inspect auth middleware".into());
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: accepted });
     v.draw().expect("draw");
     let painted = buffer_text(&v);
-    let row = row_text(&v, "Inspect auth middleware");
-    assert!(row.contains("Subagent"), "{row}");
-    assert!(row.contains("pending_init"), "{row}");
-    assert!(row.contains("“Inspect auth middleware”"), "{row}");
+    let row = row_text(&v, "reviewer_correctness");
+    assert!(row.contains(r#"◇ Agent "reviewer_correctness""#), "{row}");
+    assert!(row.contains("starting"), "{row}");
+    assert!(!row.contains("Inspect auth middleware"), "{row}");
     assert!(!row.contains("then the session store"), "{row}");
     assert!(
         !painted.contains("spawn_agent"),
         "tool name leaked\n{painted}"
     );
     assert!(
-        !painted.contains("agent_aa11_secret"),
+        !painted.contains("/root/reviewer_correctness"),
         "agent id leaked\n{painted}"
     );
     assert!(!painted.contains("agent_id"), "{painted}");
-    let row_y = find_row(&v, "Inspect auth middleware").expect("row");
+    let row_y = find_row(&v, "reviewer_correctness").expect("row");
     let after_y = find_row(&v, "PARENT-AFTER-SLOT").expect("later parent text");
     assert!(
         row_y < after_y,
@@ -1036,15 +1037,15 @@ fn subagent_row_replaces_the_tool_card() {
     ]);
     history.draw().expect("draw");
     let painted = buffer_text(&history);
-    let row = row_text(&history, "Restore the task line");
-    assert!(row.contains("Subagent") && row.contains("running"), "{row}");
-    assert!(row.contains("“Restore the task line”"), "{row}");
+    let row = row_text(&history, "Agent ");
+    assert!(row.contains("running"), "{row}");
+    assert!(row.contains(r#"Agent "hist_agent""#), "{row}");
+    assert!(!row.contains("Restore the task line"), "{row}");
     assert!(!painted.contains("NOTICE-BODY-NOT-QUOTE"), "{painted}");
     assert!(!painted.contains("spawn_agent"), "{painted}");
-    assert!(!painted.contains("hist_agent"), "{painted}");
+    assert!(!painted.contains("/root/hist_agent"), "{painted}");
     assert!(
-        find_row(&history, "Restore the task line").unwrap()
-            < find_row(&history, "AFTER-HISTORY").unwrap(),
+        find_row(&history, "Agent ").unwrap() < find_row(&history, "AFTER-HISTORY").unwrap(),
         "history row left the spawn call\n{painted}"
     );
 
@@ -1112,12 +1113,12 @@ fn subagent_row_replaces_the_tool_card() {
     anchored.replace_items(&send_items);
     anchored.draw().expect("draw");
     let painted = buffer_text(&anchored);
-    let row = row_text(&anchored, "Send quote line");
-    assert!(row.contains("“Send quote line”"), "{row}");
+    let row = row_text(&anchored, "Agent ");
+    assert!(row.contains(r#"Agent "notice_agent""#), "{row}");
     assert!(!row.contains("more"), "{row}");
     assert!(!painted.contains("NOTICE-BODY-NOT-QUOTE"), "{painted}");
     assert!(
-        find_row(&anchored, "Send quote line").unwrap()
+        find_row(&anchored, "Agent ").unwrap()
             < find_row(&anchored, "BETWEEN-NOTICE-AND-SEND").unwrap(),
         "send call moved the spawn row position\n{painted}"
     );
@@ -1129,17 +1130,12 @@ fn subagent_row_replaces_the_tool_card() {
     with_snap.replace_items(&send_items);
     with_snap.draw().expect("draw");
     let painted = buffer_text(&with_snap);
-    let row = row_text(&with_snap, "Snapshot wins");
-    assert!(row.contains("“Snapshot wins”"), "{row}");
+    let row = row_text(&with_snap, "Agent ");
+    assert!(row.contains(r#"Agent "notice_agent""#), "{row}");
     assert!(!painted.contains("Send quote line"), "{painted}");
     assert!(!painted.contains("NOTICE-BODY-NOT-QUOTE"), "{painted}");
     assert!(
-        find_row_in(
-            &with_snap,
-            with_snap.geometry.transcript_area,
-            "Snapshot wins"
-        )
-        .unwrap()
+        find_row_in(&with_snap, with_snap.geometry.transcript_area, "Agent ").unwrap()
             < find_row_in(
                 &with_snap,
                 with_snap.geometry.transcript_area,
@@ -1148,6 +1144,320 @@ fn subagent_row_replaces_the_tool_card() {
             .unwrap(),
         "snapshot row left the spawn row\n{painted}"
     );
+}
+
+#[test]
+fn subagent_spinner_uses_ten_frames_and_freezes_on_persisted_completion() {
+    let mut v = TuiView::headless_for_test(120, 24);
+    let title = "reviewer-tests";
+    let args = serde_json::json!({"task_name":title, "message":"PRIVATE-INSTRUCTIONS"});
+    let summary = tools::history_summary(Path::new("."), "spawn_agent", &args).unwrap();
+    assert!(!summary.contains("PRIVATE-INSTRUCTIONS"));
+    v.apply_event(&prepared("c1", "spawn_agent", &summary));
+    v.apply_event(&finished(
+        "c1",
+        "spawn_agent",
+        true,
+        r#"{"task_name":"/root/reviewer-tests"}"#,
+    ));
+    let mut child = snapshot("/root/reviewer-tests", AgentStatus::Running);
+    child.task_line = Some("PRIVATE-INSTRUCTIONS".into());
+    child.segment_started_at =
+        Some((chrono::Utc::now() - chrono::Duration::seconds(121)).to_rfc3339());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    v.draw().unwrap();
+    let mut icons = std::collections::HashSet::new();
+    let start = v.agent_animation_epoch;
+    for n in 0..10 {
+        v.tick(start + Duration::from_millis(100 * n));
+        let row = row_text(&v, title);
+        assert!(
+            row.contains(r#"Agent "reviewer-tests" running · 2m "#),
+            "{row}"
+        );
+        icons.insert(row.trim_start().chars().next().unwrap());
+    }
+    assert_eq!(icons.len(), 10);
+    child.status = AgentStatus::Completed;
+    child.segment_elapsed_ms = Some(446_250);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    v.draw().unwrap();
+    let done = row_text(&v, title);
+    assert!(
+        done.contains(r#"◈ Agent "reviewer-tests" finished · 7m 26s"#),
+        "{done}"
+    );
+    assert!(!v.visible_running_agent);
+    let mut replay = TuiView::headless_for_test(120, 24);
+    replay.set_subagents(&[child]);
+    replay.replace_items(&[
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "c1".into(),
+                name: "spawn_agent".into(),
+                arguments: args.to_string(),
+            }],
+        ),
+        ConversationItem::tool_result("c1", r#"{"task_name":"/root/reviewer-tests"}"#),
+    ]);
+    replay.draw().unwrap();
+    assert_eq!(row_text(&replay, title), done);
+}
+
+#[test]
+fn subagent_reply_has_independent_fold_target_before_the_agent() {
+    let mut v = TuiView::headless_for_test(120, 24);
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Completed),
+    });
+    let reply = SessionEvent::AgentMessageReceived {
+        message_id: "m1".into(),
+        sender_path: OPEN_AGENT.into(),
+        body: "Reply first line\nReply second line".into(),
+        truncated: false,
+        is_result: true,
+    };
+    v.apply_event(&reply);
+    v.apply_event(&reply);
+    v.draw().unwrap();
+    let text = buffer_text(&v);
+    assert_eq!(
+        text.matches("› Message from @aa11fd156033 (enter to expand)")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("Reply first line"));
+    assert!(find_row(&v, "Message from").unwrap() < find_row(&v, "Agent ").unwrap());
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    v.draw().unwrap();
+    let text = buffer_text(&v);
+    assert!(
+        text.contains("⌄ Message from @aa11fd156033 (enter to collapse)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Reply first line") && text.contains("Reply second line"),
+        "{text}"
+    );
+    assert!(v.subagent_open_request().is_none());
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "Reply first line"));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    assert_eq!(v.subagent_open_request(), Some(OPEN_AGENT));
+}
+
+#[test]
+fn subagent_parallel_tasks_use_consecutive_rows_with_distinct_names() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let tasks = [
+        "reviewer-correctness",
+        "reviewer-tests",
+        "reviewer-architecture",
+    ];
+    for name in tasks {
+        v.apply_event(&prepared(name, "spawn_agent", "spawn_agent"));
+    }
+    for name in tasks.into_iter().rev() {
+        v.apply_event(&finished(
+            name,
+            "spawn_agent",
+            true,
+            &spawn_preview(name, "running", name),
+        ));
+    }
+    v.apply_event(&prepared("wait", "wait_agent", "{}"));
+    v.draw().expect("draw");
+    let first = find_row(&v, tasks[0]).unwrap();
+    let icons: std::collections::HashSet<_> = tasks
+        .iter()
+        .map(|task| row_text(&v, task).trim_start().chars().next().unwrap())
+        .collect();
+    assert_eq!(
+        icons.len(),
+        tasks.len(),
+        "parallel spinners should be staggered"
+    );
+    for (offset, task) in tasks.iter().enumerate() {
+        assert_eq!(
+            find_row(&v, task),
+            Some(first + offset as u16),
+            "{}",
+            buffer_text(&v)
+        );
+        assert!(row_text(&v, task).contains(&format!(r#"Agent "{task}" running"#)));
+    }
+    assert_eq!(find_row(&v, "Waiting for agents"), Some(first + 3));
+}
+
+#[test]
+fn subagent_failures_identify_the_task_and_cancelled_wait_is_not_a_failure() {
+    let args = serde_json::json!({"task_name": "review--tests", "message": "PRIVATE-TASK"});
+    let preview = r#"{"error":"invalid_arguments","message":"invalid agent path: invalid segment 'review--tests'; expected [a-z0-9_]+(-[a-z0-9_]+)*"}"#;
+    let summary = tools::history_summary(Path::new("."), "spawn_agent", &args).unwrap();
+    assert!(!summary.contains("PRIVATE-TASK"));
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.apply_event(&prepared("spawn", "spawn_agent", &summary));
+    v.apply_event(&finished("spawn", "spawn_agent", false, preview));
+    v.apply_event(&prepared("wait", "wait_agent", "{}"));
+    v.apply_event(&SessionEvent::tool_finished(
+        "wait",
+        "wait_agent",
+        protocol::InvocationOutcome::Cancelled,
+        "wait_agent",
+        "cancelled",
+        false,
+        None,
+    ));
+    v.draw().expect("draw");
+    let live = row_text(&v, "review--tests");
+    assert!(
+        live.contains("Spawn failed  review--tests · task name rejected"),
+        "{live}"
+    );
+    assert!(!buffer_has(&v, "invalid agent path"));
+    assert!(v.transcript.entries().iter().any(|entry| matches!(
+        entry, TranscriptEntry::Tool { output, .. } if output.contains("invalid segment 'review--tests'")
+    )));
+    assert!(row_text(&v, "Wait interrupted").contains("◆ Wait interrupted"));
+
+    let mut failure = ConversationItem::tool_result("spawn", preview);
+    let mut cancel = ConversationItem::tool_result("wait", "cancelled");
+    if let ConversationItem::ToolResult(result) = &mut failure {
+        result.ok = Some(false);
+    }
+    if let ConversationItem::ToolResult(result) = &mut cancel {
+        result.outcome = Some(protocol::InvocationOutcome::Cancelled);
+    }
+    v.replace_items(&[
+        ConversationItem::assistant(
+            "",
+            vec![
+                protocol::ToolCall {
+                    id: "spawn".into(),
+                    name: "spawn_agent".into(),
+                    arguments: args.to_string(),
+                },
+                protocol::ToolCall {
+                    id: "wait".into(),
+                    name: "wait_agent".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        ),
+        failure,
+        cancel,
+    ]);
+    v.draw().expect("draw");
+    assert_eq!(row_text(&v, "review--tests"), live);
+    assert!(!row_text(&v, "Wait interrupted").contains("failed"));
+
+    for bad_name in ["ReviewerTests", "agent-123"] {
+        let mut rejected = TuiView::headless_for_test(100, 24);
+        let bad_args = serde_json::json!({"task_name": bad_name, "message": "PRIVATE-TASK"});
+        let bad_summary = tools::history_summary(Path::new("."), "spawn_agent", &bad_args).unwrap();
+        let bad_preview = format!(
+            r#"{{"error":"invalid_arguments","message":"invalid agent path: rejected '{bad_name}'"}}"#
+        );
+        rejected.apply_event(&prepared("spawn", "spawn_agent", &bad_summary));
+        rejected.apply_event(&finished("spawn", "spawn_agent", false, &bad_preview));
+        rejected.draw().expect("draw");
+        let row = row_text(&rejected, bad_name);
+        assert!(
+            row.contains(&format!("Spawn failed  {bad_name} · task name rejected")),
+            "{row}"
+        );
+    }
+}
+
+#[test]
+fn subagent_history_uses_task_names_and_never_times_a_restored_terminal_snapshot() {
+    let mut child = snapshot("/root/reviewer_correctness", AgentStatus::Interrupted);
+    child.resident = false;
+    child.segment_started_at = Some("2026-12-07T02:41:03.369Z".into());
+    child.task_line = Some("Please continue your review. ".repeat(8));
+    let items = [
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "spawn".into(),
+                name: "spawn_agent".into(),
+                arguments: r#"{"task_name":"reviewer_correctness","message":"Check changes"}"#
+                    .into(),
+            }],
+        ),
+        ConversationItem::tool_result("spawn", r#"{"task_name":"/root/reviewer_correctness"}"#),
+    ];
+    for snapshot_first in [true, false] {
+        let mut v = TuiView::headless_for_test(160, 24);
+        if snapshot_first {
+            v.set_subagents(std::slice::from_ref(&child));
+        }
+        v.replace_items(&items);
+        v.set_subagents(std::slice::from_ref(&child));
+        v.apply_event(&SessionEvent::SubagentUpdated {
+            snapshot: child.clone(),
+        });
+        v.draw().expect("draw");
+        let row = row_text(&v, "reviewer_correctness");
+        assert!(
+            row.contains(r#"◇ Agent "reviewer_correctness" interrupted"#),
+            "{row}"
+        );
+        assert!(!row.contains(" in ") && !row.contains("/root/"), "{row}");
+        assert!(!row.contains("Please continue"), "{row}");
+        assert!(v
+            .transcript
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry, TranscriptEntry::SubagentRow { elapsed: None, .. })));
+    }
+}
+
+#[test]
+fn subagent_live_elapsed_freezes_at_completion_and_resets_on_restart() {
+    let mut v = TuiView::headless_for_test(96, 24);
+    push_parent_row(&mut v);
+    let mut child = running_snapshot(AgentStatus::Running);
+    let start = chrono::DateTime::parse_from_rfc3339("2026-12-07T02:41:03.369Z")
+        .unwrap()
+        .with_timezone(&chrono::Local);
+    child.segment_started_at = Some(start.to_rfc3339());
+    let update = |v: &mut TuiView, child: &AgentSnapshot, seconds| {
+        v.transcript.apply_event(
+            &SessionEvent::SubagentUpdated {
+                snapshot: child.clone(),
+            },
+            start + chrono::Duration::seconds(seconds),
+            Instant::now(),
+        );
+    };
+    update(&mut v, &child, 0);
+    child.status = AgentStatus::Completed;
+    update(&mut v, &child, 125);
+    update(&mut v, &child, 526_336);
+    v.set_subagents(std::slice::from_ref(&child));
+    v.draw().expect("draw");
+    let row = row_text(&v, "aa11fd156033");
+    assert!(row.contains("finished · 2m 05s"), "{row}");
+    child.status = AgentStatus::Running;
+    child.segment_started_at = Some((start + chrono::Duration::seconds(526_337)).to_rfc3339());
+    update(&mut v, &child, 526_337);
+    child.status = AgentStatus::Interrupted;
+    update(&mut v, &child, 526_340);
+    v.draw().expect("draw");
+    let row = row_text(&v, "aa11fd156033");
+    assert!(row.contains("interrupted · 3s"), "{row}");
 }
 
 #[test]
@@ -1191,14 +1501,13 @@ fn subagent_row_updates_in_place() {
     });
     v.draw().expect("draw");
     let painted = buffer_text(&v);
-    let row = row_text(&v, "Inspect auth middleware");
+    let row = row_text(&v, "Agent ");
     assert!(row.contains("· Read"), "{row}");
     assert!(row.contains("src/auth.rs"), "{row}");
     assert!(!painted.contains("CHILD-STREAM-BODY"), "{painted}");
     assert!(!painted.contains("CHILD-TRANSCRIPT-BODY"), "{painted}");
     assert!(!assistant_text(&v).contains("CHILD-STREAM-BODY"));
-    let row_y =
-        find_row_in(&v, v.geometry.transcript_area, "Inspect auth middleware").expect("row");
+    let row_y = find_row_in(&v, v.geometry.transcript_area, "Agent ").expect("row");
 
     child.status = AgentStatus::Completed;
     child.segment_started_at = Some("2020-01-01T00:00:00.000Z".into());
@@ -1210,16 +1519,16 @@ fn subagent_row_updates_in_place() {
     });
     v.draw().expect("draw");
     let painted = buffer_text(&v);
-    let row = row_text(&v, "Inspect auth middleware");
-    assert!(row.contains("completed in"), "{row}");
+    let row = row_text(&v, "Agent ");
+    assert!(row.contains("finished ·"), "{row}");
     assert!(!row.contains("steer"), "{row}");
-    assert!(!row.contains("·"), "{row}");
+    assert!(!row.contains("· Read"), "{row}");
     assert_eq!(
-        find_row_in(&v, v.geometry.transcript_area, "Inspect auth middleware"),
+        find_row_in(&v, v.geometry.transcript_area, "Agent "),
         Some(row_y),
         "completed row moved\n{painted}"
     );
-    assert!(!painted.contains("Subagent /root/aa11"), "{painted}");
+    assert!(!painted.contains("/root/aa11"), "{painted}");
 
     v.apply_event(&prepared(
         "send-1",
@@ -1236,15 +1545,14 @@ fn subagent_row_updates_in_place() {
         &serde_json::json!({ "message_id": "msg-2" }).to_string(),
     ));
     v.draw().expect("draw");
-    let held = row_text(&v, "Inspect auth middleware");
+    let held = row_text(&v, "Agent ");
     assert!(
-        held.contains("“Inspect auth middleware”"),
-        "send success changed the quote before the snapshot\n{held}"
+        held.contains(r#"Agent "aa11""#),
+        "send success changed the task title\n{held}"
     );
     assert!(!held.contains("Add the missing tests"), "{held}");
     assert!(
-        find_row(&v, "Inspect auth middleware").unwrap()
-            < find_row(&v, "PARENT-AFTER-SEND").unwrap(),
+        find_row(&v, "Agent ").unwrap() < find_row(&v, "PARENT-AFTER-SEND").unwrap(),
         "send placeholder stayed visible\n{}",
         buffer_text(&v)
     );
@@ -1260,13 +1568,13 @@ fn subagent_row_updates_in_place() {
     });
     v.draw().expect("draw");
     let painted = buffer_text(&v);
-    let row = row_text(&v, "Add the missing tests");
+    let row = row_text(&v, "Agent ");
     assert!(row.contains("running"), "{row}");
-    assert!(row.contains("“Add the missing tests”"), "{row}");
+    assert!(row.contains(r#"Agent "aa11""#), "{row}");
     assert!(!row.contains("Inspect auth middleware"), "{row}");
     assert!(!row.contains("second line"), "{row}");
     assert!(
-        find_row(&v, "Add the missing tests").unwrap() < find_row(&v, "PARENT-AFTER-SEND").unwrap(),
+        find_row(&v, "Agent ").unwrap() < find_row(&v, "PARENT-AFTER-SEND").unwrap(),
         "send slot fell to the end\n{painted}"
     );
 
@@ -1283,8 +1591,8 @@ fn subagent_row_updates_in_place() {
     ));
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: running });
     v.draw().expect("draw");
-    let row = row_text(&v, "Add the missing tests");
-    assert!(row.contains("“Add the missing tests”"), "{row}");
+    let row = row_text(&v, "Agent ");
+    assert!(row.contains(r#"Agent "aa11""#), "{row}");
     assert!(!row.contains("Also check logs"), "{row}");
     assert!(row.contains("· Read"), "{row}");
     assert!(row.contains("src/auth.rs"), "{row}");
@@ -1306,7 +1614,7 @@ fn subagent_row_updates_in_place() {
         .to_string(),
     ));
     v.draw().expect("draw");
-    let row = row_text(&v, "Add the missing tests");
+    let row = row_text(&v, "Agent ");
     assert!(
         row.contains("running"),
         "interrupt success must wait for the snapshot\n{row}"
@@ -1319,10 +1627,10 @@ fn subagent_row_updates_in_place() {
         snapshot: cancelled,
     });
     v.draw().expect("draw");
-    let row = row_text(&v, "Add the missing tests");
-    assert!(row.contains("shutdown in"), "{row}");
+    let row = row_text(&v, "Agent ");
+    assert!(row.contains("shutdown ·"), "{row}");
     assert!(!row.contains("steer"), "{row}");
-    assert!(!row.contains("·"), "{row}");
+    assert!(!row.contains("· Read"), "{row}");
 
     let mut interrupted = snapshot("/root/aa11", AgentStatus::Interrupted);
     interrupted.task_line = Some("Add the missing tests".into());
@@ -1331,13 +1639,13 @@ fn subagent_row_updates_in_place() {
         snapshot: interrupted,
     });
     v.draw().expect("draw");
-    let row = row_text(&v, "Add the missing tests");
+    let row = row_text(&v, "Agent ");
     assert!(row.contains("interrupted"), "{row}");
     assert!(!row.contains(" in "), "{row}");
 }
 
 #[test]
-fn subagent_row_drops_the_quote_when_the_task_line_is_blank() {
+fn subagent_row_keeps_task_name_when_the_task_line_is_blank() {
     let mut v = TuiView::headless_for_test(90, 24);
     v.apply_event(&prepared("spawn-1", "spawn_agent", "spawn_agent"));
     v.apply_event(&finished(
@@ -1354,7 +1662,7 @@ fn subagent_row_drops_the_quote_when_the_task_line_is_blank() {
     });
     v.draw().expect("draw");
     assert!(
-        row_text(&v, "Inspect auth middleware").contains("“Inspect auth middleware”"),
+        row_text(&v, "Agent ").contains(r#"Agent "aa11""#),
         "{}",
         buffer_text(&v)
     );
@@ -1417,7 +1725,7 @@ fn subagent_row_activity_summary_uses_the_first_line() {
         snapshot: child.clone(),
     });
     v.draw().expect("draw");
-    let row = row_text(&v, "Inspect auth middleware");
+    let row = row_text(&v, "Agent ");
     assert!(row.contains("· Run list files"), "{row}");
     assert!(!row.contains("$ ls"), "{row}");
     let painted = buffer_text(&v);
@@ -1443,9 +1751,8 @@ fn subagent_row_wait_does_not_open() {
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: spawned });
     v.apply_event(&prepared("wait-1", "wait_agent", "{}"));
     v.draw().expect("draw");
-    let waiting = row_text(&v, "waiting");
-    assert!(waiting.contains("Subagent"), "{waiting}");
-    assert!(waiting.contains("waiting"), "{waiting}");
+    let waiting = row_text(&v, "Waiting for agents");
+    assert!(waiting.contains("◆ Waiting for agents"), "{waiting}");
 
     v.input.insert_str("parent next");
     let submitted = v.handle_crossterm(key_code(KeyCode::Enter));
@@ -1456,7 +1763,7 @@ fn subagent_row_wait_does_not_open() {
     assert_eq!(v.subagent_open_request(), None);
 
     v.draw().expect("draw");
-    let quote_y = find_row_in(&v, v.geometry.transcript_area, "Inspect auth").expect("row");
+    let quote_y = find_row_in(&v, v.geometry.transcript_area, "Agent ").expect("row");
     assert!(v.handle_crossterm(mouse_down(2, quote_y)).is_none());
     assert!(v.handle_crossterm(mouse_up(2, quote_y)).is_none());
     assert_eq!(v.focus, Focus::Scrollback);
@@ -1488,7 +1795,7 @@ fn subagent_row_wait_does_not_open() {
 
     v.subagent_open_request = None;
     v.draw().expect("draw");
-    let quote_y = find_row_in(&v, v.geometry.transcript_area, "Inspect auth").expect("row");
+    let quote_y = find_row_in(&v, v.geometry.transcript_area, "Agent ").expect("row");
     assert!(v.handle_crossterm(mouse_down(2, quote_y)).is_none());
     assert!(v.handle_crossterm(mouse_up(2, quote_y)).is_none());
     assert_eq!(v.subagent_open_request(), Some("/root/aa11"));
@@ -1506,9 +1813,8 @@ fn subagent_row_wait_does_not_open() {
         .unwrap(),
     ));
     v.draw().expect("draw");
-    let done = row_text(&v, "wait finished");
-    assert!(done.contains("wait finished"), "{done}");
-    assert!(!done.contains("waiting"), "{done}");
+    assert!(!buffer_has(&v, "Wait finished"));
+    assert!(!buffer_has(&v, "Waiting for agents"));
 
     v.apply_event(&prepared("wait-2", "wait_agent", "{}"));
     v.apply_event(&finished(
@@ -1522,7 +1828,7 @@ fn subagent_row_wait_does_not_open() {
         .unwrap(),
     ));
     v.draw().expect("draw");
-    assert!(buffer_has(&v, "wait timed out"), "{}", buffer_text(&v));
+    assert!(!buffer_has(&v, "Wait timed out"), "{}", buffer_text(&v));
 
     v.apply_event(&prepared("wait-3", "wait_agent", "{}"));
     v.apply_event(&finished(
@@ -1536,7 +1842,7 @@ fn subagent_row_wait_does_not_open() {
         .unwrap(),
     ));
     v.draw().expect("draw");
-    assert!(buffer_has(&v, "wait interrupted"), "{}", buffer_text(&v));
+    assert!(buffer_has(&v, "Wait interrupted"), "{}", buffer_text(&v));
 
     v.apply_event(&prepared("wait-4", "wait_agent", "{}"));
     v.apply_event(&finished(
@@ -1552,7 +1858,7 @@ fn subagent_row_wait_does_not_open() {
     ));
     v.draw().expect("draw");
     assert!(
-        buffer_text(&v).matches("wait interrupted").count() >= 2,
+        buffer_text(&v).matches("Wait interrupted").count() >= 2,
         "{}",
         buffer_text(&v)
     );
@@ -1648,7 +1954,7 @@ fn live_subagent_steer_suffix_survives_activity_updates() {
         r#"{"accepted":true,"message_id":"message-2"}"#,
     ));
     v.draw().expect("draw");
-    let row = row_text(&v, "Inspect auth middleware");
+    let row = row_text(&v, "Agent ");
     assert!(row.contains("· steer"), "{row}");
     assert!(!buffer_has(&v, "Check logs too"));
 
@@ -1658,7 +1964,7 @@ fn live_subagent_steer_suffix_survives_activity_updates() {
         snapshot: child.clone(),
     });
     v.draw().expect("draw");
-    let row = row_text(&v, "Inspect auth middleware");
+    let row = row_text(&v, "Agent ");
     assert!(row.contains("· Read logs.txt  · steer"), "{row}");
 
     child.status = AgentStatus::Completed;
@@ -1666,14 +1972,14 @@ fn live_subagent_steer_suffix_survives_activity_updates() {
         snapshot: child.clone(),
     });
     v.draw().expect("draw");
-    let row = row_text(&v, "Inspect auth middleware");
+    let row = row_text(&v, "Agent ");
     assert!(!row.contains("· steer"), "{row}");
 
     child.status = AgentStatus::Running;
     child.last_turn_id = Some("turn-2".into());
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: child });
     v.draw().expect("draw");
-    let row = row_text(&v, "Inspect auth middleware");
+    let row = row_text(&v, "Agent ");
     assert!(!row.contains("· steer"), "{row}");
 }
 
@@ -1699,7 +2005,7 @@ fn live_subagent_queue_suffix_follows_the_next_turn() {
         r#"{"accepted":true,"message_id":"message-2"}"#,
     ));
     v.draw().expect("draw");
-    let row = row_text(&v, "Inspect auth middleware");
+    let row = row_text(&v, "Agent ");
     assert!(row.contains("· queue"), "{row}");
     assert!(!buffer_has(&v, "Add regression tests"));
 
@@ -1708,7 +2014,7 @@ fn live_subagent_queue_suffix_follows_the_next_turn() {
         snapshot: child.clone(),
     });
     v.draw().expect("draw");
-    let row = row_text(&v, "Inspect auth middleware");
+    let row = row_text(&v, "Agent ");
     assert!(!row.contains("· queue"), "{row}");
 
     child.status = AgentStatus::Running;
@@ -1716,7 +2022,7 @@ fn live_subagent_queue_suffix_follows_the_next_turn() {
     child.segment_started_at = Some("2026-10-12T00:01:00.000Z".into());
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: child });
     v.draw().expect("draw");
-    let row = row_text(&v, "Add regression tests");
+    let row = row_text(&v, "Agent ");
     assert!(row.contains("· queue"), "{row}");
 }
 
@@ -1744,8 +2050,8 @@ fn live_subagent_idle_wake_keeps_suffix_across_the_start_snapshot() {
             if !snapshot_first {
                 v.apply_event(&receipt);
                 v.draw().expect("draw");
-                let row = row_text(&v, "Inspect auth middleware");
-                assert!(row.contains("completed in"), "{row}");
+                let row = row_text(&v, "Agent ");
+                assert!(row.contains("finished ·"), "{row}");
                 assert!(!row.contains(&format!("· {mode}")), "{row}");
             }
 
@@ -1760,7 +2066,7 @@ fn live_subagent_idle_wake_keeps_suffix_across_the_start_snapshot() {
             child.segment_started_at = Some("2026-10-12T00:01:00.000Z".into());
             v.apply_event(&SessionEvent::SubagentUpdated { snapshot: child });
             v.draw().expect("draw");
-            let row = row_text(&v, "Check the follow-up");
+            let row = row_text(&v, "Agent ");
             assert!(row.contains(&format!("· {mode}")), "{row}");
         }
     }
@@ -1782,8 +2088,38 @@ fn subagent_row_and_transcript_header_show_v2_statuses() {
             snapshot: running_snapshot(status),
         });
         v.draw().expect("draw");
-        let row = row_text(&v, "Inspect auth middleware");
-        assert!(row.contains(&format!("Subagent  {label}  ")), "{row}");
+        let row = row_text(&v, "Agent ");
+        let expected = match status {
+            AgentStatus::PendingInit => "starting",
+            AgentStatus::Completed => "finished",
+            AgentStatus::Errored => "failed",
+            _ => label,
+        };
+        assert!(
+            row.contains(&format!(r#"Agent "aa11fd156033" {expected}"#)),
+            "{row}"
+        );
+
+        let marker = match status {
+            AgentStatus::PendingInit | AgentStatus::Interrupted => "◇",
+            AgentStatus::Completed | AgentStatus::Errored | AgentStatus::Shutdown => "◈",
+            AgentStatus::Running => "⠋",
+        };
+        let color = match status {
+            AgentStatus::PendingInit | AgentStatus::Running => RUNNING,
+            AgentStatus::Completed => ACCENT_SUCCESS,
+            AgentStatus::Interrupted => MUTED,
+            AgentStatus::Errored | AgentStatus::Shutdown => ACCENT_ERROR,
+        };
+        let area = v.geometry.transcript_area;
+        let y = find_row_in(&v, area, "Agent ").unwrap();
+        let cell = &v.test_backend().buffer()[(area.x, y)];
+        if status == AgentStatus::Running {
+            assert!(crate::tui::turn_status::STATUS_SPINNER_FRAMES.contains(&cell.symbol()));
+        } else {
+            assert_eq!(cell.symbol(), marker);
+        }
+        assert_eq!(cell.fg, rgb(color));
 
         open_selected_row(&mut v, OPEN_AGENT);
         let header = row_text(&v, "Inspect auth middleware");
@@ -1887,13 +2223,16 @@ fn subagent_transcript_opens_and_returns() {
     push_live_child_stream(&mut v);
     v.draw().expect("draw");
     let parent = buffer_text(&v);
-    assert!(parent.contains("Subagent"), "{parent}");
-    assert!(parent.contains("pending_init"), "{parent}");
-    assert!(parent.contains("“Inspect auth middleware”"), "{parent}");
+    assert!(parent.contains(r#"◇ Agent "aa11fd156033""#), "{parent}");
+    assert!(parent.contains("starting"), "{parent}");
+    assert!(parent.contains(r#"Agent "aa11fd156033""#), "{parent}");
     assert!(!parent.contains("CHILD-BODY"), "{parent}");
     assert!(!parent.contains("CHILD-TASK"), "{parent}");
     assert!(!parent.contains("SCROLL-HEAD"), "{parent}");
-    assert!(!parent.contains("fd156033"), "{parent}");
+    assert!(
+        !parent.contains(OPEN_AGENT) && !parent.contains(OPEN_AGENT_SID),
+        "{parent}"
+    );
     assert!(!parent.contains("Pending"), "{parent}");
 
     open_selected_row(&mut v, OPEN_AGENT);
@@ -1981,10 +2320,13 @@ fn subagent_transcript_opens_and_returns() {
     assert_eq!(v.focus, Focus::Scrollback);
     assert_eq!(selected_subagent(&v), Some(OPEN_AGENT));
     let parent = buffer_text(&v);
-    assert!(parent.contains("“Inspect auth middleware”"), "{parent}");
+    assert!(parent.contains(r#"Agent "aa11fd156033""#), "{parent}");
     assert!(!parent.contains("SCROLL-TAIL"), "{parent}");
     assert!(!parent.contains("CHILD-BODY"), "{parent}");
-    assert!(!parent.contains("fd156033"), "{parent}");
+    assert!(
+        !parent.contains(OPEN_AGENT) && !parent.contains(OPEN_AGENT_SID),
+        "{parent}"
+    );
 
     v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
     assert!(v.overlays.subagents.is_some());
@@ -2359,6 +2701,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     snap.resident = false;
     snap.resumable = false;
     snap.message = Some("from manager".into());
+    snap.segment_elapsed_ms = Some(446_123);
     snap.session_path = Some(child_path.display().to_string());
     let record = AgentRecord {
         history_only: false,
@@ -2482,7 +2825,9 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     );
     assert_eq!(view.subagent_rows(), manager.as_slice());
     assert!(view.subagent_rows().iter().any(|row| {
-        row.canonical_path == "/root/aa11" && row.message.as_deref() == Some("from manager")
+        row.canonical_path == "/root/aa11"
+            && row.message.as_deref() == Some("from manager")
+            && row.segment_elapsed_ms == Some(446_123)
     }));
     assert!(view
         .subagent_rows()
@@ -2860,8 +3205,10 @@ async fn subagent_transcript_replays_file() {
     let closed = buffer_text(&v);
     assert!(!closed.contains("No transcript"), "{closed}");
     assert_ne!(selected_subagent(&v), Some("/root/bb22"));
-    assert!(closed.contains("◆ Subagent  completed"), "{closed}");
-    assert!(closed.contains("“Inspect auth middlew"), "{closed}");
+    assert!(
+        closed.contains(r#"◈ Agent "aa11fd156033" finished"#),
+        "{closed}"
+    );
     assert!(closed.contains("Subagents 2"), "{closed}");
     handle.shutdown().await.expect("shutdown");
 }
@@ -2924,7 +3271,7 @@ fn tui_note_message_does_not_mark_idle_agent_running() {
     );
     row_view.draw().expect("draw");
     let painted = buffer_text(&row_view);
-    assert!(painted.contains("completed"), "{painted}");
+    assert!(painted.contains("finished"), "{painted}");
     assert!(!painted.contains("running"), "{painted}");
 
     // History restore: spawn_agent -> TurnResult(Completed) -> send_agent_message(mode="note")
@@ -2972,7 +3319,7 @@ fn tui_note_message_does_not_mark_idle_agent_running() {
     );
     restored.draw().expect("draw restored");
     let restored_buf = buffer_text(&restored);
-    assert!(restored_buf.contains("completed"), "{restored_buf}");
+    assert!(restored_buf.contains("finished"), "{restored_buf}");
     assert!(!restored_buf.contains("running"), "{restored_buf}");
     assert!(
         !restored_buf.contains("Also watch recovery tests"),
@@ -3076,7 +3423,7 @@ fn tui_multilevel_transcript_stack_drills_to_grandchild_and_returns_to_child_wit
     let child_buf = buffer_text(&v);
     assert!(child_buf.contains("BUILD-ANALYZING"), "{child_buf}");
     assert!(
-        child_buf.contains("Investigate crash recovery"),
+        child_buf.contains(r#"Agent "recovery" running"#),
         "{child_buf}"
     );
     assert!(
@@ -3357,7 +3704,7 @@ fn tui_history_restore_renders_agent_message_and_turn_aborted_without_duplicates
         .entries()
         .iter()
         .filter(
-            |e| matches!(e, TranscriptEntry::System { text, .. } if text.contains("NOTE-TO-ROOT")),
+            |e| matches!(e, TranscriptEntry::AgentMessage { body, .. } if body.contains("NOTE-TO-ROOT")),
         )
         .count();
     assert_eq!(note_count, 1);
@@ -3373,7 +3720,12 @@ fn tui_history_restore_renders_agent_message_and_turn_aborted_without_duplicates
     let painted = buffer_text(&parent);
     assert!(!painted.contains("HIDDEN-BODY-1"), "{painted}");
     assert!(!painted.contains("HIDDEN-BODY-2"), "{painted}");
-    assert!(painted.contains("NOTE-TO-ROOT"), "{painted}");
+    assert!(!painted.contains("NOTE-TO-ROOT"), "{painted}");
+    assert_eq!(
+        painted.matches("Message from @build").count(),
+        2,
+        "{painted}"
+    );
     assert!(painted.contains("Turn interrupted"), "{painted}");
 }
 

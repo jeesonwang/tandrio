@@ -72,12 +72,21 @@ impl AgentPath {
                 "task_name 'root' is reserved".to_string(),
             ));
         }
-        if !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        {
+        // A child must also be addressable by its bare name. Keep legacy IDs
+        // reserved even when they are embedded in an absolute path.
+        if is_bare_non_path_id(name) {
             return Err(PathError::InvalidPath(format!(
-                "invalid agent path segment '{name}'; expected [a-z0-9_]+"
+                "task name '{name}' looks like an agent ID"
+            )));
+        }
+        if !name.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        }) {
+            return Err(PathError::InvalidPath(format!(
+                "invalid segment '{name}'; expected [a-z0-9_]+(-[a-z0-9_]+)*"
             )));
         }
         Ok(())
@@ -185,7 +194,9 @@ fn is_bare_non_path_id(raw: &str) -> bool {
             && !rest.starts_with('-')
             && !rest.ends_with('-')
             && !rest.contains("--")
-            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && rest.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            && (rest.bytes().any(|b| b.is_ascii_digit())
+                || rest.bytes().filter(|b| b.is_ascii_hexdigit()).count() >= 8)
         {
             return true;
         }
@@ -195,4 +206,7 @@ fn is_bare_non_path_id(raw: &str) -> bool {
         && !raw.ends_with('-')
         && !raw.contains("--")
         && raw.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && raw.bytes().any(|b| b.is_ascii_digit())
+        && raw.bytes().filter(|b| b.is_ascii_hexdigit()).count() >= 8
+        && raw.split('-').any(|part| part.len() >= 4)
 }

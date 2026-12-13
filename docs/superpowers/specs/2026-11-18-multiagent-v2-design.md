@@ -22,7 +22,7 @@ MultiAgent V2 允许一个 Tandrio 会话把工作交给多个有独立历史、
 | --- | --- |
 | 根与父节点 | 每个顶层会话拥有一棵树，根路径为 `/root`。除根外，每个节点有且仅有一个直接父节点。派生在调用方之下进行，不设单独的深度数；深度由驻留名额间接限制，整树默认最多 4 个驻留子代理，一条链最多 4 层子代理。 |
 | 稳定身份 | `root_session_id` 确定所属树，`session_id` 标识逻辑会话，`parent_session_id` 记录直接父节点。模型使用规范路径，存储与历史使用稳定 ID。回合、工具调用、代理和 Bash 任务各有独立的 ID 空间。 |
-| 名称 | `task_name` 是非空的单段小写 ASCII 字母、数字或下划线，`root` 为保留名。同一父节点下必须唯一。不同父节点可复用局部名。身份卸载或会话重开后保留原路径，迟到消息不能被投给同名的新代理。 |
+| 名称 | `task_name` 是一个路径段，格式为 `[a-z0-9_]+(-[a-z0-9_]+)*`。保留 `root` 和已有代理 ID 格式。单个连字符可放在名称内部，`reviewer-tests` 与 `reviewer_tests` 是两个不同的任务。同一父节点下必须唯一。不同父节点可复用局部名。身份卸载或会话重开后保留原路径，迟到消息不能被投给同名的新代理。 |
 | 目标解析 | 绝对路径从本树的 `/root` 解析。相对路径从调用方解析。例如 `/root/build` 的 `recovery` 指向 `/root/build/recovery`，访问兄弟使用 `/root/review`。拒绝空段、尾斜线、`.`、`..` 和非法字符。只接受规范路径；非路径的 ID 返回 `not_found`。 |
 | 可见性 | 同树的父子、兄弟和不同深度的节点均可通信。普通消息可发给根，只有非根可被追加任务。节点无权借助路径、会话文件位置或前缀枚举其他根会话。 |
 
@@ -41,7 +41,7 @@ MultiAgent V2 允许一个 Tandrio 会话把工作交给多个有独立历史、
 ### 2.2 角色定义、内置角色与发现
 
 - **角色载体与格式：** 角色以 Markdown 文件（`<name>.md`）为主，`config.toml` 的 `[subagents.roles.<名字>]` 保留兼容。`.md` 文件由 YAML frontmatter 与 Markdown 正文组成（正文写入 `instructions`）。各字段规定如下：
-  - `name`（`.md` 必填）：角色名，须与文件名前缀一致；只含小写 ASCII 字母、数字、下划线或连字符（`[a-z0-9_-]+`，最长 64 字符，`root` 为保留名，支持如 `security-reviewer` 的连字符角色名，区别于 `task_name` 的 `[a-z0-9_]+`）；TOML 中以表键作为角色名，若显式填写 `name` 须与键一致。
+  - `name`（`.md` 必填）：角色名，须与文件名前缀一致；只含小写 ASCII 字母、数字、下划线或连字符（`[a-z0-9_-]+`，最长 64 字符，`root` 为保留名，支持如 `security-reviewer` 的连字符角色名）；TOML 中以表键作为角色名，若显式填写 `name` 须与键一致。
   - `description`（`.md` 必填）：单行用途说明，拼入系统提示中的 `Available roles` 清单。
   - `tools`（别名 `allowed_tools`，可选）：工具白名单，不写表示不收窄；`.md` 中针对已知内置工具名校验，若包含不存在的内置工具名，整个文件跳过并记警告（允许遵循 MCP 工具命名规则的动态或未连接 MCP 工具名）。
   - `disallowed_tools`（可选）：工具黑名单，先生效白名单再排除黑名单。
@@ -153,7 +153,7 @@ MultiAgent V2 允许一个 Tandrio 会话把工作交给多个有独立历史、
 | 模型与工具 | `crates/agent` 为根和空白派生按实际能力生成提示，说明寻址、可派生角色、三种投递方式与共享工作区；完整派生沿用捕获的系统提示、声明及父 `<environment_context>`，并在继承历史末尾的 `<fork_context>` 边界提醒中说明不可变执行限制（随压缩持久保留）。`crates/tools` 定义工具契约、延迟划分上下文与执行权限检查。工具调用方身份由运行时注入。 |
 | 树与会话 | `crates/shell` 的子代理管理器持有根共享的索引、收件箱、容量和生命周期协调。各 `SessionActor` 负责本地回合和安全点交付。创建、投递、回收等长操作不持有整棵树的锁等待外部回执。 |
 | 历史与采样 | `crates/protocol` 定义可持久化的通信、状态与事件。`crates/chat` 与 `crates/sampler` 负责快照、请求编码、压缩、配对及用量。根、父、节点、回合与调用 ID 可关联到同一次操作。 |
-| TUI | `/agents` 按树展示规范路径、角色、当前回合、驻留与恢复状态。可查看多层子转录，并返回原来的上层视图。查看子记录时输入仍路由至根会话。权限卡标明真实发起路径。父转录按代理聚合进度，普通发信不会把空闲代理画成运行中。任务与日志面板按会话归属展示。 |
+| TUI | `/agents` 浏览角色，`/subagents` 按树展示规范路径、角色、当前回合、驻留与恢复状态。可进入子转录向当前子代理发送后续消息，并返回上层视图。权限卡标明真实发起路径。父转录为每个代理保留一行任务进度，标题取现有的 `task_name`。运行时显示蓝色点阵动画、标题、状态和耗时。完成或失败后图标变为绿色或红色的 ◈，中断时显示灰色 ◇。终态耗时随快照保存，恢复历史时缺少耗时就省略。收到的回信默认折叠，选中后按 Enter 展开或收起。选中任务行按 Enter 打开子转录。等待正常返回或超时时移除等待行。普通发信不会把空闲代理画成运行中。任务与日志面板按会话归属展示。 |
 | Headless 与 ACP | 单次执行的 stdout 保持根最终文本，生命周期与清理诊断走 stderr。返回前有界关闭整树，清理不能确认时保留非零退出语义。宿主事件携带身份和关联字段。ACP 原生子代理事件沿用协议门槛：ACP V2 原生支持；ACP V1 仅在客户端声明原生 `subagents` 能力时发送，否则沿用标准工具进度投影。Tandrio 专用归因字段通过版本 `1` 的 `agentEvents` 扩展独立协商，仅在支持元数据的 ACP 更新帧中发布在 `_meta.tandrio`（含 `agentPath`、`rootSessionId`、`parentSessionId`、`sessionId` 及适用时的 `turnId`、`toolCallId`），不随原生能力自动开启。所有客户端均能获得根进度和最终结果。 |
 
 ## 9. 验收场景
@@ -182,7 +182,7 @@ MultiAgent V2 允许一个 Tandrio 会话把工作交给多个有独立历史、
 - **驱逐保护（已定）。** 淘汰时优先选择没有后台任务的空闲子会话；若空闲候选都有后台任务，仍按最近最少使用照样驱逐、杀掉它的任务（2026-11-18 用户定，与 Codex 一致）。第 1 节例子里后台测试随卸载被杀，就是这条路下的行为。
 - **fork 未完成调用与并行参数（已定，2026-11-19 用户定，改向 Codex，2026-12-02 明确并行参数）。** 选用 Codex 的做法：未闭合调用保留、不剥离，派生时若在轮中追加 `TurnAborted` 中断边界，子代理首轮建请求时由 `fill_missing_tool_results` 补 `interrupted` 结果，子代理看得到边界；不采用 grok 的归一化做法（把父历史渲染成纯文本、塞进一条 `<background_context>` 用户消息），也不剥离未闭合组。与 Qwen 将并行 `functionCall.args` 脱敏为 `{}` 不同，Tandrio 原样保留 `Assistant([c1, c2])`（从而保住父前缀与并行兄弟间的共享缓存前缀；代价是并行兄弟在继承历史中可见彼此的派生参数）。
 - **fork 加换角色与提示缓存前缀（已定，2026-12-01 用户定，2026-12-02 补齐提示缓存、延迟工具边界与角色 `fork_turns`/`prompt_mode`，参考 Qwen `fork_tools`）。** `all` 与 Qwen `fork_tools` 一样，通过原样复用父请求的 `tools`、最终 `System`（含父 `extension_context`）、原 `<environment_context>` 及边界前对话前缀来最大化命中供应商提示缓存，同时把子专属 `<fork_context>` 边界（含永久随压缩保留的执行限制摘要及可选 `output` 格式说明，覆盖 `ask_user`、委派与仅前台 Bash）放在继承历史／`TurnAborted` **末尾**、紧邻 `Followup` 之前；不静默忽略所选角色，也不注入其职责指令、`prompt_mode`（`all` 时强制 `Extend`，`Full` 仅在 `none` 生效）或采用其默认模型／推理档位（仅沿用 `max_turns` 收窄）。延迟工具划分以父声明集合为准，被拦调用返回明确不允许执行错误而非 `unknown tool`。有效 `fork_turns` 按 `显式值 > 角色默认 > all` 解析；有效为 `all` 时不接受任何显式 `model`（含 `"inherit"` 与空白），接受合法的显式 `reasoning_effort`（省略时全沿用父值以保命中缓存）；不可变快照存入写一次的私有侧文件，缺失则降级为仅查历史；全套应用角色走 `none`。
-- **角色载体、内置角色与发现（已定，2026-12-02 用户定）。** 角色定义以 Markdown 文件为主、`config.toml` 的 `[subagents.roles.<名字>]` 保留兼容，按 6 层近覆盖远（`项目 .tandrio > 项目 .agents > 用户 $TANDRIO_HOME > 用户 ~/.agents > config.toml > 内置`）；角色名允许连字符 `[a-z0-9_-]+`（区分于 `task_name` 的 `[a-z0-9_]+`）；坏 `.md` 文件记警告跳过（仅对内置工具名作存在性校验，允许动态 MCP 工具名）而不阻断启动，TOML 错误仍启动报错。内置 3 角色为 `default`、`explorer`、`reviewer`（砍掉与 `default` 重复的 `worker`，且仍不内置 `security-reviewer`），以 `crates/agent/src/builtin-agents/{default,explorer,reviewer}.md` 随二进制发布（不落 `~/.tandrio/`），同名项目/用户 `.md` 可覆盖内置；其中 `default` 省略 `fork_turns`（全局默认 `all`），`explorer` 与 `reviewer` 显式默认 `fork_turns: none`（仍可被显式 `fork_turns="all"` 覆盖）。`Available roles` 仅在系统提示展示、不注入 `spawn_agent` 工具 schema 以保证工具声明缓存稳定性。V2 不要求 `.md` 自动监听热加载，同时保留既有手动 `/reload` 按 6 层顺序重扫角色的能力。
+- **角色载体、内置角色与发现（已定，2026-12-02 用户定）。** 角色定义以 Markdown 文件为主、`config.toml` 的 `[subagents.roles.<名字>]` 保留兼容，按 6 层近覆盖远（`项目 .tandrio > 项目 .agents > 用户 $TANDRIO_HOME > 用户 ~/.agents > config.toml > 内置`）；角色名允许连字符 `[a-z0-9_-]+`；坏 `.md` 文件记警告跳过（仅对内置工具名作存在性校验，允许动态 MCP 工具名）而不阻断启动，TOML 错误仍启动报错。内置 3 角色为 `default`、`explorer`、`reviewer`（砍掉与 `default` 重复的 `worker`，且仍不内置 `security-reviewer`），以 `crates/agent/src/builtin-agents/{default,explorer,reviewer}.md` 随二进制发布（不落 `~/.tandrio/`），同名项目/用户 `.md` 可覆盖内置；其中 `default` 省略 `fork_turns`（全局默认 `all`），`explorer` 与 `reviewer` 显式默认 `fork_turns: none`（仍可被显式 `fork_turns="all"` 覆盖）。`Available roles` 仅在系统提示展示、不注入 `spawn_agent` 工具 schema 以保证工具声明缓存稳定性。V2 不要求 `.md` 自动监听热加载，同时保留既有手动 `/reload` 按 6 层顺序重扫角色的能力。
 - **角色 `output` 机制与内置 `reviewer` 自由文本决定（机制已定，2026-12-02；内置 `reviewer` 调整于 2026-12-12）。** `output` 机制保留为平台通用能力（已演进为标准 JSON Schema 编译与终态校验），仅校验声明了 `output` 的角色最终结果文本为符合 schema 的 JSON；不合规时记 `errored` 并在终态同时返回格式错误说明与原始输出，不引入 OMP 的 `yield` 打回重填；自定义角色照常可用，且 `fork_turns="all"` 派生边界中的 `output` 格式要求只对声明了 `output` 的角色出现。内置 `reviewer` 不再声明 `output`，改用自由文本输出（先给 1–3 句结论，再列带优先级 `P0`–`P3`、文件与行号的 findings），并保持 `fork_turns: none`。V2 明确不做：Codex TOML 主形态、grok `capability_mode` 正交旋钮、OMP `advisor`/`prewalk`/`autoloadSkills`/`blocking`、以及角色锁死模型不可覆盖。
 - **审批卡（已定）。** 嵌套代理的权限请求沿树路由到用户权限处理器、卡片标真实发起路径（2026-11-18 用户定；第 2 节与第 8 节正文已有此规定）。
 - **灰度开关（已定）。** 不设灰度开关，V2 直接替换 V1；V1 实现有较大问题，不保留、不兼容。V1 的代理 ID 也不接受，只认规范路径。
@@ -190,5 +190,5 @@ MultiAgent V2 允许一个 Tandrio 会话把工作交给多个有独立历史、
 - **驱逐 guard（已定）。** 不驱逐还没启动的、不驱逐有待处理追加任务的，与 Codex 一致（2026-11-18 用户定；第 5 节已按此写）。
 - **消息工具（已定，Tandrio 自有设计）。** 不引入 Codex 的 `send_message` / `followup_task` 两个工具；`send_agent_message` 是唯一的消息工具，三模式 `steer` / `queue` / `note`。其中 `steer` 对应 Codex 的 `followup_task`，`note` 对应 Codex 的 `send_message`，`queue` 是 Codex 没有的语义。
 - **steer / queue 不能对 root 用（已定，照抄 Codex）。** 子代理用 `send_agent_message` 发消息给 `/root` 时，只有 `note` 可以（只入箱、不唤醒）；`steer` 与 `queue` 返回参数错误（2026-11-18 用户定；Codex 原文：`Follow-up tasks can't target the root agent`）。root 是唯一直接面对用户的会话，后台代理不能抢占用户的会话；子代理的回合结果自动发给直接父代理，需要告诉 root 的事用 `note` 留言即可。给非 root 父代理发 `steer` / `queue` 不受此限。
-- **list_agents 保持现状（已定，2026-11-19 用户定）。** 只列内存驻留代理，不加列出已卸载代理的开关；能重载哪些代理，人看 `/agents` 界面与历史界面，模型靠对话记录里的路径、按路径发消息触发按需重载。
+- **list_agents 保持现状（已定，2026-11-19 用户定）。** 只列内存驻留代理，不加列出已卸载代理的开关；能重载哪些代理，人看 `/subagents` 界面与历史界面，模型靠对话记录里的路径、按路径发消息触发按需重载。
 - **状态集（偏离 Codex）。** 模型状态为 `pending_init`、`running`、`completed`、`errored`、`interrupted`、`shutdown` 六态，未找到是查找结果，不是状态；Codex 的 `AgentStatus` 为七态，含 `NotFound`。

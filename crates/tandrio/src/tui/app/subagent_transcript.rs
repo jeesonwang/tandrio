@@ -80,6 +80,7 @@ impl SubagentTranscriptView {
             matches!(
                 entry,
                 TranscriptEntry::SubagentRow { .. }
+                    | TranscriptEntry::AgentMessage { .. }
                     | TranscriptEntry::Tool { .. }
                     | TranscriptEntry::Thought { .. }
             )
@@ -840,6 +841,12 @@ impl TuiView {
                 view.anchor = view.scrollback.anchor_at(offset);
                 offset
             };
+            self.visible_running_agent = view.scrollback.refresh_running_agents(
+                offset,
+                body_rows,
+                self.agent_frame,
+                chrono::Local::now(),
+            );
             view.scrollback
                 .visible_painted(offset, body_rows)
                 .into_iter()
@@ -3420,7 +3427,7 @@ mod tests {
         assert!(
             !transcript.entries().iter().any(|entry| matches!(
                 entry,
-                TranscriptEntry::Tool { name, .. } if name == "Subagent"
+                TranscriptEntry::Tool { call_id: Some(id), .. } if id == "c-spawn"
             )),
             "inflight bridged spawn_agent must not leave orphan Subagent card: {:?}",
             transcript.entries()

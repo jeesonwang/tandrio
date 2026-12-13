@@ -542,6 +542,14 @@ pub enum SessionEvent {
         prompt_id: String,
         step: TurnPreparation,
     },
+    /// A reply or note committed to this recipient's inbox. Never assistant text.
+    AgentMessageReceived {
+        message_id: String,
+        sender_path: String,
+        body: String,
+        truncated: bool,
+        is_result: bool,
+    },
     /// Aggregate child status. Child display events travel as `SubagentTranscript`
     /// and are not parent text. Usage stays off this channel.
     SubagentUpdated {
@@ -4099,6 +4107,7 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::CompactionCompleted { .. }
         | SessionEvent::CompactionSummary { .. }
         | SessionEvent::SubagentUpdated { .. }
+        | SessionEvent::AgentMessageReceived { .. }
         | SessionEvent::TaskStarted { .. }
         | SessionEvent::TaskCompleted { .. }
         | SessionEvent::BackgroundWakeStarted { .. } => false,
@@ -4300,6 +4309,12 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         SessionEvent::InteractionOpened { key } | SessionEvent::InteractionClosed { key } => {
             key.capacity()
         }
+        SessionEvent::AgentMessageReceived {
+            message_id,
+            sender_path,
+            body,
+            ..
+        } => strings([message_id, sender_path, body]),
         SessionEvent::SubagentUpdated { snapshot: d } => [
             &d.root_session_id,
             &d.session_id,
@@ -4540,6 +4555,12 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
             id.len() + error.as_ref().map(String::len).unwrap_or(0)
         }
         SessionEvent::SubagentStatusChanged { patch } => patch.allocation_bytes(),
+        SessionEvent::AgentMessageReceived {
+            message_id,
+            sender_path,
+            body,
+            ..
+        } => message_id.len() + sender_path.len() + body.len(),
         SessionEvent::SubagentUpdated { snapshot } => subagent_snapshot_bytes(snapshot),
         SessionEvent::SubagentTranscript { event, .. } => legacy_event_payload_bytes(event),
         SessionEvent::TaskStarted {

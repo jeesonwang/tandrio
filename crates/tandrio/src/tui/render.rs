@@ -17,12 +17,10 @@ use crate::extensions_ui::truncate_ellipsis;
 use super::activity::{visible_group_members, InteractionTarget};
 use super::activity_header::ActivityHeader;
 use super::markdown::parse_markdown_lines;
-use super::overlays::subagents::status_word;
 use super::text_selection::{SelectableLine, SelectionJoiner};
 use super::tool_display::{render_tool_body, RenderToolContext, ToolLogicalLine};
-use super::transcript::{sanitize_user_visible, status_is_terminal};
+use super::transcript::{sanitize_user_visible, status_is_terminal, subagent_task_name};
 use super::wrap::{wrap_spans_with_options, WrapOptions};
-#[cfg(test)]
 use super::TranscriptModel;
 use super::{
     content_width, format_thought, format_worked, AnchorPoint, BranchSegment, ContentRegion,
@@ -564,23 +562,15 @@ pub(crate) fn render_entry_painted_with_timestamps(
             Some(0),
             false,
         ),
-        TranscriptEntry::SubagentRow {
-            status,
-            task_line,
-            activity_name,
-            activity_summary,
-            elapsed,
-            follow_up,
+        TranscriptEntry::AgentMessage {
+            sender,
+            body,
+            collapsed,
             ..
-        } => painted_subagent_row(
-            *status,
-            task_line.as_deref(),
-            activity_name.as_deref(),
-            activity_summary.as_deref(),
-            *elapsed,
-            *follow_up,
-            width,
-        ),
+        } => painted_agent_message(sender, body, *collapsed, width),
+        TranscriptEntry::SubagentRow { .. } => {
+            painted_subagent_row(snapshot, width, chrono::Local::now())
+        }
         TranscriptEntry::SubagentWait { phase, .. } => painted_subagent_wait(*phase, width),
         TranscriptEntry::SubagentSlot { .. } => Vec::new(),
     };
@@ -820,6 +810,7 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
     let target = match entry {
         TranscriptEntry::Thought { .. }
         | TranscriptEntry::Tool { .. }
+        | TranscriptEntry::AgentMessage { .. }
         | TranscriptEntry::SubagentRow { .. }
         | TranscriptEntry::SubagentWait { .. } => Some(InteractionTarget::Member(entry.id())),
         _ => None,
@@ -836,6 +827,13 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             pulse_diamond: false,
             // Expanded tool cards stay bright, including activity-group
             // members. Collapsed unselected titles stay muted.
+            keep_expanded_bright: true,
+        }),
+        TranscriptEntry::AgentMessage { collapsed, .. } => Some(HeaderPresentation {
+            expanded: !*collapsed,
+            group: false,
+            status_diamond: false,
+            pulse_diamond: false,
             keep_expanded_bright: true,
         }),
         TranscriptEntry::Thought {
@@ -870,6 +868,7 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
 fn is_card_header_line(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
     match entry {
         TranscriptEntry::Tool { .. }
+        | TranscriptEntry::AgentMessage { .. }
         | TranscriptEntry::SubagentRow { .. }
         | TranscriptEntry::SubagentWait { .. } => matches!(line.style, LineStyle::ToolHeader(_)),
         TranscriptEntry::Thought { .. } => {
@@ -915,15 +914,7 @@ fn md_plain(text: impl Into<String>) -> MdSpan {
 }
 
 fn verb_span(name: &str) -> MdSpan {
-    MdSpan {
-        text: tool_label(name).to_string(),
-        style: SpanStyle {
-            role: SpanRole::Plain,
-            bold: true,
-            ..SpanStyle::default()
-        },
-        source_range: None,
-    }
+    bold_header_span(tool_label(name))
 }
 
 fn indicator_span() -> MdSpan {
@@ -982,7 +973,7 @@ fn selectable_from_roles<'a>(
     let mut prev_chrome = false;
     for (index, (text, role)) in spans.iter().enumerate() {
         let is_space = !text.is_empty() && text.chars().all(|ch| ch == ' ');
-        let skip_this = *role == SpanRole::ToolIndicator
+        let skip_this = matches!(*role, SpanRole::ToolIndicator | SpanRole::AgentIndicator)
             || *role == SpanRole::ToolNumber
             || (is_space && (prev_chrome || (index == 0 && continuation)));
         if !skip_this {
@@ -990,7 +981,10 @@ fn selectable_from_roles<'a>(
         }
         skip = index + 1;
         skip_cols += display_cols(text);
-        prev_chrome = matches!(*role, SpanRole::ToolIndicator | SpanRole::ToolNumber);
+        prev_chrome = matches!(
+            *role,
+            SpanRole::ToolIndicator | SpanRole::AgentIndicator | SpanRole::ToolNumber
+        );
     }
     let text: String = spans[skip..].iter().map(|(text, _)| *text).collect();
     Some(SelectableLine {
@@ -1081,6 +1075,18 @@ fn tool_header_spans(
     width: usize,
     collapsed: bool,
 ) -> Vec<MdSpan> {
+    if status == ToolStatus::Failed && TranscriptModel::is_subagent_tool_name(name) {
+        let mut spans = vec![
+            md_role("◈", SpanRole::AgentIndicator),
+            md_plain(" "),
+            verb_span(name),
+            md_role(" failed", SpanRole::ToolFailed),
+        ];
+        if !header.is_empty() {
+            spans.push(md_plain(format!("  {header}")));
+        }
+        return spans;
+    }
     let suffix = status_suffix_span(status);
     let suffix_cols = suffix
         .as_ref()
@@ -1144,7 +1150,7 @@ fn split_search_summary(header: &str) -> Vec<MdSpan> {
     spans
 }
 
-fn thought_verb_span(text: &str) -> MdSpan {
+fn bold_header_span(text: &str) -> MdSpan {
     MdSpan {
         text: text.to_string(),
         style: SpanStyle {
@@ -1159,15 +1165,15 @@ fn thought_verb_span(text: &str) -> MdSpan {
 fn thought_header_spans(live: bool, duration: Option<std::time::Duration>) -> Vec<MdSpan> {
     let mut spans = vec![indicator_span(), md_plain(" ")];
     if live {
-        spans.push(thought_verb_span("Thinking…"));
+        spans.push(bold_header_span("Thinking…"));
     } else if let Some(d) = duration {
-        spans.push(thought_verb_span("Thought"));
+        spans.push(bold_header_span("Thought"));
         spans.push(md_role(
             format!(" for {}", format_thought(d)),
             SpanRole::ToolAuxiliary,
         ));
     } else {
-        spans.push(thought_verb_span("Thought"));
+        spans.push(bold_header_span("Thought"));
     }
     spans
 }
@@ -1263,118 +1269,160 @@ fn subagent_wait_header(phase: SubagentWaitPhase) -> HeaderPresentation {
     }
 }
 
-fn painted_subagent_row(
-    status: tools::AgentStatus,
-    task_line: Option<&str>,
-    activity_name: Option<&str>,
-    activity_summary: Option<&str>,
-    elapsed: Option<std::time::Duration>,
-    follow_up: Option<tools::AgentMessageMode>,
+fn painted_agent_message(
+    sender: &str,
+    body: &str,
+    collapsed: bool,
     width: usize,
 ) -> Vec<PaintedLine> {
-    let tool_status = match status {
-        tools::AgentStatus::PendingInit | tools::AgentStatus::Running => ToolStatus::Running,
-        tools::AgentStatus::Errored | tools::AgentStatus::Shutdown => ToolStatus::Failed,
-        tools::AgentStatus::Completed | tools::AgentStatus::Interrupted => ToolStatus::Ok,
+    let marker = if collapsed { "›" } else { "⌄" };
+    let hint = if collapsed {
+        " (enter to expand)"
+    } else {
+        " (enter to collapse)"
     };
-    let status_role = match status {
-        tools::AgentStatus::PendingInit | tools::AgentStatus::Running => SpanRole::ToolRunning,
-        tools::AgentStatus::Errored | tools::AgentStatus::Shutdown => SpanRole::ToolFailed,
-        tools::AgentStatus::Interrupted => SpanRole::ToolAuxiliary,
-        tools::AgentStatus::Completed => SpanRole::Plain,
-    };
-    let mut detail = Vec::new();
-    push_subagent_piece(
-        &mut detail,
-        &subagent_status_text(status, elapsed),
-        status_role,
-    );
-    if let Some(task) = task_line
-        .map(first_render_line)
-        .filter(|line| !line.is_empty())
-    {
-        push_subagent_piece(&mut detail, &format!("“{task}”"), SpanRole::Plain);
+    let prefix = "Message from @";
+    let budget = width.saturating_sub(2 + display_cols(prefix));
+    let mut spans = vec![
+        md_role(marker, SpanRole::AgentIndicator),
+        md_plain(" "),
+        md_plain(prefix),
+        md_role(truncate_middle(sender, budget), SpanRole::AgentLabel),
+    ];
+    if display_cols(sender) + display_cols(hint) <= budget {
+        spans.push(md_role(hint, SpanRole::ToolAuxiliary));
     }
-    if let Some(activity) = subagent_activity_text(activity_name, activity_summary) {
-        push_subagent_piece(&mut detail, &format!("· {activity}"), SpanRole::Plain);
-    }
-    if let Some(delivery) = subagent_delivery_text(status, follow_up) {
-        push_subagent_piece(
-            &mut detail,
-            &format!("· {delivery}"),
-            SpanRole::ToolAuxiliary,
+    let mut lines = painted_single_header(spans, ToolStatus::Ok, width);
+    if !collapsed {
+        let frame = tool_frame(ToolStatus::Ok, BODY_RAIL_INDENT);
+        let mut rows = wrap_plain(
+            body,
+            width.saturating_sub(frame.cols()).max(1),
+            SpanStyle::default(),
+            LineStyle::Plain,
+            Some(0),
+            false,
         );
+        apply_frame_to_lines(&mut rows, frame);
+        lines.extend(rows);
     }
-    painted_subagent_header(detail, width, tool_status)
+    lines
+}
+
+fn agent_duration(duration: std::time::Duration) -> String {
+    let seconds = duration.as_secs();
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!(
+            "{}h {:02}m {:02}s",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
+    }
+}
+
+pub(super) fn painted_subagent_row(
+    entry: &TranscriptEntry,
+    width: usize,
+    now: chrono::DateTime<chrono::Local>,
+) -> Vec<PaintedLine> {
+    use tools::AgentStatus::*;
+    let TranscriptEntry::SubagentRow {
+        agent_id,
+        status,
+        activity_name,
+        activity_summary,
+        segment_started_at,
+        elapsed,
+        follow_up,
+        ..
+    } = entry
+    else {
+        return Vec::new();
+    };
+    let (icon, state, tool_status) = match status {
+        PendingInit => ("◇", "starting", ToolStatus::Running),
+        Running => ("⠋", "running", ToolStatus::Running),
+        Completed => ("◈", "finished", ToolStatus::Ok),
+        Errored => ("◈", "failed", ToolStatus::Failed),
+        Interrupted => ("◇", "interrupted", ToolStatus::Ok),
+        Shutdown => ("◈", "shutdown", ToolStatus::Failed),
+    };
+    let title = subagent_task_name(agent_id).unwrap_or("task");
+    let duration = if *status == Running {
+        super::transcript::elapsed_since(segment_started_at, now)
+    } else {
+        *elapsed
+    };
+    let time = duration
+        .map(|value| format!(" · {}", agent_duration(value)))
+        .unwrap_or_default();
+    let budget = width.saturating_sub(display_cols(r#"◈ Agent "" "#) + display_cols(state));
+    let time = if budget >= display_cols(&time) + display_cols(title).min(10) {
+        &time[..]
+    } else {
+        ""
+    };
+    let available = budget.saturating_sub(display_cols(time));
+    let label = if available == 0 {
+        state.to_string()
+    } else {
+        format!(r#"Agent "{}" {state}"#, truncate_middle(title, available))
+    };
+    let mut remaining = width.saturating_sub(2 + display_cols(&label) + display_cols(time));
+    let mut spans = vec![
+        md_role(icon, SpanRole::AgentIndicator),
+        md_plain(" "),
+        md_role(label, SpanRole::AgentLabel),
+    ];
+    if !time.is_empty() {
+        spans.push(md_role(time, SpanRole::ToolAuxiliary));
+    }
+    if !status_is_terminal(*status) {
+        let delivery = subagent_delivery_text(*status, *follow_up)
+            .map(|mode| format!("  · {mode}"))
+            .unwrap_or_default();
+        if let Some(activity) =
+            subagent_activity_text(activity_name.as_deref(), activity_summary.as_deref())
+        {
+            let text = truncate_ellipsis(
+                &activity,
+                remaining
+                    .saturating_sub(4 + display_cols(&delivery))
+                    .min(48),
+            );
+            if !text.is_empty() {
+                remaining = remaining.saturating_sub(4 + display_cols(&text));
+                spans.push(md_plain(format!("  · {text}")));
+            }
+        }
+        if !delivery.is_empty() && display_cols(&delivery) <= remaining {
+            spans.push(md_role(delivery, SpanRole::ToolAuxiliary));
+        }
+    }
+    painted_single_header(spans, tool_status, width)
 }
 
 fn painted_subagent_wait(phase: SubagentWaitPhase, width: usize) -> Vec<PaintedLine> {
-    let (text, role, tool_status) = match phase {
-        SubagentWaitPhase::Waiting => ("waiting", SpanRole::ToolRunning, ToolStatus::Running),
-        SubagentWaitPhase::Finished => ("wait finished", SpanRole::Plain, ToolStatus::Ok),
-        SubagentWaitPhase::TimedOut => ("wait timed out", SpanRole::Plain, ToolStatus::Ok),
+    let (text, role, status) = match phase {
+        SubagentWaitPhase::Waiting => (
+            "Waiting for agents",
+            SpanRole::ToolRunning,
+            ToolStatus::Running,
+        ),
+        SubagentWaitPhase::Finished => ("Wait finished", SpanRole::Plain, ToolStatus::Ok),
+        SubagentWaitPhase::TimedOut => ("Wait timed out", SpanRole::Plain, ToolStatus::Ok),
         SubagentWaitPhase::Interrupted => {
-            ("wait interrupted", SpanRole::ToolAuxiliary, ToolStatus::Ok)
+            ("Wait interrupted", SpanRole::ToolAuxiliary, ToolStatus::Ok)
         }
     };
-    let mut detail = Vec::new();
-    push_subagent_piece(&mut detail, text, role);
-    painted_subagent_header(detail, width, tool_status)
-}
-
-fn painted_subagent_header(
-    detail: Vec<MdSpan>,
-    width: usize,
-    status: ToolStatus,
-) -> Vec<PaintedLine> {
-    let mut spans = vec![
-        indicator_span(),
-        md_plain(" "),
-        MdSpan {
-            text: "Subagent".to_string(),
-            style: SpanStyle {
-                role: SpanRole::Plain,
-                bold: true,
-                ..SpanStyle::default()
-            },
-            source_range: None,
-        },
-    ];
-    spans.extend(detail);
-    if spans
-        .iter()
-        .map(|span| display_cols(&span.text))
-        .sum::<usize>()
-        > width
-    {
-        let flat = spans
-            .iter()
-            .map(|span| span.text.as_str())
-            .collect::<String>();
-        spans = vec![md_plain(truncate_ellipsis(&flat, width))];
-    }
-    painted_single_header(spans, status, width)
-}
-
-fn push_subagent_piece(spans: &mut Vec<MdSpan>, text: &str, role: SpanRole) {
-    if text.is_empty() {
-        return;
-    }
-    spans.push(md_plain("  "));
-    spans.push(md_role(text, role));
-}
-
-fn subagent_status_text(
-    status: tools::AgentStatus,
-    elapsed: Option<std::time::Duration>,
-) -> String {
-    let verb = status_word(status);
-    if status_is_terminal(status) {
-        if let Some(elapsed) = elapsed {
-            return format!("{verb} in {}", format_thought(elapsed));
-        }
-    }
-    verb.to_string()
+    painted_single_header(
+        vec![indicator_span(), md_plain(" "), md_role(text, role)],
+        status,
+        width,
+    )
 }
 
 fn subagent_activity_text(name: Option<&str>, summary: Option<&str>) -> Option<String> {
@@ -1404,10 +1452,6 @@ fn subagent_delivery_text(
         Some(tools::AgentMessageMode::Queue) => Some("queue"),
         Some(tools::AgentMessageMode::Note) | None => None,
     }
-}
-
-fn first_render_line(text: &str) -> String {
-    text.lines().next().unwrap_or("").trim().to_string()
 }
 
 fn wrap_plain(
@@ -1658,6 +1702,11 @@ pub(crate) fn tool_label(name: &str) -> &str {
         "todo_write" => "Todos",
         "tool_search" => "Tool Search",
         "tool_call" => "Tool Call",
+        "spawn_agent" => "Spawn",
+        "send_agent_message" => "Message",
+        "wait_agent" => "Wait",
+        "interrupt_agent" => "Interrupt",
+        "list_agents" => "List agents",
         _ => name,
     }
 }
@@ -2881,6 +2930,38 @@ mod tests {
 
     fn painted_text(line: &PaintedLine) -> String {
         line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn subagent_narrow_header_keeps_status_style_and_name_suffix() {
+        let mut model = TranscriptModel::default();
+        model.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "spawn".into(),
+                    name: "spawn_agent".into(),
+                    arguments:
+                        r#"{"task_name":"reviewer-architecture","message":"private instructions"}"#
+                            .into(),
+                }],
+            ),
+            ConversationItem::tool_result(
+                "spawn",
+                r#"{"task_name":"/root/reviewer-architecture"}"#,
+            ),
+        ]);
+        for width in [24, 32, 60, 120] {
+            let lines = render_entry_painted(&model.entries()[0], width);
+            assert_eq!(lines.len(), 1);
+            let row = &lines[0];
+            let text = painted_text(row);
+            assert!(display_cols(&text) <= width, "{width}: {text}");
+            assert!(text.ends_with(r#"re" running"#), "{text}");
+            assert_eq!(row.spans[0].style.role, SpanRole::AgentIndicator);
+            assert_eq!(text.matches('"').count(), 2);
+            assert!(!text.contains("private"));
+        }
     }
 
     fn edit_fixture(collapsed: bool, inserted: usize) -> TranscriptEntry {

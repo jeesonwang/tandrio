@@ -2681,6 +2681,12 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
         SessionEvent::InteractionOpened { key } | SessionEvent::InteractionClosed { key } => {
             B::fields(key, limit)
         }
+        SessionEvent::AgentMessageReceived {
+            message_id,
+            sender_path,
+            body,
+            ..
+        } => B::fields(&(message_id, sender_path, body), limit),
         SessionEvent::SubagentStatusChanged { patch } => B::fields(patch, limit),
         SessionEvent::SubagentUpdated { snapshot } => {
             B::fields(snapshot, limit).saturating_add(B::fields(

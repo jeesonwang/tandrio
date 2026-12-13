@@ -695,6 +695,7 @@ impl V2Events {
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::AgentMessageReceived { .. }
             | SessionEvent::SubagentStatusChanged { .. }
             | SessionEvent::PromptCompletedBeforeStart {
                 report_idle: false, ..

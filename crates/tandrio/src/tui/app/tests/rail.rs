@@ -78,6 +78,7 @@ fn running_agent(task: &str) -> AgentSnapshot {
         activity_name: None,
         activity_summary: None,
         segment_started_at: None,
+        segment_elapsed_ms: None,
         waiting_for_approval: false,
         can_background_bash: true,
     }
@@ -1415,10 +1416,10 @@ fn left_of_rail(v: &TuiView, needle: &str) -> (u16, u16) {
 fn rail_press_never_selects_even_if_the_rail_closes() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.echo_user("alpha beta gamma");
-    spawn_child_agent(&mut v, "spawn-a", "agent-a", "alpha task");
+    spawn_child_agent(&mut v, "spawn-a", "alpha-task", "alpha task");
     v.draw().expect("rail");
     assert!(rail_is_open(&v), "{}", v.test_backend());
-    let (left_x, row_y) = left_of_rail(&v, "alpha task");
+    let (left_x, row_y) = left_of_rail(&v, "alpha-task");
     let rail_x = v.geometry.transcript_area.right().saturating_add(2);
 
     assert!(v.handle_crossterm(mouse_down(rail_x, row_y)).is_none());
@@ -1472,13 +1473,13 @@ fn rail_press_never_selects_even_if_the_rail_closes() {
 
     v.text_selection = None;
     v.draw().expect("redraw");
-    let (_, row_y) = left_of_rail(&v, "alpha task");
+    let (_, row_y) = left_of_rail(&v, "alpha-task");
     let rail_x = v.geometry.transcript_area.right().saturating_add(2);
     assert!(v.handle_crossterm(mouse_down(rail_x, row_y)).is_none());
     v.subagents.clear();
     v.draw().expect("close the rail under the press");
     assert!(!rail_is_open(&v), "{}", v.test_backend());
-    let (left_x, row_y) = left_of_rail(&v, "alpha task");
+    let (left_x, row_y) = left_of_rail(&v, "alpha-task");
     assert!(v.handle_crossterm(mouse_drag(left_x, row_y)).is_none());
     assert!(v.handle_crossterm(mouse_up(left_x, row_y)).is_none());
     assert_eq!(v.focus, Focus::Input);
@@ -1498,7 +1499,7 @@ async fn rail_drag_from_the_transcript_clamps_at_the_rail() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
     v.echo_user("alpha beta gamma");
-    spawn_child_agent(&mut v, "spawn-a", "agent-a", "alpha task");
+    spawn_child_agent(&mut v, "spawn-a", "alpha-task", "alpha task");
     v.draw().expect("rail");
     assert!(rail_is_open(&v), "{}", v.test_backend());
     let row = find_row(&v, "alpha beta gamma").expect("user row");
@@ -1546,7 +1547,7 @@ async fn rail_drag_from_the_transcript_clamps_at_the_rail() {
     );
     assert!(v.text_selection.is_none());
 
-    let (_, agent_y) = left_of_rail(&v, "alpha task");
+    let (_, agent_y) = left_of_rail(&v, "alpha-task");
     assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
     assert!(v.handle_crossterm(mouse_drag(rail_x, agent_y)).is_none());
     assert!(v.handle_crossterm(mouse_up(rail_x, agent_y)).is_none());

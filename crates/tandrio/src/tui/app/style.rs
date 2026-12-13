@@ -78,6 +78,18 @@ pub(super) fn compose_header_style(
     header: HeaderPresentation,
     selected: bool,
 ) -> Style {
+    if span.role == SpanRole::AgentIndicator {
+        let color = match line {
+            LineStyle::ToolHeader(ToolStatus::Running) => RUNNING,
+            LineStyle::ToolHeader(ToolStatus::Ok) if header.status_diamond => ACCENT_SUCCESS,
+            LineStyle::ToolHeader(ToolStatus::Failed) => ACCENT_ERROR,
+            _ => MUTED,
+        };
+        return compose_status_style(rgb(color), span);
+    }
+    if span.role == SpanRole::AgentLabel {
+        return compose_status_style(rgb(FG), span);
+    }
     if matches!(span.role, SpanRole::ToolFailed) {
         return compose_status_style(rgb(FAILED), span);
     }
@@ -217,6 +229,8 @@ pub(super) fn compose_body_style(
         | SpanRole::Link
         | SpanRole::Plain
         | SpanRole::ToolIndicator
+        | SpanRole::AgentIndicator
+        | SpanRole::AgentLabel
         | SpanRole::StreamingCursor
         | SpanRole::StreamingTail => {}
     }

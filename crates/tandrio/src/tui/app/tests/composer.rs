@@ -3970,6 +3970,7 @@ fn stale_results_from_switched_workspace_or_composer_are_dropped() {
         activity_name: None,
         activity_summary: None,
         segment_started_at: None,
+        segment_elapsed_ms: None,
         waiting_for_approval: false,
         can_background_bash: true,
     };

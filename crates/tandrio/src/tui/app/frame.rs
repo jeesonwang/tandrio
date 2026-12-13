@@ -239,6 +239,13 @@ impl TuiView {
             scroll.min(max_off)
         };
         let child_open = !self.subagent_view_stack.is_empty();
+        self.visible_running_agent = !child_open
+            && self.scrollback.refresh_running_agents(
+                offset,
+                page as usize,
+                self.agent_frame,
+                chrono::Local::now(),
+            );
         let slots = if child_open {
             Vec::new()
         } else {

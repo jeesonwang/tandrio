@@ -899,11 +899,33 @@ impl SessionRef {
         &self,
         message: protocol::AgentMessageDraft,
     ) -> chat::ChatResult<protocol::AgentMessageReceipt> {
-        self.chat
+        let chat = self.chat.as_ref().ok_or(chat::ChatError::ActorClosed)?;
+        // Followups are prompts in the recipient, not replies to fold.
+        let notification = self
+            .events
             .as_ref()
-            .ok_or(chat::ChatError::ActorClosed)?
-            .append_agent_message(message)
-            .await
+            .filter(|_| {
+                message.kind != protocol::AgentMessageKind::Followup
+                    && !message.body.trim().is_empty()
+            })
+            .map(|events| {
+                (
+                    events,
+                    super::SessionEvent::AgentMessageReceived {
+                        message_id: message.message_id.clone(),
+                        sender_path: message.sender_path.clone(),
+                        body: message.body.clone(),
+                        truncated: message.truncated,
+                        is_result: message.kind == protocol::AgentMessageKind::TurnResult,
+                    },
+                )
+            });
+        let receipt = chat.append_agent_message(message).await?;
+        if let Some((events, event)) = notification {
+            // A dropped display event must not retry an already committed delivery.
+            let _ = events.send(event);
+        }
+        Ok(receipt)
     }
 
     pub(crate) async fn snapshot_for_fork(&self) -> Result<ForkSnapshot, String> {

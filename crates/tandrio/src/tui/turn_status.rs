@@ -11,7 +11,8 @@ use crate::config::ThemePreference;
 use crate::ui::UiOperation;
 
 pub(crate) const STATUS_ANIMATION_INTERVAL: Duration = Duration::from_millis(133);
-const STATUS_SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub(super) const STATUS_SPINNER_FRAMES: [&str; 10] =
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const PULSE_STEPS: u64 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +249,7 @@ impl TurnStatus {
             | SessionEvent::TurnPreparing { .. }
             | SessionEvent::SubagentUpdated { .. }
             | SessionEvent::SubagentStatusChanged { .. }
+            | SessionEvent::AgentMessageReceived { .. }
             | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::CommandsChanged { .. }
             | SessionEvent::Notice { .. }

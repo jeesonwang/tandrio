@@ -89,6 +89,7 @@ impl AgentSnapshot {
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
+            segment_elapsed_ms: None,
             can_background_bash: self.can_background_bash,
         }
     }
@@ -531,6 +532,9 @@ pub struct AgentSnapshot {
     pub activity_summary: Option<String>,
     #[serde(default)]
     pub segment_started_at: Option<String>,
+    /// Measured runtime of the last finished segment, absent in legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing)]
     pub waiting_for_approval: bool,
     #[serde(default = "default_true", skip_serializing)]
@@ -756,7 +760,7 @@ pub trait AgentControl: Send + Sync {
 #[serde(deny_unknown_fields)]
 pub struct SpawnAgentArgs {
     #[schemars(
-        description = "Unique lowercase task name ([a-z0-9_]+, excluding 'root') under the caller."
+        description = "Unique lowercase task name under the caller, e.g. reviewer-tests or reviewer_tests. Use [a-z0-9_]+(-[a-z0-9_]+)*. Avoid 'root' and agent IDs."
     )]
     pub task_name: String,
     #[schemars(
@@ -922,7 +926,7 @@ impl Tool for SpawnAgentTool {
     fn description(&self) -> &'static str {
         "Spawn a child agent under the caller and return once its path and initial task are accepted.\n\n\
          Usage notes:\n\
-         - task_name must be a unique [a-z0-9_]+ segment under the caller (not 'root').\n\
+         - task_name must be unique under the caller. Use lowercase letters, digits, underscores and single internal hyphens. 'root' and agent IDs are reserved.\n\
          - message must be non-blank and at most 64 KiB of UTF-8 bytes; newlines are preserved.\n\
          - fork_turns defaults to the role's fork_turns or 'all' (inherit parent prefix up to this call) or can be 'none'.\n\
          - For a full-history fork, state the task and refer to files or line ranges instead of repeating diffs already in the parent conversation.\n\

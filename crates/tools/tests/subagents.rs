@@ -171,6 +171,45 @@ fn agent_path_resolves_arbitrary_depth_and_rejects_traversal_and_raw_ids() {
     // Depth > 4 is structurally valid (Spec §2: no hardcoded depth limit; only capacity limits depth).
     let deep = AgentPath::parse_absolute("/root/a/b/c/d/e").unwrap();
     assert_eq!(deep.depth(), 5);
+    let reviewer = build.child("reviewer-correctness").unwrap();
+    assert_eq!(reviewer, build.resolve("reviewer-correctness").unwrap());
+    assert_eq!(
+        reviewer,
+        AgentPath::parse_absolute("/root/build/reviewer-correctness").unwrap()
+    );
+    assert_ne!(reviewer, build.child("reviewer_correctness").unwrap());
+    for valid_hyphenated in [
+        "a-1",
+        "fe-1",
+        "be-1",
+        "db-1",
+        "dead-beef",
+        "agent-tests",
+        "agent-review",
+        "agent-db",
+    ] {
+        let child = build.child(valid_hyphenated).unwrap();
+        assert_eq!(child, build.resolve(valid_hyphenated).unwrap());
+    }
+    for non_path_id in [
+        "agent-123",
+        "agent-a1b2c3d4",
+        "agent-deadbeef",
+        "0193a2b4-1234-7000-8000-000000000001",
+        "0193a2b4-1234",
+    ] {
+        assert!(
+            matches!(build.child(non_path_id), Err(PathError::InvalidPath(_))),
+            "{non_path_id}"
+        );
+        assert!(
+            matches!(build.resolve(non_path_id), Err(PathError::NonPathId)),
+            "{non_path_id}"
+        );
+    }
+    for invalid in ["-review", "review-", "review--tests"] {
+        assert!(build.child(invalid).is_err(), "{invalid}");
+    }
     for bad in ["", "/root/build/", ".", "..", "Build", "root", "/root/a//b"] {
         assert!(
             matches!(build.resolve(bad), Err(PathError::InvalidPath(_))),
@@ -427,6 +466,8 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
 
     // send_agent_message omitting mode fails deserialization (invalid_arguments).
     let defs = bridge.tool_definitions();
+    let spawn_spec = defs.iter().find(|s| s.name == "spawn_agent").unwrap();
+    assert!(!properties(&spawn_spec.parameters).contains_key("description"));
     let send_spec = defs
         .iter()
         .find(|s| s.name == "send_agent_message")
@@ -552,6 +593,25 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
             caller_call_id: "c-spawn-1".into(),
         })
     );
+
+    for task_name in [
+        "reviewer-correctness",
+        "reviewer-tests",
+        "reviewer-architecture",
+    ] {
+        let result = bridge
+            .call(
+                ctx(),
+                "spawn_agent",
+                json!({"task_name": task_name, "message": "inspect"}),
+                task_name,
+            )
+            .await;
+        assert_eq!(
+            parse_success(&result),
+            json!({"task_name": format!("/root/{task_name}")})
+        );
+    }
 
     let spawn_trimmed = parse_success(
         &bridge

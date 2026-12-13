@@ -10167,6 +10167,7 @@ async fn early_terminal_during_commit_initial_turn_never_loses_completion() {
         vec![("default", vec![completed_text_response("early-ok")])],
     )
     .await;
+    let mut events = h.root_handle.subscribe().unwrap();
     h.begin_root_checkpoint(1);
     let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
     h.manager.set_test_gate(Some(gate.clone()));
@@ -10217,6 +10218,37 @@ async fn early_terminal_during_commit_initial_turn_never_loses_completion() {
     )
     .await;
     assert!(h.manager.pending_initial_turns_empty_for_test());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("root events");
+            if let crate::SessionEvent::AgentMessageReceived {
+                sender_path,
+                body,
+                is_result,
+                ..
+            } = event
+            {
+                assert!(is_result);
+                assert_eq!(sender_path, "/root/early");
+                assert!(body.contains("early-ok"), "{body}");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("committed result notification");
+    let sid = h.manager.resolve_target(&h.root_id, "/root/early").unwrap();
+    let elapsed = h.manager.snapshot(&sid).unwrap().segment_elapsed_ms;
+    assert!(elapsed.is_some());
+    assert_eq!(
+        h.manager
+            .store()
+            .read_record(&sid)
+            .unwrap()
+            .snapshot
+            .segment_elapsed_ms,
+        elapsed
+    );
     h.manager.shutdown_descendants().await.unwrap();
 }
 

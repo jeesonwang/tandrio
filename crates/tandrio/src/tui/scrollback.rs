@@ -360,6 +360,53 @@ impl ScrollbackCache {
             .map_or(0, |line| max_offset.min(line))
     }
 
+    /// Refresh only the single-line headers currently on screen. Their ids,
+    /// hit targets, anchors and line counts stay fixed as the clock advances.
+    pub(crate) fn refresh_running_agents(
+        &mut self,
+        offset: usize,
+        height: usize,
+        frame: u64,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> bool {
+        let first = self
+            .entries
+            .partition_point(|e| cached_entry_end(e) <= offset);
+        let mut active = false;
+        for entry in self.entries[first..]
+            .iter_mut()
+            .take_while(|e| e.start_line < offset.saturating_add(height))
+        {
+            if !matches!(
+                entry.snapshot,
+                TranscriptEntry::SubagentRow {
+                    status: tools::AgentStatus::Running,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let Some(line) = entry.lines.first_mut() else {
+                continue;
+            };
+            active = true;
+            let Some(mut fresh) =
+                super::render::painted_subagent_row(&entry.snapshot, self.width, now).pop()
+            else {
+                continue;
+            };
+            if let Some(icon) = fresh.spans.first_mut() {
+                let frames = super::turn_status::STATUS_SPINNER_FRAMES;
+                icon.text = frames
+                    [(frame as usize).wrapping_add(entry.id.spinner_phase()) % frames.len()]
+                .to_string();
+            }
+            line.painted.spans = fresh.spans;
+            line.painted.selectable = fresh.selectable;
+        }
+        active
+    }
+
     pub(crate) fn visible_painted(&self, offset: usize, height: usize) -> Vec<&PaintedLine> {
         if height == 0 || offset >= self.total_lines {
             return Vec::new();
@@ -826,6 +873,14 @@ fn empty_activity_state() -> &'static ActivityState {
     STATE.get_or_init(ActivityState::default)
 }
 
+fn compact_header(entry: &TranscriptEntry) -> bool {
+    entry.activity_collapsed() == Some(true)
+        || matches!(
+            entry,
+            TranscriptEntry::SubagentRow { .. } | TranscriptEntry::SubagentWait { .. }
+        )
+}
+
 fn display_entries<'a>(
     entries: &'a [TranscriptEntry],
     units: &[ActivityUnit],
@@ -853,10 +908,9 @@ fn display_entries<'a>(
                     .next_back()
                     .is_none_or(|member| member.activity_collapsed() == Some(true))
             } else {
-                left.snapshot.activity_collapsed() == Some(true)
+                compact_header(&left.snapshot)
             };
-            let right_compact =
-                next.group.is_some() || next.snapshot.activity_collapsed() == Some(true);
+            let right_compact = next.group.is_some() || compact_header(&next.snapshot);
             usize::from(!left_compact || !right_compact)
         });
         display[index].gap_after = gap_after;
@@ -1090,6 +1144,7 @@ mod tests {
                 Some(TranscriptEntry::System { .. }) => "system",
                 Some(TranscriptEntry::Worked { .. }) => "worked",
                 Some(TranscriptEntry::BackgroundTaskNotice { .. }) => "bg_notice",
+                Some(TranscriptEntry::AgentMessage { .. }) => "agent_message",
                 Some(TranscriptEntry::SubagentRow { .. }) => "subagent",
                 Some(TranscriptEntry::SubagentWait { .. }) => "wait",
                 Some(TranscriptEntry::SubagentSlot { .. }) => "slot",

@@ -512,6 +512,7 @@ impl V1Events {
             | SessionEvent::ForkBarrier { .. }
             | SessionEvent::OutputBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
+            | SessionEvent::AgentMessageReceived { .. }
             | SessionEvent::ToolCallReconciled { .. }
             | SessionEvent::StreamStarted
             | SessionEvent::RetryAttemptStarted { .. }

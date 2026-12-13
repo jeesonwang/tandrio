@@ -211,6 +211,13 @@ pub fn history_summary_with_home_and_mode(
         "bash" => Some(bash_summary(args)),
         "get_task_output" | "kill_task" => Some(task_id_summary(args)),
         "todo_write" => Some("todos".to_string()),
+        "spawn_agent" => {
+            let task_name = crate::classifier_input::redact_and_bound(
+                args.get("task_name")?.as_str()?,
+                crate::classifier_input::MAX_NAME_CHARS,
+            );
+            Some(serde_json::json!({ "task_name": task_name.text }).to_string())
+        }
         "send_agent_message" => {
             let target = args.get("target")?.as_str()?;
             let mode = args.get("mode")?.as_str()?;

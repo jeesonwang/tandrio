@@ -85,6 +85,8 @@ pub struct TreeNode {
     pub activity_name: Option<String>,
     pub activity_summary: Option<String>,
     pub segment_started_at: Option<String>,
+    segment_timer: Option<(String, std::time::Instant)>,
+    segment_elapsed_ms: Option<u64>,
 }
 
 impl TreeNode {
@@ -127,6 +129,8 @@ impl TreeNode {
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
+            segment_timer: None,
+            segment_elapsed_ms: None,
         }
     }
 
@@ -177,6 +181,8 @@ impl TreeNode {
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
+            segment_timer: None,
+            segment_elapsed_ms: None,
         }
     }
 
@@ -218,6 +224,31 @@ impl TreeNode {
             activity_name: None,
             activity_summary: None,
             segment_started_at: record.snapshot.segment_started_at.clone(),
+            segment_timer: None,
+            segment_elapsed_ms: record.snapshot.segment_elapsed_ms,
+        }
+    }
+
+    // AgentWake turns do not emit PromptStarted. Start the clock on admission
+    // and only persist the measured duration, never a process-local Instant.
+    fn start_segment(&mut self) {
+        if self.is_root() {
+            return;
+        }
+        // Leave the last finished pair intact until the wake succeeds. A
+        // rollback of an unstarted turn can then simply discard this timer.
+        self.segment_timer = Some((
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            std::time::Instant::now(),
+        ));
+        self.activity_name = None;
+        self.activity_summary = None;
+    }
+
+    pub(super) fn finish_segment(&mut self) {
+        if let Some((start, timer)) = self.segment_timer.take() {
+            self.segment_started_at = Some(start);
+            self.segment_elapsed_ms = u64::try_from(timer.elapsed().as_millis()).ok();
         }
     }
 
@@ -253,7 +284,17 @@ impl TreeNode {
             task_line: self.task_line.clone(),
             activity_name: self.activity_name.clone(),
             activity_summary: self.activity_summary.clone(),
-            segment_started_at: self.segment_started_at.clone(),
+            segment_started_at: self
+                .segment_timer
+                .as_ref()
+                .map(|(start, _)| start)
+                .or(self.segment_started_at.as_ref())
+                .cloned(),
+            segment_elapsed_ms: if self.segment_timer.is_some() {
+                None
+            } else {
+                self.segment_elapsed_ms
+            },
             waiting_for_approval: resident && waiting_for_approval,
             can_background_bash: self
                 .creation_config
@@ -1591,6 +1632,7 @@ impl TreeState {
         runtime.active_turn_id = Some(turn_id.clone());
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
             node.status = AgentStatus::Running;
+            node.start_segment();
         }
         self.touch_lru(session_id);
         self.admitted_turns.insert(
@@ -1701,6 +1743,7 @@ impl TreeState {
                 if node.status != AgentStatus::Shutdown {
                     node.status = agent_status;
                 }
+                node.finish_segment();
                 node.last_turn_id = Some(turn_id.to_string());
                 node.last_turn_message = message;
                 node.last_turn_truncated = truncated;
@@ -1838,7 +1881,9 @@ impl TreeState {
                     rt.active_turn_id = Some(next_turn_id.clone());
                 }
                 if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+                    node.finish_segment();
                     node.status = AgentStatus::Running;
+                    node.start_segment();
                     if !was_result_delivered
                         && node.last_turn_id.as_deref() != Some(finished_turn_id)
                     {
@@ -1879,6 +1924,7 @@ impl TreeState {
             rt.active_turn_id = None;
         }
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            node.finish_segment();
             if !was_result_delivered {
                 if let Some((turn_status, message, truncated)) = resolved_terminal {
                     if node.status != AgentStatus::Shutdown {
@@ -1968,7 +2014,9 @@ impl TreeState {
             rt.active_turn_id = Some(next_turn_id.clone());
         }
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            node.finish_segment();
             node.status = AgentStatus::Running;
+            node.start_segment();
             node.last_turn_message = None;
             node.last_turn_truncated = false;
             node.last_turn_full_message = None;
@@ -2019,6 +2067,7 @@ impl TreeState {
             if let Some(node) = self.nodes_by_session.get_mut(session_id) {
                 if node.status == AgentStatus::Running {
                     node.status = prev_status;
+                    node.segment_timer = None;
                     if !node.is_root() {
                         node.task_line = prev_task_line;
                     }
@@ -2073,6 +2122,7 @@ impl TreeState {
                 }
                 if let Some(node) = self.nodes_by_session.get_mut(session_id) {
                     node.status = AgentStatus::Running;
+                    node.start_segment();
                     if !node.is_root() {
                         node.task_line = next_task_line;
                     }
@@ -2594,6 +2644,96 @@ mod tests {
 
         seed_resident_child(&mut tree, "p", "p", AgentStatus::PendingInit, 0);
         assert_eq!(tree.pick_eviction_victim(&excluded, &has_active_bash), None);
+    }
+
+    #[test]
+    fn subagent_segment_clock_survives_late_results_and_rolled_back_wakes() {
+        let mut tree = TreeState::new("root-1", 2);
+        seed_resident_child(
+            &mut tree,
+            "child",
+            "reviewer-tests",
+            AgentStatus::Completed,
+            0,
+        );
+        let gen = tree.runtimes_by_session["child"].runtime_gen;
+        tree.record_turn_started("child", gen, "a", None, None, None)
+            .unwrap();
+        let node = tree.nodes_by_session.get_mut("child").unwrap();
+        node.segment_timer.as_mut().unwrap().1 -= std::time::Duration::from_secs(446);
+        tree.finish_turn_and_claim_next(
+            "child",
+            "a",
+            &TurnOutcome::Completed {
+                final_text: "done".into(),
+            },
+            false,
+        );
+        let done = tree.nodes_by_session["child"].to_snapshot(true, None, false);
+        assert!(done.segment_elapsed_ms.unwrap() >= 446_000);
+        tree.record_turn_started("child", gen, "b", None, None, None)
+            .unwrap();
+        tree.record_turn_terminal(
+            "child",
+            gen,
+            "a",
+            AgentTurnStatus::Completed,
+            Some("done".into()),
+            false,
+            None,
+        );
+        let running = tree.nodes_by_session["child"].to_snapshot(true, None, false);
+        assert_eq!(running.segment_elapsed_ms, None);
+        tree.rollback_unstarted_turn("child", gen, "b", AgentStatus::Completed, None);
+        let restored = tree.nodes_by_session["child"].to_snapshot(true, None, false);
+        assert_eq!(restored.segment_elapsed_ms, done.segment_elapsed_ms);
+        assert_eq!(restored.segment_started_at, done.segment_started_at);
+    }
+
+    #[test]
+    fn subagent_segment_clock_preserves_finished_turn_when_chained_turn_rolls_back() {
+        let mut tree = TreeState::new("root-1", 2);
+        seed_resident_child(
+            &mut tree,
+            "child",
+            "reviewer-tests",
+            AgentStatus::Completed,
+            0,
+        );
+        let gen = tree.runtimes_by_session["child"].runtime_gen;
+        tree.record_turn_started("child", gen, "a", None, None, None)
+            .unwrap();
+        let node = tree.nodes_by_session.get_mut("child").unwrap();
+        node.segment_timer.as_mut().unwrap().1 -= std::time::Duration::from_secs(120);
+        let started_a = node
+            .segment_timer
+            .as_ref()
+            .map(|(start, _)| start.clone())
+            .unwrap();
+        node.inbox.enqueue(
+            msg_draft("follow-b", AgentMessageKind::Followup, "child"),
+            DeliveryTiming::Queue,
+        );
+        let next = tree
+            .finish_turn_and_claim_next(
+                "child",
+                "a",
+                &TurnOutcome::Completed {
+                    final_text: "done".into(),
+                },
+                true,
+            )
+            .expect("chained turn");
+        let running =
+            tree.nodes_by_session["child"].to_snapshot(true, Some(next.turn_id.clone()), false);
+        assert_eq!(running.segment_elapsed_ms, None);
+        tree.rollback_unstarted_turn("child", gen, &next.turn_id, AgentStatus::Completed, None);
+        let restored = tree.nodes_by_session["child"].to_snapshot(true, None, false);
+        assert!(restored.segment_elapsed_ms.unwrap() >= 120_000);
+        assert_eq!(
+            restored.segment_started_at.as_deref(),
+            Some(started_a.as_str())
+        );
     }
 
     #[test]

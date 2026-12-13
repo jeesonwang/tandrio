@@ -1012,7 +1012,15 @@ impl SessionView for TuiView {
             self.toast = None;
             self.dirty = true;
         }
-        let tool_animate = (self.tool_animation_active() || self.rail_animation_active())
+        let tool_active = self.tool_animation_active();
+        let agent_frame = (now
+            .saturating_duration_since(self.agent_animation_epoch)
+            .as_millis()
+            / 100) as u64;
+        let agent_animate =
+            self.visible_running_agent && tool_active && self.agent_frame != agent_frame;
+        self.agent_frame = agent_frame;
+        let tool_animate = (tool_active || self.rail_animation_active())
             && now.saturating_duration_since(self.last_animation_frame) >= TOOL_ANIMATION_INTERVAL;
         if tool_animate {
             self.animation_tick = (self.animation_tick + 1) % TOOL_ANIMATION_STEPS;
@@ -1021,7 +1029,7 @@ impl SessionView for TuiView {
         let status_animate = self.turn_status.advance(now);
         let elapsed_animate = self.rail_elapsed_active()
             && self.last_rail_elapsed_sec != Some(chrono::Utc::now().timestamp());
-        if self.dirty || tool_animate || status_animate || elapsed_animate {
+        if self.dirty || tool_animate || agent_animate || status_animate || elapsed_animate {
             let _ = self.draw_frame(now);
         }
     }

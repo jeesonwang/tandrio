@@ -396,6 +396,7 @@ pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
             | SessionEvent::ToolOutputBytes { .. }
             | SessionEvent::ToolPhaseChanged { .. }
             | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::AgentMessageReceived { .. }
             | SessionEvent::SubagentStatusChanged { .. }
             | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::PromptStarted { .. }
@@ -2976,6 +2977,7 @@ impl AgentTreeManager {
     pub fn mark_node_shutdown_for_test(&self, session_id: &str) {
         let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(node) = state.nodes_by_session.get_mut(session_id) {
+            node.finish_segment();
             node.status = AgentStatus::Shutdown;
         }
     }
@@ -7185,6 +7187,7 @@ impl AgentTreeManager {
                 if !node_path.matches_prefix(&resolved) {
                     continue;
                 }
+                node.finish_segment();
                 node.status = AgentStatus::Shutdown;
                 node.resumable = false;
                 node.inbox.clear_pending_followups();
@@ -7344,8 +7347,10 @@ impl AgentTreeManager {
                         node.inbox.clear_pending_followups();
                         if node.status == AgentStatus::PendingInit {
                             node.uninitialized_tombstone = true;
+                            node.finish_segment();
                             node.status = AgentStatus::Interrupted;
                         } else if node.status == AgentStatus::Running {
+                            node.finish_segment();
                             node.status = AgentStatus::Interrupted;
                         }
                     }
@@ -8731,6 +8736,7 @@ fn persist_shutdown_node(
             }
         }
         let parent_sid = state.nodes_by_session.get_mut(sid).map(|node| {
+            node.finish_segment();
             node.status = AgentStatus::Shutdown;
             node.resumable = false;
             node.inbox.clear_pending_followups();
@@ -10203,23 +10209,6 @@ async fn handle_child_event(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .on_prompt_started();
-            let had_prior = {
-                let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(node) = state.nodes_by_session.get_mut(session_id) {
-                    let prior = node.segment_started_at.is_some()
-                        || node.activity_name.is_some()
-                        || node.activity_summary.is_some();
-                    node.segment_started_at = Some(utc_now());
-                    node.activity_name = None;
-                    node.activity_summary = None;
-                    prior
-                } else {
-                    false
-                }
-            };
-            if had_prior {
-                emit_subagent_updated(shared, session_id);
-            }
             emit_child_transcript(
                 shared,
                 stop,
@@ -10437,6 +10426,7 @@ fn purge_dead_child_runtime(shared: &Arc<SharedTree>, session_id: &str, expected
             state.unload_runtime(session_id);
             if let Some(node) = state.nodes_by_session.get_mut(session_id) {
                 if node.status != AgentStatus::Shutdown {
+                    node.finish_segment();
                     node.status = AgentStatus::Errored;
                     if node.reload_failure.is_none() {
                         node.resumable =
