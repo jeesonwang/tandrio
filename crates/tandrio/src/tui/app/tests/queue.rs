@@ -1507,7 +1507,7 @@ fn queue_card_modal_wheel_does_not_scroll_the_queue() {
 }
 
 #[test]
-fn queue_card_outside_wheel_moves_selection_into_view() {
+fn queue_card_outside_wheel_preserves_selection_until_key_navigation() {
     let mut v = TuiView::headless_for_test(80, 24);
     seed_queued_n(&mut v, 7);
     focus_queue(&mut v);
@@ -1523,6 +1523,9 @@ fn queue_card_outside_wheel_moves_selection_into_view() {
             above,
         ))
         .is_none());
+    assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 4);
+    assert_eq!(v.overlays.queue_scroll, 0);
+    v.handle_crossterm(key_code(KeyCode::Down));
     assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 5);
     assert_eq!(v.overlays.queue_scroll, 1);
     let row = v.geometry.queue_list_area.y + 1;
@@ -1660,6 +1663,9 @@ fn queue_card_shrink_keeps_an_offscreen_row_outside() {
             above,
         ))
         .is_none());
+    assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 4);
+    assert_eq!(v.overlays.queue_scroll, 0);
+    v.handle_crossterm(key_code(KeyCode::Down));
     assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 5);
     assert_eq!(v.overlays.queue_scroll, 1);
     let row = v.geometry.queue_list_area.y + 1;

@@ -60,9 +60,19 @@ pub(crate) struct SubagentTranscriptView {
     pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
 }
 
-const ID_SUFFIX_CHARS: usize = 8;
-
 impl SubagentTranscriptView {
+    fn reconcile_scrolled_selection(&mut self, page: usize) {
+        let offset = if self.follow {
+            self.scrollback.follow_offset(page)
+        } else {
+            self.scroll
+        };
+        self.selection = self.selection.filter(|target| {
+            self.scrollback
+                .target_visible(*target, offset, offset.saturating_add(page))
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn is_live(&self) -> bool {
         self.live
@@ -511,7 +521,6 @@ impl TuiView {
         if let Some(target) = ids.last().copied() {
             view.selection = Some(target);
             Self::leave_child_follow(view, body_rows);
-            Self::reveal_in_child(view, target, body_rows);
         } else {
             view.selection = None;
         }
@@ -602,8 +611,8 @@ impl TuiView {
                 let view = self.subagent_view_stack.last().expect("child view");
                 match view.transcript.entry(id) {
                     Some(TranscriptEntry::SubagentRow { agent_id, .. }) => Some(agent_id.clone()),
-                    Some(TranscriptEntry::SubagentWait { .. }) => return,
-                    _ => None,
+                    Some(entry) if entry.activity_collapsed().is_some() => None,
+                    _ => return,
                 }
             };
             if let Some(agent_path) = open_agent {
@@ -836,6 +845,7 @@ impl TuiView {
         } else {
             view.anchor = view.scrollback.anchor_at(view.scroll);
         }
+        view.reconcile_scrolled_selection(page);
         self.dirty = true;
     }
 
@@ -1536,17 +1546,21 @@ impl TuiView {
         }
         let width = self.transcript_column_width();
         self.sync_child_scrollback(width);
+        let page = self.subagent_body_rows();
         if let Some(view) = self.subagent_view_stack.last_mut() {
             view.follow = false;
             view.scroll = 0;
+            view.reconcile_scrolled_selection(page);
             view.anchor = view.scrollback.anchor_at(0);
             self.dirty = true;
         }
     }
 
     fn subagent_view_end(&mut self) {
+        let page = self.subagent_body_rows();
         if let Some(view) = self.subagent_view_stack.last_mut() {
             view.follow = true;
+            view.reconcile_scrolled_selection(page);
             view.anchor = None;
             self.dirty = true;
         }
@@ -1628,18 +1642,82 @@ impl TuiView {
             return Line::default();
         };
         let snap = self.subagents.iter().find(|row| view.matches_snapshot(row));
-        let task = snap.and_then(|row| row.task_line.as_deref()).unwrap_or("");
-        let status = snap
-            .map(|row| row.status)
-            .unwrap_or(tools::AgentStatus::Running);
-        header_line(
-            task,
-            subagents_overlay::status_word(status),
-            &view.agent_path,
-            self.subagent_cancel_status_line(),
-            width,
-            palette(self.theme).dim,
-        )
+        let name = view
+            .agent_path
+            .strip_prefix("/root/")
+            .unwrap_or(&view.agent_path);
+        let status = snap.map(|row| row.status);
+        let state = match status {
+            Some(tools::AgentStatus::PendingInit) => "starting",
+            Some(tools::AgentStatus::Completed) => "finished",
+            Some(tools::AgentStatus::Errored) => "failed",
+            Some(status) => subagents_overlay::status_word(status),
+            None if view.missing => "unavailable",
+            None => "unknown",
+        };
+        let elapsed = snap.and_then(|row| match row.status {
+            tools::AgentStatus::Running => {
+                super::super::transcript::elapsed_since(&row.segment_started_at, Local::now())
+            }
+            tools::AgentStatus::PendingInit => None,
+            _ => row
+                .segment_elapsed_ms
+                .map(Duration::from_millis)
+                .or_else(|| {
+                    let parent = self
+                        .subagent_view_stack
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .map_or(&self.transcript, |parent| &parent.transcript);
+                    parent.entries().iter().rev().find_map(|entry| match entry {
+                        TranscriptEntry::SubagentRow {
+                            agent_id,
+                            status,
+                            elapsed,
+                            segment_started_at,
+                            ..
+                        } if agent_id == &row.canonical_path
+                            && *status == row.status
+                            && *segment_started_at == row.segment_started_at =>
+                        {
+                            *elapsed
+                        }
+                        _ => None,
+                    })
+                }),
+        });
+        let time = elapsed
+            .map(|d| format!(" · {}", super::super::format_worked(d)))
+            .unwrap_or_default();
+        let mut suffix = format!(" · {state}{time}");
+        if suffix.width() + 10 > width {
+            suffix = format!(" · {state}");
+        }
+        if suffix.width() + 4 > width {
+            suffix.clear();
+        }
+        let available = width.saturating_sub(suffix.width());
+        let name = if name.width() <= available {
+            name
+        } else {
+            name.rsplit('/').next().unwrap_or(name)
+        };
+        let title = super::super::render::truncate_middle(name, available);
+        let mut line = Line::from(vec![
+            Span::styled(
+                title,
+                Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(suffix, Style::default().fg(rgb(palette(self.theme).dim))),
+        ]);
+        if let Some(cancel) = self.subagent_cancel_status_line() {
+            if line.width() + 2 + cancel.width() <= width {
+                line.push_span(Span::raw(" ".repeat(width - line.width() - cancel.width())));
+                line.push_span(Span::styled(cancel, Style::default().fg(rgb(DIM))));
+            }
+        }
+        line
     }
 
     fn migrate_subagent_identity(&mut self, old_path: &str, session_id: &str) {
@@ -3056,85 +3134,6 @@ impl TuiView {
             .last()
             .is_some_and(|view| view.follow)
     }
-}
-
-fn header_line(
-    task: &str,
-    status: &str,
-    agent_id: &str,
-    cancel_status: Option<&str>,
-    width: usize,
-    dim: (u8, u8, u8),
-) -> Line<'static> {
-    if width == 0 {
-        return Line::default();
-    }
-    let task = task.lines().next().unwrap_or("").trim();
-    let left = if task.is_empty() {
-        status.to_string()
-    } else {
-        format!("{task} · {status}")
-    };
-    let suffix = id_suffix(agent_id);
-    let right = match (cancel_status, suffix.is_empty()) {
-        (Some(cancel), false) => format!("{cancel}  {suffix}"),
-        (Some(cancel), true) => cancel.to_string(),
-        (None, false) => suffix.clone(),
-        (None, true) => String::new(),
-    };
-    let right_width = UnicodeWidthStr::width(right.as_str());
-    let left_width = UnicodeWidthStr::width(left.as_str());
-    if !right.is_empty() && left_width + 2 + right_width <= width {
-        let pad = width - left_width - right_width;
-        return Line::from(vec![
-            Span::raw(left),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(right, Style::default().fg(rgb(dim))),
-        ]);
-    }
-    let suffix_width = UnicodeWidthStr::width(suffix.as_str());
-    if !suffix.is_empty() && left_width + 2 + suffix_width <= width {
-        let pad = width - left_width - suffix_width;
-        return Line::from(vec![
-            Span::raw(left),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(suffix, Style::default().fg(rgb(dim))),
-        ]);
-    }
-    Line::from(Span::raw(fit_header_without_id(task, status, &left, width)))
-}
-
-fn fit_header_without_id(task: &str, status: &str, left: &str, width: usize) -> String {
-    if task.is_empty() {
-        return truncate_ellipsis(left, width);
-    }
-    let status_part = format!(" · {status}");
-    let status_width = UnicodeWidthStr::width(status_part.as_str());
-    if status_width >= width {
-        return truncate_ellipsis(left, width);
-    }
-    let task_width = width - status_width;
-    let task_shown = if UnicodeWidthStr::width(task) <= task_width {
-        task.to_string()
-    } else {
-        truncate_ellipsis(task, task_width)
-    };
-    format!("{task_shown}{status_part}")
-}
-
-fn id_suffix(agent_id: &str) -> String {
-    if agent_id.is_empty() {
-        return String::new();
-    }
-    let tail: String = agent_id
-        .chars()
-        .rev()
-        .take(ID_SUFFIX_CHARS)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("…{tail}")
 }
 
 #[cfg(test)]

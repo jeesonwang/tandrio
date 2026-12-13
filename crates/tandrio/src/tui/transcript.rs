@@ -2372,23 +2372,22 @@ fn append_capped_output(
 }
 
 pub fn format_worked(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    if secs < 1 {
-        format!("{:.1}s", duration.as_secs_f64())
-    } else if secs < 60 {
-        format!("{secs}s")
-    } else {
-        format!("{}m{:02}s", secs / 60, secs % 60)
+    let seconds = duration.as_secs();
+    match seconds {
+        0 => "<1s".into(),
+        1..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!(
+            "{}h {:02}m {:02}s",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        ),
     }
 }
 
 pub fn format_thought(duration: Duration) -> String {
-    let secs = duration.as_secs();
-    if secs >= 1 && duration.subsec_millis() == 0 {
-        format!("{secs}s")
-    } else {
-        format!("{:.1}s", duration.as_secs_f64())
-    }
+    format_worked(duration)
 }
 
 fn format_timestamp(now: DateTime<Local>) -> String {
@@ -4554,7 +4553,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought for 3.2s"]);
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought for 3s"]);
         match &t.entries()[1] {
             TranscriptEntry::Assistant { text, .. } => assert_eq!(text, "hi"),
             other => panic!("{other:?}"),
@@ -4616,10 +4615,7 @@ mod tests {
             } => assert_eq!(*d, Duration::from_millis(3200)),
             other => panic!("{other:?}"),
         }
-        assert_eq!(
-            render_entry(&replay.entries()[0], 80),
-            ["◆ Thought for 3.2s"]
-        );
+        assert_eq!(render_entry(&replay.entries()[0], 80), ["◆ Thought for 3s"]);
 
         let empty_id = entry_id(&t.entries()[1]);
         t.toggle_collapsed(empty_id);
@@ -5018,16 +5014,16 @@ mod tests {
     fn worked_and_thought_copy() {
         assert_eq!(format_worked(Duration::from_secs(3)), "3s");
         assert_eq!(format_worked(Duration::from_secs(59)), "59s");
-        assert_eq!(format_worked(Duration::from_secs(88)), "1m28s");
-        assert_eq!(format_thought(Duration::from_millis(800)), "0.8s");
+        assert_eq!(format_worked(Duration::from_secs(88)), "1m 28s");
+        assert_eq!(format_thought(Duration::from_millis(800)), "<1s");
         assert_eq!(format_thought(Duration::from_secs(2)), "2s");
-        assert_eq!(format_thought(Duration::from_millis(3200)), "3.2s");
+        assert_eq!(format_thought(Duration::from_millis(3200)), "3s");
     }
 
     #[test]
     fn subsecond_turn_does_not_render_worked_zero() {
-        assert_eq!(format_worked(Duration::from_millis(800)), "0.8s");
-        assert_eq!(format_worked(Duration::from_millis(80)), "0.1s");
+        assert_eq!(format_worked(Duration::from_millis(800)), "<1s");
+        assert_eq!(format_worked(Duration::from_millis(80)), "<1s");
 
         let mut t = TranscriptModel::default();
         let start = Instant::now() - Duration::from_millis(800);

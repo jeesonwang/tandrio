@@ -33,7 +33,7 @@ impl RewindState {
         Self::Confirm {
             target,
             preview: preview.into(),
-            selected: 0,
+            selected: 1,
         }
     }
 
@@ -151,8 +151,20 @@ pub(crate) fn render(
             if let Some(w) = warning {
                 rows.push(plain_selection_row(w, inner_width));
             }
-            rows.push(selection_row("Yes", "", *selected == 0, inner_width, false));
-            rows.push(selection_row("No", "", *selected == 1, inner_width, false));
+            rows.push(selection_row(
+                "Rewind",
+                "",
+                *selected == 0,
+                inner_width,
+                false,
+            ));
+            rows.push(selection_row(
+                "Cancel",
+                "",
+                *selected == 1,
+                inner_width,
+                false,
+            ));
             rows
         }
     }

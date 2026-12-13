@@ -18,6 +18,7 @@ pub struct SettingsSnapshot {
     pub permission_bypass: bool,
     pub permission_accept_edits: bool,
     pub permission_auto: bool,
+    pub permission_limited: bool,
     pub follow_up: FollowUpBehavior,
     pub startup_model: String,
     pub startup_choices: Vec<String>,
@@ -50,7 +51,7 @@ pub fn group_of(id: SettingId) -> &'static str {
 
 pub fn description(id: SettingId) -> &'static str {
     match id {
-        SettingId::Permission => "This session only. Same cycle as Shift+Tab. Not saved.",
+        SettingId::Permission => "This session only. Shift+Tab cycles modes. See /status for workspace trust and the active mode.",
         SettingId::FollowUp => "Where the next message goes while a turn is running.",
         SettingId::StartupModel => "Saved for the next launch. Does not change this session.",
         SettingId::Threshold => "Context percent that starts the next auto-compact.",
@@ -269,6 +270,7 @@ mod tests {
             permission_bypass: false,
             permission_accept_edits: false,
             permission_auto: false,
+            permission_limited: false,
             follow_up: FollowUpBehavior::Queue,
             startup_model: "gpt-5".into(),
             startup_choices: vec!["gpt-5".into(), "gpt-5-mini".into()],

@@ -2552,12 +2552,12 @@ fn expand_live_thought_compact_and_tool_finish_keep_user_fold() {
         v.test_backend()
     );
     assert!(
-        buffer_has(&v, "0.0s"),
+        buffer_has(&v, "<1s"),
         "compact elapsed is compact's clock\n{}",
         v.test_backend()
     );
     assert!(
-        !buffer_has(&v, "10.0s"),
+        !buffer_has(&v, "10s"),
         "must not use the whole-turn clock while compact is visible\n{}",
         v.test_backend()
     );

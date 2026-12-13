@@ -47,7 +47,7 @@ fn question_help_hint_tracks_the_actual_empty_input_shortcut() {
         assert!(!buffer_row(&v, footer_row(&v)).contains("? Help"));
         assert_no_actions(&v, &["? Help"]);
         if !draft.trim().is_empty() {
-            assert_eq!(action_text(&v, 80), "");
+            assert_eq!(action_text(&v, 80), "↵ Send");
         }
         assert!(v.handle_crossterm(key('?')).is_none());
         assert_eq!(v.input.buffer(), format!("{draft}?"));
@@ -71,7 +71,7 @@ fn parked_continuations_and_images_do_not_advertise_question_help() {
         .input
         .insert_image(protocol::ImageRef::path("fixture.png")));
     assert_no_actions(&v, &["? Help"]);
-    assert_eq!(action_text(&v, 80), "");
+    assert_eq!(action_text(&v, 80), "↵ Send");
     assert!(v.handle_crossterm(key('?')).is_none());
 }
 

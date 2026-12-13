@@ -12,7 +12,7 @@ pub struct DeleteState {
 
 impl DeleteState {
     pub fn confirm() -> Self {
-        Self { selected: 0 }
+        Self { selected: 1 }
     }
 }
 
@@ -61,10 +61,14 @@ pub(crate) fn render(state: &DeleteState, inner_width: usize) -> Vec<Line<'stati
     vec![
         selection_row(
             "Delete",
-            "Remove history and return to shell",
+            if inner_width >= 45 {
+                "Remove history and return to shell"
+            } else {
+                "Permanent"
+            },
             state.selected == 0,
             inner_width,
-            true,
+            inner_width >= 20,
         ),
         selection_row("Cancel", "", state.selected == 1, inner_width, false),
     ]

@@ -78,7 +78,10 @@ pub(super) fn compose_header_style(
     header: HeaderPresentation,
     selected: bool,
 ) -> Style {
-    if span.role == SpanRole::AgentIndicator {
+    if matches!(
+        span.role,
+        SpanRole::AgentIndicator | SpanRole::AgentReplyIndicator
+    ) {
         let color = match line {
             LineStyle::ToolHeader(ToolStatus::Running) => RUNNING,
             LineStyle::ToolHeader(ToolStatus::Ok) if header.status_diamond => ACCENT_SUCCESS,
@@ -230,6 +233,7 @@ pub(super) fn compose_body_style(
         | SpanRole::Plain
         | SpanRole::ToolIndicator
         | SpanRole::AgentIndicator
+        | SpanRole::AgentReplyIndicator
         | SpanRole::AgentLabel
         | SpanRole::StreamingCursor
         | SpanRole::StreamingTail => {}

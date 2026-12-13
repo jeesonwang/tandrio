@@ -56,7 +56,9 @@ impl RailActivityRow {
 
 pub(crate) fn format_compact_elapsed(started_at_ms: i64, now_ms: i64) -> String {
     let secs = now_ms.saturating_sub(started_at_ms).max(0) / 1000;
-    if secs < 60 {
+    if secs == 0 {
+        "<1s".to_string()
+    } else if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
         format!("{}m", secs / 60)
@@ -628,8 +630,8 @@ mod tests {
 
     #[test]
     fn rail_activity_waiting_approval_and_elapsed_and_disambiguation() {
-        assert_eq!(format_compact_elapsed(1_000, 1_000), "0s");
-        assert_eq!(format_compact_elapsed(5_000, 1_000), "0s");
+        assert_eq!(format_compact_elapsed(1_000, 1_000), "<1s");
+        assert_eq!(format_compact_elapsed(5_000, 1_000), "<1s");
         assert_eq!(format_compact_elapsed(0, 45_999), "45s");
         assert_eq!(format_compact_elapsed(0, 59_000), "59s");
         assert_eq!(format_compact_elapsed(0, 60_000), "1m");

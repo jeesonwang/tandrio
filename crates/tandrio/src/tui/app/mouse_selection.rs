@@ -2,6 +2,43 @@ use super::super::sticky::ViewportSlot;
 use super::*;
 
 impl TuiView {
+    pub(super) fn input_hit(&self, pos: Position) -> Option<usize> {
+        let inner = self.geometry.input_area.inner(Margin::new(1, 1));
+        if !inner.contains(pos) {
+            return None;
+        }
+        let row = usize::from(pos.y - inner.y);
+        let col = usize::from(pos.x - inner.x);
+        self.geometry
+            .input_stops
+            .iter()
+            .filter(|(_, r, _)| *r == row)
+            .min_by_key(|(_, _, x)| x.abs_diff(col))
+            .map(|&(byte, _, _)| byte)
+    }
+
+    pub(super) fn input_highlights(
+        &self,
+        layout: &InputLayout,
+    ) -> Vec<(usize, std::ops::Range<usize>)> {
+        let Some((a, b)) = self.input_drag else {
+            return Vec::new();
+        };
+        let range = a.min(b)..a.max(b);
+        let mut highlights = Vec::new();
+        for (row, line) in layout.lines.iter().enumerate() {
+            let mut stops = layout.stops.iter().filter(|(_, r, _)| *r == row);
+            let Some(&(_, _, start)) = stops.find(|(byte, _, _)| range.contains(byte)) else {
+                continue;
+            };
+            let end = stops
+                .find(|(byte, _, _)| *byte >= range.end)
+                .map_or_else(|| line.width(), |&(_, _, col)| col);
+            highlights.push((row, start..end));
+        }
+        highlights
+    }
+
     pub(super) fn begin_text_selection(&mut self, column: u16, row: u16) {
         if !self.subagent_view_stack.is_empty() {
             if self.permission.is_some()

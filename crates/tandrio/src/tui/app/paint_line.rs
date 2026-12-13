@@ -15,6 +15,12 @@ pub(super) fn paint_entry_line(
         return paint_user_line(line, width);
     }
     let header = line.header;
+    // Focus is transient. Keep shortcuts out of cached text and copied replies.
+    let reply_action = selected
+        && line
+            .spans
+            .first()
+            .is_some_and(|span| span.style.role == SpanRole::AgentReplyIndicator);
     let line_style = line.style;
     let running_wave = matches!(line_style, LineStyle::ToolHeader(ToolStatus::Running))
         && header.is_some_and(|header| selected || header.status_diamond);
@@ -64,6 +70,16 @@ pub(super) fn paint_entry_line(
         spans.push(Span::styled(ts, Style::default().fg(rgb(DIM))));
     }
     let mut painted = Line::from(spans);
+    if reply_action {
+        let action = if header.is_some_and(|h| h.expanded) {
+            " · Enter collapse"
+        } else {
+            " · Enter expand"
+        };
+        if painted.width() + action.width() <= width {
+            painted.push_span(Span::styled(action, Style::default().fg(rgb(DIM))));
+        }
+    }
     painted.spans = apply_tool_frame(painted.spans, frame, animation_tick);
     painted.spans = apply_line_background(painted.spans, background, frame, width);
     pad_line_to_width(painted, width)

@@ -973,8 +973,10 @@ fn selectable_from_roles<'a>(
     let mut prev_chrome = false;
     for (index, (text, role)) in spans.iter().enumerate() {
         let is_space = !text.is_empty() && text.chars().all(|ch| ch == ' ');
-        let skip_this = matches!(*role, SpanRole::ToolIndicator | SpanRole::AgentIndicator)
-            || *role == SpanRole::ToolNumber
+        let skip_this = matches!(
+            *role,
+            SpanRole::ToolIndicator | SpanRole::AgentIndicator | SpanRole::AgentReplyIndicator
+        ) || *role == SpanRole::ToolNumber
             || (is_space && (prev_chrome || (index == 0 && continuation)));
         if !skip_this {
             break;
@@ -983,7 +985,10 @@ fn selectable_from_roles<'a>(
         skip_cols += display_cols(text);
         prev_chrome = matches!(
             *role,
-            SpanRole::ToolIndicator | SpanRole::AgentIndicator | SpanRole::ToolNumber
+            SpanRole::ToolIndicator
+                | SpanRole::AgentIndicator
+                | SpanRole::AgentReplyIndicator
+                | SpanRole::ToolNumber
         );
     }
     let text: String = spans[skip..].iter().map(|(text, _)| *text).collect();
@@ -1276,22 +1281,14 @@ fn painted_agent_message(
     width: usize,
 ) -> Vec<PaintedLine> {
     let marker = if collapsed { "›" } else { "⌄" };
-    let hint = if collapsed {
-        " (enter to expand)"
-    } else {
-        " (enter to collapse)"
-    };
     let prefix = "Message from @";
     let budget = width.saturating_sub(2 + display_cols(prefix));
-    let mut spans = vec![
-        md_role(marker, SpanRole::AgentIndicator),
+    let spans = vec![
+        md_role(marker, SpanRole::AgentReplyIndicator),
         md_plain(" "),
         md_plain(prefix),
         md_role(truncate_middle(sender, budget), SpanRole::AgentLabel),
     ];
-    if display_cols(sender) + display_cols(hint) <= budget {
-        spans.push(md_role(hint, SpanRole::ToolAuxiliary));
-    }
     let mut lines = painted_single_header(spans, ToolStatus::Ok, width);
     if !collapsed {
         let frame = tool_frame(ToolStatus::Ok, BODY_RAIL_INDENT);
@@ -1301,20 +1298,6 @@ fn painted_agent_message(
         lines.extend(rows);
     }
     lines
-}
-
-fn agent_duration(duration: std::time::Duration) -> String {
-    let seconds = duration.as_secs();
-    match seconds {
-        0..=59 => format!("{seconds}s"),
-        60..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
-        _ => format!(
-            "{}h {:02}m {:02}s",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        ),
-    }
 }
 
 pub(super) fn painted_subagent_row(
@@ -1351,7 +1334,7 @@ pub(super) fn painted_subagent_row(
         *elapsed
     };
     let time = duration
-        .map(|value| format!(" · {}", agent_duration(value)))
+        .map(|value| format!(" · {}", format_worked(value)))
         .unwrap_or_default();
     let budget = width.saturating_sub(display_cols(r#"◈ Agent "" "#) + display_cols(state));
     let time = if budget >= display_cols(&time) + display_cols(title).min(10) {
@@ -2862,7 +2845,7 @@ fn display_cols(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
-fn truncate_middle(s: &str, max_cols: usize) -> String {
+pub(super) fn truncate_middle(s: &str, max_cols: usize) -> String {
     if display_cols(s) <= max_cols {
         return s.to_string();
     }
@@ -4277,14 +4260,15 @@ mod tests {
             chrono::Local::now(),
             later,
         );
-        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought for 3.2s"]);
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought for 3s"]);
         let painted = render_entry_painted(&t.entries()[0], 80);
         assert!(painted[0].spans.iter().any(|span| {
             span.text == "Thought" && span.style.bold && span.style.role == SpanRole::Plain
         }));
-        assert!(painted[0].spans.iter().any(|span| {
-            span.text == " for 3.2s" && span.style.role == SpanRole::ToolAuxiliary
-        }));
+        assert!(painted[0]
+            .spans
+            .iter()
+            .any(|span| { span.text == " for 3s" && span.style.role == SpanRole::ToolAuxiliary }));
         assert!(!render_transcript(&t, 80)
             .iter()
             .any(|line| line.contains("secret plan")));
@@ -4295,7 +4279,7 @@ mod tests {
         };
         t.toggle_collapsed(id);
         let lines = render_entry(&t.entries()[0], 80);
-        assert_eq!(lines[0], "◆ Thought for 3.2s");
+        assert_eq!(lines[0], "◆ Thought for 3s");
         assert_eq!(lines[1], "│");
         assert!(lines.iter().any(|line| line.contains("secret plan")));
         assert!(

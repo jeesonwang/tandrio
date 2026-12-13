@@ -26,6 +26,20 @@ impl TuiView {
         slash_entries: &[SlashEntryView],
         mention_open: bool,
     ) -> CardPresentation {
+        // Keep selection visible without color and separate it from the active
+        // setting. Confirmation cards and completions have their own markers.
+        let cursor_gutter = self.overlays.copy.is_some()
+            || self.overlays.status.as_ref().is_some_and(|s| !s.expanded)
+            || self.overlays.model.is_some()
+            || self.overlays.effort.is_some()
+            || self.overlays.permissions.is_some()
+            || self.overlays.subagents.is_some()
+            || matches!(self.overlays.rewind, Some(RewindState::Picker { .. }));
+        let inner_w = if cursor_gutter {
+            inner_w.saturating_sub(2)
+        } else {
+            inner_w
+        };
         let mut card_layout = None;
         let mut card_title = String::new();
         let mut card_header_lines = Vec::new();
@@ -94,8 +108,12 @@ impl TuiView {
             .as_ref()
             .filter(|_| screen.card.height > 0)
         {
-            let selected = overlay.selected();
-            let n = overlay.row_count();
+            let warning_rows = usize::from(
+                matches!(overlay, RewindState::Confirm { .. })
+                    && self.overlays.rewind_background_warning.is_some(),
+            );
+            let selected = overlay.selected() + warning_rows;
+            let n = overlay.row_count() + warning_rows;
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = rewind_overlay::title(overlay, inner_w);
@@ -119,6 +137,16 @@ impl TuiView {
                 0,
                 scroll,
             ));
+            if let Some(layout) = &mut card_layout {
+                // The background-task warning is not a selectable option.
+                layout.row_hits.retain_mut(|(index, _)| {
+                    if *index < warning_rows {
+                        return false;
+                    }
+                    *index -= warning_rows;
+                    true
+                });
+            }
             card_selected = Some(selected);
         } else if let Some(overlay) = self
             .overlays
@@ -442,6 +470,17 @@ impl TuiView {
             card_selected = (!self.mention_hits.is_empty()).then_some(selected);
         }
 
+        if cursor_gutter {
+            for (index, line) in card_body_lines.iter_mut().enumerate() {
+                let marker = if Some(index) == card_selected {
+                    "› "
+                } else {
+                    "  "
+                };
+                line.spans
+                    .insert(0, Span::styled(marker, Style::default().fg(rgb(FG))));
+            }
+        }
         CardPresentation {
             layout: card_layout,
             title: card_title,

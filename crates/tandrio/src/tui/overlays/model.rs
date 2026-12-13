@@ -75,7 +75,7 @@ pub(crate) fn render(state: &ModelState, content_w: usize) -> Vec<Line<'static>>
         .iter()
         .map(|entry| {
             let prefix = if entry.token == state.current {
-                "› "
+                "✓ "
             } else {
                 "  "
             };

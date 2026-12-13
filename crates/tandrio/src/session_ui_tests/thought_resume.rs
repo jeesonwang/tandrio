@@ -138,7 +138,7 @@ async fn resume_thought_recovers_visible_text_from_legacy_history() {
     chat.shutdown_history().await.unwrap();
 
     let expanded = resume_and_expand_thought(path).await;
-    assert!(expanded.contains("Thought for 1.2s"), "{expanded}");
+    assert!(expanded.contains("Thought for 1s"), "{expanded}");
     assert!(expanded.contains(THOUGHT), "{expanded}");
 }
 

@@ -253,6 +253,25 @@ impl InputBox {
         self.cursor = if to_start { e.start } else { e.end };
     }
 
+    pub(crate) fn place_cursor(&mut self, byte: usize) {
+        if !self.buffer.is_char_boundary(byte) {
+            return;
+        }
+        self.preferred_col = None;
+        self.cursor = byte;
+        if let Some(element) = self
+            .elements
+            .iter()
+            .find(|e| e.start < byte && byte < e.end)
+        {
+            self.cursor = if byte - element.start < element.end - byte {
+                element.start
+            } else {
+                element.end
+            };
+        }
+    }
+
     pub fn move_left(&mut self) {
         self.preferred_col = None;
         if self.cursor == 0 {

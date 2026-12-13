@@ -8,6 +8,7 @@ impl TuiView {
         self.modal_pointer_capture = false;
         self.header_toggle_arm = None;
         self.pointer_dragged = false;
+        self.input_drag = None;
         self.permission_press = None;
     }
 
@@ -46,10 +47,34 @@ impl TuiView {
                     1
                 };
                 let position = Position::new(mouse.column, mouse.row);
+                // Wheel events belong to the surface under the pointer. A
+                // centered dialog blocks the backdrop; a bottom card does not.
+                if self.permission.is_none() && self.modal_is_open() {
+                    if self
+                        .overlays
+                        .modal_chrome
+                        .popup_area
+                        .is_some_and(|area| area.contains(position))
+                    {
+                        self.handle_overlay_wheel(dir);
+                    }
+                    return None;
+                }
+                let over_card = self
+                    .geometry
+                    .card_layout
+                    .as_ref()
+                    .is_some_and(|card| card.outer.contains(position));
+                if over_card && self.handle_overlay_wheel(dir) {
+                    return None;
+                }
                 if !self.scroll_queue_at(mouse.column, mouse.row, dir)
                     && !self.scroll_todos_at(mouse.column, mouse.row, dir)
-                    && !self.handle_overlay_wheel(dir)
                     && !self.scroll_activity_group_at(position, dir.saturating_mul(3))
+                    && (self.geometry.transcript_area.contains(position)
+                        || self.geometry.rail_area.contains(position)
+                        || (self.geometry.rail_area.width > 0
+                            && position.x == self.geometry.transcript_area.right()))
                 {
                     self.scroll_wheel_body(dir);
                 }
@@ -75,6 +100,7 @@ impl TuiView {
                 self.rail_press = false;
                 self.cancel_rail_control_arm();
                 self.pointer_dragged = false;
+                self.input_drag = None;
                 self.header_toggle_arm = None;
                 self.modal_pointer_capture = false;
                 self.text_selection = None;
@@ -119,10 +145,13 @@ impl TuiView {
                 {
                     return None;
                 }
-                if self.overlays.queue_focused() && self.geometry.input_area.contains(pos) {
+                if self.geometry.input_area.contains(pos) {
                     self.overlays.unfocus_queue();
                     self.focus = Focus::Input;
-                    self.dirty = true;
+                    self.cancel_esc_arm();
+                    if let Some(byte) = self.input_hit(pos) {
+                        self.input_drag = Some((byte, byte));
+                    }
                     return None;
                 }
                 if self.overlays.queue_focused()
@@ -142,6 +171,33 @@ impl TuiView {
                 }
                 self.begin_text_selection(mouse.column, mouse.row);
                 self.handle_click(mouse.column, mouse.row)
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.input_drag.is_some() => {
+                if let Some(byte) = self.input_hit(Position::new(mouse.column, mouse.row)) {
+                    if let Some((_, head)) = &mut self.input_drag {
+                        *head = byte;
+                    }
+                }
+                None
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.input_drag.is_some() => {
+                if let Some((start, head)) = self.input_drag.take() {
+                    if self.modal_card_open() {
+                        return None;
+                    }
+                    let end = self
+                        .input_hit(Position::new(mouse.column, mouse.row))
+                        .unwrap_or(head);
+                    if start == end {
+                        self.input.place_cursor(start);
+                        self.sync_mention_list();
+                    } else if let Some(text) =
+                        self.input.buffer().get(start.min(end)..start.max(end))
+                    {
+                        self.spawn_copy(CopyKind::Selection, text.to_owned());
+                    }
+                }
+                None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if self.rail_press {

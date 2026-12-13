@@ -76,12 +76,18 @@ fn id_from(item_id: &str) -> Option<SettingId> {
 
 fn value_text(snapshot: &SettingsSnapshot, id: SettingId) -> String {
     match id {
-        SettingId::Permission => permission_label(
-            snapshot.permission_bypass,
-            snapshot.permission_accept_edits,
-            snapshot.permission_auto,
-        )
-        .to_string(),
+        SettingId::Permission => {
+            let mode = permission_label(
+                snapshot.permission_bypass,
+                snapshot.permission_accept_edits,
+                snapshot.permission_auto,
+            );
+            if snapshot.permission_limited {
+                format!("{mode} · limited")
+            } else {
+                mode.to_string()
+            }
+        }
         SettingId::FollowUp => snapshot.follow_up.as_str().to_string(),
         SettingId::StartupModel => snapshot.startup_model.clone(),
         SettingId::Threshold => {
@@ -633,6 +639,7 @@ pub(crate) fn sample_snapshot() -> SettingsSnapshot {
         permission_bypass: false,
         permission_accept_edits: false,
         permission_auto: false,
+        permission_limited: false,
         follow_up: crate::config::FollowUpBehavior::Queue,
         startup_model: "gpt-5".into(),
         startup_choices: vec!["gpt-5".into(), "gpt-5-mini".into()],

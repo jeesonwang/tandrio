@@ -1065,17 +1065,21 @@ fn rail_compact_mouse_wheel_overlay_ownership_and_restoration() {
             "owner before its first frame: {owner}"
         );
         v.draw().unwrap();
-        // Completion owns the whole wheel event by the original handler, even
-        // when this old list coordinate is outside its current card rectangle.
+        // Scrolling over the old rail location cannot change the foreground selection.
         let selected = v.overlays.modal_list.selected;
         let slash_before = v.input.slash_index();
         v.handle_crossterm(mouse_scroll(list.x, list.y, true));
         assert_eq!(v.rail_task_group.scroll, before, "{owner}");
         match owner {
-            "permission" => assert!(v.permission.as_ref().unwrap().expanded),
-            "modal" => assert_ne!(v.overlays.modal_list.selected, selected),
-            "completion" => assert_ne!(v.input.slash_index(), slash_before),
-            "mention" => assert_eq!(v.input.mention_index(30), 2),
+            "permission" => {
+                assert!(!v.permission.as_ref().unwrap().expanded);
+                let card = v.geometry.card_layout.as_ref().unwrap().body;
+                v.handle_crossterm(mouse_scroll(card.x, card.y, true));
+                assert!(v.permission.as_ref().unwrap().expanded);
+            }
+            "modal" => assert_eq!(v.overlays.modal_list.selected, selected),
+            "completion" => assert_eq!(v.input.slash_index(), slash_before),
+            "mention" => assert_eq!(v.input.mention_index(30), 0),
             _ => {}
         }
         v.set_permission_ask(None);
@@ -1144,7 +1148,7 @@ fn rail_compact_mouse_queue_owns_wheel_and_acquisition_cancels_until_release() {
         .unwrap()
         .1;
     v.handle_crossterm(mouse_scroll(list.x, list.y, true));
-    assert_eq!(v.overlays.queue.as_ref().unwrap().selected, 1);
+    assert_eq!(v.overlays.queue.as_ref().unwrap().selected, 0);
     assert_eq!(v.rail_task_group.scroll, 0);
     v.overlays.unfocus_queue();
     v.draw().unwrap();
@@ -1212,7 +1216,7 @@ fn rail_compact_mouse_does_not_change_keyboard_submit_tab_or_ctrl_c() {
 }
 
 #[test]
-fn rail_compact_mouse_completion_covered_cell_keeps_original_wheel_owner() {
+fn rail_compact_mouse_completion_only_scrolls_over_card() {
     let mut v = mouse_fixture();
     type_text(&mut v, "/");
     assert!(v.slash_card_open());
@@ -1234,7 +1238,7 @@ fn rail_compact_mouse_completion_covered_cell_keeps_original_wheel_owner() {
     assert_eq!(v.rail_task_group.scroll, 0);
     let after_card = v.input.selected_slash().unwrap().command().to_string();
     v.handle_crossterm(mouse_scroll(list.x, list.y, true));
-    assert_ne!(v.input.selected_slash().unwrap().command(), after_card);
+    assert_eq!(v.input.selected_slash().unwrap().command(), after_card);
     assert_eq!(v.rail_task_group.scroll, 0);
 }
 

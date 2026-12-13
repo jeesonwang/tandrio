@@ -2283,14 +2283,10 @@ id = "gpt-5"
             assert_eq!(after.revision, revision);
             let assert_status = |status: &StatusSnapshot, expected| {
                 let mut output = ModelProbe::null();
-                let (permission, _) = InteractivePermission::pair();
                 overlay_build::handle_status_command_with_flags(
                     &handle,
-                    (
-                        permission.bypass(),
-                        permission.accept_edits(),
-                        permission.auto_approve(),
-                    ),
+                    shell::PermissionMode::Default,
+                    shell::WorkspaceTrust::Trusted,
                     status,
                     FollowUpBehavior::Queue,
                     &mut output,

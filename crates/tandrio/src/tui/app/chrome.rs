@@ -128,49 +128,27 @@ fn build_scrollback_action_hints(
     ActionHints::parts(full, compact)
 }
 
-pub(super) fn subagent_composer_target_label(
-    agent_path: &str,
-    terminal_width: usize,
-    budget: usize,
-) -> String {
+pub(super) fn subagent_composer_target_label(agent_path: &str, budget: usize) -> String {
     if budget == 0 || agent_path.is_empty() {
         return String::new();
     }
-    let full = format!("To {agent_path}");
-    if UnicodeWidthStr::width(full.as_str()) <= budget {
-        return full;
-    }
-    if terminal_width < 30 {
-        return truncate_ellipsis(&full, budget);
-    }
-    if UnicodeWidthStr::width(agent_path) <= budget {
-        return agent_path.to_string();
-    }
-    let leaf = agent_path.rsplit('/').next().unwrap_or(agent_path);
-    let short_with_to = format!("To …/{leaf}");
-    if UnicodeWidthStr::width(short_with_to.as_str()) <= budget {
-        return short_with_to;
-    }
-    let short = format!("…/{leaf}");
-    if UnicodeWidthStr::width(short.as_str()) <= budget {
-        return short;
-    }
-    let mut rev_tail = Vec::new();
-    let mut width_used = 1usize; // leading '…'
-    for ch in leaf.chars().rev() {
-        let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width_used + ch_w > budget {
-            break;
-        }
-        width_used += ch_w;
-        rev_tail.push(ch);
-    }
-    if rev_tail.is_empty() {
-        truncate_ellipsis(&full, budget)
+    let relative = agent_path.strip_prefix("/root/").unwrap_or(agent_path);
+    let leaf = relative.rsplit('/').next().unwrap_or(relative);
+    let prefix = if budget >= 24 {
+        "Message @"
+    } else if budget >= 6 {
+        "@"
     } else {
-        let tail: String = rev_tail.into_iter().rev().collect();
-        format!("…{tail}")
-    }
+        ""
+    };
+    let available = budget.saturating_sub(prefix.len());
+    let target = if relative.width() <= available {
+        relative
+    } else {
+        leaf
+    };
+    let name = super::super::render::truncate_middle(target, available);
+    format!("{prefix}{name}")
 }
 
 fn list_action_hints(has_rows: bool, action: Option<&str>, exit: &str) -> ActionHints {
@@ -225,7 +203,7 @@ impl TuiView {
             || self.input.has_pending_continuation()
         {
             if self.transcript.running_prompt_id().is_none() {
-                None
+                Some("↵ Send")
             } else if self.steer {
                 Some("↵ Steer")
             } else {
@@ -267,6 +245,8 @@ impl TuiView {
                     compact.push("Ctrl+B Background");
                 }
             }
+            full.push("Esc back");
+            compact.push("Esc back");
             return ActionHints::parts(full, compact);
         }
         let mut full = Vec::new();
@@ -424,7 +404,10 @@ impl TuiView {
                 ActionHints::new(full, compact)
             }
         } else if self.overlays.delete.is_some() {
-            ActionHints::new("y delete · n/Esc cancel", "y delete · Esc")
+            ActionHints::new(
+                "↑/↓ select · Enter choose · y delete · n/Esc cancel",
+                "y delete · Esc",
+            )
         } else if let Some(state) = self.overlays.rewind.as_ref() {
             match state {
                 RewindState::Picker { points, selected } => list_action_hints(
@@ -432,9 +415,10 @@ impl TuiView {
                     points.get(*selected).map(|_| "Enter review"),
                     "Esc cancel",
                 ),
-                RewindState::Confirm { .. } => {
-                    ActionHints::new("y rewind · n/Esc cancel", "y rewind · Esc")
-                }
+                RewindState::Confirm { .. } => ActionHints::new(
+                    "↑/↓ select · Enter choose · y rewind · n/Esc cancel",
+                    "y rewind · Esc",
+                ),
             }
         } else if let Some(state) = self.overlays.tasks.as_ref() {
             if state.is_list_view() && state.tasks.is_empty() {

@@ -38,6 +38,7 @@ pub enum SpanRole {
     ToolAuxiliary,
     ToolIndicator,
     AgentIndicator,
+    AgentReplyIndicator,
     AgentLabel,
     ToolRunning,
     ToolFailed,

@@ -147,6 +147,8 @@ pub(crate) struct InputLayout {
     pub(crate) lines: Vec<Line<'static>>,
     cursor_row: u16,
     cursor_col: u16,
+    // Visible (byte offset, row, column) stops relative to the input interior.
+    stops: Vec<(usize, usize, usize)>,
 }
 
 pub(crate) struct Toast {
@@ -198,6 +200,7 @@ pub(crate) struct FrameGeometry {
     body_hits: Vec<(InteractionTarget, Rect)>,
     transcript_area: Rect,
     input_area: Rect,
+    input_stops: Vec<(usize, usize, usize)>,
     queue_list_area: Rect,
     todo_list_area: Rect,
     row_hits: Vec<(usize, Rect)>,
@@ -392,6 +395,7 @@ pub struct TuiView {
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
+    input_drag: Option<(usize, usize)>,
     /// Keep every rail-initiated gesture captured, even after its intent is canceled.
     rail_press: bool,
     rail_control_arm: Option<activity_rail::RailControlArm>,
@@ -596,6 +600,7 @@ impl TuiView {
             text_selection: None,
             permission_text_selection: None,
             pointer_dragged: false,
+            input_drag: None,
             rail_press: false,
             rail_control_arm: None,
             rail_completion_open: false,
@@ -648,6 +653,8 @@ impl TuiView {
     }
 
     fn note_composer_replaced(&mut self) {
+        self.input_drag = None;
+        self.geometry.input_stops.clear();
         self.composer_generation = self.composer_generation.wrapping_add(1);
     }
 

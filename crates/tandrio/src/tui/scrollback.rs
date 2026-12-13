@@ -684,6 +684,15 @@ impl ScrollbackCache {
         self.line_at(offset).map(|(_, line)| &line.painted)
     }
 
+    pub(crate) fn target_visible(
+        &self,
+        target: InteractionTarget,
+        start: usize,
+        end: usize,
+    ) -> bool {
+        (start..end).any(|index| self.line_hit(index).is_some_and(|hit| hit.target == target))
+    }
+
     pub(crate) fn interactive_in_view(
         &self,
         offset: usize,

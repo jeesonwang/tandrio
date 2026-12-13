@@ -70,7 +70,7 @@ pub(crate) fn render(state: &EffortState, content_w: usize) -> Vec<Line<'static>
         .iter()
         .map(|level| {
             let prefix = if level == &state.current {
-                "› "
+                "✓ "
             } else {
                 "  "
             };

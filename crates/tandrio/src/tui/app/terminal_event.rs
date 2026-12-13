@@ -17,7 +17,9 @@ impl TuiView {
                     return None;
                 }
                 KeyEventKind::Repeat => {
-                    if self.suppressed_permission_repeats.contains(&norm)
+                    if ((self.overlays.delete.is_some() || self.overlays.rewind.is_some())
+                        && matches!(norm, KeyCode::Enter | KeyCode::Char('y')))
+                        || self.suppressed_permission_repeats.contains(&norm)
                         || self
                             .permission
                             .as_ref()
@@ -45,6 +47,10 @@ impl TuiView {
                 return None;
             }
         }
+        if matches!(&event, Event::Key(_) | Event::Paste(_) | Event::Resize(..)) {
+            self.input_drag = None;
+            self.geometry.input_stops.clear();
+        }
         self.dirty = true;
         let input = match event {
             Event::Key(key) if self.overlays.prompt_history.is_some() => {
@@ -61,6 +67,9 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
+                if self.dismiss_completion() {
+                    return None;
+                }
                 // Dismiss informational overlays before interrupting a running turn.
                 // Permission, delete and rewind have their own runtime cancellation paths.
                 if self.permission.is_none()

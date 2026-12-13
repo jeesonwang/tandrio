@@ -72,6 +72,7 @@ fn settings_snapshot(rt: &SessionRuntime) -> SettingsSnapshot {
         permission_bypass: rt.permission.bypass(),
         permission_accept_edits: rt.permission.accept_edits(),
         permission_auto: rt.permission.auto_approve(),
+        permission_limited: rt.permission_limited(),
         follow_up: rt.follow_up,
         startup_model: rt.startup_model.clone(),
         startup_choices: rt.startup_choices.clone(),
@@ -643,11 +644,7 @@ impl SessionRuntime {
                 None => {
                     let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
                     let current = shell::PermissionMode::from_flags(eff.0, eff.1, eff.2);
-                    let configured = shell::PermissionMode::from_flags(
-                        self.permission.bypass(),
-                        self.permission.accept_edits(),
-                        self.permission.auto_approve(),
-                    );
+                    let configured = self.configured_permission();
                     if matches!(
                         view.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
                             current,
@@ -1008,10 +1005,11 @@ impl SessionRuntime {
                 handle_copy_command(&self.handle, view).await;
             }
             ParsedInput::Slash(SlashCommand::Status) => {
-                let effective_flags = self.effective_permission_flags_for_status();
+                let (_, trust) = self.refresh_and_sync_effective_permission(view).await;
                 handle_status_command_with_flags(
                     &self.handle,
-                    effective_flags,
+                    self.configured_permission(),
+                    trust,
                     &self.status,
                     self.follow_up,
                     view,
@@ -1089,6 +1087,7 @@ impl SessionRuntime {
                 );
             }
             ParsedInput::Slash(SlashCommand::Settings) => {
+                self.refresh_and_sync_effective_permission(view).await;
                 show_settings(self, view);
             }
             ParsedInput::Slash(SlashCommand::Tasks) => {

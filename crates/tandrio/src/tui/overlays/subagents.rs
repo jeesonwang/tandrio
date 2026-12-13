@@ -306,9 +306,22 @@ fn paint_row(snap: &AgentSnapshot, width: usize, base_depth: usize) -> Line<'sta
         if show_role {
             spans.push(Span::styled(role_tag, dim_style));
         }
-        spans.push(Span::styled("  ".to_string(), fg_style));
+        // Reclaim padding before clipping the task or activity text.
+        let compact = head_cols + UnicodeWidthStr::width(rest_text.as_str()) > width;
+        spans.push(Span::styled(if compact { " " } else { "  " }, fg_style));
         spans.push(Span::styled(status.to_string(), status_style));
-        push_fitted_rest(&mut spans, rest_text, width, head_cols, fg_style);
+        let rest_text = if compact {
+            format!(" {rest}")
+        } else {
+            rest_text
+        };
+        push_fitted_rest(
+            &mut spans,
+            rest_text,
+            width,
+            head_cols - usize::from(compact),
+            fg_style,
+        );
         return Line::from(spans);
     }
 

@@ -798,21 +798,21 @@ pub(crate) struct SessionRuntime {
 }
 
 impl SessionRuntime {
-    pub(crate) fn effective_permission_flags_for_status(&self) -> (bool, bool, bool) {
-        let configured = PermissionMode::from_flags(
+    pub(super) fn configured_permission(&self) -> PermissionMode {
+        PermissionMode::from_flags(
             self.permission.bypass(),
             self.permission.accept_edits(),
             self.permission.auto_approve(),
-        );
-        let root_sid = &self.effective_permission.root_session_id;
-        if !root_sid.is_empty() {
-            if let Some(entry) = self.effective_permission.sessions.get(root_sid) {
-                if entry.workspace == self.effective_permission.root_workspace {
-                    return configured.effective_for_trust(entry.trust).flags();
-                }
-            }
-        }
-        configured.flags()
+        )
+    }
+
+    pub(super) fn permission_limited(&self) -> bool {
+        let configured = self.configured_permission();
+        self.effective_permission
+            .sessions
+            .get(&self.effective_permission.root_session_id)
+            .filter(|entry| entry.workspace == self.effective_permission.root_workspace)
+            .is_some_and(|entry| configured != configured.effective_for_trust(entry.trust))
     }
 
     fn record_root_permission_state(

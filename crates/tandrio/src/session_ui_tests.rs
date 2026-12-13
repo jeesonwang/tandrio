@@ -4653,7 +4653,7 @@ async fn permissions_command_respects_untrusted_workspace_effective_mode() {
         let _ = guard.draw();
         let rendered = guard.test_backend().to_string();
         assert!(
-            rendered.contains("› default") && !rendered.contains("› always-approve"),
+            rendered.contains("✓ default") && !rendered.contains("✓ always-approve"),
             "untrusted workspace card must mark default, not always-approve:\n{rendered}"
         );
     }
@@ -4713,7 +4713,7 @@ async fn shift_tab_closes_open_permissions_card() {
     view.draw().unwrap();
     let open_screen = view.test_backend().to_string();
     assert!(
-        open_screen.contains("› default"),
+        open_screen.contains("✓ default"),
         "expected open permissions card marker:\n{open_screen}"
     );
 
@@ -4723,7 +4723,7 @@ async fn shift_tab_closes_open_permissions_card() {
     view.draw().unwrap();
     let closed_screen = view.test_backend().to_string();
     assert!(
-        !closed_screen.contains("› default")
+        !closed_screen.contains("✓ default")
             && !closed_screen.contains("Ask before edits and commands"),
         "Shift+Tab must close open permissions card:\n{closed_screen}"
     );
@@ -13756,11 +13756,10 @@ async fn tui_permission_cycle_auto_label_status_footer_and_card_classifier_reaso
         status_top.contains("permission") && status_top.contains("auto"),
         "/status must show permission auto: {status_top}"
     );
-    for _ in 0..10 {
-        let _ = view.handle_terminal(crossterm::event::Event::Key(
-            crossterm::event::KeyEvent::from(KeyCode::Down),
-        ));
-    }
+    assert!(status_top.contains("workspace trust"));
+    let _ = view.handle_terminal(crossterm::event::Event::Key(
+        crossterm::event::KeyEvent::from(KeyCode::End),
+    ));
     view.draw().unwrap();
     let status_bottom: String = view
         .test_backend()
@@ -14004,7 +14003,7 @@ reasoning = false
         .map(|cell| cell.symbol())
         .collect();
     assert!(
-        menu_screen.contains("› auto"),
+        menu_screen.contains("✓ auto"),
         "/effort picker must include and highlight auto: {menu_screen}"
     );
 
@@ -19315,6 +19314,24 @@ async fn settings_cycle_permission_toast_reflects_refreshed_effective_mode() {
     );
     let recorded_modes = view.permission_modes.lock().unwrap().clone();
     assert_eq!(recorded_modes.last().copied(), Some((false, false, false)));
+    let mut tui = TuiView::headless_for_test(112, 32);
+    rt.dispatch_input(InputEvent::Line("/settings".into()), &mut tui)
+        .await;
+    tui.draw().unwrap();
+    assert!(tui
+        .test_backend()
+        .to_string()
+        .contains("accept-edits · limited"));
+    rt.dispatch_input(InputEvent::Line("/status".into()), &mut tui)
+        .await;
+    let lines = &tui.overlays.status.as_ref().unwrap().lines;
+    for (key, value) in [
+        ("permission", "default"),
+        ("requested", "accept-edits"),
+        ("workspace trust", "untrusted"),
+    ] {
+        assert!(lines.iter().any(|(k, v)| k == key && v == value));
+    }
 }
 
 mod resume_live_source_tests {

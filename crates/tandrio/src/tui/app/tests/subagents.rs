@@ -1210,6 +1210,24 @@ fn subagent_spinner_uses_ten_frames_and_freezes_on_persisted_completion() {
 }
 
 #[test]
+fn offscreen_selection_no_longer_activates_a_hidden_agent() {
+    let mut v = TuiView::headless_for_test(80, 16);
+    push_parent_row(&mut v);
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(selected_subagent(&v), Some(OPEN_AGENT));
+    for i in 0..25 {
+        v.echo_user(&format!("later {i}"));
+    }
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::End));
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "Enter open agent"));
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert!(v.subagent_open_request().is_none());
+}
+
+#[test]
 fn spawn_approval_and_denial_have_exactly_one_outcome() {
     for allowed in [true, false] {
         let mut v = TuiView::headless_for_test(100, 24);
@@ -1328,20 +1346,22 @@ fn subagent_reply_has_independent_fold_target_before_the_agent() {
     v.draw().unwrap();
     let text = buffer_text(&v);
     assert_eq!(
-        text.matches("› Message from @aa11fd156033 (enter to expand)")
-            .count(),
+        text.matches("› Message from @aa11fd156033").count(),
         1,
         "{text}"
     );
     assert!(!text.contains("Reply first line"));
+    assert!(!text.contains("Enter expand"));
     assert!(find_row(&v, "Message from").unwrap() < find_row(&v, "Agent ").unwrap());
     v.handle_crossterm(key_code(KeyCode::Tab));
     v.handle_crossterm(key_code(KeyCode::Up));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Message from @aa11fd156033 · Enter expand"));
     v.handle_crossterm(key_code(KeyCode::Enter));
     v.draw().unwrap();
     let text = buffer_text(&v);
     assert!(
-        text.contains("⌄ Message from @aa11fd156033 (enter to collapse)"),
+        text.contains("⌄ Message from @aa11fd156033 · Enter collapse"),
         "{text}"
     );
     assert!(
@@ -2222,8 +2242,8 @@ fn subagent_row_and_transcript_header_show_v2_statuses() {
         assert_eq!(cell.fg, rgb(color));
 
         open_selected_row(&mut v, OPEN_AGENT);
-        let header = row_text(&v, "Inspect auth middleware");
-        assert!(header.contains(&format!("· {label} ")), "{header}");
+        let header = row_text(&v, "aa11fd156033");
+        assert!(header.contains(&format!("· {expected}")), "{header}");
     }
 }
 
@@ -2338,11 +2358,11 @@ fn subagent_transcript_opens_and_returns() {
     open_selected_row(&mut v, OPEN_AGENT);
     assert_eq!(v.subagent_open_request(), None);
     let painted = buffer_text(&v);
-    let header = row_text(&v, "Inspect auth middleware");
-    assert!(header.contains("· pending_init"), "{header}");
+    let header = row_text(&v, "aa11fd156033");
+    assert!(header.contains("· starting"), "{header}");
     assert!(header.contains("fd156033"), "{header}");
     assert!(
-        header.find("pending_init").unwrap() < header.find("fd156033").unwrap(),
+        header.find("aa11fd156033").unwrap() < header.find("starting").unwrap(),
         "{header}"
     );
     assert!(!header.contains('“'), "{header}");
@@ -2448,7 +2468,7 @@ fn subagent_transcript_opens_and_returns() {
     assert!(painted.contains("running"), "{painted}");
     assert!(painted.contains('·'), "{painted}");
     assert!(!painted.contains("middleware"), "{painted}");
-    assert!(!painted.contains("fd156033"), "{painted}");
+    assert!(painted.contains("aa11fd156033"), "{painted}");
 }
 
 #[test]
@@ -3254,7 +3274,7 @@ async fn subagent_transcript_replays_file() {
     v.draw().expect("draw");
     let frozen = buffer_text(&v);
     assert!(frozen.contains("CHILD-LIVE"), "{frozen}");
-    assert!(frozen.contains("· completed"), "{frozen}");
+    assert!(frozen.contains("· finished"), "{frozen}");
     assert!(!frozen.contains("CHILD-AFTER"), "{frozen}");
     assert!(!frozen.contains("FILE-REPLAY"), "{frozen}");
 
@@ -3291,11 +3311,8 @@ async fn subagent_transcript_replays_file() {
     v.draw().expect("draw");
     let missing_paint = buffer_text(&v);
     assert!(missing_paint.contains("No transcript"), "{missing_paint}");
-    assert!(missing_paint.contains("Missing file"), "{missing_paint}");
-    assert!(
-        missing_paint.contains("Missing file · errored"),
-        "{missing_paint}"
-    );
+    assert!(missing_paint.contains("bb22"), "{missing_paint}");
+    assert!(missing_paint.contains("bb22 · failed"), "{missing_paint}");
     assert!(!missing_paint.contains("FILE-REPLAY"), "{missing_paint}");
     assert!(!missing_paint.contains("not found"), "{missing_paint}");
     assert!(!missing_paint.contains(".jsonl"), "{missing_paint}");
@@ -5668,7 +5685,7 @@ fn switching_between_root_and_two_subagents_preserves_independent_drafts_without
     assert!(v.input.insert_image(protocol::ImageRef::path("a.png")));
     v.draw().expect("draw subagent A with draft");
     let painted_a = buffer_text(&v);
-    assert!(painted_a.contains("/root/a"), "{painted_a}");
+    assert!(painted_a.contains("Message @a"), "{painted_a}");
     assert!(painted_a.contains("Ctrl+C stop turn"), "{painted_a}");
     assert!(!painted_a.contains("Queue"), "{painted_a}");
     assert!(!painted_a.contains("Steer"), "{painted_a}");
@@ -5706,7 +5723,7 @@ fn switching_between_root_and_two_subagents_preserves_independent_drafts_without
     v.handle_crossterm(crossterm::event::Event::Resize(40, 24));
     v.draw().expect("draw narrow subagent A");
     let narrow_painted = buffer_text(&v);
-    assert!(narrow_painted.contains("/root/a"), "{narrow_painted}");
+    assert!(narrow_painted.contains("Message @a"), "{narrow_painted}");
     assert!(!narrow_painted.contains("Queue"), "{narrow_painted}");
     assert!(!narrow_painted.contains("Steer"), "{narrow_painted}");
 

@@ -482,7 +482,7 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
             "close a picker or stop the turn and restore queued input",
         ),
         ("Ctrl+D", "exit when input is empty"),
-        ("Ctrl+R", "search sent prompts and insert a match"),
+        ("Ctrl+R", "replace draft with a sent prompt (Ctrl+Z undo)"),
         ("Ctrl+T", "collapse or expand the todo list"),
         ("Ctrl+A", "move to the start of the current line"),
         ("Ctrl+E", "move to the end of the current line"),

@@ -49,6 +49,69 @@ fn rewind_confirm_accepts_only_yes_or_no() {
 }
 
 #[test]
+fn destructive_confirmations_start_on_cancel_and_ignore_held_keys() {
+    for (open, cancel, confirm) in [
+        (
+            OverlayOpen::Delete,
+            InputEvent::DeleteCancel,
+            InputEvent::DeleteConfirm,
+        ),
+        (
+            OverlayOpen::RewindConfirm {
+                target: 4,
+                preview: "review".into(),
+            },
+            InputEvent::RewindCancel,
+            InputEvent::RewindConfirm { target: 4 },
+        ),
+    ] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.overlay(OverlayCommand::Open(open.clone()));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "(●) Cancel"));
+        assert_eq!(v.handle_crossterm(key_enter()), Some(cancel));
+        v.overlay(OverlayCommand::Open(open));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        for code in [KeyCode::Enter, KeyCode::Char('y')] {
+            assert!(v
+                .handle_crossterm(Event::Key(KeyEvent::new_with_kind(
+                    code,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                )))
+                .is_none());
+        }
+        assert_eq!(v.handle_crossterm(key_enter()), Some(confirm));
+    }
+}
+
+#[test]
+fn wheel_outside_confirmation_and_permissions_cannot_move_selection() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
+    v.draw().unwrap();
+    let area = v.geometry.card_layout.as_ref().unwrap().body;
+    v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollUp, area.x, area.y - 2));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::DeleteCancel)
+    );
+    v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+        current: shell::PermissionMode::Default,
+        configured: shell::PermissionMode::Default,
+    }));
+    v.draw().unwrap();
+    let area = v.geometry.card_layout.as_ref().unwrap().body;
+    v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, area.x, area.y - 2));
+    assert_eq!(v.overlays.permissions.as_ref().unwrap().selected, 0);
+    v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, area.x, area.y));
+    v.draw().unwrap();
+    assert_eq!(v.overlays.permissions.as_ref().unwrap().selected, 1);
+    assert!(buffer_row(&v, area.y).contains("✓ default"));
+    assert!(buffer_row(&v, area.y + 1).contains("›   accept-edits"));
+}
+
+#[test]
 fn delete_confirm_accepts_only_yes_or_no() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
@@ -945,11 +1008,11 @@ fn model_overlay_current_row_prefix() {
     }));
     let _ = v.draw();
     assert!(buffer_has(&v, "Model"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "› gpt-5"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "✓ gpt-5"), "{}", v.test_backend());
     assert!(buffer_has(&v, "GPT-5"), "{}", v.test_backend());
     assert!(buffer_has(&v, "gpt-5-mini"), "{}", v.test_backend());
     assert!(
-        !buffer_has(&v, "› gpt-5-mini"),
+        !buffer_has(&v, "✓ gpt-5-mini"),
         "only the current model gets the › prefix\n{}",
         v.test_backend()
     );
@@ -1027,7 +1090,7 @@ fn effort_card_enter_on_current_closes_without_command() {
     }));
     let _ = v.draw();
     assert!(buffer_has(&v, "Effort"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "› medium"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "✓ medium"), "{}", v.test_backend());
     assert!(v.handle_crossterm(key_enter()).is_none());
     assert!(
         v.overlays.effort.is_none(),
@@ -1061,7 +1124,7 @@ fn permissions_picker_can_reset_a_restricted_mode_to_default() {
         configured: shell::PermissionMode::AcceptEdits,
     }));
     v.draw().unwrap();
-    assert!(buffer_has(&v, "› default"));
+    assert!(buffer_has(&v, "✓ default"));
     assert!(buffer_has(&v, "Limited by workspace trust"));
     v.handle_crossterm(key_code(KeyCode::Up));
     assert_eq!(
@@ -1079,7 +1142,7 @@ fn permissions_card_enter_on_current_closes_without_command() {
     }));
     let _ = v.draw();
     assert!(buffer_has(&v, "Permissions"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "› auto"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "✓ auto"), "{}", v.test_backend());
     assert!(
         buffer_has(&v, "Auto-approve workspace edits and safe tools"),
         "{}",
@@ -4148,7 +4211,7 @@ fn empty_mcps_overlay_swallows_space_and_paste_without_starting_hidden_search() 
 }
 
 #[test]
-fn rewind_confirm_card_uses_preview_and_yes_no_rows() {
+fn rewind_confirm_card_uses_preview_and_defaults_to_cancel() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
         target: 2,
@@ -4157,8 +4220,8 @@ fn rewind_confirm_card_uses_preview_and_yes_no_rows() {
     let _ = v.draw();
     assert!(buffer_has(&v, "Rewind conversation to"));
     assert!(buffer_has(&v, "latest turn"));
-    assert!(buffer_has(&v, "(●) Yes"));
-    assert!(buffer_has(&v, "(○) No"));
+    assert!(buffer_has(&v, "(○) Rewind"));
+    assert!(buffer_has(&v, "(●) Cancel"));
     assert!(!buffer_has(&v, "1. Yes"));
     assert!(!buffer_has(&v, "2. No"));
     assert!(!buffer_has(&v, "confirm rewind?"));
@@ -4172,6 +4235,7 @@ fn rewind_confirm_card_uses_preview_and_yes_no_rows() {
         preview: "latest turn".into(),
     }));
     assert!(v.handle_crossterm(key('a')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
     assert!(matches!(
         v.handle_crossterm(key_enter()),
         Some(InputEvent::RewindConfirm { target: 2 })
@@ -4331,7 +4395,7 @@ fn rewind_confirmation_and_status_are_both_visible_and_y_only_confirms_rewind() 
     let now = Instant::now();
     let _ = v.draw_at(now);
     assert!(buffer_has(&v, "Rewind conversation to"));
-    assert!(buffer_has(&v, "(●) Yes"));
+    assert!(buffer_has(&v, "(○) Rewind"));
     let conf_y = find_row(&v, "Rewind conversation to").expect("confirmation row");
     let status_y = find_row(&v, "Running")
         .or_else(|| find_row(&v, "Waiting for response"))
@@ -4987,7 +5051,7 @@ fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal()
     assert!(buffer_has(&v, "sleep 10"));
     assert!(buffer_has(&v, "task-term-1"));
     assert!(buffer_has(&v, "Check workspace"));
-    assert!(buffer_has(&v, "120ms"));
+    assert!(buffer_has(&v, "<1s"));
     assert!(buffer_has(&v, "completed (exit 0)"));
     assert!(buffer_has(&v, "available"));
     assert!(buffer_has(&v, "incomplete"));

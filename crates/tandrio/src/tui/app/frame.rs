@@ -333,7 +333,6 @@ impl TuiView {
             .active_subagent_view()
             .map(|view| view.agent_path.clone());
         let subagent_cancel_status = self.subagent_cancel_status_line();
-        let terminal_width = self.width as usize;
         let action_line = if screen.footer.height > 0 {
             Some(self.prepare_action_line(footer_width, slash_open, mention_open))
         } else {
@@ -342,6 +341,7 @@ impl TuiView {
 
         let overlay: Vec<Line<'static>> = Vec::new();
         let input_focused = self.composer_has_focus();
+        let input_highlights = self.input_highlights(&input_layout);
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
         let cursor_col = input_layout.cursor_col;
@@ -570,7 +570,6 @@ impl TuiView {
                             if label_budget > 0 {
                                 let target_label = super::chrome::subagent_composer_target_label(
                                     target_path,
-                                    terminal_width,
                                     label_budget,
                                 );
                                 if !target_label.is_empty() {
@@ -620,6 +619,7 @@ impl TuiView {
                     );
                     if input_focused && input_a.height >= 2 {
                         let inner = input_a.inner(Margin::new(1, 1));
+                        render_text_selection(f, inner, &input_highlights);
                         if inner.width > 0 && inner.height > 0 {
                             let x = inner
                                 .x
@@ -872,6 +872,7 @@ impl TuiView {
             },
         );
         if result.is_ok() {
+            self.geometry.input_stops = input_layout.stops;
             self.update_toast_visibility(toast_visible, now);
         }
         result

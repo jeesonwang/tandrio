@@ -15,23 +15,22 @@ impl TuiView {
         let Some(target) = self.selection else {
             return;
         };
+        if let InteractionTarget::Member(id) = target {
+            match self.transcript.entry(id) {
+                Some(TranscriptEntry::SubagentRow { agent_id, .. }) => {
+                    self.subagent_open_request = Some(agent_id.clone());
+                    return;
+                }
+                Some(entry) if entry.activity_collapsed().is_some() => {}
+                _ => return,
+            }
+        }
         self.with_header_anchor(target, |view| match target {
             InteractionTarget::GroupHeader(group_id) => {
                 let expanded = view.activity_state.expanded(group_id);
                 view.activity_state.set_expanded(group_id, !expanded);
             }
             InteractionTarget::Member(id) => {
-                let open_agent = match view.transcript.entry(id) {
-                    Some(TranscriptEntry::SubagentRow { agent_id, .. }) => Some(agent_id.clone()),
-                    Some(TranscriptEntry::SubagentWait { .. }) => {
-                        return;
-                    }
-                    _ => None,
-                };
-                if let Some(agent_id) = open_agent {
-                    view.subagent_open_request = Some(agent_id);
-                    return;
-                }
                 view.transcript.toggle_collapsed(id);
             }
         });
@@ -147,11 +146,15 @@ impl TuiView {
         } else {
             self.scroll
         };
-        let ids = self.scrollback.interactive_in_view(start, page);
-        if let Some(target) = ids.last().copied() {
-            self.select_target(target);
-        } else {
-            self.selection = None;
+        // A partially visible long reply already has a visible selection.
+        // Entering keyboard navigation must not scroll back to its first row.
+        self.selection = self
+            .scrollback
+            .interactive_in_view(start, page)
+            .last()
+            .copied();
+        if self.selection.is_some() {
+            self.leave_follow_for_selection();
         }
     }
 
@@ -256,12 +259,31 @@ impl TuiView {
 
     pub(super) fn scroll_to_top(&mut self) {
         self.leave_bottom_at(0);
+        self.reconcile_scrolled_selection();
     }
 
     pub(super) fn return_to_bottom(&mut self) {
         self.follow = true;
         self.new_output = false;
         self.anchor = None;
+        self.reconcile_scrolled_selection();
+    }
+
+    fn reconcile_scrolled_selection(&mut self) {
+        if self.focus != Focus::Scrollback || self.selection.is_none() {
+            return;
+        }
+        let page = usize::from(self.page);
+        let offset = if self.follow {
+            self.scrollback.follow_offset(page)
+        } else {
+            self.scroll
+        };
+        let first = offset + self.sticky_header_rows_at(offset, page);
+        self.selection = self.selection.filter(|target| {
+            self.scrollback
+                .target_visible(*target, first, offset.saturating_add(page))
+        });
     }
 
     /// The reader is off the latest row, so the jump cue applies.
@@ -358,5 +380,6 @@ impl TuiView {
                 self.anchor = self.scrollback.anchor_at(self.scroll);
             }
         }
+        self.reconcile_scrolled_selection();
     }
 }

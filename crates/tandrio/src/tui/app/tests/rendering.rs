@@ -568,7 +568,7 @@ fn concurrent_tools_keep_running_status_until_all_finish() {
 }
 
 #[test]
-fn status_spinner_animates_and_phase_timer_uses_tenths() {
+fn status_spinner_animates_and_phase_timer_uses_compact_seconds() {
     let mut v = TuiView::headless_for_test(80, 12);
     let started = Instant::now();
     v.turn_status.set_activity(ActivityKind::Thinking, started);
@@ -582,7 +582,7 @@ fn status_spinner_animates_and_phase_timer_uses_tenths() {
         .map(|span| span.content.as_ref())
         .collect::<String>();
     assert!(first_text.contains("Thinking…"), "{first_text:?}");
-    assert!(first_text.contains("0.0s"), "{first_text:?}");
+    assert!(first_text.contains("<1s"), "{first_text:?}");
 
     v.tick(started);
     let first_symbol = v.test_backend().buffer()[(content_x(&v), row_above_input(&v).0)]
@@ -602,7 +602,7 @@ fn status_spinner_animates_and_phase_timer_uses_tenths() {
         .iter()
         .map(|span| span.content.as_ref())
         .collect::<String>();
-    assert!(later_text.contains("2.7s"), "{later_text:?}");
+    assert!(later_text.contains("2s"), "{later_text:?}");
 }
 
 #[test]
@@ -778,7 +778,7 @@ fn narrow_status_drops_right_metadata_in_order() {
     let wide = status_line_text(&status.line(now, 120, used).expect("wide status"));
     assert!(wide.contains("Ctrl+C stop"), "{wide:?}");
     assert!(wide.contains("⇣12K"), "{wide:?}");
-    assert!(wide.contains("3.0s"), "{wide:?}");
+    assert!(wide.contains("3s"), "{wide:?}");
 
     let mut saw_drop_stop = false;
     let mut saw_drop_token = false;
@@ -793,7 +793,7 @@ fn narrow_status_drops_right_metadata_in_order() {
                 "token must remain after dropping stop at width {width}: {text:?}"
             );
             assert!(
-                text.contains("3.0s"),
+                text.contains("3s"),
                 "elapsed must remain after dropping stop at width {width}: {text:?}"
             );
         }
@@ -804,11 +804,11 @@ fn narrow_status_drops_right_metadata_in_order() {
                 "stop must already be gone before dropping token at width {width}: {text:?}"
             );
             assert!(
-                text.contains("3.0s"),
+                text.contains("3s"),
                 "elapsed must remain after dropping token at width {width}: {text:?}"
             );
         }
-        if prev.contains("3.0s") && !text.contains("3.0s") {
+        if prev.contains("3s") && !text.contains("3s") {
             saw_drop_elapsed = true;
             assert!(
                     !text.contains("Ctrl+C stop") && !text.contains("⇣12K"),

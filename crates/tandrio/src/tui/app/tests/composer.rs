@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn ctrl_c_first_dismisses_completion_and_keeps_the_draft() {
+    for text in ["/sta", "@src"] {
+        let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "")]);
+        type_chars(&mut v, text);
+        v.draw().unwrap();
+        assert!(v.slash_card_open() || v.mention_card_open());
+        let ctrl_c = || key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(v.handle_crossterm(ctrl_c()).is_none());
+        assert!(!v.slash_card_open() && !v.mention_card_open());
+        assert_eq!(v.input_text(), text);
+        assert!(matches!(
+            v.handle_crossterm(ctrl_c()),
+            Some(InputEvent::CtrlC { .. })
+        ));
+    }
+}
+
+#[test]
 fn ctrl_r_prompt_history_filters_sent_prompts_and_recalls_the_full_text() {
     let mut v = TuiView::headless_for_test(90, 25);
     v.echo_user("Earlier prompt\nCache check");

@@ -308,13 +308,7 @@ impl TuiView {
                 other => other,
             };
         }
-        if self.slash_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
-            self.input.dismiss_slash();
-            return None;
-        }
-        if self.mention_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
-            self.input.dismiss_mention();
-            self.sync_mention_list();
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() && self.dismiss_completion() {
             return None;
         }
         if self.handle_subagent_view_key(&key) {
@@ -345,6 +339,19 @@ impl TuiView {
             return self.handle_mention_key(key);
         }
         self.handle_key(key)
+    }
+
+    pub(super) fn dismiss_completion(&mut self) -> bool {
+        if self.slash_card_open() {
+            self.input.dismiss_slash();
+        } else if self.mention_card_open() {
+            self.input.dismiss_mention();
+            self.sync_mention_list();
+        } else {
+            return false;
+        }
+        self.cancel_esc_arm();
+        true
     }
 
     pub(super) fn handle_slash_key(&mut self, key: KeyEvent) -> Option<InputEvent> {

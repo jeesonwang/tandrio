@@ -176,7 +176,7 @@ impl PromptHistory {
     ) {
         let cfg = ModalWindowConfig {
             title: "History",
-            shortcuts: &["↑/↓ navigate", "Enter insert", "Esc close"],
+            shortcuts: &["↑/↓ navigate", "Enter replace", "Esc close"],
             sizing: ModalSizing::full(),
         };
         let area = chrome.available_area.unwrap_or_else(|| frame.area());

@@ -463,7 +463,8 @@ pub(crate) fn open_agents_overlay_or_text(handle: &SessionHandle, view: &mut dyn
 
 pub(crate) fn handle_status_command_with_flags(
     handle: &SessionHandle,
-    permission_flags: (bool, bool, bool),
+    requested: shell::PermissionMode,
+    trust: shell::WorkspaceTrust,
     snapshot: &StatusSnapshot,
     follow_up: FollowUpBehavior,
     view: &mut dyn SessionView,
@@ -472,7 +473,9 @@ pub(crate) fn handle_status_command_with_flags(
         thinking_status_label(snapshot.reasoning, snapshot.thinking, snapshot.effort_auto);
     let input = input_status_label(snapshot.accepts_images);
     let small_model = small_model_status_label(&snapshot.small_model);
-    let lines = status_overlay_from(
+    let active = requested.effective_for_trust(trust);
+    let permission_flags = active.flags();
+    let mut lines = status_overlay_from(
         &snapshot.model,
         &thinking,
         input,
@@ -492,6 +495,20 @@ pub(crate) fn handle_status_command_with_flags(
         snapshot.prompt_cache_enabled,
         snapshot.cache_usage,
     );
+    if let Some(index) = lines.iter().position(|(name, _)| name == "permission") {
+        let level = match trust {
+            shell::WorkspaceTrust::Trusted => "trusted",
+            shell::WorkspaceTrust::Untrusted => "untrusted",
+            shell::WorkspaceTrust::Unknown => "unknown",
+        };
+        lines.insert(index + 1, ("workspace trust".into(), level.into()));
+        if active != requested {
+            lines.insert(
+                index + 1,
+                ("requested".into(), requested.as_slash_str().into()),
+            );
+        }
+    }
     if view.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: lines.clone(),
     })) == OverlayAck::Unhosted

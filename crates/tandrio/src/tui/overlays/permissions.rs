@@ -111,7 +111,7 @@ pub(crate) fn render(state: &PermissionsState, content_w: usize) -> Vec<Line<'st
         .iter()
         .map(|(mode, token, detail)| {
             let prefix = if *mode == state.current {
-                "› "
+                "✓ "
             } else if *mode == state.configured {
                 "· "
             } else {
@@ -173,7 +173,7 @@ mod tests {
             shell::PermissionMode::Default,
             shell::PermissionMode::Default,
         );
-        // "› default        " has display width 17 (+ 1 separating space = 18);
+        // "✓ default        " has display width 17 (+ 1 separating space = 18);
         // 47 - 18 = 29 fits "Ask before edits and commands" (29 cols) exactly.
         let rows = render(&default, 47);
         assert!(

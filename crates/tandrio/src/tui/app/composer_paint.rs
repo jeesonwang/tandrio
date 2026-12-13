@@ -162,7 +162,13 @@ pub(crate) fn layout_input(
         })
         .collect();
 
+    let stops = stops
+        .into_iter()
+        .filter(|(_, row, _)| (start..end).contains(row))
+        .map(|(byte, row, col)| (byte, row - start, prefix_width + col))
+        .collect();
     InputLayout {
+        stops,
         lines,
         cursor_row: cursor_row.saturating_sub(start) as u16,
         cursor_col: cursor_col.min(inner_width.saturating_sub(1)) as u16,

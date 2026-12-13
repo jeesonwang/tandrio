@@ -680,13 +680,7 @@ fn truncate_cols(text: &str, max_cols: usize) -> String {
 }
 
 fn format_elapsed(duration: Duration) -> String {
-    let seconds = duration.as_secs_f64();
-    if seconds < 60.0 {
-        format!("{seconds:.1}s")
-    } else {
-        let total = duration.as_secs();
-        format!("{}m{:02}s", total / 60, total % 60)
-    }
+    super::transcript::format_worked(duration)
 }
 
 fn pulse_color(animation_tick: u64, accent: (u8, u8, u8)) -> Color {
@@ -988,21 +982,21 @@ mod tests {
             "compact should be the visible state: {text:?}"
         );
         assert!(
-            text.contains("0.0s"),
+            text.contains("<1s"),
             "visible operation elapsed must start at operation start, not turn start: {text:?}"
         );
         assert!(
-            !text.contains("10.0s"),
+            !text.contains("10s"),
             "must not use the whole-turn clock while compact is visible: {text:?}"
         );
 
         let later = line_text(&status, compact_at + Duration::from_secs(2), 80, None);
         assert!(
-            later.contains("2.0s"),
+            later.contains("2s"),
             "compact elapsed should advance from operation start: {later:?}"
         );
         assert!(
-            !later.contains("12.0s"),
+            !later.contains("12s"),
             "must not show turn elapsed during compact: {later:?}"
         );
     }
@@ -1040,11 +1034,11 @@ mod tests {
             "Thinking must be masked, not shown beside compact: {compacting:?}"
         );
         assert!(
-            compacting.contains("0.0s"),
+            compacting.contains("<1s"),
             "compact elapsed is compact's clock: {compacting:?}"
         );
         assert!(
-            !compacting.contains("10.0s"),
+            !compacting.contains("10s"),
             "must not use the turn clock while compact is visible: {compacting:?}"
         );
 
@@ -1060,7 +1054,7 @@ mod tests {
             "Responding during compact stays masked: {still:?}"
         );
         assert!(
-            still.contains("2.0s"),
+            still.contains("2s"),
             "compact clock keeps advancing: {still:?}"
         );
         assert!(!still.contains("Responding…"), "{still:?}");

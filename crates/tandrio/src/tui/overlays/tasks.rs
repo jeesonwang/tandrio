@@ -405,15 +405,7 @@ pub(crate) fn format_duration(started_at_ms: u64, finished_at_ms: Option<u64>) -
             now_ms.saturating_sub(started_at_ms)
         }
     };
-    if elapsed_ms < 1000 {
-        format!("{elapsed_ms}ms")
-    } else if elapsed_ms < 60_000 {
-        format!("{:.1}s", elapsed_ms as f64 / 1000.0)
-    } else {
-        let mins = elapsed_ms / 60_000;
-        let secs = (elapsed_ms % 60_000) / 1000;
-        format!("{mins}m {secs}s")
-    }
+    crate::tui::format_worked(std::time::Duration::from_millis(elapsed_ms))
 }
 
 pub(crate) fn format_status(

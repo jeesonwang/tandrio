@@ -2,6 +2,78 @@ use super::*;
 use crate::tui::sticky::{scroll_to_uncover, ViewportSlot};
 
 #[test]
+fn tab_and_enter_preserve_the_tail_of_a_long_reply() {
+    let mut v = TuiView::headless_for_test(80, 20);
+    v.echo_user("question");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: (1..=40).map(|i| format!("answer {i}\n")).collect(),
+    });
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "answer 40"));
+    for code in [KeyCode::Tab, KeyCode::End, KeyCode::Enter] {
+        v.handle_crossterm(key_code(code));
+        v.draw().unwrap();
+        assert!(
+            buffer_has(&v, "answer 40"),
+            "{code:?}\n{}",
+            v.test_backend()
+        );
+    }
+}
+
+#[test]
+fn composer_click_maps_visible_rows_unicode_and_images_to_safe_stops() {
+    let mut v = TuiView::headless_for_test(32, 18);
+    v.set_input("a\nb\nc\nd\ne\nf\n中👩‍💻X\nlast");
+    v.draw().unwrap();
+    let y = v.geometry.input_area.bottom() - 3;
+    let x = v.geometry.input_area.x + 3 + 4;
+    assert_eq!(v.test_backend().buffer()[(x, y)].symbol(), "X");
+    v.handle_crossterm(mouse_down(x, y));
+    v.handle_crossterm(mouse_up(x, y));
+    v.handle_crossterm(key('!'));
+    assert!(v.input.buffer().ends_with("中👩‍💻!X\nlast"));
+    v.set_input(&"a".repeat(52));
+    v.draw().unwrap();
+    let area = v.geometry.input_area;
+    let width = usize::from(area.width - 4);
+    v.handle_crossterm(mouse_down(area.x + 6, area.y + 2));
+    v.handle_crossterm(mouse_up(area.x + 6, area.y + 2));
+    assert_eq!(v.input.cursor(), width + 3);
+    v.clear_input();
+    assert!(v
+        .input
+        .insert_image(protocol::ImageRef::path("example.png")));
+    v.draw().unwrap();
+    let area = v.geometry.input_area;
+    v.handle_crossterm(mouse_down(area.x + 5, area.y + 1));
+    v.handle_crossterm(mouse_up(area.x + 5, area.y + 1));
+    assert!(v.input.cursor() == 0 || v.input.cursor() == v.input.buffer().len());
+    assert_eq!(v.input.image_spans().len(), 1);
+}
+
+#[tokio::test]
+async fn composer_drag_copies_without_submitting_or_replacing_the_draft() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.set_input("hello\n世界!");
+    v.draw().unwrap();
+    let area = v.geometry.input_area;
+    let x = area.x + 3;
+    v.handle_crossterm(mouse_down(x, area.y + 1));
+    v.handle_crossterm(mouse_drag(x + 4, area.y + 2));
+    v.draw().unwrap();
+    assert!(v.test_backend().buffer()[(x, area.y + 1)]
+        .modifier
+        .contains(Modifier::REVERSED));
+    v.handle_crossterm(mouse_up(x + 4, area.y + 2));
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), ["hello\n世界"]);
+    assert_eq!(v.input_text(), "hello\n世界!");
+}
+
+#[test]
 fn scrollback_navigation_skips_members_hidden_inside_read_group() {
     let mut v = TuiView::headless_for_test(80, 24);
     finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
