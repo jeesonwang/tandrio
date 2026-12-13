@@ -294,25 +294,19 @@ impl TuiView {
             && self.frame_stack_cols == Some(self.content_cols())
             && self.input.is_empty()
         {
-            let mut agents = self
+            let running = self
                 .subagents
                 .iter()
-                .filter(|row| row.canonical_path != "/root")
-                .peekable();
-            if agents.peek().is_some() {
-                let running = agents
-                    .filter(|row| {
-                        matches!(
+                .filter(|row| {
+                    row.canonical_path != "/root"
+                        && matches!(
                             row.status,
                             tools::AgentStatus::PendingInit | tools::AgentStatus::Running
                         )
-                    })
-                    .count();
-                summary = if running > 0 {
-                    format!("/subagents {running} active")
-                } else {
-                    "/subagents history".to_string()
-                };
+                })
+                .count();
+            if running > 0 {
+                summary = format!("/subagents ({running} active)");
                 full.push(summary.as_str());
             }
         }

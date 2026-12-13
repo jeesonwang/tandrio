@@ -1721,11 +1721,7 @@ fn rail_reclaims_terminal_only_space_and_still_shows_changes() {
     view.set_running_tasks(&[]);
     view.draw().unwrap();
     assert!(!rail_is_open(&view), "{}", view.test_backend());
-    assert!(
-        buffer_has(&view, "/subagents history"),
-        "{}",
-        view.test_backend()
-    );
+    assert!(!buffer_has(&view, "/subagents"), "{}", view.test_backend());
     assert!(!buffer_has(&view, "Changes"), "{}", view.test_backend());
     assert!(!buffer_has(&view, "Running"), "{}", view.test_backend());
     assert!(
@@ -2234,7 +2230,7 @@ fn rail_note_on_idle_agent_stays_compact_and_nested_running_agent_renders() {
     });
     v.draw().expect("draw idle after note");
     assert!(!rail_is_open(&v), "{}", v.test_backend());
-    assert!(buffer_has(&v, "/subagents history"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "/subagents"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "Idle build"), "{}", v.test_backend());
 
     let mut nested = running_agent("Investigate crash recovery");

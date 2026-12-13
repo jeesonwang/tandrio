@@ -40,7 +40,7 @@ fn rail_compact_total_filter_and_terminal_history() {
     v.rail_subagent_group.toggle_filter(false);
     v.draw().unwrap();
     assert!(!rail_is_open(&v));
-    assert!(buffer_has(&v, "/subagents history"));
+    assert!(!buffer_has(&v, "/subagents"));
     assert!(!buffer_has(&v, "Worker 0"));
     assert!(v.geometry.rail_lists.is_empty());
     v.set_subagents(&[]);
@@ -365,7 +365,7 @@ fn rail_compact_terminal_group_manual_expansion_keeps_history_entry_point() {
     v.set_subagents(&agents(3, 0));
     v.draw().unwrap();
     assert!(!rail_is_open(&v));
-    assert!(buffer_has(&v, "/subagents history"));
+    assert!(!buffer_has(&v, "/subagents"));
     assert!(!buffer_has(&v, "See all"));
     v.rail_subagent_group.toggle_expanded(false);
     v.draw().unwrap();

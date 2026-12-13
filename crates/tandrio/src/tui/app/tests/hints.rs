@@ -535,17 +535,43 @@ fn ctrl_b_hint_shows_only_when_can_ctrl_b_background() {
 }
 
 #[test]
-fn queue_edit_empty_input_hides_subagents_history_hint() {
-    let mut v = TuiView::headless_for_test(100, 24);
+fn subagents_footer_hint_only_shows_for_active_when_rail_closed_and_hides_in_queue_edit() {
     let done = super::subagents::snapshot("/root/done", tools::AgentStatus::Completed);
-    v.set_subagents(&[done]);
-    seed_two_queued(&mut v);
-    assert!(v.begin_queue_edit("a".into()));
-    v.clear_input();
-    v.draw().unwrap();
+    let interrupted =
+        super::subagents::snapshot("/root/interrupted", tools::AgentStatus::Interrupted);
+
+    // Terminal-only subagents never surface `/subagents` in the footer, wide or narrow.
+    for width in [100, 60] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        v.set_subagents(&[done.clone(), interrupted.clone()]);
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "/subagents"), "{}", buffer_text(&v));
+    }
+
+    // Active subagent on narrow view (rail cannot open) shows `/subagents (1 active)`,
+    // and entering queue edit with empty input hides it.
+    let active = super::subagents::snapshot("/root/active", tools::AgentStatus::Running);
+    let mut narrow = TuiView::headless_for_test(60, 24);
+    narrow.set_subagents(&[active.clone()]);
+    narrow.draw().unwrap();
     assert!(
-        !buffer_has(&v, "/subagents history"),
+        buffer_has(&narrow, "/subagents (1 active)"),
         "{}",
-        buffer_text(&v)
+        buffer_text(&narrow)
     );
+    seed_two_queued(&mut narrow);
+    assert!(narrow.begin_queue_edit("a".into()));
+    narrow.clear_input();
+    narrow.draw().unwrap();
+    assert!(
+        !buffer_has(&narrow, "/subagents"),
+        "{}",
+        buffer_text(&narrow)
+    );
+
+    // Wide view opens the rail for the active subagent, so the footer hint stays hidden.
+    let mut wide = TuiView::headless_for_test(100, 24);
+    wide.set_subagents(&[active]);
+    wide.draw().unwrap();
+    assert!(!buffer_has(&wide, "/subagents"), "{}", buffer_text(&wide));
 }
