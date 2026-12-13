@@ -1704,7 +1704,7 @@ fn rail_plan_changes(frame: &crate::tui::rail::RailFrame) -> Option<crate::tui::
 }
 
 #[test]
-fn rail_retains_terminal_titles_and_closes_without_history() {
+fn rail_reclaims_terminal_only_space_and_still_shows_changes() {
     use crate::tui::rail::RailTodoMode;
 
     let mut done = running_agent("completed task should hide");
@@ -1720,9 +1720,12 @@ fn rail_retains_terminal_titles_and_closes_without_history() {
     view.changes = changes_snapshot(ChangesAvailability::Ready, Vec::new());
     view.set_running_tasks(&[]);
     view.draw().unwrap();
-    assert_eq!(view.geometry.rail_area.width, 30, "{}", view.test_backend());
-    assert!(rail_is_open(&view), "{}", view.test_backend());
-    assert!(buffer_has(&view, "Subagents 1"), "{}", view.test_backend());
+    assert!(!rail_is_open(&view), "{}", view.test_backend());
+    assert!(
+        buffer_has(&view, "/subagents history"),
+        "{}",
+        view.test_backend()
+    );
     assert!(!buffer_has(&view, "Changes"), "{}", view.test_backend());
     assert!(!buffer_has(&view, "Running"), "{}", view.test_backend());
     assert!(
@@ -1813,9 +1816,9 @@ fn rail_retains_terminal_titles_and_closes_without_history() {
 
     let empty = changes_snapshot(ChangesAvailability::Ready, Vec::new());
     let closed = rail_plan(24, false, &[done], &[], &empty, &[]);
-    assert!(!closed.closed);
+    assert!(closed.closed);
     assert_eq!(closed.todo, RailTodoMode::Absent);
-    assert_eq!(closed.occupied_rows(), 1);
+    assert_eq!(closed.occupied_rows(), 0);
 }
 
 #[test]
@@ -2210,7 +2213,7 @@ fn rail_presentation_gutters_do_not_scroll_todos_or_transcript() {
 }
 
 #[test]
-fn rail_note_on_idle_agent_retains_title_and_nested_running_agent_renders() {
+fn rail_note_on_idle_agent_stays_compact_and_nested_running_agent_renders() {
     let mut v = TuiView::headless_for_test(80, 24);
     let mut idle_build = running_agent("Idle build");
     idle_build.canonical_path = "/root/build".into();
@@ -2230,8 +2233,8 @@ fn rail_note_on_idle_agent_retains_title_and_nested_running_agent_renders() {
         display: None,
     });
     v.draw().expect("draw idle after note");
-    assert!(rail_is_open(&v), "{}", v.test_backend());
-    assert!(buffer_has(&v, "Subagents 1"), "{}", v.test_backend());
+    assert!(!rail_is_open(&v), "{}", v.test_backend());
+    assert!(buffer_has(&v, "/subagents history"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "Idle build"), "{}", v.test_backend());
 
     let mut nested = running_agent("Investigate crash recovery");

@@ -150,6 +150,13 @@ impl TuiView {
                 _ => {}
             }
         }
+        if self.overlays.permissions.is_some()
+            && Self::is_shift_tab(&key)
+            && self.subagent_view_stack.is_empty()
+        {
+            self.cancel_esc_arm();
+            return Some(InputEvent::CyclePermission);
+        }
         let queue_was_focused = self.overlays.queue_focused();
         if queue_was_focused
             && !self.queue_actions_visible()

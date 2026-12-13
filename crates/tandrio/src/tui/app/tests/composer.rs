@@ -1349,6 +1349,25 @@ fn mention_history_recall_does_not_steal_arrows() {
 }
 
 #[test]
+fn unmatched_mention_saves_queue_edit_without_submitting_a_copy() {
+    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "")]);
+    seed_two_queued(&mut v);
+    v.set_input("old draft");
+    assert!(v.begin_queue_edit("b".into()));
+    type_chars(&mut v, " @zzxyz");
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "No matching files"));
+    let expected = v.input.buffer().to_owned();
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::QueueEdit {prompt_id, text, then: QueueEditThen::None, ..})
+            if prompt_id == "b" && text == expected
+    ));
+    assert!(v.editing_queue.is_none());
+    assert_eq!(v.input.buffer(), "old draft");
+}
+
+#[test]
 fn mention_enter_with_no_matches_submits() {
     let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
     type_chars(&mut v, "@someone");

@@ -958,11 +958,16 @@ pub(crate) fn layout_card(
     if area.height < 3 && body_lines > 0 {
         let visible = body_lines.min(area.height as usize);
         let scroll = body_scroll.min(body_lines.saturating_sub(visible));
-        let body = Rect::new(area.x, area.y, area.width, visible as u16);
+        let body = Rect::new(
+            area.x,
+            area.bottom() - visible as u16,
+            area.width,
+            visible as u16,
+        );
         let empty = Rect::new(area.x, body.bottom(), area.width, 0);
         return CardLayout {
-            outer: area,
-            header: Rect::new(area.x, area.y, area.width, 0),
+            outer: body,
+            header: Rect::new(body.x, body.y, body.width, 0),
             body,
             footer: empty,
             visible_body: scroll..scroll + visible,

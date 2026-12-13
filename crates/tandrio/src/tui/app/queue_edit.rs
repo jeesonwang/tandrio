@@ -83,7 +83,7 @@ impl TuiView {
     }
 
     pub(super) fn submit_composer_or_queue_edit(&mut self) -> Option<InputEvent> {
-        if self.editing_queue.is_some() && !self.slash_card_open() && !self.mention_card_open() {
+        if self.editing_queue.is_some() {
             return self.finish_queue_edit(QueueEditThen::None);
         }
         self.composer_submit_event()

@@ -159,8 +159,14 @@ fn size_rename_cursor_matches_text_in_borderless_cards() {
             v.handle_crossterm(key_code(KeyCode::Home));
             v.draw().unwrap();
             let body = v.geometry.card_layout.as_ref().unwrap().body;
+            let prefix = if v.geometry.card_layout.as_ref().unwrap().outer.height < 3 {
+                assert!(buffer_row(&v, body.y).contains("Rename"));
+                "Rename  ".len() as u16
+            } else {
+                0
+            };
             v.test_backend_mut()
-                .assert_cursor_position(Position::new(body.x, body.y));
+                .assert_cursor_position(Position::new(body.x + prefix, body.y));
         }
     }
 }

@@ -1938,6 +1938,19 @@ fn input_border_paints_permission_mode_colors() {
 }
 
 #[test]
+fn shift_tab_cycles_while_permissions_picker_is_open() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+        current: shell::PermissionMode::Default,
+        configured: shell::PermissionMode::Default,
+    }));
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::BackTab)),
+        Some(InputEvent::CyclePermission)
+    ));
+}
+
+#[test]
 fn shift_tab_emits_cycle_permission_for_all_encodings() {
     let encodings = [
         key_code(KeyCode::BackTab),

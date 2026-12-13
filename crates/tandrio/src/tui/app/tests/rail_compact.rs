@@ -39,7 +39,8 @@ fn rail_compact_total_filter_and_terminal_history() {
     assert!(buffer_has(&v, "✓ Worker 0"));
     v.rail_subagent_group.toggle_filter(false);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Subagents 3"));
+    assert!(!rail_is_open(&v));
+    assert!(buffer_has(&v, "/subagents history"));
     assert!(!buffer_has(&v, "Worker 0"));
     assert!(v.geometry.rail_lists.is_empty());
     v.set_subagents(&[]);
@@ -363,7 +364,8 @@ fn rail_compact_terminal_group_manual_expansion_keeps_history_entry_point() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_subagents(&agents(3, 0));
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Subagents 3"));
+    assert!(!rail_is_open(&v));
+    assert!(buffer_has(&v, "/subagents history"));
     assert!(!buffer_has(&v, "See all"));
     v.rail_subagent_group.toggle_expanded(false);
     v.draw().unwrap();
@@ -1279,7 +1281,7 @@ fn rail_compact_waiting_approval_elapsed_refresh_and_click_navigation() {
     v.draw().unwrap();
     assert_eq!(v.active_subagent_path(), Some("/root/auth-1"));
 
-    // Return to root and collapse: elapsed wake ceases; expand when idle -> placeholder is not clickable.
+    // An idle group no longer keeps a whole column or its old hit targets alive.
     v.set_subagents(&[AgentSnapshot {
         status: AgentStatus::Interrupted,
         waiting_for_approval: false,
@@ -1287,8 +1289,7 @@ fn rail_compact_waiting_approval_elapsed_refresh_and_click_navigation() {
     }]);
     v.draw().unwrap();
     assert!(!v.needs_frame());
-    click_control(&mut v, RailControl::ToggleGroup(RailGroupKind::Subagents));
-    assert!(buffer_has(&v, "No active subagents"));
+    assert!(!rail_is_open(&v));
     assert!(!v
         .geometry
         .rail_controls

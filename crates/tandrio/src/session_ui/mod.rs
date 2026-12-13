@@ -1595,6 +1595,32 @@ id = "gpt-5"
     }
 
     #[test]
+    fn reload_without_config_preserves_active_endpoint_command_cwd() {
+        let mut catalog = fallback_catalog("gpt-5");
+        let mut route = windowed_route("gpt-5", 128_000, 4_096);
+        let expected_cwd = PathBuf::from("/tmp/session-cwd");
+        route.endpoint.command_cwd = Some(expected_cwd.clone());
+        let mut shown = HashSet::new();
+        let mut view = ModelProbe::hosted();
+        let inputs = crate::config::ProcessEndpointInputs::default();
+
+        let reloaded = reload_model_catalog_with_origins(
+            None,
+            "gpt-5",
+            &mut catalog,
+            &inputs,
+            Some(&route),
+            &mut shown,
+            &mut view,
+        )
+        .expect("reload without config succeeds");
+        let preserved = reloaded
+            .preserved_endpoint
+            .expect("active endpoint preserved when reloading without config");
+        assert_eq!(preserved.command_cwd, Some(expected_cwd));
+    }
+
+    #[test]
     fn model_picker_uses_bare_id_and_brackets_a_named_provider() {
         let mut catalog = provider_catalog(vec![bare_model(
             "instruct_model",

@@ -464,10 +464,13 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
             "steer into current turn; empty sends queue head now",
         ),
         ("Shift+Enter", "newline"),
-        ("Tab", "complete slash or @ / focus scrollback"),
+        (
+            "Tab",
+            "complete slash or @ / jump to unread agent reply / focus scrollback",
+        ),
         (
             "Shift+Tab",
-            "cycle default / accept-edits / auto / always-approve",
+            "cycle default / accept-edits / auto / always-approve (subject to workspace trust)",
         ),
         ("@", "mention a file"),
         ("→", "insert highlighted @ mention"),
@@ -476,7 +479,7 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
         ("Ctrl+V / Alt+V", "paste a clipboard image"),
         (
             "Ctrl+C",
-            "stop a running turn; put the queue back in the input",
+            "close a picker or stop the turn and restore queued input",
         ),
         ("Ctrl+D", "exit when input is empty"),
         ("Ctrl+R", "search sent prompts and insert a match"),
@@ -937,7 +940,7 @@ mod tests {
             .find(|row| row.label == "Ctrl+C")
             .expect("Ctrl+C help row");
         assert_eq!(
-            ctrl_c.detail, "stop a running turn; put the queue back in the input",
+            ctrl_c.detail, "close a picker or stop the turn and restore queued input",
             "Ctrl+C restores the queue instead of only cancelling: {}",
             ctrl_c.detail
         );

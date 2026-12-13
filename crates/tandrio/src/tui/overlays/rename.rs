@@ -168,13 +168,15 @@ pub(crate) fn submit(state: &RenameState) -> Option<InputEvent> {
     }
 }
 
-pub(crate) fn render(state: &RenameState, content_w: usize) -> Vec<Line<'static>> {
-    let (shown, _) = edit_window(&state.buffer, state.cursor, content_w);
-    vec![plain_selection_row(&shown, content_w)]
-}
-
-pub(crate) fn cursor_col(state: &RenameState, width: usize) -> u16 {
-    edit_window(&state.buffer, state.cursor, width).1 as u16
+pub(crate) fn edit_row(state: &RenameState, width: usize, compact: bool) -> (Line<'static>, u16) {
+    let prefix = if compact && width >= 10 {
+        "Rename  "
+    } else {
+        ""
+    };
+    let (shown, col) = edit_window(&state.buffer, state.cursor, width.saturating_sub(prefix.len()));
+    let row = plain_selection_row(&format!("{prefix}{shown}"), width);
+    (row, (prefix.len() + col) as u16)
 }
 
 #[cfg(test)]

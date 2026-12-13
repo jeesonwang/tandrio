@@ -63,7 +63,7 @@ fn build_scrollback_action_hints(
     selection: Option<InteractionTarget>,
     activity_state: &ActivityState,
     activity_units: &[ActivityUnit],
-    member_collapsed: impl Fn(EntryId) -> Option<bool>,
+    transcript: &TranscriptModel,
     extra_esc: Option<&'static str>,
 ) -> ActionHints {
     let mut full = Vec::new();
@@ -82,24 +82,35 @@ fn build_scrollback_action_hints(
                 full.push("→ expand");
             }
         }
-        Some(InteractionTarget::Member(id)) => match member_collapsed(id) {
-            Some(false) => {
-                compact_enter = Some("Enter fold");
-                full.push("← collapse");
-            }
-            Some(true) => {
-                compact_enter = Some("Enter expand");
-                full.push("→ expand");
-                if group_id_of(activity_units, id).is_some() {
-                    full.push("← collapse group");
+        Some(InteractionTarget::Member(id))
+            if matches!(
+                transcript.entry(id),
+                Some(TranscriptEntry::SubagentRow { .. })
+            ) =>
+        {
+            compact_enter = Some("Enter open agent");
+            full.push("Enter open agent");
+        }
+        Some(InteractionTarget::Member(id)) => {
+            match super::navigation::entry_member_collapsed(transcript, id) {
+                Some(false) => {
+                    compact_enter = Some("Enter fold");
+                    full.push("← collapse");
+                }
+                Some(true) => {
+                    compact_enter = Some("Enter expand");
+                    full.push("→ expand");
+                    if group_id_of(activity_units, id).is_some() {
+                        full.push("← collapse group");
+                    }
+                }
+                None => {
+                    if group_id_of(activity_units, id).is_some() {
+                        full.push("← collapse group");
+                    }
                 }
             }
-            None => {
-                if group_id_of(activity_units, id).is_some() {
-                    full.push("← collapse group");
-                }
-            }
-        },
+        }
         None => {}
     }
     full.push("Tab to input");
@@ -260,6 +271,16 @@ impl TuiView {
         }
         let mut full = Vec::new();
         let mut compact = Vec::new();
+        let unread = self.transcript.unseen_agent_replies.len();
+        let jump;
+        let short_jump;
+        if unread > 0 {
+            let noun = if unread == 1 { "reply" } else { "replies" };
+            jump = format!("Tab view {unread} agent {noun}");
+            short_jump = format!("Tab {unread} {noun}");
+            full.push(jump.as_str());
+            compact.push(short_jump.as_str());
+        }
         if let Some(action) = self.composer_action() {
             full.push(action);
             compact.push(action);
@@ -287,6 +308,34 @@ impl TuiView {
                 }
             }
         }
+        let summary;
+        if unread == 0
+            && self.editing_queue.is_none()
+            && self.frame_stack_cols == Some(self.content_cols())
+            && self.input.is_empty()
+        {
+            let mut agents = self
+                .subagents
+                .iter()
+                .filter(|row| row.canonical_path != "/root")
+                .peekable();
+            if agents.peek().is_some() {
+                let running = agents
+                    .filter(|row| {
+                        matches!(
+                            row.status,
+                            tools::AgentStatus::PendingInit | tools::AgentStatus::Running
+                        )
+                    })
+                    .count();
+                summary = if running > 0 {
+                    format!("/subagents {running} active")
+                } else {
+                    "/subagents history".to_string()
+                };
+                full.push(summary.as_str());
+            }
+        }
         ActionHints::parts(full, compact)
     }
 
@@ -297,7 +346,7 @@ impl TuiView {
                 view.selection,
                 &view.activity_state,
                 &view.activity_units,
-                |id| super::navigation::entry_member_collapsed(&view.transcript, id),
+                &view.transcript,
                 Some("Esc back"),
             );
         }
@@ -306,7 +355,7 @@ impl TuiView {
             self.selection,
             &self.activity_state,
             &self.activity_units,
-            |id| self.member_collapsed(id),
+            &self.transcript,
             None,
         )
     }
@@ -435,15 +484,19 @@ impl TuiView {
             }
             hints
         } else if let Some(state) = self.overlays.model.as_ref() {
-            let action = state.entries.get(state.selected).map(|_| "Enter select");
-            list_action_hints(false, action, "Esc close")
+            let action = state.entries.get(state.selected).map(|_| "Enter choose");
+            list_action_hints(!state.entries.is_empty(), action, "Esc close")
         } else if let Some(state) = self.overlays.effort.as_ref() {
-            let action = state.levels.get(state.selected).map(|_| "Enter select");
-            list_action_hints(false, action, "Esc close")
+            let action = state.levels.get(state.selected).map(|_| "Enter choose");
+            list_action_hints(!state.levels.is_empty(), action, "Esc close")
         } else if self.overlays.permissions.is_some() || self.overlays.fork.is_some() {
-            list_action_hints(false, Some("Enter select"), "Esc close")
-        } else if self.overlays.rename.is_some() {
-            ActionHints::new("Esc cancel", "Esc")
+            list_action_hints(true, Some("Enter choose"), "Esc close")
+        } else if let Some(rename) = &self.overlays.rename {
+            if rename.buffer.trim().is_empty() {
+                ActionHints::new("Esc cancel", "Esc")
+            } else {
+                ActionHints::new("Enter save · Esc cancel", "Enter save · Esc")
+            }
         } else if self.overlays.queue_focused() {
             self.queue_action_hints()
         } else if slash_open {
@@ -452,6 +505,8 @@ impl TuiView {
             if self.mention_hits.is_empty() {
                 if self.mention_searching || self.replace_pending || self.focus != Focus::Input {
                     ActionHints::single("Esc close")
+                } else if self.editing_queue.is_some() {
+                    ActionHints::new("Enter save · Esc close", "Enter save · Esc")
                 } else {
                     ActionHints::new("Enter submit · Esc close", "Enter submit · Esc")
                 }

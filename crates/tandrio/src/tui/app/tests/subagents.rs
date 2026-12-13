@@ -1210,6 +1210,106 @@ fn subagent_spinner_uses_ten_frames_and_freezes_on_persisted_completion() {
 }
 
 #[test]
+fn spawn_approval_and_denial_have_exactly_one_outcome() {
+    for allowed in [true, false] {
+        let mut v = TuiView::headless_for_test(100, 24);
+        v.begin_turn();
+        let name = "spawn_agent";
+        v.apply_event(&prepared("c", name, "reviewer-tests"));
+        v.set_permission_ask(Some((name, "reviewer-tests")));
+        v.permission_resolved(allowed);
+        v.apply_event(&finished(
+            "c",
+            name,
+            allowed,
+            if allowed {
+                r#"{"task_name":"/root/reviewer-tests"}"#
+            } else {
+                "permission denied"
+            },
+        ));
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "p".into(),
+            outcome: if allowed {
+                TurnOutcome::Empty
+            } else {
+                TurnOutcome::PermissionDenied
+            },
+        });
+        v.draw().unwrap();
+        let text = buffer_text(&v);
+        assert_eq!(
+            text.matches("Spawn failed").count(),
+            usize::from(!allowed),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("Agent \"reviewer-tests\"").count(),
+            usize::from(allowed),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn offscreen_agent_replies_are_deduplicated_and_tab_reveals_markdown() {
+    let mut v = TuiView::headless_for_test(80, 18);
+    push_parent_row(&mut v);
+    for i in 0..25 {
+        v.echo_user(&format!("later prompt {i}"));
+    }
+    v.draw().unwrap();
+    let reply = SessionEvent::AgentMessageReceived {
+        message_id: "m".into(),
+        sender_path: OPEN_AGENT.into(),
+        body: "**Review result** and `example.txt`".into(),
+        truncated: false,
+        is_result: true,
+    };
+    v.apply_event(&reply);
+    v.apply_event(&reply);
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Tab view 1 agent reply"),
+        "{}",
+        buffer_text(&v)
+    );
+    assert!(v.follow);
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Message from"), "{}", buffer_text(&v));
+    assert!(v.transcript.unseen_agent_replies.is_empty());
+    v.handle_crossterm(key_enter());
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Review result and example.txt"),
+        "{}",
+        buffer_text(&v)
+    );
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Enter open agent"));
+}
+
+#[test]
+fn stale_unseen_agent_reply_id_is_pruned_on_tab() {
+    let mut v = TuiView::headless_for_test(80, 18);
+    push_parent_row(&mut v);
+    v.echo_user("visible prompt");
+    v.draw().unwrap();
+    let mut other = crate::tui::transcript::TranscriptModel::default();
+    for i in 0..10 {
+        other.echo_user(&format!("other-{i}"), chrono::Local::now());
+    }
+    let stale_id = other.entries().last().expect("entry id").id();
+    v.transcript.unseen_agent_replies.push(stale_id);
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert!(v.transcript.unseen_agent_replies.is_empty());
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert!(v.selection.is_some());
+}
+
+#[test]
 fn subagent_reply_has_independent_fold_target_before_the_agent() {
     let mut v = TuiView::headless_for_test(120, 24);
     push_parent_row(&mut v);
@@ -3209,7 +3309,8 @@ async fn subagent_transcript_replays_file() {
         closed.contains(r#"◈ Agent "aa11fd156033" finished"#),
         "{closed}"
     );
-    assert!(closed.contains("Subagents 2"), "{closed}");
+    assert!(v.geometry.rail_area.is_empty(), "{closed}");
+    assert_eq!(v.subagents.len(), 2);
     handle.shutdown().await.expect("shutdown");
 }
 
@@ -6730,6 +6831,43 @@ fn subagent_ctrl_c_requires_a_turn_identity() {
         )),
         None,
     );
+}
+
+#[test]
+fn subagent_view_ctrl_c_cancels_delete_and_rewind_dialogs_instead_of_child() {
+    use crate::tui::test_support::key_mod;
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    let mut running = snapshot("/root/a", AgentStatus::Running);
+    running.root_session_id = "root-session".into();
+    running.session_id = "sid-a".into();
+    running.active_turn_id = Some("turn-a".into());
+    v.set_subagents(&[running]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    v.draw().expect("draw subagent");
+    assert_eq!(v.active_subagent_path(), Some("/root/a"));
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
+    assert!(v.overlay_open(OverlayKind::Delete));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(InputEvent::DeleteCancel)
+    );
+    assert!(!v.overlay_open(OverlayKind::Delete));
+    assert_eq!(v.subagent_cancel_status_line(), Some("Ctrl+C stop turn"));
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+        target: 1,
+        preview: "prompt".into(),
+    }));
+    assert!(v.overlay_open(OverlayKind::Rewind));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(InputEvent::RewindCancel)
+    );
+    assert!(!v.overlay_open(OverlayKind::Rewind));
+    assert_eq!(v.subagent_cancel_status_line(), Some("Ctrl+C stop turn"));
 }
 
 #[test]

@@ -4666,10 +4666,9 @@ async fn permissions_command_respects_untrusted_workspace_effective_mode() {
             let done = {
                 let guard = tui.lock().unwrap();
                 guard.overlays.permissions.is_none()
-                    && guard
-                        .toast
-                        .as_ref()
-                        .is_some_and(|t| t.text == "\u{2713} Permission mode: Default")
+                    && guard.toast.as_ref().is_some_and(|t| {
+                        t.text == "always-approve selected · default active (untrusted workspace)"
+                    })
             };
             if done {
                 break;
@@ -12758,11 +12757,19 @@ async fn fork_without_title_inherits_source_title() {
 
     // Forking the already "(fork)"-suffixed session without title does not stack "(fork)".
     let second_bound = h.bound_changes.lock().unwrap().len();
+    let second_notice = format!("Forked from {forked_id} ");
     h.input_tx
         .send(InputEvent::Line("/fork --no-worktree".into()))
         .unwrap();
     wait_fork_cond(
-        || h.bound_changes.lock().unwrap().len() > second_bound,
+        || {
+            h.bound_changes.lock().unwrap().len() > second_bound
+                && h.systems
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|msg| msg.starts_with(&second_notice))
+        },
         "second fork completed",
     )
     .await;
@@ -19303,7 +19310,7 @@ async fn settings_cycle_permission_toast_reflects_refreshed_effective_mode() {
     let toasts = view.toasts.lock().unwrap().clone();
     assert_eq!(
         toasts.last().map(String::as_str),
-        Some(crate::tui::permission_cycle_notice(false, false, false)),
+        Some("accept-edits selected · default active (untrusted workspace)"),
         "settings permission cycle toast must reflect refreshed Untrusted effective mode: {toasts:?}"
     );
     let recorded_modes = view.permission_modes.lock().unwrap().clone();
@@ -19986,8 +19993,16 @@ mod resume_live_source_tests {
 
         let before_fork_source_bytes = std::fs::read(&source_path).unwrap();
         input_tx.send(InputEvent::Line("/fork".into())).unwrap();
+        // The changes view rebinds before the fork title is persisted.
         wait_fork_cond(
-            || bound_changes.lock().unwrap().len() >= 2,
+            || {
+                bound_changes.lock().unwrap().len() >= 2
+                    && systems
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|msg| msg.starts_with("Forked from"))
+            },
             "interactive fork completes",
         )
         .await;
@@ -20023,7 +20038,7 @@ mod resume_live_source_tests {
                     Some(protocol::SessionCreationSource::Interactive),
                     "forked session must stamp Interactive immediately"
                 );
-                assert_eq!(meta.title, "Headless Manual Title");
+                assert_eq!(meta.title, "Headless Manual Title (fork)");
             }
             other => panic!("expected forked log to be Resumable, got {other:?}"),
         }
@@ -20039,7 +20054,7 @@ mod resume_live_source_tests {
         assert!(picker_entries.iter().any(|e| {
             e.path == fork_path
                 && e.creation_source == Some(protocol::SessionCreationSource::Interactive)
-                && e.title == "Headless Manual Title"
+                && e.title == "Headless Manual Title (fork)"
         }));
 
         // Exercise rename, compact, and rewind on the forked session.
@@ -20152,6 +20167,7 @@ mod resume_live_source_tests {
         let (tx2, rx2) = mpsc::unbounded_channel();
         let mut view2 = RecordingView::new();
         let bound2 = view2.bound_changes.clone();
+        let systems2 = view2.systems.clone();
         let ui2 = tokio::spawn(async move {
             run_session_loop_with_factory(
                 legacy_handle,
@@ -20171,7 +20187,14 @@ mod resume_live_source_tests {
 
         tx2.send(InputEvent::Line("/fork".into())).unwrap();
         wait_fork_cond(
-            || bound2.lock().unwrap().len() >= 2,
+            || {
+                bound2.lock().unwrap().len() >= 2
+                    && systems2
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|msg| msg.starts_with("Forked from"))
+            },
             "legacy fork completes",
         )
         .await;
@@ -20191,7 +20214,7 @@ mod resume_live_source_tests {
                     meta.creation_source,
                     Some(protocol::SessionCreationSource::Interactive)
                 );
-                assert_eq!(meta.title, "legacy source prompt");
+                assert_eq!(meta.title, "legacy source prompt (fork)");
             }
             other => panic!("expected legacy fork Resumable, got {other:?}"),
         }

@@ -128,6 +128,7 @@ pub enum OverlayOpen {
     },
     Permissions {
         current: shell::PermissionMode,
+        configured: shell::PermissionMode,
     },
     Fork {
         title: Option<String>,

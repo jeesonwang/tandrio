@@ -1,7 +1,5 @@
 use crate::permission_ui::PermissionAsk;
-use crate::tui::{
-    cycle_permission_mode, permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind,
-};
+use crate::tui::{cycle_permission_mode, SystemKind, ToastKind};
 use crate::ui::{
     ComposerDraft, InputEvent, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
     QueueEditThen, SessionView,
@@ -710,20 +708,12 @@ impl SessionRuntime {
                     .await
             }
             InputEvent::CyclePermission => {
-                let (bypass, accept_edits, auto_approve) = cycle_permission_mode(
+                let next = cycle_permission_mode(
                     self.permission.bypass(),
                     self.permission.accept_edits(),
                     self.permission.auto_approve(),
                 );
-                self.permission
-                    .apply_flags(bypass, accept_edits, auto_approve);
-                let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
-                let _ = view.overlay(OverlayCommand::Close(OverlayKind::Permissions));
-                ephemeral_info(
-                    view,
-                    permission_cycle_notice(eff.0, eff.1, eff.2),
-                    permission_cycle_kind(eff.0, eff.1, eff.2),
-                );
+                self.change_permission_mode(view, next).await;
                 None
             }
             InputEvent::CycleSetting(id) => {

@@ -1054,10 +1054,28 @@ fn effort_card_enter_on_other_emits_level() {
 }
 
 #[test]
+fn permissions_picker_can_reset_a_restricted_mode_to_default() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+        current: shell::PermissionMode::Default,
+        configured: shell::PermissionMode::AcceptEdits,
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "› default"));
+    assert!(buffer_has(&v, "Limited by workspace trust"));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line("/permissions default".into()))
+    );
+}
+
+#[test]
 fn permissions_card_enter_on_current_closes_without_command() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
         current: shell::PermissionMode::Auto,
+        configured: shell::PermissionMode::Auto,
     }));
     let _ = v.draw();
     assert!(buffer_has(&v, "Permissions"), "{}", v.test_backend());
@@ -1076,6 +1094,7 @@ fn permissions_card_mouse_click_and_enter_behavior() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
         current: shell::PermissionMode::Default,
+        configured: shell::PermissionMode::Default,
     }));
     let _ = v.draw();
     let layout = v
@@ -2009,10 +2028,9 @@ fn resume_picker_ctrl_c_closes_without_resuming() {
         )])
         .to_vec(),
     }));
-    assert!(matches!(
-        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-        Some(InputEvent::CtrlC { .. })
-    ));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .is_none());
     assert!(v.overlays.resume.is_none());
 }
 
@@ -3437,10 +3455,9 @@ fn ctrl_c_closes_mcps_overlay() {
         v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: vec![] })),
         OverlayAck::Hosted
     );
-    assert!(matches!(
-        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-        Some(InputEvent::CtrlC { .. })
-    ));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .is_none());
     assert!(!v.overlay_open(OverlayKind::Mcps));
 }
 
@@ -4101,10 +4118,9 @@ fn ctrl_c_closes_skills_overlay() {
         v.overlay(OverlayCommand::Open(OverlayOpen::Skills { items: vec![] })),
         OverlayAck::Hosted
     );
-    assert!(matches!(
-        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-        Some(InputEvent::CtrlC { .. })
-    ));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .is_none());
     assert!(!v.overlay_open(OverlayKind::Skills));
 }
 

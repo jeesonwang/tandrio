@@ -2,6 +2,43 @@ use std::collections::{BTreeSet, HashSet};
 
 use super::*;
 
+/// Capture both clocks on receipt. Replaying a resident child must never time
+/// the replay loop or stamp a user prompt with the time its view was opened.
+#[derive(Clone, Copy)]
+struct ChildEventTime {
+    wall: chrono::DateTime<Local>,
+    tick: Instant,
+}
+
+impl ChildEventTime {
+    fn now() -> Self {
+        Self {
+            wall: Local::now(),
+            tick: Instant::now(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ChildMirror {
+    // Keep a contiguous event slice for persisted transcript reconciliation.
+    events: Vec<SessionEvent>,
+    times: Vec<ChildEventTime>,
+}
+
+impl ChildMirror {
+    fn push(&mut self, event: &SessionEvent, time: ChildEventTime) {
+        self.events.push(event.clone());
+        self.times.push(time);
+    }
+
+    fn replay(&self, transcript: &mut TranscriptModel) {
+        for (event, time) in self.events.iter().zip(&self.times) {
+            apply_child_event(transcript, event, *time);
+        }
+    }
+}
+
 /// One resident child's display events. Dropped when that child unloads
 /// unless its transcript is currently on screen.
 pub(crate) struct SubagentTranscriptView {
@@ -244,14 +281,15 @@ impl TuiView {
         if !self.accepts_subagent_mirror(key, &correlation.agent_path) {
             return;
         }
+        let time = ChildEventTime::now();
         self.subagent_mirrors
             .entry(key.to_string())
             .or_default()
-            .push(event.clone());
+            .push(event, time);
         let mut painted = false;
         for view in &mut self.subagent_view_stack {
             if view.matches_correlation(correlation) && view.live {
-                apply_child_event(&mut view.transcript, event);
+                apply_child_event(&mut view.transcript, event, time);
                 apply_foreground_bash_event(&mut view.active_spawned_foreground_bashes, event);
                 painted = true;
             }
@@ -980,18 +1018,13 @@ impl TuiView {
     }
 
     fn open_live_subagent_entry(&mut self, session_id: String, agent_path: String) {
-        let events = if !session_id.is_empty() {
-            self.subagent_mirrors
-                .get(&session_id)
-                .or_else(|| self.subagent_mirrors.get(&agent_path))
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            self.subagent_mirrors
-                .get(&agent_path)
-                .cloned()
-                .unwrap_or_default()
-        };
+        let empty = ChildMirror::default();
+        let mirror = self
+            .subagent_mirrors
+            .get(&session_id)
+            .filter(|_| !session_id.is_empty())
+            .or_else(|| self.subagent_mirrors.get(&agent_path))
+            .unwrap_or(&empty);
         let needs_disk = (!session_id.is_empty()
             && self.subagent_reloaded_needs_disk.contains(&session_id))
             || self.subagent_reloaded_needs_disk.contains(&agent_path);
@@ -1004,23 +1037,16 @@ impl TuiView {
                 .and_then(|reader| reader.read_transcript(&agent_path).ok())
             {
                 if !items.is_empty() {
-                    replay_post_persisted_mirror_events(
-                        &mut transcript,
-                        &items,
-                        &events,
-                        &self.subagents,
-                    );
+                    replay_timed_mirror_events(&mut transcript, &items, mirror, &self.subagents);
                     overlaid_from_disk = true;
                 }
             }
         }
         if !overlaid_from_disk {
-            for event in &events {
-                apply_child_event(&mut transcript, event);
-            }
+            mirror.replay(&mut transcript);
         }
         transcript.sync_subagent_rows(&self.subagents);
-        let active_bashes = collect_active_foreground_bashes(&events);
+        let active_bashes = collect_active_foreground_bashes(&mirror.events);
         self.install_subagent_view(
             session_id,
             agent_path,
@@ -1237,18 +1263,13 @@ impl TuiView {
             } else {
                 view.agent_path.as_str()
             };
-            let events = if !mirror_sid.is_empty() {
-                self.subagent_mirrors
-                    .get(mirror_sid)
-                    .or_else(|| self.subagent_mirrors.get(mirror_path))
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                self.subagent_mirrors
-                    .get(mirror_path)
-                    .cloned()
-                    .unwrap_or_default()
-            };
+            let empty = ChildMirror::default();
+            let mirror = self
+                .subagent_mirrors
+                .get(mirror_sid)
+                .filter(|_| !mirror_sid.is_empty())
+                .or_else(|| self.subagent_mirrors.get(mirror_path))
+                .unwrap_or(&empty);
             if view.session_id.is_empty() && !session_id.is_empty() {
                 migrated_from = Some(view.agent_path.clone());
                 view.session_id = session_id.to_string();
@@ -1264,10 +1285,10 @@ impl TuiView {
                 .and_then(|reader| reader.read_transcript(read_path).ok());
             match loaded {
                 Some(items) if !items.is_empty() => {
-                    replay_post_persisted_mirror_events(
+                    replay_timed_mirror_events(
                         &mut view.transcript,
                         &items,
-                        &events,
+                        mirror,
                         &self.subagents,
                     );
                 }
@@ -1280,15 +1301,14 @@ impl TuiView {
                         transcript.set_owner_agent_path(&view.agent_path);
                         view.transcript = transcript;
                     }
-                    for event in &events {
-                        apply_child_event(&mut view.transcript, event);
-                    }
+                    mirror.replay(&mut view.transcript);
                     view.transcript.sync_subagent_rows(&self.subagents);
                 }
             }
             view.live = true;
             view.missing = false;
-            view.active_spawned_foreground_bashes = collect_active_foreground_bashes(&events);
+            view.active_spawned_foreground_bashes =
+                collect_active_foreground_bashes(&mirror.events);
             upgraded_targets.push((view.session_id.clone(), view.agent_path.clone()));
             upgraded = true;
         }
@@ -2209,12 +2229,27 @@ fn tool_replay_id(event: &SessionEvent) -> Option<&str> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn replay_post_persisted_mirror_events(
     transcript: &mut TranscriptModel,
     items: &[ConversationItem],
     events: &[SessionEvent],
     rows: &[tools::AgentSnapshot],
 ) {
+    let mut mirror = ChildMirror::default();
+    for event in events {
+        mirror.push(event, ChildEventTime::now());
+    }
+    replay_timed_mirror_events(transcript, items, &mirror, rows);
+}
+
+fn replay_timed_mirror_events(
+    transcript: &mut TranscriptModel,
+    items: &[ConversationItem],
+    mirror: &ChildMirror,
+    rows: &[tools::AgentSnapshot],
+) {
+    let events = &mirror.events;
     let mut replay_start = 0usize;
     let mut turn_start = 0usize;
     let mut turn_ranges = Vec::new();
@@ -2480,7 +2515,7 @@ pub(super) fn replay_post_persisted_mirror_events(
             }
             _ => {}
         }
-        apply_child_event(transcript, event);
+        apply_child_event(transcript, event, mirror.times[replay_start + idx]);
         if matches!(event, SessionEvent::TurnEnded { .. }) {
             persisted_interjections.clear();
         }
@@ -2969,9 +3004,8 @@ fn collect_active_foreground_bashes(events: &[SessionEvent]) -> BTreeSet<String>
     active
 }
 
-fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent) {
-    let now = Local::now();
-    let tick = Instant::now();
+fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent, time: ChildEventTime) {
+    let ChildEventTime { wall: now, tick } = time;
     match event {
         SessionEvent::PromptStarted {
             prompt_id,
@@ -3107,6 +3141,43 @@ fn id_suffix(agent_id: &str) -> String {
 mod tests {
     use super::*;
     use protocol::{ApiBackend, AssistantPhase, ProviderScope, ReasoningItem, ToolCall};
+
+    #[test]
+    fn child_replay_preserves_the_received_clock_and_turn_duration() {
+        let mut mirror = ChildMirror::default();
+        let start = ChildEventTime {
+            wall: Local::now() - chrono::Duration::hours(1),
+            tick: Instant::now(),
+        };
+        mirror.push(
+            &SessionEvent::PromptStarted {
+                prompt_id: "p".into(),
+                text: "test".into(),
+                skill_name: None,
+            },
+            start,
+        );
+        let elapsed = Duration::from_secs(64);
+        mirror.push(
+            &SessionEvent::TurnEnded {
+                prompt_id: "p".into(),
+                outcome: shell::TurnOutcome::Empty,
+            },
+            ChildEventTime {
+                wall: start.wall + elapsed,
+                tick: start.tick + elapsed,
+            },
+        );
+        let mut transcript = TranscriptModel::default();
+        mirror.replay(&mut transcript);
+        let expected = start.wall.format("%-I:%M %p").to_string();
+        assert!(
+            matches!(transcript.entries().first(), Some(TranscriptEntry::User { time: Some(time), .. }) if time == &expected)
+        );
+        assert!(
+            matches!(transcript.entries().last(), Some(TranscriptEntry::Worked { duration, .. }) if *duration == elapsed)
+        );
+    }
 
     fn reasoning_item(text: &str) -> ConversationItem {
         ConversationItem::Reasoning(ReasoningItem {
@@ -3479,7 +3550,7 @@ fn tool_lifecycle_disk_overlay_merges_responses_stream_alias() {
     let mut transcript = TranscriptModel::default();
     let (alias, earlier) = events.split_last().unwrap();
     replay_post_persisted_mirror_events(&mut transcript, &base, earlier, &[]);
-    apply_child_event(&mut transcript, alias);
+    apply_child_event(&mut transcript, alias, ChildEventTime::now());
     assert_eq!(tool_count(&transcript), 1, "{:?}", transcript.entries());
 
     replay_post_persisted_mirror_events(&mut transcript, &base, &events, &[]);

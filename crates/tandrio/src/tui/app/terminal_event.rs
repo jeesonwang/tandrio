@@ -61,42 +61,30 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'c') => {
+                // Dismiss informational overlays before interrupting a running turn.
+                // Permission, delete and rewind have their own runtime cancellation paths.
                 if self.permission.is_none()
                     && self.overlays.delete.is_none()
                     && self.overlays.rewind.is_none()
-                    && (self.overlays.agents.is_some()
-                        || (self.overlays.subagents.is_some() && !self.modal_is_open()))
+                    && self.modal_card_open()
                 {
                     self.cancel_esc_arm();
-                    self.overlays.close(OverlayKind::Subagents);
-                    self.overlays.close(OverlayKind::Agents);
+                    self.overlays.dismiss_peers(OverlayKind::Queue);
+                    self.geometry.modal_row_hits.clear();
                     self.sync_queue_card_slot();
                     return None;
                 }
                 if !self.subagent_view_stack.is_empty() {
                     self.cancel_esc_arm();
-                    let other_modal = self.modal_is_open()
-                        || self.overlays.delete.is_some()
-                        || self.overlays.rewind.is_some()
-                        || self.overlays.copy.is_some()
-                        || self.overlays.status.is_some()
-                        || self.overlays.model.is_some()
-                        || self.overlays.effort.is_some()
-                        || self.overlays.permissions.is_some()
-                        || self.overlays.fork.is_some()
-                        || self.overlays.rename.is_some();
-                    if self.permission.is_none() && other_modal {
-                        self.close_modal();
-                        self.overlays.delete = None;
-                        self.overlays.rewind = None;
-                        self.overlays.copy = None;
-                        self.overlays.status = None;
-                        self.overlays.model = None;
-                        self.overlays.effort = None;
-                        self.overlays.permissions = None;
-                        self.overlays.fork = None;
-                        self.overlays.rename = None;
-                        return None;
+                    if self.permission.is_none() {
+                        if self.overlays.delete.is_some() {
+                            self.overlays.close(OverlayKind::Delete);
+                            return Some(InputEvent::DeleteCancel);
+                        }
+                        if self.overlays.rewind.is_some() {
+                            self.overlays.close(OverlayKind::Rewind);
+                            return Some(InputEvent::RewindCancel);
+                        }
                     }
                     return self.handle_subagent_ctrl_c();
                 }

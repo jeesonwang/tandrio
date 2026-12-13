@@ -404,7 +404,7 @@ pub struct TuiView {
     /// Parent row or `/subagents` asked to open this agent. The next frame consumes it.
     subagent_open_request: Option<String>,
     subagent_open_from_list: bool,
-    subagent_mirrors: HashMap<String, Vec<SessionEvent>>,
+    subagent_mirrors: HashMap<String, subagent_transcript::ChildMirror>,
     /// Agents this view has already observed as resident. A `resident: false`
     /// snapshot before that is the pre-commit row, not an unload.
     subagent_seen_resident: HashSet<String>,

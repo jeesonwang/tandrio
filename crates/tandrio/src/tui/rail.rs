@@ -323,6 +323,17 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
         && input.changes.turn_id.is_none()
         && input.changes.files.is_empty();
     let card_rows = todo_list_rows(input.todos);
+    // A collapsed agent history alone should not reserve an entire column.
+    // Keep explicit expansion and See all, and retain the group in a shared rail.
+    if card_rows == 0
+        && running.is_none()
+        && (changes.is_none() || status_only)
+        && subagents
+            .as_ref()
+            .is_some_and(|group| !group.expanded && group.rows.is_empty())
+    {
+        return closed_frame(false);
+    }
     let mut todo_card = card_rows > 0 && !input.todo_hidden;
     let mut blanks = true;
     let mut activity_minimum = ActivityMinimum::ThreeItems;

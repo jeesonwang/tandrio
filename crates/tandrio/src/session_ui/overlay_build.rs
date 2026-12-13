@@ -691,7 +691,7 @@ pub(crate) fn session_operation_error(view: &mut dyn SessionView, text: &str) {
 
 pub(super) struct ReloadedCatalog {
     origins: BTreeMap<String, ProviderOrigin>,
-    preserved_route_headers: Option<(Vec<(String, String)>, sampler::HeaderValues)>,
+    pub(super) preserved_endpoint: Option<sampler::EndpointUpdate>,
 }
 
 #[cfg(test)]
@@ -763,7 +763,7 @@ pub(super) fn reload_model_catalog_with_origins(
                 .max_completion_tokens_overridden
                 .then_some(e.max_completion_tokens);
             m.parallel_tool_calls = route.parallel_tool_calls;
-            preserved = Some((e.headers.clone(), e.header_values));
+            preserved = Some(e.clone());
         } else if let Ok(loaded) = load_process_catalog(None, &cli, &env) {
             fallback = loaded;
         }
@@ -793,7 +793,7 @@ pub(super) fn reload_model_catalog_with_origins(
         },
     };
     match loaded {
-        Ok((loaded, origins, preserved_route_headers)) => {
+        Ok((loaded, origins, preserved_endpoint)) => {
             for warning in &loaded.warnings {
                 if shown_warnings.insert(warning.clone()) {
                     model_notice(view, warning);
@@ -802,7 +802,7 @@ pub(super) fn reload_model_catalog_with_origins(
             *catalog = loaded;
             Some(ReloadedCatalog {
                 origins,
-                preserved_route_headers,
+                preserved_endpoint,
             })
         }
         Err(err) => {
@@ -942,11 +942,12 @@ pub(crate) async fn start_model_switch(
             );
             if let Some(reloaded) = reloaded {
                 let mut routes = route_snapshots_from_catalog(catalog);
-                if let Some((headers, header_values)) = reloaded.preserved_route_headers {
-                    if let Some(route) = routes.first_mut() {
-                        route.endpoint.headers = headers;
-                        route.endpoint.header_values = header_values;
-                    }
+                // With no config the picker is a projection of the active route.
+                // Rebuilding it from catalog fields loses session-only values such as command_cwd.
+                if let (Some(endpoint), Some(route)) =
+                    (reloaded.preserved_endpoint, routes.first_mut())
+                {
+                    route.endpoint = endpoint;
                 }
                 preserve_startup_windows(&mut routes, &memory.startup, &inputs);
                 let default_level = catalog.default_thinking_level;
@@ -1508,7 +1509,7 @@ pub(crate) async fn handle_rename_command(
     view: &mut dyn SessionView,
 ) {
     if reset {
-        if persist_session_meta(
+        persist_session_meta(
             handle,
             SessionMetaItem {
                 title: None,
@@ -1518,11 +1519,7 @@ pub(crate) async fn handle_rename_command(
             "title reset",
             view,
         )
-        .await
-        {
-            sync_changes_parent_name(handle, view).await;
-            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
-        }
+        .await;
         return;
     }
     let Some(title) = title.filter(|title| !title.is_empty()) else {
@@ -1544,7 +1541,7 @@ pub(crate) async fn handle_rename_command(
         .chars()
         .take(chat::SESSION_PREVIEW_TITLE_CHARS)
         .collect();
-    if persist_session_meta(
+    persist_session_meta(
         handle,
         SessionMetaItem {
             title: Some(title),
@@ -1554,11 +1551,7 @@ pub(crate) async fn handle_rename_command(
         "renamed",
         view,
     )
-    .await
-    {
-        sync_changes_parent_name(handle, view).await;
-        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
-    }
+    .await;
 }
 
 pub(crate) fn handle_queue_command(queue: &PromptQueueView, view: &mut dyn SessionView) {
@@ -1580,22 +1573,19 @@ pub(crate) fn handle_queue_command(queue: &PromptQueueView, view: &mut dyn Sessi
     }
 }
 
-pub(crate) async fn persist_session_meta(
+async fn persist_session_meta(
     handle: &SessionHandle,
     meta: SessionMetaItem,
     toast: &str,
     view: &mut dyn SessionView,
-) -> bool {
-    match handle.push_item(ConversationItem::SessionMeta(meta)).await {
-        Ok(()) => {
-            ephemeral_info(view, toast, ToastKind::Info);
-            true
-        }
-        Err(err) => {
-            session_operation_error(view, &format!("rename failed: {err}"));
-            false
-        }
+) {
+    if let Err(err) = handle.push_item(ConversationItem::SessionMeta(meta)).await {
+        session_operation_error(view, &format!("rename failed: {err}"));
+        return;
     }
+    sync_changes_parent_name(handle, view).await;
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Rename));
+    ephemeral_info(view, toast, ToastKind::Info);
 }
 
 pub(crate) fn show_help(view: &mut dyn SessionView, session_id: &str) {

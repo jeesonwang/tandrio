@@ -70,6 +70,7 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
             OverlayKind::Permissions,
             OverlayOpen::Permissions {
                 current: shell::PermissionMode::Auto,
+                configured: shell::PermissionMode::Auto,
             },
         ),
         (
@@ -166,6 +167,71 @@ fn viewport(
 }
 
 #[test]
+fn status_card_uses_hidden_rows_without_moving_history() {
+    for (scrolled, queued) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut v = TuiView::headless_for_test(118, 34);
+        if queued {
+            seed_two_queued(&mut v);
+        }
+        populate(&mut v, false, false, scrolled, false);
+        let before = viewport(&v);
+        let cue = v.geometry.cue_area;
+        let queue = v.geometry.queue_list_area;
+        assert_eq!(cue.height > 0, scrolled);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Status {
+            lines: (0..12)
+                .map(|i| (format!("key-{i}"), "value".into()))
+                .collect(),
+        }));
+        for event in [KeyCode::End, KeyCode::Right, KeyCode::Left] {
+            v.handle_crossterm(key_code(event));
+            v.draw().unwrap();
+            let card = v.geometry.card_layout.as_ref().unwrap();
+            assert_eq!(
+                card.outer.bottom(),
+                v.geometry.input_area.y,
+                "scrolled={scrolled}, queued={queued}, cue={cue:?}, queue={queue:?}\n{}",
+                v.test_backend()
+            );
+            assert_eq!(v.geometry.cue_area.height, 0);
+            assert_eq!(viewport(&v), before);
+        }
+        let y = find_row(&v, "key-10").unwrap();
+        let x = v.geometry.input_area.x + 2;
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_up(x, y));
+        assert_eq!(v.overlays.status.as_ref().unwrap().selected, 10);
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.draw().unwrap();
+        assert_eq!(v.geometry.cue_area, cue);
+        assert_eq!(v.geometry.queue_list_area, queue);
+        assert_eq!(viewport(&v), before);
+    }
+}
+
+#[test]
+fn status_card_keeps_visible_rows_flush_above_input() {
+    let mut v = TuiView::headless_for_test(60, 34);
+    v.begin_turn();
+    populate(&mut v, true, false, true, false);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Status {
+        lines: vec![("model".into(), "test-model".into())],
+    }));
+    v.toast("layout notice", Duration::from_secs(60), ToastKind::Info);
+    v.draw().unwrap();
+    let card = v.geometry.card_layout.as_ref().unwrap().outer;
+    let todo = v.geometry.todo_list_area;
+    assert!(todo.height > 0, "{}", v.test_backend());
+    assert_eq!(find_row(&v, "layout notice"), Some(card.bottom()));
+    assert_eq!(
+        find_row(&v, "Waiting for response"),
+        Some(card.bottom() + 1)
+    );
+    assert_eq!(todo.y, card.bottom() + 2);
+    assert_eq!(todo.bottom(), v.geometry.input_area.y);
+}
+
+#[test]
 fn lightweight_operation_cards_stay_above_the_composer() {
     for (width, height) in [(118, 34), (80, 24), (52, 18), (42, 12), (20, 6)] {
         for (panels, multiline, toast) in [
@@ -177,7 +243,8 @@ fn lightweight_operation_cards_stay_above_the_composer() {
             for (kind, open) in modal_cases().into_iter().filter(|(kind, _)| {
                 matches!(
                     kind,
-                    OverlayKind::Model
+                    OverlayKind::Status
+                        | OverlayKind::Model
                         | OverlayKind::Effort
                         | OverlayKind::Permissions
                         | OverlayKind::Copy
@@ -188,6 +255,7 @@ fn lightweight_operation_cards_stay_above_the_composer() {
                 let mut v = TuiView::headless_for_test(width, height);
                 populate(&mut v, panels, multiline, false, toast);
                 let before = viewport(&v);
+                let queue_rows = v.geometry.queue_list_area.height;
                 v.overlay(OverlayCommand::Open(open));
                 v.draw().unwrap();
                 let popup = v.geometry.card_layout.as_ref().unwrap().outer;
@@ -202,7 +270,7 @@ fn lightweight_operation_cards_stay_above_the_composer() {
                 if transcript.height > 0 {
                     assert_eq!(
                         popup.bottom(),
-                        transcript.bottom(),
+                        transcript.bottom() + queue_rows,
                         "{kind:?} floated away from the composer at {width}x{height}\n{}",
                         v.test_backend()
                     );
@@ -261,6 +329,21 @@ async fn lightweight_copy_card_scrolls_and_copies_full_text_after_resize() {
 }
 
 #[test]
+fn compact_rename_shows_its_purpose_without_a_partial_border() {
+    for (w, h) in [(20, 6), (24, 7)] {
+        let mut v = TuiView::headless_for_test(w, h);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+            initial: String::new(),
+        }));
+        v.draw().unwrap();
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        assert_eq!(layout.outer, layout.body);
+        assert!(buffer_row(&v, layout.body.y).contains("Rename"));
+        assert_eq!(layout.outer.bottom(), v.geometry.input_area.y);
+    }
+}
+
+#[test]
 fn lightweight_rename_card_keeps_cjk_text_and_cursor_visible_after_resize() {
     let mut v = TuiView::headless_for_test(118, 34);
     v.set_input("unfinished draft");
@@ -268,7 +351,7 @@ fn lightweight_rename_card_keeps_cjk_text_and_cursor_visible_after_resize() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
         initial: initial.clone(),
     }));
-    for (width, height) in [(118, 34), (52, 18), (42, 12), (80, 24)] {
+    for (width, height) in [(118, 34), (52, 18), (42, 12), (24, 7), (20, 6), (80, 24)] {
         v.test_backend_mut().resize(width, height);
         v.handle_crossterm(Event::Resize(width, height));
         v.draw().unwrap();
@@ -418,6 +501,30 @@ fn model_and_effort_cards_keep_visible_selection_and_mouse_hits_after_resize() {
                 "{kind:?} mouse hit must follow the visible row at {width}x{height}"
             );
         }
+    }
+}
+
+#[test]
+fn ctrl_c_dismisses_information_overlays_before_cancelling_a_turn() {
+    for (kind, open) in modal_cases() {
+        if matches!(kind, OverlayKind::Delete | OverlayKind::Rewind) {
+            // These dialogs have pending operations that the session runtime must cancel.
+            continue;
+        }
+        let mut v = TuiView::headless_for_test(100, 24);
+        seed_two_queued(&mut v);
+        v.set_input("a draft");
+        v.overlay(OverlayCommand::Open(open));
+        assert!(v.overlay_open(kind));
+        let interrupt = || key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(v.handle_crossterm(interrupt()).is_none(), "{kind:?}");
+        assert!(!v.overlay_open(kind), "{kind:?}");
+        assert_eq!(v.input_text(), "a draft");
+        assert_eq!(v.queued.len(), 2);
+        assert!(matches!(
+            v.handle_crossterm(interrupt()),
+            Some(InputEvent::CtrlC { .. })
+        ));
     }
 }
 

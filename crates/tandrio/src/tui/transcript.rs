@@ -193,6 +193,13 @@ impl TranscriptEntry {
 }
 
 #[derive(Debug)]
+enum PendingPermission {
+    Tool(EntryId),
+    // The subagent lifecycle owns its row, including denial and cancellation.
+    Subagent,
+}
+
+#[derive(Debug)]
 pub struct TranscriptModel {
     entries: Vec<TranscriptEntry>,
     cwd: PathBuf,
@@ -203,7 +210,8 @@ pub struct TranscriptModel {
     live_tool_start: EntryId,
     replay_tools_in_active_turn: HashMap<String, EntryId>,
     thought_started: Option<Instant>,
-    pending_permission: Option<EntryId>,
+    pending_permission: Option<PendingPermission>,
+    pub(super) unseen_agent_replies: Vec<EntryId>,
     running_prompt_id: Option<String>,
     run_edit_cards: RunEditCards,
     show_timestamps: bool,
@@ -224,6 +232,7 @@ impl Default for TranscriptModel {
             replay_tools_in_active_turn: HashMap::new(),
             thought_started: None,
             pending_permission: None,
+            unseen_agent_replies: Vec::new(),
             running_prompt_id: None,
             run_edit_cards: RunEditCards::Expanded,
             show_timestamps: true,
@@ -497,6 +506,7 @@ impl TranscriptModel {
                     })
                     .flatten();
                 if let Some(index) = position {
+                    self.unseen_agent_replies.push(entry.id());
                     self.entries.insert(index, entry);
                     self.bump_revision();
                 } else {
@@ -669,6 +679,10 @@ impl TranscriptModel {
         call_id: Option<&str>,
         display: Option<ToolDisplayData>,
     ) {
+        if subagent_tool(name).is_some() {
+            self.pending_permission = Some(PendingPermission::Subagent);
+            return;
+        }
         if call_id.is_none() && name == "load_skill" {
             if let Some(prompt_id) = self.running_prompt_id.clone() {
                 let skill_id = user_skill_call_id(&prompt_id);
@@ -680,7 +694,8 @@ impl TranscriptModel {
                             ..
                         })
                     ) {
-                        self.pending_permission = Some(self.entries[index].id());
+                        self.pending_permission =
+                            Some(PendingPermission::Tool(self.entries[index].id()));
                         self.bump_revision();
                     }
                 }
@@ -690,7 +705,7 @@ impl TranscriptModel {
         if let Some(call_id) = call_id {
             if let Some(index) = self.live_tool_index(call_id) {
                 let id = self.entries[index].id();
-                self.pending_permission = Some(id);
+                self.pending_permission = Some(PendingPermission::Tool(id));
                 if let Some(TranscriptEntry::Tool {
                     call_id: stored_call_id,
                     name: stored_name,
@@ -714,7 +729,7 @@ impl TranscriptModel {
             }
         }
         let id = self.alloc_id();
-        self.pending_permission = Some(id);
+        self.pending_permission = Some(PendingPermission::Tool(id));
         self.push_entry(TranscriptEntry::Tool {
             id,
             call_id: call_id.map(str::to_string),
@@ -736,7 +751,8 @@ impl TranscriptModel {
         }
         let mut failed = false;
         let entry = match pending {
-            Some(id) => self.entry_mut(id),
+            Some(PendingPermission::Tool(id)) => self.entry_mut(id),
+            Some(PendingPermission::Subagent) => return,
             None => self.last_running_mut(),
         };
         if let Some(TranscriptEntry::Tool {
@@ -1062,6 +1078,7 @@ impl TranscriptModel {
         mirrored_reasoning: &HashMap<usize, &str>,
     ) {
         self.pending_permission = None;
+        self.unseen_agent_replies.clear();
         self.turn_started = None;
         self.thought_started = None;
         self.running_prompt_id = None;

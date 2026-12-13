@@ -1,6 +1,6 @@
 use super::*;
 use crate::tui::overlays::{
-    CopyState, EffortState, ModelState, PermissionsState, RenameState, StatusState,
+    CopyState, EffortState, ForkState, ModelState, PermissionsState, RenameState, StatusState,
 };
 
 fn action_text(v: &TuiView, width: usize) -> String {
@@ -324,7 +324,7 @@ fn empty_picker_and_copy_lists_do_not_advertise_actions() {
 }
 
 #[test]
-fn model_and_effort_hints_only_advertise_select_and_close() {
+fn mode_pickers_advertise_navigation_select_and_close() {
     let mut v = TuiView::headless_for_test(80, 24);
     let sample = sample_model_overlay();
     v.overlays.model = Some(ModelState {
@@ -332,7 +332,7 @@ fn model_and_effort_hints_only_advertise_select_and_close() {
         entries: sample.entries,
         selected: 0,
     });
-    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
+    assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.overlays.model.is_none());
 
@@ -341,30 +341,36 @@ fn model_and_effort_hints_only_advertise_select_and_close() {
         levels: vec!["medium".into(), "high".into()],
         selected: 1,
     });
-    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
+    assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
     v.overlays.effort.as_mut().unwrap().selected = 0;
-    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
+    assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.overlays.effort.is_none());
 
-    v.overlays.permissions = Some(PermissionsState::new(shell::PermissionMode::Auto));
-    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
+    v.overlays.permissions = Some(PermissionsState::new(
+        shell::PermissionMode::Auto,
+        shell::PermissionMode::Auto,
+    ));
+    assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
     v.overlays.permissions.as_mut().unwrap().selected = 0;
-    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
+    assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
     v.overlays.permissions.as_mut().unwrap().selected = 2;
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.overlays.permissions.is_none());
+
+    v.overlays.fork = Some(ForkState::new(None, false));
+    assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
+    v.overlays.fork = None;
 }
 
 #[test]
-fn rename_hides_save_hint_but_still_submits_the_name() {
+fn rename_advertises_save_and_cancel() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlays.rename = Some(RenameState {
         buffer: "renamed session".into(),
         cursor: 15,
     });
-    assert_no_actions(&v, &["Enter", "save"]);
-    assert_eq!(action_text(&v, 80), "Esc cancel");
+    assert_eq!(action_text(&v, 80), "Enter save · Esc cancel");
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
         Some(InputEvent::Line(line)) if line == "/rename renamed session"
@@ -526,4 +532,20 @@ fn ctrl_b_hint_shows_only_when_can_ctrl_b_background() {
         call_id: "c1".into(),
     });
     assert_no_actions(&v, &["Ctrl+B Background"]);
+}
+
+#[test]
+fn queue_edit_empty_input_hides_subagents_history_hint() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    let done = super::subagents::snapshot("/root/done", tools::AgentStatus::Completed);
+    v.set_subagents(&[done]);
+    seed_two_queued(&mut v);
+    assert!(v.begin_queue_edit("a".into()));
+    v.clear_input();
+    v.draw().unwrap();
+    assert!(
+        !buffer_has(&v, "/subagents history"),
+        "{}",
+        buffer_text(&v)
+    );
 }

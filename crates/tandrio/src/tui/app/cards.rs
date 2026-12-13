@@ -13,6 +13,7 @@ pub(super) struct CardPresentation {
     pub(super) permission_footer_rows: Vec<PermissionOptionRenderRow>,
     pub(super) selected: Option<usize>,
     pub(super) is_permission: bool,
+    pub(super) rename_cursor_col: Option<u16>,
     pub(super) scrollbar: Option<(usize, usize)>,
 }
 
@@ -33,6 +34,7 @@ impl TuiView {
         let mut card_permission_footer_rows = Vec::new();
         let mut card_selected = None;
         let mut card_is_permission = false;
+        let mut rename_cursor_col = None;
         let mut card_scrollbar = None;
         if let Some(state) = self.permission.as_ref().filter(|_| screen.card.height > 0) {
             let perm_inner = permission_content_width(screen.card.width as usize);
@@ -353,7 +355,13 @@ impl TuiView {
         {
             let layout = layout_card(screen.card, 0, 1, 0, 0);
             card_title = "Rename".to_string();
-            card_body_lines = rename_overlay::render(overlay, layout.body.width as usize);
+            let (row, col) = rename_overlay::edit_row(
+                overlay,
+                layout.body.width as usize,
+                screen.card.height < 3,
+            );
+            card_body_lines = vec![row];
+            rename_cursor_col = Some(col);
             card_layout = Some(layout);
             card_selected = Some(0);
         } else if slash_open && screen.card.height > 0 {
@@ -443,6 +451,7 @@ impl TuiView {
             permission_footer_rows: card_permission_footer_rows,
             selected: card_selected,
             is_permission: card_is_permission,
+            rename_cursor_col,
             scrollbar: card_scrollbar,
         }
     }

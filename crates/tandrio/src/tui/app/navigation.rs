@@ -129,6 +129,18 @@ impl TuiView {
     pub(super) fn enter_scrollback(&mut self) {
         self.sync_scrollback();
         self.focus = Focus::Scrollback;
+        self.transcript.unseen_agent_replies.retain(|id| {
+            self.scrollback
+                .target_span(InteractionTarget::Member(*id))
+                .is_some()
+        });
+        if let Some(&id) = self.transcript.unseen_agent_replies.first() {
+            if self.page == 0 {
+                self.transcript.unseen_agent_replies.remove(0);
+            }
+            self.select_target(InteractionTarget::Member(id));
+            return;
+        }
         let page = self.page.max(1) as usize;
         let start = if self.follow {
             self.scrollback.follow_offset(page)

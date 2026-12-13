@@ -1295,14 +1295,8 @@ fn painted_agent_message(
     let mut lines = painted_single_header(spans, ToolStatus::Ok, width);
     if !collapsed {
         let frame = tool_frame(ToolStatus::Ok, BODY_RAIL_INDENT);
-        let mut rows = wrap_plain(
-            body,
-            width.saturating_sub(frame.cols()).max(1),
-            SpanStyle::default(),
-            LineStyle::Plain,
-            Some(0),
-            false,
-        );
+        let mut rows =
+            painted_assistant(body, None, width.saturating_sub(frame.cols()).max(1), false);
         apply_frame_to_lines(&mut rows, frame);
         lines.extend(rows);
     }

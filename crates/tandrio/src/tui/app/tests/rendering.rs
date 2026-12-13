@@ -68,6 +68,7 @@ fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
         },
         OverlayOpen::Permissions {
             current: shell::PermissionMode::Auto,
+            configured: shell::PermissionMode::Auto,
         },
         OverlayOpen::Copy {
             items: vec!["first-assistant-text".into(), "last-assistant-text".into()],

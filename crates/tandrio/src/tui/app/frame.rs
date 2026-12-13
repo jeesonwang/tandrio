@@ -171,6 +171,20 @@ impl TuiView {
         if screen.rail.width > 0 {
             screen.transcript.width = screen.transcript.width.saturating_sub(1);
         }
+        // Measure the backdrop with its cue and queue intact so opening a
+        // picker never scrolls history. Only the visible rows below the
+        // picker should separate it from the composer.
+        if self.permission.is_none() && screen.card.height > 0 && screen.transcript.height > 0 {
+            if self.overlays.queue_yielded {
+                for band in [&mut screen.toast, &mut screen.status, &mut screen.todo_list] {
+                    band.y += screen.queue_list.height;
+                }
+                screen.queue_list = Rect::default();
+            }
+            // The toast band starts just after the hidden follow cue, even
+            // when no toast is present.
+            screen.card.y = screen.toast.y.saturating_sub(screen.card.height);
+        }
         // The modal reserves its toast independently of the background stack.
         // A compact background may have dropped that row from its own budget.
         let toast_area = if modal_toast {
@@ -251,6 +265,24 @@ impl TuiView {
         } else {
             self.transcript_slots(offset, page as usize)
         };
+        // Result cards can be inserted well above the tail. Only acknowledge
+        // a reply once its header is visible in the unobstructed parent view.
+        if !child_open
+            && !self.card_slot_occupied()
+            && !self.transcript.unseen_agent_replies.is_empty()
+        {
+            for hit in slots
+                .iter()
+                .filter_map(|slot| slot.line().and_then(|line| self.scrollback.line_hit(line)))
+                .filter(|hit| hit.interactive_header)
+            {
+                if let InteractionTarget::Member(id) = hit.target {
+                    self.transcript
+                        .unseen_agent_replies
+                        .retain(|unseen| *unseen != id);
+                }
+            }
+        }
         let mut transcript_lines = if child_open && page > 0 {
             self.child_transcript_lines(page as usize, screen.transcript.width as usize)
         } else if page > 0 {
@@ -282,6 +314,7 @@ impl TuiView {
             permission_footer_rows: card_permission_footer_rows,
             selected: card_selected,
             is_permission: card_is_permission,
+            rename_cursor_col,
             scrollbar: card_scrollbar,
         } = self.prepare_card(
             &screen,
@@ -320,13 +353,6 @@ impl TuiView {
         let permission_resize_needed =
             self.permission.is_some() && !permission_overlay::context_visible(self);
         let draw_card = card_layout.clone();
-        let rename_cursor_col = self.overlays.rename.as_ref().map(|overlay| {
-            let width = draw_card
-                .as_ref()
-                .map(|c| c.body.width as usize)
-                .unwrap_or(0);
-            rename_overlay::cursor_col(overlay, width)
-        });
         let guidance_cursor_col = self.permission.as_ref().and_then(|state| {
             let width = draw_card
                 .as_ref()

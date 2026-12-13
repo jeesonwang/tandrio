@@ -195,6 +195,39 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
     }
 }
 
+impl SessionRuntime {
+    pub(super) async fn change_permission_mode(
+        &mut self,
+        view: &mut dyn SessionView,
+        requested: (bool, bool, bool),
+    ) {
+        self.permission
+            .apply_flags(requested.0, requested.1, requested.2);
+        let (effective, trust) = self.refresh_and_sync_effective_permission(view).await;
+        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Permissions));
+        refresh_settings_if_open(self, view);
+        if requested != effective {
+            let mode = crate::tui::permission_label(requested.0, requested.1, requested.2);
+            let active = crate::tui::permission_label(effective.0, effective.1, effective.2);
+            let reason = match trust {
+                shell::WorkspaceTrust::Unknown => "workspace trust unknown",
+                _ => "untrusted workspace",
+            };
+            ephemeral_info(
+                view,
+                &format!("{mode} selected · {active} active ({reason})"),
+                ToastKind::Permission,
+            );
+        } else {
+            ephemeral_info(
+                view,
+                permission_cycle_notice(effective.0, effective.1, effective.2),
+                permission_cycle_kind(effective.0, effective.1, effective.2),
+            );
+        }
+    }
+}
+
 pub(crate) async fn apply_setting_cycle_async(
     rt: &mut SessionRuntime,
     id: SettingId,
@@ -202,18 +235,15 @@ pub(crate) async fn apply_setting_cycle_async(
 ) {
     if matches!(id, SettingId::Permission) {
         let next = cycle(&settings_snapshot(rt), id);
-        rt.permission.apply_flags(
-            next.permission_bypass,
-            next.permission_accept_edits,
-            next.permission_auto,
-        );
-        let (eff, _) = rt.refresh_and_sync_effective_permission(view).await;
-        ephemeral_info(
+        rt.change_permission_mode(
             view,
-            permission_cycle_notice(eff.0, eff.1, eff.2),
-            permission_cycle_kind(eff.0, eff.1, eff.2),
-        );
-        refresh_settings_if_open(rt, view);
+            (
+                next.permission_bypass,
+                next.permission_accept_edits,
+                next.permission_auto,
+            ),
+        )
+        .await;
         return;
     }
     apply_setting_cycle(rt, id, view);
@@ -613,28 +643,37 @@ impl SessionRuntime {
                 None => {
                     let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
                     let current = shell::PermissionMode::from_flags(eff.0, eff.1, eff.2);
+                    let configured = shell::PermissionMode::from_flags(
+                        self.permission.bypass(),
+                        self.permission.accept_edits(),
+                        self.permission.auto_approve(),
+                    );
                     if matches!(
-                        view.overlay(OverlayCommand::Open(OverlayOpen::Permissions { current })),
+                        view.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+                            current,
+                            configured
+                        })),
                         OverlayAck::Unhosted
                     ) {
                         for (choice_mode, token, detail) in crate::tui::PERMISSION_CHOICES {
-                            let prefix = if choice_mode == current { "› " } else { "  " };
+                            let prefix = if choice_mode == current {
+                                "› "
+                            } else if choice_mode == configured {
+                                "· "
+                            } else {
+                                "  "
+                            };
+                            let detail = if configured != current && choice_mode == configured {
+                                "Limited by workspace trust"
+                            } else {
+                                detail
+                            };
                             view.system(&format!("{prefix}{token} — {detail}"), SystemKind::Info);
                         }
                     }
                 }
                 Some(target) => {
-                    let (bypass, accept_edits, auto_approve) = target.flags();
-                    self.permission
-                        .apply_flags(bypass, accept_edits, auto_approve);
-                    let (eff, _) = self.refresh_and_sync_effective_permission(view).await;
-                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Permissions));
-                    refresh_settings_if_open(self, view);
-                    ephemeral_info(
-                        view,
-                        permission_cycle_notice(eff.0, eff.1, eff.2),
-                        permission_cycle_kind(eff.0, eff.1, eff.2),
-                    );
+                    self.change_permission_mode(view, target.flags()).await;
                 }
             },
             ParsedInput::Slash(SlashCommand::Resume) => {
