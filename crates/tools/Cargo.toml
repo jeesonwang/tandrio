@@ -11,7 +11,7 @@ test-support = []
 async-trait = { workspace = true }
 globset = { workspace = true }
 ignore = { workspace = true }
-libc = "0.2"
+libc = { workspace = true }
 skills = { path = "../skills" }
 protocol = { path = "../protocol" }
 regex = { workspace = true }

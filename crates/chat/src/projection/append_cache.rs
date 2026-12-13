@@ -1,6 +1,6 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use ring::digest::{self, Context, Digest, SHA256};
+use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 thread_local! {
@@ -54,21 +54,20 @@ impl AppendValidation {
 }
 
 fn id_bits(id: &str) -> [usize; 4] {
-    let hash = digest::digest(&SHA256, id.as_bytes());
-    let hash = hash.as_ref();
+    let hash = Sha256::digest(id.as_bytes());
     std::array::from_fn(|i| u16::from_le_bytes([hash[i * 2], hash[i * 2 + 1]]) as usize)
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct ValidatedBytes {
-    digest: Digest,
+    digest: [u8; 32],
     pub(super) len: u64,
     pub(super) schema_version: u32,
 }
 
 impl ValidatedBytes {
     pub(super) fn matches(self, actual: Self) -> bool {
-        self.len == actual.len && self.digest.as_ref() == actual.digest.as_ref()
+        self.len == actual.len && self.digest == actual.digest
     }
 
     pub(super) fn matches_file(self, file: &mut std::fs::File) -> io::Result<bool> {
@@ -91,7 +90,7 @@ impl ValidatedBytes {
 
 pub(super) struct ValidationWriter<W> {
     output: W,
-    hash: Option<Context>,
+    hash: Option<Sha256>,
     len: u64,
 }
 
@@ -99,7 +98,7 @@ impl<W> ValidationWriter<W> {
     pub(super) fn new(output: W, track: bool) -> Self {
         Self {
             output,
-            hash: track.then(|| Context::new(&SHA256)),
+            hash: track.then(Sha256::new),
             len: 0,
         }
     }
@@ -121,7 +120,7 @@ impl<W> ValidationWriter<W> {
 
     pub(super) fn validated(&self, schema_version: u32) -> Option<ValidatedBytes> {
         self.hash.as_ref().map(|hash| ValidatedBytes {
-            digest: hash.clone().finish(),
+            digest: hash.clone().finalize().into(),
             len: self.len,
             schema_version,
         })

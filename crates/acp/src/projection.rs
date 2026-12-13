@@ -1353,7 +1353,7 @@ fn file_header_matches(line: &str, prefix: &str, path: &str) -> bool {
 }
 
 fn git_blob_matches(id: &str, content: &str, allow_prefix: bool) -> bool {
-    use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+    use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 
     let matches = |algorithm| {
         let mut hash = Context::new(algorithm);

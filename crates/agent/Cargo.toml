@@ -9,7 +9,7 @@ chrono = { workspace = true }
 jsonschema = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-serde_yaml_ng = "0.10"
+serde_yaml_ng = { workspace = true }
 skills = { path = "../skills" }
 tools = { path = "../tools" }
 protocol = { path = "../protocol" }

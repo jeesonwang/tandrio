@@ -39,7 +39,7 @@ skills = { path = "../skills" }
 tools = { path = "../tools" }
 protocol = { path = "../protocol" }
 ratatui = { workspace = true }
-rmcp = { version = "=3.2.0", default-features = false, features = [
+rmcp = { workspace = true, features = [
     "server",
     "transport-io",
 ] }
@@ -53,12 +53,12 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
-url = "2"
+url = { workspace = true }
 uuid = { workspace = true }
 vte = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 arboard = "=3.5.0"

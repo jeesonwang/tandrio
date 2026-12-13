@@ -20,6 +20,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 async-trait = "0.1"
+aws-lc-rs = { version = "1.16", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -30,12 +31,15 @@ globset = "0.4"
 ignore = "0.4"
 jsonschema = { version = "0.65", default-features = false, features = ["arbitrary-precision", "json-text"] }
 image = { version = "=0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+libc = "0.2"
 regex = "1"
+rmcp = { version = "=3.2.0", default-features = false }
 schemars = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 ratatui = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml_ng = "0.10"
 sha2 = "0.10"
 similar = "2"
 syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
@@ -50,6 +54,7 @@ tree-sitter = "0.25"
 tree-sitter-bash = "0.25"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2"
+url = "2"
 uuid = { version = "1", features = ["v7", "std"] }
 vte = "0.15.0"
 wiremock = "0.6"
