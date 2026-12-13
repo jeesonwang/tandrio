@@ -14,9 +14,16 @@ pub enum SamplingEvent {
         request_id: String,
         text: String,
     },
+    ReasoningStarted {
+        request_id: String,
+    },
     ReasoningDelta {
         request_id: String,
         text: String,
+    },
+    ReasoningFinished {
+        request_id: String,
+        duration_ms: Option<u64>,
     },
     ToolCallDelta {
         request_id: String,

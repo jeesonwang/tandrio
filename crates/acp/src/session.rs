@@ -5350,6 +5350,8 @@ async fn admit_root_envelope(
                     || matches!(
                         packet.event,
                         SessionEvent::StreamStarted
+                            | SessionEvent::ReasoningStarted
+                            | SessionEvent::ReasoningFinished { .. }
                             | SessionEvent::ToolCallWriting { .. }
                             | SessionEvent::Retrying { .. }
                             | SessionEvent::RetryAttemptStarted { .. }
@@ -5461,6 +5463,8 @@ async fn admit_root_envelope(
             SessionEvent::Stopped { .. }
                 | SessionEvent::HistoryPosition { .. }
                 | SessionEvent::StreamStarted
+                | SessionEvent::ReasoningStarted
+                | SessionEvent::ReasoningFinished { .. }
                 | SessionEvent::RetryAttemptStarted { .. }
                 | SessionEvent::ToolCallWriting { .. }
                 | SessionEvent::PromptQueued { .. }

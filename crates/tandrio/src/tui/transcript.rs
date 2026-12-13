@@ -209,6 +209,7 @@ pub struct TranscriptModel {
     turn_started: Option<Instant>,
     live_tool_start: EntryId,
     replay_tools_in_active_turn: HashMap<String, EntryId>,
+    pending_thought_started: Option<Instant>,
     thought_started: Option<Instant>,
     pending_permission: Option<PendingPermission>,
     pub(super) unseen_agent_replies: Vec<EntryId>,
@@ -230,6 +231,7 @@ impl Default for TranscriptModel {
             turn_started: None,
             live_tool_start: EntryId(0),
             replay_tools_in_active_turn: HashMap::new(),
+            pending_thought_started: None,
             thought_started: None,
             pending_permission: None,
             unseen_agent_replies: Vec::new(),
@@ -403,10 +405,22 @@ impl TranscriptModel {
                 self.finish_thought(tick);
                 self.append_assistant(text, now);
             }
+            SessionEvent::ReasoningStarted => {
+                if !self
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e, TranscriptEntry::Thought { live: true, .. }))
+                {
+                    self.pending_thought_started = Some(tick);
+                }
+            }
             SessionEvent::ReasoningDelta { text } => {
                 self.finish_assistant();
                 self.ensure_live_thought(tick);
                 self.append_thought_text(text);
+            }
+            SessionEvent::ReasoningFinished { duration_ms } => {
+                self.finish_thought_with_duration(tick, duration_ms.map(Duration::from_millis));
             }
             SessionEvent::ToolCallPrepared {
                 call_id,
@@ -588,8 +602,10 @@ impl TranscriptModel {
                 self.settle_unfinished_tools();
                 self.live_tool_start = EntryId(self.next_entry_id);
             }
-            SessionEvent::ToolCallWriting { .. }
-            | SessionEvent::RetryAttemptStarted { .. }
+            SessionEvent::ToolCallWriting { .. } => {
+                self.finish_thought(tick);
+            }
+            SessionEvent::RetryAttemptStarted { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptStarted { .. }
             | SessionEvent::PromptSteered { .. }
@@ -1080,6 +1096,7 @@ impl TranscriptModel {
         self.pending_permission = None;
         self.unseen_agent_replies.clear();
         self.turn_started = None;
+        self.pending_thought_started = None;
         self.thought_started = None;
         self.running_prompt_id = None;
         self.replay_tools_in_active_turn.clear();
@@ -1772,7 +1789,7 @@ impl TranscriptModel {
         {
             return;
         }
-        self.thought_started = Some(tick);
+        self.thought_started = Some(self.pending_thought_started.take().unwrap_or(tick));
         let id = self.alloc_id();
         self.push_entry(TranscriptEntry::Thought {
             id,
@@ -1806,17 +1823,22 @@ impl TranscriptModel {
     }
 
     fn finish_thought(&mut self, tick: Instant) {
+        self.finish_thought_with_duration(tick, None);
+    }
+
+    fn finish_thought_with_duration(&mut self, tick: Instant, override_duration: Option<Duration>) {
+        self.pending_thought_started = None;
         let started = self.thought_started.take();
         let mut finished = false;
         for entry in self.entries.iter_mut().rev() {
             if let TranscriptEntry::Thought { live, duration, .. } = entry {
                 if *live {
                     *live = false;
-                    *duration = Some(
+                    *duration = Some(override_duration.unwrap_or_else(|| {
                         started
                             .map(|at| tick.saturating_duration_since(at))
-                            .unwrap_or(Duration::ZERO),
-                    );
+                            .unwrap_or(Duration::ZERO)
+                    }));
                     finished = true;
                     break;
                 }
@@ -7840,5 +7862,146 @@ mod tests {
                 ..
             } if name == "tool_search" && summary == "select:edit_file (Reviewed 1 tool(s))"
         )));
+    }
+
+    #[test]
+    fn reasoning_started_preserves_silent_duration_and_wait_agent_renders_full_seconds() {
+        let mut t = TranscriptModel::default();
+        let start = Instant::now();
+        t.apply_event(&SessionEvent::ReasoningStarted, now(), start);
+        assert!(t.entries().is_empty());
+
+        t.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "wait".into(),
+            },
+            now(),
+            start + Duration::from_millis(8000),
+        );
+        t.apply_event(
+            &SessionEvent::ReasoningFinished {
+                duration_ms: Some(8200),
+            },
+            now(),
+            start + Duration::from_millis(8200),
+        );
+        t.apply_event(
+            &SessionEvent::ToolCallPrepared {
+                call_id: "c1".into(),
+                name: "wait_agent".into(),
+                summary: r#"{"wait":true}"#.into(),
+                display: None,
+            },
+            now(),
+            start + Duration::from_millis(8250),
+        );
+        assert!(matches!(
+            &t.entries()[0],
+            TranscriptEntry::Thought {
+                live: false,
+                duration: Some(d),
+                ..
+            } if *d == Duration::from_millis(8200)
+        ));
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought for 8s"]);
+    }
+
+    #[test]
+    fn reasoning_finished_override_duration_handles_redacted_thinking_burst() {
+        let mut t = TranscriptModel::default();
+        let start = Instant::now();
+        t.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "[Reasoning redacted]".into(),
+            },
+            now(),
+            start + Duration::from_millis(6000),
+        );
+        t.apply_event(
+            &SessionEvent::ReasoningFinished {
+                duration_ms: Some(6000),
+            },
+            now(),
+            start + Duration::from_millis(6001),
+        );
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought for 6s"]);
+    }
+
+    #[test]
+    fn unstreamed_reasoning_started_and_finished_creates_no_entry_and_does_not_leak_start() {
+        let mut t = TranscriptModel::default();
+        let start = Instant::now();
+        t.apply_event(&SessionEvent::ReasoningStarted, now(), start);
+        t.apply_event(
+            &SessionEvent::ReasoningFinished { duration_ms: None },
+            now(),
+            start + Duration::from_millis(5000),
+        );
+        assert!(t.entries().is_empty());
+
+        t.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "real".into(),
+            },
+            now(),
+            start + Duration::from_millis(10_000),
+        );
+        t.apply_event(
+            &SessionEvent::TextDelta { text: "hi".into() },
+            now(),
+            start + Duration::from_millis(12_000),
+        );
+        let thoughts: Vec<_> = t
+            .entries()
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::Thought { .. }))
+            .collect();
+        assert_eq!(thoughts.len(), 1);
+        assert!(matches!(
+            thoughts[0],
+            TranscriptEntry::Thought {
+                duration: Some(d),
+                ..
+            } if *d == Duration::from_millis(2000)
+        ));
+    }
+
+    #[test]
+    fn tool_call_writing_seals_live_thought() {
+        let mut t = TranscriptModel::default();
+        let start = Instant::now();
+        t.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "plan".into(),
+            },
+            now(),
+            start,
+        );
+        t.apply_event(
+            &SessionEvent::ToolCallWriting {
+                tool_index: 0,
+                name: Some("write_file".into()),
+            },
+            now(),
+            start + Duration::from_millis(3000),
+        );
+        t.apply_event(
+            &SessionEvent::ToolCallPrepared {
+                call_id: "c1".into(),
+                name: "write_file".into(),
+                summary: "a.rs".into(),
+                display: None,
+            },
+            now(),
+            start + Duration::from_millis(12_000),
+        );
+        assert!(matches!(
+            &t.entries()[0],
+            TranscriptEntry::Thought {
+                live: false,
+                duration: Some(d),
+                ..
+            } if *d == Duration::from_millis(3000)
+        ));
     }
 }

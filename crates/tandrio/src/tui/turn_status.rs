@@ -131,7 +131,7 @@ impl TurnStatus {
                 self.writing_tool_names.clear();
                 self.set_activity(ActivityKind::WaitingForResponse, now);
             }
-            SessionEvent::ReasoningDelta { .. } => {
+            SessionEvent::ReasoningStarted | SessionEvent::ReasoningDelta { .. } => {
                 self.set_activity(ActivityKind::Thinking, now);
             }
             SessionEvent::TextDelta { .. } => {
@@ -232,7 +232,8 @@ impl TurnStatus {
             | SessionEvent::TurnEnded { .. }
             | SessionEvent::OperationStarted { .. }
             | SessionEvent::OperationFinished { .. } => unreachable!(),
-            SessionEvent::ToolOutputDelta { .. }
+            SessionEvent::ReasoningFinished { .. }
+            | SessionEvent::ToolOutputDelta { .. }
             | SessionEvent::ToolOutputBytes { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptStarted { .. }
@@ -1670,5 +1671,26 @@ mod tests {
         assert!(status
             .line(t0 + Duration::from_secs(10), 80, None)
             .is_none());
+    }
+
+    #[test]
+    fn reasoning_started_enters_thinking_and_delta_preserves_elapsed_clock() {
+        let mut status = TurnStatus::default();
+        let t0 = Instant::now();
+        status.begin_turn(t0);
+        status.apply_event(&SessionEvent::ReasoningStarted, t0);
+        let initial = line_text(&status, t0 + Duration::from_secs(4), 80, None);
+        assert!(initial.contains("Thinking…"), "{initial:?}");
+        assert!(initial.contains("4s"), "{initial:?}");
+
+        status.apply_event(
+            &SessionEvent::ReasoningDelta {
+                text: "summary".into(),
+            },
+            t0 + Duration::from_secs(5),
+        );
+        let after_delta = line_text(&status, t0 + Duration::from_secs(6), 80, None);
+        assert!(after_delta.contains("Thinking…"), "{after_delta:?}");
+        assert!(after_delta.contains("6s"), "{after_delta:?}");
     }
 }

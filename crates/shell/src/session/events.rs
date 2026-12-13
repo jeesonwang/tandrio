@@ -384,8 +384,12 @@ pub enum SessionEvent {
     TextDelta {
         text: String,
     },
+    ReasoningStarted,
     ReasoningDelta {
         text: String,
+    },
+    ReasoningFinished {
+        duration_ms: Option<u64>,
     },
     ToolCallWriting {
         tool_index: u32,
@@ -4062,6 +4066,8 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::PromptCompletedBeforeStart { .. }
         | SessionEvent::Error { .. }
         | SessionEvent::StreamStarted
+        | SessionEvent::ReasoningStarted
+        | SessionEvent::ReasoningFinished { .. }
         | SessionEvent::Retrying { .. }
         | SessionEvent::RetryAttemptStarted { .. }
         | SessionEvent::OperationStarted { .. }
@@ -4392,6 +4398,8 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::OutputBarrier { .. }
         | SessionEvent::HistoryPosition { .. }
         | SessionEvent::StreamStarted
+        | SessionEvent::ReasoningStarted
+        | SessionEvent::ReasoningFinished { .. }
         | SessionEvent::Retrying { .. }
         | SessionEvent::RetryAttemptStarted { .. }
         | SessionEvent::Usage { .. }
@@ -4597,6 +4605,8 @@ fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
             turn_id.len() + task_ids.iter().map(String::len).sum::<usize>()
         }
         SessionEvent::StreamStarted
+        | SessionEvent::ReasoningStarted
+        | SessionEvent::ReasoningFinished { .. }
         | SessionEvent::Retrying { .. }
         | SessionEvent::RetryAttemptStarted { .. }
         | SessionEvent::ToolPhaseChanged { .. }

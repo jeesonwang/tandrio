@@ -402,7 +402,9 @@ pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
             | SessionEvent::PromptStarted { .. }
             | SessionEvent::PromptSteered { .. }
             | SessionEvent::TextDelta { .. }
+            | SessionEvent::ReasoningStarted
             | SessionEvent::ReasoningDelta { .. }
+            | SessionEvent::ReasoningFinished { .. }
             | SessionEvent::ToolCallPrepared { .. }
             | SessionEvent::ToolCallReconciled { .. }
             | SessionEvent::ToolStarted { .. }

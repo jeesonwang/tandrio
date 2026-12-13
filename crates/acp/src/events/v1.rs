@@ -515,6 +515,8 @@ impl V1Events {
             | SessionEvent::AgentMessageReceived { .. }
             | SessionEvent::ToolCallReconciled { .. }
             | SessionEvent::StreamStarted
+            | SessionEvent::ReasoningStarted
+            | SessionEvent::ReasoningFinished { .. }
             | SessionEvent::RetryAttemptStarted { .. }
             | SessionEvent::ToolCallWriting { .. }
             | SessionEvent::PromptQueued { .. }

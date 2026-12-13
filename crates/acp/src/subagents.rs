@@ -2751,6 +2751,8 @@ fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize 
         | SessionEvent::OutputBarrier { .. }
         | SessionEvent::HistoryPosition { .. }
         | SessionEvent::StreamStarted
+        | SessionEvent::ReasoningStarted
+        | SessionEvent::ReasoningFinished { .. }
         | SessionEvent::Retrying { .. }
         | SessionEvent::RetryAttemptStarted { .. }
         | SessionEvent::Usage { .. }

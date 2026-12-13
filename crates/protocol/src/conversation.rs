@@ -496,10 +496,11 @@ pub struct ReasoningItem {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<ProviderRawItem>,
-    /// Wall-clock milliseconds from the first reasoning delta in this segment
-    /// until visible text starts, or until the response is assembled when the
-    /// segment is followed only by tool calls. Absent on items saved before
-    /// durations were recorded, and on reasoning that never streamed.
+    /// Wall-clock milliseconds from reasoning block start (or first reasoning
+    /// delta / prior stream boundary for `redacted_thinking`) until the
+    /// reasoning block ends, visible text starts, tool calling starts, or the
+    /// response is assembled. Absent on items saved before durations were
+    /// recorded, and on unstreamed reasoning items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
 }

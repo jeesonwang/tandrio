@@ -2586,12 +2586,28 @@ fn handle_sample_event(
             SessionEvent::TextDelta { text },
             Vec::new(),
         ),
+        SamplingEvent::ReasoningStarted { .. } => deliver_session(
+            events,
+            sampler,
+            cancel,
+            request_id,
+            SessionEvent::ReasoningStarted,
+            Vec::new(),
+        ),
         SamplingEvent::ReasoningDelta { text, .. } => deliver_session(
             events,
             sampler,
             cancel,
             request_id,
             SessionEvent::ReasoningDelta { text },
+            Vec::new(),
+        ),
+        SamplingEvent::ReasoningFinished { duration_ms, .. } => deliver_session(
+            events,
+            sampler,
+            cancel,
+            request_id,
+            SessionEvent::ReasoningFinished { duration_ms },
             Vec::new(),
         ),
         SamplingEvent::Completed { response, .. } => Some(SampleOut::Response {
@@ -2718,7 +2734,9 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
     match event {
         SamplingEvent::StreamStarted { request_id }
         | SamplingEvent::TextDelta { request_id, .. }
+        | SamplingEvent::ReasoningStarted { request_id }
         | SamplingEvent::ReasoningDelta { request_id, .. }
+        | SamplingEvent::ReasoningFinished { request_id, .. }
         | SamplingEvent::ToolCallDelta { request_id, .. }
         | SamplingEvent::ToolCallReady { request_id, .. }
         | SamplingEvent::Retrying { request_id, .. }

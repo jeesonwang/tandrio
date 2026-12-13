@@ -162,6 +162,11 @@ impl ChatCompletionsAccumulator {
                         || arguments_delta.as_ref().is_some_and(|s| !s.is_empty())
                     {
                         self.saw_output = true;
+                        if let Some(duration_ms) = self.reasoning_clock.observe_text(now) {
+                            out.push(Delta::ThinkingFinished {
+                                duration_ms: Some(duration_ms),
+                            });
+                        }
                         out.push(Delta::Tool {
                             index,
                             id,
@@ -392,5 +397,46 @@ mod tests {
             .filter(|d| matches!(d, Delta::ToolDone { .. }))
             .count();
         assert_eq!(tool_done_count_2, 0);
+    }
+
+    #[test]
+    fn reasoning_duration_freezes_on_first_tool_call_chunk() {
+        let start = Instant::now();
+        let mut acc = ChatCompletionsAccumulator::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "model",
+        ));
+        acc.apply_chunk_at(
+            &json!({"choices":[{"delta":{"reasoning_content":"thought"}}]}),
+            start,
+        );
+        let deltas = acc.apply_chunk_at(
+            &json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"wait_agent","arguments":""}}]}}]}),
+            start + Duration::from_millis(2400),
+        );
+        assert_eq!(
+            deltas,
+            vec![
+                Delta::ThinkingFinished {
+                    duration_ms: Some(2400)
+                },
+                Delta::Tool {
+                    index: 0,
+                    id: Some("call_1".into()),
+                    name: Some("wait_agent".into()),
+                    arguments_delta: Some(String::new()),
+                },
+            ]
+        );
+        acc.apply_chunk_at(
+            &json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}),
+            start + Duration::from_millis(9000),
+        );
+        let response = acc.into_response().unwrap();
+        let ConversationItem::Reasoning(reasoning) = &response.items[0] else {
+            panic!("{:?}", response.items);
+        };
+        assert_eq!(reasoning.duration_ms, Some(2400));
     }
 }

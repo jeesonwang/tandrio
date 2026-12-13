@@ -2569,7 +2569,10 @@ fn replay_timed_mirror_events(
         if persisted_step_cutoff.is_some_and(|cut| idx < cut)
             && matches!(
                 event,
-                SessionEvent::TextDelta { .. } | SessionEvent::ReasoningDelta { .. }
+                SessionEvent::TextDelta { .. }
+                    | SessionEvent::ReasoningStarted
+                    | SessionEvent::ReasoningDelta { .. }
+                    | SessionEvent::ReasoningFinished { .. }
             )
         {
             continue;
@@ -2577,7 +2580,12 @@ fn replay_timed_mirror_events(
         if idx >= step_start
             && ((idx < matched.text_end && matches!(event, SessionEvent::TextDelta { .. }))
                 || (idx < matched.reasoning_end
-                    && matches!(event, SessionEvent::ReasoningDelta { .. })))
+                    && matches!(
+                        event,
+                        SessionEvent::ReasoningStarted
+                            | SessionEvent::ReasoningDelta { .. }
+                            | SessionEvent::ReasoningFinished { .. }
+                    )))
         {
             continue;
         }

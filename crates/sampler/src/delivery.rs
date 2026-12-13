@@ -158,7 +158,9 @@ fn sampling_bytes(event: &SamplingEvent) -> usize {
         SamplingEvent::Error { error, .. } => error.to_string().len(),
         SamplingEvent::Retrying { .. }
         | SamplingEvent::RetryAttemptStarted { .. }
-        | SamplingEvent::StreamStarted { .. } => 0,
+        | SamplingEvent::StreamStarted { .. }
+        | SamplingEvent::ReasoningStarted { .. }
+        | SamplingEvent::ReasoningFinished { .. } => 0,
     }
 }
 
@@ -166,7 +168,9 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
     match event {
         SamplingEvent::StreamStarted { request_id }
         | SamplingEvent::TextDelta { request_id, .. }
+        | SamplingEvent::ReasoningStarted { request_id }
         | SamplingEvent::ReasoningDelta { request_id, .. }
+        | SamplingEvent::ReasoningFinished { request_id, .. }
         | SamplingEvent::ToolCallDelta { request_id, .. }
         | SamplingEvent::ToolCallReady { request_id, .. }
         | SamplingEvent::Retrying { request_id, .. }

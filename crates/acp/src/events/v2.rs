@@ -684,6 +684,8 @@ impl V2Events {
                 self.assistant = None;
             }
             SessionEvent::ToolCallWriting { .. }
+            | SessionEvent::ReasoningStarted
+            | SessionEvent::ReasoningFinished { .. }
             | SessionEvent::RetryAttemptStarted { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }

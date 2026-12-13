@@ -591,12 +591,22 @@ fn bind_request_id(event: SamplingEvent, request_id: &str) -> SamplingEvent {
             request_id: bind(id),
             text,
         },
+        SamplingEvent::ReasoningStarted { request_id: id } => SamplingEvent::ReasoningStarted {
+            request_id: bind(id),
+        },
         SamplingEvent::ReasoningDelta {
             request_id: id,
             text,
         } => SamplingEvent::ReasoningDelta {
             request_id: bind(id),
             text,
+        },
+        SamplingEvent::ReasoningFinished {
+            request_id: id,
+            duration_ms,
+        } => SamplingEvent::ReasoningFinished {
+            request_id: bind(id),
+            duration_ms,
         },
         SamplingEvent::ToolCallDelta {
             request_id: id,

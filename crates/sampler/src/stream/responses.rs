@@ -543,11 +543,12 @@ impl ResponsesAccumulator {
             "response.output_item.added" => {
                 let item = &data["item"];
                 if item["type"].as_str() == Some("reasoning") {
-                    self.reasoning_timings.register(
+                    let key = self.reasoning_timings.register(
                         data["output_index"].as_u64(),
                         item["id"].as_str().filter(|id| !id.is_empty()),
                     );
-                    return Ok(vec![]);
+                    self.reasoning_timings.clock.start_pending(key, now);
+                    return Ok(vec![Delta::ThinkingStarted]);
                 }
                 if item["type"].as_str() == Some("message") {
                     let id = item["id"].as_str();
@@ -603,12 +604,19 @@ impl ResponsesAccumulator {
                     provider_item_id: item_id,
                 });
                 self.saw_output = true;
-                Ok(vec![Delta::Tool {
+                let mut deltas = Vec::new();
+                if let Some(duration_ms) = self.reasoning_timings.clock.observe_text(now) {
+                    deltas.push(Delta::ThinkingFinished {
+                        duration_ms: Some(duration_ms),
+                    });
+                }
+                deltas.push(Delta::Tool {
                     index: output_index,
                     id: Some(stored_id),
                     name: Some(name),
                     arguments_delta: None,
-                }])
+                });
+                Ok(deltas)
             }
             "response.function_call_arguments.delta" => {
                 let output_index = data
@@ -633,6 +641,7 @@ impl ResponsesAccumulator {
                 Ok(vec![])
             }
             "response.output_item.done" => {
+                let mut thinking_done = None;
                 let mut tool_done = None;
                 if let Some((index, raw)) = parse_done_item(raw_data) {
                     let mut captured = capture_output_item(raw.as_ref())?;
@@ -647,10 +656,17 @@ impl ResponsesAccumulator {
                         captured_provider_state_bytes(&captured),
                     )?;
                     if captured.value["type"].as_str() == Some("reasoning") {
-                        self.reasoning_timings.register(
+                        let key = self.reasoning_timings.register(
                             Some(u64::from(index)),
                             captured.value["id"].as_str().filter(|id| !id.is_empty()),
                         );
+                        if let Some(duration_ms) = self
+                            .reasoning_timings
+                            .clock
+                            .finish_or_cancel_segment(key, now)
+                        {
+                            thinking_done = Some(Delta::ThinkingFinished { duration_ms });
+                        }
                     }
                     if captured.value["type"].as_str() == Some("web_search_call")
                         && matches!(
@@ -712,7 +728,7 @@ impl ResponsesAccumulator {
                     self.provider_state_bytes = total;
                     self.saw_output = true;
                 }
-                Ok(tool_done.into_iter().collect())
+                Ok(thinking_done.into_iter().chain(tool_done).collect())
             }
             "response.completed"
             | "response.done"
@@ -1242,5 +1258,100 @@ mod tests {
             );
             assert_eq!(reasoning_durations(acc), [Some(3200)]);
         }
+    }
+
+    #[test]
+    fn reasoning_duration_includes_silent_time_between_added_and_summary_and_freezes_before_tool() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        let added = json!({"output_index":0,"item":{"type":"reasoning","id":"rs_1"}});
+        let deltas = acc
+            .apply_at(
+                "response.output_item.added",
+                &added,
+                &added.to_string(),
+                start,
+            )
+            .unwrap();
+        assert_eq!(deltas, vec![Delta::ThinkingStarted]);
+        assert!(!acc.saw_output);
+
+        apply(
+            &mut acc,
+            "response.reasoning_summary_text.delta",
+            json!({"output_index":0,"item_id":"rs_1","delta":"brief"}),
+            start + Duration::from_millis(8000),
+        );
+        let done = json!({"output_index":0,"item":reasoning("rs_1", "brief")});
+        let done_deltas = acc
+            .apply_at(
+                "response.output_item.done",
+                &done,
+                &done.to_string(),
+                start + Duration::from_millis(8200),
+            )
+            .unwrap();
+        assert_eq!(
+            done_deltas,
+            vec![Delta::ThinkingFinished {
+                duration_ms: Some(8200)
+            }]
+        );
+        apply(
+            &mut acc,
+            "response.output_item.added",
+            json!({"output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"wait_agent"}}),
+            start + Duration::from_millis(8250),
+        );
+        apply(
+            &mut acc,
+            "response.output_item.done",
+            json!({"output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"wait_agent","arguments":"{}"}}),
+            start + Duration::from_millis(18000),
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"type":"response.completed"}),
+            start + Duration::from_millis(18100),
+        );
+        assert_eq!(reasoning_durations(acc), [Some(8200)]);
+    }
+
+    #[test]
+    fn unstreamed_reasoning_added_then_done_cancels_without_duration() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        let added = json!({"output_index":0,"item":{"type":"reasoning","id":"rs_hidden"}});
+        let deltas = acc
+            .apply_at(
+                "response.output_item.added",
+                &added,
+                &added.to_string(),
+                start,
+            )
+            .unwrap();
+        assert_eq!(deltas, vec![Delta::ThinkingStarted]);
+
+        let done = json!({"output_index":0,"item":{"type":"reasoning","id":"rs_hidden","encrypted_content":"enc","summary":[]}});
+        let done_deltas = acc
+            .apply_at(
+                "response.output_item.done",
+                &done,
+                &done.to_string(),
+                start + Duration::from_millis(2000),
+            )
+            .unwrap();
+        assert_eq!(
+            done_deltas,
+            vec![Delta::ThinkingFinished { duration_ms: None }]
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"type":"response.completed"}),
+            start + Duration::from_millis(2100),
+        );
+        assert_eq!(reasoning_durations(acc), [None]);
     }
 }

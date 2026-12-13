@@ -64,6 +64,8 @@ pub(crate) fn estimate_with_source(
                 | SessionEvent::OutputBarrier { .. }
                 | SessionEvent::HistoryPosition { .. }
                 | SessionEvent::StreamStarted
+                | SessionEvent::ReasoningStarted
+                | SessionEvent::ReasoningFinished { .. }
                 | SessionEvent::RetryAttemptStarted { .. }
                 | SessionEvent::ToolCallWriting { .. }
                 | SessionEvent::PromptQueued { .. }

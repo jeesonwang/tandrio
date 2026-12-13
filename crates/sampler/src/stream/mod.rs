@@ -54,7 +54,11 @@ impl StreamKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delta {
     Text(String),
+    ThinkingStarted,
     Thinking(String),
+    ThinkingFinished {
+        duration_ms: Option<u64>,
+    },
     Tool {
         index: u32,
         id: Option<String>,
@@ -380,9 +384,10 @@ fn strip_one_space(s: &str) -> &str {
     s.strip_prefix(' ').unwrap_or(s)
 }
 
-/// One reasoning segment's wall clock. Text freezes every open segment. Tool
-/// argument streaming does not: the transcript card stays open until the tool
-/// is prepared, which is when the response is assembled.
+/// One reasoning segment's wall clock. Starts on block start when available,
+/// or on the first observed thinking delta, and freezes when the reasoning
+/// block completes, visible text starts, tool calling starts, or the response
+/// is assembled.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ReasoningClock {
     segments: Vec<ReasoningSegment>,
@@ -393,10 +398,13 @@ struct ReasoningSegment {
     key: u64,
     start: Instant,
     end: Option<Instant>,
+    observed: bool,
 }
 
 impl ReasoningClock {
-    pub(crate) fn observe_thinking(&mut self, key: u64, now: Instant) {
+    /// Open an unstreamed reasoning segment at `now` without overwriting an
+    /// existing start time. Remains hidden from `duration_ms` until observed.
+    pub(crate) fn start_pending(&mut self, key: u64, now: Instant) {
         if self.segments.iter().any(|segment| segment.key == key) {
             return;
         }
@@ -404,24 +412,87 @@ impl ReasoningClock {
             key,
             start: now,
             end: None,
+            observed: false,
         });
     }
 
-    /// Freeze segments that are still open. A later text delta is a no-op.
-    pub(crate) fn observe_text(&mut self, now: Instant) {
-        for segment in &mut self.segments {
-            if segment.end.is_none() {
-                segment.end = Some(now);
-            }
+    pub(crate) fn observe_thinking(&mut self, key: u64, now: Instant) {
+        if let Some(segment) = self.segments.iter_mut().find(|segment| segment.key == key) {
+            segment.observed = true;
+            return;
+        }
+        self.segments.push(ReasoningSegment {
+            key,
+            start: now,
+            end: None,
+            observed: true,
+        });
+    }
+
+    /// Observe a reasoning segment anchored at an explicit earlier boundary
+    /// (for example, `redacted_thinking` delivered whole on block start).
+    pub(crate) fn observe_thinking_at(&mut self, key: u64, start: Instant) {
+        self.observe_thinking(key, start);
+    }
+
+    /// Freeze an observed open segment at `now` and return its duration.
+    pub(crate) fn finish_segment(&mut self, key: u64, now: Instant) -> Option<u64> {
+        let segment = self
+            .segments
+            .iter_mut()
+            .find(|segment| segment.key == key)?;
+        if segment.observed && segment.end.is_none() {
+            segment.end = Some(now);
+            Some(millis_between(segment.start, now))
+        } else {
+            None
         }
     }
 
+    /// Close a segment if still open. Returns `Some(Some(ms))` if observed,
+    /// `Some(None)` if pending and never observed, or `None` if already closed
+    /// or unknown.
+    pub(crate) fn finish_or_cancel_segment(
+        &mut self,
+        key: u64,
+        now: Instant,
+    ) -> Option<Option<u64>> {
+        let segment = self
+            .segments
+            .iter_mut()
+            .find(|segment| segment.key == key)?;
+        if segment.end.is_some() {
+            return None;
+        }
+        segment.end = Some(now);
+        if segment.observed {
+            Some(Some(millis_between(segment.start, now)))
+        } else {
+            Some(None)
+        }
+    }
+
+    /// Freeze observed segments that are still open. A later call is a no-op.
+    pub(crate) fn observe_text(&mut self, now: Instant) -> Option<u64> {
+        let mut frozen = None;
+        for segment in &mut self.segments {
+            if segment.observed && segment.end.is_none() {
+                segment.end = Some(now);
+                frozen = Some(millis_between(segment.start, now));
+            }
+        }
+        frozen
+    }
+
     pub(crate) fn finish(&mut self, now: Instant) {
-        self.observe_text(now);
+        let _ = self.observe_text(now);
     }
 
     pub(crate) fn duration_ms(&self, key: u64) -> Option<u64> {
         let segment = self.segments.iter().find(|segment| segment.key == key)?;
+        if !segment.observed {
+            return None;
+        }
         let end = segment.end.unwrap_or(segment.start);
         Some(millis_between(segment.start, end))
     }
@@ -429,6 +500,7 @@ impl ReasoningClock {
     pub(crate) fn durations_ms(&self) -> Vec<u64> {
         self.segments
             .iter()
+            .filter(|segment| segment.observed)
             .filter_map(|segment| self.duration_ms(segment.key))
             .collect()
     }
@@ -539,5 +611,36 @@ mod tests {
         assert_eq!(split.duration_ms(0), Some(100));
         assert_eq!(split.duration_ms(1), Some(300));
         assert_eq!(split.durations_ms(), vec![100, 300]);
+    }
+
+    #[test]
+    fn reasoning_clock_pending_start_preserves_silent_time_and_cancels_when_unobserved() {
+        let start = Instant::now();
+        let mut clock = ReasoningClock::default();
+        clock.start_pending(0, start);
+        assert_eq!(clock.duration_ms(0), None);
+        assert_eq!(
+            clock.observe_text(start + Duration::from_millis(5000)),
+            None
+        );
+        clock.observe_thinking(0, start + Duration::from_millis(8000));
+        assert_eq!(
+            clock.finish_or_cancel_segment(0, start + Duration::from_millis(8200)),
+            Some(Some(8200))
+        );
+        assert_eq!(
+            clock.finish_or_cancel_segment(0, start + Duration::from_millis(9000)),
+            None
+        );
+        assert_eq!(clock.duration_ms(0), Some(8200));
+
+        let mut unstreamed = ReasoningClock::default();
+        unstreamed.start_pending(1, start);
+        assert_eq!(
+            unstreamed.finish_or_cancel_segment(1, start + Duration::from_millis(2000)),
+            Some(None)
+        );
+        assert_eq!(unstreamed.duration_ms(1), None);
+        assert!(unstreamed.durations_ms().is_empty());
     }
 }

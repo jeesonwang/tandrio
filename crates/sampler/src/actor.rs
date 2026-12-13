@@ -1625,10 +1625,21 @@ fn apply_sse(
                     text,
                 });
             }
+            Delta::ThinkingStarted => {
+                let _ = event_tx.send(SamplingEvent::ReasoningStarted {
+                    request_id: request_id.to_string(),
+                });
+            }
             Delta::Thinking(text) => {
                 let _ = event_tx.send(SamplingEvent::ReasoningDelta {
                     request_id: request_id.to_string(),
                     text,
+                });
+            }
+            Delta::ThinkingFinished { duration_ms } => {
+                let _ = event_tx.send(SamplingEvent::ReasoningFinished {
+                    request_id: request_id.to_string(),
+                    duration_ms,
                 });
             }
             Delta::Tool {
