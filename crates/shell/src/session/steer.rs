@@ -43,6 +43,7 @@ pub(crate) enum InjectPausePoint {
     Lease,
     Persist,
     Usage,
+    #[cfg(any(test, feature = "test-support"))]
     ConfigCommit,
 }
 
