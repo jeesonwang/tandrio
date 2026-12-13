@@ -63,7 +63,7 @@ pub(crate) async fn run_rewind(
     let Some(target) = target.or_else(|| points.last().map(|point| point.prompt_index)) else {
         return RewindReport::error("no rewind points recorded yet");
     };
-    if ctx.rewind.range_has_subagent(&points, target) {
+    if ctx.rewind.agents_are_open() && ctx.rewind.range_has_subagent(&points, target) {
         return RewindReport::error(SUBAGENT_REWIND_REFUSAL);
     }
     let hooks = ctx.rewind.admission();
@@ -82,12 +82,17 @@ pub(crate) async fn run_rewind(
             return RewindReport::error(format!("rewind history is unavailable: {error}"));
         }
     };
-    if ctx.rewind.range_has_subagent(&points, target) {
+    if ctx.rewind.agents_are_open() && ctx.rewind.range_has_subagent(&points, target) {
         return RewindReport::error(SUBAGENT_REWIND_REFUSAL);
     }
     if let Some(hooks) = &hooks {
         if let Err(error) = (hooks.cancel_uncommitted)().await {
             return RewindReport::error(error);
+        }
+    }
+    if ctx.rewind.range_has_subagent(&points, target) {
+        if let Some(drainer) = &ctx.inbox_drainer {
+            let _ = drainer.drain_ready(false, false, "").await;
         }
     }
     let items = match ctx.chat.rewind_history().await {
@@ -143,11 +148,28 @@ pub(crate) async fn run_rewind(
         }
     };
 
-    let mut advisory_taints: Vec<chat::rewind::CheckpointTaint> =
-        chat::rewind::range_taints(&points, target)
-            .into_iter()
-            .filter(|t| !t.is_blocking())
-            .collect();
+    let mut advisory_taints: Vec<chat::rewind::CheckpointTaint> = Vec::new();
+    for taint in chat::rewind::range_taints(&points, target) {
+        if matches!(taint, chat::rewind::CheckpointTaint::Subagent { .. }) {
+            if !advisory_taints
+                .iter()
+                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. }))
+            {
+                advisory_taints.push(taint);
+            }
+        } else if !taint.is_blocking() && !advisory_taints.contains(&taint) {
+            advisory_taints.push(taint);
+        }
+    }
+    if ctx.rewind.range_has_subagent(&points, target)
+        && !advisory_taints
+            .iter()
+            .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. }))
+    {
+        advisory_taints.push(chat::rewind::CheckpointTaint::Subagent {
+            reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
+        });
+    }
     if !ctx.bridge.tasks.running_snapshots().is_empty()
         && !advisory_taints.contains(&chat::rewind::CheckpointTaint::BackgroundTask)
     {

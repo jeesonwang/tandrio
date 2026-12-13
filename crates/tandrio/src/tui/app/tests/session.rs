@@ -1210,6 +1210,32 @@ fn rewind_with_background_task_warns_user_without_blocking_confirm_and_shows_rep
 }
 
 #[test]
+fn rewind_with_subagent_taint_shows_report_advisory() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let report = shell::RewindReport {
+        target: Some(1),
+        message: "rewound".into(),
+        taints: vec![chat::rewind::CheckpointTaint::Subagent {
+            reason: "subagent activity".into(),
+        }],
+        ..Default::default()
+    };
+    crate::session_ui::show_rewind_report(&mut v, &report);
+    let entries = v.transcript.entries();
+    assert!(
+        entries.iter().any(|e| match e {
+            crate::tui::TranscriptEntry::System { text, .. } => {
+                text.contains(
+                    "subagent records and files modified by subagents are not rolled back",
+                )
+            }
+            _ => false,
+        }),
+        "show_rewind_report must emit subagent taint advisory, got: {entries:?}"
+    );
+}
+
+#[test]
 fn recent_session_files_collect_from_read_edit_replay_changes_and_clear_on_reset_or_workspace_switch(
 ) {
     let dir = tempfile::tempdir().unwrap();

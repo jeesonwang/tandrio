@@ -1669,6 +1669,16 @@ pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindRepo
             SystemKind::Info,
         );
     }
+    if report
+        .taints
+        .iter()
+        .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. }))
+    {
+        view.system(
+            "subagent records and files modified by subagents are not rolled back",
+            SystemKind::Info,
+        );
+    }
 }
 
 pub(crate) fn entry_from_scan_meta(

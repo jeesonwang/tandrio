@@ -6837,11 +6837,6 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
     let snap = wait_for_status(ctrl.as_ref(), "/root/bgchild", AgentStatus::Completed).await;
     assert_eq!(snap.message.as_deref(), Some("bgchild-ok"));
 
-    let refused = rewind_outcome(&f.root_handle, Some(1)).await;
-    assert!(
-        refused.message.contains("Rewind refused"),
-        "anchored checkpoint 1 must refuse rewind after BackgroundWake spawn_agent: {refused:?}"
-    );
     let points = load_points(&rewind_points_path(&f.root_path))
         .await
         .unwrap();
@@ -6850,6 +6845,25 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
             .iter()
             .any(|p| p.prompt_index == 1 && p.taints.iter().any(|t| matches!(t, CheckpointTaint::Subagent { .. }))),
         "persisted rewind points must record CheckpointTaint::Subagent on anchored prompt 1: {points:?}"
+    );
+
+    let rewound = rewind_outcome(&f.root_handle, Some(1)).await;
+    assert_eq!(
+        rewound.message,
+        "rewound",
+        "anchored checkpoint 1 should allow rewind once BackgroundWake child completed: {rewound:?}"
+    );
+    assert!(
+        rewound
+            .taints
+            .iter()
+            .any(|t| matches!(t, CheckpointTaint::Subagent { .. })),
+        "rewinding across BackgroundWake subagent taint should emit advisory taint: {:?}",
+        rewound.taints
+    );
+    assert_eq!(
+        snap_by_path(ctrl.as_ref(), "/root/bgchild").await.status,
+        AgentStatus::Completed
     );
     f.root_handle.shutdown().await.unwrap();
 

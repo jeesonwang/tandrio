@@ -5620,6 +5620,163 @@ async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_
         "rewind after noop interrupt must succeed: {rew4:?}"
     );
 
+    // 5. Once /root/a and /root/a/leaf have completed (no open agents), /rewind 2 across the tainted
+    //    spawn turn also succeeds with an advisory Subagent taint while keeping /root/a resident.
+    let rew2 = rewind_outcome(&f.root_handle, Some(2)).await;
+    assert_eq!(
+        rew2.message, "rewound",
+        "rewind across completed subagent checkpoint 2 must succeed: {rew2:?}"
+    );
+    assert!(
+        rew2.taints
+            .iter()
+            .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+        "rewind across subagent checkpoint must report advisory taint: {:?}",
+        rew2.taints
+    );
+    let snaps_after = f.root_handle.agent_snapshots().await.unwrap();
+    assert!(
+        snaps_after.iter().any(|s| {
+            s.canonical_path == "/root/a" && s.resident && s.status == AgentStatus::Completed
+        }),
+        "/root/a must remain idle completed resident after rewind: {snaps_after:?}"
+    );
+
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_across_interrupted_subagent_checkpoint_succeeds_with_advisory_taint() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    let f = HostTreeFixture::new(
+        vec![
+            calls_response(vec![make_tool_call(
+                "c-spawn",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "reviewer",
+                    "message": "review code",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("spawned-reviewer"),
+            completed_text_response("clean-after-rewind"),
+        ],
+        vec![(
+            "default",
+            vec![vec![ScriptedResponse::Gated {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "done",
+                        vec![],
+                    )]),
+                }],
+            }]],
+        )],
+        |w, _| w,
+    )
+    .await;
+
+    let o1 = prompt_outcome(&f.root_handle, "p1", "spawn reviewer").await;
+    assert!(matches!(o1, crate::TurnOutcome::Completed { .. }), "{o1:?}");
+    started.notified().await;
+
+    let refused = rewind_outcome(&f.root_handle, Some(1)).await;
+    assert!(
+        refused.message.contains("Rewind refused"),
+        "expected refusal while child is running: {refused:?}"
+    );
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/reviewer",
+        AgentStatus::Running,
+    )
+    .await;
+
+    let reviewer_sid = f
+        .root_handle
+        .agent_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.canonical_path == "/root/reviewer")
+        .expect("reviewer snapshot")
+        .session_id;
+    let outcome = f
+        .manager
+        .cancel_agent_turn(&f.root_handle.session_id(), &reviewer_sid, None)
+        .await
+        .expect("cancel_agent_turn");
+    assert_eq!(outcome, tools::HostCancelOutcome::Confirmed);
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/reviewer",
+        AgentStatus::Interrupted,
+    )
+    .await;
+    assert!(!f.manager.has_open_agents());
+
+    let rewound = rewind_outcome(&f.root_handle, Some(1)).await;
+    assert_eq!(rewound.message, "rewound", "{rewound:?}");
+    assert!(
+        rewound
+            .taints
+            .iter()
+            .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+        "expected advisory Subagent taint after rewinding across interrupted child: {:?}",
+        rewound.taints
+    );
+    let snaps = f.root_handle.agent_snapshots().await.unwrap();
+    assert!(
+        snaps.iter().any(|s| {
+            s.canonical_path == "/root/reviewer"
+                && s.resident
+                && s.status == AgentStatus::Interrupted
+        }),
+        "/root/reviewer must remain interrupted and resident: {snaps:?}"
+    );
+
+    let items_after_rewind = f.root_handle.items().await.unwrap();
+    assert!(
+        !items_after_rewind
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.prompt_index == Some(1))),
+        "prompt 1 must be truncated after rewind: {items_after_rewind:?}"
+    );
+    assert!(
+        !items_after_rewind
+            .iter()
+            .any(|item| matches!(item, ConversationItem::AgentMessage(_))),
+        "interrupted child TurnResult must not leak into rewound transcript: {items_after_rewind:?}"
+    );
+
+    let o2 = prompt_outcome(&f.root_handle, "p2", "clean follow-up after rewind").await;
+    assert_eq!(
+        o2,
+        crate::TurnOutcome::Completed {
+            final_text: "clean-after-rewind".into()
+        }
+    );
+    let points_after_p2 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+        .await
+        .unwrap();
+    let last_point = points_after_p2.last().expect("p2 checkpoint");
+    assert!(
+        !last_point
+            .taints
+            .iter()
+            .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+        "follow-up turn after interrupted child must not inherit Subagent taint: {:?}",
+        last_point.taints
+    );
+
     f.root_handle.shutdown().await.unwrap();
 }
 

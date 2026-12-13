@@ -965,6 +965,31 @@ async fn subagent_taint_refuses_without_stopping_children() {
     assert!(child.resident);
     assert!(!fixture.observed.lock().expect("obs")[0].probe.exited());
     assert!(manager.has_open_agents());
+
+    // Once the child is interrupted (all subagents exited), rewind across the checkpoint succeeds
+    // while keeping existing subagent records and files intact.
+    let outcome = manager
+        .cancel_agent_turn(&fixture.handle.session_id(), &child.session_id, None)
+        .await
+        .expect("cancel_agent_turn");
+    assert_eq!(outcome, tools::HostCancelOutcome::Confirmed);
+    wait_status(&manager, &target, AgentStatus::Interrupted).await;
+    assert!(!manager.has_open_agents());
+    let rewound = rewind(&fixture.handle, target_idx).await;
+    assert_eq!(rewound.message, "rewound", "{rewound:?}");
+    assert!(
+        rewound
+            .taints
+            .iter()
+            .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. })),
+        "rewinding across subagent checkpoint should report advisory taint: {:?}",
+        rewound.taints
+    );
+    assert_eq!(std::fs::read(&edited).expect("file"), b"new-bytes");
+    let child_after = lookup_by_path(&manager, &target).await;
+    assert_eq!(child_after.status, AgentStatus::Interrupted);
+    assert!(child_after.resident);
+
     let _ = manager.shutdown_descendants().await;
 }
 
@@ -1053,16 +1078,23 @@ async fn other_taints_still_rewind_conversation_and_usage() {
 }
 
 async fn recheck_mark_refuses_and_restores_admission() {
-    let fixture = ParentFixture::boot_with_turns(3).await;
+    let fixture = ParentFixture::boot_with_scripts(
+        3,
+        vec![
+            vec![ScriptedResponse::HangUntilCancel],
+            vec![completed("admission_restored")],
+        ],
+    )
+    .await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
     let id = spawn_ok(&manager, "before_clean").await;
-    wait_status(&manager, &id, AgentStatus::Completed).await;
+    wait_status(&manager, &id, AgentStatus::Running).await;
     let child_path = lookup_by_path(&manager, &id).await.session_path.unwrap();
-    manager.shutdown_descendants().await.expect("unload");
     fixture.finish_turn().await;
     fixture.open_checkpoint().await;
     fixture.finish_turn().await;
+    strip_subagent_taints(&fixture.handle.session_path()).await;
     let points = load_points(&rewind_points_path(&fixture.handle.session_path()))
         .await
         .expect("points");
@@ -1095,7 +1127,10 @@ async fn recheck_mark_refuses_and_restores_admission() {
         .expect("join");
     assert_eq!(report.message, REFUSAL);
     assert!(Path::new(&child_path).exists());
-    assert!(lookup_by_path(&manager, &id).await.resumable);
+    assert_eq!(
+        lookup_by_path(&manager, &id).await.status,
+        AgentStatus::Running
+    );
     fixture.handle.set_rewind_recheck_hold(None);
     fixture.open_checkpoint().await;
     spawn_ok(&manager, "admission_restored").await;
@@ -1174,6 +1209,22 @@ async fn open_agents_taint_new_turns_until_unload() {
         "open agent must taint the new turn: {open:?}"
     );
     fixture.finish_turn().await;
+    let points_running = load_points(&rewind_points_path(&fixture.handle.session_path()))
+        .await
+        .expect("points");
+    let tainted_index = points_running
+        .iter()
+        .find(|point| {
+            point
+                .taints
+                .iter()
+                .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. }))
+        })
+        .expect("old mark")
+        .prompt_index;
+    let refused_while_running = rewind(&fixture.handle, tainted_index).await;
+    assert_eq!(refused_while_running.message, REFUSAL);
+
     manager.shutdown_descendants().await.expect("unload");
     assert!(!manager.has_open_agents());
     fixture.open_checkpoint().await;
@@ -1188,18 +1239,28 @@ async fn open_agents_taint_new_turns_until_unload() {
     let points = load_points(&rewind_points_path(&fixture.handle.session_path()))
         .await
         .expect("points");
-    let tainted = points.iter().find(|point| {
-        point
+    let clean_index = points.last().unwrap().prompt_index;
+    let rewound_clean = rewind(&fixture.handle, clean_index).await;
+    assert_eq!(rewound_clean.message, "rewound");
+    assert!(
+        rewound_clean
             .taints
             .iter()
-            .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. }))
-    });
-    let tainted_index = tainted.expect("old mark").prompt_index;
-    let refused = rewind(&fixture.handle, tainted_index).await;
-    assert_eq!(refused.message, REFUSAL);
-    let clean_index = points.last().unwrap().prompt_index;
-    let rewound = rewind(&fixture.handle, clean_index).await;
-    assert_eq!(rewound.message, "rewound");
+            .all(|taint| !matches!(taint, CheckpointTaint::Subagent { .. })),
+        "clean rewind must not carry subagent advisory taint: {:?}",
+        rewound_clean.taints
+    );
+
+    let rewound_tainted = rewind(&fixture.handle, tainted_index).await;
+    assert_eq!(rewound_tainted.message, "rewound");
+    assert!(
+        rewound_tainted
+            .taints
+            .iter()
+            .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. })),
+        "rewinding across unloaded subagent checkpoint should carry advisory taint: {:?}",
+        rewound_tainted.taints
+    );
 }
 
 async fn failed_close_barrier_survives_rewind() {
