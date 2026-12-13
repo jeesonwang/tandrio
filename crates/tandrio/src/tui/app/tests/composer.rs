@@ -4257,3 +4257,33 @@ async fn unlisted_full_path_still_resolves_via_workspace_mentions() {
     );
     handle.send(shell::SessionCommand::Shutdown);
 }
+
+#[test]
+fn cjk_key_input_inserts_and_advances_cursor_by_display_width() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    assert_eq!(
+        v.handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Char('你'),
+            KeyModifiers::NONE
+        ))),
+        None
+    );
+    assert_eq!(
+        v.handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Char('好'),
+            KeyModifiers::NONE
+        ))),
+        None
+    );
+    assert_eq!(v.input.buffer(), "你好");
+    v.draw().unwrap();
+    let inner = v.geometry.input_area.inner(Margin::new(1, 1));
+    assert!(
+        buffer_blob(&v).contains("› 你好"),
+        "expected CJK text in composer\n{}",
+        v.test_backend()
+    );
+    // "› " (2 cols) + "你好" (4 cols) => cursor at column 6 inside the input area.
+    v.test_backend_mut()
+        .assert_cursor_position(Position::new(inner.x + 6, inner.y));
+}

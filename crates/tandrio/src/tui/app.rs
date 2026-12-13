@@ -8,6 +8,7 @@ mod composer_paint;
 mod frame;
 mod frame_commit;
 mod input;
+mod keyboard_modes;
 mod mouse;
 mod mouse_selection;
 mod navigation;
@@ -36,15 +37,13 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Local;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
-    MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -435,6 +434,7 @@ pub struct TuiView {
 
 impl TuiView {
     pub fn enter() -> io::Result<Self> {
+        let keyboard_plan = keyboard_modes::resolve_keyboard_enhancement();
         enable_raw_mode()?;
         let mut out = stdout();
         if let Err(err) = execute!(
@@ -446,18 +446,10 @@ impl TuiView {
             restore_terminal();
             return Err(err);
         }
-        if let Err(err) = execute!(
-            out,
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                    | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-            )
-        ) {
+        if let Err(err) = keyboard_modes::enable_keyboard_enhancement(&mut out, keyboard_plan) {
             restore_terminal();
             return Err(err);
         }
-        KEYBOARD_FLAGS_PUSHED.store(true, Ordering::Release);
         install_panic_hook();
         let backend = CrosstermBackend::new(out);
         let terminal = match Terminal::new(backend) {
@@ -852,12 +844,8 @@ impl Drop for TuiView {
     }
 }
 
-static KEYBOARD_FLAGS_PUSHED: AtomicBool = AtomicBool::new(false);
-
 fn restore_terminal() {
-    if KEYBOARD_FLAGS_PUSHED.swap(false, Ordering::AcqRel) {
-        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
-    }
+    keyboard_modes::restore_keyboard_enhancement(&mut stdout());
     let _ = disable_raw_mode();
     let _ = execute!(
         stdout(),
