@@ -65,6 +65,7 @@ pub trait AgentInboxDrainer: Send + Sync {
         finished_turn_id: &str,
         outcome: &TurnOutcome,
         allow_chain: bool,
+        drop_followups: bool,
     ) -> Option<NextAgentTurn>;
     /// Atomically hands off a `PermissionDenied` child turn carrying approval guidance (`c`)
     /// to a continuation turn inside the same child session without reporting an early

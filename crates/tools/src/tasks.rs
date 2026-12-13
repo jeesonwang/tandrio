@@ -1282,6 +1282,11 @@ impl TaskRegistry {
         }
     }
 
+    /// Includes capacity reservations and draining processes until terminal commit.
+    pub fn has_active_tasks(&self) -> bool {
+        self.inner.lock().expect("task registry").active_count > 0
+    }
+
     pub fn undelivered_count(&self) -> usize {
         let inner = self.inner.lock().expect("task registry");
         inner.undelivered_count
@@ -2014,6 +2019,7 @@ mod tests {
     async fn single_convergence_natural_exit_and_draining_stop_arbitration() {
         let tasks = TaskRegistry::new();
         let reservation = tasks.reserve_capacity().expect("reservation");
+        assert!(tasks.has_active_tasks());
         let id = tasks.register_reserved(
             reservation,
             "test-cmd".into(),
@@ -2024,11 +2030,14 @@ mod tests {
 
         let ok = tasks.transition_to_draining(&id, TerminationReason::Exited(0));
         assert!(ok);
+        assert!(tasks.has_active_tasks());
 
         let snapshot = tasks
             .commit_terminal(&id, TerminationReason::Exited(0), false, false, None)
             .expect("terminal snapshot");
         assert_eq!(snapshot.termination, Some(TerminationReason::Exited(0)));
+        assert!(!tasks.has_active_tasks());
+        assert_eq!(tasks.undelivered_count(), 1);
 
         let outcome = tasks.kill_with_origin(&id, StopOrigin::Model).await;
         assert_eq!(outcome, KillOutcome::AlreadyExited);

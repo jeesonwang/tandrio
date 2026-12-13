@@ -12378,6 +12378,7 @@ async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() 
 }
 
 struct ForkUiHarness {
+    tasks: Arc<tools::TaskRegistry>,
     ui: tokio::task::JoinHandle<i32>,
     input_tx: mpsc::UnboundedSender<InputEvent>,
     systems: Arc<Mutex<Vec<String>>>,
@@ -12489,6 +12490,7 @@ async fn spawn_fork_session_with_sampler(
     let toasts = view.toasts.clone();
     let fork_overlays = view.fork_overlays.clone();
     let fork_overlay_dirty = view.fork_overlay_dirty.clone();
+    let tasks = handle.tasks().unwrap();
     let exit_warnings = view.exit_warnings.clone();
     let headers = view.headers.clone();
     let bound_changes = view.bound_changes.clone();
@@ -12504,6 +12506,7 @@ async fn spawn_fork_session_with_sampler(
         .await
     });
     ForkUiHarness {
+        tasks,
         ui,
         input_tx,
         systems,
@@ -13036,6 +13039,46 @@ async fn fork_rejects_busy_turn_without_cancelling() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_allows_pending_completion_without_starting_a_prompt() {
+    let cwd = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let h = spawn_fork_session(
+        cwd.path().canonicalize().unwrap(),
+        &storage.path().canonicalize().unwrap(),
+        vec![completed_text("hello")],
+        false,
+    )
+    .await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) == 1, "first turn").await;
+    // A rewind removed the notice for a task whose process already exited.
+    let id = h.tasks.insert_test_task(
+        "echo done",
+        Arc::new(Mutex::new(String::new())),
+        tools::TaskStatus::Exited(0),
+    );
+    h.tasks.force_reclaim_undelivered_slot(&id);
+    assert_eq!(h.tasks.undelivered_count(), 1);
+    h.input_tx
+        .send(InputEvent::Line("/fork --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("Forked from"))
+        },
+        "fork completed",
+    )
+    .await;
+    assert_eq!(h.turn_begun.load(Ordering::SeqCst), 1);
+    assert_eq!(h.tasks.undelivered_count(), 1);
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_rejects_running_background_task() {
     let cwd_dir = tempfile::tempdir().unwrap();
     let storage_dir = tempfile::tempdir().unwrap();
@@ -13073,7 +13116,7 @@ async fn fork_rejects_running_background_task() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|s| s == "cannot fork while background tasks are running or pending")
+                .any(|s| s == "cannot fork while background tasks are running")
         },
         "background task fork rejection",
     )

@@ -37,6 +37,13 @@ impl RewindState {
         }
     }
 
+    pub(crate) fn target(&self) -> Option<u64> {
+        match self {
+            Self::Picker { points, selected } => points.get(*selected).map(|p| p.prompt_index),
+            Self::Confirm { target, .. } => Some(*target),
+        }
+    }
+
     pub fn selected(&self) -> usize {
         match self {
             Self::Picker { selected, .. } | Self::Confirm { selected, .. } => *selected,
@@ -55,6 +62,7 @@ pub(crate) fn handle_key(
     state: &mut RewindState,
     key: KeyEvent,
     ctx: OverlayCtx<'_>,
+    blocked: bool,
 ) -> Option<InputEvent> {
     if overlay_blocks_modified_char(&key) {
         return None;
@@ -77,8 +85,11 @@ pub(crate) fn handle_key(
             None
         }
         KeyCode::Esc => Some(InputEvent::RewindCancel),
-        KeyCode::Enter => activate(state),
-        KeyCode::Char('y' | 'Y') => confirm_yes(state),
+        KeyCode::Enter if matches!(state, RewindState::Confirm { selected: 1, .. }) => {
+            Some(InputEvent::RewindCancel)
+        }
+        KeyCode::Enter if !blocked => activate(state),
+        KeyCode::Char('y' | 'Y') if !blocked => confirm_yes(state),
         KeyCode::Char('n' | 'N') => confirm_no(state),
         _ => None,
     }
@@ -110,7 +121,6 @@ fn activate(state: &mut RewindState) -> Option<InputEvent> {
             *state = RewindState::confirm(target, preview);
             None
         }
-        RewindState::Confirm { selected, .. } if *selected == 1 => Some(InputEvent::RewindCancel),
         RewindState::Confirm { target, .. } => Some(InputEvent::RewindConfirm { target: *target }),
     }
 }

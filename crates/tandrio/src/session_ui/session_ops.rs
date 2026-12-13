@@ -641,15 +641,8 @@ pub(crate) fn reject_rewind_message(rewind_running: bool) -> &'static str {
     }
 }
 
-pub(crate) fn has_active_or_pending_background_tasks(handle: &SessionHandle) -> bool {
-    !handle.running_tasks().is_empty()
-        || handle.tasks().is_some_and(|tasks| {
-            tasks
-                .snapshots()
-                .iter()
-                .any(|snap| snap.status.is_running())
-                || tasks.undelivered_count() > 0
-        })
+pub(crate) fn has_active_background_tasks(handle: &SessionHandle) -> bool {
+    handle.tasks().is_some_and(|tasks| tasks.has_active_tasks())
 }
 
 pub(crate) fn reject_fork_message(
@@ -665,7 +658,7 @@ pub(crate) fn reject_fork_message(
     } else if compact_running {
         "cannot fork while compact is running"
     } else if tasks_busy {
-        "cannot fork while background tasks are running or pending"
+        "cannot fork while background tasks are running"
     } else {
         "cannot fork while a turn or queued prompt is pending"
     }

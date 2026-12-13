@@ -3235,6 +3235,7 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
                 ],
                 // 2: /root/builder
                 vec![completed_text_response("builder-done")],
+                vec![completed_text_response("build-again")],
             ],
         )],
     )
@@ -3553,8 +3554,10 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
         .await,
         Err(SubagentError::NotResumable(_))
     ));
-    assert!(matches!(
-        slot.spawn_agent(
+    // A successful spawn records a new side effect on the retrying prompt.
+    h.begin_root_checkpoint(3);
+    let spawned = slot
+        .spawn_agent(
             "build",
             "reuse attempt".to_string(),
             None,
@@ -3565,9 +3568,22 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
             "c-respawn-build",
             &cancel,
         )
-        .await,
-        Err(SubagentError::NameConflict(_))
-    ));
+        .await
+        .unwrap();
+    assert_eq!(spawned.task_name, "/root/build-2");
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build-2",
+        AgentStatus::Completed,
+    )
+    .await;
+    let new_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/build-2")
+        .unwrap();
+    assert_ne!(new_sid, build_sid);
+    assert_eq!(h.manager.snapshot(&new_sid).unwrap().task_name, "build-2");
 
     // 4. Schema v4 transcript read containing AgentMessage + TurnAborted & tree task log page.
     let rec_path = h.manager.snapshot(&rec_sid).unwrap().session_path.unwrap();
@@ -4278,7 +4294,18 @@ async fn terminate_agent_with_queued_followup_clears_open_agents() {
         .await
         .unwrap();
     assert!(queued.accepted);
-    assert!(h.manager.pending_inbox_len(&worker_sid) > 0);
+    root_ctrl
+        .send_agent_message(
+            "/root/worker",
+            "passive note while running".to_string(),
+            AgentMessageMode::Note,
+            Some("user-1"),
+            "c-term-q-note",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(h.manager.pending_inbox_len(&worker_sid) >= 2);
     assert!(root_ctrl.has_open_agents());
 
     let report = root_ctrl.terminate_agent("/root/worker").await.unwrap();

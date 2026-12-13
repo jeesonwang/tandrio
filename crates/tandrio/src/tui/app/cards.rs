@@ -115,20 +115,20 @@ impl TuiView {
             .as_ref()
             .filter(|_| screen.card.height > 0)
         {
-            let warning_rows = usize::from(
-                matches!(overlay, RewindState::Confirm { .. })
-                    && self.overlays.rewind_background_warning.is_some(),
-            );
+            let warning = self.overlays.rewind_warning();
+            let warning_rows =
+                usize::from(matches!(overlay, RewindState::Confirm { .. }) && warning.is_some());
             let selected = overlay.selected() + warning_rows;
             let n = overlay.row_count() + warning_rows;
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
-            card_title = rewind_overlay::title(overlay, inner_w);
-            card_body_lines = rewind_overlay::render(
-                overlay,
-                content_w,
-                self.overlays.rewind_background_warning.as_deref(),
-            );
+            card_title = match (overlay, warning) {
+                (RewindState::Picker { .. }, Some(message)) => {
+                    truncate_ellipsis(&format!("Rewind · {message}"), inner_w)
+                }
+                _ => rewind_overlay::title(overlay, inner_w),
+            };
+            card_body_lines = rewind_overlay::render(overlay, content_w, warning);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {

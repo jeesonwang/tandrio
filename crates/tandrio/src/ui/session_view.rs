@@ -144,9 +144,7 @@ pub trait SessionView: Send {
     fn rail_task_metadata_demand(&self) -> bool {
         false
     }
-    fn set_rewind_background_warning(&mut self, warning: Option<String>) {
-        let _ = warning;
-    }
+    fn set_rewind_preview(&mut self, _preview: shell::RewindPreview) {}
     fn bind_changes(&mut self, session_id: &str) {
         let _ = session_id;
     }

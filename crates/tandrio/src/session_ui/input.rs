@@ -17,7 +17,7 @@ use super::runtime::{AfterCancel, SessionRuntime, SubagentCancelResult, Subagent
 use super::session_ops::{
     cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
     delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c,
-    handle_exit_with_warnings, has_active_or_pending_background_tasks, reject_fork_message,
+    handle_exit_with_warnings, has_active_background_tasks, reject_fork_message,
     reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
     session_busy, session_is_empty, settle_idle_permissions, start_fork_replace, start_rewind,
     SessionReplacePhase, SessionReplaceRequest,
@@ -415,7 +415,7 @@ impl SessionRuntime {
                     session_operation_error(view, "cannot fork while reload is running");
                     return None;
                 }
-                let tasks_busy = has_active_or_pending_background_tasks(&self.handle);
+                let tasks_busy = has_active_background_tasks(&self.handle);
                 if session_busy(
                     &self.queue,
                     &self.compact_rx,

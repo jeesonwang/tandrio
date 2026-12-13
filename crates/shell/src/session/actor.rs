@@ -2239,7 +2239,7 @@ impl SessionActor {
             });
             self.emit_turn_ended_hook(&turn_id, &settled);
             if let Some(drainer) = &self.turn_ctx.inbox_drainer {
-                let _ = drainer.on_turn_finished_and_claim_next(&turn_id, &settled, false);
+                let _ = drainer.on_turn_finished_and_claim_next(&turn_id, &settled, false, false);
             }
             drop(execution_permit);
         }
@@ -2360,7 +2360,7 @@ impl SessionActor {
         if has_host_permit || matches!(request, TurnRequest::AgentWake { .. }) {
             self.emit_turn_ended_hook(prompt_id, outcome);
             if let Some(drainer) = &self.turn_ctx.inbox_drainer {
-                let _ = drainer.on_turn_finished_and_claim_next(prompt_id, outcome, false);
+                let _ = drainer.on_turn_finished_and_claim_next(prompt_id, outcome, false, false);
             }
         }
     }
@@ -4820,12 +4820,28 @@ impl SessionActor {
                 }
                 PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => true,
             };
+        let drop_followups = self.exit_after_transition
+            || drop_queue_from_cancel
+            || matches!(
+                &pending,
+                PendingTurnTransition::Shutdown
+                    | PendingTurnTransition::Delete
+                    | PendingTurnTransition::Cancel {
+                        drop_queue: true,
+                        ..
+                    }
+            );
         self.emit_turn_ended_hook(&run.prompt_id, &outcome);
         let chained_next = self.turn_ctx.inbox_drainer.as_ref().and_then(|drainer| {
             if matches!(guidance_handoff, GuidanceHandoff::Handoff(_)) {
                 None
             } else {
-                drainer.on_turn_finished_and_claim_next(&run.prompt_id, &outcome, allow_chain)
+                drainer.on_turn_finished_and_claim_next(
+                    &run.prompt_id,
+                    &outcome,
+                    allow_chain,
+                    drop_followups,
+                )
             }
         });
         if self.active_turn_for_drop.as_deref() == Some(run.prompt_id.as_str()) {
@@ -5062,7 +5078,7 @@ impl SessionActor {
         );
         self.emit_turn_ended_hook(&run.prompt_id, &outcome);
         if let Some(drainer) = &self.turn_ctx.inbox_drainer {
-            let _ = drainer.on_turn_finished_and_claim_next(&run.prompt_id, &outcome, false);
+            let _ = drainer.on_turn_finished_and_claim_next(&run.prompt_id, &outcome, false, true);
         }
         if self.active_turn_for_drop.as_deref() == Some(run.prompt_id.as_str()) {
             self.active_turn_for_drop = None;
@@ -10047,7 +10063,10 @@ impl SessionActor {
                     mut release,
                     respond_to,
                 }) => {
-                    if self.running.is_some()
+                    if self.turn_ctx.bridge.tasks.has_active_tasks() {
+                        let _ = respond_to
+                            .send(Err("cannot fork while background tasks are running".into()));
+                    } else if self.running.is_some()
                         || !self.queued.is_empty()
                         || !self.config_queue.is_empty()
                         || self.has_reload_in_flight()
@@ -10737,7 +10756,7 @@ impl Drop for SessionActor {
             });
             self.emit_turn_ended_hook(&turn_id, &outcome);
             if let Some(drainer) = &self.turn_ctx.inbox_drainer {
-                let _ = drainer.on_turn_finished_and_claim_next(&turn_id, &outcome, false);
+                let _ = drainer.on_turn_finished_and_claim_next(&turn_id, &outcome, false, true);
             }
         }
         let remaining: Vec<_> = self.queued.drain(..).collect();
@@ -11874,6 +11893,7 @@ mod tests {
                 finished_turn_id: &str,
                 outcome: &TurnOutcome,
                 allow_chain: bool,
+                _drop_followups: bool,
             ) -> Option<super::super::NextAgentTurn> {
                 self.finished.lock().unwrap().push((
                     finished_turn_id.to_string(),
@@ -12573,6 +12593,7 @@ mod tests {
                 _finished_turn_id: &str,
                 _outcome: &super::TurnOutcome,
                 _allow_chain: bool,
+                _drop_followups: bool,
             ) -> Option<super::super::NextAgentTurn> {
                 None
             }
@@ -12654,6 +12675,7 @@ mod tests {
                 _finished_turn_id: &str,
                 _outcome: &super::TurnOutcome,
                 _allow_chain: bool,
+                _drop_followups: bool,
             ) -> Option<super::super::NextAgentTurn> {
                 None
             }
@@ -12973,6 +12995,7 @@ mod tests {
                 finished_turn_id: &str,
                 _outcome: &super::TurnOutcome,
                 _allow_chain: bool,
+                _drop_followups: bool,
             ) -> Option<super::super::NextAgentTurn> {
                 self.0.lock().unwrap().push(finished_turn_id.to_string());
                 None
@@ -13558,6 +13581,7 @@ mod tests {
                 finished_turn_id: &str,
                 outcome: &TurnOutcome,
                 allow_chain: bool,
+                _drop_followups: bool,
             ) -> Option<super::super::NextAgentTurn> {
                 self.calls.lock().unwrap().push((
                     finished_turn_id.to_string(),
@@ -14830,6 +14854,7 @@ mod tests {
                 finished_turn_id: &str,
                 outcome: &TurnOutcome,
                 allow_chain: bool,
+                _drop_followups: bool,
             ) -> Option<super::super::NextAgentTurn> {
                 self.drain_events_into_log("before_finished_claim");
                 self.log.lock().unwrap().push(format!(
@@ -15154,6 +15179,7 @@ mod tests {
                 finished_turn_id: &str,
                 outcome: &TurnOutcome,
                 allow_chain: bool,
+                _drop_followups: bool,
             ) -> Option<super::super::NextAgentTurn> {
                 self.finished.lock().unwrap().push((
                     finished_turn_id.to_string(),

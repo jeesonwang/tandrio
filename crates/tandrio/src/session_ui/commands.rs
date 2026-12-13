@@ -34,7 +34,7 @@ use super::overlay_build::{
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
     cancellable_busy, dismiss_delete_overlay, handle_exit_with_warnings,
-    has_active_or_pending_background_tasks, reject_compact_message, reject_fork_message,
+    has_active_background_tasks, reject_compact_message, reject_fork_message,
     reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
     session_busy, session_is_empty, start_fork_replace, start_rewind, SessionReplaceRequest,
 };
@@ -685,7 +685,7 @@ impl SessionRuntime {
                     session_operation_error(view, "cannot fork while reload is running");
                     return None;
                 }
-                let tasks_busy = has_active_or_pending_background_tasks(&self.handle);
+                let tasks_busy = has_active_background_tasks(&self.handle);
                 if session_busy(
                     &self.queue,
                     &self.compact_rx,
@@ -827,27 +827,18 @@ impl SessionRuntime {
                 }
                 let last = picks.last().expect("non-empty rewind picks").prompt_index;
                 self.pending_rewind = Some(last);
-                let has_bg_taint = self
-                    .handle
-                    .open_checkpoint_taints()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|t| matches!(t, chat::rewind::CheckpointTaint::BackgroundTask));
-                let has_live_or_unconfirmed_tasks = !self.handle.running_tasks().is_empty()
-                    || self
-                        .handle
-                        .tasks()
-                        .map(|t| {
-                            t.snapshots().iter().any(|s| s.status.is_running())
-                                || t.undelivered_count() > 0
-                        })
-                        .unwrap_or(false);
-                let warning = if has_bg_taint || has_live_or_unconfirmed_tasks {
-                    Some("files modified by background tasks are not rolled back".to_string())
-                } else {
-                    None
+                let preview = match self.handle.rewind_preview().await {
+                    Ok(preview) => preview,
+                    Err(err) => {
+                        self.pending_rewind = None;
+                        session_operation_error(
+                            view,
+                            &format!("rewind history is unavailable: {err}"),
+                        );
+                        return None;
+                    }
                 };
-                view.set_rewind_background_warning(warning);
+                view.set_rewind_preview(preview);
                 let _ = view.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
                     points: picks,
                 }));

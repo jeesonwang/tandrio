@@ -841,8 +841,8 @@ impl SessionView for TuiView {
         self.rail_task_demand && self.rail_frame_valid && !self.modal_card_open()
     }
 
-    fn set_rewind_background_warning(&mut self, warning: Option<String>) {
-        self.overlays.rewind_background_warning = warning;
+    fn set_rewind_preview(&mut self, preview: shell::RewindPreview) {
+        self.overlays.rewind_preview = preview;
     }
 
     fn bind_changes(&mut self, session_id: &str) {

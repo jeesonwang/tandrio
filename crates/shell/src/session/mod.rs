@@ -89,7 +89,7 @@ pub(crate) use handle::{EffectivePermissionRefresher, SessionRef};
 #[cfg(any(test, feature = "test-support"))]
 pub use model_switch::ModelSwitchTestPause;
 pub use model_switch::{ModelSwitchError, ModelSwitchFitStatus, ModelSwitchSuccess};
-pub use rewind_state::RewindState;
+pub use rewind_state::{RewindPreview, RewindState};
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
     thinking_for_snapshot, RouteMemoryState,

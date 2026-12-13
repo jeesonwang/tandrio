@@ -190,7 +190,7 @@ impl TuiView {
                 OverlayOpen::Delete => {
                     self.cancel_esc_arm();
                     self.overlays.rewind = None;
-                    self.overlays.rewind_background_warning = None;
+                    self.overlays.rewind_preview = Default::default();
                     self.dismiss_rewind_delete_card_peers();
                     let ack = self.overlays.open(OverlayOpen::Delete);
                     self.dirty = true;

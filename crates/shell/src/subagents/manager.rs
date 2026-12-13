@@ -593,9 +593,15 @@ impl AgentInboxDrainer for AgentInboxDrainerSlot {
         finished_turn_id: &str,
         outcome: &TurnOutcome,
         allow_chain: bool,
+        drop_followups: bool,
     ) -> Option<NextAgentTurn> {
         self.bound().and_then(|drainer| {
-            drainer.on_turn_finished_and_claim_next(finished_turn_id, outcome, allow_chain)
+            drainer.on_turn_finished_and_claim_next(
+                finished_turn_id,
+                outcome,
+                allow_chain,
+                drop_followups,
+            )
         })
     }
 
@@ -2289,6 +2295,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         finished_turn_id: &str,
         outcome: &TurnOutcome,
         allow_chain: bool,
+        drop_followups: bool,
     ) -> Option<NextAgentTurn> {
         let shared = self.shared.upgrade()?;
         let session_id = self.resolve_session_id()?;
@@ -2374,7 +2381,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(entry) = state.pending_initial_turns.get_mut(&session_id) {
                 if entry.runtime_gen == self.runtime_gen && entry.turn_id == finished_turn_id {
-                    entry.early_terminal = Some((outcome.clone(), allow_chain));
+                    entry.early_terminal = Some((outcome.clone(), allow_chain, drop_followups));
                     return None;
                 }
             }
@@ -2384,6 +2391,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
                 outcome,
                 resolved_terminal,
                 allow_chain,
+                drop_followups,
             );
             let mut should_emit_claim = false;
             let claimed_record = if next.is_some() {
@@ -3830,7 +3838,11 @@ impl AgentTreeManager {
             child_session_id.clone(),
             caller_session_id.to_string(),
             canonical_path.clone(),
-            task_name.to_string(),
+            canonical_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(task_name)
+                .to_owned(),
             spawned.config.role.name.clone(),
             effective_fork_turns,
         );
@@ -8095,16 +8107,13 @@ impl AgentTreeManager {
         let barrier = TreeBarrierScope::enter(&self.shared);
         let (memory, memory_content) = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            if state.has_open_agents() {
+            if state.fork_is_busy() {
                 return Err(SubagentError::Runtime("subagent tree is busy".into()));
             }
             let mut memory = BTreeMap::new();
             for (sid, node) in &state.nodes_by_session {
                 if node.is_root() {
                     continue;
-                }
-                if node.in_flight_delivery_count > 0 || node.inbox.has_any_pending() {
-                    return Err(SubagentError::Runtime("subagent tree is busy".into()));
                 }
                 if node.creation_config.is_some() {
                     if let Ok(rec) =
@@ -8741,7 +8750,12 @@ fn persist_shutdown_node(
             node.finish_segment();
             node.status = AgentStatus::Shutdown;
             node.resumable = false;
-            node.inbox.clear_pending_followups();
+            if !resident && node.in_flight_delivery_count == 0 {
+                // The actor has stopped and this identity can never be reloaded.
+                node.inbox = Default::default();
+            } else {
+                node.inbox.clear_pending_followups();
+            }
             node.updated_at = utc_now();
             (
                 node_to_record(node, resident).ok(),
@@ -9466,7 +9480,7 @@ async fn commit_accepted_spawn_parts(
                     pending.early_terminal
                 });
                 let mut early_dispatch = None;
-                if let Some((outcome, _allow_chain)) = early {
+                if let Some((outcome, _allow_chain, drop_followups)) = early {
                     let resolved_terminal = if let Some(final_text) = completed_turn_text(&outcome)
                     {
                         state
@@ -9498,6 +9512,7 @@ async fn commit_accepted_spawn_parts(
                         &outcome,
                         resolved_terminal,
                         false,
+                        drop_followups,
                     );
                     if let Some(node) = state.nodes_by_session.get_mut(&ctx.child_session_id) {
                         node.resumable = node.session_path.is_some()

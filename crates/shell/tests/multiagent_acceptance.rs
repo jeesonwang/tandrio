@@ -1594,7 +1594,7 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
             "raw UUID {raw_uuid} must be NotFound"
         );
     }
-    for bad_path in ["", "/root/", ".", "..", "root", "BadUpper", "bad-dash"] {
+    for bad_path in ["", "/root/", ".", "..", "root", "BadUpper", "bad--dash"] {
         let res = ctrl
             .send_agent_message(
                 bad_path,
@@ -6154,24 +6154,6 @@ async fn s9_09_persistence_and_lazy_reload() {
     );
     assert_eq!(creates2.load(Ordering::SeqCst), 0);
 
-    // NameConflict still applies to persisted unloaded path `/root/build` (stable identity!).
-    assert!(matches!(
-        ctrl2
-            .spawn_agent(
-                "build",
-                "dup".into(),
-                None,
-                Some(ForkTurns::None),
-                None,
-                None,
-                None,
-                "dup",
-                &cancel
-            )
-            .await,
-        Err(SubagentError::NameConflict(_))
-    ));
-
     // Lazy note to `/root/build/recovery` does NOT load child OR ancestor `/root/build`!
     ctrl2
         .send_agent_message(
@@ -6271,6 +6253,27 @@ async fn s9_09_persistence_and_lazy_reload() {
         );
     }
 
+    // Repeated names retain the persisted unloaded path and allocate a fresh one.
+    let duplicate = ctrl2
+        .spawn_agent(
+            "build",
+            "dup".into(),
+            None,
+            Some(ForkTurns::None),
+            None,
+            None,
+            None,
+            "dup",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.task_name, "/root/build-2");
+    wait_for_status(ctrl2.as_ref(), "/root/build-2", AgentStatus::Completed).await;
+    assert_eq!(
+        snap_by_path(ctrl2.as_ref(), "/root/build").await.session_id,
+        b2_failed.session_id
+    );
     root2.shutdown().await.unwrap();
 
     // Test 2: Unsupported metadata version (`version: 99`) in subagents dir is REJECTED on reopen!

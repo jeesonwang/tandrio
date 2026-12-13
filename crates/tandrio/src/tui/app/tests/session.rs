@@ -1166,11 +1166,73 @@ async fn oversize_file_list_fails_without_unbounded_decode() {
 }
 
 #[test]
+fn rewind_only_blocks_affected_points_while_agents_are_open() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut v = TuiView::headless_for_test(80, 24);
+    let live = std::sync::Arc::new(AtomicBool::new(true));
+    let probe = live.clone();
+    v.set_rewind_preview(shell::RewindPreview {
+        last_subagent: Some(1),
+        open_agents: Some(std::sync::Arc::new(move || probe.load(Ordering::Relaxed))),
+        ..Default::default()
+    });
+    v.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
+        points: (1..=2)
+            .map(|prompt_index| crate::ui::RewindPick {
+                prompt_index,
+                preview: format!("turn {prompt_index}"),
+            })
+            .collect(),
+    }));
+    assert!(!v.overlays.rewind_blocked());
+    v.handle_crossterm(key_code(KeyCode::Up));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "Wait for subagents"));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(v.handle_crossterm(key('y')).is_none());
+    live.store(false, Ordering::Relaxed);
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "subagent file changes will be kept"));
+    assert!(matches!(
+        v.handle_crossterm(key('y')),
+        Some(InputEvent::RewindConfirm { target: 1 })
+    ));
+
+    let mut narrow = TuiView::headless_for_test(36, 24);
+    let active_tasks = std::sync::Arc::new(AtomicBool::new(true));
+    let task_probe = active_tasks.clone();
+    narrow.set_rewind_preview(shell::RewindPreview {
+        last_subagent: Some(1),
+        active_tasks: Some(std::sync::Arc::new(move || {
+            task_probe.load(Ordering::Relaxed)
+        })),
+        ..Default::default()
+    });
+    narrow.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
+        points: vec![crate::ui::RewindPick {
+            prompt_index: 1,
+            preview: "turn 1".into(),
+        }],
+    }));
+    let _ = narrow.draw();
+    let narrow_text = buffer_text(&narrow);
+    assert!(narrow_text.contains("Rewind · "), "{narrow_text}");
+    assert!(narrow_text.contains('…'), "{narrow_text}");
+    active_tasks.store(false, Ordering::Relaxed);
+    assert_eq!(
+        narrow.overlays.rewind_warning(),
+        Some("subagent file changes will be kept")
+    );
+}
+
+#[test]
 fn rewind_with_background_task_warns_user_without_blocking_confirm_and_shows_report_advisory() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.set_rewind_background_warning(Some(
-        "files modified by background tasks are not rolled back".into(),
-    ));
+    v.set_rewind_preview(shell::RewindPreview {
+        active_tasks: Some(std::sync::Arc::new(|| true)),
+        ..Default::default()
+    });
     v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
         target: 2,
         preview: "latest turn".into(),

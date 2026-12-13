@@ -760,7 +760,7 @@ pub trait AgentControl: Send + Sync {
 #[serde(deny_unknown_fields)]
 pub struct SpawnAgentArgs {
     #[schemars(
-        description = "Unique lowercase task name under the caller, e.g. reviewer-tests or reviewer_tests. Use [a-z0-9_]+(-[a-z0-9_]+)*. Avoid 'root' and agent IDs."
+        description = "Lowercase task name under the caller, e.g. reviewer-tests or reviewer_tests. Use [a-z0-9_]+(-[a-z0-9_]+)*. Avoid 'root' and agent IDs."
     )]
     pub task_name: String,
     #[schemars(
@@ -926,7 +926,7 @@ impl Tool for SpawnAgentTool {
     fn description(&self) -> &'static str {
         "Spawn a child agent under the caller and return once its path and initial task are accepted.\n\n\
          Usage notes:\n\
-         - task_name must be unique under the caller. Use lowercase letters, digits, underscores and single internal hyphens. 'root' and agent IDs are reserved.\n\
+         - Active names are reserved. Reusing a finished task_name adds a numeric suffix. Use the returned path for follow-ups. Use lowercase letters, digits, underscores and single internal hyphens. 'root' and agent IDs are reserved.\n\
          - message must be non-blank and at most 64 KiB of UTF-8 bytes; newlines are preserved.\n\
          - fork_turns defaults to the role's fork_turns or 'all' (inherit parent prefix up to this call) or can be 'none'.\n\
          - For a full-history fork, state the task and refer to files or line ranges instead of repeating diffs already in the parent conversation.\n\

@@ -101,7 +101,7 @@ pub(crate) struct OverlayHost {
     pub(crate) queue_yielded: bool,
     pub queue_prev_len: usize,
     pub rewind: Option<RewindState>,
-    pub rewind_background_warning: Option<String>,
+    pub rewind_preview: shell::RewindPreview,
     pub delete: Option<DeleteState>,
     pub settings: Option<SettingsSnapshot>,
     pub tasks: Option<TasksState>,
@@ -135,7 +135,7 @@ impl Default for OverlayHost {
             queue_yielded: false,
             queue_prev_len: 0,
             rewind: None,
-            rewind_background_warning: None,
+            rewind_preview: Default::default(),
             delete: None,
             settings: None,
             tasks: None,
@@ -148,6 +148,30 @@ impl Default for OverlayHost {
 }
 
 impl OverlayHost {
+    pub(crate) fn rewind_blocked(&self) -> bool {
+        self.rewind
+            .as_ref()
+            .and_then(RewindState::target)
+            .is_some_and(|target| self.rewind_preview.blocked(target))
+    }
+
+    pub(crate) fn rewind_warning(&self) -> Option<&'static str> {
+        let target = self.rewind.as_ref()?.target()?;
+        if self.rewind_preview.blocked(target) {
+            return Some("Wait for subagents to finish");
+        }
+        match (
+            self.rewind_preview.last_subagent >= Some(target),
+            self.rewind_preview.has_active_tasks()
+                || self.rewind_preview.last_background >= Some(target),
+        ) {
+            (true, true) => Some("subagent and background task file changes will be kept"),
+            (true, false) => Some("subagent file changes will be kept"),
+            (false, true) => Some("files modified by background tasks are not rolled back"),
+            (false, false) => None,
+        }
+    }
+
     pub fn open(&mut self, cmd: OverlayOpen) -> OverlayAck {
         match cmd {
             OverlayOpen::Help { session_id } => {
@@ -384,7 +408,7 @@ impl OverlayHost {
             OverlayKind::Queue => self.hide_queue(),
             OverlayKind::Rewind => {
                 self.rewind = None;
-                self.rewind_background_warning = None;
+                self.rewind_preview = Default::default();
             }
             OverlayKind::Delete => self.delete = None,
             OverlayKind::Settings => self.settings = None,
@@ -424,7 +448,7 @@ impl OverlayHost {
         self.rename = None;
         self.hide_queue();
         self.rewind = None;
-        self.rewind_background_warning = None;
+        self.rewind_preview = Default::default();
         self.delete = None;
         self.settings = None;
         self.tasks = None;
@@ -534,13 +558,14 @@ impl OverlayHost {
             return event;
         }
         if self.rewind.is_some() {
-            let event = rewind::handle_key(self.rewind.as_mut().unwrap(), key, ctx);
+            let blocked = self.rewind_blocked();
+            let event = rewind::handle_key(self.rewind.as_mut().unwrap(), key, ctx, blocked);
             if matches!(
                 event,
                 Some(InputEvent::RewindConfirm { .. } | InputEvent::RewindCancel)
             ) {
                 self.rewind = None;
-                self.rewind_background_warning = None;
+                self.rewind_preview = Default::default();
             }
             return event;
         }
@@ -929,7 +954,7 @@ impl OverlayHost {
                 .map(|s| {
                     s.row_count()
                         + usize::from(
-                            self.rewind_background_warning.is_some()
+                            self.rewind_warning().is_some()
                                 && matches!(s, RewindState::Confirm { .. }),
                         )
                 })

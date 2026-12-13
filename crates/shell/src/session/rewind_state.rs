@@ -49,6 +49,37 @@ struct ActiveRewind {
     opened_for_background_wake: bool,
 }
 
+/// Latest affected prompt per category. A rewind removes the entire suffix.
+#[derive(Default)]
+pub struct RewindPreview {
+    pub last_subagent: Option<u64>,
+    pub last_background: Option<u64>,
+    pub open_agents: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub active_tasks: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl RewindPreview {
+    fn include(&mut self, point: &RewindPoint) {
+        for taint in &point.taints {
+            let latest = match taint {
+                CheckpointTaint::Subagent { .. } => &mut self.last_subagent,
+                CheckpointTaint::BackgroundTask => &mut self.last_background,
+                _ => continue,
+            };
+            *latest = (*latest).max(Some(point.prompt_index));
+        }
+    }
+
+    /// Recheck live activity even when the picker has been open for a while.
+    pub fn blocked(&self, target: u64) -> bool {
+        self.last_subagent >= Some(target) && self.open_agents.as_ref().is_some_and(|probe| probe())
+    }
+
+    pub fn has_active_tasks(&self) -> bool {
+        self.active_tasks.as_ref().is_some_and(|probe| probe())
+    }
+}
+
 pub struct RewindState {
     session_path: PathBuf,
     extra_roots: Vec<PathBuf>,
@@ -366,6 +397,23 @@ impl RewindState {
         }
     }
 
+    pub(super) async fn preview(&self) -> Result<RewindPreview, String> {
+        let mut preview = RewindPreview {
+            open_agents: Some(self.open_agents.lock().expect("open agents").clone()),
+            ..Default::default()
+        };
+        for point in load_points(&self.points_path())
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            preview.include(&point);
+        }
+        if let Some(point) = &self.active.lock().expect("rewind point").current {
+            preview.include(point);
+        }
+        Ok(preview)
+    }
+
     pub fn open_taints(&self) -> Option<Vec<CheckpointTaint>> {
         self.active
             .lock()
@@ -544,6 +592,31 @@ mod tests {
             paths.iter().any(|path| path.ends_with("edited.rs")),
             "{paths:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn preview_uses_committed_ranges_and_live_agent_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = RewindState::new(dir.path().join("s.jsonl"));
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let probe = live.clone();
+        state.set_open_agents_probe(Arc::new(move || {
+            probe.load(std::sync::atomic::Ordering::Relaxed)
+        }));
+        state.begin_prompt(2);
+        state.mark_taint(CheckpointTaint::Subagent {
+            reason: "spawn".into(),
+        });
+        state.finalize().await.unwrap();
+        state.begin_prompt(4);
+        state.mark_taint(CheckpointTaint::BackgroundTask);
+        state.finalize().await.unwrap();
+        let preview = state.preview().await.unwrap();
+        assert_eq!(preview.last_background, Some(4));
+        assert!(preview.blocked(2));
+        assert!(!preview.blocked(3));
+        live.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!preview.blocked(2));
     }
 
     #[tokio::test]

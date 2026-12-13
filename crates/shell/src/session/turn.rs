@@ -4343,6 +4343,7 @@ mod tests {
                 finished_turn_id: &str,
                 outcome: &TurnOutcome,
                 allow_chain: bool,
+                _drop_followups: bool,
             ) -> Option<NextAgentTurn> {
                 self.finished_calls.lock().unwrap().push((
                     finished_turn_id.to_string(),

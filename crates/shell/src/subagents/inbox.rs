@@ -145,7 +145,13 @@ impl NodeInbox {
             .map(|env| env.draft.body.clone())
     }
 
-    /// Drops queued `Followup` envelopes when an agent enters `Shutdown` and can no longer chain turns.
+    pub(super) fn discard_followup(&mut self, message_id: &str) {
+        self.pending.retain(|env| {
+            env.draft.kind != AgentMessageKind::Followup || env.draft.message_id != message_id
+        });
+    }
+
+    /// Drop queued work while preserving passive messages.
     pub fn clear_pending_followups(&mut self) {
         self.pending
             .retain(|env| env.draft.kind != AgentMessageKind::Followup);

@@ -1909,6 +1909,18 @@ impl SessionHandle {
             .unwrap_or(0)
     }
 
+    /// Summarize persisted checkpoints once for the rewind picker.
+    pub async fn rewind_preview(&self) -> Result<super::RewindPreview, String> {
+        let mut preview = match &self.rewind {
+            Some(state) => state.preview().await?,
+            None => super::RewindPreview::default(),
+        };
+        if let Some(tasks) = self.tasks() {
+            preview.active_tasks = Some(Arc::new(move || tasks.has_active_tasks()));
+        }
+        Ok(preview)
+    }
+
     pub fn open_checkpoint_taints(&self) -> Option<Vec<CheckpointTaint>> {
         self.rewind.as_ref().and_then(|rewind| rewind.open_taints())
     }

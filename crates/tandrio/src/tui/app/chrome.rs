@@ -410,6 +410,9 @@ impl TuiView {
             )
         } else if let Some(state) = self.overlays.rewind.as_ref() {
             match state {
+                _ if self.overlays.rewind_blocked() => {
+                    ActionHints::new("↑/↓ select · Esc cancel", "Esc cancel")
+                }
                 RewindState::Picker { points, selected } => list_action_hints(
                     !points.is_empty(),
                     points.get(*selected).map(|_| "Enter review"),

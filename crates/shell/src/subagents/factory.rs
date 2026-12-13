@@ -1376,6 +1376,7 @@ mod tests {
             _finished_turn_id: &str,
             outcome: &TurnOutcome,
             _allow_chain: bool,
+            _drop_followups: bool,
         ) -> Option<NextAgentTurn> {
             if let Some(tx) = self.finished_tx.lock().unwrap().take() {
                 let _ = tx.send(outcome.clone());

@@ -252,6 +252,12 @@ impl TreeNode {
         }
     }
 
+    fn has_pending_work(&self) -> bool {
+        matches!(self.status, AgentStatus::PendingInit | AgentStatus::Running)
+            || self.inbox.has_pending_followup()
+            || self.in_flight_delivery_count > 0
+    }
+
     pub fn is_root(&self) -> bool {
         self.parent_session_id.is_none() || self.canonical_path == AgentPath::ROOT_STR
     }
@@ -1104,7 +1110,7 @@ struct AdmittedTurn {
 pub(crate) struct PendingInitialTurn {
     pub runtime_gen: u64,
     pub turn_id: String,
-    pub early_terminal: Option<(TurnOutcome, bool)>,
+    pub early_terminal: Option<(TurnOutcome, bool, bool)>,
     pub committed_assistant_message: Option<(String, bool)>,
 }
 
@@ -1252,6 +1258,31 @@ impl TreeState {
         self.reserved_slots.load(Ordering::SeqCst)
     }
 
+    fn node_is_open(&self, sid: &str, node: &TreeNode) -> bool {
+        if node.is_root() {
+            return false;
+        }
+        if node.status == AgentStatus::Shutdown {
+            return self.runtimes_by_session.contains_key(sid) || node.in_flight_delivery_count > 0;
+        }
+        node.has_pending_work()
+            || self
+                .runtimes_by_session
+                .get(sid)
+                .is_some_and(|rt| rt.active_turn_id.is_some() || rt.stopping || rt.stop_failed)
+    }
+
+    pub(super) fn fork_is_busy(&self) -> bool {
+        // Passive mail stays with the source session; forked agents are read-only history.
+        // Only active turns, queued follow-ups, stopping runtimes, or in-flight deliveries
+        // can still mutate a child transcript.
+        self.has_open_agents()
+            || self
+                .nodes_by_session
+                .values()
+                .any(|node| !node.is_root() && node.in_flight_delivery_count > 0)
+    }
+
     pub fn has_open_agents(&self) -> bool {
         if self.reserved_slots() > 0 {
             return true;
@@ -1263,17 +1294,9 @@ impl TreeState {
         {
             return true;
         }
-        self.nodes_by_session.iter().any(|(sid, node)| {
-            if node.is_root() {
-                return false;
-            }
-            if node.status == AgentStatus::Shutdown {
-                return self.runtimes_by_session.contains_key(sid);
-            }
-            matches!(node.status, AgentStatus::PendingInit | AgentStatus::Running)
-                || node.inbox.has_pending_followup()
-                || node.in_flight_delivery_count > 0
-        })
+        self.nodes_by_session
+            .iter()
+            .any(|(sid, node)| self.node_is_open(sid, node))
     }
 
     /// Collects `seed_ids` and all of their `parent_session_id` ancestors upward (cycle-safe).
@@ -1400,11 +1423,34 @@ impl TreeState {
         let child_path = parent_path
             .child(task_name)
             .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
-        let canonical_path = child_path.as_str().to_string();
-        if state.path_to_session.contains_key(&canonical_path) {
-            return Err(SubagentError::NameConflict(format!(
-                "an agent with path '{canonical_path}' already exists"
-            )));
+        let mut canonical_path = child_path.as_str().to_string();
+        if let Some(entry) = state.path_to_session.get(&canonical_path) {
+            let historical = match entry {
+                PathEntry::ReservedPlaceholder => false,
+                PathEntry::Committed(sid) => state
+                    .nodes_by_session
+                    .get(sid)
+                    .is_some_and(|node| node.history_only || !state.node_is_open(sid, node)),
+            };
+            if !historical {
+                return Err(SubagentError::NameConflict(format!(
+                    "an agent with path '{canonical_path}' already exists"
+                )));
+            }
+            // Keep every persisted identity addressable. Allocate and reserve under
+            // the same lock, including concurrent retries with distinct call IDs.
+            for suffix in 2usize.. {
+                let name = format!("{task_name}-{suffix}");
+                // A numeric suffix can make an otherwise valid hex name look like an ID.
+                let candidate = parent_path
+                    .child(&name)
+                    .or_else(|_| parent_path.child(&format!("{task_name}_{suffix}")))
+                    .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
+                if !state.path_to_session.contains_key(candidate.as_str()) {
+                    canonical_path = candidate.as_str().to_owned();
+                    break;
+                }
+            }
         }
         state
             .path_to_session
@@ -1454,17 +1500,12 @@ impl TreeState {
             if node.is_root() {
                 continue;
             }
-            if matches!(node.status, AgentStatus::PendingInit | AgentStatus::Running) {
-                continue;
-            }
-            if runtime.active_turn_id.is_some()
+            if node.has_pending_work()
+                || runtime.active_turn_id.is_some()
                 || runtime.stopping
                 || runtime.stop_failed
                 || runtime.permission_waiting_count.load(Ordering::SeqCst) > 0
             {
-                continue;
-            }
-            if node.inbox.has_pending_followup() || node.in_flight_delivery_count > 0 {
                 continue;
             }
             candidates.push(EvictionCandidate {
@@ -1790,6 +1831,7 @@ impl TreeState {
             outcome,
             None,
             allow_chain,
+            false,
         )
     }
 
@@ -1800,6 +1842,7 @@ impl TreeState {
         outcome: &TurnOutcome,
         resolved_terminal: Option<(AgentTurnStatus, Option<String>, bool)>,
         allow_chain: bool,
+        drop_followups: bool,
     ) -> Option<NextAgentTurn> {
         let (runtime_gen, stopping, active_turn_id) = {
             let rt = self.runtimes_by_session.get(session_id)?;
@@ -1845,6 +1888,15 @@ impl TreeState {
 
         let (full_message, full_truncated) = committed_assistant_message
             .map_or((None, false), |(text, truncated)| (Some(text), truncated));
+        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            if drop_followups {
+                node.inbox.clear_pending_followups();
+            } else if matches!(outcome, TurnOutcome::Cancelled | TurnOutcome::Error { .. }) {
+                if let Some(origin) = admitted_origin_message_id.as_deref() {
+                    node.inbox.discard_followup(origin);
+                }
+            }
+        }
         let followup_meta = self.nodes_by_session.get(session_id).and_then(|node| {
             node.inbox.first_pending_followup().map(|env| {
                 (
@@ -1858,15 +1910,10 @@ impl TreeState {
             .nodes_by_session
             .get(session_id)
             .is_some_and(|node| node.status == AgentStatus::Shutdown);
-        let unconsumed_failing_origin = matches!(outcome, TurnOutcome::Error { .. })
-            && followup_meta.as_ref().is_some_and(|(mid, _, _)| {
-                admitted_origin_message_id.as_deref() == Some(mid.as_str())
-            });
         let can_chain = self.admission_mode == AdmissionMode::Open
             && !stopping
             && !is_shutdown
             && allow_chain
-            && !unconsumed_failing_origin
             && followup_meta.is_some();
 
         if can_chain {
@@ -2934,6 +2981,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn historical_names_get_unique_paths_and_reservations_roll_back() {
+        let tree = TreeState::new_shared("root-1", 4);
+        {
+            let mut state = tree.lock().unwrap();
+            seed_resident_child(&mut state, "a", "reviewer", AgentStatus::Completed, 0);
+            seed_resident_child(&mut state, "b", "reviewer-2", AgentStatus::Running, 1);
+            seed_resident_child(&mut state, "c", "agent-abc", AgentStatus::Errored, 2);
+            state.nodes_by_session.get_mut("a").unwrap().history_only = true;
+            state.runtimes_by_session.remove("a");
+        }
+        let reserve = |name: &str| TreeState::reserve_path(&tree, "root-1", name);
+        assert!(matches!(
+            reserve("reviewer-2"),
+            Err(SubagentError::NameConflict(_))
+        ));
+        let first = reserve("reviewer").unwrap();
+        assert_eq!(first.canonical_path(), "/root/reviewer-3");
+        let second = reserve("reviewer").unwrap();
+        assert_eq!(second.canonical_path(), "/root/reviewer-4");
+        drop(first);
+        assert_eq!(
+            reserve("reviewer").unwrap().canonical_path(),
+            "/root/reviewer-3"
+        );
+        assert_eq!(
+            reserve("agent-abc").unwrap().canonical_path(),
+            "/root/agent-abc_2"
+        );
+        assert_eq!(
+            tree.lock()
+                .unwrap()
+                .resolve_target("root-1", "reviewer")
+                .unwrap(),
+            "a"
+        );
+        {
+            let mut state = tree.lock().unwrap();
+            seed_resident_child(&mut state, "d", "stopping-child", AgentStatus::Completed, 3);
+            state
+                .runtimes_by_session
+                .get_mut("d")
+                .unwrap()
+                .mark_stopping();
+            seed_resident_child(&mut state, "e", "failed-stop", AgentStatus::Shutdown, 4);
+            state
+                .runtimes_by_session
+                .get_mut("e")
+                .unwrap()
+                .mark_stop_failed();
+        }
+        assert!(matches!(
+            reserve("stopping-child"),
+            Err(SubagentError::NameConflict(_))
+        ));
+        assert!(matches!(
+            reserve("failed-stop"),
+            Err(SubagentError::NameConflict(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn two_phase_path_reservation_raii_guards_and_admission_fence() {
         let tree = TreeState::new_shared("root-1", 1);
 
@@ -3334,6 +3442,154 @@ mod tests {
 
     #[test]
     fn finish_turn_error_before_consuming_origin_message_id_does_not_rechain() {
+        check_retired_followup(
+            TurnOutcome::Error {
+                message: "before drain".into(),
+            },
+            true,
+            false,
+            AgentStatus::Errored,
+        );
+    }
+
+    #[test]
+    fn failed_origin_does_not_discard_later_work_or_notes() {
+        let mut tree = TreeState::new("root-1", 2);
+        seed_resident_child(&mut tree, "a", "a", AgentStatus::Completed, 0);
+        let node = tree.nodes_by_session.get_mut("a").unwrap();
+        for (id, kind, timing) in [
+            ("bad", AgentMessageKind::Followup, DeliveryTiming::Steer),
+            ("note", AgentMessageKind::Message, DeliveryTiming::Note),
+            ("next", AgentMessageKind::Followup, DeliveryTiming::Queue),
+        ] {
+            node.inbox.enqueue(msg_draft(id, kind, "a"), timing);
+        }
+        let permit = tree.execution_pool.acquire().unwrap();
+        let generation = tree.runtimes_by_session["a"].runtime_gen;
+        tree.record_turn_started(
+            "a",
+            generation,
+            "first",
+            Some("root-1".into()),
+            Some(&permit),
+            Some("bad".into()),
+        )
+        .unwrap();
+        let next = tree
+            .finish_turn_and_claim_next(
+                "a",
+                "first",
+                &TurnOutcome::Error {
+                    message: "before drain".into(),
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(next.origin_message_id.as_deref(), Some("next"));
+        let pending = tree.nodes_by_session["a"].inbox.pending_envelopes();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|env| env.draft.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["note", "next"]
+        );
+    }
+
+    #[test]
+    fn passive_mail_only_blocks_fork_while_resident_or_delivering() {
+        let mut tree = TreeState::new("root-1", 2);
+        seed_resident_child(&mut tree, "a", "a", AgentStatus::Completed, 1);
+        for kind in [AgentMessageKind::Message, AgentMessageKind::TurnResult] {
+            tree.nodes_by_session
+                .get_mut("a")
+                .unwrap()
+                .inbox
+                .enqueue(msg_draft("passive", kind, "a"), DeliveryTiming::Note);
+        }
+        assert!(!tree.fork_is_busy());
+        tree.runtimes_by_session.remove("a");
+        assert!(!tree.fork_is_busy());
+        let node = tree.nodes_by_session.get_mut("a").unwrap();
+        assert!(node.inbox.has_any_pending());
+        node.status = AgentStatus::Shutdown;
+        assert!(!tree.fork_is_busy());
+        tree.nodes_by_session
+            .get_mut("a")
+            .unwrap()
+            .in_flight_delivery_count = 1;
+        assert!(tree.fork_is_busy());
+        tree.nodes_by_session
+            .get_mut("a")
+            .unwrap()
+            .in_flight_delivery_count = 0;
+        assert!(!tree.fork_is_busy());
+        tree.nodes_by_session.get_mut("a").unwrap().status = AgentStatus::Completed;
+        tree.nodes_by_session.get_mut("a").unwrap().inbox.enqueue(
+            msg_draft("followup", AgentMessageKind::Followup, "a"),
+            DeliveryTiming::Queue,
+        );
+        assert!(tree.fork_is_busy());
+    }
+
+    #[test]
+    fn interrupted_queue_does_not_wake_after_fork() {
+        check_retired_followup(
+            TurnOutcome::Cancelled,
+            false,
+            true,
+            AgentStatus::Interrupted,
+        );
+    }
+
+    #[test]
+    fn cancelled_without_drop_followups_preserves_later_queued_work() {
+        let mut tree = TreeState::new("root-1", 2);
+        seed_resident_child(&mut tree, "a", "a", AgentStatus::Completed, 0);
+        let node = tree.nodes_by_session.get_mut("a").unwrap();
+        for (id, kind, timing) in [
+            ("orig", AgentMessageKind::Followup, DeliveryTiming::Steer),
+            ("note", AgentMessageKind::Message, DeliveryTiming::Note),
+            ("next", AgentMessageKind::Followup, DeliveryTiming::Queue),
+        ] {
+            node.inbox.enqueue(msg_draft(id, kind, "a"), timing);
+        }
+        let permit = tree.execution_pool.acquire().unwrap();
+        let generation = tree.runtimes_by_session["a"].runtime_gen;
+        tree.record_turn_started(
+            "a",
+            generation,
+            "first",
+            Some("root-1".into()),
+            Some(&permit),
+            Some("orig".into()),
+        )
+        .unwrap();
+        let next = tree.finish_turn_and_claim_next_with_terminal(
+            "a",
+            "first",
+            &TurnOutcome::Cancelled,
+            None,
+            false,
+            false,
+        );
+        assert!(next.is_none());
+        let pending = tree.nodes_by_session["a"].inbox.pending_envelopes();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|env| env.draft.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["note", "next"]
+        );
+    }
+
+    fn check_retired_followup(
+        outcome: TurnOutcome,
+        allow_chain: bool,
+        drop_followups: bool,
+        expected: AgentStatus,
+    ) {
         let mut tree = TreeState::new("root-1", 2);
         let mut child = TreeNode::new_child(
             "root-1".into(),
@@ -3373,26 +3629,26 @@ mod tests {
             "turn-err",
             Some("root-1".into()),
             Some(&permit),
-            Some(msg_id),
+            allow_chain.then_some(msg_id),
         )
         .unwrap();
-
-        let next = tree.finish_turn_and_claim_next(
+        let next = tree.finish_turn_and_claim_next_with_terminal(
             "child-1",
             "turn-err",
-            &TurnOutcome::Error {
-                message: "boom before drain".into(),
-            },
-            true,
+            &outcome,
+            None,
+            allow_chain,
+            drop_followups,
         );
-        assert!(
-            next.is_none(),
-            "TurnOutcome::Error with unconsumed origin_message_id must not infinitely re-chain"
-        );
-        assert_eq!(
-            tree.nodes_by_session["child-1"].status,
-            AgentStatus::Errored
-        );
+        assert!(next.is_none());
+        assert_eq!(tree.nodes_by_session["child-1"].status, expected);
         drop(permit);
+        assert!(!tree.has_open_agents());
+        assert!(!tree.fork_is_busy());
+        assert!(tree.claim_stranded_followup_wakes().is_empty());
+        assert_eq!(
+            tree.eviction_candidates(&HashSet::new(), &|_| false).len(),
+            1
+        );
     }
 }
