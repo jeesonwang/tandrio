@@ -128,14 +128,15 @@ impl TuiView {
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.resume.is_some()
-            || self.overlays.prompt_history.is_some()
             || self.overlays.tasks.is_some()
             || self.overlays.agents.is_some()
             || self.overlays.changes.is_some()
     }
 
     pub(super) fn close_modal(&mut self) {
-        self.overlays.prompt_history = None;
+        if self.overlays.prompt_history.take().is_some() {
+            self.overlays.modal_list = crate::tui::modal_list::ModalListState::new();
+        }
         self.overlays.close(OverlayKind::Help);
         self.overlays.close(OverlayKind::Settings);
         self.overlays.close(OverlayKind::Mcps);

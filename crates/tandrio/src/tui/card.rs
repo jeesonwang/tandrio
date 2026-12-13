@@ -354,6 +354,8 @@ pub(crate) struct LayoutRequest {
     pub slash_rows: usize,
     /// Completion menus retain a row of the measured transcript.
     pub completion: bool,
+    /// Rows drawn above the capped list (for example, a search bar + divider).
+    pub card_header_rows: u16,
     /// Rows drawn under the capped list, such as the model name. They do not
     /// consume `MAX_BODY_ROWS`.
     pub card_footer_rows: u16,
@@ -1104,7 +1106,8 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
             .saturating_add(gap)
             .saturating_add(foot)
     } else if req.slash_rows > 0 {
-        2u16.saturating_add(req.slash_rows.min(MAX_BODY_ROWS) as u16)
+        2u16.saturating_add(req.card_header_rows)
+            .saturating_add(req.slash_rows.min(MAX_BODY_ROWS) as u16)
             .saturating_add(req.card_footer_rows)
     } else {
         0
@@ -1960,6 +1963,7 @@ mod tests {
             permission_footer_lines: 1,
             slash_rows: 0,
             completion: false,
+            card_header_rows: 0,
             card_footer_rows: 0,
             confirmation: false,
             cue: false,
@@ -2559,6 +2563,19 @@ mod tests {
         let card = layout_card(screen.card, 0, 20, 2, 0);
         assert_eq!(card.body.height, 8);
         assert_eq!(card.footer.height, 2);
+    }
+
+    #[test]
+    fn search_card_keeps_two_header_rows_and_eight_list_rows() {
+        let mut r = req(80, 24);
+        r.slash_rows = 20;
+        r.card_header_rows = 2;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.card.height, 12);
+        let card = layout_card(screen.card, 2, 20, 0, 0);
+        assert_eq!(card.header.height, 2);
+        assert_eq!(card.body.height, 8);
+        assert_eq!(card.footer.height, 0);
     }
 
     #[test]

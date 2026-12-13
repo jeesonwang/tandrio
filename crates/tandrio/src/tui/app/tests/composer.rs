@@ -33,10 +33,26 @@ fn ctrl_r_prompt_history_filters_sent_prompts_and_recalls_the_full_text() {
     assert_eq!(v.handle_crossterm(ctrl_r), None);
     v.handle_crossterm(Event::Paste("CACHE CHECK".into()));
     v.draw().unwrap();
-    assert!(popup_has(&v, "History"));
-    assert!(popup_has(&v, "Later prompt"));
-    assert!(!popup_has(&v, "Unsent draft"));
-    assert!(!popup_has(&v, "Assistant reply"));
+    assert!(v.overlays.modal_chrome.popup_area.is_none());
+    let card = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("history bottom card");
+    assert!(card.outer.y > 0, "must leave transcript visible above card");
+    assert!(
+        card.outer.height <= 12,
+        "compact card height expected, got {}",
+        card.outer.height
+    );
+    assert!(card_has(&v, "History"));
+    assert!(card_has(&v, "Later prompt"));
+    assert!(!card_has(&v, "Unsent draft"));
+    assert!(!card_has(&v, "Assistant reply"));
+    assert!(
+        buffer_has(&v, "Assistant reply"),
+        "transcript above the card should stay visible"
+    );
     assert_eq!(v.input.buffer(), "working draft");
     v.handle_crossterm(key_code(KeyCode::Down));
     assert_eq!(v.handle_crossterm(key_enter()), None);
@@ -63,6 +79,61 @@ fn ctrl_r_prompt_history_can_cancel_an_unmatched_search_without_editing_the_draf
     assert!(!buffer_has(&v, "History"));
     assert_eq!(v.input.buffer(), "working draft");
     assert_eq!(v.input.cursor(), cursor);
+}
+
+#[test]
+fn ctrl_r_prompt_history_renders_compact_bottom_card_and_cycles_matches() {
+    let mut v = TuiView::headless_for_test(90, 28);
+    for idx in 1..=12 {
+        v.echo_user(&format!("Prompt entry {idx:02}"));
+    }
+    v.set_input("draft text");
+
+    let ctrl_r = || key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    v.handle_crossterm(ctrl_r());
+    v.draw().unwrap();
+
+    assert!(v.overlays.modal_chrome.popup_area.is_none());
+    let third_row = {
+        let card = v
+            .geometry
+            .card_layout
+            .as_ref()
+            .expect("history bottom card");
+        assert_eq!(card.outer.height, 12);
+        assert_eq!(card.header.height, 2);
+        assert_eq!(card.body.height, 8);
+        assert!(card.outer.y > 0);
+        card.row_hits[2].1
+    };
+    assert!(card_has(&v, "Prompt entry 12"));
+
+    // Pressing Ctrl+R again cycles to the next match; click & wheel also move selection.
+    v.handle_crossterm(ctrl_r());
+    assert_eq!(v.overlays.modal_list.selected, 1);
+
+    v.handle_crossterm(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: third_row.x,
+        row: third_row.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    v.handle_crossterm(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: third_row.x,
+        row: third_row.y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(v.overlays.modal_list.selected, 2);
+
+    v.handle_wheel(1);
+    assert_eq!(v.overlays.modal_list.selected, 3);
+
+    v.handle_crossterm(key_enter());
+    assert_eq!(v.input.buffer(), "Prompt entry 09");
+    v.draw().unwrap();
+    assert!(v.overlays.prompt_history.is_none());
+    assert!(v.geometry.card_layout.is_none());
 }
 
 #[test]

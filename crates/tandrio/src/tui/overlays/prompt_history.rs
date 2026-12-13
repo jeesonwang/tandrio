@@ -3,20 +3,23 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::Rect;
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 use tokio::sync::oneshot;
+use unicode_width::UnicodeWidthStr;
 
-use super::{overlay_blocks_modified_char, paint_modal_leaf};
-use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
-use crate::tui::modal_list::{backspace_query, ensure_visible, push_query_paste, ModalListState};
-use crate::tui::modal_window::{
-    modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
-};
+use super::overlay_blocks_modified_char;
+use crate::tui::card::{truncate_width, MAX_BODY_ROWS};
+use crate::tui::modal_list::{backspace_query, push_query_paste, ModalListState};
+use crate::tui::search_highlight::substring_spans;
 use crate::tui::transcript::{format_replay_clock, reusable_user_text};
-use crate::tui::{TranscriptEntry, TranscriptModel};
+use crate::tui::{TranscriptEntry, TranscriptModel, DIM, FG};
+
+pub(crate) const SEARCH_HEADER_ROWS: u16 = 2;
+
+fn rgb(c: (u8, u8, u8)) -> Color {
+    Color::Rgb(c.0, c.1, c.2)
+}
 
 struct Prompt {
     text: String,
@@ -102,6 +105,14 @@ impl PromptHistory {
         self.pending.is_some()
     }
 
+    pub(crate) fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    pub(crate) fn body_row_count(&self) -> usize {
+        self.matches.len().clamp(1, MAX_BODY_ROWS)
+    }
+
     pub(crate) fn selected(&self, list: &ModalListState) -> Option<&str> {
         self.matches
             .get(list.selected)
@@ -119,6 +130,9 @@ impl PromptHistory {
         match key.code {
             KeyCode::Up => self.move_selection(list, -1),
             KeyCode::Down => self.move_selection(list, 1),
+            KeyCode::Char('r' | 'R') if key.modifiers == KeyModifiers::CONTROL => {
+                self.move_selection(list, 1)
+            }
             KeyCode::PageUp => self.move_selection(list, -page),
             KeyCode::PageDown => self.move_selection(list, page),
             KeyCode::Home => list.selected = 0,
@@ -167,28 +181,14 @@ impl PromptHistory {
         list.scroll = 0;
     }
 
-    pub(crate) fn render(
+    pub(crate) fn render_card_rows(
         &self,
-        frame: &mut Frame<'_>,
-        chrome: &mut ModalWindowState,
-        list: &mut ModalListState,
-        hits: &mut Vec<(usize, Rect, Option<String>)>,
-    ) {
-        let cfg = ModalWindowConfig {
-            title: "History",
-            shortcuts: &["↑/↓ navigate", "Enter replace", "Esc close"],
-            sizing: ModalSizing::full(),
-        };
-        let area = chrome.available_area.unwrap_or_else(|| frame.area());
-        let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
-            return;
-        };
-        let Some((search, divider, rows)) = modal_search_stack(areas.content, 0) else {
-            return;
-        };
-        chrome.search_bar_rect = Some(search);
-        paint_search_bar(frame, search, &list.query, true);
-        paint_search_divider(frame.buffer_mut(), divider);
+        list: &ModalListState,
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        if width == 0 {
+            return Vec::new();
+        }
         if self.matches.is_empty() {
             let message = if self.pending.is_some() {
                 "Loading prompt history…"
@@ -199,37 +199,40 @@ impl PromptHistory {
             } else {
                 "No matching prompts"
             };
-            frame.render_widget(Paragraph::new(message), rows);
-            return;
+            return vec![Line::from(Span::styled(
+                truncate_width(message, width),
+                Style::default().fg(rgb(DIM)),
+            ))];
         }
 
-        let page = usize::from(rows.height);
-        ensure_visible(list, self.matches.len(), page);
-        let thumb = scrollbar_thumb(list.scroll, self.matches.len(), page);
-        let width = rows.width.saturating_sub(u16::from(thumb.is_some()));
-        for (offset, &index) in self.matches.iter().skip(list.scroll).take(page).enumerate() {
-            let prompt = &self.prompts[index];
-            let label = tools::sanitize_display_text(&prompt.text)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let row_index = list.scroll + offset;
-            let area = Rect::new(rows.x, rows.y + offset as u16, width, 1);
-            let line = paint_modal_leaf(
-                &label,
-                prompt.time.as_deref().unwrap_or_default(),
-                row_index == list.selected,
-                usize::from(width),
-                None,
-                ModalListRowStyle::default(),
-                list.query.trim(),
-            );
-            hits.push((row_index, area, None));
-            frame.render_widget(Paragraph::new(line), area);
-        }
-        if let Some(thumb) = thumb {
-            paint_overlay_scrollbar(frame, rows, thumb);
-        }
+        let query = list.query.trim();
+        let base_style = Style::default().fg(rgb(FG));
+        let dim_style = Style::default().fg(rgb(DIM));
+        self.matches
+            .iter()
+            .map(|&index| {
+                let prompt = &self.prompts[index];
+                let label = tools::sanitize_display_text(&prompt.text)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let time = prompt.time.as_deref().unwrap_or("");
+                let time_w = UnicodeWidthStr::width(time);
+                if !time.is_empty() && width >= time_w.saturating_add(6) {
+                    let max_label = width.saturating_sub(time_w).saturating_sub(2);
+                    let shown = truncate_width(&label, max_label);
+                    let shown_w = UnicodeWidthStr::width(shown.as_str());
+                    let gap = width.saturating_sub(shown_w).saturating_sub(time_w).max(2);
+                    let mut spans = substring_spans(&label, &shown, query, base_style);
+                    spans.push(Span::raw(" ".repeat(gap)));
+                    spans.push(Span::styled(time.to_string(), dim_style));
+                    Line::from(spans)
+                } else {
+                    let shown = truncate_width(&label, width);
+                    Line::from(substring_spans(&label, &shown, query, base_style))
+                }
+            })
+            .collect()
     }
 }
 

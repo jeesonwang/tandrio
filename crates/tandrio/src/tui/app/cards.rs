@@ -14,6 +14,7 @@ pub(super) struct CardPresentation {
     pub(super) selected: Option<usize>,
     pub(super) is_permission: bool,
     pub(super) rename_cursor_col: Option<u16>,
+    pub(super) search_query: Option<String>,
     pub(super) scrollbar: Option<(usize, usize)>,
 }
 
@@ -34,6 +35,11 @@ impl TuiView {
             || self.overlays.effort.is_some()
             || self.overlays.permissions.is_some()
             || self.overlays.subagents.is_some()
+            || self
+                .overlays
+                .prompt_history
+                .as_ref()
+                .is_some_and(|h| h.match_count() > 0)
             || matches!(self.overlays.rewind, Some(RewindState::Picker { .. }));
         let inner_w = if cursor_gutter {
             inner_w.saturating_sub(2)
@@ -49,6 +55,7 @@ impl TuiView {
         let mut card_selected = None;
         let mut card_is_permission = false;
         let mut rename_cursor_col = None;
+        let mut search_query = None;
         let mut card_scrollbar = None;
         if let Some(state) = self.permission.as_ref().filter(|_| screen.card.height > 0) {
             let perm_inner = permission_content_width(screen.card.width as usize);
@@ -392,6 +399,33 @@ impl TuiView {
             rename_cursor_col = Some(col);
             card_layout = Some(layout);
             card_selected = Some(0);
+        } else if let Some(history) = self
+            .overlays
+            .prompt_history
+            .as_ref()
+            .filter(|_| screen.card.height > 0)
+        {
+            let header_rows = prompt_history_overlay::SEARCH_HEADER_ROWS;
+            let n = history.match_count();
+            let body_rows = n.max(1);
+            let vis = layout_card(screen.card, header_rows, body_rows, 0, 0)
+                .body
+                .height as usize;
+            crate::tui::modal_list::ensure_visible(&mut self.overlays.modal_list, n, vis);
+            let scroll = self.overlays.modal_list.scroll;
+            let content_w = inner_w.saturating_sub(usize::from(n > vis));
+            card_title = "History".to_string();
+            card_body_lines = history.render_card_rows(&self.overlays.modal_list, content_w);
+            card_scrollbar = scrollbar_thumb(scroll, n, vis);
+            card_layout = Some(layout_card(
+                screen.card,
+                header_rows,
+                card_body_lines.len(),
+                0,
+                scroll,
+            ));
+            card_selected = (n > 0).then_some(self.overlays.modal_list.selected);
+            search_query = Some(self.overlays.modal_list.query.clone());
         } else if slash_open && screen.card.height > 0 {
             let n = slash_entries.len();
             let selected = self.input.slash_index();
@@ -491,6 +525,7 @@ impl TuiView {
             selected: card_selected,
             is_permission: card_is_permission,
             rename_cursor_col,
+            search_query,
             scrollbar: card_scrollbar,
         }
     }

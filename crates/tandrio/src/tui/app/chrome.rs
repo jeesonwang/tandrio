@@ -481,6 +481,14 @@ impl TuiView {
             } else {
                 ActionHints::new("Enter save · Esc cancel", "Enter save · Esc")
             }
+        } else if let Some(history) = self.overlays.prompt_history.as_ref() {
+            list_action_hints(
+                history.match_count() > 0,
+                history
+                    .selected(&self.overlays.modal_list)
+                    .map(|_| "Enter replace"),
+                "Esc close",
+            )
         } else if self.overlays.queue_focused() {
             self.queue_action_hints()
         } else if slash_open {

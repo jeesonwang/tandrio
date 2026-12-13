@@ -330,9 +330,7 @@ impl TuiView {
             self.close_modal();
             return;
         }
-        if self.overlay_view_width() < 20 || self.overlay_view_height() < 6 {
-            return;
-        }
+        let page = self.overlay_page_step().max(1) as isize;
         let Some(history) = &mut self.overlays.prompt_history else {
             return;
         };
@@ -345,7 +343,6 @@ impl TuiView {
                 self.set_input(&text);
             }
         } else {
-            let page = self.geometry.modal_row_hits.len().max(1) as isize;
             history.handle_key(&mut self.overlays.modal_list, key, page);
         }
     }

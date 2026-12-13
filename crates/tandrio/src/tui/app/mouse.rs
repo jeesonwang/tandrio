@@ -616,6 +616,15 @@ impl TuiView {
                             self.dirty = true;
                         }
                     }
+                } else if let Some(history) = self.overlays.prompt_history.as_ref() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        if idx < history.match_count() {
+                            self.overlays.modal_list.selected = idx;
+                            self.dirty = true;
+                        }
+                    }
                 } else if self.slash_card_open() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))

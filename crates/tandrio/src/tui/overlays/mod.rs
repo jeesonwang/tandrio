@@ -67,6 +67,7 @@ pub(crate) struct OverlayCtx<'a> {
 }
 
 pub(crate) struct OverlayLayout {
+    pub prompt_history_rows: usize,
     pub copy_rows: usize,
     pub status_rows: usize,
     pub model_rows: usize,
@@ -884,6 +885,11 @@ impl OverlayHost {
 
     pub fn layout(&self) -> OverlayLayout {
         OverlayLayout {
+            prompt_history_rows: self
+                .prompt_history
+                .as_ref()
+                .map(prompt_history::PromptHistory::body_row_count)
+                .unwrap_or(0),
             copy_rows: self
                 .copy
                 .as_ref()

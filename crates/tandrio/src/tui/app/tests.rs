@@ -897,6 +897,20 @@ fn popup_has(v: &TuiView, needle: &str) -> bool {
     })
 }
 
+fn card_has(v: &TuiView, needle: &str) -> bool {
+    let Some(card) = v.geometry.card_layout.as_ref() else {
+        return false;
+    };
+    let buf = v.test_backend().buffer();
+    (card.outer.y..card.outer.bottom()).any(|y| {
+        let mut row = String::new();
+        for x in card.outer.x..card.outer.right() {
+            row.push_str(buf[(x, y)].symbol());
+        }
+        row.contains(needle)
+    })
+}
+
 fn popup_col_of(v: &TuiView, y: u16, needle: &str) -> u16 {
     let popup = v.overlays.modal_chrome.popup_area.expect("popup");
     let buf = v.test_backend().buffer();

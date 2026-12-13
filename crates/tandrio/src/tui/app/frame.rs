@@ -67,6 +67,7 @@ impl TuiView {
             0
         };
         let OverlayLayout {
+            prompt_history_rows,
             copy_rows,
             status_rows,
             model_rows,
@@ -92,6 +93,7 @@ impl TuiView {
         let fixed_slash_rows = slash_entries
             .len()
             .min(completion_limit)
+            .max(prompt_history_rows)
             .max(rewind_rows)
             .max(delete_rows)
             .max(copy_rows)
@@ -102,6 +104,11 @@ impl TuiView {
             .max(fork_rows)
             .max(rename_rows)
             .max(mention_rows);
+        let card_header_rows = if self.overlays.prompt_history.is_some() {
+            prompt_history_overlay::SEARCH_HEADER_ROWS
+        } else {
+            0
+        };
         let card_footer_rows = if self
             .overlays
             .model
@@ -123,6 +130,7 @@ impl TuiView {
             now,
             footer_width,
             fixed_slash_rows,
+            card_header_rows,
             card_footer_rows,
             buffer: &buffer,
             cursor,
@@ -315,6 +323,7 @@ impl TuiView {
             selected: card_selected,
             is_permission: card_is_permission,
             rename_cursor_col,
+            search_query: card_search_query,
             scrollbar: card_scrollbar,
         } = self.prepare_card(
             &screen,
@@ -484,11 +493,6 @@ impl TuiView {
         let changes_parent_name = self.bound_changes_parent_name.as_deref();
         let changes_state = self.overlays.changes.as_mut().filter(|_| !hide_modals);
         let agents_state = self.overlays.agents.as_mut().filter(|_| !hide_modals);
-        let prompt_history = self
-            .overlays
-            .prompt_history
-            .as_ref()
-            .filter(|_| !hide_modals);
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
             let modal_list = &mut modal_list;
@@ -729,6 +733,34 @@ impl TuiView {
                             &card_footer_lines,
                             card_selected,
                         );
+                        if let Some(query) = card_search_query.as_deref() {
+                            if layout.header.height > 0 && layout.header.width > 0 {
+                                let search_rect = Rect::new(
+                                    layout.header.x,
+                                    layout.header.y,
+                                    layout.header.width,
+                                    1,
+                                );
+                                crate::tui::modal_window::paint_search_bar(
+                                    f,
+                                    search_rect,
+                                    query,
+                                    true,
+                                );
+                                if layout.header.height >= 2 {
+                                    let divider_rect = Rect::new(
+                                        layout.header.x,
+                                        layout.header.y + 1,
+                                        layout.header.width,
+                                        1,
+                                    );
+                                    crate::tui::modal_window::paint_search_divider(
+                                        f.buffer_mut(),
+                                        divider_rect,
+                                    );
+                                }
+                            }
+                        }
                         if let Some(thumb) = draw_scrollbar {
                             paint_overlay_scrollbar(f, layout.body, thumb);
                         }
@@ -749,9 +781,6 @@ impl TuiView {
                 }
                 if let Some(agents) = agents_state {
                     agents.draw(f, chrome);
-                }
-                if let Some(history) = prompt_history {
-                    history.render(f, chrome, modal_list, modal_row_hits);
                 }
                 if draw_help {
                     if let Some(session_id) = help_session.as_deref() {
@@ -952,6 +981,7 @@ impl TuiView {
             now: Instant::now(),
             footer_width: self.content_cols(),
             fixed_slash_rows: 0,
+            card_header_rows: 0,
             card_footer_rows: 0,
             buffer,
             cursor,
@@ -1060,6 +1090,7 @@ impl TuiView {
             permission_footer_lines,
             slash_rows: card_rows.max(agents_rows),
             completion: self.slash_card_open() || self.mention_card_open(),
+            card_header_rows: measure.card_header_rows,
             card_footer_rows: measure.card_footer_rows,
             confirmation: false,
             cue: false,
@@ -1109,6 +1140,7 @@ struct FrameMeasure<'a> {
     now: Instant,
     footer_width: usize,
     fixed_slash_rows: usize,
+    card_header_rows: u16,
     card_footer_rows: u16,
     buffer: &'a str,
     cursor: usize,
