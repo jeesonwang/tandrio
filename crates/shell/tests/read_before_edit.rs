@@ -72,7 +72,7 @@ async fn file_mentions_only_authorize_requests_that_include_the_attachment() {
         }]),
         response(vec![replace("next", "two", "2")]),
         response(vec![]),
-        response(vec![replace("absent", "1", "oops")]),
+        response(vec![write_file("absent", "a", "oops")]),
         response(vec![]),
     ];
     let (sampler, probe) = scripted_handle(scripts);
@@ -197,11 +197,12 @@ async fn cold_resume_first_batch_keeps_early_read() {
             vec![
                 response(vec![
                     read("early", "early"),
-                    write("write-early", "early"),
+                    write("write-pending", "early"),
                     write("write-old", "unchanged"),
                     write("write-stale", "changed"),
                     write("write-mention", "mentioned"),
                 ]),
+                response(vec![write("write-early", "early")]),
                 response(vec![]),
             ],
             persisted,
@@ -224,10 +225,11 @@ async fn cold_resume_first_batch_keeps_early_read() {
             std::fs::read_to_string(dir.path().join("mentioned")).unwrap(),
             "updated"
         );
+        assert_tool(&chat, "write-pending", Failed, "pending read_file").await;
         for id in ["write-old", "write-early", "write-mention"] {
             assert_tool(&chat, id, Succeeded, "wrote").await;
         }
-        assert_tool(&chat, "write-stale", Failed, "before editing").await;
+        assert_tool(&chat, "write-stale", Failed, "read_file").await;
         let bundle = chat.working_replay_bundle(true).await.unwrap().0;
         assert_eq!(bundle.is_v4, persisted);
     }
@@ -272,8 +274,8 @@ async fn rewind_rebuilds_only_committed_surviving_evidence() {
     assert_eq!(rx.await.unwrap().message, "rewound");
     prompt(&handle, "third", "third").await;
     assert_tool(&chat, "write-past", Succeeded, "wrote").await;
-    assert_tool(&chat, "write-future", Failed, "before editing").await;
-    assert_tool(&chat, "write-changed", Failed, "before editing").await;
+    assert_tool(&chat, "write-future", Failed, "read_file").await;
+    assert_tool(&chat, "write-changed", Failed, "read_file").await;
     assert_eq!(
         std::fs::read(dir.path().join("changed")).unwrap(),
         b"external"
@@ -391,7 +393,7 @@ async fn cold_resume_does_not_revive_full_read_across_truncated_version() {
     std::fs::write(&target, first_version).unwrap();
     prompt(&first, "v1-again", "read just the first line").await;
     prompt(&first, "live", "attempt to overwrite").await;
-    assert_tool(&chat, "live-overwrite", Failed, "read the entire file").await;
+    assert_tool(&chat, "live-overwrite", Failed, "Missing").await;
     first.shutdown().await.unwrap();
     chat.shutdown_history().await.unwrap();
 
@@ -405,7 +407,7 @@ async fn cold_resume_does_not_revive_full_read_across_truncated_version() {
         ],
     );
     prompt(&resumed, "resume", "try overwriting after resuming").await;
-    assert_tool(&chat, "after-resume", Failed, "before editing").await;
+    assert_tool(&chat, "after-resume", Failed, "read_file").await;
     assert_eq!(std::fs::read_to_string(&target).unwrap(), first_version);
 }
 
@@ -475,7 +477,7 @@ async fn resume_does_not_promote_default_page_after_truncate() {
         );
         prompt(&resumed, "after", "overwrite").await;
         assert_eq!(std::fs::read_to_string(&file).unwrap(), page);
-        assert!(chat.items().await.unwrap().iter().any(|item|matches!(item,ConversationItem::ToolResult(r) if r.tool_call_id=="write" && r.content.contains("before editing"))));
+        assert!(chat.items().await.unwrap().iter().any(|item|matches!(item,ConversationItem::ToolResult(r) if r.tool_call_id=="write" && r.content.contains("read_file"))));
     }
 }
 
@@ -665,7 +667,7 @@ async fn refused_terminal_tools_execute_without_publishing_hidden_reads() {
             "refusal",
             vec![
                 first.clone(),
-                write("terminal-edit", "hidden", "same batch"),
+                replace_text("terminal-edit", "hidden", "before", "same batch"),
             ],
         );
         terminal.stop_reason = Some(protocol::StopReason::ProviderRefusal);
@@ -1216,9 +1218,9 @@ async fn unread_stale_and_partial_overwrites_fail_before_permission() {
         assert_tool(&chat, "page", Succeeded, "1|one").await;
         std::fs::write(cwd.join("stale"), "AFTER!").unwrap();
         prompt(&handle, "edit", "try the three overwrites").await;
-        assert_tool(&chat, "write-unread", Failed, "before editing").await;
-        assert_tool(&chat, "write-stale", Failed, "changed since it was read").await;
-        assert_tool(&chat, "write-partial", Failed, "read the entire file").await;
+        assert_tool(&chat, "write-unread", Failed, "read_file").await;
+        assert_tool(&chat, "write-stale", Failed, "changed since").await;
+        assert_tool(&chat, "write-partial", Failed, "Missing").await;
         assert!(permission.requested_tools().is_empty(), "{mode:?}");
         for (path, text) in [
             ("unread", "unread"),
@@ -1358,7 +1360,7 @@ async fn read_ask_only_authorizes_scoped_edit_file() {
 
     *permission.before_approval.lock().unwrap() = Some((path.clone(), "external"));
     prompt(&handle, "raced", "replace after the approval is requested").await;
-    assert_tool(&chat, "raced-replace", Failed, "changed since it was read").await;
+    assert_tool(&chat, "raced-replace", Failed, "changed since").await;
     assert_eq!(std::fs::read(&path).unwrap(), b"external");
     assert_eq!(
         permission.requested_tools(),
@@ -1405,10 +1407,8 @@ async fn native_create_and_chained_edits_survive_touch_and_recover_after_bash() 
             )]),
             response(vec![write_file("after-bash", "chain", "wrong")]),
             response(vec![]),
-            response(vec![
-                read_file("re-read", "chain"),
-                write_file("recovered", "chain", "final"),
-            ]),
+            response(vec![read_file("re-read", "chain")]),
+            response(vec![write_file("recovered", "chain", "final")]),
             response(vec![]),
         ],
     )
@@ -1449,7 +1449,7 @@ async fn native_create_and_chained_edits_survive_touch_and_recover_after_bash() 
 
     prompt(&handle, "mutate", "mutate indirectly then try editing").await;
     assert_tool(&chat, "bash", Succeeded, "").await;
-    assert_tool(&chat, "after-bash", Failed, "changed since it was read").await;
+    assert_tool(&chat, "after-bash", Failed, "changed since").await;
     assert_eq!(std::fs::read(&path).unwrap(), b"other");
     assert_eq!(permission.requested_tools().len(), 5);
 
@@ -1493,18 +1493,23 @@ async fn partial_and_full_mentions_and_page_coverage() {
             response(vec![
                 write_file("full-attachment", "notes", "replaced attachment"),
                 read_page("last-page", "paged", 1001, 1),
-                write_file("all-pages-overwrite", "paged", "replaced all pages"),
+                write_file("pending-last-page", "paged", "wrong"),
             ]),
+            response(vec![write_file(
+                "all-pages-overwrite",
+                "paged",
+                "replaced all pages",
+            )]),
             response(vec![]),
         ],
     )
     .await;
     prompt(&handle, "partial", "see @notes:1 and the initial page").await;
-    assert_tool(&chat, "partial-attachment", Failed, "read the entire file").await;
+    assert_tool(&chat, "partial-attachment", Failed, "Missing").await;
     let initial = assert_tool(&chat, "default-page", Succeeded, "1000|line").await;
     assert_eq!(initial.content.lines().count(), 1000);
     assert!(!initial.content.contains("LAST_PAGE"));
-    assert_tool(&chat, "default-overwrite", Failed, "read the entire file").await;
+    assert_tool(&chat, "default-overwrite", Failed, "pending read_file").await;
     assert_eq!(
         std::fs::read(&notes).unwrap(),
         b"FIRST_ATTACHMENT_LINE\nLAST_ATTACHMENT_LINE\n"
@@ -1519,6 +1524,7 @@ async fn partial_and_full_mentions_and_page_coverage() {
     prompt(&handle, "full", "see all of @notes and finish paging").await;
     assert_tool(&chat, "full-attachment", Succeeded, "wrote").await;
     assert_tool(&chat, "last-page", Succeeded, "1001|LAST_PAGE").await;
+    assert_tool(&chat, "pending-last-page", Failed, "pending read_file").await;
     assert_tool(&chat, "all-pages-overwrite", Succeeded, "wrote").await;
     let requests = probe.captured_requests();
     assert!(format!("{:?}", requests[2].items).contains("LAST_ATTACHMENT_LINE"));
@@ -1556,7 +1562,7 @@ async fn context_truncated_read_does_not_authorize_overwrite() {
         ConversationItem::ToolResult(model_result)
             if model_result.tool_call_id == "truncated" && model_result.content == result.content
     )));
-    assert_tool(&chat, "truncated-overwrite", Failed, "read the entire file").await;
+    assert_tool(&chat, "truncated-overwrite", Failed, "Missing").await;
     assert!(permission.requested_tools().is_empty());
     assert_eq!(std::fs::read(cwd.join("large")).unwrap(), text.as_bytes());
 }
@@ -1619,9 +1625,9 @@ async fn successful_compact_reconciles_file_evidence() {
     std::fs::write(cwd.join("changed"), "AFTER!").unwrap();
 
     prompt(&handle, "after-compact", "edit three files").await;
-    assert_tool(&chat, "write-archived", Failed, "before editing").await;
+    assert_tool(&chat, "write-archived", Failed, "read_file").await;
     assert_tool(&chat, "write-retained", Succeeded, "wrote").await;
-    assert_tool(&chat, "write-external", Failed, "changed since it was read").await;
+    assert_tool(&chat, "write-external", Failed, "changed since").await;
     assert!(probe.captured_requests().last().unwrap().items.iter().any(|item| matches!(
         item,
         ConversationItem::SystemReminder(reminder) if reminder.content.contains("Manual read history compact")
@@ -1664,4 +1670,442 @@ async fn edit_file_empty_old_string_fails_without_asking_permission() {
     assert_tool(&chat, "empty-old", Failed, "old_string must not be empty").await;
     assert!(permission.requested_tools().is_empty());
     assert_eq!(std::fs::read(cwd.join("note.txt")).unwrap(), b"hello\n");
+}
+
+#[tokio::test]
+async fn first_edit_records_version_without_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note");
+    std::fs::write(&path, "old one one").unwrap();
+    let (handle,chat,permission,_) = permissioned_session(dir.path(),DefaultMode,&[],vec![
+        response(vec![replace_text("first","note","old","new")]),
+        response(vec![replace_text("no-match","note","old","wrong"),replace_text("multiple","note","one","wrong")]),
+        response(vec![call("all","edit_file",serde_json::json!({"file_path":"note","old_string":"one","new_string":"two","replace_all":true}))]),
+        response(vec![write_file("overwrite","note","wrong")]),response(vec![]),
+        response(vec![replace_text("stale","note","new","wrong")]),response(vec![]),
+    ]).await;
+    prompt(&handle, "first", "edit precisely").await;
+    let first = assert_tool(&chat, "first", Succeeded, "note").await;
+    assert_eq!(
+        first.display.unwrap()["file_read_evidence"]["kind"],
+        "replace"
+    );
+    assert_tool(&chat, "no-match", Failed, "not found").await;
+    assert_tool(&chat, "multiple", Failed, "matched 2").await;
+    assert_tool(&chat, "all", Succeeded, "note").await;
+    assert_tool(&chat, "overwrite", Failed, "read_file").await;
+    assert_eq!(std::fs::read(&path).unwrap(), b"new two two");
+    std::fs::write(&path, "new two two external").unwrap();
+    let before = permission.requested_tools();
+    prompt(&handle, "after", "edit again").await;
+    assert_tool(&chat, "stale", Failed, "changed since").await;
+    assert_eq!(permission.requested_tools(), before);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new two two external");
+}
+
+#[tokio::test]
+async fn same_batch_read_before_first_edit_never_proves_the_new_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let history = cwd.join("session.jsonl");
+    std::fs::write(cwd.join("note"), "old").unwrap();
+    let chat = ChatStateHandle::spawn(history.clone(), "sys".into())
+        .await
+        .unwrap();
+    let h = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(vec![
+                read_file("read", "note"),
+                replace_text("edit", "note", "old", "new"),
+            ]),
+            response(vec![write_file("live", "note", "wrong")]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "p", "read and edit").await;
+    assert_tool(&chat, "read", Succeeded, "old").await;
+    assert_tool(&chat, "edit", Succeeded, "note").await;
+    assert_tool(&chat, "live", Failed, "read_file").await;
+    h.shutdown().await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    let chat = ChatStateHandle::load(history, "sys".into()).await.unwrap();
+    let h = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(vec![write_file("cold", "note", "wrong")]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "next", "overwrite on resume").await;
+    assert_tool(&chat, "cold", Failed, "read_file").await;
+    assert_eq!(std::fs::read(cwd.join("note")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn shell_generation_cat_and_grep_do_not_prove_overwrite_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, chat, _, _) = permissioned_session(
+        dir.path(),
+        Bypass,
+        &[],
+        vec![
+            response(vec![call(
+                "generate",
+                "bash",
+                serde_json::json!({"command":"printf 'generated' > note && cat note"}),
+            )]),
+            response(vec![call(
+                "search",
+                "grep",
+                serde_json::json!({"pattern":"generated","path":"note"}),
+            )]),
+            response(vec![write_file("blind", "note", "wrong")]),
+            response(vec![replace_text("exact", "note", "generated", "edited")]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&h, "p", "create, search and edit").await;
+    assert_tool(&chat, "generate", Succeeded, "generated").await;
+    assert_tool(&chat, "search", Succeeded, "generated").await;
+    assert_tool(&chat, "blind", Failed, "grep and shell output do not count").await;
+    assert_tool(&chat, "exact", Succeeded, "note").await;
+    assert_eq!(std::fs::read(dir.path().join("note")).unwrap(), b"edited");
+}
+
+#[tokio::test]
+async fn same_batch_read_cannot_refresh_stale_version() {
+    for persisted in [false, true] {
+        for edit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("note");
+            std::fs::write(&path, "old v1").unwrap();
+            let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+                .await
+                .unwrap();
+            let attempt = if edit {
+                replace_text("race", "note", "old", "bad")
+            } else {
+                write_file("race", "note", "bad")
+            };
+            let h = scripted_session_mode(
+                dir.path(),
+                chat.clone(),
+                vec![
+                    response(vec![read_file("r1", "note")]),
+                    response(vec![]),
+                    response(vec![read_file("r2", "note"), attempt]),
+                    response(vec![]),
+                    response(vec![write_file("retry", "note", "reviewed")]),
+                    response(vec![]),
+                ],
+                persisted,
+            );
+            prompt(&h, "p1", "read").await;
+            if persisted {
+                h.send(SessionCommand::ReleaseTurn {
+                    prompt_id: "p1".into(),
+                });
+            }
+            std::fs::write(&path, "old v2").unwrap();
+            prompt(&h, "p2", "edit").await;
+            if persisted {
+                h.send(SessionCommand::ReleaseTurn {
+                    prompt_id: "p2".into(),
+                });
+            }
+            assert_tool(&chat, "r2", Succeeded, "old v2").await;
+            assert_tool(&chat, "race", Failed, "changed since").await;
+            assert_eq!(std::fs::read(&path).unwrap(), b"old v2");
+            prompt(&h, "p3", "retry").await;
+            assert_tool(&chat, "retry", Succeeded, "wrote").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn same_batch_read_does_not_complete_overwrite() {
+    for mode in [
+        DefaultMode,
+        shell::PermissionMode::Auto,
+        AcceptEdits,
+        Bypass,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note");
+        std::fs::write(&path, "previous").unwrap();
+        let (h, chat, permission, probe) = permissioned_session(
+            dir.path(),
+            mode,
+            &[],
+            vec![
+                response(vec![read_file("r", "note"), write_file("w", "note", "bad")]),
+                response(vec![]),
+            ],
+        )
+        .await;
+        prompt(&h, "p", "read and overwrite").await;
+        assert_tool(&chat, "w", Failed, "pending read_file").await;
+        assert!(permission.requested_tools().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        let reqs = probe.captured_requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].items.iter().any(|i|matches!(i,ConversationItem::ToolResult(r) if r.tool_call_id=="r" && r.content=="1|previous")));
+    }
+}
+
+#[tokio::test]
+async fn native_alias_survives_file_replacement() {
+    for (name, alias) in [("Foo.rs", "foo.rs"), ("café.rs", "cafe\u{301}.rs")] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let path = cwd.join(name);
+        std::fs::write(&path, "v1").unwrap();
+        let same = cwd.join(alias).exists();
+        if !same {
+            std::fs::write(cwd.join(alias), "distinct").unwrap();
+        }
+        let (h, chat, _, _) = permissioned_session(
+            cwd,
+            DefaultMode,
+            &[],
+            vec![
+                response(vec![read_file("r", name)]),
+                response(vec![write_file("w", alias, "v2")]),
+                response(vec![]),
+                response(vec![replace_text("e", alias, "v2", "bad")]),
+                response(vec![]),
+            ],
+        )
+        .await;
+        prompt(&h, "p", "read then write").await;
+        if !same {
+            assert_tool(&chat, "w", Failed, "read_file").await;
+            assert_eq!(std::fs::read(cwd.join(alias)).unwrap(), b"distinct");
+            continue;
+        }
+        assert_tool(&chat, "w", Succeeded, "wrote").await;
+        std::fs::write(cwd.join("save"), "v2 changed").unwrap();
+        std::fs::rename(cwd.join("save"), &path).unwrap();
+        prompt(&h, "p2", "edit").await;
+        assert_tool(&chat, "e", Failed, "changed since").await;
+        assert_eq!(std::fs::read(&path).unwrap(), b"v2 changed");
+    }
+}
+
+#[tokio::test]
+async fn resume_distinguishes_never_read_and_changed_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let session = cwd.join("session.jsonl");
+    for name in ["never", "read", "edited"] {
+        std::fs::write(cwd.join(name), "start\nsecond").unwrap();
+    }
+    let chat = ChatStateHandle::spawn(session.clone(), "sys".into())
+        .await
+        .unwrap();
+    let h = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(vec![
+                read_page("partial", "read", 1, 1),
+                replace_text("first", "edited", "second", "changed"),
+            ]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "p", "read and edit").await;
+    assert_tool(&chat, "first", Succeeded, "edited").await;
+    h.shutdown().await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    for name in ["read", "edited"] {
+        std::fs::write(cwd.join(name), "start\nexternal").unwrap();
+    }
+    let chat = ChatStateHandle::load(session, "sys".into()).await.unwrap();
+    let h = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(
+                ["never", "read", "edited"]
+                    .into_iter()
+                    .map(|path| replace_text(path, path, "start", "new"))
+                    .collect(),
+            ),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "next", "edit on resume").await;
+    assert_tool(&chat, "never", Succeeded, "never").await;
+    for name in ["read", "edited"] {
+        assert_tool(&chat, name, Failed, "changed since").await;
+        assert_eq!(std::fs::read(cwd.join(name)).unwrap(), b"start\nexternal");
+    }
+}
+
+#[tokio::test]
+async fn long_json_can_be_read_before_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let text = format!("\"{}\"", "x".repeat(49_498));
+    std::fs::write(cwd.join("payload.json"), &text).unwrap();
+    let mut scripts = vec![
+        response(vec![read_page("line", "payload.json", 1, 1)]),
+        response(vec![write_file("incomplete", "payload.json", "bad")]),
+    ];
+    for offset in (0..text.len()).step_by(12_000) {
+        scripts.push(response(vec![call(&format!("page{offset}"),"read_file",serde_json::json!({"target_file":"payload.json","byte_offset":offset,"byte_limit":12000}))]));
+    }
+    scripts.extend([
+        response(vec![write_file("done", "payload.json", "complete")]),
+        response(vec![]),
+    ]);
+    let (h, chat, permission, probe) = permissioned_session(cwd, DefaultMode, &[], scripts).await;
+    prompt(&h, "paged", "read all pages then replace").await;
+    assert_tool(&chat, "incomplete", Failed, "byte_offset").await;
+    let mut observed = String::new();
+    let requests = probe.captured_requests();
+    for (i, offset) in (0..text.len()).step_by(12_000).enumerate() {
+        let id = format!("page{offset}");
+        let page = assert_tool(&chat, &id, Succeeded, "[bytes").await;
+        let (_, body) = page.content.split_once('\n').unwrap();
+        assert!(page.content.len() <= tools::MAX_DISPLAY_BYTES);
+        assert!(requests[i+3].items.iter().any(|item|matches!(item,ConversationItem::ToolResult(t) if t.tool_call_id==id && t.content==page.content)));
+        observed.push_str(body);
+    }
+    assert_eq!(observed.len(), text.len());
+    assert!(observed == text);
+    assert_tool(&chat, "done", Succeeded, "wrote").await;
+    assert_eq!(permission.requested_tools(), ["write_file"]);
+}
+
+#[tokio::test]
+async fn partial_overwrite_reports_first_gap_and_next_read() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note"), "a\nb\nc\nd\ne").unwrap();
+    let (h, c, perm, _) = permissioned_session(
+        dir.path(),
+        DefaultMode,
+        &[],
+        vec![
+            response(vec![
+                read_page("r1", "note", 1, 1),
+                read_page("r2", "note", 4, 1),
+            ]),
+            response(vec![write_file("wrong", "note", "bad")]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&h, "p", "read partial file").await;
+    let failure = assert_tool(&c, "wrong", Failed, "lines 2-3, 5-5").await;
+    for arg in [
+        "\"offset\":2",
+        "\"limit\":2",
+        "\"target_file\":\"note\"",
+        "edit_file",
+    ] {
+        assert!(failure.content.contains(arg), "{}", failure.content);
+    }
+    assert!(perm.requested_tools().is_empty());
+}
+
+#[tokio::test]
+async fn renamed_native_alias_keeps_the_prior_version_live_and_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let session = cwd.join("session.jsonl");
+    std::fs::write(cwd.join("Note.rs"), "old").unwrap();
+    if !cwd.join("note.rs").try_exists().unwrap() {
+        return;
+    }
+    let chat = ChatStateHandle::spawn(session.clone(), "sys".into())
+        .await
+        .unwrap();
+    let h = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(vec![read_file("read", "Note.rs")]),
+            response(vec![]),
+            response(vec![replace_text("live", "note.rs", "old", "bad")]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "p", "read").await;
+    std::fs::rename(cwd.join("Note.rs"), cwd.join("temp")).unwrap();
+    std::fs::rename(cwd.join("temp"), cwd.join("note.rs")).unwrap();
+    std::fs::write(cwd.join("note.rs"), "old plus external").unwrap();
+    prompt(&h, "p2", "edit").await;
+    assert_tool(&chat, "live", Failed, "read_file").await;
+    h.shutdown().await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    let chat = ChatStateHandle::load(session, "sys".into()).await.unwrap();
+    let h = scripted_session(
+        cwd,
+        chat.clone(),
+        vec![
+            response(vec![replace_text("cold", "note.rs", "old", "bad")]),
+            response(vec![]),
+        ],
+    );
+    prompt(&h, "p3", "edit").await;
+    assert_tool(&chat, "cold", Failed, "read_file").await;
+    assert_eq!(
+        std::fs::read(cwd.join("note.rs")).unwrap(),
+        b"old plus external"
+    );
+}
+
+#[tokio::test]
+async fn first_exact_edit_rechecks_the_preview_after_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before");
+    std::fs::write(&path, "old").unwrap();
+    let (h, c, perm, _) = permissioned_session(
+        dir.path(),
+        DefaultMode,
+        &[],
+        vec![
+            response(vec![replace_text("edit", "before", "old", "wrong")]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    *perm.before_approval.lock().unwrap() = Some((path.clone(), "old plus external"));
+    prompt(&h, "p", "edit").await;
+    assert_tool(&c, "edit", Failed, "changed since").await;
+    assert_eq!(std::fs::read(path).unwrap(), b"old plus external");
+}
+
+#[tokio::test]
+async fn attachment_version_outlives_its_overwrite_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note");
+    std::fs::write(&path, "old").unwrap();
+    let (h, c, perm, _) = permissioned_session(
+        dir.path(),
+        DefaultMode,
+        &[],
+        vec![
+            response(vec![]),
+            response(vec![write_file("w", "note", "wrong")]),
+            response(vec![]),
+            response(vec![replace_text("e", "note", "old", "wrong")]),
+            response(vec![]),
+        ],
+    )
+    .await;
+    prompt(&h, "p", "review @note").await;
+    prompt(&h, "p2", "overwrite").await;
+    assert_tool(&c, "w", Failed, "read_file").await;
+    std::fs::write(&path, "old plus external").unwrap();
+    prompt(&h, "p3", "edit").await;
+    assert_tool(&c, "e", Failed, "changed since").await;
+    assert!(perm.requested_tools().is_empty());
+    assert_eq!(std::fs::read(path).unwrap(), b"old plus external");
 }

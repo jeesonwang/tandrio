@@ -653,7 +653,7 @@ async fn resume_restores_and_rewind_or_compact_invalidates_reviewed_declarations
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn eager_deferred_edit_file_preserves_read_before_edit_and_replay() {
+async fn eager_deferred_edit_file_allows_first_edit_and_replay() {
     let cwd = leak_tempdir();
     let file_path = cwd.join("foo.txt");
     std::fs::write(&file_path, "before\n").unwrap();
@@ -667,7 +667,7 @@ async fn eager_deferred_edit_file_preserves_read_before_edit_and_replay() {
             .await
             .unwrap();
         let (sampler, _) = scripted_handle(vec![
-            // Prompt 1: review edit_file, try edit before read -> must fail read-before-edit!
+            // The bridge allows the same first exact edit as the builtin.
             completed_with_calls(
                 "",
                 vec![call(
@@ -686,12 +686,12 @@ async fn eager_deferred_edit_file_preserves_read_before_edit_and_replay() {
                         "arguments": {
                             "file_path": "foo.txt",
                             "old_string": "before",
-                            "new_string": "after"
+                            "new_string": "middle"
                         }
                     }),
                 )],
             ),
-            completed_text("need read first"),
+            completed_text("first edit complete"),
             // Prompt 2: read_file, then edit_file via tool_call -> succeeds!
             completed_with_calls(
                 "",
@@ -710,7 +710,7 @@ async fn eager_deferred_edit_file_preserves_read_before_edit_and_replay() {
                         "name": "edit_file",
                         "arguments": {
                             "file_path": "foo.txt",
-                            "old_string": "before",
+                            "old_string": "middle",
                             "new_string": "after"
                         }
                     }),
@@ -730,13 +730,8 @@ async fn eager_deferred_edit_file_preserves_read_before_edit_and_replay() {
         prompt(&handle, "p1", "try edit without read").await;
         let items1 = chat.items().await.unwrap();
         let unread_res = tool_result_for(&items1, "e-unread");
-        assert_eq!(unread_res.ok, Some(false));
-        assert!(
-            unread_res.content.contains("before editing"),
-            "unexpected unread edit error: {}",
-            unread_res.content
-        );
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "before\n");
+        assert_eq!(unread_res.ok, Some(true), "{}", unread_res.content);
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "middle\n");
 
         prompt(&handle, "p2", "read then edit").await;
         let items2 = chat.items().await.unwrap();

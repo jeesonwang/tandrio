@@ -37,7 +37,7 @@ impl Tool for WriteFileTool {
 
     fn description(&self) -> &'static str {
         "Create or overwrite a file.\n\n\
-         - Before overwriting an existing file, read its entire current contents with read_file. For a partial edit use edit_file.\n\
+         - Before overwriting an existing file, review its entire current contents with read_file in an earlier response. For a partial edit use edit_file.\n\
          - Parent directories are created for you."
     }
 
@@ -67,7 +67,7 @@ impl Tool for WriteFileTool {
         let display_path = ctx.format_display_path(&path);
         let checked = match validate_edit_precondition(ctx, &path, EditOpKind::WriteFile).await {
             Ok(checked) => checked,
-            Err(error) => return error.tool_result("write_file failed"),
+            Err(error) => return error.tool_result_for(ctx, &path, "write_file failed"),
         };
         let (kind, precondition) = match checked {
             EditPrecondition::Verified { revision, .. }
@@ -91,7 +91,11 @@ impl Tool for WriteFileTool {
                                 .get(&key)
                                 .is_none_or(|base| base.digest != crate::file_read_digest(&text))
                             {
-                                return EditGuardError::Stale.tool_result("write_file failed");
+                                return EditGuardError::Stale.tool_result_for(
+                                    ctx,
+                                    &path,
+                                    "write_file failed",
+                                );
                             }
                         }
                         (

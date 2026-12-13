@@ -1441,12 +1441,6 @@ async fn process_conversation_turn_inner(
             },
             None => None,
         };
-        let reads = request_reads(
-            ctx.bridge.file_reads(),
-            &req.items,
-            chat_request.live_rows.as_slice(),
-            attachment_row.map(|row| (row, attached.reads.as_slice())),
-        );
         let observed_search_results: Vec<&protocol::ToolResultItem> = chat_request
             .observed_tool_search_rows
             .as_slice()
@@ -1607,10 +1601,11 @@ async fn process_conversation_turn_inner(
                 _ => None,
             })
             .collect();
+        let req = req.freeze();
         if let Err(error) = binding.submit(
             &ctx.sampler,
             request_id.clone(),
-            req.freeze(),
+            req.clone(),
             Some(token_estimate),
         ) {
             if error == sampler::SamplingAccessError::ContentBudgetExceeded {
@@ -1620,6 +1615,13 @@ async fn process_conversation_turn_inner(
                 message: error.to_string(),
             };
         }
+        let reads = request_reads(
+            ctx.bridge.file_reads(),
+            &req.items,
+            chat_request.live_rows.as_slice(),
+            attachment_row.map(|row| (row, attached.reads.as_slice())),
+        );
+        drop(req);
         if let Some(drainer) = &ctx.inbox_drainer {
             drainer.on_sampling_submitted(&agent_message_ids);
         }

@@ -441,6 +441,103 @@ pub(crate) fn canonical_directory_entry(path: &Path) -> io::Result<PathBuf> {
     Ok(canonicalize_nearest_existing(parent)?.join(leaf))
 }
 
+/// Native history and locks name the entry, even when a save replaces its inode.
+/// Only macOS probes the volume for case and Unicode aliases. Other platforms
+/// and failed lookups retain the requested leaf spelling.
+pub(crate) fn native_file_path(path: &Path) -> PathBuf {
+    let Ok(entry) = canonical_directory_entry(path) else {
+        return normalize_lexically(path);
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(name) = stored_entry_name(libc::AT_FDCWD, &entry) {
+        return entry.with_file_name(name);
+    }
+    entry
+}
+
+/// Only for conservative invalidation membership, never for granting
+/// permission or reusing coverage. The volume can retain a new Unicode
+/// spelling after a rename, even if it resolves both spellings identically.
+#[cfg(target_os = "macos")]
+pub(crate) fn native_invalidation_spelling(path: &Path) -> Vec<u8> {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::{
+        CFString, CFStringGetFileSystemRepresentation,
+        CFStringGetMaximumSizeOfFileSystemRepresentation,
+    };
+
+    let folded = path.to_string_lossy().to_lowercase().to_uppercase();
+    if folded.is_ascii() {
+        return folded.into_bytes();
+    }
+    let text = CFString::new(&folded);
+    let string = text.as_concrete_TypeRef();
+    // SAFETY: text owns the immutable CFString throughout both calls.
+    let capacity = unsafe { CFStringGetMaximumSizeOfFileSystemRepresentation(string) };
+    if capacity <= 0 {
+        return folded.into_bytes();
+    }
+    let mut bytes = vec![0u8; capacity as usize];
+    // SAFETY: bytes has exactly capacity writable bytes, including space
+    // for the trailing NUL requested by Core Foundation.
+    if unsafe { CFStringGetFileSystemRepresentation(string, bytes.as_mut_ptr().cast(), capacity) }
+        == 0
+    {
+        return folded.into_bytes();
+    }
+    if let Some(end) = bytes.iter().position(|b| *b == 0) {
+        bytes.truncate(end);
+    }
+    bytes
+}
+
+/// Query just the name of this entry. No directory listing, file contents or
+/// symlink target are needed. The volume decides case and Unicode equivalence.
+#[cfg(target_os = "macos")]
+pub(crate) fn stored_entry_name(fd: libc::c_int, path: &Path) -> Option<std::ffi::OsString> {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_NAME,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // getattrlist returns the total length, then an attrreference_t whose
+    // signed offset is relative to the start of that reference.
+    const BUF_SIZE: usize = 12 + libc::PATH_MAX as usize;
+    #[repr(align(8))]
+    struct AttrBuffer([u8; BUF_SIZE]);
+    let mut storage = AttrBuffer([0; BUF_SIZE]);
+    let buf = &mut storage.0;
+    // SAFETY: path is NUL-terminated, attrs is initialized, and the buffer
+    // is aligned and writable for the supplied length for the entire call.
+    let status = unsafe {
+        libc::getattrlistat(
+            fd,
+            path.as_ptr(),
+            (&raw mut attrs).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            (libc::FSOPT_NOFOLLOW | libc::FSOPT_NOFOLLOW_ANY).into(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let total = u32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+    let offset = i32::from_ne_bytes(buf[4..8].try_into().ok()?);
+    let len = u32::from_ne_bytes(buf[8..12].try_into().ok()?) as usize;
+    let data = buf.get(4..total)?.get(usize::try_from(offset).ok()?..)?;
+    let name = OsStr::from_bytes(CStr::from_bytes_with_nul(data.get(..len)?).ok()?.to_bytes());
+    (Path::new(name).file_name() == Some(name)).then(|| name.to_owned())
+}
+
 /// Opaque, lossless identity for a native directory entry. UTF-8 paths keep
 /// their existing spelling; the fallback cannot collide with an absolute path.
 pub(crate) fn native_entry_identity(path: &Path) -> String {

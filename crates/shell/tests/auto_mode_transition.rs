@@ -966,6 +966,21 @@ async fn transitional_auto_allows_layer1_layer2_and_asks_layer3_including_mcp_ba
     );
 
     // Existing remote file uses resolve(..., FileIntent::Write, ...) and passes Layer 1 without prompt.
+    // Direct dispatch has no intervening sampling request. Seed the complete
+    // version that a prior response saw before checking AUTO classification.
+    remote_ctx
+        .bridge
+        .file_reads()
+        .apply(&tools::FileReadEvidence::Write {
+            key: tools::track_key(
+                &remote_root,
+                remote_ctx.workspace.as_ref(),
+                tools::FileReadPathMode::Logical,
+                &remote_root.join("src/existing.rs"),
+            ),
+            digest: tools::file_read_digest("fn r_old() {}\n"),
+            total_lines: 1,
+        });
     let remote_overwrite = execute_tool_calls(
         vec![
             tool_call("rr1", "read_file", r#"{"target_file":"src/existing.rs"}"#),

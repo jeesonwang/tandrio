@@ -6332,6 +6332,7 @@ mod tests {
             ConversationItem::SystemReminder(protocol::SystemReminderItem {
                 content: format!("{CONTINUATION_PREFIX}{summary_text}"),
                 compaction_summary: true,
+                fork_file_invalidations: Vec::new(),
             }),
         ];
         let skeleton_plus_summary =
@@ -6481,6 +6482,7 @@ mod tests {
                     "x".repeat(MIN_SUMMARY_SEED_CHARS)
                 ),
                 compaction_summary: true,
+                fork_file_invalidations: Vec::new(),
             }),
         ];
         let seed_with_notice_tokens = estimate_candidate_request_tokens(
@@ -6719,6 +6721,7 @@ mod tests {
             ConversationItem::SystemReminder(protocol::SystemReminderItem {
                 content: format!("{CONTINUATION_PREFIX}{summary_text}"),
                 compaction_summary: true,
+                fork_file_invalidations: Vec::new(),
             }),
         ];
         let budget_b = estimate_candidate_request_tokens(

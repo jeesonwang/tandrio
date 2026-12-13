@@ -1019,6 +1019,8 @@ async fn client_file_read_errors_do_not_leak_into_tool_results_or_preview() {
                                     target_file: name,
                                     offset: None,
                                     limit: None,
+                                    byte_offset: None,
+                                    byte_limit: None,
                                 },
                             )
                             .await
@@ -4300,7 +4302,7 @@ async fn client_editor_authority_ignores_host_symlinks() {
         live_file_prompt(&mut rig, &editor, flavor, session, "write alias", || {}).await,
         0
     );
-    assert_live_file_result(&rig, session, "unread-alias", Failed, "before editing").await;
+    assert_live_file_result(&rig, session, "unread-alias", Failed, "read_file").await;
     assert_eq!(editor.text(&alias), "editor original");
 
     editor.insert(&alias, "editor alias");
@@ -4323,14 +4325,7 @@ async fn client_editor_authority_ignores_host_symlinks() {
         .await,
         1
     );
-    assert_live_file_result(
-        &rig,
-        session,
-        "stale-main",
-        Failed,
-        "changed since it was read",
-    )
-    .await;
+    assert_live_file_result(&rig, session, "stale-main", Failed, "changed since").await;
     assert_live_file_result(&rig, session, "edit-alias", Succeeded, "alias.txt").await;
     assert_eq!(editor.text(&main), "editor alias");
     assert_eq!(editor.text(&alias), "edited alias");
@@ -4360,14 +4355,7 @@ async fn client_editor_authority_ignores_host_symlinks() {
         live_file_prompt(&mut rig, &editor, flavor, session, "try alias again", || {}).await,
         0
     );
-    assert_live_file_result(
-        &rig,
-        session,
-        "stale-alias",
-        Failed,
-        "changed since it was read",
-    )
-    .await;
+    assert_live_file_result(&rig, session, "stale-alias", Failed, "changed since").await;
     assert_eq!(editor.text(&alias), "external buffer update");
     assert_eq!(std::fs::read(&main).unwrap(), b"HOST_FILE_INVISIBLE");
     assert_eq!(std::fs::read(&alias).unwrap(), b"HOST_FILE_INVISIBLE");
@@ -4473,14 +4461,7 @@ async fn acp_split_reader_requires_disk_digest_match() {
         1
     );
     assert_live_file_result(&rig, &session, "write-same", Succeeded, "wrote").await;
-    assert_live_file_result(
-        &rig,
-        &session,
-        "write-unsaved",
-        Failed,
-        "changed since it was read",
-    )
-    .await;
+    assert_live_file_result(&rig, &session, "write-unsaved", Failed, "changed since").await;
     assert_eq!(std::fs::read(&same).unwrap(), b"disk edit");
     assert_eq!(std::fs::read(&unsaved).unwrap(), b"disk original");
 

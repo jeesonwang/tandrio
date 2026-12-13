@@ -977,6 +977,8 @@ async fn read_note(ctx: &ToolContext, offset: Option<i64>, limit: Option<usize>)
                     target_file: "note".into(),
                     offset,
                     limit,
+                    byte_offset: None,
+                    byte_limit: None,
                 },
             )
             .await,
@@ -984,19 +986,22 @@ async fn read_note(ctx: &ToolContext, offset: Option<i64>, limit: Option<usize>)
 }
 
 #[tokio::test]
-async fn read_before_edit_rejects_unread_and_preserves_chained_writes() {
+async fn first_edit_records_version_without_coverage() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("note"), "old").unwrap();
+    let path = dir.path().join("note");
+    fs::write(&path, "old").unwrap();
     let ctx = tracked(ctx_at(&dir));
-    for result in [
-        overwrite(&ctx, "note", "new").await,
-        replace_note(&ctx, "old", "new").await,
-    ] {
-        assert!(
-            !result.ok && result.prompt_text.contains("read_file"),
-            "{result:?}"
-        );
-    }
+    assert!(!overwrite(&ctx, "note", "wrong").await.ok);
+    assert!(accept(&ctx, replace_note(&ctx, "old", "next").await).ok);
+    assert!(!overwrite(&ctx, "note", "wrong").await.ok);
+    fs::write(&path, "next plus external").unwrap();
+    let stale = replace_note(&ctx, "next", "last").await;
+    assert!(
+        !stale.ok && stale.prompt_text.contains("read_file"),
+        "{stale:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "next plus external");
+    fs::write(&path, "old").unwrap();
     assert!(read_note(&ctx, None, None).await.ok);
     assert!(accept(&ctx, replace_note(&ctx, "old", "next").await).ok);
     assert!(accept(&ctx, overwrite(&ctx, "note", "changed").await).ok);

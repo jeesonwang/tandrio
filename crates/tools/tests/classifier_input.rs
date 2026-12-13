@@ -271,6 +271,8 @@ fn builtin_tools_project_only_security_fields_and_redact_secrets() {
         target_file: "Cargo.toml".into(),
         offset: Some(10),
         limit: Some(50),
+        byte_offset: None,
+        byte_limit: None,
     });
     assert!(!read_proj.truncated);
     let read_json: Value = serde_json::from_str(&read_proj.text).expect("valid read JSON");

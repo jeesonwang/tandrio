@@ -622,6 +622,7 @@ struct PreparedCall {
     approved_target: Option<std::path::PathBuf>,
     approved_remote_target: Option<tools::PathIdentity>,
     create_only: bool,
+    preview_digest: Option<[u8; 32]>,
     reads: BatchFileReads,
     reviewed: tools::ReviewedDeclarations,
     display_id: String,
@@ -672,6 +673,7 @@ enum DiscoveryTarget {
 
 struct ExecutedCall {
     evidence: Option<FileReadEvidence>,
+    unverified_mutation: Option<tools::FileReadKey>,
     local_cache: Option<tools::LocalReadCache>,
     ok: bool,
     outcome: InvocationOutcome,
@@ -694,6 +696,7 @@ impl ExecutedCall {
         let preview = preview.to_string();
         Self {
             evidence: None,
+            unverified_mutation: None,
             local_cache: None,
             ok: outcome == InvocationOutcome::Succeeded,
             outcome,
@@ -775,6 +778,7 @@ impl ExecutedCall {
         let local_cache = evidence.as_ref().and(result.local_cache);
         let mut executed = Self {
             evidence,
+            unverified_mutation: None,
             local_cache,
             ok: result.ok,
             outcome: result.outcome,
@@ -1247,6 +1251,8 @@ fn lock_shared_path_key(
                 let path = resolve_session_path(cwd, session_home, raw);
                 let normalized = if remote {
                     protocol::workspace::normalize_lexically(&path)
+                } else if *key == "target_file" {
+                    tools::FileOpLock::native_path_key(&path)
                 } else {
                     normalize_path(path)
                 };
@@ -1271,7 +1277,7 @@ fn lock_write_path_key(
                 let normalized = if remote {
                     protocol::workspace::normalize_lexically(&path)
                 } else {
-                    normalize_path(path)
+                    tools::FileOpLock::native_path_key(&path)
                 };
                 return MutationLockKey::WritePath(normalized.to_string_lossy().into_owned());
             }
@@ -2675,6 +2681,19 @@ impl SelectedCall {
             return None;
         }
         let logical = logical_operation(ctx, false);
+        // Scheduling runs before preflight. A denied or blind edit cannot
+        // inspect the leaf to prove it is disjoint from an earlier operation.
+        if !logical {
+            let Ok(admission) = classify_call(&self.call, ctx, tools, reviewed, None) else {
+                return Some((MutationLockKey::Exclusive, None));
+            };
+            let guard = ReadPathGuard::from_policy(&admission.effective_policy, ctx.cwd.clone());
+            if !admission.accesses.iter().any(|access| {
+                matches!(access, ToolAccess::Edit(path) if !guard.blocks_read(path, &ReadGuardPhase::Preview))
+            }) {
+                return Some((MutationLockKey::Exclusive, None));
+            }
+        }
         let session_home = ctx.extensions.discovery_roots().home;
         let key =
             mutation_lock_key_with_home(&tool, &ctx.cwd, session_home.as_deref(), &args, logical);
@@ -2712,6 +2731,11 @@ impl Coordinator<'_> {
                     .as_ref()
                     .and_then(|result| result.evidence.as_ref())
                 {
+                    if let FileReadEvidence::Read { key, digest, .. } = proof {
+                        reads.state.note_pending_read(key, *digest);
+                        slot.applied = true;
+                        continue;
+                    }
                     reads.state.apply(proof);
                     if let Some(cache) = slot
                         .outcome
@@ -2725,6 +2749,12 @@ impl Coordinator<'_> {
                             cache.revision.clone(),
                         );
                     }
+                } else if let Some(key) = slot
+                    .outcome
+                    .as_ref()
+                    .and_then(|r| r.unverified_mutation.as_ref())
+                {
+                    reads.state.invalidate(key);
                 }
                 slot.applied = true;
             }
@@ -4833,7 +4863,7 @@ async fn preflight_one_with_trust(
             Err(error) => {
                 return Preflight::Ready(ExecutedCall::from_result(
                     &effective_name,
-                    error.tool_result(&effective_name),
+                    error.tool_result_for(&tool_ctx, path, &effective_name),
                     &registered.origin,
                     args,
                 ))
@@ -5369,6 +5399,15 @@ async fn preflight_one_with_trust(
                 }
             }
             let (lock_key, bash_readonly_proof) = shell_lock.unwrap_or_else(|| {
+                if !logical
+                    && checked.is_some()
+                    && accesses.iter().any(|access| {
+                        matches!(access, ToolAccess::Edit(path) if tool_ctx.read_guard.as_ref()
+                        .is_some_and(|guard| guard.blocks_read(path, &ReadGuardPhase::Preview)))
+                    })
+                {
+                    return (MutationLockKey::Exclusive, None);
+                }
                 (
                     mutation_lock_key_with_home(
                         &registered,
@@ -5401,6 +5440,14 @@ async fn preflight_one_with_trust(
                 approved_target,
                 approved_remote_target,
                 create_only,
+                preview_digest: match &checked {
+                    Some(tools::EditPrecondition::Verified { text, .. })
+                        if effective_name == "edit_file" =>
+                    {
+                        Some(tools::file_read_digest(text))
+                    }
+                    _ => None,
+                },
                 reads: reads.clone(),
                 reviewed: reviewed.clone(),
                 display_id: display_id.to_string(),
@@ -6441,6 +6488,9 @@ async fn execute_prepared_attempt(
         if let Some(remote) = prepared.approved_remote_target {
             guard = guard.with_approved_remote_identity(remote);
         }
+        if let Some(digest) = prepared.preview_digest {
+            guard = guard.with_preview_digest(digest);
+        }
         if prepared.create_only {
             guard = guard.with_create_only();
         }
@@ -6518,6 +6568,16 @@ async fn execute_prepared_attempt(
     } else {
         tool_ctx
     };
+    // A backend can confirm a mutation without confirming the resulting
+    // content. In that case neither the old proof nor first-edit status is safe.
+    let mutation_key = if matches!(prepared.origin, ToolOrigin::Builtin) && is_edit_tool(&name) {
+        prepared.accesses.iter().find_map(|access| match access {
+            ToolAccess::Edit(path) => tool_ctx.file_read_key(path),
+            _ => None,
+        })
+    } else {
+        None
+    };
     let mut result = match prepared.invocation {
         PreparedInvocation::ToolArgs(args) => tools.call(tool_ctx, &name, args).await,
         PreparedInvocation::Skill(skill) => {
@@ -6552,6 +6612,9 @@ async fn execute_prepared_attempt(
             .mark_taint(chat::rewind::CheckpointTaint::BackgroundTask);
     }
     let mut executed = ExecutedCall::from_result(&name, result, &prepared.origin, &prepared.args);
+    if executed.ok && executed.evidence.is_none() {
+        executed.unverified_mutation = mutation_key;
+    }
     if executed.ok && !matches!(executed.control, Some(tools::ToolControl::Rejected { .. })) {
         if matches!(name.as_str(), "write_file" | "edit_file") {
             mark_self_edit_dirty(ctx, &prepared.accesses);
@@ -6875,8 +6938,33 @@ async fn persist_slots_with_stats(
             }
         }
     }
-    for slot in &slots {
+    // A read that precedes a confirmed mutation in this response describes
+    // text the model had not yet seen at the time of that mutation. Exclude
+    // it at the durable boundary, too, so replay cannot upgrade a first edit.
+    let mut last_mutation = HashMap::new();
+    for (index, slot) in slots.iter().enumerate() {
+        if let Some(proof) = slot
+            .outcome
+            .as_ref()
+            .filter(|outcome| slot.selected_call_matches && outcome.ok)
+            .and_then(|outcome| outcome.evidence.as_ref())
+            .filter(|proof| !matches!(proof, FileReadEvidence::Read { .. }))
+        {
+            last_mutation.insert(proof.key(), index);
+        } else if let Some(key) = slot
+            .outcome
+            .as_ref()
+            .filter(|_| slot.selected_call_matches)
+            .and_then(|r| r.unverified_mutation.as_ref())
+        {
+            last_mutation.insert(key, index);
+        }
+    }
+    for (index, slot) in slots.iter().enumerate() {
         let executed = slot.outcome.as_ref();
+        let evidence = executed.and_then(|outcome| outcome.evidence.as_ref());
+        let superseded = matches!(evidence, Some(FileReadEvidence::Read { key, .. })
+            if last_mutation.get(key).is_some_and(|last| *last > index));
         let content = executed
             .map(|outcome| outcome.content.as_str())
             .unwrap_or("cancelled");
@@ -6927,13 +7015,11 @@ async fn persist_slots_with_stats(
             images,
             display,
             executed_tool.as_ref(),
-            executed.and_then(|outcome| outcome.evidence.as_ref()),
+            evidence,
             ToolResultStatus {
                 ok,
                 outcome,
-                exclude_file_proof: !slot.selected_call_matches
-                    || (matches!(slot.name.as_str(), "write_file" | "edit_file")
-                        && executed.is_some_and(|r| r.ok && r.evidence.is_none())),
+                exclude_file_proof: !slot.selected_call_matches || superseded,
             },
             control,
             slot.binding.clone(),
@@ -6961,39 +7047,27 @@ async fn persist_slots_with_stats(
         }
         if let Some(proof) = executed
             .and_then(|outcome| outcome.evidence.as_ref())
-            .filter(|_| visible)
+            // Reads grant coverage only when the submitted request contains
+            // this exact row. Confirmed mutations already have known content.
+            .filter(|proof| {
+                visible
+                    && slot.selected_call_matches
+                    && !matches!(proof, FileReadEvidence::Read { .. })
+            })
         {
             let committed = ctx.bridge.file_reads();
-            if let FileReadEvidence::Replace {
-                key, before_digest, ..
-            } = proof
-            {
-                if committed
-                    .get(key)
-                    .is_some_and(|prior| prior.digest == *before_digest)
-                {
-                    committed.apply(proof);
-                    if let Some(cache) = executed.and_then(|outcome| outcome.local_cache.as_ref()) {
-                        committed.set_local_cache(
-                            &cache.key,
-                            cache.digest,
-                            cache.local_stat,
-                            cache.revision.clone(),
-                        );
-                    }
-                } else {
-                    committed.remove(key);
-                }
-            } else {
-                committed.apply(proof);
-                if let Some(cache) = executed.and_then(|outcome| outcome.local_cache.as_ref()) {
-                    committed.set_local_cache(
-                        &cache.key,
-                        cache.digest,
-                        cache.local_stat,
-                        cache.revision.clone(),
-                    );
-                }
+            committed.apply(proof);
+            if let Some(cache) = executed.and_then(|outcome| outcome.local_cache.as_ref()) {
+                committed.set_local_cache(
+                    &cache.key,
+                    cache.digest,
+                    cache.local_stat,
+                    cache.revision.clone(),
+                );
+            }
+        } else if visible && slot.selected_call_matches {
+            if let Some(key) = executed.and_then(|r| r.unverified_mutation.as_ref()) {
+                ctx.bridge.file_reads().invalidate(key);
             }
         }
         drop(publication);
@@ -7317,6 +7391,15 @@ async fn push_tool_result(
             serde_json::to_value(meta)?;
     }
     if exclude_file_proof {
+        // Discarded and superseded slots must not invalidate a newer version.
+        display.get_or_insert_with(|| serde_json::json!({}))["file_read_excluded"] = true.into();
+    }
+    let unverified_mutation = ok
+        && evidence.is_none()
+        && executed_tool.is_some_and(|tool| {
+            tool.origin == tools::ExecutedToolOrigin::Builtin && is_edit_tool(&tool.name)
+        });
+    if exclude_file_proof || unverified_mutation {
         // Explicitly ineligible modern rows must never use legacy argument inference.
         display.get_or_insert_with(|| serde_json::json!({}))["file_read_evidence"] =
             serde_json::Value::Null;
@@ -7336,7 +7419,7 @@ async fn push_tool_result(
         control,
     };
     ctx.chat
-        .push_tool_result_with_visibility(item, binding, evidence.is_some())
+        .push_tool_result_with_visibility(item, binding, !exclude_file_proof && evidence.is_some())
         .await
 }
 
@@ -8602,6 +8685,37 @@ pub(super) mod tests {
         session_event_channel, SessionEvent, SessionEventReceiver, TurnCtx, TurnOutcome,
     };
 
+    fn seed_visible_text(ctx: &TurnCtx, path: &str, text: &str) {
+        ctx.bridge
+            .file_reads()
+            .apply(&tools::FileReadEvidence::Write {
+                key: tools::track_key(
+                    &ctx.cwd,
+                    ctx.workspace.as_ref(),
+                    tools::FileReadPathMode::Native,
+                    std::path::Path::new(path),
+                ),
+                digest: tools::file_read_digest(text),
+                total_lines: text.lines().count(),
+            });
+    }
+
+    // These lock and permission tests dispatch directly, outside the model
+    // loop. Project the real result rows to simulate the intervening request.
+    async fn submit_read_results(ctx: &TurnCtx) {
+        let projected = ctx
+            .chat
+            .build_request(vec![], ctx.provider_scope.clone())
+            .await
+            .unwrap();
+        super::super::mentions::request_reads(
+            ctx.bridge.file_reads(),
+            &projected.request.items,
+            projected.live_rows.as_slice(),
+            None,
+        );
+    }
+
     async fn run_tool_calls(
         calls: Vec<ToolCall>,
         ctx: &TurnCtx,
@@ -9852,6 +9966,7 @@ pub(super) mod tests {
                 &cancel,
             )
             .await;
+            submit_read_results(&ctx).await;
             let call = if new_ask != Some(RuleTool::Read) {
                 tool_call("edit", "write_file", r#"{"path":"target","content":"new"}"#)
             } else {
@@ -9977,6 +10092,11 @@ pub(super) mod tests {
                         ctx.live_root_policy = Some(live_policy.clone());
                     }
                     let snapshot = ctx.bridge.snapshot();
+                    // This test isolates permission scheduling. The pending read cannot
+                    // itself authorize the write, so seed a previously visible version.
+                    if !directory_slot {
+                        seed_visible_text(&ctx, "src/a", "old");
+                    }
                     // Pin the prior slot at execution admission. A disjoint write can still complete.
                     let gate = ctx
                         .bridge
@@ -10482,6 +10602,7 @@ pub(super) mod tests {
             std::fs::write(&path, "OLD").unwrap();
             let (ctx, chat) =
                 turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
+            seed_visible_text(&ctx, "a.txt", "OLD");
             let batch = run_tool_calls(
                 vec![
                     tool_call("baseline", "read_file", r#"{"target_file":"a.txt"}"#),
@@ -10520,6 +10641,7 @@ pub(super) mod tests {
         std::fs::write(&path, "V1").unwrap();
         let permission = Arc::new(AtomicPermission::allow_all());
         let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        seed_visible_text(&ctx, "a.txt", "V1");
         let batch = run_tool_calls(
             vec![
                 tool_call("r1", "read_file", r#"{"target_file":"a.txt"}"#),
@@ -10923,6 +11045,7 @@ pub(super) mod tests {
         ctx.live_root_policy = Some(Arc::clone(&live_policy));
         *ctx.current_turn_id.lock().unwrap() = Some("agent-turn-42".into());
 
+        seed_visible_text(&ctx, "docs/secret.txt", "top-secret");
         // First write_file gets AllowSession -> grants locally & succeeds; second uses grant without prompting; turn_probe reads turn_id.
         run_tool_calls(
             vec![
@@ -11820,6 +11943,7 @@ pub(super) mod tests {
             )
             .await;
             assert!(matches!(prime, ToolBatch::Continue));
+            submit_read_results(&ctx).await;
 
             let (entered_rx, release_tx) = files.arm_write_gate("a.txt");
             let batch_handle = tokio::spawn({
@@ -11903,6 +12027,7 @@ pub(super) mod tests {
             )
             .await;
             assert!(matches!(prime, ToolBatch::Continue));
+            submit_read_results(&ctx).await;
             let writes_before = files.write_count.load(Ordering::SeqCst);
             let mut seen = Vec::new();
             while let Ok(ev) = event_rx.try_recv() {
@@ -12157,6 +12282,7 @@ pub(super) mod tests {
             )
             .await;
             assert!(matches!(prime, ToolBatch::Continue));
+            submit_read_results(&ctx).await;
             let mut seen = Vec::new();
             while let Ok(ev) = event_rx.try_recv() {
                 seen.push(ev);
@@ -14356,6 +14482,7 @@ pub(super) mod tests {
             &read_snap,
         )
         .await;
+        submit_read_results(&ctx).await;
         let prime_outcomes = drain_outcomes(&mut rx);
         assert_eq!(
             prime_outcomes.get("prime-read-a"),
@@ -14550,6 +14677,7 @@ pub(super) mod tests {
             approved_target: None,
             approved_remote_target: None,
             create_only: true,
+            preview_digest: None,
             reads: committed_reads(&ctx),
             reviewed: tools::ReviewedDeclarations::default(),
             display_id: "auto-only-revoked".into(),
@@ -14757,6 +14885,7 @@ pub(super) mod tests {
                 approved_target: None,
                 approved_remote_target: None,
                 create_only: true,
+                preview_digest: None,
                 reads: committed_reads(ctx),
                 reviewed: tools::ReviewedDeclarations::default(),
                 display_id: call_id.into(),

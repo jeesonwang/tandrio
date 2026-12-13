@@ -740,6 +740,8 @@ async fn user_home_skill_redacts_all_outlets_and_supports_home_read_file() {
                     target_file: raw.into(),
                     offset: None,
                     limit: None,
+                    byte_offset: None,
+                    byte_limit: None,
                 },
             )
             .await;
@@ -755,6 +757,8 @@ async fn user_home_skill_redacts_all_outlets_and_supports_home_read_file() {
                 target_file: "$HOME/.agents/skills/guide-skill/references/missing.md".into(),
                 offset: None,
                 limit: None,
+                byte_offset: None,
+                byte_limit: None,
             },
         )
         .await;

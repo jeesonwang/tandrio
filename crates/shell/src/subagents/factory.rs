@@ -2365,7 +2365,7 @@ mod tests {
                     read("native-child-read", "child-only"),
                     write("confirmed", "read"),
                     write("mention", "mentioned"),
-                    replace("attachment-edit", "edited", "parent", "wrong"),
+                    write("attachment-edit", "edited"),
                     write("open-edit", "open"),
                     write("speculative", "speculative"),
                 ]),

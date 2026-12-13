@@ -747,7 +747,7 @@ impl PinnedRoot {
         ))
     }
 
-    pub(crate) fn verify(&self, path: &Path) -> io::Result<String> {
+    pub(crate) fn verify(&self, path: &Path, resolve_aliases: bool) -> io::Result<String> {
         #[cfg(not(unix))]
         {
             let _ = path;
@@ -772,6 +772,18 @@ impl PinnedRoot {
                     Err(err) => return Err(err),
                 }
             }
+            #[cfg(target_os = "macos")]
+            if resolve_aliases {
+                let mut stored = PathBuf::new();
+                for part in rel.components() {
+                    let candidate = stored.join(part);
+                    let name =
+                        crate::paths::stored_entry_name(self.dir.as_raw_fd_unix(), &candidate);
+                    stored.push(name.as_deref().unwrap_or(part.as_os_str()));
+                }
+                return Ok(format!("{}:{}", self.identity, stored.to_string_lossy()));
+            }
+            let _ = resolve_aliases;
             Ok(format!("{}:{}", self.identity, rel.to_string_lossy()))
         }
     }

@@ -73,6 +73,8 @@ async fn read_file_offset_and_limit_use_original_line_numbers() {
                 target_file: "notes.txt".into(),
                 offset: Some(5),
                 limit: Some(3),
+                byte_offset: None,
+                byte_limit: None,
             },
         )
         .await;
@@ -94,6 +96,8 @@ async fn read_file_result_summary_hides_workspace_prefix() {
                 target_file: path.to_string_lossy().into_owned(),
                 offset: None,
                 limit: None,
+                byte_offset: None,
+                byte_limit: None,
             },
         )
         .await;
@@ -116,6 +120,8 @@ async fn read_file_negative_offset_counts_from_end() {
                 target_file: "tail.txt".into(),
                 offset: Some(-2),
                 limit: None,
+                byte_offset: None,
+                byte_limit: None,
             },
         )
         .await;
@@ -149,6 +155,8 @@ async fn read_file_defaults_to_1000_lines() {
                 target_file: "big.txt".into(),
                 offset: None,
                 limit: None,
+                byte_offset: None,
+                byte_limit: None,
             },
         )
         .await;

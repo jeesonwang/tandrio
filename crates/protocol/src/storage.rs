@@ -139,7 +139,14 @@ pub fn item_heap_bytes(item: &ConversationItem, copying: bool) -> usize {
                     .saturating_add(text(&c.call_id, copying))
                     .saturating_add(text(&c.message, copying))
             })),
-        ConversationItem::SystemReminder(v) => text(&v.content, copying),
+        ConversationItem::SystemReminder(v) => {
+            let words = if copying {
+                v.fork_file_invalidations.len()
+            } else {
+                v.fork_file_invalidations.capacity()
+            };
+            text(&v.content, copying).saturating_add(words.saturating_mul(size_of::<(u16, u64)>()))
+        }
         ConversationItem::Reasoning(v) => scope(&v.scope, copying)
             .saturating_add(optional(&v.text, copying))
             .saturating_add(optional(&v.encrypted, copying))

@@ -84,7 +84,7 @@ impl Tool for EditFileTool {
 
     fn description(&self) -> &'static str {
         "Edit a file by exact string matching and replacement.\n\n\
-         - Read the current file with read_file before editing. Read it again if another writer changes it.\n\
+         - No prior read is required. If the file changed since a previous read or write, read it again with read_file before editing.\n\
          - `read_file` prefixes each line with \"LINE_NUMBER|\". That prefix is not part of the file: match only what comes after the |, with its exact indentation.\n\
          - `old_string` must match exactly one place in the file. If it appears more than once, add surrounding lines to make it unique, or set `replace_all` to change every occurrence (handy for renaming an identifier).\n\
          - If `old_string` is not found, returns an error without changing the file. No fuzzy matching or free-form editing.\n\
@@ -135,7 +135,7 @@ impl Tool for EditFileTool {
         }
         let checked = match validate_edit_precondition(ctx, &path, EditOpKind::EditFile).await {
             Ok(checked) => checked,
-            Err(error) => return error.tool_result(""),
+            Err(error) => return error.tool_result_for(ctx, &path, ""),
         };
         let snapshot = match checked {
             EditPrecondition::Verified { text, revision } => {
@@ -191,20 +191,22 @@ impl Tool for EditFileTool {
                         return None;
                     }
                     let before_digest = crate::file_read_digest(&src);
-                    let baseline = ctx.file_reads.as_ref()?.get(&key)?;
+                    let baseline = ctx.file_reads.as_ref()?.get(&key);
                     let total_lines = new.lines().count();
-                    let retain_partial_ranges = baseline.digest == before_digest
-                        && !baseline.full_read
-                        && baseline.total_lines == total_lines
-                        && !args.old_string.contains('\n')
-                        && !args.new_string.contains('\n')
-                        && src.split_inclusive('\n').enumerate().all(|(index, line)| {
-                            !line.contains(&args.old_string)
-                                || baseline
-                                    .covered_lines
-                                    .iter()
-                                    .any(|range| range.contains(&(index + 1)))
-                        });
+                    let retain_partial_ranges = baseline.is_some_and(|baseline| {
+                        baseline.digest == before_digest
+                            && !baseline.full_read
+                            && baseline.total_lines == total_lines
+                            && !args.old_string.contains('\n')
+                            && !args.new_string.contains('\n')
+                            && src.split_inclusive('\n').enumerate().all(|(index, line)| {
+                                !line.contains(&args.old_string)
+                                    || baseline
+                                        .covered_lines
+                                        .iter()
+                                        .any(|range| range.contains(&(index + 1)))
+                            })
+                    });
                     Some(FileReadEvidence::Replace {
                         key,
                         before_digest,

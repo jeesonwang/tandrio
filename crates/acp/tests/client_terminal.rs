@@ -1546,6 +1546,8 @@ async fn private_script_stays_outside_the_workspace() {
                 target_file: ".tandrio/terminals".into(),
                 offset: None,
                 limit: None,
+                byte_offset: None,
+                byte_limit: None,
             },
         )
         .await;

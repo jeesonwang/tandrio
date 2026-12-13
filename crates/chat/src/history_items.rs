@@ -53,7 +53,9 @@ impl std::fmt::Debug for SteerReads {
 /// Process-local provenance owned by a single successfully persisted history slot.
 #[derive(Clone, Debug)]
 pub enum LiveRequestRow {
-    ObservedTool,
+    /// Shared by clones of this exact persisted row. Admission occurs once,
+    /// when the row first reaches a successfully submitted model request.
+    ObservedTool(Arc<std::sync::atomic::AtomicBool>),
     Steer(Arc<SteerReads>),
 }
 
@@ -1323,6 +1325,13 @@ struct SnapshotAllocation {
 #[derive(Clone)]
 pub struct HistorySnapshot(Arc<SnapshotAllocation>);
 impl HistorySnapshot {
+    /// A live observation may be durable before the next model submission.
+    /// Loaded rows have no process-local marker and use normal replay checks.
+    pub fn is_unsubmitted_tool_result(&self, index: usize) -> bool {
+        matches!(self.0.items.live_row(index), Some(LiveRequestRow::ObservedTool(sent))
+            if !sent.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Preserve each owner binding at its index in this immutable snapshot.
     pub fn replay_bundle(&self, is_v4: bool) -> ChatResult<crate::ReplayHistoryBundle> {
         HistoryItems::replay_bundle_from_snapshot(self.clone(), is_v4)

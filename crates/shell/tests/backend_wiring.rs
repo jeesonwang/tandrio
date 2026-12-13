@@ -3542,19 +3542,11 @@ async fn remote_file_operations_do_not_use_host_paths() {
                 discovery_files: editor.clone(),
             },
         );
-        let mut calls = Vec::new();
-        if remote {
-            calls.push(ToolCall {
-                id: "read".into(),
-                name: "read_file".into(),
-                arguments: r#"{"target_file":"edit"}"#.into(),
-            });
-        }
-        calls.push(ToolCall {
+        let write = ToolCall {
             id: "edit".into(),
             name: "write_file".into(),
             arguments: r#"{"path":"edit","content":"edited"}"#.into(),
-        });
+        };
         let events = |calls| {
             vec![SamplingEvent::Completed {
                 request_id: String::new(),
@@ -3563,16 +3555,24 @@ async fn remote_file_operations_do_not_use_host_paths() {
         };
         let started = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
-        let (sampler, probe) = scripted_handle(vec![
+        let mut steps = vec![
             ScriptedResponse::Gated {
                 started: started.clone(),
                 release: release.clone(),
                 events: events(vec![]),
             },
             ScriptedResponse::Events(events(vec![])),
-            ScriptedResponse::Events(events(calls)),
-            ScriptedResponse::Events(events(vec![])),
-        ]);
+        ];
+        if remote {
+            steps.push(ScriptedResponse::Events(events(vec![ToolCall {
+                id: "read".into(),
+                name: "read_file".into(),
+                arguments: r#"{"target_file":"edit"}"#.into(),
+            }])));
+        }
+        steps.push(ScriptedResponse::Events(events(vec![write])));
+        steps.push(ScriptedResponse::Events(events(vec![])));
+        let (sampler, probe) = scripted_handle(steps);
         let chat = chat::ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
             .await
             .unwrap();
@@ -3696,14 +3696,12 @@ async fn logical_edit_ledger_is_stable_when_a_host_parent_becomes_a_symlink() {
             arguments: serde_json::json!({"path":"nested/file","content":content}).to_string(),
         };
         let (sampler, _) = scripted_handle(vec![
-            sample(vec![
-                ToolCall {
-                    id: "initial-read".into(),
-                    name: "read_file".into(),
-                    arguments: r#"{"target_file":"nested/file"}"#.into(),
-                },
-                write("first-edit", "first"),
-            ]),
+            sample(vec![ToolCall {
+                id: "initial-read".into(),
+                name: "read_file".into(),
+                arguments: r#"{"target_file":"nested/file"}"#.into(),
+            }]),
+            sample(vec![write("first-edit", "first")]),
             sample(vec![]),
             sample(vec![write("second-edit", "second")]),
             sample(vec![]),

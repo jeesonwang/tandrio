@@ -1511,7 +1511,7 @@ api_key = "{api_key}"
 auth_scheme = "bearer"
 model = "stdio-model"
 model_discovery = false
-context_window = 8000
+context_window = 64000
 max_completion_tokens = 512
 include_stream_options = false
 
@@ -1795,7 +1795,8 @@ async fn remote_editor_write_uses_real_service_with_distinct_read_and_write_root
         Script::Text("rejected".into()),
     ])
     .await;
-    write_config(state.path(), &mock.url, "remote-editor-secret");
+    // Leave room for both scripted prompts without a compaction request.
+    write_config_with_context_window(state.path(), &mock.url, "remote-editor-secret", 64_000);
     let args = json!([
         "--namespace",
         "container",
@@ -2045,7 +2046,7 @@ async fn remote_helper_executes_without_client_terminal_and_keeps_shell_state() 
         bash_script("remote-second", "printf '%s' \"$ACP_STATE\" > state-proof.txt"),
         Script::Text("second completed".into()),
     ]).await;
-    write_config(state.path(), &mock.url, "helper-test-secret");
+    write_config_with_context_window(state.path(), &mock.url, "helper-test-secret", 64_000);
     let args = json!([
         "--namespace",
         "helper-remote",

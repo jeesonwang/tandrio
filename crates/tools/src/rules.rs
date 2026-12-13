@@ -190,6 +190,7 @@ pub struct WritePathGuard {
     enforce_workspace_boundary: bool,
     approved_target: Option<PathBuf>,
     approved_remote_identity: Option<crate::PathIdentity>,
+    pub(crate) preview_digest: Option<[u8; 32]>,
     create_only: bool,
 }
 
@@ -275,6 +276,7 @@ impl WritePathGuard {
             enforce_workspace_boundary: session.enforce_workspace_boundary,
             approved_target: None,
             approved_remote_identity: None,
+            preview_digest: None,
             create_only: false,
         }
     }
@@ -288,6 +290,13 @@ impl WritePathGuard {
     /// Bind a remote call to the resolved `PathIdentity` inspected before permission was granted.
     pub fn with_approved_remote_identity(mut self, identity: crate::PathIdentity) -> Self {
         self.approved_remote_identity = Some(identity);
+        self
+    }
+
+    /// Limit a first exact edit to the version shown in its approval preview.
+    /// This does not grant read coverage or survive the current invocation.
+    pub fn with_preview_digest(mut self, digest: [u8; 32]) -> Self {
+        self.preview_digest = Some(digest);
         self
     }
 
@@ -1028,19 +1037,33 @@ fn path_rule_matches(
     if rule.path_matchers.is_empty() {
         return false;
     }
-    let mut candidates = vec![path.to_path_buf()];
-    if let Some(canon) = canonical {
-        if canon != path {
-            candidates.push(canon.to_path_buf());
-        }
-    }
-    candidates.iter().any(|candidate| {
-        path_match_forms(candidate, cwd, remote).iter().any(|form| {
+    let matches = |candidate: &Path, root: &Path| {
+        path_match_forms(candidate, root).iter().any(|form| {
             rule.path_matchers
                 .iter()
                 .any(|matcher| matcher.is_match(form))
         })
-    })
+    };
+    // A native alias must not hide a restriction on the requested spelling.
+    // Only the resolved target may confer an Allow through a symlink.
+    let requested = normalize_lexically(path);
+    if remote {
+        return matches(&requested, &normalize_lexically(cwd));
+    }
+    if rule.action != RuleAction::Allow && matches(&requested, &normalize_lexically(cwd)) {
+        return true;
+    }
+    let root = canonicalize_nearest_existing(cwd).unwrap_or_else(|_| normalize_lexically(cwd));
+    if matches(canonical.unwrap_or(&requested), &root) {
+        return true;
+    }
+    // A physical request under a symlink cwd can have aliases in both the
+    // parent and leaf. Keep the requested leaf with either parent spelling.
+    rule.action != RuleAction::Allow
+        && canonical.is_some_and(|target| target != requested)
+        && (matches(&requested, &root)
+            || crate::paths::canonical_directory_entry(&requested)
+                .is_ok_and(|entry| matches(&entry, &root)))
 }
 
 fn command_rule_matches(rule: &CompiledRule, command: &str) -> bool {
@@ -1063,18 +1086,9 @@ fn mcp_rule_matches(rule: &CompiledRule, qualified: &str) -> bool {
     }
 }
 
-fn path_match_forms(path: &Path, cwd: &Path, remote: bool) -> Vec<String> {
-    let resolve = |path: &Path| {
-        if remote {
-            normalize_lexically(path)
-        } else {
-            canonicalize_nearest_existing(path).unwrap_or_else(|_| normalize_lexically(path))
-        }
-    };
-    let abs = resolve(path);
-    let cwd_abs = resolve(cwd);
-    let mut forms = vec![path_to_unix(&abs)];
-    if let Ok(rel) = abs.strip_prefix(&cwd_abs) {
+fn path_match_forms(path: &Path, cwd: &Path) -> Vec<String> {
+    let mut forms = vec![path_to_unix(path)];
+    if let Ok(rel) = path.strip_prefix(cwd) {
         let rel_s = path_to_unix(rel);
         if rel_s.is_empty() || rel_s == "." {
             forms.push(".".into());
@@ -1357,6 +1371,81 @@ pub fn default_sensitive_rules() -> Vec<PermissionRule> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_alias_checks_requested_and_stored_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("Foo.rs"), "old").unwrap();
+        let requested = cwd.join("foo.rs");
+        let aliases = requested.try_exists().unwrap();
+        for (pattern, denied) in [("foo.rs", true), ("Foo.rs", aliases)] {
+            let policy = PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Edit,
+                pattern: Some(pattern.into()),
+            }])
+            .unwrap();
+            let verdict = policy.evaluate(&ToolAccess::Edit(requested.clone()), cwd);
+            assert_eq!(matches!(verdict, Some(PolicyVerdict::Deny(_))), denied);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_cwd_checks_requested_leaf_under_physical_root_for_restrictions() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let physical = root.join("real");
+        let cwd = root.join("link");
+        std::fs::create_dir(&physical).unwrap();
+        symlink(&physical, &cwd).unwrap();
+        std::fs::write(physical.join("Foo.rs"), "old").unwrap();
+        let requested = physical.join("foo.rs");
+        if !requested.try_exists().unwrap() {
+            // Exercise the same requested vs resolved spelling on case-sensitive volumes.
+            symlink("Foo.rs", &requested).unwrap();
+        }
+        std::fs::create_dir(physical.join("Src")).unwrap();
+        std::fs::write(physical.join("Src/Foo.rs"), "old").unwrap();
+        if !physical.join("src").try_exists().unwrap() {
+            symlink("Src", physical.join("src")).unwrap();
+        }
+        if !physical.join("src/foo.rs").try_exists().unwrap() {
+            symlink("Foo.rs", physical.join("Src/foo.rs")).unwrap();
+        }
+        for (relative, pattern) in [
+            ("foo.rs", "foo.rs"),
+            ("foo.rs", "./foo.rs"),
+            ("src/foo.rs", "src/foo.rs"),
+            ("src/foo.rs", "./src/foo.rs"),
+            ("src/foo.rs", "Src/foo.rs"),
+            ("src/foo.rs", "./Src/foo.rs"),
+        ] {
+            let absolute = ToolAccess::Edit(physical.join(relative));
+            for action in [RuleAction::Deny, RuleAction::Ask, RuleAction::Allow] {
+                let policy = PermissionPolicy::compile(&[PermissionRule {
+                    action,
+                    tool: RuleTool::Edit,
+                    pattern: Some(pattern.into()),
+                }])
+                .unwrap();
+                let verdict = policy.evaluate(&absolute, &cwd);
+                assert_eq!(
+                    verdict,
+                    policy.evaluate(&ToolAccess::Edit(cwd.join(relative)), &cwd)
+                );
+                match action {
+                    RuleAction::Deny => assert!(matches!(verdict, Some(PolicyVerdict::Deny(_)))),
+                    RuleAction::Ask => assert!(matches!(verdict, Some(PolicyVerdict::Ask(_)))),
+                    RuleAction::Allow => assert_eq!(verdict, None),
+                }
+                assert_eq!(policy.with_remote_paths().evaluate(&absolute, &cwd), None);
+            }
+        }
+    }
 
     #[test]
     fn deny_beats_allow_regardless_of_rule_order() {

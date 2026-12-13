@@ -622,6 +622,8 @@ async fn workspace_rpc_errors_do_not_leak_into_tools_or_preview() {
                             target_file: path.clone(),
                             offset: None,
                             limit: None,
+                            byte_offset: None,
+                            byte_limit: None,
                         },
                     )
                     .await;
@@ -1079,6 +1081,10 @@ async fn receipt_with_malformed_post_write_proof_keeps_commit_without_edit_evide
                 total_lines: 1,
                 covered_range: Some(1..=1),
                 truncated_for_context: false,
+                raw_digest: None,
+                raw_len: None,
+                byte_range: None,
+                display_digest: None,
             });
         let result = WriteFileTool
             .run(

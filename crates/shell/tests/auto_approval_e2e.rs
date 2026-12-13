@@ -1944,6 +1944,76 @@ async fn auto_native_shell_once_receipt_cannot_read_retargeted_symlink() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_and_pending_file_guards_skip_the_auto_classifier_and_permission_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().canonicalize().unwrap().join("repo");
+    let name = ".git/hooks/pre-commit";
+    let path = repo.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "original v1").unwrap();
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let aux = MockAuxClient::new();
+    let perm = RecordingPermission::new([]).auto_on();
+    let read = |id| tool_call(id, "read_file", json!({"target_file":name}));
+    let overwrite = |id| tool_call(id, "write_file", json!({"path":name, "content":"bad"}));
+    let (handle, probe) = run_session(
+        repo,
+        tmp.path().join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        vec![
+            completed_calls(vec![overwrite("unread")]),
+            completed_calls(vec![read("initial"), overwrite("pending")]),
+            completed_text("reviewed v1"),
+            completed_calls(vec![
+                read("refresh"),
+                tool_call(
+                    "stale-edit",
+                    "edit_file",
+                    json!({
+                        "file_path":name, "old_string":"original", "new_string":"bad"
+                    }),
+                ),
+                overwrite("stale-write"),
+            ]),
+            completed_text("reviewed v2"),
+        ],
+        |w| w,
+    )
+    .await;
+    let _ = prompt(&handle, "p1", "read before overwriting").await;
+    std::fs::write(&path, "original v2").unwrap();
+    let _ = prompt(&handle, "p2", "read again and edit").await;
+    let requests = probe.captured_requests();
+    for (id, expected) in [
+        ("unread", "Read the entire file"),
+        ("pending", "pending read_file"),
+        ("stale-edit", "changed since"),
+        ("stale-write", "changed since"),
+    ] {
+        assert!(
+            requests
+                .iter()
+                .flat_map(|req| req.items.iter())
+                .any(|item| matches!(
+                    item, ConversationItem::ToolResult(r) if r.tool_call_id == id
+                        && r.outcome == Some(InvocationOutcome::Failed)
+                        && r.content.contains(expected)
+                )),
+            "missing guard failure for {id}"
+        );
+    }
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    assert!(perm.previews().is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"original v2");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_leaf_symlink_keeps_native_refusal_and_verifiable_protected_file_escalates_to_layer3()
 {
     let tmp = tempfile::tempdir().unwrap();

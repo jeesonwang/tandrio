@@ -176,6 +176,7 @@ pub fn assemble_compacted_history_with(
         protocol::SystemReminderItem {
             content: format!("{CONTINUATION_PREFIX}{summary_text}"),
             compaction_summary: true,
+            fork_file_invalidations: Vec::new(),
         },
     ));
     for reminder in options.extra_reminders {

@@ -203,6 +203,9 @@ pub(crate) enum ChatCommand {
             ChatResult<(crate::ReplayHistoryBundle, std::collections::BTreeSet<u64>)>,
         >,
     },
+    ArchivedReplayBundle {
+        reply: oneshot::Sender<ChatResult<Option<crate::ReplayHistoryBundle>>>,
+    },
     ReplayHistoryBundle {
         reply: oneshot::Sender<ChatResult<crate::ReplayHistoryBundle>>,
     },

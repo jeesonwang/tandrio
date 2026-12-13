@@ -1,185 +1,151 @@
-# 文件编辑前置读取与过期拦截（Read-Before-Edit & Staleness Guard）设计
+# 精确编辑防过期与整文件覆写前置读取设计
 
-日期：2026-11-28  
-状态：待评审  
-范围：`crates/tools`、`crates/agent`、`crates/shell`  
-参考：`qwen-code (HEAD 4e151380)`（`packages/harness/core/src/utils/fileStateCache.ts`、`src/tools/edit.ts`、`src/tools/write-file.ts`、`src/attachments/transcript-state.ts`）
+初稿 2026-11-28 · 决策定稿 2026-12-12 · 实现基线 `8ad84ec0`
 
-## 1. 背景与动机（Intent & Why）
+本文规定目标行为。当前代码与目标的差异、改动顺序和回归用例见[实施计划](../plans/2026-11-28-read-before-edit.md)。保留原文件名以兼容已有链接。
 
-当前 `tandrio` 对文件编辑没有运行时的“先读后改”硬性约束，也缺少基于读取基线的外部变更过期校验：
+## 1. 编辑与覆写的边界
 
-1. **`edit_file` 允许盲改**（`crates/tools/src/implementations/edit_file.rs`）：只要 `old_string` 在磁盘文件中恰好匹配一次即可落盘，不要求本会话曾调用 `read_file`。当模型凭记忆、`grep` 局部片段或压缩摘要发起替换时，容易在错误的上下文位置改坏代码。
-2. **`write_file` 仅靠描述提示**（`crates/tools/src/implementations/write_file.rs`）：目前只在工具描述中写有 `Writing to an existing path replaces the file — read it first with the read_file tool.`，运行时对已存在文件直接覆写。模型未读或仅读取了部分行即可覆写整份文件，极易静默抹掉未看到的代码。
-3. **缺少外部修改（staleness）检测**：模型读完文件后，如果用户在 IDE 中保存了修改、外部格式化器改写了文件，或模型自身通过 `bash` 工具（如 `sed -i`、`cargo fmt`）修改了磁盘文件，后续 `edit_file` / `write_file` 仍可能基于过期假设直接写入或覆盖他人改动。
-4. **未读拦截时机过晚会打扰用户**：在默认需要用户授权的权限模式下，如果前置条件（未读 / 已过期 / 未全量读）在执行阶段才报错，系统会先弹出权限确认卡，用户点同意后才失败，体验割裂。
+`edit_file` **无需先读**。模型可以从用户给出的代码、搜索结果或其他上下文获得准确原文。工具仍须按权限读取当前文件，用非空的 `old_string` 逐字匹配。默认只允许恰好一处命中，显式 `replace_all=true` 允许替换全部命中。零命中总是失败。两种模式都不要求读取范围覆盖命中行，也不保证模型理解了上下文。
 
-对照参考 `qwen-code`（`packages/harness/core`）的会话级 `FileStateCache` 与“权限确认前预检 + 持锁执行复检”双阶段拦截设计，但 `tandrio` 在前置读策略上做出了**比 `qwen-code` 更严格的自有选择**：在 `qwen-code` 中，`edit` 工具对未读文件本身不拦截，仅在读过且文件此后被修改（过期）时拦截，`readPermission.autoAllowed`（`edit.ts:840`）豁免的是**过期拦截**而非未读拦截；`write` 工具仅在未读、部分视图（`isPartialView`）或过期时拦截，显式局部读过且文件未变可直接覆写（并不要求读全），同时对非 `.ipynb` 文件保留了 `permission.autoAllowed`（`write-file.ts:285`）的未读豁免。`tandrio` 则统一采用更严格的守卫：`edit_file` 强制要求本会话先有任意合法读且内容未过期（不因自动放行权限豁免过期校验），`write_file` 覆写已有文件剔除未读豁免且进一步要求全文已读（`full_read == true`）。
+**一旦有本会话的版本基线，两个工具都必须防过期。** 当前内容与基线不同时，即使原文仍能唯一匹配也必须拒绝。AUTO、记住的授权、Accept Edits、Bypass 都不能豁免。确认写入的内容也构成后续的版本基线。
 
----
+`write_file` **覆写已有可读文本仍须读全当前版本**。完整读取、同版本分段覆盖或已确认的整文件写入均可证明全文。保留现有只写权限例外，详见第 3 节。
 
-## 2. 目标、非目标与反目标
+| 目标状态（已通过权限和路径检查） | `edit_file` | `write_file` |
+| --- | --- | --- |
+| 确认不存在 | 返回文件不存在 | 后端支持时按 `CreateIfAbsent` 新建 |
+| `NeverRead`，本会话尚无该文件的读写基线 | 允许精确替换 | 拒绝，要求全文读取 |
+| `Tracked`，版本一致，只有摘要、局部或截断读 | 允许精确替换 | 拒绝，提示补读 |
+| `Tracked`，版本一致且 `full_read=true` | 允许精确替换 | 允许覆写 |
+| `Tracked`，版本已变化 | 拒绝，要求重读 | 拒绝，要求重读全文 |
+| `Invalidated`，曾有基线但现已无法验证 | 拒绝，要求重读 | 拒绝，要求重读全文 |
 
-### 目标（Goals）
+### 选型依据
 
-1. 在 `crates/tools` 引入会话级 `FileReadState`（上限 `4096` 条，仅保留元数据与归一化内容 `SHA-256`，不长期驻留原始文件正文），统一追踪本会话的已读 / 已写文件基线。
-2. 建立**双阶段硬拦截**：
-   - 在 `preflight_one` 中、**弹出权限确认询问之前**完成前置校验；未通过时直接返回 `InvocationOutcome::Failed` 工具错误，不弹权限卡；
-   - 在 `edit_file` / `write_file` 持有 `FileOpLock` 执行时二次复检，消除等待用户授权期间或并发调用导致的 TOCTOU 窗口。
-3. 按工具破坏力分级校验读取完整度：
-   - **新建文件**（磁盘路径不存在）：`write_file` 直接放行（`edit_file` 因禁止空 `old_string` 仍走既有读盘失败路径）。
-   - **`edit_file`（局部精确替换）**：要求本会话曾通过合法读入口读取过该文件（允许带 `offset`/`limit` 的局部读、触发默认 1000 行分页的读，或超过 `MAX_DISPLAY_BYTES` 截断的读），且磁盘内容自读取/写入后未发生实质变化。
-   - **`write_file`（覆写已有文件）**：严格要求 `full_read == true`（文件的 `1..=total_lines` 全部行均已无截断地送达模型上下文；支持基于同一内容版本通过多次分段 `read_file` 的行区间并集凑满全文；`0` 行空文件视为 `full_read == true`）。
-4. 实现 **`mtime + len` 快路径 + 归一化内容 `SHA-256` 慢路径** 的双重过期校验：剥离首部 UTF-8 BOM `\u{FEFF}` 并统一 `\r\n -> \n` 后计算摘要；容忍仅变更修改时间的等价保存（如 `touch`），精准拦截真实内容变更（含外部编辑与会话内 `bash` 改写）。
-5. 写入成功后原地刷新基线：`write_file` 写入后记录 `full_read = true`；`edit_file` 写入后更新 `content_hash`、`mtime`、`len` 并**继承修改前的 `full_read` 标志**，保证连续多轮编辑同一文件无需反复重读。
-6. 纳入用户 `@file` 提及（`mentions.rs`）：当轮成功内联进上下文的 `@path` 记为全文已读，`@path:start-end` 记为对应行区间局部已读。
-7. 覆盖完整会话生命周期：同批次流式提前派发的顺序依赖、`spawn_agent` 父子继承（`fork_turns = "all"` vs `"none"`）、`/compact` 裁剪、`/rewind` 重建与 `/resume`（含冷重载）对账恢复。
+仅要求“任意读”允许读第 1 行后修改第 2000 行。强制命中范围覆盖又会要求模型重复读取已精确掌握的片段。此次选用方案 C，保留显式批量替换和版本校验。首次编辑没有历史版本可供比较，只能校验当前文本和本次提交的修订。
 
-### 非目标（Non-Goals）
+对照 Qwen Code `7bdee4b1`（原参考版本 `4e151380` 的相关分支一致），[edit](https://github.com/QwenLM/qwen-code/blob/7bdee4b1cbe584a3f54a0bfcd5b69a4c05186fd1/packages/harness/core/src/tools/edit.ts#L827-L840) 只在已有基线且 mtime 变新时进入过期判断，`readPermission.autoAllowed` 可豁免过期拦截。[write](https://github.com/QwenLM/qwen-code/blob/7bdee4b1cbe584a3f54a0bfcd5b69a4c05186fd1/packages/harness/core/src/tools/write-file.ts#L273-L287) 检查未读、`isPartialView` 和过期，非 `.ipynb` 有自动放行未读的例外。[显式局部读](https://github.com/QwenLM/qwen-code/blob/7bdee4b1cbe584a3f54a0bfcd5b69a4c05186fd1/packages/harness/core/src/tools/read-file.ts#L1169-L1183) 与自动截断视图有区别。Tandrio 对已有基线不设自动过期豁免，对普通覆写要求全文覆盖。
 
-1. 不新增磁盘 sidecar 持久化文件，也不修改 `.jsonl` schema 版本（`JSONL_SCHEMA_VERSION` 保持不变）。
-2. 不解析 `bash` 命令文本把 `cat` / `head` / `sed -n` 等 shell 命令算作已读，也不通过正则猜测 `bash` 是否改写了文件（`bash` 改写文件由下一次编辑时的 `SHA-256` staleness 校验天然拦截）。
-3. 不在本次设计中引入重复 `read_file` 返回“文件未变更”空响应的去重逻辑（避免与 `truncate_head_tail` 历史截断交互导致模型上下文丢失代码）。
-4. 不为图片等非文本 `read_file` 结果登记文本编辑基线。
+## 2. 版本与覆盖分别记录
 
-### 反目标（Anti-Goals）
+`crates/tools/src/file_read_state.rs` 中的 `FileReadState` 按工作区、文件来源及路径标识追踪文件。每个会话独立持有。真实内置工具通过 `guarded_context` 接入，保留隔离调用的 `ToolContext::new` 默认值。禁用跟踪的 `Untracked` 与真实会话中的 `NeverRead` 分开处理。
 
-1. **禁止**按自动放行权限豁免前置读或过期校验（即不照搬 `qwen-code` 在 `write-file.ts:285` 的 `permission.autoAllowed` 未读豁免，也不照搬 `edit.ts:840` 的 `readPermission.autoAllowed` 过期豁免）：无论文件是否在工作区内、也无论当前是否开启 `/accept-edits` 或 `/always-approve`，未读修改或基于过期基线修改已有文件一律拦截。
-2. **禁止**将“局部读 + 一次 `edit_file` 成功”提权为 `full_read = true`：防止模型局部读取 10 行并替换 1 行后，下一轮调用 `write_file` 抹掉未曾读过的其余内容。
-3. **禁止**在策略 `Deny` 或可写边界检查之前运行未读/过期检查：命中 `RuleAction::Deny`（如 `**/.env`）或超出可写根目录的路径，必须优先返回 `"permission denied"`（`InvocationOutcome::Denied`），严禁提前读盘或泄露文件存在性与修改状态。
-4. **禁止**在 `FileReadState` 中缓存原始文件正文字符串，防止大仓库长会话内存膨胀。
+### 2.1 三种状态与淘汰
 
----
+- **NeverRead** 仅适用于当前时间线没有该文件有效读写记录的情况。单次缓存未命中不足以判定。工具为匹配、预览或版本核对而内部读盘不算模型读过。
+- **Tracked** 保留归一化 SHA-256 摘要，可附带同版本的行或字节覆盖。丢失覆盖时可单独保留摘要，设置 `full_read=false`，继续执行过期校验。
+- **Invalidated** 用于已知有过基线、但摘要已淘汰或证据无法验证的路径。只允许通过新的有效读取重新建立基线。遇到已确认的版本不符，返回 `Stale`，不得用当前磁盘内容自动刷新旧基线。重试、授权或同批重读都不能清除重读要求。
 
-## 3. 约束条件（Constraints）
+活动条目上限为 `MAX_FILE_READS = 4096`。沿用 `get` 命中和 `apply` 更新访问戳、快照复制不增加热度、超限淘汰最旧条目的规则。淘汰后保留可识别的失效信息。失效标记也必须有界，必要时按键查当前时间线的已提交历史来区分曾读和从未读。若历史不完整且无法判明，保守要求重读。禁止无限增长的路径集合、长期保存正文或新增磁盘 sidecar。
 
-- **符号链接与路径归一化一致性**：`tandrio` 在启用守卫时通过 `open_guarded` 与 `write_nofollow` 拒绝跟随叶子符号链接（防止 symlink swap TOCTOU），但允许中间目录符号链接（例如 macOS `/var -> /private/var`）。因此 `FileReadState` 的路径键必须仅对父目录执行 `canonicalize_nearest_existing` 并保留叶子文件名（不跟随叶子软链），使 `./a.rs`、绝对路径与软链工作区根目录统一映射到同一键，同时不被叶子软链欺骗。
-- **底层工具单测向后兼容**：`ToolContext::new(...)` 默认 `file_reads: None`（与 `read_guard: None`、`write_guard: None` 风格一致），纯参数/展示类工具单测不受未注入会话态的干扰；所有真实会话在 `crates/shell` 的 `guarded_context` 中统一注入 `Some(FileReadState)`。
-- **同批次流式提前派发无竞态**：`StreamToolDispatcher` 会将批次头部连续的 `read_file` 提前异步派发（`EarlyState::Running`）。当同一批次紧跟针对同一路径的 `edit_file` 或 `write_file` 时，`finish_batch` 必须在执行编辑工具的 `preflight_one` 之前等待前序冲突槽位完成（同时响应取消信号），避免假阴性“未读”误报。
-- **多代理共享工作区安全**：父子与兄弟代理共享工作目录，各自持有独立的 `FileOpLock` 与独立的 `FileReadState` 副本。一旦某一代理改写了共享文件，另一代理持有的旧 `content_hash` 会在其下次编辑时触发 staleness 拦截，防止并发盲目覆写。
+失效标记使用固定 32 KiB 的布隆过滤器，按需分配。命中只会要求重新读取。误判可能多要求一次读取，不能据此授予覆盖。冷恢复时，若历史明确指向唯一旧版且当前文本不同，保留旧摘要、清除覆盖并返回 `Stale`。只有历史本身不足以确定版本时才按 `Invalidated` 处理。
 
----
+### 2.2 读写如何改变状态
 
-## 4. 方案对比与选型（Approaches）
+| 事件 | 版本与覆盖的变化 |
+| --- | --- |
+| 有效文本读取已进入模型请求 | 同摘要合并覆盖，摘要变化时清除旧覆盖并从新版本开始 |
+| 截断的文本结果进入请求 | 可记录版本，截断的那次结果不增加覆盖，不清除同版本已有覆盖 |
+| 首次直接 `edit_file` 成功 | 记录写后摘要，覆盖为空，`full_read=false`，下一次编辑必须检查该版本 |
+| 已有基线的 `edit_file` 成功 | 仅匹配前驱摘要时继承原有全文证明。部分覆盖遵循下述保留规则 |
+| 普通 `write_file` 新建或覆写成功 | 按已确认写入正文记录新摘要及全文证明 |
+| `grep`、`list_dir`、`bash`、图片结果、失败、取消或未确认写入 | 不授予任何新覆盖，不能清除过期状态 |
 
-| 决策点 | 方案 A（选定） | 方案 B（放弃） | 权衡与理由 |
-| --- | --- | --- | --- |
-| **拦截阶段** | `preflight_one` 权限询问前预检 + `Tool::run` 持 `FileOpLock` 二次复检 | 仅在 `Tool::run` 执行阶段拦截 | 方案 B 在默认模式下会先弹权限确认卡、用户批准后再失败，体验差；方案 A 兼顾无打扰拦截与 TOCTOU 防护 |
-| **局部读与大文件处理** | `edit_file` 认任意有效读；`write_file` 要求区间并集凑满全文且未受 16KiB 截断 | 所有编辑一律要求全量无截断读完 | `tandrio` 历史结果有 `MAX_DISPLAY_BYTES`（16KiB）截断且项目存在数千行大文件；一律全量读会导致 `edit_file` 无法处理大文件 |
-| **跨会话持久化** | 纯内存 `FileReadState`，`/resume` 通过历史全文工具演进并与当前磁盘 `SHA-256` 对账恢复 | 新增 `.reads.json` sidecar 持久化文件 | 方案 B 增加一套磁盘事务与删会话清理成本，且重启后仍必须校验磁盘是否已外部变更，收益极低 |
+有变化的局部替换只有在行数不变、新旧串均不含换行、所有命中都在已覆盖行内时才能沿用原行区间。其余情况清除不再可靠的部分覆盖。字节位置发生变化时清除受影响的旧字节覆盖。覆盖检查仅用于决定写后可继承哪些证据。即使替换后只剩空文件，局部编辑本身也不能升级为全文证明。
 
----
+`bash` 新建的文件可以直接精确编辑，整文件覆写仍须读全。`cat` 和搜索结果均不建立基线。已有基线时，格式化器、IDE、其他代理和 `bash` 导致的内容变化按同一规则拦截。不解析 shell 命令推断读写效果。
 
-## 5. 详细设计（Chosen Design）
+## 3. 权限、预检与提交
 
-### 5.1 `crates/tools`：`FileReadState`、归一化 Hash 与校验原语
+1. 先选定本次使用的文件后端，修复并解析参数，校验有效策略和可写边界。内置编辑使用 `file_path`，覆写使用 `path`。锁键提取中的兼容字段不扩大参数或权限范围。
+2. 拒绝编辑或超出可写边界时返回 `InvocationOutcome::Denied`，不查询读取记录、读取正文或透露目标状态。保留既有权限约定。
+   - `Read: Deny` 且允许 Edit 时，`edit_file` 仍拒绝。仅 `write_file` 沿用 `ConfidentialWrite`，不探测是否存在、不读回正文，保留 `prior_existence_unknown=true`。此分支无法核对原内容，不能通过自动授权或工具参数进入。
+   - `Read: Ask` 时，`edit_file` 可将受保护的读取推迟到该调用取得确切授权后执行，首次精确编辑也适用。`write_file` 只申请 Edit，不能借用先前的读授权。无法复核现有内容时拒绝覆写。保留原生后端经授权证明不存在后条件新建的能力。
+3. 在 `preflight_one_with_trust` 中先运行 `validate_edit_precondition`，再生成权限预览、进入 AUTO 分类或请求授权。可在预检确认的未读覆写、过期、失效、覆盖不足或等待结果均返回 `Failed`。不调用小模型，不弹权限卡，不计入审批拒绝或后续 AUTO 的拒绝历史。权限拒绝、取消和后端错误各自保留原有分类。
+4. 执行阶段在现有锁内再次验证。直接编辑也要读取获准的当前文本快照，在该快照上精确匹配、计算差异并用同一修订标识提交。已有版本在等待审批期间变化时拒绝。不能把快照读取错误当作文件不存在，或失败后退回无条件写入。
+5. 使用 `file_read_digest` 去掉开头的 UTF-8 BOM，将 CRLF 归一为 LF，保留独立 CR。仅修改时间变化可通过。元数据缓存只作优化，不能单靠相同的 mtime 和长度授权提交。复用已验证的修订时仍须执行 `CheckRevision`，无可靠修订时重新核对内容。摘要归一化不改变逐字匹配语义。
+6. 新建使用 `CreateIfAbsent`。原生后端原子发布，目标已出现时拒绝覆盖。具备相应能力的 ACP v1 和 MCP 后端在写入前复查目标是否存在，沿用 `BestEffort` 保证。缺少能力时在写入前返回 `Unsupported`。更新已有文件同样受后端能力限制，进程内锁和提交前复检无法提供跨外部写入者的原子比较交换。只为已确认成功且写后证据一致的操作发布新版本。
 
-新增模块 `crates/tools/src/file_read_state.rs`（并在 `crates/tools/Cargo.toml` 引入 workspace 依赖 `sha2`）：
+## 4. 哪些内容算读过
 
-1. **路径键与归一化摘要**：
-   - `hash_normalized_text(text: &str) -> [u8; 32]`：流式计算 SHA-256（无整串拷贝分配）；若文本以 UTF-8 BOM `\u{FEFF}` 开头则跳过首部 BOM，并在逐字节扫描中跳过紧邻 `\n` 之前的 `\r`（统一 `\r\n -> \n`）。
-   - `track_key(cwd: &Path, path: &Path) -> PathBuf`：以 `resolve_path(cwd, ...)` 解析并执行 `normalize_lexically`；若存在父目录且有 `file_name`，仅对父目录调用 `canonicalize_nearest_existing` 再拼回原始叶子名，确保目录软链归一且不跟随叶子软链。
+### 4.1 模型请求与同批顺序
 
-2. **数据结构与容量淘汰**：
-   - `EditOpKind`：`EditFile` | `WriteFile`。
-   - `EditGuardRejection`：`{ pub prompt_text: String, pub summary: String }`。
-   - `FileReadEntry`：
-     - `content_hash: [u8; 32]`
-     - `mtime: Option<SystemTime>`
-     - `len: u64`
-     - `full_read: bool`
-     - `total_lines: usize`
-     - `covered_lines: Vec<(usize, usize)>`（1-based 闭区间有序不重叠合并列表）
-     - `stamp: u64`（单调递增访问戳）
-   - `FileReadSnapshot`：可克隆的值快照（用于子代理 fork 继承与 `/compact` 过滤）。
-   - `FileReadState`：`Arc<Mutex<FileReadInner>>`，容量上限 `MAX_TRACKED_FILES = 4096`；超限插入新键时淘汰 `stamp` 最小的条目，并记录 `history_restored: bool`（与 `AgentsMdTracker` 同款懒恢复标记）。
+以**生成本次工具调用的模型请求**为可见性边界。读取结果已执行、已落盘、模型已收到是三个不同事件。只有实际进入请求的读取结果才能为该请求产生的调用增加覆盖，或解除已有基线的过期拦截。
 
-3. **记录与区间合并语义**：
-   - `record_read(cwd, path, content_hash, mtime, len, total_lines, covered_range, truncated_for_context)`：
-     - 若已有同键记录且 `content_hash` 相同，保留并合并既有 `covered_lines` 与 `full_read`；若 `content_hash` 已变更，则以新版本重置。
-     - 当 `!truncated_for_context` 时，将 `covered_range` 插入 `covered_lines` 并合并重叠或相邻（`next.start <= cur.end + 1`）区间；若 `total_lines == 0` 或合并后区间覆盖 `(1, total_lines)`，置 `full_read = true`。
-   - `record_write_file(cwd, path, content, mtime, len)`：以新内容计算 `content_hash`，置 `full_read = true`，并按总行数填充 `covered_lines`。
-   - `record_edit_file(cwd, path, new_content, mtime, len)`：读取既有同键记录的 `full_read`（默认 `false`）；更新 `content_hash`、`mtime`、`len` 并**严格保持**原 `full_read` 不变（防止局部读后经 `edit_file` 误升格为可整文件覆写）。
+流式提前派发与持久批次都要在预检前等待前序冲突槽位，沿用 `FileOpLock` 的路径重叠及独占规则，持续响应父级和批次取消。不相关路径可继续执行。
 
-4. **前置校验逻辑（`validate_edit_precondition`）**：
-   - 调用 `std::fs::symlink_metadata(path)`：
-     - 若返回 `NotFound`：判定为新建文件，直接返回 `Ok(None)`；
-     - 若为其他 I/O 错误或 `meta.is_dir()`：返回 `Ok(None)`，交由工具后续既有错误处理流程报错（保持原有错误语义）。
-   - 按 `track_key(&ctx.cwd, path)` 查找基线记录：
-     - **未找到记录**：直接拒绝（`Err(EditGuardRejection)`），提示先调用 `read_file` 读取后再编辑/覆写。
-     - **快路径**：若 `entry.mtime.is_some()` 且当前 `meta.modified().ok() == entry.mtime` 且 `meta.len() == entry.len`，直接认定未过期。
-     - **慢路径**：
-       - 在 `ReadGuardPhase::Preview` 且 `ctx.read_guard` 拦截该路径（例如 `RuleAction::Ask` 尚未放行的受保护文件）时，禁止在预检阶段擅自读取正文：若 `meta.len() != entry.len` 直接报过期；否则暂缓至执行阶段持权限令牌后再比对内容。
-       - 其余情况调用 `ctx.read_to_string_guarded(path)`：若底层因权限/叶子软链拦截等失败返回 `Err(_)`，返回 `Ok(None)` 让工具自身的 `open_guarded` / `write_nofollow` 输出精确的底层错误；若读取成功则计算 `disk_hash = hash_normalized_text(&disk_text)`：
-         - `disk_hash != entry.content_hash` -> 返回 `Err(EditGuardRejection)`（文件自上次读取后已被修改，要求重新 `read_file`）；
-         - `disk_hash == entry.content_hash` -> 原地刷新 `entry.mtime` 与 `entry.len`，并向上返回 `Ok(Some(disk_text))` 供 `edit_file` 直接复用，避免重复读盘。
-     - **全量读校验**：对于 `EditOpKind::WriteFile`，若确认未过期后 `entry.full_read == false`，返回 `Err(EditGuardRejection)`，引导模型改用 `edit_file` 做局部修改或用 `read_file` 读完剩余部分后再覆写。
+| 同批场景 | 处理 |
+| --- | --- |
+| 首次 `read_file → write_file`，或本批刚好补齐最后一页 | 返回 `PendingRead`。模型收到结果后再决定是否覆写 |
+| 从未有基线，`read_file → edit_file` | 仍可独立按精确匹配规则执行，不继承本批读取授予的覆盖 |
+| 先前有 v1，本批重读发现 v2，随后编辑或覆写 | 立即阻止使用 v1，不用 v2 替换本批校验依据。返回 `Stale`，等模型看到 v2 再重试 |
+| 先前已有有效全文证明，本批重复读到同一版本 | 既有证明继续有效 |
+| 已确认的 `write_file → edit_file` 或连续写入 | 可使用模型已生成且确认提交的新版本，逐次复检 |
+| 首次直接 `edit_file → write_file` | 编辑只建立版本基线，后续覆写仍需全文证明 |
 
-5. **上下文与桥接注入**：
-   - `ToolContext`（`crates/tools/src/tool.rs`）新增 `pub file_reads: Option<FileReadState>`，`ToolContext::new(...)` 默认置 `None`，并提供 `.with_file_reads(...)` 构造器；
-   - `ToolBridge`（`crates/tools/src/bridge.rs`）持有 `file_reads: FileReadState`（每个 session 独立实例），并暴露 `pub fn file_reads(&self) -> &FileReadState`。
+只接纳最终选中的、成功且有真实结果绑定的内置工具。按槽位顺序处理实际读写，待送达的旧版本读取不能覆盖后续已确认的写入。丢弃、合成、未持久化、被排除或未进入请求的结果不能增加覆盖。重试、压缩重组请求和冷恢复都须遵循相同规则。
 
-### 5.2 内置文件工具接入（`read_file`、`edit_file`、`write_file`）与 Prompt 对齐
+### 4.2 文本读取、超长行和非文本
 
-1. **`read_file`（`crates/tools/src/implementations/read_file.rs`）**：
-   - 在通过 `open_guarded` 打开的同一个 `File` 句柄上通过 `file.metadata()` 读取 `(mtime, len)`，杜绝读盘后再 `stat` 的竞态。
-   - 使用 `read_to_string` 读取完整 UTF-8 原文（替代逐行分配的 `BufReader::lines` 收集），在保留精确换行语义的前提下计算 `hash_normalized_text(&raw_text)`，同时用 `raw_text.lines().collect::<Vec<&str>>()` 维持与既有 `LINE_NUMBER|` 输出及 `offset` / `limit` 切片完全一致的行为。
-   - 仅当文本为空（`lines.is_empty()`）或实际返回了非空行区间（`start < end`，即 `offset` 未越过 EOF）时写入 `FileReadState`，并以 `prompt_text.len() > MAX_DISPLAY_BYTES` 判断 `truncated_for_context`（与 `tool_calls.rs` 写入历史前按 `MAX_DISPLAY_BYTES` 执行 `truncate_head_tail` 的阈值一致）。
-2. **`edit_file`（`crates/tools/src/implementations/edit_file.rs`）**：
-   - 在 `read_guard` 与 `write_guard` 检查之后执行 `validate_edit_precondition(..., EditOpKind::EditFile)`，命中慢路径时直接复用返回的源码文本；写盘成功后取最新 `symlink_metadata` 调用 `record_edit_file`。
-   - 更新工具 `description()`，明确说明修改已有文件前须在本会话先通过 `read_file` 读取（若文件被外部修改须重新读取）。
-3. **`write_file`（`crates/tools/src/implementations/write_file.rs`）**：
-   - 在 `write_guard` 检查之后执行 `validate_edit_precondition(..., EditOpKind::WriteFile)`；写盘成功后取最新 `symlink_metadata` 调用 `record_write_file`。
-   - 更新工具 `description()`，明确说明覆写已有文件前须通过 `read_file` 完整读取全文，局部改动应优先使用 `edit_file`。
-4. **系统提示词（`crates/agent/src/prompt.rs`）**：
-   - 仅在 `render_tools_section` 中当 `has_read && (has_write || has_replace)` 时补充简短约束说明（已有文件须先 `read_file` 再改，覆写须读全文件），保持只读角色（如 `explorer`）提示词输出完全不变。
+- `read_file` 保留现有行模式。默认 1000 行，`offset` 从 1 开始，负数从末尾计算。按带行号的实际模型文本判断 `MAX_DISPLAY_BYTES = 16 KiB`。有效行区间为从 1 开始的闭区间。真实空文本成功读出后算全文，非空文件越过 EOF 或返回零行不算读过。
+- 超长单行支持 UTF-8 安全的字节分页。提供 `byte_offset` 时按原始文件的零基字节偏移读取，选填正数 `byte_limit`，默认使用剩余输出预算。两者不能与行参数混用。拒绝单独传入 `byte_limit` 或从字符中间开始。以左闭右开区间记录实际送达内容，有剩余时返回下一页的起始偏移。正文连同标记必须适合 16 KiB 输出预算。页尾不能拆分多字节字符，连一个字符都放不下时提示增大上限。沿用现有后端的文件访问与大小限制。
+- 同一快照的完整行和字节片段可以共同补齐覆盖。按原始字节合并时必须同时确认原始内容版本和长度，不能跨 BOM 或换行编码变化拼接偏移。完整行按既有逻辑行语义判定。截断、越界或无法核对的片段不能填补缺口。
+- 图片及非 UTF-8 二进制不支持普通文本编辑或整文件覆写。返回明确的格式错误，提示使用适合该格式的工具。不增加 `force` 参数，不引导删除后重建。
 
-### 5.3 `crates/shell`：预检拦截、同批顺序、`@file` 提及与生命周期同步
+### 4.3 用户附件
 
-1. **预检与执行双接线（`crates/shell/src/session/tool_calls.rs`）**：
-   - `guarded_context` 统一注入 `.with_file_reads(Some(ctx.bridge.file_reads().clone()))`。
-   - 在 `preflight_one` 中：`evaluate_effective_policy` 判定通过之后、`permission_preview_for` 与 `ctx.permission.request_preview` 之前，对内置 `edit_file`（且 `old_string` 非空、`read_guard` 未拦截 preview 读取）与 `write_file` 调用 `validate_edit_precondition`。未通过直接返回 `Preflight::Ready`（`InvocationOutcome::Failed`），**不弹出权限确认框**。
-2. **同批次冲突槽位等待（`finish_batch`）**：
-   - 当批内某个编辑工具进入处理时（例如 `[read_file("a.rs"), edit_file("a.rs", ...)]` 或 `[write_file("a.rs", "1"), write_file("a.rs", "2")]`），在调用 `preflight_one` 前先检查 `0..index` 中尚未完成且与目标路径存在冲突的前序槽位（包括重叠路径的 `read_file`/`list_dir`/`grep`/`write_file`/`edit_file`，以及 `Exclusive` 槽位如 `bash` 与 MCP），等待其完成后再做 preflight；等待过程中持续响应 `batch_cancel` 与 `parent_cancel`。
-3. **用户 `@file` 提及登记（`mentions.rs`、`turn.rs`、`steer.rs`）**：
-   - `attach_mentions` 对成功生成 `<attached_file>` 块的 UTF-8 文本文件同步构造 `AttachedFileRead`（无行号范围记为全量覆盖 `1..=total_lines` 或空文件，带 `:start-end` 记为裁剪后的对应闭区间）。
-   - 仅在当轮 `UserItem` 或 `steer` 批次确认落盘后调用 `record_attached_reads` 写入 `FileReadState`。
-4. **`/compact` 压缩同步（`compact.rs`）**：
-   - 压缩提交前采集 `pre_compact_reads = ctx.bridge.file_reads().snapshot()`；
-   - `commit_compact` 成功后扫描 `committed`（即保留的 `working_tail`）中未失败的工具调用：
-     - 保留仍有 `write_file` 或未截断全文 `read_file` 的键及其 `full_read` 状态；
-     - 仅剩局部 `read_file` 或 `edit_file` 的键保留基线但强制降级 `full_read = false`；
-     - 已被摘要丢弃的其余文件基线全部清除，迫使模型重读后再改。
-5. **`/rewind` 回滚同步（`rewind_cmd.rs`）**：
-   - `commit_rewind` 完成文件回滚与历史截断后，基于 `surviving_items` 调用历史重建函数并与当前磁盘 `SHA-256` 对账，清除未来时间线残留的已读基线。
-6. **`/resume` 与冷重载历史对账重建（`tool_calls.rs`）**：
-   - 仿照 `restore_agents_md_history` 在 `finish_batch` 中懒执行一次 `rebuild_file_reads_from_items`：
-     - 按时间顺序回放历史中已成功的 `write_file`、未截断且 `start_line == 1` 覆盖全行的 `read_file`、以及基于上述前驱演进的 `edit_file`；
-     - 回放结束后逐个核对当前磁盘文件（未被 `ReadPathGuard` 拒绝的前提下）：仅当当前磁盘内容的归一化 `SHA-256` 与回放预期文本一致（对来自去除了单末尾换行符的 `read_file` 行拼接结果同时兼容末尾 `\n`）时，以当前磁盘 `(mtime, len)` 恢复 `full_read = true` 基线；
-     - 历史中的局部读、已被 16KiB 截断的读、以及历史用户消息中的 `@file` 均不恢复（因历史 `@file` 不随后续轮次重新内联）。
-7. **子代理派生继承（`commands.rs`、`actor.rs`、`subagents/factory.rs`、`subagents/manager.rs`）**：
-   - `ForkSnapshot` 携带父会话 `file_reads: FileReadSnapshot`。
-   - `fork_turns = "all"` 继承父快照；若 `parent_is_mid_turn` 为 `true`，自动剔除父会话末尾未闭合 `AssistantItem` 中仍在进行的写/改目标路径，防止子代理继承未落盘的脏基线。
-   - `fork_turns = "none"` 清空基线并标记 `history_restored = true`，子代理必须自行 `read_file` 后才能修改文件。
+`@path` 与 `@path:start-end` 沿用附件正文 **256 KiB** 上限。完整附件证明全文，范围附件仅证明实际送达的完整行。选区超限、范围无效、二进制、被拒绝、缺失对应用户行或请求预算失败均不授予证明。若以后支持截断附件，只计可核实的完整部分。
 
----
+普通提示和 steer 以实际提交的请求行为准。只在包含该附件正文的请求中合并附件覆盖，并按顺序应用其后可见的确认写入。旧附件不能覆盖更新版本。附件移出请求后撤销其覆盖，不能据此清除已有过期保护。历史提及文本、摘要和未携带正文的子会话均不获得附件覆盖。
 
-## 6. 留给实现者的细节与验证范围（Left to Builder）
+## 5. 路径身份与生命周期
 
-### 既有测试适配说明
-以下两处现有集成测试为了测试“路径级权限缓存”或“子代理独立权限弹窗”，存在直接对磁盘上已存在且未读的文件调用 `write_file` 的构造，实现时须顺带微调前置条件而不削弱原权限断言：
-- `crates/shell/tests/turn_loop.rs::granted_path_is_not_asked_again`：在基于 `cwd.join("out.txt")` 计算完规范路径并注册 `PermissionGrant::Path` 后，先移除种子文件让首次 `write_file` 走新建文件流程，第二次 `write_file` 继续验证免重复询问。
-- `crates/shell/tests/multiagent_acceptance.rs::s9_2` 的 `fork:none` 子代理脚本：在 `cn-write` 之前先加一步 `read_file("parent-seeded.txt")`，确保仍独立触发 `write_file` 权限询问断言。
+### 5.1 路径键
 
-### 建议测试覆盖范围
-1. **`crates/tools/tests/edit_tools.rs`**：BOM/CRLF 归一化 hash 一致性；分页读取区间并集触发 `full_read = true`；局部读后 `edit_file` 不升格 `full_read`；外部变更（`mtime + hash`）拦截与纯 `touch` 放行。
-2. **`crates/shell/tests/read_before_edit.rs`**：
-   - 未读已有文件的 `edit_file` 与 `write_file` 在**不触发 `PermissionHandle::request_preview`** 的前提下直接失败且不改动磁盘；
-   - 新建文件允许直接 `write_file` 并在同会话内连续编辑；
-   - 局部读 / 超 1000 行默认分页 / 超 16KiB 截断读与 `edit_file` / `write_file` 的分级放行与拦截；
-   - 外部修改与 `bash` 改写文件触发 staleness 拦截，重新 `read_file` 后恢复；
-   - 同批次 `[read_file("a.txt"), edit_file("a.txt", ...)]` 与 `[read_file("a.txt"), write_file("a.txt", ...)]` 确定性成功；
-   - `@a.txt` 与 `@a.txt:1-2` 提及对本轮编辑的差异化授权；
-   - `/compact`、`/rewind`、`/resume` 与 `spawn_agent(fork_turns="all" | "none")` 及父子/兄弟并发修改触发 staleness；
-   - 命中 `RuleAction::Deny`（如 `**/.env`）时仍优先返回 `"permission denied"`（`InvocationOutcome::Denied`），不泄露未读状态。
-3. **全量验证命令**：`cargo test -p tools -p agent -p shell -p tandrio`。
+- 本地路径沿用工作区隔离、父目录规范化和叶子软链拒绝。通过获准的无跟随访问及文件系统实际目录项身份识别大小写和 Unicode 等价拼写。状态查询、失效标记、批次冲突和锁应一致识别同一路径。每次调用仍须对其实际目标检查权限。
+- macOS 上，父目录或叶子改名后，先校验旧路径的读取权限，再向文件系统核实目录和叶子的实际身份。仅失效过滤器对原生键使用大小写折叠和文件系统 Unicode 表示。其他平台保留原有叶子拼写。编辑器和远程逻辑键始终按原拼写区分。旧版历史缺少区分本机与编辑器来源的字段时，无法核对来源的记录需重新读取。
+- 工作目录经过软链时，`Deny` 与 `Ask` 同时检查请求路径、实际工作目录下的相对路径和保留请求叶子拼写的目录项。别名不能扩大 `Allow` 的范围。
+- 保留稳定的路径关联，原子保存替换 inode 后仍要检查旧版本。避免只按 inode 合并不同目录项、全局转小写或对所有路径做 Unicode 折叠。无法确认等价时不能借用其他路径的覆盖。
+- ACP 编辑器和远程来源使用后端逻辑路径，不探测宿主机的同名文件。分离式 ACP 的编辑器读取和本地写入沿用同一逻辑基线，提交前核对实际写入目标的版本。远程工作区不读取宿主机附件。
+
+### 5.2 回放规则
+
+`FileReadEvidence` 只保存有界元数据，不保存文件正文、附件正文或后端修订令牌。保留 `JSONL_SCHEMA_VERSION`。v4 历史按原有批次、调用和结果绑定回放，仅接纳成功的 `Observed` 内置操作。旧历史只采信可无歧义核对的记录。
+
+| 操作 | 防过期依据 | 全文或局部覆盖 |
+| --- | --- | --- |
+| `/compact` | 成功提交后保留当前版本的轻量摘要。无法保留时标记失效 | 从 `working_tail` 排除尚未提交给模型的实时读取，按同版本行区间和同原始快照字节区间分别与现有覆盖取交集。被摘要替代的正文不算覆盖 |
+| `/resume`、冷重载 | 在附件、流式派发和持久批次开始前恢复。历史版本与当前后端不符时要求重读 | 仅恢复可核实且仍可见的证明。归档历史可用于识别曾读和防过期，不能授予覆盖 |
+| `/rewind` | 回滚与历史提交确认后，按幸存时间线重建，移除未来的摘要和失效标记 | 只保留幸存且可核实的正文。失败时沿用仍有效的原状态，结果不确定时重新初始化 |
+| `fork_turns="all"` | 依据实际复制的已提交历史和父会话相应版本建立独立状态，排除未闭合写入 | 仅继承子会话实际可见的证明，排除父请求私有附件和未提交结果 |
+| `fork_turns="none"` | 独立空状态，允许首次精确编辑 | 不继承覆写权限 |
+
+完整分叉继承父会话的失效标记。未闭合写入的目标必须重读。仅剩摘要的基线在运行中继续核对版本，如果子会话重启时没有对应的可核实结果行，按失效处理。分叉边界只持久化稀疏的失效过滤器，构造模型请求时移除。它不包含文件路径、内容或修订令牌。
+
+回放中应区分明确丢弃、被后续写入取代的槽位与已成功但无法验证结果的写入。前者不改变版本或覆盖。后者以及已确认读写但证据矛盾的记录会撤销旧证明，要求重读。历史回滚丢弃的未来记录不参与重建。
+
+恢复 `full_read` 需要完整、未截断的同版本读取区间并集，或成功写入的完整可解析 `write_file` 正文与有效后继编辑链。核对摘要、边界、总行数和实际内容。写入预览被裁剪不等于入参被裁剪。参数缺失、截断或不匹配时，该次写入不能证明全文。单独的 `edit_file` 结果最多证明写后版本。不能把旧版本的全文与新版本的局部覆盖拼接。
+
+## 6. 模型提示和错误
+
+工具描述与 `render_tools_section` 分别说明精确匹配、过期重读和覆写读全。保留只读角色的原提示。错误仅在权限允许时提供路径和区间，避免泄露受保护内容。
+
+| 类别 | 模型可见模板 |
+| --- | --- |
+| `Unread`（普通覆写） | `Read the entire file "{path}" with read_file before overwriting it. grep and shell output do not count.` |
+| `Stale` | `"{path}" has changed since your last read or write. Read it again with read_file and revise the change before retrying.` |
+| `Invalidated` | `The previous version of "{path}" can no longer be verified. Read it again with read_file before retrying.` |
+| `IncompleteCoverage` | `Cannot overwrite "{path}". Missing {ranges}. {next_read} For a targeted replacement, use edit_file.` |
+| `PendingRead` | `Review the pending read_file result for "{path}" before retrying the overwrite.` |
+| `UnsupportedText` | `"{path}" is not a supported UTF-8 text file. Use a tool for its file format.` |
+
+最多列出前 5 段缺口，更多时注明尚有剩余。给出首个缺口可执行的 `read_file` 参数，例如 `{"target_file":"a.rs","offset":501,"limit":500}`。多行输出截断时，缩小推荐的行数上限。单行仍被截断时给出 `byte_offset`，省略 `byte_limit`，由工具扣除页头后按 UTF-8 边界分页。不得建议原样重试永远会截断的读取。匹配失败、权限拒绝、读取失败和后端冲突保留各自的错误语义。
+
+## 7. 验收重点
+
+1. 从未读过也能精确编辑，重复命中默认失败，显式批量替换成功。首次直接编辑后能连续编辑，不能直接整文件覆写。
+2. 内容发生变化、读取记录被淘汰或压缩丢失时，不能通过切换权限模式、路径拼写、同批重读或重启来绕开过期保护。
+3. 同批读写无法覆盖模型尚未看到的新版本。模型收到有效结果后能重新提交。审批期间发生变化时复检拒绝。
+4. 49,500 字节单行 JSON 可通过字节分页完整读取。多字节字符、截断结果、混合分页和版本切换均不会错误获得全文覆盖。
+5. 通过真实会话验证权限请求次数、AUTO 分类次数、模型收到的正文、提交后的文件内容，以及压缩、回滚、恢复和父子代理隔离。具体测试入口见实施计划。

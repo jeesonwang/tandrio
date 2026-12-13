@@ -7108,7 +7108,7 @@ async fn sibling_write_invalidates_another_childs_shared_file_baseline() {
             reader,
             "stale-writer",
             protocol::InvocationOutcome::Failed,
-            "changed since it was read",
+            "changed since",
         ),
     ] {
         let history = read_jsonl_items(&PathBuf::from(snapshot.session_path.unwrap()));

@@ -258,10 +258,14 @@ impl NativeFileBackend {
         }
     }
 
-    fn verified_identity(&self, logical: &Path) -> Result<String, Box<BackendError>> {
+    fn verified_identity(
+        &self,
+        logical: &Path,
+        phase: &crate::ReadGuardPhase,
+    ) -> Result<String, Box<BackendError>> {
         if let Some(root) = self.pinned_root(logical)? {
             return root
-                .verify(logical)
+                .verify(logical, !self.read_guard.blocks_read(logical, phase))
                 .map_err(|err| Box::new(map_read_error(err)));
         }
         let verified = canonicalize_nearest_existing(logical).map_err(map_read_error)?;
@@ -396,7 +400,7 @@ impl FileBackend for NativeFileBackend {
         Self::ensure_active(op)?;
         let logical = self.logical(path)?;
         self.authorize(&logical, intent, op)?;
-        let verified = self.verified_identity(&logical)?;
+        let verified = self.verified_identity(&logical, &op.phase)?;
         Ok(PathIdentity {
             authority: NATIVE_AUTHORITY.to_string(),
             namespace: self.workspace.namespace().to_string(),
@@ -550,7 +554,7 @@ impl FileBackend for NativeFileBackend {
             }
         } else {
             self.authorize(&path.logical_path, FileIntent::Write, op)?;
-            self.verified_identity(&path.logical_path)?
+            self.verified_identity(&path.logical_path, &op.phase)?
         };
         if matches!(precondition, WritePrecondition::AtomicRevision(_)) {
             return Err(BackendError::unsupported(
@@ -676,6 +680,33 @@ mod tests {
         let workspace =
             WorkspaceIdentity::new("shared".into(), cwd.to_path_buf(), vec![extra]).unwrap();
         NativeFileBackend::new(workspace, SessionPolicy::default(), FileOpLock::new())
+    }
+
+    #[tokio::test]
+    async fn pinned_native_alias_reservations_follow_the_retained_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("workspace");
+        fs::create_dir_all(root.join("Src")).unwrap();
+        let file = root.join("Src/Foo.rs");
+        let alias = root.join("src/foo.rs");
+        fs::write(&file, "old").unwrap();
+        if !alias.try_exists().unwrap() {
+            return;
+        }
+        let native = backend(&root).with_pinned_roots().unwrap();
+        fs::rename(&root, root.with_file_name("moved")).unwrap();
+        fs::create_dir(&root).unwrap();
+        let first = native
+            .verified_identity(&file, &ReadGuardPhase::Preview)
+            .unwrap();
+        let second = native
+            .verified_identity(&alias, &ReadGuardPhase::Preview)
+            .unwrap();
+        let held = native.lock.reserve_write_path(&first).wait().await;
+        let waiting = native.lock.reserve_write_path(&second);
+        assert!(!waiting.is_ready());
+        drop(held);
+        waiting.wait().await;
     }
 
     #[tokio::test]

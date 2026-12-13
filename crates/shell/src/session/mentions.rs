@@ -674,9 +674,68 @@ impl AttachResult {
                     total_lines: read.total_lines,
                     covered_range: read.covered_range,
                     truncated_for_context: false,
+                    raw_digest: None,
+                    raw_len: None,
+                    byte_range: None,
+                    display_digest: None,
                 },
             });
         }
+    }
+}
+
+fn submitted_evidence(item: &protocol::ConversationItem) -> Option<FileReadEvidence> {
+    let protocol::ConversationItem::ToolResult(result) = item else {
+        return None;
+    };
+    if result.ok != Some(true) || result.outcome != Some(protocol::InvocationOutcome::Succeeded) {
+        return None;
+    }
+    let metadata = result.display.as_ref()?.get("file_read_evidence")?;
+    if metadata["version"] != 1 {
+        return None;
+    }
+    let proof = FileReadEvidence::deserialize(metadata).ok()?;
+    if matches!(proof, FileReadEvidence::Read { .. })
+        && !proof.matches_read_content(&result.content)
+    {
+        return None;
+    }
+    proof.fits_display_metadata().then_some(proof)
+}
+
+/// Publish each observed read once. A later committed mutation in the same
+/// response supersedes earlier reads before the model can see them.
+fn admit_submitted_reads(
+    committed: &FileReadState,
+    items: &[protocol::ConversationItem],
+    live_rows: &[(usize, chat::LiveRequestRow)],
+) {
+    let mut mutated = std::collections::HashSet::new();
+    let mut new_reads = Vec::new();
+    for (row, marker) in live_rows.iter().rev() {
+        let chat::LiveRequestRow::ObservedTool(submitted) = marker else {
+            continue;
+        };
+        let Some(item) = items.get(*row) else {
+            continue;
+        };
+        if submitted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        let Some(proof) = submitted_evidence(item) else {
+            continue;
+        };
+        if matches!(proof, FileReadEvidence::Read { .. }) {
+            if !mutated.contains(proof.key()) {
+                new_reads.push(proof);
+            }
+        } else {
+            mutated.insert(proof.key().clone());
+        }
+    }
+    for proof in new_reads.iter().rev() {
+        committed.apply(proof);
     }
 }
 
@@ -688,6 +747,7 @@ pub(crate) fn request_reads(
     live_rows: &[(usize, chat::LiveRequestRow)],
     ordinary: Option<(usize, &[AttachedFileRead])>,
 ) -> FileReadState {
+    admit_submitted_reads(committed, items, live_rows);
     let reads = FileReadState::default();
     reads.replace(committed.snapshot());
     if ordinary.is_none()
@@ -716,22 +776,10 @@ pub(crate) fn request_reads(
                 );
                 reads.apply(&attachment.evidence);
             }
-        } else if matches!(marker, Some(chat::LiveRequestRow::ObservedTool)) && !original.is_empty()
+        } else if matches!(marker, Some(chat::LiveRequestRow::ObservedTool(_)))
+            && !original.is_empty()
         {
-            let protocol::ConversationItem::ToolResult(result) = item else {
-                continue;
-            };
-            let Some(metadata) = result
-                .display
-                .as_ref()
-                .and_then(|display| display.get("file_read_evidence"))
-            else {
-                continue;
-            };
-            if metadata["version"] != 1 {
-                continue;
-            }
-            if let Ok(proof) = FileReadEvidence::deserialize(metadata) {
+            if let Some(proof) = submitted_evidence(item) {
                 if original.contains_key(proof.key()) {
                     if let FileReadEvidence::Replace {
                         key, before_digest, ..
@@ -761,7 +809,13 @@ pub(crate) fn request_reads(
             } else if Some(latest.digest) != at_capture || !result.contains_key(&key) {
                 // A later confirmed version is absent from this projected attachment chain.
                 result.insert(key, latest);
+                continue;
             }
+        }
+        // Only the version survives removal of a private attachment. Keep
+        // ordinary coverage if it already describes this same version.
+        if let Some(entry) = result.get(&key) {
+            committed.remember_version(&key, entry.digest, entry.total_lines);
         }
     }
     reads.replace(result);
@@ -1280,11 +1334,18 @@ mod tests {
     }
 
     #[test]
-    fn file_over_256kib_is_too_large() {
+    fn attachment_limit_includes_exactly_256kib_and_rejects_one_more_byte() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = vec![b'a'; 256 * 1024 + 1];
+        std::fs::write(dir.path().join("big.txt"), &bytes[..256 * 1024]).unwrap();
+        let result = attach_mentions(dir.path(), &allow_policy(), "@big.txt");
+        assert!(result.skips.is_empty());
+        assert_eq!(result.blocks.len(), 1);
+        assert!(result.blocks[0].contains(&"a".repeat(256 * 1024)));
+        assert_eq!(result.reads.len(), 1);
         std::fs::write(dir.path().join("big.txt"), &bytes).unwrap();
         let result = attach_mentions(dir.path(), &allow_policy(), "@big.txt");
+        assert!(result.reads.is_empty());
         assert_eq!(result.blocks, vec![] as Vec<String>);
         assert_eq!(result.skips, vec![("big.txt".into(), AttachSkip::TooLarge)]);
     }

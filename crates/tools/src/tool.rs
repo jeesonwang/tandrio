@@ -320,13 +320,41 @@ impl ToolContext {
     /// the lexical key, so use a direct path to obtain proof for a tracked edit.
     pub fn file_read_key(&self, path: &Path) -> Option<FileReadKey> {
         self.file_reads.as_ref()?;
-        crate::admissible_track_key(
+        let native = self.file_read_path_mode == FileReadPathMode::Native;
+        if native
+            && (matches!(self.read_phase, ReadGuardPhase::WriteOnly)
+                || self.check_read_path(&self.policy_path(path)).is_err())
+        {
+            // Without read access we cannot prove an ambiguous fallback traversal.
+            if self.files.is_none()
+                && path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return None;
+            }
+            return Some(crate::file_read_state::track_key_with_access(
+                &self.cwd,
+                self.workspace.as_ref(),
+                self.file_read_path_mode,
+                path,
+                false,
+            ));
+        }
+        let key = crate::admissible_track_key(
             &self.cwd,
             self.workspace.as_ref(),
             self.file_read_path_mode,
             path,
-            self.files.is_none(),
-        )
+            native && self.files.is_none(),
+        )?;
+        #[cfg(target_os = "macos")]
+        if native {
+            self.file_reads
+                .as_ref()?
+                .reconcile_native_alias(&key, |old| self.check_read_path(old).is_ok());
+        }
+        Some(key)
     }
 
     pub fn is_local_native_file_io(&self) -> bool {
@@ -1099,8 +1127,15 @@ impl FileBackend for LocalToolFiles {
                 ));
             }
             entry.to_string_lossy().into_owned()
+        } else if matches!(op.phase, ReadGuardPhase::WriteOnly) {
+            crate::paths::canonical_directory_entry(&path.logical_path)
+                .map_err(map_local_io)?
+                .to_string_lossy()
+                .into_owned()
         } else {
-            path.verified.clone()
+            FileOpLock::native_path_key(&path.logical_path)
+                .to_string_lossy()
+                .into_owned()
         };
         let _guard = self.lock.wait_for_path(&lock_key).await;
         if let WritePrecondition::CheckRevision(expected) = &precondition {

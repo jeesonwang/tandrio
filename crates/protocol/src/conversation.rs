@@ -368,6 +368,10 @@ pub struct SystemReminderItem {
     /// Absent on ordinary reminders, including user text that copies the prefix.
     #[serde(default, skip_serializing_if = "is_false")]
     pub compaction_summary: bool,
+    /// Local-only, sparse membership filter at a full fork boundary. This
+    /// can require a fresh read, never authorize access or supply file text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fork_file_invalidations: Vec<(u16, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -694,8 +698,10 @@ impl ConversationRequest {
         tools: Vec<ToolSpec>,
     ) -> Self {
         for item in &mut items {
-            if let ConversationItem::Assistant(a) = item {
-                a.display = None;
+            match item {
+                ConversationItem::Assistant(a) => a.display = None,
+                ConversationItem::SystemReminder(r) => r.fork_file_invalidations = Vec::new(),
+                _ => {}
             }
         }
         debug_assert!(
@@ -1536,6 +1542,7 @@ impl ConversationItem {
         Self::SystemReminder(SystemReminderItem {
             content: content.into(),
             compaction_summary: false,
+            fork_file_invalidations: Vec::new(),
         })
     }
 
@@ -1773,6 +1780,34 @@ mod tests {
     }
 
     #[test]
+    fn fork_file_invalidations_stay_in_local_history() {
+        let mut item = ConversationItem::system_reminder("<fork_context>");
+        let legacy = serde_json::to_string(&item).unwrap();
+        assert!(!legacy.contains("fork_file_invalidations"));
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&legacy).unwrap(),
+            item
+        );
+        if let ConversationItem::SystemReminder(r) = &mut item {
+            r.fork_file_invalidations.push((7, 123));
+        }
+        let stored = serde_json::to_string(&item).unwrap();
+        assert!(stored.contains("fork_file_invalidations"));
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&stored).unwrap(),
+            item
+        );
+        let request = ConversationRequest::new(
+            ProviderScope::new(crate::ApiBackend::ChatCompletions, "test", "model"),
+            vec![item],
+            vec![],
+        );
+        assert!(!serde_json::to_string(&request)
+            .unwrap()
+            .contains("fork_file_invalidations"));
+    }
+
+    #[test]
     fn native_identity_metadata_roundtrips_but_all_provider_encoders_omit_it() {
         let mut item = ConversationItem::assistant("public body", vec![]);
         if let ConversationItem::Assistant(a) = &mut item {
@@ -1866,6 +1901,7 @@ mod tests {
             ConversationItem::SystemReminder(SystemReminderItem {
                 content: "stop looping".into(),
                 compaction_summary: false,
+                fork_file_invalidations: Vec::new(),
             }),
         ];
         let line = serde_json::to_string(&items[2]).unwrap();

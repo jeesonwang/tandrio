@@ -2241,6 +2241,7 @@ fn classifier_emits_host_notice_on_compaction_eviction_empty_tail_and_unavailabl
         ConversationItem::SystemReminder(protocol::SystemReminderItem {
             content: "Summary of prior conversation".into(),
             compaction_summary: true,
+            fork_file_invalidations: Vec::new(),
         }),
         ConversationItem::user("Run the unit tests."),
     ];

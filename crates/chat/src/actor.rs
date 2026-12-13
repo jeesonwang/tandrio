@@ -1030,7 +1030,9 @@ pub(crate) async fn run(
                     .map(|()| {
                         let visible = boundary.trailing_tool_is_visible(&items, history_epoch);
                         if mark_live && visible {
-                            items.mark_last_live_row(crate::LiveRequestRow::ObservedTool);
+                            items.mark_last_live_row(crate::LiveRequestRow::ObservedTool(
+                                Default::default(),
+                            ));
                         }
                         visible
                     }),
@@ -1304,6 +1306,18 @@ pub(crate) async fn run(
                         items.snapshot()?
                     };
                     Ok((rows.replay_bundle(persistence.is_v4())?, indexes))
+                });
+                let _ = reply.send(result);
+            }
+            ChatCommand::ArchivedReplayBundle { reply } => {
+                let result = snapshot(&failed, || ()).and_then(|()| {
+                    if rewind_history.is_empty() {
+                        return Ok(None);
+                    }
+                    rewind_history
+                        .snapshot()?
+                        .replay_bundle(persistence.is_v4())
+                        .map(Some)
                 });
                 let _ = reply.send(result);
             }
@@ -4574,6 +4588,7 @@ mod tests {
             protocol::ConversationItem::SystemReminder(protocol::SystemReminderItem {
                 content: format!("{}summary body", crate::CONTINUATION_PREFIX),
                 compaction_summary: true,
+                fork_file_invalidations: Vec::new(),
             }),
         ];
         let budget = || crate::CompactCommitBudget {
@@ -4677,6 +4692,7 @@ mod tests {
             protocol::ConversationItem::SystemReminder(protocol::SystemReminderItem {
                 content: format!("{}summary body", crate::CONTINUATION_PREFIX),
                 compaction_summary: true,
+                fork_file_invalidations: Vec::new(),
             }),
             protocol::ConversationItem::indexed_user("u2", p2),
             protocol::ConversationItem::assistant("a2", vec![]),

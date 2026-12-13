@@ -1249,6 +1249,15 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Archived rows can identify earlier versions but never grant visible coverage.
+    pub async fn archived_replay_bundle(&self) -> ChatResult<Option<crate::ReplayHistoryBundle>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ArchivedReplayBundle { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn replay_history_bundle(&self) -> ChatResult<crate::ReplayHistoryBundle> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx

@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io::Read;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +18,8 @@ use crate::{
 };
 
 pub const MAX_FILE_READS: usize = 4096;
+// Four 16-bit probe domains, each stored as 1024 u64 words.
+const INVALIDATION_WORDS: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FileReadPathMode {
@@ -60,9 +62,20 @@ pub struct FileReadKey {
     namespace: String,
     workspace_root: PathBuf,
     path: PathBuf,
+    // Editor-backed reads can be logical in the native namespace. Old keys
+    // omitted the authority, so keep their native interpretation and require
+    // fresh evidence on a logical replay.
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    logical_in_native_workspace: bool,
 }
 
 impl FileReadKey {
+    #[cfg(target_os = "macos")]
+    fn uses_native_aliases(&self) -> bool {
+        self.namespace == "native" && !self.logical_in_native_workspace
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.namespace
             .capacity()
@@ -179,6 +192,16 @@ pub fn track_key(
     mode: FileReadPathMode,
     path: &Path,
 ) -> FileReadKey {
+    track_key_with_access(cwd, workspace, mode, path, true)
+}
+
+pub(crate) fn track_key_with_access(
+    cwd: &Path,
+    workspace: Option<&WorkspaceIdentity>,
+    mode: FileReadPathMode,
+    path: &Path,
+    inspect_leaf: bool,
+) -> FileReadKey {
     let namespace = workspace.map_or("native", WorkspaceIdentity::namespace);
     let namespace = if namespace == "local" {
         "native"
@@ -193,11 +216,10 @@ pub fn track_key(
         FileReadPathMode::Native => {
             let root = canonicalize_nearest_existing(workspace_root)
                 .unwrap_or_else(|_| normalize_lexically(workspace_root));
-            let path = match (path.parent(), path.file_name()) {
-                (Some(parent), Some(leaf)) => canonicalize_nearest_existing(parent)
-                    .map(|parent| parent.join(leaf))
-                    .unwrap_or(path),
-                _ => path,
+            let path = if inspect_leaf {
+                crate::paths::native_file_path(&path)
+            } else {
+                crate::paths::canonical_directory_entry(&path).unwrap_or(path)
             };
             (root, path)
         }
@@ -207,6 +229,8 @@ pub fn track_key(
         namespace: namespace.to_owned(),
         workspace_root,
         path,
+        #[cfg(target_os = "macos")]
+        logical_in_native_workspace: namespace == "native" && mode == FileReadPathMode::Logical,
     }
 }
 
@@ -460,6 +484,14 @@ pub enum FileReadEvidence {
         total_lines: usize,
         covered_range: Option<RangeInclusive<usize>>,
         truncated_for_context: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_digest: Option<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_len: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_range: Option<Range<usize>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_digest: Option<[u8; 32]>,
     },
     Write {
         key: FileReadKey,
@@ -484,7 +516,7 @@ impl FileReadEvidence {
             return false;
         };
         // JSON escapes a single input byte to at most six bytes. Reserve room
-        // for both digests, counts, the range, version and field names.
+        // for the digests, counts, ranges, version and field names.
         let escaped_len = |text: &str| {
             text.bytes()
                 .map(|byte| match byte {
@@ -512,23 +544,141 @@ impl FileReadEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct ByteCoverage {
+    digest: [u8; 32],
+    len: usize,
+    ranges: Vec<Range<usize>>,
+    paged: bool,
+    // Shrink clipped line requests before switching a single long line to bytes.
+    line_limit: Option<usize>,
+}
+
+impl ByteCoverage {
+    fn insert(&mut self, mut range: Range<usize>) {
+        let first = self.ranges.partition_point(|r| r.end < range.start);
+        let next = self.ranges.partition_point(|r| r.start <= range.end);
+        if first < next {
+            range.start = range.start.min(self.ranges[first].start);
+            range.end = range.end.max(self.ranges[next - 1].end);
+        }
+        self.ranges.splice(first..next, [range]);
+    }
+
+    fn gaps(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let starts = std::iter::once(0).chain(self.ranges.iter().map(|r| r.end));
+        let ends = self
+            .ranges
+            .iter()
+            .map(|r| r.start)
+            .chain(std::iter::once(self.len));
+        starts
+            .zip(ends)
+            .filter_map(|(a, b)| (a < b).then_some(a..b))
+    }
+}
+
+// Both inputs are sorted, disjoint runs. Walk each run once even when a
+// long file was read in many noncontiguous pages.
+fn intersect_ranges(
+    left: impl Iterator<Item = Range<usize>>,
+    right: impl Iterator<Item = Range<usize>>,
+) -> Vec<Range<usize>> {
+    let (mut left, mut right) = (left.peekable(), right.peekable());
+    let mut common = Vec::new();
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        let span = a.start.max(b.start)..a.end.min(b.end);
+        if !span.is_empty() {
+            common.push(span);
+        }
+        if a.end <= b.end {
+            left.next();
+        } else {
+            right.next();
+        }
+    }
+    common
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileReadEntry {
     pub digest: [u8; 32],
     pub total_lines: usize,
     pub covered_lines: Vec<RangeInclusive<usize>>,
+    bytes: Option<ByteCoverage>,
     pub full_read: bool,
+    // A confirmed offline mismatch requires another submitted read even if
+    // the old bytes subsequently reappear.
+    stale: bool,
     pub local_stat: Option<LocalFileStat>,
     pub revision: Option<TextRevision>,
     lru_stamp: u64,
 }
 
 impl FileReadEntry {
+    fn next_read(&self, path: &str) -> (String, serde_json::Value) {
+        if let Some(gap) = self.missing_bytes() {
+            let mut missing = self.bytes.iter().flat_map(ByteCoverage::gaps);
+            let mut ranges = missing
+                .by_ref()
+                .take(5)
+                .map(|part| format!("{}-{}", part.start, part.end - 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if missing.next().is_some() {
+                ranges.push_str(", …");
+            }
+            // The reader budgets the variable-length header and selects a
+            // UTF-8 boundary. Overlap with a later page is safe to merge.
+            return (
+                format!("bytes {ranges}"),
+                serde_json::json!({"target_file":path,"byte_offset":gap.start}),
+            );
+        }
+        let mut gaps = Vec::new();
+        let mut start = 1;
+        for covered in &self.covered_lines {
+            if start < *covered.start() {
+                gaps.push(start..=*covered.start() - 1);
+                if gaps.len() > 5 {
+                    break;
+                }
+            }
+            start = covered.end().saturating_add(1);
+        }
+        if gaps.len() <= 5 && start <= self.total_lines {
+            gaps.push(start..=self.total_lines);
+        }
+        let Some(first) = gaps.first() else {
+            return ("full text".into(), serde_json::json!({"target_file":path}));
+        };
+        let mut ranges = gaps
+            .iter()
+            .take(5)
+            .map(|r| format!("{}-{}", r.start(), r.end()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if gaps.len() > 5 {
+            ranges.push_str(", …");
+        }
+        let limit = self
+            .bytes
+            .as_ref()
+            .and_then(|b| b.line_limit)
+            .unwrap_or(1000);
+        (
+            format!("lines {ranges}"),
+            serde_json::json!({"target_file":path,"offset":first.start(),"limit":(*first.end()-*first.start()+1).min(limit)}),
+        )
+    }
+
     fn new(digest: [u8; 32], total_lines: usize) -> Self {
         Self {
             digest,
             total_lines,
             covered_lines: Vec::new(),
+            bytes: None,
             full_read: false,
+            stale: false,
             local_stat: None,
             revision: None,
             lru_stamp: 0,
@@ -544,6 +694,81 @@ impl FileReadEntry {
         entry
     }
 
+    /// First missing raw byte interval when a byte continuation is appropriate.
+    pub fn missing_bytes(&self) -> Option<Range<usize>> {
+        self.bytes
+            .as_ref()
+            .filter(|b| b.paged && !self.full_read)?
+            .gaps()
+            .next()
+    }
+
+    /// Retain the version for stale checks after the visible text is dropped.
+    pub fn clear_coverage(&mut self) {
+        self.full_read = false;
+        self.covered_lines.clear();
+        self.bytes = None;
+    }
+
+    /// Carry a baseline across a visibility boundary without transferring
+    /// model coverage, filesystem metadata, or backend revision tokens.
+    pub fn version_only(&self) -> Self {
+        Self {
+            stale: self.stale,
+            lru_stamp: self.lru_stamp,
+            ..Self::new(self.digest, self.total_lines)
+        }
+    }
+
+    /// A known version differs from the backend on restore.
+    pub fn mark_stale(&mut self) {
+        *self = self.version_only();
+        self.stale = true;
+    }
+
+    /// Keep only text both snapshots prove was visible at this version.
+    /// Line indexes are normalized, while byte offsets require the same raw file.
+    pub fn intersect_coverage(&mut self, other: &Self) {
+        if self.stale || other.stale {
+            self.mark_stale();
+        } else if self.digest != other.digest || self.total_lines != other.total_lines {
+            self.clear_coverage();
+        } else if !other.full_read {
+            if self.full_read {
+                self.full_read = false;
+                self.covered_lines.clone_from(&other.covered_lines);
+                self.bytes.clone_from(&other.bytes);
+                return;
+            }
+            let zero_based = |r: &RangeInclusive<usize>| *r.start() - 1..*r.end();
+            self.covered_lines = intersect_ranges(
+                self.covered_lines.iter().map(zero_based),
+                other.covered_lines.iter().map(zero_based),
+            )
+            .into_iter()
+            .map(|r| r.start + 1..=r.end)
+            .collect();
+            match (&mut self.bytes, &other.bytes) {
+                (Some(a), Some(b)) if a.digest == b.digest && a.len == b.len => {
+                    a.ranges = intersect_ranges(a.ranges.iter().cloned(), b.ranges.iter().cloned());
+                }
+                _ => self.bytes = None,
+            }
+        }
+    }
+
+    fn check_byte_coverage(&mut self) {
+        if self.bytes.as_ref().is_some_and(
+            |b| matches!(b.ranges.as_slice(), [span] if span.start == 0 && span.end == b.len),
+        ) {
+            self.full_read = true;
+            self.covered_lines.clear();
+            if self.total_lines != 0 {
+                self.covered_lines.push(1..=self.total_lines);
+            }
+        }
+    }
+
     pub fn merge_coverage(&mut self, other: &Self) {
         if self.digest != other.digest || self.total_lines != other.total_lines {
             return;
@@ -554,6 +779,19 @@ impl FileReadEntry {
         } else {
             for range in &other.covered_lines {
                 self.cover(range);
+            }
+            if let Some(incoming) = &other.bytes {
+                match &mut self.bytes {
+                    None => self.bytes = Some(incoming.clone()),
+                    Some(bytes) if bytes.digest == incoming.digest && bytes.len == incoming.len => {
+                        bytes.paged |= incoming.paged;
+                        for range in &incoming.ranges {
+                            bytes.insert(range.clone());
+                        }
+                    }
+                    Some(_) => return,
+                }
+                self.check_byte_coverage();
             }
         }
     }
@@ -586,15 +824,155 @@ impl FileReadEntry {
     }
 }
 
-pub type FileReadSnapshot = HashMap<FileReadKey, FileReadEntry>;
+/// Evictions must never turn a known file into a first edit. Keep a bounded
+/// membership filter in snapshots. A collision only costs an extra read.
+/// Sixteen bits per probe let four probes share one stable hash of the key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileReadSnapshot {
+    entries: HashMap<FileReadKey, FileReadEntry>,
+    forgotten: Arc<Vec<u64>>,
+}
+
+impl std::ops::Deref for FileReadSnapshot {
+    type Target = HashMap<FileReadKey, FileReadEntry>;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for FileReadSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+impl FromIterator<(FileReadKey, FileReadEntry)> for FileReadSnapshot {
+    fn from_iter<T: IntoIterator<Item = (FileReadKey, FileReadEntry)>>(iter: T) -> Self {
+        Self {
+            entries: iter.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl FileReadSnapshot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn probes(key: &FileReadKey) -> impl Iterator<Item = (usize, u64)> {
+        // Stable across processes: length-prefixed bytes and little-endian
+        // probe indices. Folding can only require an extra read. It never
+        // changes lookup keys or establishes that two entries are aliases.
+        let mut hash = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        field(key.namespace.as_bytes());
+        #[cfg(target_os = "macos")]
+        if key.uses_native_aliases() {
+            field(b"macos-native");
+        }
+        for path in [&key.workspace_root, &key.path] {
+            #[cfg(target_os = "macos")]
+            if key.uses_native_aliases() {
+                field(&crate::paths::native_invalidation_spelling(path));
+                continue;
+            }
+            field(path.as_os_str().as_encoded_bytes());
+        }
+        let hash = hash.finalize();
+        (0..4).map(move |n| {
+            let bit = u16::from_le_bytes([hash[2 * n], hash[2 * n + 1]]) as usize;
+            (n * 1024 + bit / 64, 1 << (bit % 64))
+        })
+    }
+
+    pub fn invalidate(&mut self, key: &FileReadKey) {
+        self.entries.remove(key);
+        let bits = Arc::make_mut(&mut self.forgotten);
+        bits.resize(INVALIDATION_WORDS, 0);
+        for (word, mask) in Self::probes(key) {
+            bits[word] |= mask;
+        }
+    }
+
+    pub fn is_invalidated(&self, key: &FileReadKey) -> bool {
+        !self.entries.contains_key(key)
+            && !self.forgotten.is_empty()
+            && Self::probes(key).all(|(word, mask)| self.forgotten[word] & mask != 0)
+    }
+
+    /// Copy non-empty words only. The fork boundary can remember that a file
+    /// needs a fresh read without persisting its path, revision, or contents.
+    pub fn invalidation_words(&self) -> Vec<(u16, u64)> {
+        self.forgotten
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &word)| (word != 0).then_some((i as u16, word)))
+            .collect()
+    }
+
+    /// A persisted filter can never authorize an operation. Treat an invalid
+    /// encoding as unknown history instead of silently dropping its markers.
+    pub fn restore_invalidations(&mut self, words: &[(u16, u64)]) {
+        if words.is_empty() {
+            return;
+        }
+        let bits = Arc::make_mut(&mut self.forgotten);
+        bits.resize(INVALIDATION_WORDS, 0);
+        if words.len() > INVALIDATION_WORDS {
+            bits.fill(u64::MAX);
+            return;
+        }
+        for &(index, word) in words {
+            let Some(slot) = bits.get_mut(usize::from(index)) else {
+                bits.fill(u64::MAX);
+                return;
+            };
+            *slot |= word;
+        }
+    }
+
+    pub fn inherit_invalidations(&mut self, prior: &Self) {
+        if self.forgotten.is_empty() {
+            self.forgotten = prior.forgotten.clone();
+        } else if !prior.forgotten.is_empty() {
+            for (current, previous) in Arc::make_mut(&mut self.forgotten)
+                .iter_mut()
+                .zip(prior.forgotten.iter())
+            {
+                *current |= previous;
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct FileReadStateInner {
     entries: FileReadSnapshot,
     stamp: u64,
+    // Only populated in the private state of a dispatch batch.
+    pending: HashMap<FileReadKey, bool>,
 }
 
 impl FileReadStateInner {
+    fn insert(&mut self, key: &FileReadKey, mut entry: FileReadEntry) {
+        if self.entries.len() == MAX_FILE_READS {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.lru_stamp)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.invalidate(&oldest);
+            }
+        }
+        entry.lru_stamp = self.next_stamp();
+        self.entries.insert(key.clone(), entry);
+    }
+
     fn next_stamp(&mut self) -> u64 {
         self.stamp = self.stamp.saturating_add(1);
         self.stamp
@@ -609,12 +987,126 @@ pub struct FileReadState {
 }
 
 impl FileReadState {
+    /// A spelling change in any component can change the key. Recheck the
+    /// directory and entry outside the mutex before moving live evidence.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn reconcile_native_alias(
+        &self,
+        key: &FileReadKey,
+        allowed: impl Fn(&Path) -> bool,
+    ) {
+        // Cheap candidate filter only. The volume decides Unicode equivalence.
+        fn possible_alias(old: &Path, new: &Path) -> bool {
+            let mut parts = new.iter().rev();
+            old.iter().rev().all(|prior| {
+                parts.next().is_some_and(|part| {
+                    prior.eq_ignore_ascii_case(part) || !prior.is_ascii() || !part.is_ascii()
+                })
+            }) && parts.next().is_none()
+        }
+
+        fn same_directory(old: &Path, current: &Path) -> bool {
+            old == current || old.canonicalize().ok().as_deref() == Some(current)
+        }
+
+        if !key.uses_native_aliases() {
+            return;
+        }
+        let (Some(parent), Some(name)) = (key.path.parent(), key.path.file_name()) else {
+            return;
+        };
+        let candidates: Vec<_> = {
+            let inner = self.inner.lock().expect("file read state");
+            // A fresh read can supersede an old Bloom hit under another spelling.
+            let known = inner.entries.contains_key(key);
+            if known && inner.pending.is_empty() {
+                return;
+            }
+            let baselines = (!known).then(|| inner.entries.keys()).into_iter().flatten();
+            let pending = inner
+                .pending
+                .keys()
+                .filter(|old| known || !inner.entries.contains_key(*old));
+            baselines
+                .chain(pending)
+                .filter(|old| {
+                    old.uses_native_aliases()
+                        && old.path != key.path
+                        && possible_alias(&old.path, &key.path)
+                        && (old.workspace_root == key.workspace_root
+                            || (old.path.starts_with(&old.workspace_root)
+                                && possible_alias(&old.workspace_root, &key.workspace_root)))
+                })
+                .cloned()
+                .collect()
+        };
+        for old in candidates {
+            let Some(old_parent) = old.path.parent() else {
+                continue;
+            };
+            if !allowed(&old.path)
+                || crate::paths::stored_entry_name(libc::AT_FDCWD, &old.path).as_deref()
+                    != Some(name)
+                || !same_directory(old_parent, parent)
+                || !same_directory(&old.workspace_root, &key.workspace_root)
+            {
+                continue;
+            }
+            let mut inner = self.inner.lock().expect("file read state");
+            if !inner.entries.contains_key(key) {
+                if let Some(entry) = inner.entries.remove(&old) {
+                    inner.entries.insert(key.clone(), entry);
+                }
+            }
+            if let Some(changed) = inner.pending.remove(&old) {
+                *inner.pending.entry(key.clone()).or_default() |= changed;
+            }
+        }
+    }
+
     pub fn get(&self, key: &FileReadKey) -> Option<FileReadEntry> {
         let mut inner = self.inner.lock().expect("file read state");
         let stamp = inner.next_stamp();
         let entry = inner.entries.get_mut(key)?;
         entry.lru_stamp = stamp;
         Some(entry.clone())
+    }
+
+    /// Record the result of an earlier slot without making it model-visible.
+    /// A mismatched version invalidates the rest of the batch, even if another
+    /// read later happens to match the original again.
+    pub fn note_pending_read(&self, key: &FileReadKey, digest: [u8; 32]) {
+        let mut inner = self.inner.lock().expect("file read state");
+        let changed = inner
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.digest != digest);
+        *inner.pending.entry(key.clone()).or_default() |= changed;
+    }
+
+    fn pending_read(&self, key: &FileReadKey) -> Option<bool> {
+        self.inner
+            .lock()
+            .expect("file read state")
+            .pending
+            .get(key)
+            .copied()
+    }
+
+    pub fn invalidate(&self, key: &FileReadKey) {
+        self.inner
+            .lock()
+            .expect("file read state")
+            .entries
+            .invalidate(key);
+    }
+
+    pub fn is_invalidated(&self, key: &FileReadKey) -> bool {
+        self.inner
+            .lock()
+            .expect("file read state")
+            .entries
+            .is_invalidated(key)
     }
 
     pub fn remove(&self, key: &FileReadKey) {
@@ -631,16 +1123,23 @@ impl FileReadState {
 
     pub fn replace(&self, mut entries: FileReadSnapshot) {
         if entries.len() > MAX_FILE_READS {
-            let mut ordered: Vec<_> = entries.into_iter().collect();
+            let mut ordered: Vec<_> = entries.entries.drain().collect();
             ordered.sort_unstable_by_key(|(_, entry)| Reverse(entry.lru_stamp));
-            entries = ordered.into_iter().take(MAX_FILE_READS).collect();
+            for (key, _) in ordered.drain(MAX_FILE_READS..) {
+                entries.invalidate(&key);
+            }
+            entries.entries.extend(ordered);
         }
         let stamp = entries
             .values()
             .map(|entry| entry.lru_stamp)
             .max()
             .unwrap_or(0);
-        *self.inner.lock().expect("file read state") = FileReadStateInner { entries, stamp };
+        *self.inner.lock().expect("file read state") = FileReadStateInner {
+            entries,
+            stamp,
+            pending: HashMap::new(),
+        };
     }
 
     pub fn set_local_cache(
@@ -661,25 +1160,93 @@ impl FileReadState {
         }
     }
 
+    pub fn remember_version(&self, key: &FileReadKey, digest: [u8; 32], total_lines: usize) {
+        let mut inner = self.inner.lock().expect("file read state");
+        if inner
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.digest == digest && !entry.stale)
+        {
+            return;
+        }
+        inner.entries.remove(key);
+        inner.insert(key, FileReadEntry::new(digest, total_lines));
+    }
+
     pub fn apply(&self, evidence: &FileReadEvidence) {
         let mut inner = self.inner.lock().expect("file read state");
         let key = evidence.key();
+        inner.pending.remove(key);
         let previous = inner.entries.remove(key);
-        let mut entry = match evidence {
+        let entry = match evidence {
             FileReadEvidence::Read {
                 digest,
                 total_lines,
                 covered_range,
                 truncated_for_context,
+                raw_digest,
+                raw_len,
+                byte_range,
+                display_digest,
                 ..
             } => {
                 let mut entry = previous
-                    .filter(|entry| entry.digest == *digest && entry.total_lines == *total_lines)
+                    .filter(|entry| {
+                        !entry.stale && entry.digest == *digest && entry.total_lines == *total_lines
+                    })
                     .unwrap_or_else(|| FileReadEntry::new(*digest, *total_lines));
-                if !truncated_for_context {
+                let legacy = raw_digest.is_none()
+                    && raw_len.is_none()
+                    && byte_range.is_none()
+                    && display_digest.is_none();
+                if let (Some(raw), Some(len)) = (raw_digest, raw_len) {
+                    // Logical lines survive normalized-equivalent newline/BOM changes.
+                    // Raw positions do not.
+                    if entry
+                        .bytes
+                        .as_ref()
+                        .is_some_and(|b| b.digest != *raw || b.len != *len)
+                    {
+                        entry.bytes = None;
+                    }
+                    let bytes = entry.bytes.get_or_insert_with(|| ByteCoverage {
+                        digest: *raw,
+                        len: *len,
+                        ranges: Vec::new(),
+                        paged: false,
+                        line_limit: None,
+                    });
+                    if *truncated_for_context {
+                        let count = covered_range
+                            .as_ref()
+                            .map_or(0, |r| r.end().saturating_sub(*r.start()) + 1);
+                        if count <= 1 {
+                            bytes.paged = true;
+                        } else {
+                            bytes.line_limit =
+                                Some(bytes.line_limit.unwrap_or(1000).min(count / 2));
+                        }
+                    } else if let Some(range) = byte_range.as_ref().filter(|r| {
+                        display_digest.is_some()
+                            && r.end <= *len
+                            && *total_lines <= *len
+                            && (r.start < r.end && *total_lines != 0
+                                || *len == 0 && r.start == 0 && *digest == file_read_digest(""))
+                    }) {
+                        bytes.paged |= covered_range.is_none();
+                        if let (Some(limit), Some(lines)) = (&mut bytes.line_limit, covered_range) {
+                            *limit = (*limit).min(lines.end().saturating_sub(*lines.start()) + 1);
+                        }
+                        bytes.insert(range.clone());
+                        entry.check_byte_coverage();
+                        if let Some(lines) = covered_range {
+                            entry.cover(lines);
+                        }
+                    }
+                } else if legacy && !truncated_for_context {
                     if let Some(range) = covered_range {
                         entry.cover(range);
-                    } else if *total_lines == 0 {
+                    } else if *total_lines == 0 && *digest == file_read_digest("") {
                         entry.full_read = true;
                     }
                 }
@@ -702,24 +1269,16 @@ impl FileReadState {
                     if entry.total_lines == *total_lines
                         && (before_digest == after_digest || *retain_partial_ranges) =>
                 {
+                    if before_digest != after_digest {
+                        entry.bytes = None;
+                    }
                     entry.digest = *after_digest;
                     entry
                 }
                 _ => FileReadEntry::new(*after_digest, *total_lines),
             },
         };
-        if inner.entries.len() == MAX_FILE_READS {
-            if let Some(oldest) = inner
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.lru_stamp)
-                .map(|(key, _)| key.clone())
-            {
-                inner.entries.remove(&oldest);
-            }
-        }
-        entry.lru_stamp = inner.next_stamp();
-        inner.entries.insert(key.clone(), entry);
+        inner.insert(key, entry);
     }
 }
 
@@ -746,9 +1305,13 @@ pub enum EditPrecondition {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EditGuardError {
-    #[error("read this file with read_file before editing it")]
+    #[error("read the entire file with read_file before overwriting it")]
     Unread,
-    #[error("the file changed since it was read. Read it again with read_file before editing it")]
+    #[error("the previous version can no longer be verified. Read it again with read_file before retrying")]
+    Invalidated,
+    #[error("review the pending read_file result before retrying the overwrite")]
+    PendingRead,
+    #[error("the file changed since your last read or write. Read it again with read_file before retrying")]
     Stale,
     #[error("read the entire file with read_file before overwriting it")]
     IncompleteCoverage,
@@ -763,6 +1326,61 @@ pub enum EditGuardError {
 }
 
 impl EditGuardError {
+    /// Attach recovery instructions only to failures that permit file details.
+    pub fn tool_result_for(
+        &self,
+        ctx: &ToolContext,
+        path: &Path,
+        summary: &str,
+    ) -> crate::ToolRunResult {
+        let display = || ctx.format_display_path(path);
+        let message = match self {
+            Self::Unread => format!(
+                "Read the entire file {:?} with read_file before overwriting it. grep and shell output do not count.",
+                display()
+            ),
+            Self::Invalidated => format!(
+                "The previous version of {:?} can no longer be verified. Read it again with read_file before retrying.",
+                display()
+            ),
+            Self::Stale => format!(
+                "{:?} has changed since your last read or write. Read it again with read_file and revise the change before retrying.",
+                display()
+            ),
+            Self::PendingRead => format!(
+                "Review the pending read_file result for {:?} before retrying the overwrite.",
+                display()
+            ),
+            Self::IncompleteCoverage => {
+                if ctx.read_guard.as_ref().is_some_and(|guard| {
+                    guard.blocks_read(&ctx.policy_path(path), &ReadGuardPhase::Preview)
+                }) {
+                    return self.tool_result(summary);
+                }
+                let Some(entry) = ctx.file_read_key(path)
+                    .and_then(|key| ctx.file_reads.as_ref()?.get(&key))
+                else {
+                    return self.tool_result(summary);
+                };
+                let name = display();
+                let (missing, args) = entry.next_read(&name);
+                format!(
+                    "Cannot overwrite {name:?}. Missing {missing}. Call read_file with {args}. For a targeted replacement, use edit_file."
+                )
+            }
+            Self::Backend(err) if err.kind() == crate::BackendErrorKind::Unsupported
+                && err.user_message().starts_with("file is not utf-8") =>
+            {
+                format!(
+                    "{:?} is not a supported UTF-8 text file. Use a tool for its file format.",
+                    display()
+                )
+            }
+            _ => return self.tool_result(summary),
+        };
+        crate::ToolRunResult::new(false, message, summary)
+    }
+
     pub fn tool_result(&self, summary: &str) -> crate::ToolRunResult {
         let outcome = match self {
             Self::BlockedRead | Self::WriteRequiresReadApproval => {
@@ -847,6 +1465,16 @@ pub async fn validate_edit_precondition(
         ))
     })?;
     let baseline = reads.get(&key);
+    let pending = reads.pending_read(&key);
+    let missing_coverage = |partial: bool| {
+        if pending.is_some() {
+            EditGuardError::PendingRead
+        } else if partial {
+            EditGuardError::IncompleteCoverage
+        } else {
+            EditGuardError::Unread
+        }
+    };
     if access == ReadPathAccess::Unapproved {
         if op == EditOpKind::WriteFile
             && ctx.file_backend().supports_conditional_create()
@@ -857,17 +1485,28 @@ pub async fn validate_edit_precondition(
         {
             return Ok(EditPrecondition::Missing);
         }
-        let baseline = baseline.ok_or(EditGuardError::Unread)?;
+        if reads.is_invalidated(&key) {
+            return Err(EditGuardError::Invalidated);
+        }
+        if pending == Some(true) {
+            return Err(EditGuardError::Stale);
+        }
         return match op {
             EditOpKind::EditFile if matches!(phase, ReadGuardPhase::Preview) => {
                 Ok(EditPrecondition::DeferredReadApproval)
             }
-            EditOpKind::WriteFile if !baseline.full_read => Err(EditGuardError::IncompleteCoverage),
+            EditOpKind::WriteFile if baseline.is_none() => Err(missing_coverage(false)),
+            EditOpKind::WriteFile if baseline.is_some_and(|b| !b.full_read) => {
+                Err(missing_coverage(true))
+            }
             EditOpKind::WriteFile => Err(EditGuardError::WriteRequiresReadApproval),
             EditOpKind::EditFile => Err(EditGuardError::BlockedRead),
         };
     }
 
+    if pending == Some(true) || baseline.as_ref().is_some_and(|entry| entry.stale) {
+        return Err(EditGuardError::Stale);
+    }
     if op == EditOpKind::WriteFile && ctx.is_local_native_file_io() {
         if let Some(ref baseline) = baseline {
             if let Some(expected_stat) = baseline.local_stat {
@@ -875,7 +1514,7 @@ pub async fn validate_edit_precondition(
                     == Some(expected_stat)
                 {
                     if !baseline.full_read {
-                        return Err(EditGuardError::IncompleteCoverage);
+                        return Err(missing_coverage(true));
                     }
                     return Ok(EditPrecondition::VerifiedUnchanged {
                         revision: baseline.revision.clone(),
@@ -897,8 +1536,23 @@ pub async fn validate_edit_precondition(
         }
         return Ok(EditPrecondition::Missing);
     };
-    let baseline = baseline.ok_or(EditGuardError::Unread)?;
-    if file_read_digest(&text) != baseline.digest {
+    let current_digest = file_read_digest(&text);
+    if write_guard
+        .and_then(|guard| guard.preview_digest)
+        .is_some_and(|expected| expected != current_digest)
+    {
+        return Err(EditGuardError::Stale);
+    }
+    let Some(baseline) = baseline else {
+        if reads.is_invalidated(&key) {
+            return Err(EditGuardError::Invalidated);
+        }
+        return match op {
+            EditOpKind::EditFile => Ok(EditPrecondition::Verified { text, revision }),
+            EditOpKind::WriteFile => Err(missing_coverage(false)),
+        };
+    };
+    if current_digest != baseline.digest {
         return Err(EditGuardError::Stale);
     }
     if ctx.is_local_native_file_io() {
@@ -906,7 +1560,7 @@ pub async fn validate_edit_precondition(
         reads.set_local_cache(&key, baseline.digest, local_stat, Some(revision.clone()));
     }
     if op == EditOpKind::WriteFile && !baseline.full_read {
-        return Err(EditGuardError::IncompleteCoverage);
+        return Err(missing_coverage(true));
     }
     Ok(EditPrecondition::Verified { text, revision })
 }
@@ -1083,6 +1737,10 @@ mod tests {
                 total_lines,
                 covered_range,
                 truncated_for_context,
+                raw_digest: None,
+                raw_len: None,
+                byte_range: None,
+                display_digest: None,
             });
         };
         let replace = |before_digest, after_digest, total_lines, retain_partial_ranges| {
@@ -1164,6 +1822,132 @@ mod tests {
         assert_eq!(restored.snapshot().len(), 4096);
     }
 
+    #[tokio::test]
+    async fn evicted_version_requires_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
+            .with_file_reads(FileReadPathMode::Native, FileReadState::default());
+        let reads = ctx.file_reads.as_ref().unwrap();
+        let target = dir.path().join("note");
+        std::fs::write(&target, "old").unwrap();
+        let first = ctx.file_read_key(&target).unwrap();
+        for i in 0..=MAX_FILE_READS * 2 {
+            reads.apply(&FileReadEvidence::Write {
+                key: if i == 0 {
+                    first.clone()
+                } else {
+                    key(dir.path(), &format!("{i}"))
+                },
+                digest: file_read_digest("old"),
+                total_lines: 1,
+            });
+        }
+        reads.replace(reads.snapshot());
+        assert!(reads.get(&first).is_none());
+        let err = validate_edit_precondition(&ctx, &target, EditOpKind::EditFile)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("verified"), "{err}");
+        let other = dir.path().join("other");
+        std::fs::write(&other, "new").unwrap();
+        assert!(
+            validate_edit_precondition(&ctx, &other, EditOpKind::EditFile)
+                .await
+                .is_ok()
+        );
+        reads.apply(&FileReadEvidence::Write {
+            key: first,
+            digest: file_read_digest("old"),
+            total_lines: 1,
+        });
+        assert!(
+            validate_edit_precondition(&ctx, &target, EditOpKind::EditFile)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn continuation_uses_the_page_budget_and_recovers_line_numbers() {
+        use crate::{
+            implementations::read_file::{ReadFileArgs, ReadFileTool},
+            Tool,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = FileReadState::default();
+        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
+            .with_file_reads(FileReadPathMode::Native, state.clone());
+        for (name, body) in [
+            ("multi", "01234567890123456789\n".repeat(1000)),
+            ("long", "a".repeat(49_500)),
+        ] {
+            std::fs::write(dir.path().join(name), body).unwrap();
+            for limit in [None, Some(8)] {
+                let read = ReadFileTool
+                    .run(
+                        &ctx,
+                        ReadFileArgs {
+                            target_file: name.into(),
+                            offset: None,
+                            limit,
+                            byte_offset: None,
+                            byte_limit: None,
+                        },
+                    )
+                    .await;
+                let proof = read.file_read_evidence.unwrap();
+                state.apply(&proof);
+                let entry = state.get(proof.key()).unwrap();
+                let (msg, args) = entry.next_read(name);
+                if name == "long" {
+                    assert_eq!(
+                        args,
+                        serde_json::json!({"target_file":"long","byte_offset":0})
+                    );
+                } else if limit.is_some() {
+                    assert_eq!(msg, "lines 9-1000");
+                    assert_eq!(args["offset"], 9);
+                    assert!(args["limit"].as_u64().unwrap() <= 8);
+                } else {
+                    assert!(args["limit"].as_u64().is_some_and(|n| n < 1000));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn intersect_coverage_preserves_only_same_snapshot_byte_ranges() {
+        let key = key(Path::new("/workspace"), "page");
+        let pages = |raw, spans: &[Range<usize>]| {
+            let state = FileReadState::default();
+            for span in spans {
+                state.apply(&FileReadEvidence::Read {
+                    key: key.clone(),
+                    digest: [1; 32],
+                    total_lines: 3,
+                    covered_range: None,
+                    truncated_for_context: false,
+                    raw_digest: Some([raw; 32]),
+                    raw_len: Some(30),
+                    byte_range: Some(span.clone()),
+                    display_digest: Some([0; 32]),
+                });
+            }
+            state.get(&key).unwrap()
+        };
+        let mut live = pages(2, &[0..12, 15..25]);
+        let replay = pages(2, &[5..10, 11..17, 23..30]);
+        live.intersect_coverage(&replay);
+        assert!(!live.full_read);
+        assert_eq!(
+            live.bytes.as_ref().unwrap().ranges,
+            vec![5..10, 11..12, 15..17, 23..25]
+        );
+        live.intersect_coverage(&pages(3, &[1..7, 8..21]));
+        assert!(live.bytes.is_none());
+        assert!(!live.full_read);
+    }
+
     #[test]
     fn read_state_normalizes_bom_and_crlf() {
         assert_eq!(
@@ -1180,6 +1964,260 @@ mod tests {
                 0xf2, 0x00, 0x15, 0xad,
             ]
         );
+    }
+
+    #[test]
+    fn native_alias_read_denial_keeps_the_requested_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::write(cwd.join("Foo.rs"), "secret").unwrap();
+        let session = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("foo.rs".into()),
+            }])
+            .unwrap(),
+            ..SessionPolicy::default()
+        };
+        let ctx = ToolContext::new(cwd.to_owned(), CancellationToken::new())
+            .with_guards(Some(ReadPathGuard::from_policy(&session, cwd.into())), None)
+            .with_file_reads(FileReadPathMode::Native, FileReadState::default());
+        let requested = ctx.file_read_key(Path::new("foo.rs")).unwrap();
+        assert!(requested.path().ends_with("foo.rs"));
+    }
+
+    #[test]
+    fn native_alias_rename_preserves_known_version() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("Foo.rs");
+        let renamed = dir.path().join("foo.rs");
+        fs::write(&original, "old").unwrap();
+        let aliases = renamed.try_exists().unwrap();
+        let reads = FileReadState::default();
+        let ctx = ToolContext::new(dir.path().to_owned(), CancellationToken::new())
+            .with_file_reads(FileReadPathMode::Native, reads.clone());
+        let key = ctx.file_read_key(&original).unwrap();
+        reads.apply(&FileReadEvidence::Write {
+            key,
+            digest: file_read_digest("old"),
+            total_lines: 1,
+        });
+        let tmp = dir.path().join("tmp");
+        fs::rename(&original, &tmp).unwrap();
+        fs::rename(tmp, &renamed).unwrap();
+        fs::write(&renamed, "old plus external").unwrap();
+        let current = ctx.file_read_key(&renamed).unwrap();
+        assert_eq!(
+            reads.get(&current).map(|entry| entry.digest),
+            aliases.then(|| file_read_digest("old"))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_alias_rename_preserves_baseline_and_pending_reads() {
+        use std::fs;
+
+        for (from, to) in [("Src", "src"), ("É", "é"), ("é", "e\u{301}")] {
+            for (rename_parent, parent_is_cwd) in [(false, false), (true, false), (true, true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path().canonicalize().unwrap();
+                let before = root.join(from);
+                let after = root.join(to);
+                let (original, renamed) = if rename_parent {
+                    fs::create_dir(&before).unwrap();
+                    (before.join("Foo.rs"), after.join("Foo.rs"))
+                } else {
+                    (before.clone(), after.clone())
+                };
+                fs::write(&original, "old").unwrap();
+                let aliases = renamed.try_exists().unwrap();
+                let reads = FileReadState::default();
+                let cwd = if parent_is_cwd { &before } else { &root };
+                let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+                    .with_file_reads(FileReadPathMode::Native, reads.clone());
+                let old = ctx.file_read_key(&original).unwrap();
+                let digest = file_read_digest("old");
+                // A fresh read can coexist with a previous eviction in the filter.
+                reads.invalidate(&old);
+                reads.apply(&FileReadEvidence::Write {
+                    key: old.clone(),
+                    digest,
+                    total_lines: 1,
+                });
+                reads.note_pending_read(&old, if parent_is_cwd { [1; 32] } else { digest });
+                let tmp = root.join("tmp");
+                fs::rename(&before, &tmp).unwrap();
+                fs::rename(tmp, &after).unwrap();
+                fs::write(&renamed, "external change").unwrap();
+
+                let current = ctx.file_read_key(&renamed).unwrap();
+                assert_eq!(
+                    reads.get(&current).map(|e| e.digest),
+                    aliases.then_some(digest)
+                );
+                assert_eq!(
+                    reads.pending_read(&current),
+                    aliases.then_some(parent_is_cwd)
+                );
+                if aliases {
+                    assert!(matches!(
+                        validate_edit_precondition(&ctx, &renamed, EditOpKind::EditFile).await,
+                        Err(EditGuardError::Stale)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_alias_rename_does_not_forget_evicted_or_invalidated_versions() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let parent = root.join("Src");
+        fs::create_dir(&parent).unwrap();
+        let original = parent.join("Foo.rs");
+        fs::write(&original, "old").unwrap();
+        let reads = FileReadState::default();
+        let ctx = ToolContext::new(root.clone(), CancellationToken::new())
+            .with_file_reads(FileReadPathMode::Native, reads.clone());
+        let old = ctx.file_read_key(&original).unwrap();
+        reads.remember_version(&old, file_read_digest("old"), 1);
+        for i in 0..MAX_FILE_READS {
+            reads.remember_version(&key(&root, &format!("f{i}")), [5; 32], 1);
+        }
+        assert!(reads.is_invalidated(&old));
+        let leaf = parent.join("foo.rs");
+        fs::rename(&original, &leaf).unwrap();
+        fs::write(&leaf, "external change").unwrap();
+        reads.replace(reads.snapshot());
+        let current = ctx.file_read_key(&leaf).unwrap();
+        assert_ne!(old, current);
+        assert!(matches!(
+            validate_edit_precondition(&ctx, &leaf, EditOpKind::EditFile).await,
+            Err(EditGuardError::Invalidated)
+        ));
+
+        let mut snapshot = FileReadSnapshot::new();
+        snapshot.invalidate(&current);
+        let mut restored = FileReadSnapshot::new();
+        restored.restore_invalidations(&snapshot.invalidation_words());
+        fs::rename(&parent, root.join("src")).unwrap();
+        let renamed = ctx.file_read_key(&root.join("src/foo.rs")).unwrap();
+        assert_ne!(current, renamed);
+        assert!(restored.is_invalidated(&renamed));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_alias_pending_only_requires_read_access_and_the_same_directory() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let parent = root.join("Src");
+        let other = root.join("Sŕc");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(parent.join("Foo.rs"), "old").unwrap();
+        fs::write(other.join("Foo.rs"), "different").unwrap();
+        let reads = FileReadState::default();
+        let ctx = ToolContext::new(root.clone(), CancellationToken::new())
+            .with_file_reads(FileReadPathMode::Native, reads.clone());
+        let old = ctx.file_read_key(&parent.join("Foo.rs")).unwrap();
+        reads.note_pending_read(&old, [1; 32]);
+        let distinct = ctx.file_read_key(&other.join("Foo.rs")).unwrap();
+        assert_eq!(reads.pending_read(&distinct), None);
+
+        let renamed = root.join("src/Foo.rs");
+        let aliases = renamed.try_exists().unwrap();
+        fs::rename(parent, root.join("src")).unwrap();
+        let current = track_key(&root, None, FileReadPathMode::Native, &renamed);
+        reads.reconcile_native_alias(&current, |_| false);
+        assert_eq!(reads.pending_read(&current), None);
+        assert_eq!(reads.pending_read(&old), Some(false));
+        let current = ctx.file_read_key(&renamed).unwrap();
+        assert_eq!(reads.pending_read(&current), aliases.then_some(false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_alias_probes_are_stable_and_isolated_from_logical_paths() {
+        let root = Path::new("/workspace");
+        let native = |path| FileReadKey {
+            namespace: "native".into(),
+            workspace_root: root.into(),
+            path: root.join(path),
+            logical_in_native_workspace: false,
+        };
+        let old = native("Src/Foo.rs");
+        let probes = FileReadSnapshot::probes(&old).collect::<Vec<_>>();
+        assert_eq!(
+            probes,
+            [
+                (436, 1 << 58),
+                (2026, 1 << 39),
+                (2860, 1 << 8),
+                (3181, 1 << 26),
+            ]
+        );
+        let mut snapshot = FileReadSnapshot::new();
+        snapshot.invalidate(&native("Src/É.rs"));
+        assert!(snapshot.is_invalidated(&native("src/é.rs")));
+        assert!(snapshot.is_invalidated(&native("src/e\u{301}.rs")));
+        let logical = key(root, "Src/Foo.rs");
+        let encoded = serde_json::to_value(&logical).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FileReadKey>(encoded).unwrap(),
+            logical
+        );
+        let legacy = serde_json::json!({
+            "namespace": "native",
+            "workspace_root": "/workspace",
+            "path": "/workspace/Src/Foo.rs"
+        });
+        assert_eq!(serde_json::to_value(&old).unwrap(), legacy);
+        let decoded = serde_json::from_value::<FileReadKey>(legacy).unwrap();
+        assert_eq!(decoded, old);
+        assert_ne!(decoded, logical);
+        snapshot.invalidate(&logical);
+        assert!(!snapshot.is_invalidated(&key(root, "src/foo.rs")));
+        assert!(!snapshot.is_invalidated(&old));
+    }
+
+    #[test]
+    fn native_alias_survives_file_replacement() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let native = |path: &Path| track_key(cwd, None, FileReadPathMode::Native, path);
+        for (original, alternate) in [("Foo.rs", "foo.rs"), ("é.rs", "e\u{301}.rs")] {
+            let original = cwd.join(original);
+            let alternate = cwd.join(alternate);
+            fs::write(&original, "old").unwrap();
+            let before = native(&original);
+            let aliases = alternate.try_exists().unwrap();
+            if !aliases {
+                fs::write(&alternate, "distinct").unwrap();
+            }
+            assert_eq!(before == native(&alternate), aliases, "{alternate:?}");
+            assert_ne!(
+                track_key(cwd, None, FileReadPathMode::Logical, &original),
+                track_key(cwd, None, FileReadPathMode::Logical, &alternate)
+            );
+            let replacement = cwd.join("replacement");
+            fs::write(&replacement, "new").unwrap();
+            fs::rename(replacement, &alternate).unwrap();
+            assert_eq!(before, native(&original));
+            assert_eq!(before == native(&alternate), aliases, "{alternate:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -1239,6 +2277,8 @@ mod tests {
             native_key("real/new/file.txt")
         );
         assert_ne!(native_key("real/file.txt"), native_key("real/leaf.txt"));
+        fs::hard_link(cwd.join("real/file.txt"), cwd.join("real/other.txt")).unwrap();
+        assert_ne!(native_key("real/file.txt"), native_key("real/other.txt"));
 
         let remote_ctx = ToolContext::new(cwd.into(), CancellationToken::new())
             .with_workspace(workspace.clone())
@@ -1398,6 +2438,10 @@ mod tests {
             total_lines: 2,
             covered_range: Some(covered_range),
             truncated_for_context: false,
+            raw_digest: None,
+            raw_len: None,
+            byte_range: None,
+            display_digest: None,
         });
     }
 
@@ -1588,6 +2632,10 @@ mod tests {
             total_lines: 1,
             covered_range: Some(1..=1),
             truncated_for_context: false,
+            raw_digest: None,
+            raw_len: None,
+            byte_range: None,
+            display_digest: None,
         });
         let policy = SessionPolicy::default();
         assert!(!policy.enforce_workspace_boundary);

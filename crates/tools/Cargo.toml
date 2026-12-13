@@ -29,6 +29,9 @@ tree-sitter = { workspace = true }
 tree-sitter-bash = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
 [[bin]]
 name = "pattern-worker"
 path = "src/bin/pattern_worker.rs"

@@ -85,6 +85,11 @@ impl Drop for WaiterTicket {
 }
 
 impl FileOpLock {
+    /// Key for a native file operation. Logical backends keep their own paths.
+    pub fn native_path_key(path: &Path) -> std::path::PathBuf {
+        crate::paths::native_file_path(path)
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(LockInner {
@@ -1075,6 +1080,24 @@ pub fn workspace_mutations() -> &'static WorkspaceMutationCoordinator {
 mod tests {
     use super::*;
     use tokio::sync::Mutex as TokioMutex;
+
+    #[test]
+    #[cfg(unix)]
+    fn native_file_lock_keeps_the_leaf_and_resolves_parent_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/Foo.rs"), "old").unwrap();
+        std::os::unix::fs::symlink("src", root.join("alias")).unwrap();
+        std::os::unix::fs::symlink("Foo.rs", root.join("src/link")).unwrap();
+        let key = |name: &str| FileOpLock::native_path_key(&root.join(name));
+        assert_eq!(key("src/Foo.rs"), key("alias/Foo.rs"));
+        assert_ne!(key("src/Foo.rs"), key("alias/link"));
+        assert_eq!(
+            key("src/Foo.rs") == key("alias/foo.rs"),
+            root.join("src/foo.rs").try_exists().unwrap()
+        );
+    }
 
     #[test]
     fn local_file_identity_and_textual_path_are_distinct_domains() {

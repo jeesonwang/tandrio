@@ -334,10 +334,19 @@ async fn read_then_write_does_not_persist_file_snapshots() {
     let spawned = spawn_allowed(vec![
         completed_with_calls(
             "",
-            vec![
-                tool_call("c1", "read_file", r#"{"target_file":"note.txt"}"#),
-                tool_call("c2", "write_file", r#"{"path":"note.txt","content":"v2"}"#),
-            ],
+            vec![tool_call(
+                "c1",
+                "read_file",
+                r#"{"target_file":"note.txt"}"#,
+            )],
+        ),
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c2",
+                "write_file",
+                r#"{"path":"note.txt","content":"v2"}"#,
+            )],
         ),
         completed_text("updated"),
     ])

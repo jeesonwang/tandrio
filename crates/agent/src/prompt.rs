@@ -162,13 +162,11 @@ fn render_tools_section(
         ));
     }
 
-    if active_tools.contains("read_file")
-        && (active_tools.contains("write_file") || active_tools.contains("edit_file"))
-    {
-        bullets.push(
-            "- Read existing files with `read_file` before editing or overwriting them; re-read after external modifications."
-                .to_string(),
-        );
+    if active_tools.contains("edit_file") {
+        bullets.push("- `edit_file` accepts exact replacements without a prior read. Re-read if the file has changed since your last read or write.".to_string());
+    }
+    if active_tools.contains("write_file") && active_tools.contains("read_file") {
+        bullets.push("- Before overwriting an existing file with `write_file`, review its entire current contents with `read_file` in an earlier response.".to_string());
     }
 
     if active_tools.contains("bash") {
@@ -748,12 +746,14 @@ mod edit_prompt_tests {
     use super::*;
 
     #[test]
-    fn prompt_requires_read_before_edit_only_with_matching_tools() {
-        for (names, expected) in [
-            (vec!["read_file"], false),
-            (vec!["write_file", "edit_file"], false),
-            (vec!["read_file", "write_file"], true),
-            (vec!["read_file", "edit_file"], true),
+    fn prompt_distinguishes_exact_edit_and_overwrite() {
+        for (names, edit, overwrite) in [
+            (vec!["read_file"], false, false),
+            (vec!["edit_file"], true, false),
+            (vec!["write_file", "edit_file"], true, false),
+            (vec!["read_file", "write_file"], false, true),
+            (vec!["read_file", "edit_file"], true, false),
+            (vec!["read_file", "edit_file", "write_file"], true, true),
         ] {
             let active = names.into_iter().map(String::from).collect();
             let deferred = BTreeSet::new();
@@ -765,9 +765,10 @@ mod edit_prompt_tests {
                 false,
                 false,
             );
+            assert_eq!(section.contains("without a prior read"), edit, "{section}");
             assert_eq!(
-                section.contains("Read existing files with"),
-                expected,
+                section.contains("Before overwriting"),
+                overwrite,
                 "{section}"
             );
         }

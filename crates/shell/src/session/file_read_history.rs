@@ -32,12 +32,15 @@ fn fork_digests(value: &serde_json::Value) -> Option<Vec<[u8; 32]>> {
     Vec::<[u8; 32]>::deserialize(value).ok()
 }
 
+fn can_add_fork_digest(caps: &[[u8; 32]], digest: &[u8; 32]) -> bool {
+    caps.len() < MAX_FORK_DIGESTS || caps.first() == Some(digest)
+}
+
 fn can_copy_fork_digests(display: Option<&serde_json::Value>, digest: &[u8; 32]) -> bool {
     display
         .and_then(|d| d.get(FORK_DIGESTS))
         .is_none_or(|value| {
-            fork_digests(value)
-                .is_some_and(|caps| caps.len() < MAX_FORK_DIGESTS || caps.first() == Some(digest))
+            fork_digests(value).is_some_and(|caps| can_add_fork_digest(&caps, digest))
         })
 }
 
@@ -81,7 +84,7 @@ enum FileReadReplayMode<'a> {
     AfterExclusion(&'a FileReadSnapshot),
     Cold,
     Compact,
-    Fork,
+    Fork(&'a FileReadSnapshot),
     Rewind,
 }
 
@@ -110,8 +113,8 @@ impl ReplayLane {
         }
         self.bodies.insert(key.clone(), text.to_owned());
     }
-    fn remove(&mut self, key: &FileReadKey) {
-        self.state.remove(key);
+    fn invalidate(&mut self, key: &FileReadKey) {
+        self.state.invalidate(key);
         self.bodies.remove(key);
     }
 }
@@ -133,11 +136,46 @@ impl ReplayCandidates {
             .find(|e| e.digest == digest && e.total_lines == lines)
             .cloned()
     }
-    fn intersect(&self, current: &FileReadSnapshot) -> FileReadSnapshot {
+    // Compaction can withdraw coverage but must never erase the version
+    // against which the next exact edit is checked.
+    fn compact(&self, mut current: FileReadSnapshot) -> FileReadSnapshot {
+        for (key, entry) in current.iter_mut() {
+            if let Some(replayed) = self.matching(key, entry.digest, entry.total_lines) {
+                entry.intersect_coverage(&replayed);
+            } else {
+                entry.clear_coverage();
+            }
+        }
+        self.inherit_invalidations(&mut current);
         current
+    }
+
+    fn inherit_invalidations(&self, into: &mut FileReadSnapshot) {
+        for lane in &self.0 {
+            into.inherit_invalidations(lane);
+        }
+    }
+
+    fn intersect(&self, current: &FileReadSnapshot) -> FileReadSnapshot {
+        let mut result = current
             .iter()
-            .filter_map(|(k, e)| Some((k.clone(), self.matching(k, e.digest, e.total_lines)?)))
-            .collect()
+            .filter_map(|(key, entry)| {
+                let mut replayed = self.matching(key, entry.digest, entry.total_lines)?;
+                replayed.intersect_coverage(entry);
+                Some((key.clone(), replayed))
+            })
+            .collect();
+        self.inherit_invalidations(&mut result);
+        result
+    }
+
+    // Neither a legacy newline ambiguity nor a rejected lane is a unique
+    // historical version. Never promote the current disk text to a baseline.
+    fn unambiguous_version(&self, key: &FileReadKey) -> Option<tools::FileReadEntry> {
+        let first = self.0[0].get(key)?;
+        let second = self.0[1].get(key)?;
+        (first.digest == second.digest && first.total_lines == second.total_lines)
+            .then(|| first.version_only())
     }
 }
 
@@ -223,6 +261,20 @@ fn retained_rows(items: &[ConversationItem], excluded: &BTreeSet<u64>) -> Vec<bo
         .collect()
 }
 
+// A result can be persisted before the next sampling request. Confirmed
+// mutations already count, but an unseen read cannot grant any coverage.
+fn excluded_file_observation(
+    bundle: &ReplayHistoryBundle,
+    row: usize,
+    result: &ToolResultItem,
+) -> bool {
+    result.display.as_ref().is_some_and(|display| {
+        display.get("file_read_excluded").and_then(|v| v.as_bool()) == Some(true)
+            || (bundle.items.is_unsubmitted_tool_result(row)
+                && display["file_read_evidence"]["kind"] == "read")
+    })
+}
+
 fn replay_file_reads(
     bundle: &ReplayHistoryBundle,
     scope: &ReplayScope<'_>,
@@ -244,6 +296,14 @@ fn replay_file_reads(
         needs_bodies,
         ..Default::default()
     });
+    let mut inherited = FileReadSnapshot::new();
+    for (item, keep) in bundle.items.iter().zip(retained) {
+        if let ConversationItem::SystemReminder(r) = item {
+            if *keep && !r.fork_file_invalidations.is_empty() {
+                inherited.restore_invalidations(&r.fork_file_invalidations);
+            }
+        }
+    }
     let mut last_used = HashMap::new();
     let mut fork_limits = HashMap::<FileReadKey, Vec<[u8; 32]>>::new();
     for (row, slot, result_row) in observed {
@@ -264,23 +324,33 @@ fn replay_file_reads(
         {
             continue;
         }
-        if result
-            .display
-            .as_ref()
-            .and_then(|d| d.get("file_read_evidence"))
-            .is_some_and(serde_json::Value::is_null)
-        {
+        let call = &a.tool_calls[slot];
+        if excluded_file_observation(bundle, result_row, result) {
             continue;
         }
-        let call = &a.tool_calls[slot];
         let mut limited_key = None;
         let limits = result.display.as_ref().and_then(|d| d.get(FORK_DIGESTS));
         if limits.is_some() || !fork_limits.is_empty() {
             if let Some(key) = observed_call_key(scope, call, result) {
                 let next: Vec<[u8; 32]> = match limits {
-                    Some(value) => match fork_digests(value) {
+                    // Process an unrepresentable boundary at its own slot.
+                    // Dropping the row silently would leave an older proof in
+                    // force or make a known file look like a first edit.
+                    Some(value) => match fork_digests(value).filter(|caps| match mode {
+                        FileReadReplayMode::Fork(parent) => parent
+                            .get(&key)
+                            .is_none_or(|entry| can_add_fork_digest(caps, &entry.digest)),
+                        _ => true,
+                    }) {
                         Some(limits) => limits,
-                        None => continue,
+                        None => {
+                            for lane in &mut lanes {
+                                lane.invalidate(&key);
+                            }
+                            fork_limits.remove(&key);
+                            last_used.remove(&key);
+                            continue;
+                        }
                     },
                     None => Vec::new(),
                 };
@@ -316,8 +386,38 @@ fn replay_file_reads(
                 last_used.remove(&oldest);
                 fork_limits.remove(&oldest);
                 for lane in &mut lanes {
-                    lane.remove(&oldest);
+                    lane.invalidate(&oldest);
                 }
+            }
+        } else if let Some(metadata) = result
+            .display
+            .as_ref()
+            .and_then(|d| d.get("file_read_evidence"))
+        {
+            // A successful observation may have been clipped by compaction.
+            // Once its body or key fails validation it can neither authorize
+            // an overwrite nor make a known file look like a first edit.
+            let key = observed_call_key(scope, call, result).or_else(|| {
+                // A clipped argument can still have a key in builtin metadata.
+                if result.display.as_ref().is_some_and(|d| d["type"] == "mcp")
+                    || tools::parse_executed_tool_metadata(result.display.as_ref())
+                        .is_some_and(|meta| meta.origin != tools::ExecutedToolOrigin::Builtin)
+                {
+                    return None;
+                }
+                let evidence = FileReadEvidence::deserialize(metadata).ok()?;
+                if !evidence.fits_display_metadata() {
+                    return None;
+                }
+                let path = evidence.key().path().to_str()?;
+                let key = scope.key_for_home(path, None)?;
+                (key == *evidence.key()).then_some(key)
+            });
+            if let Some(key) = key {
+                for lane in &mut lanes {
+                    lane.invalidate(&key);
+                }
+                last_used.remove(&key);
             }
         }
         if let Some(key) = limited_key {
@@ -328,11 +428,15 @@ fn replay_file_reads(
     }
     ReplayCandidates(lanes.map(|lane| {
         let mut snapshot = lane.state.snapshot();
-        snapshot.retain(|key, entry| {
-            fork_limits
+        snapshot.inherit_invalidations(&inherited);
+        for (key, limits) in &fork_limits {
+            if snapshot
                 .get(key)
-                .is_none_or(|limits| limits.iter().all(|d| *d == entry.digest))
-        });
+                .is_some_and(|entry| limits.iter().any(|d| *d != entry.digest))
+            {
+                snapshot.invalidate(key);
+            }
+        }
         snapshot
     }))
 }
@@ -346,7 +450,7 @@ fn enforce_fork_limits(lanes: &mut [ReplayLane; 2], key: &FileReadKey, limits: &
             .get(key)
             .is_some_and(|e| limits.iter().any(|d| *d != e.digest))
         {
-            lane.remove(key);
+            lane.invalidate(key);
         }
     }
 }
@@ -380,6 +484,18 @@ fn read_display(
         return None;
     }
     let total = display.total_lines;
+    if args.byte_offset.is_some() {
+        return (has_proof
+            && !truncated_for_context
+            && !display.truncated
+            && display.start_line == 0
+            && display.content.len() <= tools::MAX_DISPLAY_BYTES
+            && result.content.len() <= tools::MAX_DISPLAY_BYTES)
+            .then_some((display, None));
+    }
+    if args.byte_limit.is_some() {
+        return None;
+    }
     let start = match args.offset.unwrap_or(1) {
         n if n < 0 => total.saturating_sub(n.unsigned_abs() as usize),
         n => (n as usize).saturating_sub(1),
@@ -518,6 +634,9 @@ fn apply_call(
             };
             let proof_key = proof.as_ref().map(FileReadEvidence::key);
             let (key, effective_home) = scope.resolve_call_key(&args.target_file, proof_key)?;
+            if proof_key.is_some_and(|prior| prior != &key) {
+                return None;
+            }
             let truncated_for_context = matches!(
                 proof,
                 Some(FileReadEvidence::Read {
@@ -533,6 +652,37 @@ fn apply_call(
                 proof.is_some(),
                 truncated_for_context,
             )?;
+            if let Some(p) = &proof {
+                if !p.matches_read_content(&result.content) {
+                    return None;
+                }
+            }
+            if args.byte_offset.is_some() {
+                let p = proof.as_ref()?;
+                let FileReadEvidence::Read {
+                    total_lines,
+                    raw_len: Some(len),
+                    ..
+                } = p
+                else {
+                    return None;
+                };
+                if p.key() != &key
+                    || *total_lines != display.total_lines
+                    || !args.matches_byte_page(p, &display.content, &result.content)
+                {
+                    return None;
+                }
+                for lane in lanes {
+                    if display.content.len() == *len {
+                        lane.remember_full(&key, &display.content);
+                    } else {
+                        lane.bodies.remove(&key);
+                        lane.state.apply(p);
+                    }
+                }
+                return Some(key);
+            }
             let full = !truncated_for_context
                 && (display.total_lines == 0 || range == Some(1..=display.total_lines));
             let terminated = if full && display.total_lines > 0 {
@@ -548,6 +698,7 @@ fn apply_call(
                         total_lines,
                         covered_range: ref covered,
                         truncated_for_context,
+                        ..
                     },
                 ) if *k == key && covered == &range && total_lines == display.total_lines => {
                     if truncated_for_context {
@@ -575,19 +726,11 @@ fn apply_call(
                         return None;
                     }
                     for lane in lanes {
-                        if !full && mode == FileReadReplayMode::Cold {
-                            if lane.state.get(&key).is_some_and(|entry| {
-                                entry.digest != digest || entry.total_lines != total_lines
-                            }) {
-                                lane.remove(&key);
-                            }
+                        lane.state.apply(p);
+                        if let Some(body) = full_body {
+                            lane.remember_full(&key, body);
                         } else {
-                            lane.state.apply(p);
-                            if let Some(body) = full_body {
-                                lane.remember_full(&key, body);
-                            } else {
-                                lane.bodies.remove(&key);
-                            }
+                            lane.bodies.remove(&key);
                         }
                     }
                 }
@@ -596,16 +739,16 @@ fn apply_call(
                         if text.lines().count() == display.total_lines {
                             lane.remember_full(&key, &text);
                         } else {
-                            lane.remove(&key);
+                            lane.invalidate(&key);
                         }
                     }
                 }
                 None => {
                     for lane in lanes {
-                        lane.remove(&key);
+                        lane.invalidate(&key);
                     }
                 }
-                _ => {}
+                _ => return None,
             }
             Some(key)
         }
@@ -635,6 +778,9 @@ fn apply_call(
             }
             let proof_key = proof.as_ref().map(FileReadEvidence::key);
             let (key, _) = scope.resolve_call_key(&args.file_path, proof_key)?;
+            if proof_key.is_some_and(|prior| prior != &key) {
+                return None;
+            }
             for lane in lanes {
                 let predecessor = lane.state.get(&key);
                 let body = lane.bodies.remove(&key).filter(|s| {
@@ -656,27 +802,23 @@ fn apply_call(
                         if retain_partial_ranges
                             && (args.old_string.contains('\n') || args.new_string.contains('\n'))
                         {
-                            lane.remove(&key);
+                            lane.invalidate(&key);
                             continue;
                         }
-                        // A surviving compacted edit can retain its target version
-                        // across a refusal if it was already authorized before this prompt.
-                        let retained_version = match mode {
-                            FileReadReplayMode::Compact => true,
-                            FileReadReplayMode::AfterExclusion(prior) => {
-                                prior.get(&key).is_some_and(|entry| {
-                                    entry.digest == after_digest && entry.total_lines == total_lines
-                                })
+                        // A first edit establishes a version without any coverage.
+                        // Forks intersect this version with the committed parent.
+                        if let FileReadReplayMode::AfterExclusion(prior) = mode {
+                            let retained_version = prior.get(&key).is_some_and(|entry| {
+                                entry.digest == after_digest && entry.total_lines == total_lines
+                            });
+                            if !retained_version
+                                && predecessor
+                                    .as_ref()
+                                    .is_none_or(|e| e.digest != before_digest)
+                            {
+                                lane.invalidate(&key);
+                                continue;
                             }
-                            _ => false,
-                        };
-                        if !retained_version
-                            && predecessor
-                                .as_ref()
-                                .is_none_or(|e| e.digest != before_digest)
-                        {
-                            lane.remove(&key);
-                            continue;
                         }
                         lane.state.apply(p);
                         if let Some(s) = after.filter(|s| {
@@ -693,10 +835,10 @@ fn apply_call(
                         if let Some(s) = after {
                             lane.remember_full(&key, &s);
                         } else {
-                            lane.remove(&key);
+                            lane.invalidate(&key);
                         }
                     }
-                    _ => {}
+                    _ => return None,
                 }
             }
             Some(key)
@@ -736,7 +878,7 @@ pub(crate) async fn ensure_file_reads_restored(
         });
     }
     if *ready == FileReadInitialization::Pending {
-        let (bundle, _) = tokio::select! {
+        let (bundle, excluded) = tokio::select! {
             biased;
             _ = cancel.cancelled()=> return Err(TurnOutcome::Cancelled),
             result = ctx.chat.working_replay_bundle(true) => result.map_err(|err| super::turn::persistence_outcome(&ctx.events,err))?,
@@ -744,7 +886,7 @@ pub(crate) async fn ensure_file_reads_restored(
         let restored = rebuild_file_reads_from_history(
             ctx,
             &bundle,
-            &BTreeSet::new(),
+            &excluded,
             FileReadReplayMode::Cold,
             cancel,
         )
@@ -768,17 +910,33 @@ async fn rebuild_file_reads_from_history(
         mode,
         &retained_rows(&bundle.items, excluded),
     );
-    let keys: HashSet<_> = candidates
+    // The rewind archive includes rows removed by compaction. It
+    // can supply a version for a missing key, never model-visible coverage.
+    let history = tokio::select! {
+        biased;
+        _ = cancel.cancelled()=>return Err(TurnOutcome::Cancelled),
+        result=ctx.chat.archived_replay_bundle()=>result.map_err(|err|super::turn::persistence_outcome(&ctx.events,err))?,
+    };
+    let archived = history.as_ref().map(|history| {
+        replay_file_reads(
+            history,
+            &scope(ctx),
+            mode,
+            &retained_rows(&history.items, excluded),
+        )
+    });
+    drop(history);
+    let mut restored = FileReadSnapshot::new();
+    let mut keys = HashSet::new();
+    for map in candidates
         .0
         .iter()
-        .flat_map(|map| {
-            map.iter()
-                .filter(|(_, e)| mode != FileReadReplayMode::Cold || e.full_read)
-                .map(|(k, _)| k)
-        })
-        .collect();
+        .chain(archived.iter().flat_map(|a| a.0.iter()))
+    {
+        restored.inherit_invalidations(map);
+        keys.extend(map.keys());
+    }
     let reads = BatchFileReads::new(ctx, FileReadState::default());
-    let mut restored = FileReadSnapshot::new();
     for key in keys {
         if cancel.is_cancelled() {
             return Err(TurnOutcome::Cancelled);
@@ -795,14 +953,36 @@ async fn rebuild_file_reads_from_history(
         );
         match tc.read_text_snapshot(key.path()).await {
             Ok(tools::TextSnapshot::Present { text, .. }) => {
-                if let Some(entry) = candidates
-                    .matching(key, file_read_digest(&text), text.lines().count())
-                    .filter(|e| mode != FileReadReplayMode::Cold || e.full_read)
-                {
+                let digest = file_read_digest(&text);
+                let lines = text.lines().count();
+                let visible = candidates.matching(key, digest, lines);
+                let known = candidates
+                    .0
+                    .iter()
+                    .any(|map| map.contains_key(key) || map.is_invalidated(key));
+                if let Some(entry) = visible {
                     restored.insert(key.clone(), entry);
+                } else if let Some(mut version) = archived
+                    .as_ref()
+                    .filter(|_| !known)
+                    .and_then(|c| c.matching(key, digest, lines))
+                {
+                    version.clear_coverage();
+                    restored.insert(key.clone(), version);
+                } else if let Some(mut prior) = (if known {
+                    Some(&candidates)
+                } else {
+                    archived.as_ref()
+                })
+                .and_then(|source| source.unambiguous_version(key))
+                {
+                    prior.mark_stale();
+                    restored.insert(key.clone(), prior);
+                } else {
+                    restored.invalidate(key);
                 }
             }
-            Ok(tools::TextSnapshot::Missing) => {}
+            Ok(tools::TextSnapshot::Missing) => restored.invalidate(key),
             Err(err) if err.kind() == tools::BackendErrorKind::Cancelled => {
                 return Err(TurnOutcome::Cancelled)
             }
@@ -812,7 +992,10 @@ async fn rebuild_file_reads_from_history(
                     tools::BackendErrorKind::Denied
                         | tools::BackendErrorKind::NotFound
                         | tools::BackendErrorKind::Unsupported
-                ) => {}
+                ) =>
+            {
+                restored.invalidate(key)
+            }
             Err(err) => {
                 return Err(TurnOutcome::Error {
                     message: format!("failed to restore file reads: {}", err.user_message()),
@@ -846,9 +1029,16 @@ pub(crate) async fn exclude_file_read_turn(
         FileReadReplayMode::AfterExclusion(prior),
         &vec![true; bundle.items.len()],
     );
-    ctx.bridge
-        .file_reads()
-        .replace(candidates.intersect(&current));
+    let mut surviving = candidates.intersect(&current);
+    surviving.inherit_invalidations(prior);
+    for (key, entry) in prior.iter() {
+        if !surviving.contains_key(key) {
+            let mut version = entry.clone();
+            version.clear_coverage();
+            surviving.insert(key.clone(), version);
+        }
+    }
+    ctx.bridge.file_reads().replace(surviving);
     *init = FileReadInitialization::Ready;
     Ok(())
 }
@@ -882,7 +1072,7 @@ pub(crate) async fn compact_file_reads(
             FileReadReplayMode::Compact,
             &retained_rows(&bundle.items, &committed.excluded_prompt_indexes),
         )
-        .intersect(&ctx.bridge.file_reads().snapshot())
+        .compact(ctx.bridge.file_reads().snapshot())
     } else {
         match rebuild_file_reads_from_history(
             ctx,
@@ -960,35 +1150,47 @@ impl ForkReadHistory {
                 retained[parent] = true;
             }
         }
-        // If a new boundary cannot be encoded, remove this source before deriving
-        // the child's live proof as well as before persisting its copied row.
-        let observed = observed_calls(&self.bundle);
-        for &(row, slot, index) in &observed {
-            let ConversationItem::ToolResult(result) = &self.bundle.items[index] else {
-                continue;
-            };
-            if result
-                .display
-                .as_ref()
-                .and_then(|d| d.get(FORK_DIGESTS))
-                .is_none()
-            {
-                continue;
-            }
-            let ConversationItem::Assistant(a) = &self.bundle.items[row] else {
-                continue;
-            };
-            if let Some(entry) = observed_call_key(&scope, &a.tool_calls[slot], result)
-                .and_then(|key| self.committed.get(&key))
-            {
-                retained[index] &= can_copy_fork_digests(result.display.as_ref(), &entry.digest);
+        let replay = replay_file_reads(
+            &self.bundle,
+            &scope,
+            FileReadReplayMode::Fork(&self.committed),
+            &retained,
+        );
+        let mut inherited = replay.intersect(&self.committed);
+        inherited.inherit_invalidations(&self.committed);
+        // A copied observation that disagrees with the parent cannot provide
+        // a baseline, but it still rules out a first edit.
+        for lane in &replay.0 {
+            for key in lane.keys() {
+                if !inherited.contains_key(key) {
+                    inherited.invalidate(key);
+                }
             }
         }
-        let replay = replay_file_reads(&self.bundle, &scope, FileReadReplayMode::Fork, &retained);
-        let mut inherited = replay.intersect(&self.committed);
+        let mut restart = FileReadSnapshot::new();
+        // A compacted parent can still know a version even when its
+        // supporting result no longer occurs in the working tail.
+        for (key, entry) in self.committed.iter() {
+            if !inherited.contains_key(key)
+                && !entry.full_read
+                && entry.covered_lines.is_empty()
+                && !inherited.is_invalidated(key)
+            {
+                inherited.insert(key.clone(), entry.version_only());
+                // This version has no supporting row in the child JSONL.
+                // On reload require a read instead of assuming NeverRead.
+                restart.invalidate(key);
+            }
+        }
         if mid_turn {
             for key in open_edit_keys(&self.bundle, &scope) {
-                inherited.remove(&key);
+                inherited.invalidate(&key);
+            }
+        }
+        if let Some(ConversationItem::SystemReminder(boundary)) = child.last_mut() {
+            if boundary.content.starts_with("<fork_context") {
+                restart.inherit_invalidations(&inherited);
+                boundary.fork_file_invalidations = restart.invalidation_words();
             }
         }
         let rows: HashMap<_, _> = copied.iter().copied().collect();
@@ -1009,7 +1211,7 @@ impl ForkReadHistory {
             }
         }
         let mut allowed = HashMap::new();
-        for (row, slot, result_row) in observed {
+        for (row, slot, result_row) in observed_calls(&self.bundle) {
             let (Some(&assistant_idx), Some(&result_idx)) = (rows.get(&row), rows.get(&result_row))
             else {
                 continue;
@@ -1019,18 +1221,28 @@ impl ForkReadHistory {
                     .legacy_observed
                     .push((assistant_idx, slot, result_idx));
             }
-            if retained[row] && retained[result_row] {
-                let ConversationItem::Assistant(a) = &self.bundle.items[row] else {
-                    continue;
-                };
-                let ConversationItem::ToolResult(result_item) = &self.bundle.items[result_row]
-                else {
-                    continue;
-                };
-                if let Some(entry) = observed_call_key(&scope, &a.tool_calls[slot], result_item)
-                    .and_then(|key| inherited.get(&key))
-                {
+            let ConversationItem::Assistant(a) = &self.bundle.items[row] else {
+                continue;
+            };
+            let ConversationItem::ToolResult(result) = &self.bundle.items[result_row] else {
+                continue;
+            };
+            let Some(key) = observed_call_key(&scope, &a.tool_calls[slot], result) else {
+                continue;
+            };
+            if retained[row]
+                && retained[result_row]
+                && !excluded_file_observation(&self.bundle, result_row, result)
+            {
+                if let Some(entry) = inherited.get(&key) {
                     allowed.insert(result_idx, entry.digest);
+                }
+            } else if let ConversationItem::ToolResult(copied) = &mut child[result_idx] {
+                // Do not let an excluded observation invalidate a valid
+                // predecessor when the child is reopened.
+                let display = copied.display.get_or_insert_with(|| serde_json::json!({}));
+                if let Some(fields) = display.as_object_mut() {
+                    fields.insert("file_read_excluded".into(), true.into());
                 }
             }
         }
@@ -1193,12 +1405,6 @@ pub(crate) async fn rewound_file_reads(
         .map_err(|err| super::turn::persistence_outcome(&ctx.events, err))?;
     sync_reviewed_from_bundle(ctx.bridge.reviewed_declarations(), &bundle, &excluded);
     *synced_reviewed = true;
-    rebuild_file_reads_from_history(
-        ctx,
-        &bundle,
-        &BTreeSet::new(),
-        FileReadReplayMode::Rewind,
-        cancel,
-    )
-    .await
+    rebuild_file_reads_from_history(ctx, &bundle, &excluded, FileReadReplayMode::Rewind, cancel)
+        .await
 }
