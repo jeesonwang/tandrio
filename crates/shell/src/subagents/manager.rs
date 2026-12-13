@@ -4,9 +4,7 @@ use std::future::Future;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::AtomicUsize;
-#[cfg(any(test, feature = "test-support"))]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -6523,10 +6521,14 @@ impl AgentTreeManager {
                 return Err(tools::TransferError::NoActiveSpawnedBash);
             };
             if rt.stopping {
-                return Err(tools::TransferError::Other("subagent is shutting down".into()));
+                return Err(tools::TransferError::Other(
+                    "subagent is shutting down".into(),
+                ));
             }
             let Some(pin) = rt.try_pin_residency() else {
-                return Err(tools::TransferError::Other("subagent is shutting down".into()));
+                return Err(tools::TransferError::Other(
+                    "subagent is shutting down".into(),
+                ));
             };
             (rt.runtime_gen, pin)
         };
