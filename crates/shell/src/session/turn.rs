@@ -1267,15 +1267,12 @@ async fn process_conversation_turn_inner(
         *turn = String::new();
     }
     let turn_owner_index = prompt_index.unwrap_or(0);
-    let turn_owner = protocol::ExecutionOwner {
-        session_id: ctx.executor_session_id.clone(),
-        executor_id: Some(ctx.executor_session_id.clone()),
-        turn_id: Some(
-            prompt_index
-                .map(|index| index.to_string())
-                .unwrap_or_else(|| target.prompt_id.clone()),
-        ),
-    };
+    // Register the exact owner used by tool previews. The checkpoint index
+    // remains the generation for rejecting late replies.
+    let mut turn_owner = super::tool_calls::execution_owner_for_ctx(&ctx);
+    turn_owner
+        .turn_id
+        .get_or_insert_with(|| target.prompt_id.clone());
     ctx.permission
         .bind_turn(&turn_owner, turn_owner_index, &cancel);
     let interaction = ctx.bridge.interaction();

@@ -2452,9 +2452,8 @@ impl SubagentProjection {
                     && c.association.native_id.as_deref() == Some(owner.session_id.as_str())
             })
             .ok_or_else(failure)?;
-        // Permission execution turn ids are native checkpoint indices, whereas
-        // transcript turn ids are prompt UUIDs. AcpPermission validates the exact
-        // execution owner and generation in its live-turn registry after routing.
+        // AcpPermission validates the exact execution owner and checkpoint
+        // generation in its live-turn registry after routing.
         if child.association.history_only
             || !child.association.cancellable
             || child.association.active_turn_id.is_none()

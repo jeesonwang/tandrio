@@ -480,7 +480,7 @@ fn is_native_untrusted_allowed(
         && tools::is_auto_safe_tool(effective_name)
 }
 
-fn execution_owner_for_ctx(ctx: &TurnCtx) -> ExecutionOwner {
+pub(super) fn execution_owner_for_ctx(ctx: &TurnCtx) -> ExecutionOwner {
     let turn_id = ctx
         .current_turn_id
         .lock()
