@@ -6,9 +6,11 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use tools::{sanitize_display_text, ForkTurns};
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::overlay_blocks_modified_char;
 use crate::extensions_ui::truncate_ellipsis;
+use crate::tui::input_box::edit_window;
 use crate::tui::modal_window::{
     render_modal_window, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
@@ -225,7 +227,7 @@ impl RolesOverlayState {
             ));
         }
         let list_width = width.saturating_sub(if wide { SIDEBAR_WIDTH } else { 0 });
-        let search = styled_row(&format!("Search  [{}]", self.query), list_width);
+        let search = format_search_row(&self.query, list_width);
         if height > lines.len() + 1 {
             lines.push(with_category(search, wide.then_some(0), self));
         }
@@ -295,6 +297,22 @@ fn accent_style() -> Style {
 
 fn styled_row(text: &str, width: usize) -> Line<'static> {
     Line::from(truncate_ellipsis(&sanitize_display_text(text), width))
+}
+
+fn format_search_row(query: &str, width: usize) -> Line<'static> {
+    let clean = sanitize_display_text(query);
+    const FRAME_WIDTH: usize = 10; // "Search  [" (9) + "]" (1)
+    if width > FRAME_WIDTH {
+        let budget = width - FRAME_WIDTH;
+        let shown = if UnicodeWidthStr::width(clean.as_str()) <= budget {
+            clean
+        } else {
+            edit_window(&clean, clean.len(), budget + 1).0
+        };
+        Line::from(format!("Search  [{shown}]"))
+    } else {
+        styled_row(&format!("Search  [{clean}]"), width)
+    }
 }
 
 fn with_category(
@@ -587,5 +605,20 @@ mod tests {
         assert_eq!(state.query, "a");
         assert_eq!(state.category, 1);
         assert_eq!(state.selected_role().unwrap().name, "audit");
+    }
+
+    #[test]
+    fn roles_overlay_search_scrolls_tail_for_long_cjk_query() {
+        let mut state = RolesOverlayState::new(vec![role("alpha", RoleSourceKind::Project)]);
+        state.push_query_chars("prefix-中文搜索词尾部".chars());
+        let list_width = 24;
+        let line = format_search_row(&state.query, list_width);
+        let text = line.to_string();
+        assert!(text.ends_with("尾部]"), "expected scrolled tail: {text:?}");
+        assert!(
+            UnicodeWidthStr::width(text.as_str()) <= list_width,
+            "width exceeded: {} > {list_width} ({text:?})",
+            UnicodeWidthStr::width(text.as_str())
+        );
     }
 }

@@ -166,35 +166,54 @@ fn permission_legacy_tab_rearms_only_the_blocked_key_on_the_current_card() {
 }
 
 #[test]
-fn permission_legacy_key_stays_bound_after_idle_until_release() {
+fn permission_legacy_key_blocks_continuous_hold_and_rearms_after_idle_or_release() {
     use crate::session_ui::TerminalEventCapture;
 
     let first = Some(uuid::Uuid::now_v7());
     let next = Some(uuid::Uuid::now_v7());
     let mut terminal = TerminalEventCapture::default();
-    assert_eq!(terminal.capture(key('2'), first).prompt_id, first);
-    assert_eq!(terminal.capture(key('1'), first).prompt_id, first);
-    assert_eq!(terminal.capture(key('2'), None).prompt_id, None);
-    assert_eq!(terminal.capture(key('2'), next).prompt_id, first);
+    let mut now = Instant::now();
+    assert_eq!(terminal.capture_at(key('2'), first, now).prompt_id, first);
+    assert_eq!(terminal.capture_at(key('1'), first, now).prompt_id, first);
+    assert_eq!(terminal.capture_at(key('2'), None, now).prompt_id, None);
 
-    // Outlast the former one-second timeout without sending a release.
-    std::thread::sleep(Duration::from_millis(1100));
-    assert_eq!(terminal.capture(key('2'), next).prompt_id, first);
-    assert_eq!(terminal.capture(key('3'), next).prompt_id, next);
+    // Within the repeat window, a new press stays bound to the first card.
+    now += Duration::from_millis(50);
+    assert_eq!(terminal.capture_at(key('2'), next, now).prompt_id, first);
 
+    // Continuous held presses refresh the repeat window and stay blocked even beyond 750ms total.
+    for _ in 0..15 {
+        now += Duration::from_millis(100);
+        assert_eq!(terminal.capture_at(key('2'), next, now).prompt_id, first);
+    }
+    assert_eq!(terminal.capture_at(key('3'), next, now).prompt_id, next);
+
+    // KeyEventKind::Repeat never unlocks a different card, even after an idle gap.
     let repeat = Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('1'),
         KeyModifiers::NONE,
         KeyEventKind::Repeat,
     ));
-    assert_eq!(terminal.capture(repeat, next).prompt_id, first);
+    assert_eq!(
+        terminal
+            .capture_at(repeat, next, now + Duration::from_millis(800))
+            .prompt_id,
+        first
+    );
+
+    // After leaving '2' idle past the repeat window, a fresh press binds to `next`.
+    now += Duration::from_millis(800);
+    assert_eq!(terminal.capture_at(key('2'), next, now).prompt_id, next);
+
+    // KeyEventKind::Release immediately clears the binding as well.
     let release = Event::Key(KeyEvent::new_with_kind(
         KeyCode::Char('2'),
         KeyModifiers::NONE,
         KeyEventKind::Release,
     ));
-    assert_eq!(terminal.capture(release, next).prompt_id, first);
-    assert_eq!(terminal.capture(key('2'), next).prompt_id, next);
+    assert_eq!(terminal.capture_at(release, next, now).prompt_id, next);
+    let third = Some(uuid::Uuid::now_v7());
+    assert_eq!(terminal.capture_at(key('2'), third, now).prompt_id, third);
 }
 
 #[tokio::test]

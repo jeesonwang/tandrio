@@ -1343,6 +1343,35 @@ fn rename_overlay_paste_is_not_swallowed() {
 }
 
 #[test]
+fn single_line_overlays_normalize_cr_and_crlf_on_paste() {
+    let mut rename = TuiView::headless_for_test(80, 24);
+    rename.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+        initial: String::new(),
+    }));
+    assert!(rename
+        .handle_crossterm(Event::Paste("line one\r\nline two\rline three".into()))
+        .is_none());
+    assert_eq!(
+        rename.overlays.rename.as_ref().map(|o| o.buffer.as_str()),
+        Some("line one line two line three")
+    );
+
+    let mut resume = TuiView::headless_for_test(80, 24);
+    resume.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
+        entries: resume_entries().to_vec(),
+    }));
+    assert!(resume
+        .handle_crossterm(Event::Paste("line one\r\nline two\rline three".into()))
+        .is_none());
+    assert_eq!(
+        resume.overlays.modal_list.query,
+        "line one line two line three"
+    );
+}
+
+#[test]
 fn rename_overlay_enter_emits_rename_line() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Rename {

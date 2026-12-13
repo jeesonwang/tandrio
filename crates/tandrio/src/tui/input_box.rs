@@ -130,6 +130,22 @@ pub struct InputBox {
     edit_refreshes: usize,
 }
 
+fn normalize_multiline_paste(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 impl InputBox {
     pub fn insert(&mut self, ch: char) {
         if self.undo.last_kind == Some(MutationKind::Insert)
@@ -157,10 +173,7 @@ impl InputBox {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        let filtered: String = s
-            .chars()
-            .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
-            .collect();
+        let filtered = normalize_multiline_paste(s);
         if filtered.is_empty() {
             return;
         }
@@ -1927,6 +1940,13 @@ mod tests {
         let mut box_ = InputBox::default();
         box_.insert_str("hello\n\tworld\u{1b}!");
         assert_eq!(box_.buffer(), "hello\n\tworld!");
+    }
+
+    #[test]
+    fn paste_normalizes_cr_and_crlf_to_newlines() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("a\r\nb\rc\nd\u{1b}!");
+        assert_eq!(box_.buffer(), "a\nb\nc\nd!");
     }
 
     #[test]

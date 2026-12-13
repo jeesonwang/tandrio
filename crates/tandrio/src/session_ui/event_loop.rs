@@ -191,6 +191,14 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     .await
 }
 
+const LEGACY_KEY_IDLE_UNLOCK: Duration = Duration::from_millis(750);
+
+#[derive(Clone, Copy)]
+struct BoundPermissionKey {
+    prompt_id: uuid::Uuid,
+    last_seen: Instant,
+}
+
 pub(crate) struct CapturedTerminalEvent {
     pub(crate) event: Event,
     pub(crate) prompt_id: Option<uuid::Uuid>,
@@ -199,7 +207,7 @@ pub(crate) struct CapturedTerminalEvent {
 
 #[derive(Default)]
 pub(crate) struct TerminalEventCapture {
-    keys: HashMap<KeyCode, uuid::Uuid>,
+    keys: HashMap<KeyCode, BoundPermissionKey>,
     blocked: Option<(uuid::Uuid, KeyCode)>,
 }
 
@@ -213,11 +221,31 @@ impl TerminalEventCapture {
         self.capture_with_guidance(event, prompt_id, false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn capture_at(
+        &mut self,
+        event: Event,
+        prompt_id: Option<uuid::Uuid>,
+        now: Instant,
+    ) -> CapturedTerminalEvent {
+        self.capture_with_guidance_at(event, prompt_id, false, now)
+    }
+
     pub(crate) fn capture_with_guidance(
+        &mut self,
+        event: Event,
+        prompt_id: Option<uuid::Uuid>,
+        guidance_active: bool,
+    ) -> CapturedTerminalEvent {
+        self.capture_with_guidance_at(event, prompt_id, guidance_active, Instant::now())
+    }
+
+    pub(crate) fn capture_with_guidance_at(
         &mut self,
         event: Event,
         mut prompt_id: Option<uuid::Uuid>,
         guidance_active: bool,
+        now: Instant,
     ) -> CapturedTerminalEvent {
         let mut blocked_prompt = None;
         if let Event::Key(key) = &event {
@@ -261,23 +289,54 @@ impl TerminalEventCapture {
                     }
                 }
                 KeyEventKind::Press => {
-                    // Legacy terminals can report a held key as Press. Keep a key's
-                    // first permission prompt until release. Composer input leaves
-                    // the permission bindings alone.
+                    // Legacy terminals (and Kitty without flag 8) do not report Release
+                    // for plain shortcuts, so a held key arrives as repeated Press. Keep
+                    // the binding while presses keep arriving within the repeat window,
+                    // and unlock once the key has been idle past the repeat window.
                     if let Some(current) = prompt_id {
-                        let bound = *self.keys.entry(code).or_insert(current);
-                        if current != bound {
-                            self.blocked = Some((current, code));
-                            blocked_prompt = Some(current);
+                        match self.keys.get_mut(&code) {
+                            Some(entry) if entry.prompt_id == current => {
+                                entry.last_seen = now;
+                                prompt_id = Some(current);
+                            }
+                            Some(entry) => {
+                                if now.saturating_duration_since(entry.last_seen)
+                                    >= LEGACY_KEY_IDLE_UNLOCK
+                                {
+                                    entry.prompt_id = current;
+                                    entry.last_seen = now;
+                                    if self.blocked == Some((current, code)) {
+                                        self.blocked = None;
+                                    }
+                                    prompt_id = Some(current);
+                                } else {
+                                    entry.last_seen = now;
+                                    self.blocked = Some((current, code));
+                                    blocked_prompt = Some(current);
+                                    prompt_id = Some(entry.prompt_id);
+                                }
+                            }
+                            None => {
+                                self.keys.insert(
+                                    code,
+                                    BoundPermissionKey {
+                                        prompt_id: current,
+                                        last_seen: now,
+                                    },
+                                );
+                                prompt_id = Some(current);
+                            }
                         }
-                        prompt_id = Some(bound);
                     }
                 }
                 KeyEventKind::Repeat => {
-                    prompt_id = self.keys.get(&code).copied();
+                    prompt_id = self.keys.get_mut(&code).map(|entry| {
+                        entry.last_seen = now;
+                        entry.prompt_id
+                    });
                 }
                 KeyEventKind::Release => {
-                    let released = self.keys.remove(&code);
+                    let released = self.keys.remove(&code).map(|entry| entry.prompt_id);
                     if self.blocked.is_some_and(|(_, blocked)| blocked == code) {
                         self.blocked = None;
                     }

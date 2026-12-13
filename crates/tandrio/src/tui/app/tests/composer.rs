@@ -4287,3 +4287,39 @@ fn cjk_key_input_inserts_and_advances_cursor_by_display_width() {
     v.test_backend_mut()
         .assert_cursor_position(Position::new(inner.x + 6, inner.y));
 }
+
+#[test]
+fn question_mark_help_accepts_plain_and_shift_modifiers() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    assert_eq!(
+        v.handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Char('?'),
+            KeyModifiers::NONE
+        ))),
+        Some(InputEvent::Line("/help".into()))
+    );
+    assert_eq!(
+        v.handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Char('?'),
+            KeyModifiers::SHIFT
+        ))),
+        Some(InputEvent::Line("/help".into()))
+    );
+    assert_eq!(
+        v.handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Char('?'),
+            KeyModifiers::CONTROL
+        ))),
+        None
+    );
+    assert_eq!(v.input.buffer(), "");
+}
+
+#[test]
+fn composer_paste_normalizes_cr_and_crlf_newlines() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    assert!(v
+        .handle_crossterm(Event::Paste("line one\rline two\r\nline three".into()))
+        .is_none());
+    assert_eq!(v.input.buffer(), "line one\nline two\nline three");
+}

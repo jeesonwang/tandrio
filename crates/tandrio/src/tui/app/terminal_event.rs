@@ -1,5 +1,23 @@
 use super::*;
 
+fn normalize_single_line_paste(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push(' ');
+        } else if c == '\n' {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn repeat_key_id(code: KeyCode) -> KeyCode {
     match code {
         KeyCode::Char(ch) => KeyCode::Char(ch.to_ascii_lowercase()),
@@ -155,7 +173,7 @@ impl TuiView {
             }
             Event::Key(key)
                 if matches!(key.code, KeyCode::Char('?'))
-                    && key.modifiers.is_empty()
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
                     && self.question_help_available() =>
             {
                 self.cancel_esc_arm();
@@ -178,7 +196,7 @@ impl TuiView {
             {
                 self.cancel_esc_arm();
                 if let Some(state) = self.permission.as_mut() {
-                    let normalized = text.replace(['\r', '\n'], " ");
+                    let normalized = normalize_single_line_paste(&text);
                     state.guidance_editor.insert_str(&normalized);
                 }
                 None
@@ -192,7 +210,8 @@ impl TuiView {
             }
             Event::Paste(text) if self.overlays.prompt_history.is_some() => {
                 if let Some(history) = &mut self.overlays.prompt_history {
-                    history.paste_query(&mut self.overlays.modal_list, &text);
+                    let normalized = normalize_single_line_paste(&text);
+                    history.paste_query(&mut self.overlays.modal_list, &normalized);
                 }
                 None
             }
@@ -204,6 +223,7 @@ impl TuiView {
                     || self.overlays.mcps.is_some()
                     || self.overlays.agents.is_some() =>
             {
+                let normalized = normalize_single_line_paste(&text);
                 let page_step = self.overlay_page_step();
                 let ctx = OverlayCtx {
                     width: self.overlay_view_width(),
@@ -213,13 +233,14 @@ impl TuiView {
                     cwd: &self.cwd,
                     subagents: &self.subagents,
                 };
-                self.overlays.push_query_chars(text.chars(), ctx);
+                self.overlays.push_query_chars(normalized.chars(), ctx);
                 None
             }
             Event::Paste(text) if self.overlays.rename.is_some() => {
                 self.cancel_esc_arm();
                 if let Some(overlay) = self.overlays.rename.as_mut() {
-                    overlay.insert_str(&text);
+                    let normalized = normalize_single_line_paste(&text);
+                    overlay.insert_str(&normalized);
                 }
                 None
             }
