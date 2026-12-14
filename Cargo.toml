@@ -68,6 +68,12 @@ wiremock = "0.6"
 agent-client-protocol = { path = "vendor/acp-sdk/agent-client-protocol" }
 rmcp = { path = "vendor/rmcp-sdk/rmcp" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

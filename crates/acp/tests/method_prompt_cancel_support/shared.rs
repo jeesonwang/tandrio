@@ -17,12 +17,12 @@ use crate::method_executor::{
     PromptRejectionCase, PromptRig, PromptSuccessCase, PromptSuccessSnapshot,
 };
 
-pub(super) const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
-pub(super) struct Scene {
-    pub(super) rig: PromptRig,
+pub(crate) struct Scene {
+    pub(crate) rig: PromptRig,
     flavor: ProtocolFlavor,
-    pub(super) ledger: RpcLedger,
+    pub(crate) ledger: RpcLedger,
     received: usize,
     sequence: usize,
     sent: Vec<Value>,
@@ -30,7 +30,7 @@ pub(super) struct Scene {
 }
 
 impl Scene {
-    pub(super) async fn start(flavor: ProtocolFlavor, script: Vec<ScriptedResponse>) -> Self {
+    pub(crate) async fn start(flavor: ProtocolFlavor, script: Vec<ScriptedResponse>) -> Self {
         let rig = PromptRig::start(flavor, script, route()).await;
         Self::start_with_rig(flavor, rig).await
     }
@@ -67,16 +67,16 @@ impl Scene {
         }
         self.received = trace.frames.len();
     }
-    pub(super) async fn send(&mut self, frame: Value) {
+    pub(crate) async fn send(&mut self, frame: Value) {
         self.rig.send_value(frame.clone()).await;
         self.ledger.observe(Direction::ClientToAgent, frame.clone());
         self.sent.push(frame);
     }
-    pub(super) async fn begin(&mut self, id: &RpcId, method: &str, params: Value) {
+    pub(crate) async fn begin(&mut self, id: &RpcId, method: &str, params: Value) {
         self.send(json!({"jsonrpc":"2.0","id":id.value(),"method":method,"params":params}))
             .await;
     }
-    pub(super) async fn response(&mut self, id: &RpcId) -> Value {
+    pub(crate) async fn response(&mut self, id: &RpcId) -> Value {
         let result = tokio::time::timeout(WAIT, async {
             loop {
                 if let Some(response) = frames(&self.rig.trace().frames).into_iter().find(|frame| {
@@ -115,23 +115,23 @@ impl Scene {
             .push(json!({"id":id.value(),"sdkKey":key,"ticket":ticket.id,"flush":flush}));
         response
     }
-    pub(super) async fn call(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn call(&mut self, method: &str, params: Value) -> Value {
         self.sequence += 1;
         let id = RpcId::String(format!("prompt-cancel-{}", self.sequence));
         self.begin(&id, method, params).await;
         self.response(&id).await
     }
-    pub(super) async fn notify(&mut self, method: &str, params: Value) {
+    pub(crate) async fn notify(&mut self, method: &str, params: Value) {
         self.send(json!({"jsonrpc":"2.0","method":method,"params":params}))
             .await;
     }
-    pub(super) async fn input_barrier(&mut self) {
+    pub(crate) async fn input_barrier(&mut self) {
         // The locked SDK finishes dispatching the preceding input before it
         // reads this request. A real response observes that boundary.
         let reply = self.call("session/list", json!({})).await;
         assert!(reply["result"]["sessions"].is_array(), "{reply}");
     }
-    pub(super) async fn open(&mut self) -> String {
+    pub(crate) async fn open(&mut self) -> String {
         let reply = self
             .call("session/new", json!({"cwd":self.rig.cwd(),"mcpServers":[]}))
             .await;
@@ -140,7 +140,7 @@ impl Scene {
             .expect("actual session (session/new failed)")
             .into()
     }
-    pub(super) fn path(&self, session: &str) -> PathBuf {
+    pub(crate) fn path(&self, session: &str) -> PathBuf {
         self.rig
             .gateway()
             .lifecycle()
@@ -149,7 +149,7 @@ impl Scene {
             .handle()
             .session_path()
     }
-    pub(super) async fn users(&self, session: &str, text: &str) -> usize {
+    pub(crate) async fn users(&self, session: &str, text: &str) -> usize {
         let cell = self.rig.gateway().lifecycle().session(session).unwrap();
         tokio::time::timeout(WAIT, cell.handle().items())
             .await
@@ -159,7 +159,7 @@ impl Scene {
             .filter(|row| matches!(row, ConversationItem::User(user) if user.content == text))
             .count()
     }
-    pub(super) async fn user_message_id(&self, session: &str, text: &str) -> String {
+    pub(crate) async fn user_message_id(&self, session: &str, text: &str) -> String {
         let cell = self.rig.gateway().lifecycle().session(session).unwrap();
         let history = tokio::time::timeout(WAIT, cell.handle().items())
             .await
@@ -178,7 +178,7 @@ impl Scene {
             .message_id
             .clone()
     }
-    pub(super) async fn idle(&mut self, session: &str, start: usize, reason: &str) -> Value {
+    pub(crate) async fn idle(&mut self, session: &str, start: usize, reason: &str) -> Value {
         let found = tokio::time::timeout(WAIT, async {
             loop {
                 if let Some(frame) =
@@ -206,7 +206,7 @@ impl Scene {
         // cannot attribute a flush to this frame. Exact idle flush remains OPEN.
         found
     }
-    pub(super) async fn owners_idle(&self, session: &str) {
+    pub(crate) async fn owners_idle(&self, session: &str) {
         self.rig
             .wait_sampler_idle()
             .await
@@ -226,7 +226,7 @@ impl Scene {
         .expect("foreground owner retired after observed terminal frame");
         assert_eq!(self.rig.gateway().pending_reverse_requests(), 0);
     }
-    pub(super) async fn successful_followup(&mut self, session: &str) {
+    pub(crate) async fn successful_followup(&mut self, session: &str) {
         let start = self.rig.trace().frames.len();
         let result = self
             .call("session/prompt", prompt(session, "NEXT_REAL_TURN"))
@@ -243,7 +243,7 @@ impl Scene {
         self.owners_idle(session).await;
         assert_eq!(self.users(session, "NEXT_REAL_TURN").await, 1);
     }
-    pub(super) async fn finish(mut self, session: &str, persisted: &[(&str, usize)]) {
+    pub(crate) async fn finish(mut self, session: &str, persisted: &[(&str, usize)]) {
         self.finish_in_place(session, persisted).await;
     }
     async fn finish_in_place(&mut self, session: &str, persisted: &[(&str, usize)]) {
@@ -696,10 +696,10 @@ fn frames(input: &[Value]) -> Vec<&Value> {
     }
     result
 }
-pub(super) fn prompt(session: &str, body: &str) -> Value {
+pub(crate) fn prompt(session: &str, body: &str) -> Value {
     json!({"sessionId":session,"prompt":[{"type":"text","text":body}]})
 }
-pub(super) fn done(text: &str) -> ScriptedResponse {
+pub(crate) fn done(text: &str) -> ScriptedResponse {
     ScriptedResponse::Events(completed(text))
 }
 fn completed(text: &str) -> Vec<SamplingEvent> {
@@ -716,7 +716,7 @@ fn completed(text: &str) -> Vec<SamplingEvent> {
         },
     ]
 }
-pub(super) fn gated() -> (ScriptedResponse, Arc<Notify>, Arc<Notify>) {
+pub(crate) fn gated() -> (ScriptedResponse, Arc<Notify>, Arc<Notify>) {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     (
@@ -729,7 +729,7 @@ pub(super) fn gated() -> (ScriptedResponse, Arc<Notify>, Arc<Notify>) {
         release,
     )
 }
-pub(super) async fn entered(started: &Notify) {
+pub(crate) async fn entered(started: &Notify) {
     tokio::time::timeout(WAIT, started.notified())
         .await
         .expect("actual scripted sampler accepted turn");
@@ -1032,7 +1032,7 @@ async fn success_snapshot(scene: &Scene, session: &str) -> PromptSuccessSnapshot
     }
 }
 
-pub(super) async fn successful_v1_scene(
+pub(crate) async fn successful_v1_scene(
     script: Vec<ScriptedResponse>,
 ) -> (Scene, PromptSuccessCase) {
     let mut scene = Scene::start(ProtocolFlavor::V1, script).await;
@@ -1076,11 +1076,11 @@ pub(super) async fn successful_v1_scene(
     (scene, case)
 }
 
-pub(super) fn success_script() -> Vec<ScriptedResponse> {
+pub(crate) fn success_script() -> Vec<ScriptedResponse> {
     vec![done("SUCCESS_REAL_REPLY"), done("NEXT_REAL_REPLY")]
 }
 
-pub(super) async fn close_success(scene: &mut Scene, case: &mut PromptSuccessCase) {
+pub(crate) async fn close_success(scene: &mut Scene, case: &mut PromptSuccessCase) {
     let id = RpcId::String("success-close-owner".into());
     scene
         .begin(&id, "session/close", json!({"sessionId":case.session}))
@@ -1131,7 +1131,7 @@ pub(super) async fn close_success(scene: &mut Scene, case: &mut PromptSuccessCas
     case.retired = Some(retired);
 }
 
-pub(super) async fn finish_success(mut scene: Scene, _session: &str) {
+pub(crate) async fn finish_success(mut scene: Scene, _session: &str) {
     if !scene.rig.trace().closed {
         scene.rig.close_client().await;
     }
@@ -1177,7 +1177,7 @@ pub(crate) async fn successful_v1_prompt() -> Observed {
     observed
 }
 
-pub(super) async fn busy_snapshot(
+pub(crate) async fn busy_snapshot(
     scene: &Scene,
     session: &str,
     response: Option<&RpcId>,
@@ -1207,24 +1207,24 @@ impl Drop for ReleaseBusyForkGate {
     }
 }
 
-pub(super) struct BusyForkPending {
-    pub(super) session: String,
-    pub(super) admission: RpcId,
-    pub(super) id: RpcId,
+pub(crate) struct BusyForkPending {
+    pub(crate) session: String,
+    pub(crate) admission: RpcId,
+    pub(crate) id: RpcId,
     initial: BusyForkSnapshot,
-    pub(super) before: BusyForkSnapshot,
-    pub(super) after: BusyForkSnapshot,
+    pub(crate) before: BusyForkSnapshot,
+    pub(crate) after: BusyForkSnapshot,
     release: ReleaseBusyForkGate,
 }
 
-pub(super) async fn begin_busy_v2_fork() -> (Scene, BusyForkPending) {
+pub(crate) async fn begin_busy_v2_fork() -> (Scene, BusyForkPending) {
     let (scene, pending, _) = begin_busy_v2_fork_with_controls(false).await;
     (scene, pending)
 }
 
 // The opt-in controls capture only real observations made before the fork is
 // sent; no ticket, receipt or owner state is manufactured by this flag.
-pub(super) async fn begin_busy_v2_fork_with_controls(
+pub(crate) async fn begin_busy_v2_fork_with_controls(
     capture_controls: bool,
 ) -> (
     Scene,
@@ -1289,7 +1289,7 @@ pub(super) async fn begin_busy_v2_fork_with_controls(
     (scene, pending, controls)
 }
 
-pub(super) async fn complete_busy_v2_fork(
+pub(crate) async fn complete_busy_v2_fork(
     mut scene: Scene,
     pending: BusyForkPending,
 ) -> (Scene, BusyForkCase) {
@@ -1364,7 +1364,7 @@ pub(super) async fn complete_busy_v2_fork(
     (scene, case)
 }
 
-pub(super) async fn retire_busy_v2_fork(scene: &mut Scene, case: &mut BusyForkCase) {
+pub(crate) async fn retire_busy_v2_fork(scene: &mut Scene, case: &mut BusyForkCase) {
     scene
         .rig
         .retire_completed_sampler_observer()
@@ -1384,7 +1384,7 @@ pub(super) async fn retire_busy_v2_fork(scene: &mut Scene, case: &mut BusyForkCa
     case.retired = retired;
 }
 
-pub(super) async fn busy_v2_fork_scene() -> (Scene, BusyForkCase) {
+pub(crate) async fn busy_v2_fork_scene() -> (Scene, BusyForkCase) {
     let (scene, pending) = begin_busy_v2_fork().await;
     let (mut scene, mut case) = complete_busy_v2_fork(scene, pending).await;
     retire_busy_v2_fork(&mut scene, &mut case).await;
@@ -1436,7 +1436,7 @@ pub(crate) async fn busy_v2_fork_and_prompt() -> (Observed, Observed) {
 }
 
 // V1 responds to the first prompt only after the sampler is released.
-pub(super) async fn busy_v1_fork_scene() -> (Scene, BusyForkCase) {
+pub(crate) async fn busy_v1_fork_scene() -> (Scene, BusyForkCase) {
     let (blocked, started, gate) = gated();
     let release = ReleaseBusyForkGate(gate);
     let mut scene = Scene::start_isolated_v1(vec![blocked, done("FORK_NEXT_REPLY")]).await;
@@ -1587,14 +1587,14 @@ pub(super) async fn busy_v1_fork_scene() -> (Scene, BusyForkCase) {
 
 // Only fixture-owned files are touched, and original bytes/absence are restored.
 // These controls never modify a captured snapshot or sampler measurement.
-pub(super) struct RestoreBusyForkFile {
-    pub(super) path: std::path::PathBuf,
-    pub(super) original: Option<Vec<u8>>,
+pub(crate) struct RestoreBusyForkFile {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) original: Option<Vec<u8>>,
     restored: bool,
 }
 
 impl RestoreBusyForkFile {
-    pub(super) fn capture(path: std::path::PathBuf) -> Self {
+    pub(crate) fn capture(path: std::path::PathBuf) -> Self {
         let original = match std::fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1607,7 +1607,7 @@ impl RestoreBusyForkFile {
         }
     }
 
-    pub(super) fn restore(&mut self) -> std::io::Result<()> {
+    pub(crate) fn restore(&mut self) -> std::io::Result<()> {
         match &self.original {
             Some(bytes) => std::fs::write(&self.path, bytes)?,
             None => std::fs::remove_file(&self.path)?,

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::method_executor::{Observed, PromptRig, PromptSuccessSnapshot, RpcId};
 
-mod shared;
+pub(crate) mod shared;
 pub(super) use shared::{
     after_commit, before_insert, busy_v2_fork_and_prompt, overlapping_prompt, rejected_prompt,
     successful_v1_prompt,
