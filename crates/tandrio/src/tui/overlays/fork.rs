@@ -2,6 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::Line;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::config::WorktreePreference;
 use crate::tui::card::plain_selection_row_with_detail;
 use crate::ui::{InputEvent, WorktreeChoiceKind};
@@ -69,7 +70,11 @@ pub(crate) fn move_selection(state: &mut ForkState, delta: i32) {
         .clamp(0, (FORK_CHOICE_COUNT - 1) as i32) as usize;
 }
 
-pub(crate) fn render(state: &ForkState, content_w: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(
+    theme: ThemePreference,
+    state: &ForkState,
+    content_w: usize,
+) -> Vec<Line<'static>> {
     let current_detail = match state.kind {
         WorktreeChoiceKind::Fork => "Fork in the current working directory",
         WorktreeChoiceKind::New => "Start a new session in the current directory",
@@ -85,15 +90,23 @@ pub(crate) fn render(state: &ForkState, content_w: usize) -> Vec<Line<'static>> 
         "remember for /new and /fork (change in /settings)"
     };
     vec![
-        plain_selection_row_with_detail("Use current directory", current_detail, content_w, false),
         plain_selection_row_with_detail(
+            theme,
+            "Use current directory",
+            current_detail,
+            content_w,
+            false,
+        ),
+        plain_selection_row_with_detail(
+            theme,
             "Create new Git worktree",
             worktree_detail,
             content_w,
             true,
         ),
-        plain_selection_row_with_detail("Always worktree", always_detail, content_w, true),
+        plain_selection_row_with_detail(theme, "Always worktree", always_detail, content_w, true),
         plain_selection_row_with_detail(
+            theme,
             "Never worktree",
             "always use current directory for /new and /fork (change in /settings)",
             content_w,

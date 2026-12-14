@@ -9,6 +9,11 @@ use super::wrap::wrap_spans;
 pub enum TerminalColor {
     Indexed(u8),
     Rgb(u8, u8, u8),
+    // Styled spans can outlive a theme switch. Keep syntax and diff colors
+    // distinct from the literal RGB values emitted by terminal programs.
+    Syntax(u8, u8, u8),
+    DiffInsertBg,
+    DiffDeleteBg,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

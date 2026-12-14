@@ -146,7 +146,7 @@ impl TuiView {
                 );
                 if selected && !highlighted {
                     highlighted = true;
-                    highlight_selected_line(rendered, width)
+                    highlight_selected_line(self.theme, rendered, width)
                 } else {
                     rendered
                 }

@@ -122,31 +122,52 @@ fn reset_usage_clears_header_tokens() {
 
 #[test]
 fn token_usage_style_warns_at_threshold() {
-    assert_eq!(token_usage_style(85, 100, 85), Some(WRITING));
-    assert_eq!(token_usage_style(84, 100, 85), None);
+    assert_eq!(
+        token_usage_style(ThemePreference::Oscura, 85, 100, 85),
+        Some(WRITING)
+    );
+    assert_eq!(
+        token_usage_style(ThemePreference::Oscura, 84, 100, 85),
+        None
+    );
 }
 
 #[test]
 fn token_usage_style_errors_at_95_percent() {
-    assert_eq!(token_usage_style(95, 100, 85), Some(ACCENT_ERROR));
+    assert_eq!(
+        token_usage_style(ThemePreference::Oscura, 95, 100, 85),
+        Some(ACCENT_ERROR)
+    );
 }
 
 #[test]
 fn token_usage_style_errors_when_reserve_exhausted_on_large_window() {
     let window = 256_000;
     let used = window - shell::SUMMARY_BUDGET_RESERVE_TOKENS + 1;
-    assert_eq!(token_usage_style(used, window, 85), Some(ACCENT_ERROR));
+    assert_eq!(
+        token_usage_style(ThemePreference::Oscura, used, window, 85),
+        Some(ACCENT_ERROR)
+    );
 }
 
 #[test]
 fn token_usage_style_small_window_does_not_use_reserve() {
-    assert_eq!(token_usage_style(1, 32_768, 85), None);
+    assert_eq!(
+        token_usage_style(ThemePreference::Oscura, 1, 32_768, 85),
+        None
+    );
 }
 
 #[test]
 fn token_usage_style_uses_session_threshold() {
-    assert_eq!(token_usage_style(80, 100, 80), Some(WRITING));
-    assert_eq!(token_usage_style(80, 100, 85), None);
+    assert_eq!(
+        token_usage_style(ThemePreference::Oscura, 80, 100, 80),
+        Some(WRITING)
+    );
+    assert_eq!(
+        token_usage_style(ThemePreference::Oscura, 80, 100, 85),
+        None
+    );
 }
 
 #[test]

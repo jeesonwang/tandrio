@@ -13,7 +13,7 @@ impl Toast {
     pub(crate) fn urgent(&self) -> bool {
         is_error_notice(&self.text, self.kind)
     }
-    pub(super) fn line(&self, width: usize) -> Line<'static> {
+    pub(super) fn line(&self, theme: ThemePreference, width: usize) -> Line<'static> {
         let first = self.text.lines().next().unwrap_or("");
         let hidden_lines = first.len() < self.text.len();
         let summary = if hidden_lines {
@@ -31,13 +31,15 @@ impl Toast {
         } else {
             truncate_ellipsis(&summary, width)
         };
-        paint_toast(&text, self.kind)
+        paint_toast(theme, &text, self.kind)
     }
 }
 
 impl TuiView {
     pub(super) fn prepare_toast_line(&self, width: usize) -> Option<Line<'static>> {
-        self.toast.as_ref().map(|toast| toast.line(width))
+        self.toast
+            .as_ref()
+            .map(|toast| toast.line(self.theme, width))
     }
 
     pub(super) fn show_toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {

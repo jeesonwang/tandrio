@@ -6,8 +6,11 @@ use ratatui::text::{Line, Span};
 use shell::{SessionEvent, SessionOperation};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{fmt_tokens, theme_paint, ACCENT_PRIMARY, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
+use super::{fmt_tokens, theme_paint};
 use crate::config::ThemePreference;
+use crate::tui::{palette, Palette};
+#[cfg(test)]
+use crate::tui::{ACCENT_PRIMARY, DIM, FAILED};
 use crate::ui::UiOperation;
 
 pub(crate) const STATUS_ANIMATION_INTERVAL: Duration = Duration::from_millis(133);
@@ -417,7 +420,8 @@ impl TurnStatus {
         used_tokens: Option<u64>,
         theme: ThemePreference,
     ) -> Option<Line<'static>> {
-        let visible = self.visible_line(now)?;
+        let colors = palette(theme);
+        let visible = self.visible_line(now, &colors)?;
         let elapsed_at = if visible.operation {
             visible.started_at
         } else {
@@ -465,20 +469,20 @@ impl TurnStatus {
         if pad > 0 || !right.is_empty() {
             spans.push(Span::styled(
                 format!("{}{right}", " ".repeat(pad)),
-                Style::default().fg(rgb(DIM)),
+                Style::default().fg(rgb(colors.dim)),
             ));
         }
         Some(Line::from(spans))
     }
 
-    fn visible_line(&self, now: Instant) -> Option<VisibleLine> {
+    fn visible_line(&self, now: Instant, colors: &Palette) -> Option<VisibleLine> {
         let spinner =
             STATUS_SPINNER_FRAMES[self.animation_tick as usize % STATUS_SPINNER_FRAMES.len()];
         if let Some(started_at) = self.permission_started_at {
             return Some(VisibleLine {
                 spinner: "◆",
-                color: pulse_color(self.animation_tick, ACCENT_PRIMARY),
-                accent: ACCENT_PRIMARY,
+                color: pulse_color(self.animation_tick, colors),
+                accent: colors.accent_primary,
                 label: "Waiting for approval…".to_string(),
                 started_at,
                 show_stop: false,
@@ -488,8 +492,8 @@ impl TurnStatus {
         if let Some(started_at) = self.cancelling_started_at {
             return Some(VisibleLine {
                 spinner,
-                color: rgb(FAILED),
-                accent: FAILED,
+                color: rgb(colors.failed),
+                accent: colors.failed,
                 label: "Cancelling…".to_string(),
                 started_at,
                 show_stop: false,
@@ -503,7 +507,7 @@ impl TurnStatus {
                     Some(SessionOperation::Compacting)
                 );
             if !yield_to_compacting {
-                let (color, label, show_stop) = ui_operation_style(&op.kind);
+                let (color, label, show_stop) = ui_operation_style(&op.kind, colors);
                 return Some(VisibleLine {
                     spinner,
                     color: rgb(color),
@@ -516,7 +520,7 @@ impl TurnStatus {
             }
         }
         if let Some(op) = self.shell_operation.as_ref() {
-            let (color, label, show_stop) = shell_operation_style(op.kind);
+            let (color, label, show_stop) = shell_operation_style(op.kind, colors);
             return Some(VisibleLine {
                 spinner,
                 color: rgb(color),
@@ -530,8 +534,8 @@ impl TurnStatus {
         if let Some(tool) = self.running_tools.last() {
             return Some(VisibleLine {
                 spinner,
-                color: rgb(OK),
-                accent: OK,
+                color: rgb(colors.ok),
+                accent: colors.ok,
                 label: running_tool_label(tool),
                 started_at: tool.started_at,
                 show_stop: true,
@@ -539,7 +543,7 @@ impl TurnStatus {
             });
         }
         let activity = self.activity.as_ref()?;
-        let (color, label) = activity_style_and_label(&activity.kind, now);
+        let (color, label) = activity_style_and_label(&activity.kind, now, colors);
         Some(VisibleLine {
             spinner,
             color: rgb(color),
@@ -589,13 +593,17 @@ impl TurnStatus {
     }
 }
 
-fn activity_style_and_label(kind: &ActivityKind, now: Instant) -> ((u8, u8, u8), String) {
+fn activity_style_and_label(
+    kind: &ActivityKind,
+    now: Instant,
+    colors: &Palette,
+) -> ((u8, u8, u8), String) {
     match kind {
-        ActivityKind::WaitingForResponse => (DIM, "Waiting for response…".to_string()),
-        ActivityKind::Thinking => (ACCENT_PRIMARY, "Thinking…".to_string()),
-        ActivityKind::Responding => (RUNNING, "Responding…".to_string()),
+        ActivityKind::WaitingForResponse => (colors.dim, "Waiting for response…".to_string()),
+        ActivityKind::Thinking => (colors.accent_primary, "Thinking…".to_string()),
+        ActivityKind::Responding => (colors.running, "Responding…".to_string()),
         ActivityKind::WritingToolCall { name, .. } => {
-            (WRITING, writing_tool_label(name.as_deref()))
+            (colors.writing, writing_tool_label(name.as_deref()))
         }
         ActivityKind::Retrying {
             attempt,
@@ -607,7 +615,7 @@ fn activity_style_and_label(kind: &ActivityKind, now: Instant) -> ((u8, u8, u8),
         } => {
             let remaining = delay.saturating_sub(now.saturating_duration_since(*wait_started_at));
             (
-                RETRYING,
+                colors.retrying,
                 reason.format_retry_line(*attempt, *max_retries, remaining),
             )
         }
@@ -638,23 +646,23 @@ fn writing_tool_label(name: Option<&str>) -> String {
     }
 }
 
-fn ui_operation_style(kind: &UiOperation) -> ((u8, u8, u8), String, bool) {
+fn ui_operation_style(kind: &UiOperation, colors: &Palette) -> ((u8, u8, u8), String, bool) {
     match kind {
-        UiOperation::Loading => (ACCENT_PRIMARY, "Loading session…".to_string(), false),
-        UiOperation::Clearing => (WRITING, "Clearing session…".to_string(), false),
-        UiOperation::Forking => (ACCENT_PRIMARY, "Forking session…".to_string(), false),
+        UiOperation::Loading => (colors.accent_primary, "Loading session…".to_string(), false),
+        UiOperation::Clearing => (colors.writing, "Clearing session…".to_string(), false),
+        UiOperation::Forking => (colors.accent_primary, "Forking session…".to_string(), false),
         UiOperation::SwitchingModel { target } => (
-            ACCENT_PRIMARY,
+            colors.accent_primary,
             format!("Preparing context for {target}…"),
             true,
         ),
     }
 }
 
-fn shell_operation_style(kind: SessionOperation) -> ((u8, u8, u8), String, bool) {
+fn shell_operation_style(kind: SessionOperation, colors: &Palette) -> ((u8, u8, u8), String, bool) {
     match kind {
-        SessionOperation::Compacting => (ACCENT_PRIMARY, "Compacting…".to_string(), true),
-        SessionOperation::Rewinding => (RETRYING, "Rewinding…".to_string(), false),
+        SessionOperation::Compacting => (colors.accent_primary, "Compacting…".to_string(), true),
+        SessionOperation::Rewinding => (colors.retrying, "Rewinding…".to_string(), false),
     }
 }
 
@@ -684,7 +692,7 @@ fn format_elapsed(duration: Duration) -> String {
     super::transcript::format_worked(duration)
 }
 
-fn pulse_color(animation_tick: u64, accent: (u8, u8, u8)) -> Color {
+fn pulse_color(animation_tick: u64, colors: &Palette) -> Color {
     let phase = animation_tick % PULSE_STEPS;
     let half = PULSE_STEPS / 2;
     let strength = if phase <= half {
@@ -692,10 +700,12 @@ fn pulse_color(animation_tick: u64, accent: (u8, u8, u8)) -> Color {
     } else {
         PULSE_STEPS - phase
     };
+    let dim = colors.dim;
+    let accent = colors.accent_primary;
     Color::Rgb(
-        blend_channel(DIM.0, accent.0, strength, half),
-        blend_channel(DIM.1, accent.1, strength, half),
-        blend_channel(DIM.2, accent.2, strength, half),
+        blend_channel(dim.0, accent.0, strength, half),
+        blend_channel(dim.1, accent.1, strength, half),
+        blend_channel(dim.2, accent.2, strength, half),
     )
 }
 
@@ -1363,7 +1373,7 @@ mod tests {
         assert!(line.spans[0].content.as_ref().contains('◆'));
         assert_eq!(
             line.spans[0].style.fg,
-            Some(pulse_color(0, ACCENT_PRIMARY)),
+            Some(pulse_color(0, &crate::tui::OSCURA)),
             "spinner stays pulse_color at tick 0"
         );
         let labels = label_spans(&line);

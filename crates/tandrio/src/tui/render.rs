@@ -12,7 +12,10 @@ use tools::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
+#[cfg(test)]
+use crate::tui::{ACCENT_ERROR, ACCENT_PRIMARY, DIM, TOOL_PATH, WRITING};
 
 use super::activity::{visible_group_members, InteractionTarget};
 use super::activity_header::ActivityHeader;
@@ -25,8 +28,7 @@ use super::TranscriptModel;
 use super::{
     content_width, format_thought, format_worked, AnchorPoint, BranchSegment, ContentRegion,
     EntryId, MdSpan, SpanRole, SpanStyle, SubagentWaitPhase, SystemKind, ToastKind, ToolStatus,
-    TranscriptEntry, WrappedRow, ACCENT_ERROR, ACCENT_PRIMARY, DIM, TIMESTAMP_COLS, TOOL_PATH,
-    WRITING,
+    TranscriptEntry, WrappedRow, TIMESTAMP_COLS,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -148,7 +150,13 @@ pub fn fmt_tokens(n: u64) -> String {
     }
 }
 
-pub fn token_usage_style(used: u64, window: u64, threshold: u8) -> Option<(u8, u8, u8)> {
+pub fn token_usage_style(
+    theme: ThemePreference,
+    used: u64,
+    window: u64,
+    threshold: u8,
+) -> Option<(u8, u8, u8)> {
+    let colors = theme.colors();
     if window == 0 {
         return None;
     }
@@ -156,10 +164,10 @@ pub fn token_usage_style(used: u64, window: u64, threshold: u8) -> Option<(u8, u
     if used.saturating_mul(100) >= window.saturating_mul(95)
         || (window > reserve && used.saturating_add(reserve) > window)
     {
-        return Some(ACCENT_ERROR);
+        return Some(colors.accent_error);
     }
     if used.saturating_mul(100) >= window.saturating_mul(u64::from(threshold)) {
-        return Some(WRITING);
+        return Some(colors.writing);
     }
     None
 }
@@ -303,7 +311,12 @@ struct StatusPiece {
 
 /// Footer segments that fit in `width`, dropping branch, effort, provider prefix,
 /// cwd, then the bare id down to four columns, then tokens.
-pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> Line<'static> {
+pub(crate) fn compose_status_line(
+    theme: ThemePreference,
+    input: &StatusLineInput<'_>,
+    width: usize,
+) -> Line<'static> {
+    let colors = theme.colors();
     let bare = input.model_id;
     let qualified = footer_model_segment(bare, input.provider, input.provider_count, usize::MAX);
     let effort = input
@@ -314,9 +327,9 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
     let (tokens, token_color) = match input.used {
         Some(used) => (
             format!("{} / {}", fmt_tokens(used), fmt_tokens(input.window)),
-            token_usage_style(used, input.window, input.threshold).unwrap_or(DIM),
+            token_usage_style(theme, used, input.window, input.threshold).unwrap_or(colors.dim),
         ),
-        None => (String::new(), DIM),
+        None => (String::new(), colors.dim),
     };
     let branch = match input.branch {
         Some(segment) => segment.text(),
@@ -325,11 +338,11 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
     let mut pieces = [
         StatusPiece {
             text: qualified,
-            color: ACCENT_PRIMARY,
+            color: colors.accent_primary,
         },
         StatusPiece {
             text: effort,
-            color: DIM,
+            color: colors.dim,
         },
         StatusPiece {
             text: tokens.clone(),
@@ -337,32 +350,32 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
         },
         StatusPiece {
             text: input.cwd.to_string(),
-            color: TOOL_PATH,
+            color: colors.tool_path,
         },
         StatusPiece {
             text: branch,
-            color: ACCENT_PRIMARY,
+            color: colors.accent_primary,
         },
     ];
 
     if status_fits(&pieces, width) {
-        return status_line(&pieces);
+        return status_line(theme, &pieces);
     }
 
     // Whole branch, then whole effort, before any segment is shortened.
     pieces[4].text.clear();
     if status_fits(&pieces, width) {
-        return status_line(&pieces);
+        return status_line(theme, &pieces);
     }
     pieces[1].text.clear();
     if status_fits(&pieces, width) {
-        return status_line(&pieces);
+        return status_line(theme, &pieces);
     }
 
     if pieces[0].text != bare {
         pieces[0].text = bare.to_string();
         if status_fits(&pieces, width) {
-            return status_line(&pieces);
+            return status_line(theme, &pieces);
         }
     }
 
@@ -374,12 +387,12 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
             }
             pieces[3].text = next;
             if status_fits(&pieces, width) {
-                return status_line(&pieces);
+                return status_line(theme, &pieces);
             }
         }
         pieces[3].text.clear();
         if status_fits(&pieces, width) {
-            return status_line(&pieces);
+            return status_line(theme, &pieces);
         }
     }
 
@@ -389,7 +402,7 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
         for budget in (floor..natural).rev() {
             pieces[0].text = truncate_ellipsis(bare, budget);
             if status_fits(&pieces, width) {
-                return status_line(&pieces);
+                return status_line(theme, &pieces);
             }
         }
     }
@@ -402,20 +415,20 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
             }
             pieces[2].text = next;
             if status_fits(&pieces, width) {
-                return status_line(&pieces);
+                return status_line(theme, &pieces);
             }
         }
         pieces[2].text.clear();
         if status_fits(&pieces, width) {
-            return status_line(&pieces);
+            return status_line(theme, &pieces);
         }
     }
 
     // Floor wider than the row: end-ellipsis the bare id and drop every other piece.
     if floor > width || display_cols(&pieces[0].text) > width {
-        return clipped_model(bare, width);
+        return clipped_model(theme, bare, width);
     }
-    status_line(&pieces)
+    status_line(theme, &pieces)
 }
 
 fn status_joined(pieces: &[StatusPiece]) -> String {
@@ -440,23 +453,23 @@ fn status_span(text: impl Into<String>, color: (u8, u8, u8)) -> Span<'static> {
     )
 }
 
-fn status_line(pieces: &[StatusPiece]) -> Line<'static> {
+fn status_line(theme: ThemePreference, pieces: &[StatusPiece]) -> Line<'static> {
     let mut spans = Vec::new();
     for piece in pieces.iter().filter(|piece| !piece.text.is_empty()) {
         if !spans.is_empty() {
-            spans.push(status_span(" · ", DIM));
+            spans.push(status_span(" · ", theme.colors().dim));
         }
         spans.push(status_span(piece.text.clone(), piece.color));
     }
     Line::from(spans)
 }
 
-fn clipped_model(model_id: &str, width: usize) -> Line<'static> {
+fn clipped_model(theme: ThemePreference, model_id: &str, width: usize) -> Line<'static> {
     let text = truncate_ellipsis(model_id, width);
     if text.is_empty() {
         Line::default()
     } else {
-        Line::from(status_span(text, ACCENT_PRIMARY))
+        Line::from(status_span(text, theme.colors().accent_primary))
     }
 }
 
@@ -1757,33 +1770,9 @@ fn painted_edit_header(
     let mut trailing = Vec::new();
     if counts {
         trailing.push(md_plain("  "));
-        trailing.push(MdSpan {
-            text: added,
-            style: SpanStyle {
-                role: SpanRole::ToolDiffInsert,
-                fg: Some(super::TerminalColor::Rgb(
-                    super::DIFF_INSERT.0,
-                    super::DIFF_INSERT.1,
-                    super::DIFF_INSERT.2,
-                )),
-                ..SpanStyle::default()
-            },
-            source_range: None,
-        });
+        trailing.push(md_role(added, SpanRole::ToolDiffInsert));
         trailing.push(md_plain("/"));
-        trailing.push(MdSpan {
-            text: deleted,
-            style: SpanStyle {
-                role: SpanRole::ToolDiffDelete,
-                fg: Some(super::TerminalColor::Rgb(
-                    super::DIFF_DELETE.0,
-                    super::DIFF_DELETE.1,
-                    super::DIFF_DELETE.2,
-                )),
-                ..SpanStyle::default()
-            },
-            source_range: None,
-        });
+        trailing.push(md_role(deleted, SpanRole::ToolDiffDelete));
     }
     if let Some(status_span) = status_suffix_span(status) {
         trailing.push(status_span);
@@ -3211,19 +3200,17 @@ mod tests {
         let lines = render_entry_painted(&entry, 80);
         assert_eq!(lines.len(), 1);
         assert_eq!(painted_text(&lines[0]), "◆ Edit  progress.md  +6/-1");
-        for (text, color) in [
-            ("+6", super::super::DIFF_INSERT),
-            ("-1", super::super::DIFF_DELETE),
+        for (text, role) in [
+            ("+6", SpanRole::ToolDiffInsert),
+            ("-1", SpanRole::ToolDiffDelete),
         ] {
             let span = lines[0]
                 .spans
                 .iter()
                 .find(|span| span.text == text)
                 .unwrap();
-            assert_eq!(
-                span.style.fg,
-                Some(super::super::TerminalColor::Rgb(color.0, color.1, color.2))
-            );
+            assert_eq!(span.style.role, role);
+            assert!(span.style.fg.is_none());
             assert!(span.style.bg.is_none());
         }
     }
@@ -3377,6 +3364,7 @@ mod tests {
             glyphs: String::new(),
         };
         let hidden = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "",
                 provider: "",
@@ -3394,6 +3382,7 @@ mod tests {
         assert!(hidden_text.contains("tandrio-mvp"), "{hidden_text}");
         assert!(!hidden_text.contains("0 /"), "{hidden_text}");
         let shown = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "",
                 provider: "",
@@ -3414,6 +3403,7 @@ mod tests {
     fn header_keeps_context_when_left_side_needs_truncation() {
         let cwd = "~/work/ossp/tandrio/crates/tandrio/src/tui";
         let line = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "",
                 provider: "",
@@ -3508,6 +3498,7 @@ mod tests {
             glyphs: "*".into(),
         };
         let line = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "instruct_model",
                 provider: "xisoft",
@@ -3545,6 +3536,7 @@ mod tests {
             glyphs: "*".into(),
         };
         let line = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "instruct_model",
                 provider: "xisoft",
@@ -3582,6 +3574,7 @@ mod tests {
             glyphs: "*".into(),
         };
         let line = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "instruct_model",
                 provider: "xisoft",
@@ -3609,6 +3602,7 @@ mod tests {
             glyphs: String::new(),
         };
         let line = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "m",
                 provider: "",
@@ -3668,6 +3662,7 @@ mod tests {
             glyphs: "*".into(),
         };
         let cwd_line = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "instruct_model",
                 provider: "xisoft",
@@ -3699,6 +3694,7 @@ mod tests {
         let bare_tokens_cols = display_cols("instruct_model · 12K / 256K");
         let model_width = bare_tokens_cols - 1;
         let model_line = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "instruct_model",
                 provider: "xisoft",
@@ -3729,6 +3725,7 @@ mod tests {
 
         let token_width = 4 + display_cols(" · ") + display_cols("12K / 256K") - 1;
         let token_line = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "instruct_model",
                 provider: "xisoft",
@@ -3757,6 +3754,7 @@ mod tests {
         assert_eq!(token_line.spans[2].style.fg, Some(rgb(DIM)));
 
         let clipped = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "instruct_model",
                 provider: "xisoft",
@@ -3787,6 +3785,7 @@ mod tests {
             glyphs: "*".into(),
         };
         let no_tokens = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "instruct_model",
                 provider: "xisoft",
@@ -3808,6 +3807,7 @@ mod tests {
         assert!(no_tokens.width() <= 120);
 
         let zero_window = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "m",
                 provider: "",
@@ -3827,6 +3827,7 @@ mod tests {
 
         // 95% exactly, and the window stays under the summary reserve.
         let hot = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "m",
                 provider: "",
@@ -3845,6 +3846,7 @@ mod tests {
 
         // At the threshold and below 95%, still under the summary reserve.
         let warm = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "m",
                 provider: "",
@@ -3862,6 +3864,7 @@ mod tests {
         assert_eq!(span_fg(&warm, "85 / 100"), rgb(WRITING));
 
         let empty = compose_status_line(
+            ThemePreference::Oscura,
             &StatusLineInput {
                 model_id: "",
                 provider: "xisoft",

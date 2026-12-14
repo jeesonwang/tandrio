@@ -4,6 +4,12 @@ General configuration priority is **CLI flags > `TANDRIO_*` env > `~/.tandrio/co
 
 `/settings` writes `follow_up_behavior`, `model`, `auto_compact_threshold_percent`, `theme`, `run_edit_cards`, and `show_timestamps`. CLI flags and `TANDRIO_*` still win on the next launch.
 
+In `/settings`, select **Appearance → Theme** and press Enter to cycle through
+`oscura` (default dark), `terminal` (terminal background and body text),
+`paper` (warm light), `neon-pink` (dark plum with pink accents),
+and `kitty-pink` (light pink with cocoa text and coral accents).
+Changes take effect immediately and persist in `config.toml`.
+
 The API key is never a CLI flag. It comes from `TANDRIO_API_KEY` or `api_key` in the toml. With `auth_scheme = "none"` no key is required and no credential header is sent.
 
 ```toml
@@ -16,7 +22,7 @@ context_window = 256000
 max_completion_tokens = 8192
 auto_compact_threshold_percent = 85
 
-# theme = "oscura"                 # or "terminal"
+# theme = "oscura"                 # oscura | terminal | paper | neon-pink | kitty-pink
 # run_edit_cards = "expanded"      # or "collapsed"; bash and edit_file only
 # show_timestamps = "on"           # or "off"; one clock on each user message
 

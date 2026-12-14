@@ -1404,7 +1404,7 @@ fn agent_permission_card_expands_to_show_the_message_tail() {
     view.set_permission_preview("send_agent_message", &preview);
     let state = view.permission.as_mut().unwrap();
     let body = |state: &crate::tui::card::PermissionCardState| {
-        crate::tui::overlays::permission::body_rows(state, 60)
+        crate::tui::overlays::permission::body_rows(ThemePreference::Oscura, state, 60)
             .into_iter()
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
@@ -1845,7 +1845,11 @@ fn ux_fix_permission_requires_visible_context() {
 }
 #[test]
 fn paint_toast_permission_off_uses_primary_accent() {
-    let line = paint_toast("\u{2713} Always-approve: off", ToastKind::Info);
+    let line = paint_toast(
+        ThemePreference::Oscura,
+        "\u{2713} Always-approve: off",
+        ToastKind::Info,
+    );
     assert_eq!(line.spans.len(), 1);
     assert_fg_only(&line.spans[0], ACCENT_PRIMARY);
 }

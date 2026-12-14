@@ -5,7 +5,6 @@ use tools::{DiffHunk, DiffLine, DiffLineKind, EditDisplay, ToolDisplayData};
 use super::render_generic;
 use crate::tui::syntax_highlight::highlight_file_lines;
 use crate::tui::text_selection::SelectionJoiner;
-use crate::tui::theme::{DIFF_DELETE_BG, DIFF_INSERT_BG};
 
 const CONTENT_GAP: &str = "  ";
 use crate::tui::tool_display::{RenderToolContext, ToolLogicalLine};
@@ -237,8 +236,8 @@ fn overlay_diff(spans: &mut [MdSpan], kind: DiffLineKind) {
 
 fn diff_style(kind: DiffLineKind) -> Option<(SpanRole, TerminalColor)> {
     match kind {
-        DiffLineKind::Insert => Some((SpanRole::ToolDiffInsert, rgb(DIFF_INSERT_BG))),
-        DiffLineKind::Delete => Some((SpanRole::ToolDiffDelete, rgb(DIFF_DELETE_BG))),
+        DiffLineKind::Insert => Some((SpanRole::ToolDiffInsert, TerminalColor::DiffInsertBg)),
+        DiffLineKind::Delete => Some((SpanRole::ToolDiffDelete, TerminalColor::DiffDeleteBg)),
         DiffLineKind::Context | DiffLineKind::Hunk => None,
     }
 }
@@ -260,10 +259,6 @@ fn plain(text: &str) -> MdSpan {
         style: SpanStyle::default(),
         source_range: None,
     }
-}
-
-fn rgb(color: (u8, u8, u8)) -> TerminalColor {
-    TerminalColor::Rgb(color.0, color.1, color.2)
 }
 
 #[cfg(test)]
@@ -394,7 +389,7 @@ mod tests {
         assert!(insert.spans.iter().any(|span| {
             span.text == "new"
                 && span.style.role == SpanRole::ToolDiffInsert
-                && span.style.bg == Some(super::rgb(super::DIFF_INSERT_BG))
+                && span.style.bg == Some(super::TerminalColor::DiffInsertBg)
         }));
     }
 

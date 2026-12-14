@@ -5,7 +5,6 @@ use super::super::rail::{
 };
 use super::super::TodoPalette;
 use super::activity_rail::{paint_activity_group, placed, RailActivityPaint};
-use super::cards::CardPresentation;
 use super::frame_commit::FrameCommit;
 use super::queue::QueuePresentation;
 use super::*;
@@ -33,6 +32,7 @@ impl TuiView {
     }
 
     pub(super) fn draw_frame(&mut self, now: Instant) -> io::Result<()> {
+        let theme = self.theme;
         if let Ok(size) = self.terminal.size() {
             self.width = size.width;
             self.height = size.height;
@@ -226,7 +226,8 @@ impl TuiView {
         };
         let permission_text =
             super::super::permission_label(self.bypass, self.accept_edits, self.auto_approve);
-        let mode_style = permission_mode_style(self.bypass, self.accept_edits, self.auto_approve);
+        let mode_style =
+            permission_mode_style(theme, self.bypass, self.accept_edits, self.auto_approve);
         let toast_line = self.prepare_toast_line(stack_width);
         let (cue_line, cue_button) = if cue_visible {
             self.prepare_follow_cue(screen.cue)
@@ -240,6 +241,7 @@ impl TuiView {
             screen.input.width.max(1) as usize
         };
         let input_layout = layout_input(
+            theme,
             &buffer,
             cursor,
             input_inner,
@@ -313,19 +315,7 @@ impl TuiView {
         };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
-        let CardPresentation {
-            layout: card_layout,
-            title: card_title,
-            header_lines: card_header_lines,
-            body_lines: card_body_lines,
-            footer_lines: card_footer_lines,
-            permission_footer_rows: card_permission_footer_rows,
-            selected: card_selected,
-            is_permission: card_is_permission,
-            rename_cursor_col,
-            search_query: card_search_query,
-            scrollbar: card_scrollbar,
-        } = self.prepare_card(
+        let card = self.prepare_card(
             &screen,
             screen.card.width.saturating_sub(2) as usize,
             slash_open,
@@ -361,15 +351,15 @@ impl TuiView {
             .is_some_and(|state| state.guidance_active);
         let permission_resize_needed =
             self.permission.is_some() && !permission_overlay::context_visible(self);
-        let draw_card = card_layout.clone();
+        let card_layout = card.layout.clone();
         let guidance_cursor_col = self.permission.as_ref().and_then(|state| {
-            let width = draw_card
+            let width = card
+                .layout
                 .as_ref()
                 .map(|c| c.footer.width as usize)
                 .unwrap_or(0);
             permission_overlay::guidance_cursor_col(state, width)
         });
-        let draw_scrollbar = card_scrollbar;
         let draw_status = if screen.status.height > 0 {
             status_line
         } else {
@@ -416,7 +406,6 @@ impl TuiView {
         let resume_cwd = self.cwd.clone();
         let resume_home = dirs::home_dir();
         let resume_now = SystemTime::now();
-        let theme = self.theme;
         let todo_hit = match rail_frame.as_ref() {
             Some(frame) if frame.todo_rows > 0 => {
                 placed(frame.todo_area, rail_content_rect(screen.rail))
@@ -528,7 +517,7 @@ impl TuiView {
                         if buf.area().contains(Position::new(*x, *y)) {
                             let cell = &mut buf[(*x, *y)];
                             cell.set_symbol(ch);
-                            cell.set_fg(rgb(BORDER_FOCUS));
+                            cell.set_fg(rgb(paint.palette.border_focus));
                             cell.modifier = Modifier::empty();
                         }
                     }
@@ -558,11 +547,19 @@ impl TuiView {
                 }
                 if input_a.height > 0 {
                     let border_style = if subagent_target_path.is_some() {
-                        let color = if input_focused { BORDER_FOCUS } else { BORDER };
+                        let color = if input_focused {
+                            paint.palette.border_focus
+                        } else {
+                            paint.palette.border
+                        };
                         Style::default().fg(rgb(color))
                     } else {
                         mode_style.unwrap_or_else(|| {
-                            let color = if input_focused { BORDER_FOCUS } else { BORDER };
+                            let color = if input_focused {
+                                paint.palette.border_focus
+                            } else {
+                                paint.palette.border
+                            };
                             Style::default().fg(rgb(color))
                         })
                     };
@@ -582,7 +579,7 @@ impl TuiView {
                                             Span::styled("─ ", border_style),
                                             Span::styled(
                                                 target_label,
-                                                Style::default().fg(rgb(DIM)),
+                                                Style::default().fg(rgb(paint.palette.dim)),
                                             ),
                                             Span::styled(" ", border_style),
                                         ])
@@ -594,7 +591,10 @@ impl TuiView {
                                     block = block.title_bottom(
                                         Line::from(vec![
                                             Span::styled(" ", border_style),
-                                            Span::styled(label, Style::default().fg(rgb(DIM))),
+                                            Span::styled(
+                                                label,
+                                                Style::default().fg(rgb(paint.palette.dim)),
+                                            ),
                                             Span::styled(" ─", border_style),
                                         ])
                                         .right_aligned(),
@@ -602,9 +602,15 @@ impl TuiView {
                                 }
                             }
                         } else if label_budget > 0 {
+                            if theme == ThemePreference::KittyPink
+                                && label_budget >= UnicodeWidthStr::width("🎀")
+                            {
+                                block = block
+                                    .title_top(Line::styled(" 🎀 ─", border_style).right_aligned());
+                            }
                             let label = truncate_ellipsis(permission_text, label_budget);
-                            let label_style =
-                                mode_style.unwrap_or_else(|| Style::default().fg(rgb(DIM)));
+                            let label_style = mode_style
+                                .unwrap_or_else(|| Style::default().fg(rgb(paint.palette.dim)));
                             block = block.title_bottom(
                                 Line::from(vec![
                                     Span::styled(" ", border_style),
@@ -617,7 +623,7 @@ impl TuiView {
                     }
                     f.render_widget(
                         Paragraph::new(input_lines)
-                            .style(Style::default().fg(rgb(FG)))
+                            .style(Style::default().fg(rgb(paint.palette.fg)))
                             .block(block),
                         input_a,
                     );
@@ -649,11 +655,13 @@ impl TuiView {
                     );
                 }
                 if paint_rail {
-                    let separator =
-                        vec![
-                            Line::from(Span::styled("│", Style::default().fg(rgb(DIM))));
-                            rail_area.height as usize
-                        ];
+                    let separator = vec![
+                        Line::from(Span::styled(
+                            "│",
+                            Style::default().fg(rgb(paint.palette.dim))
+                        ));
+                        rail_area.height as usize
+                    ];
                     f.render_widget(
                         Paragraph::new(separator),
                         Rect::new(rail_area.x, rail_area.y, 1, rail_area.height),
@@ -679,14 +687,15 @@ impl TuiView {
                         },
                     );
                 }
-                if let Some(layout) = draw_card.as_ref() {
-                    if card_is_permission {
+                if let Some(layout) = card.layout.as_ref() {
+                    if card.is_permission {
                         render_permission_card(
+                            theme,
                             f,
                             layout,
-                            &card_header_lines,
-                            &card_body_lines,
-                            &card_permission_footer_rows,
+                            &card.header_lines,
+                            &card.body_lines,
+                            &card.permission_footer_rows,
                         );
                         if let Some(col) = guidance_cursor_col {
                             if layout.footer.height > 0 && layout.footer.width > 0 {
@@ -717,23 +726,15 @@ impl TuiView {
                             f.render_widget(
                                 Paragraph::new(format!("{hint}{pad}")).style(
                                     Style::default()
-                                        .fg(rgb(FG))
-                                        .bg(rgb(super::super::PERMISSION_BG)),
+                                        .fg(rgb(paint.palette.fg))
+                                        .bg(rgb(paint.palette.permission_bg)),
                                 ),
                                 Rect::new(hint_area.x, hint_area.y, hint_area.width, 1),
                             );
                         }
                     } else {
-                        render_card(
-                            f,
-                            layout,
-                            &card_title,
-                            &card_header_lines,
-                            &card_body_lines,
-                            &card_footer_lines,
-                            card_selected,
-                        );
-                        if let Some(query) = card_search_query.as_deref() {
+                        render_card(theme, f, layout, &card);
+                        if let Some(query) = card.search_query.as_deref() {
                             if layout.header.height > 0 && layout.header.width > 0 {
                                 let search_rect = Rect::new(
                                     layout.header.x,
@@ -742,6 +743,7 @@ impl TuiView {
                                     1,
                                 );
                                 crate::tui::modal_window::paint_search_bar(
+                                    theme,
                                     f,
                                     search_rect,
                                     query,
@@ -755,16 +757,17 @@ impl TuiView {
                                         1,
                                     );
                                     crate::tui::modal_window::paint_search_divider(
+                                        theme,
                                         f.buffer_mut(),
                                         divider_rect,
                                     );
                                 }
                             }
                         }
-                        if let Some(thumb) = draw_scrollbar {
-                            paint_overlay_scrollbar(f, layout.body, thumb);
+                        if let Some(thumb) = card.scrollbar {
+                            paint_overlay_scrollbar(theme, f, layout.body, thumb);
                         }
-                        if let Some(col) = rename_cursor_col {
+                        if let Some(col) = card.rename_cursor_col {
                             if layout.body.height > 0 && layout.body.width > 0 {
                                 let x = layout
                                     .body
@@ -780,39 +783,57 @@ impl TuiView {
                     render_text_selection(f, *area, highlights);
                 }
                 if let Some(agents) = agents_state {
-                    agents.draw(f, chrome);
+                    agents.draw(theme, f, chrome);
                 }
                 if draw_help {
                     if let Some(session_id) = help_session.as_deref() {
-                        help_overlay::render(f, chrome, modal_list, modal_row_hits, session_id);
+                        help_overlay::render(
+                            theme,
+                            f,
+                            chrome,
+                            modal_list,
+                            modal_row_hits,
+                            session_id,
+                        );
                     }
                 }
                 if draw_settings {
                     if let Some(snapshot) = settings_snapshot.as_ref() {
-                        settings_overlay::render(f, chrome, modal_list, modal_row_hits, snapshot);
+                        settings_overlay::render(
+                            theme,
+                            f,
+                            chrome,
+                            modal_list,
+                            modal_row_hits,
+                            snapshot,
+                        );
                     }
                 }
                 if draw_skills {
                     if let Some(overlay) = skills_state.as_ref() {
                         skills_overlay::render(
+                            theme,
                             f,
                             chrome,
                             modal_list,
                             modal_row_hits,
                             overlay,
-                            &skills_cwd,
-                            skills_home.as_deref(),
+                            &skills_overlay::SkillPaths {
+                                cwd: &skills_cwd,
+                                home: skills_home.as_deref(),
+                            },
                         );
                     }
                 }
                 if draw_mcps {
                     if let Some(overlay) = mcps_state.as_ref() {
-                        mcps_overlay::render(f, chrome, modal_list, modal_row_hits, overlay);
+                        mcps_overlay::render(theme, f, chrome, modal_list, modal_row_hits, overlay);
                     }
                 }
                 if draw_resume {
                     if let Some(state) = resume_state.as_ref() {
                         resume_overlay::render(
+                            theme,
                             f,
                             chrome,
                             modal_list,
@@ -828,7 +849,7 @@ impl TuiView {
                 }
                 if draw_tasks {
                     if let Some(state) = tasks_state.as_ref() {
-                        tasks_overlay::render(f, chrome, modal_row_hits, state);
+                        tasks_overlay::render(theme, f, chrome, modal_row_hits, state);
                         if let Some(slot) = tasks_sync_in.as_ref() {
                             if let Ok(mut guard) = slot.lock() {
                                 *guard = Some(state.render_scroll_state());
@@ -838,6 +859,7 @@ impl TuiView {
                 }
                 if let Some(state) = changes_state {
                     changes_overlay::render(
+                        theme,
                         f,
                         chrome,
                         state,
@@ -861,7 +883,7 @@ impl TuiView {
                         // and shortcut hit areas. Refit the detail hint to the
                         // actual popup width, including compact empty states.
                         area = Rect::new(popup.x + 1, popup.bottom() - 1, popup.width - 2, 1);
-                        toast_line = toast.line(area.width.saturating_sub(2) as usize);
+                        toast_line = toast.line(theme, area.width.saturating_sub(2) as usize);
                         toast_line.spans.insert(0, Span::raw(" "));
                         toast_line.spans.push(Span::raw(" "));
                     }
@@ -989,7 +1011,7 @@ impl TuiView {
             overlay_height: self.overlay_view_height(),
         });
         let perm_inner = permission_content_width(pass.screen.card.width as usize);
-        let footer_owners = state.footer_row_owners(perm_inner);
+        let footer_owners = state.footer_row_owners(self.theme, perm_inner);
         let layout_selected = if state.guidance_active {
             1
         } else {
@@ -1036,14 +1058,18 @@ impl TuiView {
         todo_rows: u16,
     ) -> FramePass {
         let agents_rows = if self.overlays.subagents.is_some() {
-            subagents_overlay::render_lines(&self.subagents, column_width.saturating_sub(2).max(1))
-                .len()
+            subagents_overlay::render_lines(
+                self.theme,
+                &self.subagents,
+                column_width.saturating_sub(2).max(1),
+            )
+            .len()
         } else {
             0
         };
         let permission_footer_lines = if let Some(state) = &self.permission {
             state
-                .footer_row_owners(permission_content_width(column_width))
+                .footer_row_owners(self.theme, permission_content_width(column_width))
                 .len() as u16
         } else {
             1
@@ -1052,10 +1078,16 @@ impl TuiView {
             .permission
             .as_ref()
             .map(|state| {
-                permission_overlay::body_rows(state, permission_content_width(column_width)).len()
+                permission_overlay::body_rows(
+                    self.theme,
+                    state,
+                    permission_content_width(column_width),
+                )
+                .len()
             })
             .unwrap_or(0);
         let estimated = layout_input(
+            self.theme,
             measure.buffer,
             measure.cursor,
             column_width.saturating_sub(2),
@@ -1077,7 +1109,7 @@ impl TuiView {
             .as_ref()
             .filter(|state| state.expanded)
             .map(|state| {
-                status_overlay::detail_lines(state, column_width.saturating_sub(3))
+                status_overlay::detail_lines(self.theme, state, column_width.saturating_sub(3))
                     .len()
                     .clamp(1, MAX_BODY_ROWS)
             })
@@ -1242,7 +1274,7 @@ fn rail_content_lines(frame: &RailFrame, rail: Rect, ctx: &RailPaintCtx<'_>) -> 
                 paint.has_elapsed_rows |= group.has_elapsed_rows;
             }
             RailPiece::Changes(changes) => {
-                paint_changes(&mut rows, *changes, width);
+                paint_changes(ctx.theme, &mut rows, *changes, width);
                 let rect = placed(frame.changes_area, rail_content_rect(rail));
                 if rect.width > 0 && rect.height > 0 {
                     paint.controls.push((RailControl::OpenChanges, rect));
@@ -1274,7 +1306,13 @@ fn rail_content_lines(frame: &RailFrame, rail: Rect, ctx: &RailPaintCtx<'_>) -> 
     paint
 }
 
-fn paint_changes(rows: &mut Vec<Line<'static>>, changes: RailChanges, width: usize) {
+fn paint_changes(
+    theme: ThemePreference,
+    rows: &mut Vec<Line<'static>>,
+    changes: RailChanges,
+    width: usize,
+) {
+    let colors = theme.colors();
     let (files, totals, bordered) = match changes {
         RailChanges::Badge {
             files,
@@ -1282,7 +1320,10 @@ fn paint_changes(rows: &mut Vec<Line<'static>>, changes: RailChanges, width: usi
             bordered,
         } => (files, totals, bordered),
         RailChanges::Status(text) => {
-            rows.push(Line::from(Span::styled(text, Style::default().fg(rgb(FG)))));
+            rows.push(Line::from(Span::styled(
+                text,
+                Style::default().fg(rgb(colors.fg)),
+            )));
             return;
         }
     };
@@ -1292,10 +1333,10 @@ fn paint_changes(rows: &mut Vec<Line<'static>>, changes: RailChanges, width: usi
         Some((added, removed)) => (
             format!("+{added}"),
             format!("-{removed}"),
-            DIFF_INSERT,
-            DIFF_DELETE,
+            colors.diff_insert,
+            colors.diff_delete,
         ),
-        None => ("+?".into(), "-?".into(), MUTED, MUTED),
+        None => ("+?".into(), "-?".into(), colors.muted, colors.muted),
     };
     let border_width = if bordered { 4 } else { 0 };
     let count_width = width.saturating_sub(border_width + label.width() + 1);
@@ -1304,7 +1345,7 @@ fn paint_changes(rows: &mut Vec<Line<'static>>, changes: RailChanges, width: usi
         .min(count_width - removed.len().min(count_width / 2));
     let removed_width = count_width - added_width;
     let mut line = Line::from(vec![
-        Span::styled(label, Style::default().fg(rgb(FG))),
+        Span::styled(label, Style::default().fg(rgb(colors.fg))),
         Span::styled(
             truncate_ellipsis(&added, added_width),
             Style::default().fg(rgb(insert_color)),
@@ -1316,7 +1357,7 @@ fn paint_changes(rows: &mut Vec<Line<'static>>, changes: RailChanges, width: usi
         ),
     ]);
     if bordered {
-        let border_style = Style::default().fg(rgb(BORDER_MUTED));
+        let border_style = Style::default().fg(rgb(colors.border_muted));
         let edge = "─".repeat(line.width() + 2);
         rows.push(Line::from(Span::styled(format!("╭{edge}╮"), border_style)));
         line.spans.insert(0, Span::styled("│ ", border_style));

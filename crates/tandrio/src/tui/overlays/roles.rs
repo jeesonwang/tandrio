@@ -10,13 +10,16 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::overlay_blocks_modified_char;
+use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::input_box::edit_window;
 use crate::tui::modal_window::{
     render_modal_window, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
-use crate::tui::{ACCENT_PRIMARY, DIM, SELECT_BG};
+#[cfg(test)]
+use crate::tui::{ACCENT_PRIMARY, SELECT_BG};
+
 use crate::ui::RoleCatalogItem;
 
 const CATEGORIES: [Option<RoleSourceKind>; 5] = [
@@ -342,7 +345,12 @@ impl RolesOverlayState {
         false
     }
 
-    pub(crate) fn draw(&mut self, frame: &mut Frame<'_>, chrome: &mut ModalWindowState) {
+    pub(crate) fn draw(
+        &mut self,
+        theme: ThemePreference,
+        frame: &mut Frame<'_>,
+        chrome: &mut ModalWindowState,
+    ) {
         self.hits = RolesLayoutHits::default();
         let shortcuts: &[&str] = if self.detail_scroll.is_some() {
             &["↑/↓ scroll", "PgUp/PgDn page", "←/Esc back"]
@@ -369,19 +377,22 @@ impl RolesOverlayState {
                 ..ModalSizing::full()
             },
         };
-        if let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &config) {
+        if let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &config) {
             let content = areas.content;
-            let lines = self.render_at(content);
+            let lines = self.render_at(theme, content);
             frame.render_widget(Paragraph::new(lines), content);
         }
     }
 
     #[cfg(test)]
     fn render(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
-        self.render_at(Rect::new(0, 0, width as u16, height as u16))
+        self.render_at(
+            crate::ThemePreference::Oscura,
+            Rect::new(0, 0, width as u16, height as u16),
+        )
     }
 
-    fn render_at(&mut self, area: Rect) -> Vec<Line<'static>> {
+    fn render_at(&mut self, theme: ThemePreference, area: Rect) -> Vec<Line<'static>> {
         self.hits = RolesLayoutHits::default();
         let width = area.width as usize;
         let height = area.height as usize;
@@ -411,9 +422,9 @@ impl RolesOverlayState {
         if !wide && height >= 3 {
             self.hits.sidebar_area = Some(Rect::new(area.x, area.y, area.width, 1));
             let (prefix, style) = if self.focus == RolesFocus::Sidebar {
-                ("› ", active_select_style())
+                ("› ", active_select_style(theme))
             } else {
-                ("", accent_style())
+                ("", accent_style(theme))
             };
             lines.push(Line::styled(
                 truncate_ellipsis(
@@ -450,7 +461,7 @@ impl RolesOverlayState {
                     .category_hits
                     .push((0, Rect::new(area.x, y, cat_w, 1)));
             }
-            lines.push(with_category(search, wide.then_some(0), self));
+            lines.push(with_category(theme, search, wide.then_some(0), self));
         }
         let summary = self.selected_role().map_or_else(Vec::new, summary_fields);
         let remaining = height.saturating_sub(lines.len());
@@ -497,6 +508,7 @@ impl RolesOverlayState {
             }
             let mut entry = self.matches.get(index).map_or_else(Line::default, |&role| {
                 role_row(
+                    theme,
                     &self.roles[role],
                     list_width,
                     index == self.selected,
@@ -506,10 +518,10 @@ impl RolesOverlayState {
             if self.matches.is_empty() && row == 0 {
                 entry = styled_row(empty_message, list_width);
             }
-            lines.push(with_category(entry, wide.then_some(row + 1), self));
+            lines.push(with_category(theme, entry, wide.then_some(row + 1), self));
         }
         if summary_rows > 0 {
-            lines.push(Line::styled("─".repeat(width), dim_style()));
+            lines.push(Line::styled("─".repeat(width), dim_style(theme)));
             lines.extend(
                 summary
                     .into_iter()
@@ -521,20 +533,19 @@ impl RolesOverlayState {
     }
 }
 
-fn dim_style() -> Style {
-    Style::default().fg(Color::Rgb(DIM.0, DIM.1, DIM.2))
+fn dim_style(theme: ThemePreference) -> Style {
+    let (r, g, b) = theme.colors().dim;
+    Style::default().fg(Color::Rgb(r, g, b))
 }
 
-fn accent_style() -> Style {
-    Style::default().fg(Color::Rgb(
-        ACCENT_PRIMARY.0,
-        ACCENT_PRIMARY.1,
-        ACCENT_PRIMARY.2,
-    ))
+fn accent_style(theme: ThemePreference) -> Style {
+    let (r, g, b) = theme.colors().accent_primary;
+    Style::default().fg(Color::Rgb(r, g, b))
 }
 
-fn active_select_style() -> Style {
-    accent_style().bg(Color::Rgb(SELECT_BG.0, SELECT_BG.1, SELECT_BG.2))
+fn active_select_style(theme: ThemePreference) -> Style {
+    let (r, g, b) = theme.colors().select_bg;
+    accent_style(theme).bg(Color::Rgb(r, g, b))
 }
 
 fn styled_row(text: &str, width: usize) -> Line<'static> {
@@ -558,6 +569,7 @@ fn format_search_row(query: &str, width: usize) -> Line<'static> {
 }
 
 fn with_category(
+    theme: ThemePreference,
     mut line: Line<'static>,
     category: Option<usize>,
     state: &RolesOverlayState,
@@ -568,7 +580,7 @@ fn with_category(
         let mut style = if sidebar_focused {
             Style::default()
         } else {
-            dim_style()
+            dim_style(theme)
         };
         if let Some(count) = state.counts.get(index) {
             let selected = index == state.category;
@@ -579,32 +591,38 @@ fn with_category(
             };
             sidebar = format!("{prefix}{:<8} {:>4}", category_label(index), count);
             style = match (selected, sidebar_focused) {
-                (true, true) => active_select_style(),
-                (true, false) => accent_style(),
+                (true, true) => active_select_style(theme),
+                (true, false) => accent_style(theme),
                 (false, true) => Style::default(),
-                (false, false) => dim_style(),
+                (false, false) => dim_style(theme),
             };
         }
         line.spans.splice(
             0..0,
             [
                 Span::styled(sidebar, style),
-                Span::styled(" │", dim_style()),
+                Span::styled(" │", dim_style(theme)),
             ],
         );
     }
     line
 }
 
-fn role_row(role: &RoleCatalogItem, width: usize, selected: bool, focused: bool) -> Line<'static> {
+fn role_row(
+    theme: ThemePreference,
+    role: &RoleCatalogItem,
+    width: usize,
+    selected: bool,
+    focused: bool,
+) -> Line<'static> {
     let source = RoleCatalogItem::source_label(role.source_kind);
     let name = sanitize_display_text(&role.name);
     let prefix = if selected && focused { "› " } else { "  " };
     let style = match (selected, focused) {
-        (true, true) => active_select_style(),
-        (true, false) => accent_style(),
+        (true, true) => active_select_style(theme),
+        (true, false) => accent_style(theme),
         (false, true) => Style::default(),
-        (false, false) => dim_style(),
+        (false, false) => dim_style(theme),
     };
     let budget = width.saturating_sub(source.len() + 4);
     if budget == 0 {
@@ -615,7 +633,7 @@ fn role_row(role: &RoleCatalogItem, width: usize, selected: bool, focused: bool)
             format!("{prefix}{}  ", truncate_ellipsis(&name, budget)),
             style,
         ),
-        Span::styled(source, dim_style()),
+        Span::styled(source, dim_style(theme)),
     ])
 }
 
@@ -1062,7 +1080,7 @@ mod tests {
             role("beta", RoleSourceKind::BuiltIn),
             role("gamma", RoleSourceKind::BuiltIn),
         ]);
-        let _ = state.render_at(Rect::new(2, 3, 76, 16));
+        let _ = state.render_at(ThemePreference::Oscura, Rect::new(2, 3, 76, 16));
 
         // Click "Project" (row index 1 -> category 1) in wide sidebar.
         let project_rect = state
@@ -1085,7 +1103,7 @@ mod tests {
             .expect("All hit")
             .1;
         assert!(state.handle_click(Position::new(all_rect.x + 1, all_rect.y)));
-        let _ = state.render_at(Rect::new(2, 3, 76, 16));
+        let _ = state.render_at(ThemePreference::Oscura, Rect::new(2, 3, 76, 16));
         let beta_rect = state
             .hits
             .role_hits
@@ -1112,7 +1130,7 @@ mod tests {
         assert_eq!(state.selected_role().unwrap().name, "beta");
 
         // Narrow layout Source header click cycles category.
-        let _ = state.render_at(Rect::new(0, 0, 40, 12));
+        let _ = state.render_at(ThemePreference::Oscura, Rect::new(0, 0, 40, 12));
         let narrow_header = state.hits.sidebar_area.expect("narrow source header");
         assert!(state.handle_click(Position::new(narrow_header.x + 1, narrow_header.y)));
         assert_eq!(category_label(state.category), "Project");

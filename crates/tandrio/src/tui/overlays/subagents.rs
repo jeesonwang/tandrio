@@ -7,8 +7,9 @@ use tools::{sanitize_display_text, AgentPath, AgentSnapshot, AgentStatus};
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
-use crate::tui::{tool_label, ACCENT_SUCCESS, DIM, FAILED, FG, RUNNING};
+use crate::tui::tool_label;
 use crate::ui::InputEvent;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -224,8 +225,12 @@ pub(crate) fn reload_reason_label(code: &str) -> String {
     }
 }
 
-pub(crate) fn render_lines(snaps: &[AgentSnapshot], width: usize) -> Vec<String> {
-    render_rows(snaps, width)
+pub(crate) fn render_lines(
+    theme: ThemePreference,
+    snaps: &[AgentSnapshot],
+    width: usize,
+) -> Vec<String> {
+    render_rows(theme, snaps, width)
         .into_iter()
         .map(|line| {
             line.spans
@@ -236,12 +241,16 @@ pub(crate) fn render_lines(snaps: &[AgentSnapshot], width: usize) -> Vec<String>
         .collect()
 }
 
-pub(crate) fn render_rows(snaps: &[AgentSnapshot], width: usize) -> Vec<Line<'static>> {
+pub(crate) fn render_rows(
+    theme: ThemePreference,
+    snaps: &[AgentSnapshot],
+    width: usize,
+) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
     if snaps.is_empty() {
-        return vec![plain_line(&truncate_ellipsis("No subagents", width))];
+        return vec![plain_line(theme, &truncate_ellipsis("No subagents", width))];
     }
     let sorted = sort_snapshots(snaps);
     let base_depth = if sorted
@@ -254,13 +263,19 @@ pub(crate) fn render_rows(snaps: &[AgentSnapshot], width: usize) -> Vec<Line<'st
     };
     sorted
         .into_iter()
-        .map(|snap| paint_row(snap, width, base_depth))
+        .map(|snap| paint_row(theme, snap, width, base_depth))
         .collect()
 }
 
 const MIN_TASK_TAIL_WITH_ROLE_COLS: usize = 16;
 
-fn paint_row(snap: &AgentSnapshot, width: usize, base_depth: usize) -> Line<'static> {
+fn paint_row(
+    theme: ThemePreference,
+    snap: &AgentSnapshot,
+    width: usize,
+    base_depth: usize,
+) -> Line<'static> {
+    let colors = theme.colors();
     let indent = "  ".repeat(path_depth(&snap.canonical_path).saturating_sub(base_depth));
     let path = sanitize_display_text(&snap.canonical_path);
     let prefix = format!("{indent}{path}");
@@ -272,9 +287,9 @@ fn paint_row(snap: &AgentSnapshot, width: usize, base_depth: usize) -> Line<'sta
     };
     let status = status_word(snap.status);
     let status_cols = UnicodeWidthStr::width(status);
-    let status_style = Style::default().fg(rgb(status_color(snap.status)));
-    let fg_style = Style::default().fg(rgb(FG));
-    let dim_style = Style::default().fg(rgb(DIM));
+    let status_style = Style::default().fg(rgb(status_color(theme, snap.status)));
+    let fg_style = Style::default().fg(rgb(colors.fg));
+    let dim_style = Style::default().fg(rgb(colors.dim));
 
     let rest = row_rest(snap);
     let rest_text = if rest.is_empty() {
@@ -356,8 +371,11 @@ fn push_fitted_rest(
     spans.push(Span::styled(fitted, fg_style));
 }
 
-fn plain_line(text: &str) -> Line<'static> {
-    Line::from(Span::styled(text.to_string(), Style::default().fg(rgb(FG))))
+fn plain_line(theme: ThemePreference, text: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_string(),
+        Style::default().fg(rgb(theme.colors().fg)),
+    ))
 }
 
 fn row_rest(snap: &AgentSnapshot) -> String {
@@ -430,12 +448,13 @@ pub(crate) fn status_word(status: AgentStatus) -> &'static str {
     }
 }
 
-fn status_color(status: AgentStatus) -> (u8, u8, u8) {
+fn status_color(theme: ThemePreference, status: AgentStatus) -> (u8, u8, u8) {
+    let colors = theme.colors();
     match status {
-        AgentStatus::PendingInit | AgentStatus::Running => RUNNING,
-        AgentStatus::Completed => ACCENT_SUCCESS,
-        AgentStatus::Errored | AgentStatus::Shutdown => FAILED,
-        AgentStatus::Interrupted => DIM,
+        AgentStatus::PendingInit | AgentStatus::Running => colors.running,
+        AgentStatus::Completed => colors.accent_success,
+        AgentStatus::Errored | AgentStatus::Shutdown => colors.failed,
+        AgentStatus::Interrupted => colors.dim,
     }
 }
 

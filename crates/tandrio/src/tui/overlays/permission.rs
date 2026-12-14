@@ -6,7 +6,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::overlay_blocks_modified_char;
-use crate::tui::app::{compose_style, truncate_cols, TuiView};
+use crate::config::ThemePreference;
+use crate::tui::app::{compose_style_with_theme, truncate_cols, TuiView};
 use crate::tui::card::{
     permission_digit_index, permission_title, truncate_width, wrap_card_lines, PermissionCardState,
     PermissionChoice, PERMISSION_DOUBLE_CLICK_MS,
@@ -17,7 +18,7 @@ use crate::tui::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
     TextPoint, TextSelection,
 };
-use crate::tui::{LineStyle, ACCENT_PRIMARY, FG};
+use crate::tui::LineStyle;
 use crate::ui::{InputEvent, PermissionAction, SessionView, ToastKind};
 
 #[derive(Clone, Debug)]
@@ -403,7 +404,7 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
         );
     }
 
-    let body_lines = body_rows_with_joiners(state, layout.body.width as usize);
+    let body_lines = body_rows_with_joiners(view.theme, state, layout.body.width as usize);
     for row in 0..layout.body.height as usize {
         let text = body_lines
             .get(layout.visible_body.start.saturating_add(row))
@@ -421,7 +422,7 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
         insert(layout.body, row, text, joiner);
     }
 
-    let footer_rows = state.footer_rows(layout.footer.width as usize);
+    let footer_rows = state.footer_rows(view.theme, layout.footer.width as usize);
     for (row, entry) in layout
         .visible_footer
         .clone()
@@ -579,15 +580,15 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
         .map(|layout| layout.body.width as usize)
         .unwrap_or(fallback_inner);
     if !state.expanded {
-        let collapsed_len = body_rows(state, inner).len();
+        let collapsed_len = body_rows(view.theme, state, inner).len();
         state.expanded = true;
-        let expanded_len = body_rows(state, inner).len();
+        let expanded_len = body_rows(view.theme, state, inner).len();
         if collapsed_len < expanded_len {
             state.body_scroll = 0;
             return;
         }
     }
-    let body_len = body_rows(state, inner).len();
+    let body_len = body_rows(view.theme, state, inner).len();
     state.scroll_by(delta, visible, body_len);
 }
 
@@ -618,8 +619,12 @@ pub(crate) fn selection_highlights(view: &TuiView) -> Option<(Rect, RowCellRange
     Some((state.area, highlights))
 }
 
-pub(crate) fn body_rows(state: &PermissionCardState, width: usize) -> Vec<Line<'static>> {
-    body_rows_with_joiners(state, width)
+pub(crate) fn body_rows(
+    theme: ThemePreference,
+    state: &PermissionCardState,
+    width: usize,
+) -> Vec<Line<'static>> {
+    body_rows_with_joiners(theme, state, width)
         .into_iter()
         .map(|(line, _)| line)
         .collect()
@@ -644,24 +649,34 @@ fn rgb(c: (u8, u8, u8)) -> Color {
     Color::Rgb(c.0, c.1, c.2)
 }
 
-fn plain_rows(text: &str, width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
+fn plain_rows(
+    theme: ThemePreference,
+    text: &str,
+    width: usize,
+) -> Vec<(Line<'static>, SelectionJoiner)> {
     wrap_card_lines(text, width)
         .into_iter()
         .map(|text| {
             (
-                Line::from(Span::styled(text, Style::default().fg(rgb(FG)))),
+                Line::from(Span::styled(
+                    text,
+                    Style::default().fg(rgb(theme.colors().fg)),
+                )),
                 SelectionJoiner::Newline,
             )
         })
         .collect()
 }
 
-fn expand_hint(width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
+fn expand_hint(theme: ThemePreference, width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
     wrap_card_lines("… Ctrl-F to expand", width)
         .into_iter()
         .map(|text| {
             (
-                Line::from(Span::styled(text, Style::default().fg(rgb(ACCENT_PRIMARY)))),
+                Line::from(Span::styled(
+                    text,
+                    Style::default().fg(rgb(theme.colors().accent_primary)),
+                )),
                 SelectionJoiner::Newline,
             )
         })
@@ -677,6 +692,7 @@ fn child_agent_scope(state: &PermissionCardState) -> Option<&str> {
 }
 
 fn scope_rows(
+    theme: ThemePreference,
     state: &PermissionCardState,
     label: &str,
     width: usize,
@@ -689,7 +705,10 @@ fn scope_rows(
         .into_iter()
         .map(|text| {
             (
-                Line::from(Span::styled(text, Style::default().fg(rgb(ACCENT_PRIMARY)))),
+                Line::from(Span::styled(
+                    text,
+                    Style::default().fg(rgb(theme.colors().accent_primary)),
+                )),
                 SelectionJoiner::Newline,
             )
         })
@@ -766,6 +785,7 @@ fn append_ellipsis(line: &str, width: usize) -> String {
 }
 
 fn mcp_body_rows(
+    theme: ThemePreference,
     state: &PermissionCardState,
     mcp: &tools::McpDisplay,
     width: usize,
@@ -798,17 +818,20 @@ fn mcp_body_rows(
         }
         for line in wrapped {
             rows.push((
-                Line::from(Span::styled(line, Style::default().fg(rgb(FG)))),
+                Line::from(Span::styled(
+                    line,
+                    Style::default().fg(rgb(theme.colors().fg)),
+                )),
                 SelectionJoiner::Newline,
             ));
         }
         if state.can_allow_session && (child_agent_scope(state).is_some() || !header_clear) {
             if let Some(label) = state.grant_label.as_deref() {
-                rows.extend(scope_rows(state, label, width));
+                rows.extend(scope_rows(theme, state, label, width));
             }
         }
         if needs_collapse {
-            rows.extend(expand_hint(width));
+            rows.extend(expand_hint(theme, width));
         }
         return rows;
     }
@@ -830,16 +853,17 @@ fn mcp_body_rows(
     } else {
         format!("Current arguments: {clamped}")
     };
-    rows.extend(plain_rows(&arg_text, width));
+    rows.extend(plain_rows(theme, &arg_text, width));
     if state.can_allow_session {
         if let Some(label) = state.grant_label.as_deref() {
-            rows.extend(scope_rows(state, label, width));
+            rows.extend(scope_rows(theme, state, label, width));
         }
     }
     rows
 }
 
 fn body_rows_with_joiners(
+    theme: ThemePreference,
     state: &PermissionCardState,
     width: usize,
 ) -> Vec<(Line<'static>, SelectionJoiner)> {
@@ -851,7 +875,10 @@ fn body_rows_with_joiners(
             .into_iter()
             .map(|text| {
                 (
-                    Line::from(Span::styled(text, Style::default().fg(rgb(ACCENT_PRIMARY)))),
+                    Line::from(Span::styled(
+                        text,
+                        Style::default().fg(rgb(theme.colors().accent_primary)),
+                    )),
                     SelectionJoiner::Newline,
                 )
             })
@@ -859,7 +886,7 @@ fn body_rows_with_joiners(
         None => Vec::new(),
     };
     if let Some(mcp) = state.mcp_display.as_ref() {
-        return mcp_body_rows(state, mcp, width, prefix_rows);
+        return mcp_body_rows(theme, state, mcp, width, prefix_rows);
     }
     let detail_rows = if let Some(command) = &state.command {
         let logical = crate::tui::tool_renderers::command_line(command);
@@ -873,7 +900,13 @@ fn body_rows_with_joiners(
                             .map(|span| {
                                 Span::styled(
                                     span.text,
-                                    compose_style(LineStyle::ToolOutput, &span.style, None, false),
+                                    compose_style_with_theme(
+                                        theme,
+                                        LineStyle::ToolOutput,
+                                        &span.style,
+                                        None,
+                                        false,
+                                    ),
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -883,16 +916,16 @@ fn body_rows_with_joiners(
             })
             .collect::<Vec<_>>()
     } else if let Some(details) = &state.details {
-        plain_rows(details, width)
+        plain_rows(theme, details, width)
     } else {
-        prefix_rows.extend(plain_rows(&state.summary, width));
+        prefix_rows.extend(plain_rows(theme, &state.summary, width));
         if state.can_allow_session {
             if let Some(label) = state.grant_label.as_deref() {
                 if child_agent_scope(state).is_some()
                     || state.expanded
                     || !non_mcp_scope_clearly_shown(state, label, false, width)
                 {
-                    prefix_rows.extend(scope_rows(state, label, width));
+                    prefix_rows.extend(scope_rows(theme, state, label, width));
                 }
             }
         }
@@ -900,7 +933,7 @@ fn body_rows_with_joiners(
     };
     let description_rows =
         if !state.summary.is_empty() && state.command.as_deref() != Some(state.summary.as_str()) {
-            plain_rows(&state.summary, width)
+            plain_rows(theme, &state.summary, width)
         } else {
             Vec::new()
         };
@@ -924,11 +957,11 @@ fn body_rows_with_joiners(
                 if child_agent_scope(state).is_some()
                     || !non_mcp_scope_clearly_shown(state, label, collapsed_truncated, width)
                 {
-                    prefix_rows.extend(scope_rows(state, label, width));
+                    prefix_rows.extend(scope_rows(theme, state, label, width));
                 }
             }
         }
-        prefix_rows.extend(expand_hint(width));
+        prefix_rows.extend(expand_hint(theme, width));
         return prefix_rows;
     }
     prefix_rows.extend(description_rows);
@@ -939,7 +972,7 @@ fn body_rows_with_joiners(
                 || state.expanded
                 || !non_mcp_scope_clearly_shown(state, label, false, width)
             {
-                prefix_rows.extend(scope_rows(state, label, width));
+                prefix_rows.extend(scope_rows(theme, state, label, width));
             }
         }
     }

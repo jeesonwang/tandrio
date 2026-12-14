@@ -6,7 +6,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
-use crate::tui::card::plain_selection_row_with_detail;
+use crate::tui::card::selection_row_with_styles;
 use crate::tui::QueuePalette;
 use crate::ui::InputEvent;
 use shell::QueuedPromptView;
@@ -315,22 +315,17 @@ fn inner_spans(
     )];
     let preview = flatten_preview(&item.preview);
     let detail = row_detail(item, editing_id == Some(item.prompt_id.as_str()));
-    let body = plain_selection_row_with_detail(
+    let body = selection_row_with_styles(
         &preview,
         detail,
         inner_w - prefix_cols,
         !detail.is_empty(),
+        Style::default()
+            .fg(rgb(palette.preview))
+            .add_modifier(Modifier::ITALIC),
+        Style::default().fg(rgb(palette.suffix)),
     );
-    for (i, span) in body.spans.into_iter().enumerate() {
-        let style = if i == 0 {
-            Style::default()
-                .fg(rgb(palette.preview))
-                .add_modifier(Modifier::ITALIC)
-        } else {
-            Style::default().fg(rgb(palette.suffix))
-        };
-        spans.push(Span::styled(span.content, style));
-    }
+    spans.extend(body.spans);
     spans
 }
 

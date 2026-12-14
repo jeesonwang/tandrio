@@ -171,6 +171,9 @@ pub enum ThemePreference {
     #[default]
     Oscura,
     Terminal,
+    Paper,
+    NeonPink,
+    KittyPink,
 }
 
 impl ThemePreference {
@@ -178,15 +181,26 @@ impl ThemePreference {
         match self {
             Self::Oscura => "oscura",
             Self::Terminal => "terminal",
+            Self::Paper => "paper",
+            Self::NeonPink => "neon-pink",
+            Self::KittyPink => "kitty-pink",
         }
     }
 
+    fn from_name(raw: &str) -> Option<Self> {
+        [
+            Self::Oscura,
+            Self::Terminal,
+            Self::Paper,
+            Self::NeonPink,
+            Self::KittyPink,
+        ]
+        .into_iter()
+        .find(|theme| raw.eq_ignore_ascii_case(theme.as_str()))
+    }
+
     pub fn parse(raw: &str) -> Self {
-        if raw.eq_ignore_ascii_case("terminal") {
-            Self::Terminal
-        } else {
-            Self::Oscura
-        }
+        Self::from_name(raw).unwrap_or_default()
     }
 }
 
@@ -1298,19 +1312,16 @@ pub(super) fn parse_theme(
     value: Option<&toml::Value>,
     warnings: &mut Vec<String>,
 ) -> ThemePreference {
-    match value {
-        None => ThemePreference::Oscura,
-        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("terminal") => {
-            ThemePreference::Terminal
-        }
-        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("oscura") => {
-            ThemePreference::Oscura
-        }
-        Some(_) => {
+    let Some(value) = value else {
+        return ThemePreference::default();
+    };
+    value
+        .as_str()
+        .and_then(ThemePreference::from_name)
+        .unwrap_or_else(|| {
             warnings.push("config.toml: invalid theme; using default 'oscura'".into());
-            ThemePreference::Oscura
-        }
-    }
+            ThemePreference::default()
+        })
 }
 
 pub(super) fn parse_run_edit_cards(
@@ -1464,6 +1475,28 @@ task_log_session_limit_mib = 100
         )
         .unwrap();
         assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Steer);
+    }
+
+    #[test]
+    fn settings_theme_names_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
+        for (name, expected) in [
+            ("oscura", ThemePreference::Oscura),
+            ("terminal", ThemePreference::Terminal),
+            ("paper", ThemePreference::Paper),
+            ("neon-pink", ThemePreference::NeonPink),
+            ("kitty-pink", ThemePreference::KittyPink),
+        ] {
+            crate::write_top_level_string(&path, "theme", expected.as_str()).unwrap();
+            let toml = std::fs::read_to_string(&path).unwrap();
+            assert!(toml.contains("model = \"gpt-5\""));
+            let cfg = load_config(&settings_cli(), &settings_env(), Some(&toml)).unwrap();
+            assert_eq!(cfg.theme, expected);
+            assert_eq!(cfg.theme.as_str(), name);
+            assert_eq!(ThemePreference::parse(&name.to_ascii_uppercase()), expected);
+        }
     }
 
     #[test]

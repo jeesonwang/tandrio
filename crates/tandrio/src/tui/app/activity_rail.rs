@@ -169,14 +169,15 @@ pub(super) fn paint_activity_group(
         width.saturating_sub(UnicodeWidthStr::width(count.as_str()) + 2),
     );
     let used = UnicodeWidthStr::width(name.as_str()) + UnicodeWidthStr::width(count.as_str());
-    let fg = theme_paint(theme).body_fg.unwrap_or(FG);
+    let colors = palette(theme);
+    let fg = colors.fg;
     paint.lines.push(Line::from(vec![
         Span::styled(name, Style::default().fg(rgb(fg))),
-        Span::styled(count, Style::default().fg(rgb(MUTED))),
+        Span::styled(count, Style::default().fg(rgb(colors.muted))),
         Span::raw(" ".repeat(width.saturating_sub(used + 1))),
         Span::styled(
             if plan.expanded { "▾" } else { "▸" },
-            Style::default().fg(rgb(MUTED)),
+            Style::default().fg(rgb(colors.muted)),
         ),
     ]));
     paint
@@ -186,7 +187,7 @@ pub(super) fn paint_activity_group(
     if let Some(status) = plan.status.filter(|_| status_area.height > 0) {
         paint.lines.push(Line::from(Span::styled(
             status,
-            Style::default().fg(rgb(MUTED)),
+            Style::default().fg(rgb(colors.muted)),
         )));
     }
     let list = placed(plan.list, area);
@@ -199,26 +200,26 @@ pub(super) fn paint_activity_group(
                         RailGroupKind::Subagents => "No active subagents",
                         RailGroupKind::BackgroundTasks => "No active tasks",
                     },
-                    Style::default().fg(rgb(MUTED)),
+                    Style::default().fg(rgb(colors.muted)),
                 )));
                 continue;
             };
             let (icon, color) = match row.state {
-                RailItemState::Pending => ("◌", MUTED),
+                RailItemState::Pending => ("◌", colors.muted),
                 RailItemState::Running | RailItemState::Draining => {
                     const FRAMES: [&str; 12] =
                         ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠋", "⠙"];
                     paint
                         .running_cells
                         .push(Position::new(list.x, list.y + offset as u16));
-                    (FRAMES[tick as usize % FRAMES.len()], RUNNING)
+                    (FRAMES[tick as usize % FRAMES.len()], colors.running)
                 }
-                RailItemState::WaitingApproval => ("◆", WRITING),
-                RailItemState::Completed => ("✓", ACCENT_SUCCESS),
-                RailItemState::Errored => ("!", ACCENT_ERROR),
-                RailItemState::Interrupted => ("∥", MUTED),
-                RailItemState::Shutdown => ("×", MUTED),
-                RailItemState::Unknown => ("?", MUTED),
+                RailItemState::WaitingApproval => ("◆", colors.writing),
+                RailItemState::Completed => ("✓", colors.accent_success),
+                RailItemState::Errored => ("!", colors.accent_error),
+                RailItemState::Interrupted => ("∥", colors.muted),
+                RailItemState::Shutdown => ("×", colors.muted),
+                RailItemState::Unknown => ("?", colors.muted),
             };
             let elapsed_suffix = if row.is_active() {
                 row.started_at_ms
@@ -250,10 +251,10 @@ pub(super) fn paint_activity_group(
                 Span::styled(format!(" {label}"), Style::default().fg(rgb(fg))),
             ];
             if !d_str.is_empty() {
-                spans.push(Span::styled(d_str, Style::default().fg(rgb(MUTED))));
+                spans.push(Span::styled(d_str, Style::default().fg(rgb(colors.muted))));
             }
             if !e_str.is_empty() {
-                spans.push(Span::styled(e_str, Style::default().fg(rgb(MUTED))));
+                spans.push(Span::styled(e_str, Style::default().fg(rgb(colors.muted))));
             }
             paint.lines.push(Line::from(spans));
             if plan.kind == RailGroupKind::Subagents {
@@ -273,7 +274,7 @@ pub(super) fn paint_activity_group(
         };
         paint.lines.push(Line::from(Span::styled(
             label,
-            Style::default().fg(rgb(MUTED)),
+            Style::default().fg(rgb(colors.muted)),
         )));
         paint.controls.push((
             RailControl::ToggleFilter(plan.kind),

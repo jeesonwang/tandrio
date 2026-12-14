@@ -3067,6 +3067,7 @@ mod tests {
             .map(|span| (span.start, span.end))
             .collect();
         let layout = super::super::app::layout_input(
+            crate::ThemePreference::Oscura,
             painted.buffer(),
             painted.cursor(),
             40,

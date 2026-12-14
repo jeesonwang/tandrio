@@ -14,12 +14,14 @@ use unicode_width::UnicodeWidthStr;
 use super::card::{clear_overlay_area, wrap_card_lines};
 use super::input_box::edit_window;
 use super::search_highlight::substring_spans;
-use super::theme::BACKGROUND;
+use super::shorten_cwd;
 use super::wrap::wrap_display;
-use super::{shorten_cwd, ACCENT_PRIMARY, BORDER_FOCUS, DIM, FG, SELECT_BG};
+use crate::config::ThemePreference;
 use crate::extensions_ui::{
     format_relative_time_long, format_resume_session_value, format_session_timestamp,
 };
+#[cfg(test)]
+use crate::tui::{ACCENT_PRIMARY, DIM, FG, SELECT_BG};
 use crate::ui::SessionPickerEntry;
 
 pub const MODAL_CHEVRON: &str = "\u{203A}";
@@ -139,12 +141,14 @@ pub struct ModalContentArea {
 
 /// A content-sized empty state with complete, wrapped guidance and useful shortcuts.
 pub(crate) fn render_empty_modal(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     state: &mut ModalWindowState,
     title: &str,
     messages: &[&str],
     shortcuts: &[&str],
 ) {
+    let colors = theme.colors();
     let area = state.available_area.unwrap_or_else(|| frame.area());
     let mut sizing = ModalSizing::compact();
     let (_, content, _) = modal_regions(area, &sizing, shortcuts);
@@ -153,9 +157,11 @@ pub(crate) fn render_empty_modal(
         .enumerate()
         .flat_map(|(index, message)| {
             let style = if index == 0 {
-                Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(rgb(colors.fg))
+                    .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(rgb(DIM))
+                Style::default().fg(rgb(colors.dim))
             };
             wrap_display(message, content.width as usize)
                 .into_iter()
@@ -171,11 +177,11 @@ pub(crate) fn render_empty_modal(
         shortcuts,
         sizing,
     };
-    if let Some(areas) = render_modal_window(frame.buffer_mut(), area, state, &cfg) {
+    if let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, state, &cfg) {
         if lines.len() > areas.content.height as usize {
             let hint = wrap_display("Resize to read all details.", areas.content.width as usize);
             frame.render_widget(
-                Paragraph::new(hint.join("\n")).style(Style::default().fg(rgb(DIM))),
+                Paragraph::new(hint.join("\n")).style(Style::default().fg(rgb(colors.dim))),
                 areas.content,
             );
         } else {
@@ -269,11 +275,13 @@ pub fn modal_regions(area: Rect, sizing: &ModalSizing, shortcuts: &[&str]) -> (R
 }
 
 pub fn render_modal_window(
+    theme: ThemePreference,
     buf: &mut Buffer,
     area: Rect,
     state: &mut ModalWindowState,
     config: &ModalWindowConfig<'_>,
 ) -> Option<ModalContentArea> {
+    let colors = theme.colors();
     let (modal_area, content, footer) = modal_regions(area, &config.sizing, config.shortcuts);
     if modal_area.width < 20 || modal_area.height < 6 {
         state.popup_area = Some(area);
@@ -282,7 +290,11 @@ pub fn render_modal_window(
         state.resume_tab_rects = None;
         clear_overlay_area(buf, area);
         Block::default()
-            .style(Style::default().bg(rgb(BACKGROUND)))
+            .style(
+                Style::default()
+                    .fg(rgb(colors.fg))
+                    .bg(rgb(colors.background)),
+            )
             .render(area, buf);
         if area.width > 0 && area.height > 0 {
             buf.set_stringn(
@@ -290,7 +302,7 @@ pub fn render_modal_window(
                 area.y,
                 "Esc close / Resize",
                 area.width as usize,
-                Style::default().fg(rgb(FG)),
+                Style::default().fg(rgb(colors.fg)),
             );
         }
         return None;
@@ -300,11 +312,17 @@ pub fn render_modal_window(
     state.popup_area = Some(modal_area);
     clear_overlay_area(buf, modal_area);
     Block::default()
-        .style(Style::default().bg(rgb(BACKGROUND)))
+        .style(
+            Style::default()
+                .fg(rgb(colors.fg))
+                .bg(rgb(colors.background)),
+        )
         .render(modal_area, buf);
 
-    let border_style = Style::default().fg(rgb(BORDER_FOCUS));
-    let title_style = Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD);
+    let border_style = Style::default().fg(rgb(colors.border_focus));
+    let title_style = Style::default()
+        .fg(rgb(colors.fg))
+        .add_modifier(Modifier::BOLD);
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -319,11 +337,12 @@ pub fn render_modal_window(
         block = block.title(title);
     }
     block.render(modal_area, buf);
-    render_close_button(buf, modal_area, state);
+    render_close_button(theme, buf, modal_area, state);
 
     let compact_line = compact_footer_line(config.title, config.shortcuts, footer.width as usize);
     let compact = [compact_line.as_str()];
     render_footer(
+        theme,
         buf,
         footer,
         if modal_area.height < 16 {
@@ -373,7 +392,13 @@ fn compact_footer_line(title: &str, shortcuts: &[&str], footer_width: usize) -> 
     }
 }
 
-fn render_close_button(buf: &mut Buffer, modal_area: Rect, state: &mut ModalWindowState) {
+fn render_close_button(
+    theme: ThemePreference,
+    buf: &mut Buffer,
+    modal_area: Rect,
+    state: &mut ModalWindowState,
+) {
+    let colors = theme.colors();
     let close_cells = [" ", "[", "X", "]", " "];
     let close_width = close_cells.len() as u16;
     let close_rect = Rect {
@@ -387,11 +412,11 @@ fn render_close_button(buf: &mut Buffer, modal_area: Rect, state: &mut ModalWind
         .is_some_and(|point| close_rect.contains(point));
     let style = if hovered {
         Style::default()
-            .fg(rgb(BACKGROUND))
-            .bg(rgb(ACCENT_PRIMARY))
+            .fg(rgb(colors.background))
+            .bg(rgb(colors.accent_primary))
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(rgb(DIM))
+        Style::default().fg(rgb(colors.dim))
     };
     for (offset, sym) in close_cells.iter().enumerate() {
         let col = close_rect.x + offset as u16;
@@ -403,7 +428,7 @@ fn render_close_button(buf: &mut Buffer, modal_area: Rect, state: &mut ModalWind
     state.close_button_rect = Some(close_rect);
 }
 
-fn render_footer(buf: &mut Buffer, area: Rect, shortcuts: &[&str]) {
+fn render_footer(theme: ThemePreference, buf: &mut Buffer, area: Rect, shortcuts: &[&str]) {
     if area.width == 0 || area.height == 0 || shortcuts.is_empty() {
         return;
     }
@@ -446,7 +471,7 @@ fn render_footer(buf: &mut Buffer, area: Rect, shortcuts: &[&str]) {
             }
             if let Some(cell) = buf.cell_mut((x, y)) {
                 cell.set_symbol(&ch.to_string());
-                cell.set_style(Style::default().fg(rgb(DIM)));
+                cell.set_style(Style::default().fg(rgb(theme.colors().dim)));
             }
             x = x.saturating_add(w);
         }
@@ -528,8 +553,8 @@ pub fn modal_list_row_line(
     kind: ModalListRowKind,
 ) -> Line<'static> {
     modal_list_row_line_with(
-        label,
-        right,
+        crate::ThemePreference::Oscura,
+        (label, right),
         width,
         selected,
         kind,
@@ -539,14 +564,15 @@ pub fn modal_list_row_line(
 }
 
 pub fn modal_list_row_line_with(
-    label: &str,
-    right: &str,
+    theme: ThemePreference,
+    (label, right): (&str, &str),
     width: usize,
     selected: bool,
     kind: ModalListRowKind,
     style: ModalListRowStyle,
     query: &str,
 ) -> Line<'static> {
+    let colors = theme.colors();
     let ModalListRowStyle {
         align,
         badge,
@@ -577,26 +603,35 @@ pub fn modal_list_row_line_with(
     };
 
     let (glyph_style, label_style) = if dim_label && !selected {
-        (Style::default().fg(rgb(DIM)), Style::default().fg(rgb(DIM)))
+        (
+            Style::default().fg(rgb(colors.dim)),
+            Style::default().fg(rgb(colors.dim)),
+        )
     } else if kind.is_header() {
         (
-            Style::default().fg(rgb(DIM)),
-            Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
+            Style::default().fg(rgb(colors.dim)),
+            Style::default()
+                .fg(rgb(colors.fg))
+                .add_modifier(Modifier::BOLD),
         )
     } else if selected {
         let purple = Style::default()
-            .fg(rgb(ACCENT_PRIMARY))
+            .fg(rgb(colors.accent_primary))
             .add_modifier(Modifier::BOLD);
         (purple, purple)
     } else {
-        (Style::default().fg(rgb(DIM)), Style::default().fg(rgb(FG)))
+        (
+            Style::default().fg(rgb(colors.dim)),
+            Style::default().fg(rgb(colors.fg)),
+        )
     };
     let highlight_query = if selected { "" } else { query };
-    let right_style = Style::default().fg(rgb(DIM));
+    let right_style = Style::default().fg(rgb(colors.dim));
 
     let mut spans = Vec::new();
     spans.push(Span::styled(slot.to_string(), glyph_style));
     spans.extend(substring_spans(
+        theme,
         label,
         &label_shown,
         highlight_query,
@@ -623,6 +658,7 @@ pub fn modal_list_row_line_with(
         };
         spans.push(Span::raw(" ".repeat(gap)));
         spans.extend(substring_spans(
+            theme,
             right,
             &right_shown,
             highlight_query,
@@ -636,21 +672,23 @@ pub fn modal_list_row_line_with(
         if used < width {
             line.push_span(Span::raw(" ".repeat(width - used)));
         }
-        line = line.patch_style(Style::default().bg(rgb(SELECT_BG)));
+        line = line.patch_style(Style::default().bg(rgb(colors.select_bg)));
     }
     line
 }
 
 pub fn render_search_bar(
+    theme: ThemePreference,
     buf: &mut Buffer,
     area: Rect,
     query: &str,
     active: bool,
 ) -> Option<Position> {
+    let colors = theme.colors();
     if area.width == 0 || area.height == 0 {
         return None;
     }
-    let dim = Style::default().fg(rgb(DIM));
+    let dim = Style::default().fg(rgb(colors.dim));
     for x in area.x..area.right() {
         if let Some(cell) = buf.cell_mut((x, area.y)) {
             cell.set_symbol(" ");
@@ -679,7 +717,7 @@ pub fn render_search_bar(
     buf.set_span(
         input_x,
         area.y,
-        &Span::styled(shown.as_str(), Style::default().fg(rgb(FG))),
+        &Span::styled(shown.as_str(), Style::default().fg(rgb(colors.fg))),
         input_w,
     );
     if !active {
@@ -691,8 +729,8 @@ pub fn render_search_bar(
             cell.set_symbol(" ");
             cell.set_style(
                 Style::default()
-                    .fg(rgb(FG))
-                    .bg(rgb(DIM))
+                    .fg(rgb(colors.fg))
+                    .bg(rgb(colors.dim))
                     .add_modifier(Modifier::REVERSED),
             );
         }
@@ -701,17 +739,23 @@ pub fn render_search_bar(
     None
 }
 
-pub fn paint_search_bar(frame: &mut Frame<'_>, area: Rect, query: &str, active: bool) {
-    if let Some(pos) = render_search_bar(frame.buffer_mut(), area, query, active) {
+pub fn paint_search_bar(
+    theme: ThemePreference,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    query: &str,
+    active: bool,
+) {
+    if let Some(pos) = render_search_bar(theme, frame.buffer_mut(), area, query, active) {
         frame.set_cursor_position(pos);
     }
 }
 
-pub fn paint_search_divider(buf: &mut Buffer, area: Rect) {
+pub fn paint_search_divider(theme: ThemePreference, buf: &mut Buffer, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let style = Style::default().fg(rgb(DIM));
+    let style = Style::default().fg(rgb(theme.colors().dim));
     for x in area.x..area.right() {
         if let Some(cell) = buf.cell_mut((x, area.y)) {
             cell.set_symbol("─");
@@ -788,12 +832,12 @@ const RESUME_TREE_BLANK: &str = "  │";
 const RESUME_LABEL_WIDTH: usize = 10;
 const RESUME_LABEL_GAP: usize = 2;
 
-fn resume_dim() -> Style {
-    Style::default().fg(rgb(DIM))
+fn resume_dim(theme: ThemePreference) -> Style {
+    Style::default().fg(rgb(theme.colors().dim))
 }
 
-fn resume_fg() -> Style {
-    Style::default().fg(rgb(FG))
+fn resume_fg(theme: ThemePreference) -> Style {
+    Style::default().fg(rgb(theme.colors().fg))
 }
 
 fn resume_time_value(ts: Option<SystemTime>, now: SystemTime) -> String {
@@ -819,7 +863,12 @@ fn resume_directory_value(cwd: &Path, home: Option<&Path>) -> String {
     }
 }
 
-fn resume_meta_lines(label: &str, value: &str, width: usize) -> Vec<Line<'static>> {
+fn resume_meta_lines(
+    theme: ThemePreference,
+    label: &str,
+    value: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
     let padded = format!("{label:<RESUME_LABEL_WIDTH$}");
     let value_budget = width.saturating_sub(
         UnicodeWidthStr::width(RESUME_TREE)
@@ -830,11 +879,11 @@ fn resume_meta_lines(label: &str, value: &str, width: usize) -> Vec<Line<'static
         let wrap_w = width.saturating_sub(UnicodeWidthStr::width(RESUME_TREE));
         return wrap_card_lines(label, wrap_w)
             .into_iter()
-            .map(|text| resume_tree_text_line(&text, resume_dim()))
+            .map(|text| resume_tree_text_line(theme, &text, resume_dim(theme)))
             .chain(
                 wrap_card_lines(value, wrap_w)
                     .into_iter()
-                    .map(|text| resume_tree_text_line(&text, resume_fg())),
+                    .map(|text| resume_tree_text_line(theme, &text, resume_fg(theme))),
             )
             .collect();
     }
@@ -843,25 +892,25 @@ fn resume_meta_lines(label: &str, value: &str, width: usize) -> Vec<Line<'static
         .enumerate()
         .map(|(index, text)| {
             Line::from(vec![
-                Span::styled(RESUME_TREE.to_string(), resume_dim()),
+                Span::styled(RESUME_TREE.to_string(), resume_dim(theme)),
                 Span::styled(
                     if index == 0 {
                         padded.clone()
                     } else {
                         " ".repeat(RESUME_LABEL_WIDTH)
                     },
-                    resume_dim(),
+                    resume_dim(theme),
                 ),
                 Span::raw(" ".repeat(RESUME_LABEL_GAP)),
-                Span::styled(text, resume_fg()),
+                Span::styled(text, resume_fg(theme)),
             ])
         })
         .collect()
 }
 
-fn resume_tree_text_line(text: &str, style: Style) -> Line<'static> {
+fn resume_tree_text_line(theme: ThemePreference, text: &str, style: Style) -> Line<'static> {
     Line::from(vec![
-        Span::styled(RESUME_TREE.to_string(), resume_dim()),
+        Span::styled(RESUME_TREE.to_string(), resume_dim(theme)),
         Span::styled(text.to_string(), style),
     ])
 }
@@ -879,6 +928,7 @@ fn mark_last_resume_tree_line(lines: &mut [Line<'static>]) {
 }
 
 pub fn resume_expanded_detail_lines(
+    theme: ThemePreference,
     entry: &SessionPickerEntry,
     preview: Option<Result<&[TranscriptPreviewLine], &str>>,
     width: usize,
@@ -903,20 +953,25 @@ pub fn resume_expanded_detail_lines(
         ("Directory:", directory.as_str()),
         ("Branch:", branch),
     ] {
-        lines.extend(resume_meta_lines(label, value, width));
+        lines.extend(resume_meta_lines(theme, label, value, width));
     }
     lines.push(Line::from(Span::styled(
         RESUME_TREE_BLANK.to_string(),
-        resume_dim(),
+        resume_dim(theme),
     )));
-    lines.push(resume_tree_text_line("Conversation:", resume_dim()));
+    lines.push(resume_tree_text_line(
+        theme,
+        "Conversation:",
+        resume_dim(theme),
+    ));
     let wrap_w = width.saturating_sub(UnicodeWidthStr::width(RESUME_TREE));
     match preview {
         None => {
             for text in wrap_card_lines("Loading transcript preview…", wrap_w) {
                 lines.push(resume_tree_text_line(
+                    theme,
                     &text,
-                    resume_dim().add_modifier(Modifier::ITALIC),
+                    resume_dim(theme).add_modifier(Modifier::ITALIC),
                 ));
             }
         }
@@ -924,19 +979,20 @@ pub fn resume_expanded_detail_lines(
             let mut painted = 0usize;
             for message in messages {
                 let style = match message.speaker {
-                    TranscriptSpeaker::User => resume_fg().add_modifier(Modifier::ITALIC),
-                    TranscriptSpeaker::Assistant => resume_dim(),
+                    TranscriptSpeaker::User => resume_fg(theme).add_modifier(Modifier::ITALIC),
+                    TranscriptSpeaker::Assistant => resume_dim(theme),
                 };
                 for wrapped in wrap_card_lines(&message.text, wrap_w) {
-                    lines.push(resume_tree_text_line(&wrapped, style));
+                    lines.push(resume_tree_text_line(theme, &wrapped, style));
                     painted = painted.saturating_add(1);
                 }
             }
             if painted == 0 {
                 for text in wrap_card_lines("No transcript preview available", wrap_w) {
                     lines.push(resume_tree_text_line(
+                        theme,
                         &text,
-                        resume_dim().add_modifier(Modifier::ITALIC),
+                        resume_dim(theme).add_modifier(Modifier::ITALIC),
                     ));
                 }
             }
@@ -944,14 +1000,15 @@ pub fn resume_expanded_detail_lines(
         Some(Ok(_)) => {
             for text in wrap_card_lines("No transcript preview available", wrap_w) {
                 lines.push(resume_tree_text_line(
+                    theme,
                     &text,
-                    resume_dim().add_modifier(Modifier::ITALIC),
+                    resume_dim(theme).add_modifier(Modifier::ITALIC),
                 ));
             }
         }
         Some(Err(_)) => {
             for text in wrap_card_lines("Could not load transcript preview", wrap_w) {
-                lines.push(resume_tree_text_line(&text, resume_dim()));
+                lines.push(resume_tree_text_line(theme, &text, resume_dim(theme)));
             }
         }
     }
@@ -998,8 +1055,14 @@ mod tests {
                 shortcuts: &["↑/↓ nav", "Esc close"],
                 sizing: ModalSizing::large(),
             };
-            let content =
-                render_modal_window(f.buffer_mut(), area, &mut state, &cfg).expect("draw");
+            let content = render_modal_window(
+                ThemePreference::Oscura,
+                f.buffer_mut(),
+                area,
+                &mut state,
+                &cfg,
+            )
+            .expect("draw");
             assert!(content.content.width > 0);
             assert!(buf_has(f.buffer_mut(), "Skills"));
             assert!(buf_has(f.buffer_mut(), "[X]"));
@@ -1027,7 +1090,14 @@ mod tests {
                 shortcuts: &["↑/↓ nav", "Esc close"],
                 sizing: ModalSizing::full(),
             };
-            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+            assert!(render_modal_window(
+                ThemePreference::Oscura,
+                f.buffer_mut(),
+                area,
+                &mut state,
+                &cfg
+            )
+            .is_some());
         })
         .unwrap();
         let popup = state.popup_area.expect("popup");
@@ -1045,7 +1115,14 @@ mod tests {
                 shortcuts: &["y confirm", "n cancel"],
                 sizing: ModalSizing::full(),
             };
-            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+            assert!(render_modal_window(
+                ThemePreference::Oscura,
+                f.buffer_mut(),
+                area,
+                &mut state,
+                &cfg
+            )
+            .is_some());
             let popup = state.popup_area.expect("popup");
             let close = state.close_button_rect.expect("close");
             let buf = f.buffer_mut();
@@ -1082,7 +1159,14 @@ mod tests {
                 shortcuts: &["↑/↓ nav", "←/→ fold", "Esc close"],
                 sizing: ModalSizing::large(),
             };
-            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+            assert!(render_modal_window(
+                ThemePreference::Oscura,
+                f.buffer_mut(),
+                area,
+                &mut state,
+                &cfg
+            )
+            .is_some());
             let buf = f.buffer_mut();
             assert!(buf_has(buf, "Esc"));
             assert!(!buf_has(buf, "Enter select"));
@@ -1110,7 +1194,14 @@ mod tests {
                         shortcuts: crate::tui::overlays::SEARCH_MODAL_SHORTCUTS,
                         sizing,
                     };
-                    assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+                    assert!(render_modal_window(
+                        ThemePreference::Oscura,
+                        f.buffer_mut(),
+                        area,
+                        &mut state,
+                        &cfg
+                    )
+                    .is_some());
                     assert!(state.popup_area.unwrap().height < 16);
                     let buf = f.buffer_mut();
                     if width == 20 {
@@ -1185,7 +1276,14 @@ mod tests {
                 shortcuts: &["Esc close"],
                 sizing: ModalSizing::full(),
             };
-            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+            assert!(render_modal_window(
+                ThemePreference::Oscura,
+                f.buffer_mut(),
+                area,
+                &mut state,
+                &cfg
+            )
+            .is_some());
         })
         .unwrap();
         let popup = state.popup_area.expect("popup");
@@ -1214,7 +1312,14 @@ mod tests {
                 shortcuts: &shortcuts,
                 sizing: ModalSizing::medium(),
             };
-            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+            assert!(render_modal_window(
+                ThemePreference::Oscura,
+                f.buffer_mut(),
+                area,
+                &mut state,
+                &cfg
+            )
+            .is_some());
             assert!(
                 buf_has(f.buffer_mut(), "Esc close"),
                 "wrapped footer must keep the last shortcut"
@@ -1234,7 +1339,14 @@ mod tests {
                 shortcuts: &[],
                 sizing: ModalSizing::large(),
             };
-            assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_none());
+            assert!(render_modal_window(
+                ThemePreference::Oscura,
+                f.buffer_mut(),
+                area,
+                &mut state,
+                &cfg
+            )
+            .is_none());
             assert!(buf_has(f.buffer_mut(), "Esc close"));
         })
         .unwrap();
@@ -1511,7 +1623,13 @@ mod tests {
     #[test]
     fn search_bar_paints_reversed_cursor_when_active_and_empty() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
-        let pos = render_search_bar(&mut buf, Rect::new(0, 0, 40, 1), "", true);
+        let pos = render_search_bar(
+            ThemePreference::Oscura,
+            &mut buf,
+            Rect::new(0, 0, 40, 1),
+            "",
+            true,
+        );
         let mut row = String::new();
         for x in 0..40 {
             row.push_str(buf[(x, 0)].symbol());
@@ -1530,7 +1648,13 @@ mod tests {
     #[test]
     fn search_bar_paints_reversed_cursor_after_query() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
-        render_search_bar(&mut buf, Rect::new(0, 0, 40, 1), "code", true);
+        render_search_bar(
+            ThemePreference::Oscura,
+            &mut buf,
+            Rect::new(0, 0, 40, 1),
+            "code",
+            true,
+        );
         let mut row = String::new();
         for x in 0..40 {
             row.push_str(buf[(x, 0)].symbol());
@@ -1547,7 +1671,13 @@ mod tests {
     #[test]
     fn search_bar_placeholder_is_slash_to_search() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
-        let pos = render_search_bar(&mut buf, Rect::new(0, 0, 40, 1), "", false);
+        let pos = render_search_bar(
+            ThemePreference::Oscura,
+            &mut buf,
+            Rect::new(0, 0, 40, 1),
+            "",
+            false,
+        );
         assert!(pos.is_none());
         let mut row = String::new();
         for x in 0..40 {
@@ -1561,7 +1691,7 @@ mod tests {
     #[test]
     fn search_divider_fills_row_with_dim_box_drawing() {
         let mut buf = Buffer::empty(Rect::new(0, 0, 8, 1));
-        paint_search_divider(&mut buf, Rect::new(0, 0, 8, 1));
+        paint_search_divider(ThemePreference::Oscura, &mut buf, Rect::new(0, 0, 8, 1));
         for x in 0..8 {
             assert_eq!(buf[(x, 0)].symbol(), "─", "x={x}");
             assert_eq!(buf[(x, 0)].fg, rgb(DIM), "x={x}");
@@ -1585,8 +1715,8 @@ mod tests {
     #[test]
     fn follow_title_puts_right_column_after_label_not_at_edge() {
         let line = modal_list_row_line_with(
-            "codebase-memory",
-            "~/.agents/skills  Use the graph",
+            ThemePreference::Oscura,
+            ("codebase-memory", "~/.agents/skills  Use the graph"),
             80,
             false,
             ModalListRowKind::Leaf { collapsed: None },
@@ -1614,8 +1744,8 @@ mod tests {
     #[test]
     fn disabled_unselected_skill_dims_name_and_paints_error_badge() {
         let line = modal_list_row_line_with(
-            "catchup",
-            "~/.agents/skills",
+            ThemePreference::Oscura,
+            ("catchup", "~/.agents/skills"),
             60,
             false,
             ModalListRowKind::Leaf { collapsed: None },
@@ -1652,8 +1782,8 @@ mod tests {
     fn modal_search_keeps_disabled_badge_and_selection_background() {
         for selected in [false, true] {
             let line = modal_list_row_line_with(
-                "catchup",
-                "~/.agents/skills",
+                ThemePreference::Oscura,
+                ("catchup", "~/.agents/skills"),
                 60,
                 selected,
                 ModalListRowKind::Leaf { collapsed: None },
@@ -1703,8 +1833,8 @@ mod tests {
         ] {
             let render = |query| {
                 modal_list_row_line_with(
-                    "Permission mode",
-                    "default",
+                    ThemePreference::Oscura,
+                    ("Permission mode", "default"),
                     60,
                     true,
                     kind,
@@ -1729,8 +1859,8 @@ mod tests {
     #[test]
     fn disabled_selected_skill_keeps_error_badge_and_purple_title() {
         let line = modal_list_row_line_with(
-            "catchup",
-            "~/.agents/skills",
+            ThemePreference::Oscura,
+            ("catchup", "~/.agents/skills"),
             60,
             true,
             ModalListRowKind::Leaf { collapsed: None },

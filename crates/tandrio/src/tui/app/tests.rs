@@ -545,7 +545,17 @@ fn assert_no_input_focus_bg(layout: &InputLayout) {
 }
 
 fn layout_with_refs(buf: &str, inner: usize, rows: usize, refs: &[(usize, usize)]) -> InputLayout {
-    layout_input(buf, buf.len(), inner, rows, "", refs, None, &[])
+    layout_input(
+        ThemePreference::Oscura,
+        buf,
+        buf.len(),
+        inner,
+        rows,
+        "",
+        refs,
+        None,
+        &[],
+    )
 }
 
 fn line_text(line: &Line<'_>) -> String {
@@ -687,6 +697,10 @@ fn open_row_for_edit(v: &mut TuiView, row: QueuedPromptView) {
 }
 
 fn fg_of_text(v: &TuiView, y: u16, needle: &str) -> Color {
+    cell_of_text(v, y, needle).fg
+}
+
+fn cell_of_text<'a>(v: &'a TuiView, y: u16, needle: &str) -> &'a ratatui::buffer::Cell {
     let buf = v.test_backend().buffer();
     let mut assembled = String::new();
     let mut starts = Vec::new();
@@ -707,7 +721,7 @@ fn fg_of_text(v: &TuiView, y: u16, needle: &str) -> Color {
         .find(|(start, _)| *start <= byte_at)
         .map(|(_, x)| *x)
         .expect("column for needle");
-    buf[(x, y)].fg
+    &buf[(x, y)]
 }
 
 fn buffer_row(v: &TuiView, y: u16) -> String {

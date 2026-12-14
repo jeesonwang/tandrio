@@ -2,6 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::Line;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::tui::card::plain_selection_row;
 use crate::tui::clipboard::CopyKind;
 use crate::ui::InputEvent;
@@ -64,10 +65,14 @@ pub(crate) fn preview(content: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn render(state: &CopyState, content_w: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(
+    theme: ThemePreference,
+    state: &CopyState,
+    content_w: usize,
+) -> Vec<Line<'static>> {
     state
         .items
         .iter()
-        .map(|item| plain_selection_row(&preview(item), content_w))
+        .map(|item| plain_selection_row(theme, &preview(item), content_w))
         .collect()
 }

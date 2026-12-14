@@ -30,7 +30,7 @@ use self::composer_paint::*;
 pub(crate) use self::paint_line::truncate_cols;
 use self::paint_line::*;
 use self::selection::*;
-pub(crate) use self::style::compose_style;
+pub(crate) use self::style::compose_style_with_theme;
 use self::style::*;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -102,16 +102,18 @@ use super::{
     slash_matches_for_scope, AnchorPoint, BranchCache, BranchSegment, EntryId, Focus,
     HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
     SkillSlashEntry, SpanRole, SpanStyle, StatusLineInput, SystemKind, TerminalColor, ToastKind,
-    ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR,
-    ACCENT_PRIMARY, ACCENT_SUCCESS, BACKGROUND, BORDER, BORDER_FOCUS, BORDER_MUTED, DIFF_DELETE,
-    DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, MUTED,
-    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle,
 };
 use super::{cue_palette, palette, queue_palette, theme_paint, todo_palette};
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 #[cfg(test)]
-use super::{BG_RESET, OK};
+use super::{
+    ACCENT_ERROR, ACCENT_PRIMARY, ACCENT_SUCCESS, BACKGROUND, BG_RESET, BORDER, BORDER_FOCUS,
+    BORDER_MUTED, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META,
+    DIM, FAILED, FG, MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG,
+    WRITING,
+};
 use crate::config::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference};
 use crate::extensions_ui::truncate_ellipsis;
 use crate::ui::{
@@ -299,7 +301,7 @@ pub struct TuiView {
     accept_edits: bool,
     auto_approve: bool,
     steer: bool,
-    theme: ThemePreference,
+    pub(super) theme: ThemePreference,
     run_edit: RunEditCards,
     queued: Vec<QueuedPromptView>,
     pub(crate) editing_queue: Option<QueueEditSession>,

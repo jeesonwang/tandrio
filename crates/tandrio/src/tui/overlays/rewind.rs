@@ -3,6 +3,7 @@ use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::card::{plain_selection_row, selection_row};
 use crate::ui::{InputEvent, RewindPick};
@@ -147,6 +148,7 @@ pub(crate) fn title(state: &RewindState, width: usize) -> String {
 }
 
 pub(crate) fn render(
+    theme: ThemePreference,
     state: &RewindState,
     inner_width: usize,
     warning: Option<&str>,
@@ -154,14 +156,15 @@ pub(crate) fn render(
     match state {
         RewindState::Picker { points, .. } => points
             .iter()
-            .map(|pick| plain_selection_row(&pick.preview, inner_width))
+            .map(|pick| plain_selection_row(theme, &pick.preview, inner_width))
             .collect(),
         RewindState::Confirm { selected, .. } => {
             let mut rows = Vec::new();
             if let Some(w) = warning {
-                rows.push(plain_selection_row(w, inner_width));
+                rows.push(plain_selection_row(theme, w, inner_width));
             }
             rows.push(selection_row(
+                theme,
                 "Rewind",
                 "",
                 *selected == 0,
@@ -169,6 +172,7 @@ pub(crate) fn render(
                 false,
             ));
             rows.push(selection_row(
+                theme,
                 "Cancel",
                 "",
                 *selected == 1,
@@ -209,7 +213,7 @@ mod tests {
         }])
         .expect("rewind picker");
 
-        let rows = render(&overlay, 3, None);
+        let rows = render(crate::ThemePreference::Oscura, &overlay, 3, None);
         let text: String = rows[0]
             .spans
             .iter()

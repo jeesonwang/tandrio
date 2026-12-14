@@ -320,7 +320,7 @@ fn subagent_view_segment_notice_keeps_running_list() {
     running.last_turn_id = Some("turn-b".into());
     running.task_line = Some("Segment task".into());
     running.session_path = Some("/tmp/aa11.jsonl".into());
-    let lines = render_lines(std::slice::from_ref(&running), 80);
+    let lines = render_lines(ThemePreference::Oscura, std::slice::from_ref(&running), 80);
     assert_eq!(lines.len(), 1, "{lines:?}");
     let blob = lines.join("\n");
     assert!(blob.contains("/root/aa11"), "{blob}");
@@ -364,7 +364,11 @@ fn subagent_view_reload_failure_keeps_summary_and_hides_secret() {
     secret.reload_failure = Some("api_key=sk-live-SECRET".into());
     secret.session_path = Some("/tmp/agent-bb22.jsonl".into());
 
-    let lines = render_lines(&[changed.clone(), secret.clone()], 100);
+    let lines = render_lines(
+        ThemePreference::Oscura,
+        &[changed.clone(), secret.clone()],
+        100,
+    );
     assert_eq!(lines.len(), 2, "{lines:?}");
     let blob = lines.join("\n");
     assert!(blob.contains("/root/aa11"), "{blob}");
@@ -406,7 +410,7 @@ fn subagent_view_narrow_width_truncates_long_id_and_summary() {
     row.task_line = Some(task.clone());
     row.last_turn_id = Some("turn-1".into());
     row.session_path = Some("/tmp/long-session.jsonl".into());
-    let lines = render_lines(std::slice::from_ref(&row), 18);
+    let lines = render_lines(ThemePreference::Oscura, std::slice::from_ref(&row), 18);
     assert_eq!(lines.len(), 1, "{lines:?}");
     let blob = lines.join("\n");
     assert!(blob.contains("running"), "{blob}");
@@ -788,7 +792,7 @@ fn subagent_agents_list_is_one_row() {
         cancelled,
         interrupted,
     ];
-    let lines = render_lines(&rows, 100);
+    let lines = render_lines(ThemePreference::Oscura, &rows, 100);
     assert_eq!(
         lines,
         vec![
@@ -815,8 +819,11 @@ fn subagent_agents_list_is_one_row() {
     assert!(!blob.contains("source_missing"), "{blob}");
     assert!(!blob.contains("second line"), "{blob}");
     assert!(!blob.contains("Pending"), "{blob}");
-    assert_eq!(render_lines(&[], 40), vec!["No subagents".to_string()]);
-    assert!(render_lines(&rows, 0).is_empty());
+    assert_eq!(
+        render_lines(ThemePreference::Oscura, &[], 40),
+        vec!["No subagents".to_string()]
+    );
+    assert!(render_lines(ThemePreference::Oscura, &rows, 0).is_empty());
 
     let mut v = TuiView::headless_for_test(120, 24);
     v.set_subagents(&rows);
@@ -864,7 +871,7 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
         .collect();
     let mut v = TuiView::headless_for_test(80, 24);
     let width = v.content_cols().saturating_sub(2).max(1);
-    let lines = render_lines(&rows, width);
+    let lines = render_lines(ThemePreference::Oscura, &rows, width);
     let target = lines
         .iter()
         .position(|line| line.contains("“Omega target”"))
@@ -1805,7 +1812,7 @@ fn subagent_row_activity_summary_uses_the_first_line() {
     child.task_line = Some("Inspect auth middleware".into());
     child.activity_name = Some("bash".into());
     child.activity_summary = Some("list files\n$ ls -la".into());
-    let lines = render_lines(std::slice::from_ref(&child), 100);
+    let lines = render_lines(ThemePreference::Oscura, std::slice::from_ref(&child), 100);
     assert_eq!(
         lines,
         vec![
@@ -1823,7 +1830,11 @@ fn subagent_row_activity_summary_uses_the_first_line() {
 
     let mut command_only = child.clone();
     command_only.activity_summary = Some("\n$ ls -la".into());
-    let blank = render_lines(std::slice::from_ref(&command_only), 100);
+    let blank = render_lines(
+        ThemePreference::Oscura,
+        std::slice::from_ref(&command_only),
+        100,
+    );
     assert_eq!(
         blank,
         vec![
@@ -2331,6 +2342,23 @@ fn open_selected_row(v: &mut TuiView, agent_id: &str) {
     assert_eq!(selected_subagent(v), Some(agent_id), "{}", buffer_text(v));
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     v.draw().expect("draw");
+}
+
+#[test]
+fn kitty_pink_keeps_the_subagent_target_in_place_of_the_bow() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_theme(ThemePreference::KittyPink);
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    push_live_child_stream(&mut v);
+    v.draw().unwrap();
+    assert!(buffer_row(&v, v.geometry.input_area.y).contains('🎀'));
+    open_selected_row(&mut v, OPEN_AGENT);
+    let top = buffer_row(&v, v.geometry.input_area.y);
+    assert!(top.contains("Message @aa11fd156033"), "{top:?}");
+    assert!(!top.contains('🎀'));
 }
 
 #[test]
@@ -3688,7 +3716,7 @@ fn tui_agents_overlay_renders_tree_indentation_and_6_states() {
 
     // Intentionally unsorted input
     let unsorted = vec![zeta, leaf, recovery, build, alpha_err, alpha_shut];
-    let lines = render_lines(&unsorted, 140);
+    let lines = render_lines(ThemePreference::Oscura, &unsorted, 140);
     assert_eq!(lines.len(), 6, "{lines:?}");
 
     // DFS canonical order: alpha_err, alpha_shut, build, build/recovery, build/recovery/leaf, zeta
@@ -3858,7 +3886,7 @@ fn tui_agents_overlay_keeps_role_at_80_cols_with_long_task_line() {
     recovery.task_line =
         Some("Investigate persistent recovery failures across multi-agent child spawns".into());
 
-    let lines = render_lines(&[build, recovery], 80);
+    let lines = render_lines(ThemePreference::Oscura, &[build, recovery], 80);
     assert_eq!(lines.len(), 2, "{lines:?}");
     let rec_line = &lines[1];
     assert!(rec_line.contains("/root/build/recovery"), "{rec_line}");

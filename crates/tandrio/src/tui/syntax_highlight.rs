@@ -142,6 +142,40 @@ fn highlight_line_with_state(
     Some(spans)
 }
 
+// Syntect produces these distinct Tokyo Night tokens once. Resolve them
+// at paint time, including for already cached code blocks and edit previews.
+const COMMENT: (u8, u8, u8) = (0x56, 0x5F, 0x89);
+const STRING: (u8, u8, u8) = (0x9E, 0xCE, 0x6A);
+const NUMBER: (u8, u8, u8) = (0xFF, 0x9E, 0x64);
+const KEYWORD: (u8, u8, u8) = (0xBB, 0x9A, 0xF7);
+const OPERATOR: (u8, u8, u8) = (0x89, 0xDD, 0xFF);
+const FUNCTION: (u8, u8, u8) = (0x7A, 0xA2, 0xF7);
+const MACRO: (u8, u8, u8) = (0xF7, 0x76, 0x8E);
+const TYPE: (u8, u8, u8) = (0x2A, 0xC3, 0xDE);
+const MEMBER: (u8, u8, u8) = (0x7D, 0xCF, 0xFF);
+const PARAMETER: (u8, u8, u8) = (0xE0, 0xAF, 0x68);
+
+pub(super) fn syntax_rgb(theme: crate::ThemePreference, token: (u8, u8, u8)) -> (u8, u8, u8) {
+    use crate::ThemePreference;
+    let colors = match theme {
+        ThemePreference::Oscura | ThemePreference::Terminal => return token,
+        ThemePreference::Paper | ThemePreference::NeonPink | ThemePreference::KittyPink => {
+            super::palette(theme)
+        }
+    };
+    match token {
+        COMMENT => colors.dim,
+        STRING => colors.tool_path,
+        NUMBER | PARAMETER => colors.writing,
+        KEYWORD | MACRO => colors.accent_primary,
+        OPERATOR => colors.fg_secondary,
+        FUNCTION => colors.running,
+        TYPE => colors.diff_hunk,
+        MEMBER => colors.tool_number,
+        _ => colors.fg,
+    }
+}
+
 /// Tokyo Night hues. base16-ocean stays near-gray on the dark background.
 fn build_syntax_theme() -> Theme {
     Theme {
@@ -153,46 +187,22 @@ fn build_syntax_theme() -> Theme {
             ..ThemeSettings::default()
         },
         scopes: vec![
-            theme_rule("comment", 0x56, 0x5F, 0x89, true),
-            theme_rule("string", 0x9E, 0xCE, 0x6A, false),
-            theme_rule(
-                "constant.numeric, constant.language",
-                0xFF,
-                0x9E,
-                0x64,
-                false,
-            ),
-            theme_rule("keyword, storage", 0xBB, 0x9A, 0xF7, false),
-            theme_rule("keyword.operator, punctuation", 0x89, 0xDD, 0xFF, false),
-            theme_rule(
-                "entity.name.function, support.function, variable.function",
-                0x7A,
-                0xA2,
-                0xF7,
-                false,
-            ),
-            theme_rule("support.macro", 0xF7, 0x76, 0x8E, false),
+            theme_rule("comment", COMMENT, true),
+            theme_rule("string", STRING, false),
+            theme_rule("constant.numeric, constant.language", NUMBER, false),
+            theme_rule("keyword, storage", KEYWORD, false),
+            theme_rule("keyword.operator, punctuation", OPERATOR, false),
+            theme_rule("entity.name.function, support.function, variable.function", FUNCTION, false),
+            theme_rule("support.macro", MACRO, false),
             // Rust's bundled grammar leaves named types on meta.generic / meta.path.
-            theme_rule(
-                "support.type, support.class, entity.name.type, entity.name.struct, entity.name.class, meta.generic, meta.path",
-                0x2A,
-                0xC3,
-                0xDE,
-                false,
-            ),
-            theme_rule(
-                "variable.other.member, variable.other.property",
-                0x7D,
-                0xCF,
-                0xFF,
-                false,
-            ),
-            theme_rule("variable.parameter", 0xE0, 0xAF, 0x68, false),
+            theme_rule("support.type, support.class, entity.name.type, entity.name.struct, entity.name.class, meta.generic, meta.path", TYPE, false),
+            theme_rule("variable.other.member, variable.other.property", MEMBER, false),
+            theme_rule("variable.parameter", PARAMETER, false),
         ],
     }
 }
 
-fn theme_rule(selector: &str, r: u8, g: u8, b: u8, italic: bool) -> ThemeItem {
+fn theme_rule(selector: &str, (r, g, b): (u8, u8, u8), italic: bool) -> ThemeItem {
     ThemeItem {
         scope: ScopeSelectors::from_str(selector)
             .unwrap_or_else(|err| panic!("syntax theme selector {selector:?}: {err}")),
@@ -264,7 +274,7 @@ fn syntect_color(color: syntect::highlighting::Color) -> Option<TerminalColor> {
     if color.a == 0 {
         None
     } else {
-        Some(TerminalColor::Rgb(color.r, color.g, color.b))
+        Some(TerminalColor::Syntax(color.r, color.g, color.b))
     }
 }
 
@@ -726,7 +736,7 @@ mod tests {
             .iter()
             .flatten()
             .filter_map(|span| match span.style.fg {
-                Some(TerminalColor::Rgb(r, g, b)) => Some((span.text.as_str(), (r, g, b))),
+                Some(TerminalColor::Syntax(r, g, b)) => Some((span.text.as_str(), (r, g, b))),
                 _ => None,
             })
             .collect::<Vec<_>>();

@@ -3,8 +3,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::tui::card::{plain_selection_row_with_detail, truncate_width};
-use crate::tui::DIM;
 use crate::ui::{InputEvent, ModelPickerEntry};
 
 /// Blank row, then the `Model Name` line pinned under the list.
@@ -69,7 +69,11 @@ pub(crate) fn is_current(state: &ModelState) -> bool {
         .is_some_and(|entry| entry.token == state.current)
 }
 
-pub(crate) fn render(state: &ModelState, content_w: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(
+    theme: ThemePreference,
+    state: &ModelState,
+    content_w: usize,
+) -> Vec<Line<'static>> {
     state
         .entries
         .iter()
@@ -85,12 +89,22 @@ pub(crate) fn render(state: &ModelState, content_w: usize) -> Vec<Line<'static>>
             } else {
                 format!("[{}]", entry.provider)
             };
-            plain_selection_row_with_detail(&label, &provider, content_w, !provider.is_empty())
+            plain_selection_row_with_detail(
+                theme,
+                &label,
+                &provider,
+                content_w,
+                !provider.is_empty(),
+            )
         })
         .collect()
 }
 
-pub(crate) fn name_footer(state: &ModelState, width: usize) -> Vec<Line<'static>> {
+pub(crate) fn name_footer(
+    theme: ThemePreference,
+    state: &ModelState,
+    width: usize,
+) -> Vec<Line<'static>> {
     let Some(entry) = state.entries.get(state.selected) else {
         return Vec::new();
     };
@@ -99,12 +113,10 @@ pub(crate) fn name_footer(state: &ModelState, width: usize) -> Vec<Line<'static>
     } else {
         entry.name.as_str()
     };
+    let (r, g, b) = theme.colors().dim;
     let text = truncate_width(&format!("  Model Name: {name}"), width);
     vec![
         Line::default(),
-        Line::from(Span::styled(
-            text,
-            Style::default().fg(Color::Rgb(DIM.0, DIM.1, DIM.2)),
-        )),
+        Line::from(Span::styled(text, Style::default().fg(Color::Rgb(r, g, b)))),
     ]
 }

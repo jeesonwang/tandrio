@@ -15,6 +15,7 @@ use super::{
     modal_hit, overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx,
     SEARCH_MODAL_SHORTCUTS,
 };
+use crate::config::ThemePreference;
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
     backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
@@ -28,7 +29,7 @@ use crate::tui::modal_window::{
     ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
-use crate::tui::{ACCENT_ERROR, ACCENT_PRIMARY, DIM, FG, SELECT_BG};
+
 use crate::ui::{
     InputEvent, ResumeOverlayUpdate, ResumePage, ResumePreviewRequest, ResumeScanStatus,
     ResumeScanUpdate, SessionPickerEntry,
@@ -281,13 +282,12 @@ fn resume_detail_preview<'a>(
 }
 
 fn resume_expanded_details(
+    theme: ThemePreference,
     state: &ResumeState,
     rows: &[VisibleRow],
     list: &ModalListState,
     width: usize,
-    cwd: &Path,
-    home: Option<&Path>,
-    now: SystemTime,
+    context: &ResumeRenderContext<'_>,
 ) -> Vec<Line<'static>> {
     let Some(VisibleRow::Leaf { item_id, .. }) = selected_row(rows, list) else {
         return Vec::new();
@@ -299,7 +299,15 @@ fn resume_expanded_details(
         return Vec::new();
     }
     let preview = resume_detail_preview(state, &entry.path);
-    resume_expanded_detail_lines(entry, preview, width, cwd, home, now)
+    resume_expanded_detail_lines(
+        theme,
+        entry,
+        preview,
+        width,
+        context.cwd,
+        context.home,
+        context.now,
+    )
 }
 
 struct ResumeVisibleContent {
@@ -309,12 +317,11 @@ struct ResumeVisibleContent {
 }
 
 fn resume_visible_content(
+    theme: ThemePreference,
     state: &ResumeState,
     list: &ModalListState,
     list_area: Rect,
-    cwd: &Path,
-    home: Option<&Path>,
-    now: SystemTime,
+    context: &ResumeRenderContext<'_>,
 ) -> ResumeVisibleContent {
     let view_rows = list_area.height as usize;
     let prep = prepare_resume_modal(state);
@@ -328,7 +335,7 @@ fn resume_visible_content(
     let details = if rows.is_empty() || list.search_active {
         Vec::new()
     } else {
-        resume_expanded_details(state, &rows, list, inner_w, cwd, home, now)
+        resume_expanded_details(theme, state, &rows, list, inner_w, context)
     };
     ResumeVisibleContent {
         rows,
@@ -852,23 +859,23 @@ fn refresh_with(
 }
 
 fn detail_scroll_max(
+    theme: ThemePreference,
     state: &ResumeState,
     list: &ModalListState,
     area: Rect,
-    cwd: &Path,
-    home: Option<&Path>,
-    now: SystemTime,
+    context: &ResumeRenderContext<'_>,
 ) -> usize {
     if list.search_active {
         return 0;
     }
-    let content = resume_visible_content(state, list, area, cwd, home, now);
+    let content = resume_visible_content(theme, state, list, area, context);
     let total = content.details.len();
     let view = area.height as usize;
     total.saturating_sub(view.saturating_sub(1))
 }
 
 pub(crate) fn scroll_details(
+    theme: ThemePreference,
     state: &ResumeState,
     modal_list: &mut ModalListState,
     delta: i32,
@@ -882,12 +889,15 @@ pub(crate) fn scroll_details(
     }
     let area = list_area(ctx.width, ctx.height, state, modal_list.search_active);
     let content = resume_visible_content(
+        theme,
         state,
         modal_list,
         area,
-        ctx.cwd,
-        dirs::home_dir().as_deref(),
-        SystemTime::now(),
+        &ResumeRenderContext {
+            cwd: ctx.cwd,
+            home: dirs::home_dir().as_deref(),
+            now: SystemTime::now(),
+        },
     );
     let total = content.details.len();
     let view = area.height as usize;
@@ -924,11 +934,13 @@ fn unreadable_summary(unreadable: usize) -> String {
 }
 
 fn paint_resume_tabs(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     tab_area: Rect,
     chrome: &mut ModalWindowState,
     state: &ResumeState,
 ) {
+    let colors = theme.colors();
     if tab_area.width == 0 || tab_area.height == 0 {
         chrome.resume_tab_rects = None;
         return;
@@ -955,10 +967,10 @@ fn paint_resume_tabs(
     };
 
     let active_style = Style::default()
-        .fg(rgb(FG))
-        .bg(rgb(SELECT_BG))
+        .fg(rgb(colors.fg))
+        .bg(rgb(colors.select_bg))
         .add_modifier(Modifier::BOLD);
-    let inactive_style = Style::default().fg(rgb(DIM));
+    let inactive_style = Style::default().fg(rgb(colors.dim));
     let (sessions_style, headless_style) = match state.page {
         ResumePage::Sessions => (active_style, inactive_style),
         ResumePage::Headless => (inactive_style, active_style),
@@ -985,12 +997,12 @@ fn paint_resume_tabs(
     let badge = if state.scanning {
         Some((
             "Scanning…".to_string(),
-            Style::default().fg(rgb(ACCENT_PRIMARY)),
+            Style::default().fg(rgb(colors.accent_primary)),
         ))
     } else if state.unreadable > 0 && state.directory_error.is_none() {
         Some((
             unreadable_summary(state.unreadable),
-            Style::default().fg(rgb(ACCENT_ERROR)),
+            Style::default().fg(rgb(colors.accent_error)),
         ))
     } else {
         None
@@ -1009,16 +1021,20 @@ fn paint_resume_tabs(
 }
 
 fn render_status_modal(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     state: &ResumeState,
     area: Rect,
 ) {
+    let colors = theme.colors();
     let (_, probe_content, _) =
         modal_regions(area, &ModalSizing::compact(), RESUME_EMPTY_SHORTCUTS);
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let bold_fg = Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD);
-    let dim = Style::default().fg(rgb(DIM));
+    let bold_fg = Style::default()
+        .fg(rgb(colors.fg))
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(rgb(colors.dim));
 
     if let Some(error) = state.directory_error.as_deref() {
         lines.push(Line::styled(
@@ -1063,7 +1079,7 @@ fn render_status_modal(
         shortcuts: RESUME_EMPTY_SHORTCUTS,
         sizing,
     };
-    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+    let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
     let content = areas.content;
@@ -1072,11 +1088,11 @@ fn render_status_modal(
     }
     let body_offset = if content.height >= 3 {
         let tab_area = Rect::new(content.x, content.y, content.width, 1);
-        paint_resume_tabs(frame, tab_area, chrome, state);
+        paint_resume_tabs(theme, frame, tab_area, chrome, state);
         2
     } else if content.height >= 2 {
         let tab_area = Rect::new(content.x, content.y, content.width, 1);
-        paint_resume_tabs(frame, tab_area, chrome, state);
+        paint_resume_tabs(theme, frame, tab_area, chrome, state);
         1
     } else {
         0
@@ -1105,6 +1121,7 @@ pub(crate) struct ResumeRenderContext<'a> {
 }
 
 pub(crate) fn render(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
@@ -1114,10 +1131,9 @@ pub(crate) fn render(
 ) {
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
     if state.directory_error.is_some() || state.page_entries().is_empty() {
-        render_status_modal(frame, chrome, state, area);
+        render_status_modal(theme, frame, chrome, state, area);
         return;
     }
-    let ResumeRenderContext { cwd, home, now } = context;
     let prep = prepare_resume_modal(state);
     let groups = resume_modal_groups(&prep);
     let rows = visible_rows_ex(&groups, list, false);
@@ -1130,7 +1146,7 @@ pub(crate) fn render(
         ("Resume session", RESUME_MODAL_SHORTCUTS)
     };
     let details_area = list_area(area.width, area.height, state, list.search_active);
-    let details_scrollable = detail_scroll_max(state, list, details_area, cwd, home, now) > 0;
+    let details_scrollable = detail_scroll_max(theme, state, list, details_area, &context) > 0;
     let shortcuts: Vec<_> = all_shortcuts
         .iter()
         .copied()
@@ -1141,7 +1157,7 @@ pub(crate) fn render(
         shortcuts: &shortcuts,
         sizing: ModalSizing::full().reserve_shortcuts(area, all_shortcuts),
     };
-    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+    let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
     let content = areas.content;
@@ -1151,15 +1167,15 @@ pub(crate) fn render(
     let extra_top = resume_extra_top(content.height);
     if extra_top > 0 {
         let tab_area = Rect::new(content.x, content.y, content.width, 1);
-        paint_resume_tabs(frame, tab_area, chrome, state);
+        paint_resume_tabs(theme, frame, tab_area, chrome, state);
     }
     let Some((search, divider, list_area)) = modal_search_stack(content, extra_top) else {
         return;
     };
     chrome.search_bar_rect = Some(search);
-    paint_search_bar(frame, search, &list.query, list.search_active);
-    paint_search_divider(frame.buffer_mut(), divider);
-    let content = resume_visible_content(state, list, list_area, cwd, home, now);
+    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    paint_search_divider(theme, frame.buffer_mut(), divider);
+    let content = resume_visible_content(theme, state, list, list_area, &context);
     let rows = content.rows;
     let details = content.details;
     let inner_w = content.inner_w;
@@ -1169,7 +1185,7 @@ pub(crate) fn render(
         frame.render_widget(
             Paragraph::new(Span::styled(
                 "No matching sessions",
-                Style::default().fg(rgb(DIM)),
+                Style::default().fg(rgb(theme.colors().dim)),
             ))
             .wrap(Wrap { trim: true }),
             list_area,
@@ -1194,13 +1210,16 @@ pub(crate) fn render(
                 group_id,
                 collapsed,
                 ..
-            } => paint_modal_header(group_id, *collapsed, selected, inner_w, &list.query),
+            } => paint_modal_header(theme, group_id, *collapsed, selected, inner_w, &list.query),
             VisibleRow::Leaf { item_id, .. } => {
                 let entry = resume_entry_for_id(state, item_id);
                 let expanded = selected && !details.is_empty();
                 paint_modal_leaf(
-                    entry.map(|e| e.title.as_str()).unwrap_or(item_id),
-                    entry.map(|e| e.detail.as_str()).unwrap_or(""),
+                    theme,
+                    (
+                        entry.map(|e| e.title.as_str()).unwrap_or(item_id),
+                        entry.map(|e| e.detail.as_str()).unwrap_or(""),
+                    ),
                     selected,
                     inner_w,
                     expanded.then_some(false),
@@ -1239,6 +1258,6 @@ pub(crate) fn render(
         frame.render_widget(Paragraph::new(line), rect);
     }
     if let Some(thumb) = thumb {
-        paint_overlay_scrollbar(frame, list_area, thumb);
+        paint_overlay_scrollbar(theme, frame, list_area, thumb);
     }
 }

@@ -31,6 +31,7 @@ use super::modal_list::{ModalListState, VisibleRow};
 use super::modal_window::{
     modal_list_row_line_with, ModalListRowKind, ModalListRowStyle, ModalWindowState,
 };
+use crate::config::ThemePreference;
 use crate::settings_menu::SettingsSnapshot;
 use crate::tui::clipboard::CopyKind;
 use crate::ui::{InputEvent, OverlayAck, OverlayKind, OverlayOpen, OverlayRefresh};
@@ -852,9 +853,14 @@ impl OverlayHost {
         }
     }
 
-    pub fn scroll_details(&mut self, delta: i32, ctx: OverlayCtx<'_>) -> bool {
+    pub fn scroll_details(
+        &mut self,
+        theme: ThemePreference,
+        delta: i32,
+        ctx: OverlayCtx<'_>,
+    ) -> bool {
         if let Some(state) = self.resume.as_ref() {
-            let consumed = resume::scroll_details(state, &mut self.modal_list, delta, ctx);
+            let consumed = resume::scroll_details(theme, state, &mut self.modal_list, delta, ctx);
             if consumed {
                 if let Some(state) = self.resume.as_mut() {
                     resume::disarm_delete(state);
@@ -1017,6 +1023,7 @@ pub(crate) fn overlay_blocks_modified_char(key: &KeyEvent) -> bool {
 }
 
 pub(crate) fn paint_modal_header(
+    theme: ThemePreference,
     label: &str,
     collapsed: bool,
     selected: bool,
@@ -1024,8 +1031,8 @@ pub(crate) fn paint_modal_header(
     query: &str,
 ) -> Line<'static> {
     modal_list_row_line_with(
-        label,
-        "",
+        theme,
+        (label, ""),
         width,
         selected,
         ModalListRowKind::Header { collapsed },
@@ -1035,8 +1042,8 @@ pub(crate) fn paint_modal_header(
 }
 
 pub(crate) fn paint_modal_leaf(
-    label: &str,
-    right: &str,
+    theme: ThemePreference,
+    (label, right): (&str, &str),
     selected: bool,
     width: usize,
     collapsed: Option<bool>,
@@ -1044,8 +1051,8 @@ pub(crate) fn paint_modal_leaf(
     query: &str,
 ) -> Line<'static> {
     modal_list_row_line_with(
-        label,
-        right,
+        theme,
+        (label, right),
         width,
         selected,
         ModalListRowKind::Leaf { collapsed },

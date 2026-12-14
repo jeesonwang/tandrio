@@ -918,7 +918,7 @@ impl TuiView {
             let rendered = paint_entry_line(line, width, tick, status_tick, false, selected, theme);
             if selected && !highlighted {
                 highlighted = true;
-                lines.push(highlight_selected_line(rendered, width));
+                lines.push(highlight_selected_line(self.theme, rendered, width));
             } else {
                 lines.push(rendered);
             }
@@ -1638,6 +1638,7 @@ impl TuiView {
     }
 
     fn subagent_header_line(&self, width: usize) -> Line<'static> {
+        let colors = self.theme.colors();
         let Some(view) = self.subagent_view_stack.last() else {
             return Line::default();
         };
@@ -1707,14 +1708,16 @@ impl TuiView {
         let mut line = Line::from(vec![
             Span::styled(
                 title,
-                Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(rgb(colors.fg))
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(suffix, Style::default().fg(rgb(palette(self.theme).dim))),
         ]);
         if let Some(cancel) = self.subagent_cancel_status_line() {
             if line.width() + 2 + cancel.width() <= width {
                 line.push_span(Span::raw(" ".repeat(width - line.width() - cancel.width())));
-                line.push_span(Span::styled(cancel, Style::default().fg(rgb(DIM))));
+                line.push_span(Span::styled(cancel, Style::default().fg(rgb(colors.dim))));
             }
         }
         line

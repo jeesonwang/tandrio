@@ -9,6 +9,7 @@ use super::{
     modal_hit, overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx,
     SEARCH_MODAL_SHORTCUTS,
 };
+use crate::config::ThemePreference;
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
     backspace_query, detail_body_skip, detail_hides_title, dismiss_search, ensure_heights_visible,
@@ -21,7 +22,7 @@ use crate::tui::modal_window::{
     ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
-use crate::tui::{help_modal_sections, HelpRow, DIM};
+use crate::tui::{help_modal_sections, HelpRow};
 use crate::ui::InputEvent;
 
 const HELP_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ expand", "Esc close"];
@@ -367,10 +368,10 @@ fn pin_help(
     ensure_help_visible(modal_list, rows, keyboard, commands, inner_w, view_rows);
 }
 
-fn paint_detail_line(text: &str) -> Line<'static> {
+fn paint_detail_line(theme: ThemePreference, text: &str) -> Line<'static> {
     Line::from(Span::styled(
         text.to_string(),
-        Style::default().fg(rgb(DIM)),
+        Style::default().fg(rgb(theme.colors().dim)),
     ))
 }
 
@@ -420,12 +421,14 @@ fn help_modal_groups<'a>(
 }
 
 pub(crate) fn render(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     session_id: &str,
 ) {
+    let colors = theme.colors();
     let cfg = ModalWindowConfig {
         title: "Help",
         shortcuts: if list.search_active {
@@ -436,7 +439,7 @@ pub(crate) fn render(
         sizing: ModalSizing::large(),
     };
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
-    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+    let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
     let content = areas.content;
@@ -459,7 +462,7 @@ pub(crate) fn render(
     let extra = u16::from(content.height >= 5);
     if extra > 0 {
         frame.render_widget(
-            Paragraph::new(Span::styled(session, Style::default().fg(rgb(DIM)))),
+            Paragraph::new(Span::styled(session, Style::default().fg(rgb(colors.dim)))),
             subtitle,
         );
     }
@@ -467,8 +470,8 @@ pub(crate) fn render(
         return;
     };
     chrome.search_bar_rect = Some(search);
-    paint_search_bar(frame, search, &list.query, list.search_active);
-    paint_search_divider(frame.buffer_mut(), divider);
+    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    paint_search_divider(theme, frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
     let list_w = list_area.width as usize;
     let inner_w = content_width(list_w, &rows, list, &keyboard, &commands, view_rows);
@@ -488,7 +491,10 @@ pub(crate) fn render(
     );
     if rows.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
+            Paragraph::new(Span::styled(
+                "No matches",
+                Style::default().fg(rgb(colors.dim)),
+            )),
             list_area,
         );
         return;
@@ -513,6 +519,7 @@ pub(crate) fn render(
                         "Commands"
                     };
                     paint_modal_header(
+                        theme,
                         &format!("{label} ({count})"),
                         *collapsed,
                         selected,
@@ -528,8 +535,8 @@ pub(crate) fn render(
                         help_detail(&keyboard, &commands, group_id, item_id)
                     };
                     paint_modal_leaf(
-                        item_id,
-                        detail,
+                        theme,
+                        (item_id, detail),
                         selected,
                         inner_w,
                         expanded.then_some(false),
@@ -562,13 +569,13 @@ pub(crate) fn render(
                 width: list_area.width,
                 height: 1,
             };
-            frame.render_widget(Paragraph::new(paint_detail_line(&text)), detail_rect);
+            frame.render_widget(Paragraph::new(paint_detail_line(theme, &text)), detail_rect);
             visual = visual.saturating_add(1);
         }
         idx = idx.saturating_add(1);
     }
     if let Some(thumb) = thumb {
-        paint_overlay_scrollbar(frame, list_area, thumb);
+        paint_overlay_scrollbar(theme, frame, list_area, thumb);
     }
 }
 

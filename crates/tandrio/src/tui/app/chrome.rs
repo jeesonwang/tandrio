@@ -2,16 +2,16 @@ use super::*;
 
 const ACTION_SEP: &str = " · ";
 
-fn muted_span(text: impl Into<String>) -> Span<'static> {
-    Span::styled(text.into(), Style::default().fg(rgb(MUTED)))
+fn muted_span(theme: ThemePreference, text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), Style::default().fg(rgb(theme.colors().muted)))
 }
 
-fn key_span(text: impl Into<String>) -> Span<'static> {
-    Span::styled(text.into(), Style::default().fg(rgb(FG)))
+fn key_span(theme: ThemePreference, text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), Style::default().fg(rgb(theme.colors().fg)))
 }
 
 /// Keys use FG, descriptions use MUTED, and separators use the darker DIM.
-fn paint_action_hint(hint: &str) -> Line<'static> {
+fn paint_action_hint(theme: ThemePreference, hint: &str) -> Line<'static> {
     if hint.is_empty() {
         return Line::default();
     }
@@ -21,16 +21,19 @@ fn paint_action_hint(hint: &str) -> Line<'static> {
             continue;
         }
         if index > 0 && !spans.is_empty() {
-            spans.push(Span::styled(ACTION_SEP, Style::default().fg(rgb(DIM))));
+            spans.push(Span::styled(
+                ACTION_SEP,
+                Style::default().fg(rgb(theme.colors().dim)),
+            ));
         }
         match item.split_once(' ') {
             Some((key, rest)) => {
                 if !key.is_empty() {
-                    spans.push(key_span(key));
+                    spans.push(key_span(theme, key));
                 }
-                spans.push(muted_span(format!(" {rest}")));
+                spans.push(muted_span(theme, format!(" {rest}")));
             }
-            None => spans.push(key_span(item)),
+            None => spans.push(key_span(theme, item)),
         }
     }
     Line::from(spans)
@@ -169,6 +172,7 @@ fn list_action_hints(has_rows: bool, action: Option<&str>, exit: &str) -> Action
 impl TuiView {
     pub(super) fn prepare_status_line(&self, width: usize) -> Line<'static> {
         compose_status_line(
+            self.theme,
             &StatusLineInput {
                 model_id: &self.model,
                 provider: &self.model_provider,
@@ -527,6 +531,6 @@ impl TuiView {
         } else {
             truncate_ellipsis(hints.compact.split(ACTION_SEP).next().unwrap_or(""), width)
         };
-        paint_action_hint(&hint)
+        paint_action_hint(self.theme, &hint)
     }
 }

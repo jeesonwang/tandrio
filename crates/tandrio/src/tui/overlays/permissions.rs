@@ -3,6 +3,7 @@ use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::tui::card::plain_selection_row_with_detail;
 use crate::ui::InputEvent;
 
@@ -106,7 +107,11 @@ pub(crate) fn is_current(state: &PermissionsState) -> bool {
         .is_some_and(|(mode, _, _)| *mode == state.configured)
 }
 
-pub(crate) fn render(state: &PermissionsState, content_w: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(
+    theme: ThemePreference,
+    state: &PermissionsState,
+    content_w: usize,
+) -> Vec<Line<'static>> {
     PERMISSION_CHOICES
         .iter()
         .map(|(mode, token, detail)| {
@@ -141,7 +146,13 @@ pub(crate) fn render(state: &PermissionsState, content_w: usize) -> Vec<Line<'st
             } else {
                 short
             };
-            plain_selection_row_with_detail(&label, detail, content_w, detail.len() <= available)
+            plain_selection_row_with_detail(
+                theme,
+                &label,
+                detail,
+                content_w,
+                detail.len() <= available,
+            )
         })
         .collect()
 }
@@ -162,7 +173,7 @@ mod tests {
         );
         // "· accept-edits   " has display width 17 (+ 1 separating space = 18);
         // 44 - 18 = 26 fits "Limited by workspace trust" (26 cols) exactly.
-        let rows = render(&limited, 44);
+        let rows = render(ThemePreference::Oscura, &limited, 44);
         assert!(
             row_text(&rows[1]).contains("Limited by workspace trust"),
             "{:?}",
@@ -175,7 +186,7 @@ mod tests {
         );
         // "✓ default        " has display width 17 (+ 1 separating space = 18);
         // 47 - 18 = 29 fits "Ask before edits and commands" (29 cols) exactly.
-        let rows = render(&default, 47);
+        let rows = render(ThemePreference::Oscura, &default, 47);
         assert!(
             row_text(&rows[0]).contains("Ask before edits and commands"),
             "{:?}",

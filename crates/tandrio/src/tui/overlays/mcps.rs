@@ -12,6 +12,7 @@ use super::{
     modal_hit, overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx,
     SEARCH_MODAL_SHORTCUTS,
 };
+use crate::config::ThemePreference;
 use crate::extensions_ui::{mcp_group_header, mcp_modal_group, truncate_ellipsis, McpModalGroup};
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
@@ -23,7 +24,6 @@ use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_empty_modal,
     render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
-use crate::tui::DIM;
 use crate::ui::{InputEvent, McpsOverlayRow};
 
 const MCPS_MODAL_SHORTCUTS: &[&str] = &[
@@ -219,10 +219,10 @@ fn mcp_status_label(status: McpServerStatus) -> &'static str {
     }
 }
 
-fn dim_overlay_line(text: &str, inner_width: usize) -> Line<'static> {
+fn dim_overlay_line(theme: ThemePreference, text: &str, inner_width: usize) -> Line<'static> {
     Line::from(Span::styled(
         truncate_ellipsis(text, inner_width),
-        Style::default().fg(rgb(DIM)),
+        Style::default().fg(rgb(theme.colors().dim)),
     ))
 }
 
@@ -551,6 +551,7 @@ pub(crate) fn scroll_details(
 }
 
 pub(crate) fn render(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
@@ -559,6 +560,7 @@ pub(crate) fn render(
 ) {
     if overlay.servers.is_empty() {
         render_empty_modal(
+            theme,
             frame,
             chrome,
             "MCP servers",
@@ -593,7 +595,7 @@ pub(crate) fn render(
         shortcuts: &shortcuts,
         sizing: ModalSizing::large().reserve_shortcuts(area, all_shortcuts),
     };
-    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+    let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
     let content = areas.content;
@@ -604,8 +606,8 @@ pub(crate) fn render(
         return;
     };
     chrome.search_bar_rect = Some(search);
-    paint_search_bar(frame, search, &list.query, list.search_active);
-    paint_search_divider(frame.buffer_mut(), divider);
+    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    paint_search_divider(theme, frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
     ensure_mcps_visible(list, &rows, overlay, view_rows);
     let detail_max = selected_row(&rows, list)
@@ -625,7 +627,10 @@ pub(crate) fn render(
     };
     if rows.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
+            Paragraph::new(Span::styled(
+                "No matches",
+                Style::default().fg(rgb(theme.colors().dim)),
+            )),
             list_area,
         );
         return;
@@ -642,6 +647,7 @@ pub(crate) fn render(
                 count,
                 collapsed,
             } => paint_modal_header(
+                theme,
                 &mcp_group_header(mcp_group_from_id(group_id), *count),
                 *collapsed,
                 selected,
@@ -655,8 +661,8 @@ pub(crate) fn render(
                 .map(|server| {
                     let (label, right) = mcps_server_columns(server);
                     paint_modal_leaf(
-                        &label,
-                        &right,
+                        theme,
+                        (&label, &right),
                         selected,
                         inner_w,
                         Some(!overlay.expanded.contains(item_id)),
@@ -666,8 +672,8 @@ pub(crate) fn render(
                 })
                 .unwrap_or_else(|| {
                     paint_modal_leaf(
-                        item_id,
-                        "",
+                        theme,
+                        (item_id, ""),
                         selected,
                         inner_w,
                         None,
@@ -722,7 +728,7 @@ pub(crate) fn render(
                             height: 1,
                         };
                         frame.render_widget(
-                            Paragraph::new(dim_overlay_line(&text, inner_w)),
+                            Paragraph::new(dim_overlay_line(theme, &text, inner_w)),
                             tool_rect,
                         );
                         visual = visual.saturating_add(1);
@@ -733,6 +739,6 @@ pub(crate) fn render(
         idx = idx.saturating_add(1);
     }
     if let Some(thumb) = thumb {
-        paint_overlay_scrollbar(frame, list_area, thumb);
+        paint_overlay_scrollbar(theme, frame, list_area, thumb);
     }
 }

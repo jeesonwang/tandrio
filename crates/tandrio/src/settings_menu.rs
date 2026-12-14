@@ -64,7 +64,7 @@ pub fn description(id: SettingId) -> &'static str {
         SettingId::Threshold => "Context percent that starts the next auto-compact.",
         SettingId::RunEdit => "How new and restored Run and Edit cards start.",
         SettingId::Timestamps => "Clock on each user message. Off hides every timestamp.",
-        SettingId::Theme => "oscura uses the dark palette. terminal uses the terminal background.",
+        SettingId::Theme => "oscura (dark), terminal (native), paper (light), neon-pink (dark), kitty-pink (light).",
         SettingId::WorktreeMode => "How /new and /fork behave inside a Git repository (ask, always, never).",
         SettingId::WorktreeCloneDeps => "Copy-on-write clone gitignored dependency directories (target, node_modules) into new worktrees.",
     }
@@ -118,7 +118,10 @@ pub fn cycle(snapshot: &SettingsSnapshot, id: SettingId) -> SettingsSnapshot {
         SettingId::Theme => {
             next.theme = match snapshot.theme {
                 ThemePreference::Oscura => ThemePreference::Terminal,
-                ThemePreference::Terminal => ThemePreference::Oscura,
+                ThemePreference::Terminal => ThemePreference::Paper,
+                ThemePreference::Paper => ThemePreference::NeonPink,
+                ThemePreference::NeonPink => ThemePreference::KittyPink,
+                ThemePreference::KittyPink => ThemePreference::Oscura,
             };
         }
         SettingId::WorktreeMode => {
@@ -325,8 +328,16 @@ mod tests {
         assert_eq!(snap.show_timestamps, ShowTimestamps::Off);
         snap = cycle(&snap, SettingId::Timestamps);
         assert_eq!(snap.show_timestamps, ShowTimestamps::On);
-        snap = cycle(&snap, SettingId::Theme);
-        assert_eq!(snap.theme, ThemePreference::Terminal);
+        for theme in [
+            ThemePreference::Terminal,
+            ThemePreference::Paper,
+            ThemePreference::NeonPink,
+            ThemePreference::KittyPink,
+            ThemePreference::Oscura,
+        ] {
+            snap = cycle(&snap, SettingId::Theme);
+            assert_eq!(snap.theme, theme);
+        }
         snap = cycle(&snap, SettingId::WorktreeMode);
         assert_eq!(snap.worktree_mode, WorktreePreference::Always);
         snap = cycle(&snap, SettingId::WorktreeMode);

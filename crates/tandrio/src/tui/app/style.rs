@@ -4,12 +4,16 @@ pub(super) fn rgb(c: (u8, u8, u8)) -> Color {
     Color::Rgb(c.0, c.1, c.2)
 }
 
-pub(super) fn highlight_selected_line(mut line: Line<'static>, width: usize) -> Line<'static> {
+pub(super) fn highlight_selected_line(
+    theme: ThemePreference,
+    mut line: Line<'static>,
+    width: usize,
+) -> Line<'static> {
     let used = line.width();
     if used < width {
         line.push_span(Span::raw(" ".repeat(width - used)));
     }
-    line.patch_style(Style::default().bg(rgb(SELECT_BG)))
+    line.patch_style(Style::default().bg(rgb(theme.colors().select_bg)))
 }
 
 #[cfg(test)]
@@ -21,27 +25,30 @@ pub(super) fn reset_bg() -> Color {
 }
 
 pub(super) fn permission_mode_style(
+    theme: ThemePreference,
     bypass: bool,
     accept_edits: bool,
     auto_approve: bool,
 ) -> Option<Style> {
+    let colors = theme.colors();
     let color = if bypass {
-        FAILED
+        colors.failed
     } else if auto_approve {
-        RUNNING
+        colors.running
     } else if accept_edits {
-        WRITING
+        colors.writing
     } else {
         return None;
     };
     Some(Style::default().fg(rgb(color)))
 }
 
-pub(super) fn paint_toast(text: &str, kind: ToastKind) -> Line<'static> {
+pub(super) fn paint_toast(theme: ThemePreference, text: &str, kind: ToastKind) -> Line<'static> {
+    let colors = theme.colors();
     let color = match kind {
-        ToastKind::Info => ACCENT_PRIMARY,
-        ToastKind::Danger => FAILED,
-        ToastKind::Permission => WRITING,
+        ToastKind::Info => colors.accent_primary,
+        ToastKind::Danger => colors.failed,
+        ToastKind::Permission => colors.writing,
     };
     Line::from(Span::styled(
         text.to_string(),
@@ -49,7 +56,8 @@ pub(super) fn paint_toast(text: &str, kind: ToastKind) -> Line<'static> {
     ))
 }
 
-pub(crate) fn compose_style(
+#[cfg(test)]
+pub(super) fn compose_style(
     line: LineStyle,
     span: &SpanStyle,
     header: Option<HeaderPresentation>,
@@ -58,7 +66,7 @@ pub(crate) fn compose_style(
     compose_style_with_theme(ThemePreference::Oscura, line, span, header, selected)
 }
 
-pub(super) fn compose_style_with_theme(
+pub(crate) fn compose_style_with_theme(
     theme: ThemePreference,
     line: LineStyle,
     span: &SpanStyle,
@@ -78,43 +86,44 @@ pub(super) fn compose_header_style(
     header: HeaderPresentation,
     selected: bool,
 ) -> Style {
+    let colors = palette(theme);
     if matches!(
         span.role,
         SpanRole::AgentIndicator | SpanRole::AgentReplyIndicator
     ) {
         let color = match line {
-            LineStyle::ToolHeader(ToolStatus::Running) => RUNNING,
-            LineStyle::ToolHeader(ToolStatus::Ok) if header.status_diamond => ACCENT_SUCCESS,
-            LineStyle::ToolHeader(ToolStatus::Failed) => ACCENT_ERROR,
-            _ => MUTED,
+            LineStyle::ToolHeader(ToolStatus::Running) => colors.running,
+            LineStyle::ToolHeader(ToolStatus::Ok) if header.status_diamond => colors.accent_success,
+            LineStyle::ToolHeader(ToolStatus::Failed) => colors.accent_error,
+            _ => colors.muted,
         };
-        return compose_status_style(rgb(color), span);
+        return compose_status_style(theme, rgb(color), span);
     }
     if span.role == SpanRole::AgentLabel {
-        return compose_status_style(rgb(FG), span);
+        return compose_status_style(theme, rgb(colors.fg), span);
     }
     if matches!(span.role, SpanRole::ToolFailed) {
-        return compose_status_style(rgb(FAILED), span);
+        return compose_status_style(theme, rgb(colors.failed), span);
     }
     if matches!(span.role, SpanRole::ToolRunning) {
-        return compose_status_style(rgb(RUNNING), span);
+        return compose_status_style(theme, rgb(colors.running), span);
     }
     if header.status_diamond && span.role == SpanRole::ToolIndicator {
         if let LineStyle::ToolHeader(status) = line {
             let color = match status {
-                ToolStatus::Ok if selected || header.expanded => rgb(ACCENT_SUCCESS),
-                ToolStatus::Ok => dim_accent(theme, ACCENT_SUCCESS),
-                ToolStatus::Failed if selected || header.expanded => rgb(ACCENT_ERROR),
-                ToolStatus::Failed => dim_accent(theme, ACCENT_ERROR),
-                ToolStatus::Running => rgb(RUNNING),
+                ToolStatus::Ok if selected || header.expanded => rgb(colors.accent_success),
+                ToolStatus::Ok => dim_accent(theme, colors.accent_success),
+                ToolStatus::Failed if selected || header.expanded => rgb(colors.accent_error),
+                ToolStatus::Failed => dim_accent(theme, colors.accent_error),
+                ToolStatus::Running => rgb(colors.running),
             };
-            return compose_status_style(color, span);
+            return compose_status_style(theme, color, span);
         }
     }
     if !matches!(line, LineStyle::ToolHeader(_)) {
         let mut style = compose_body_style(theme, line, span);
         if span.role == SpanRole::ToolIndicator {
-            style = style.fg(rgb(DIM));
+            style = style.fg(rgb(colors.dim));
         }
         return style;
     }
@@ -122,7 +131,7 @@ pub(super) fn compose_header_style(
         || (header.expanded
             && (header.group || header.status_diamond || header.keep_expanded_bright));
     if !bright {
-        let mut style = Style::default().fg(rgb(MUTED));
+        let mut style = Style::default().fg(rgb(colors.muted));
         if span.bold {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -130,9 +139,9 @@ pub(super) fn compose_header_style(
     }
     let mut style = compose_body_style(theme, line, span);
     if span.role == SpanRole::ToolIndicator || (header.group && span.role == SpanRole::Plain) {
-        style = style.fg(rgb(FG)).add_modifier(Modifier::BOLD);
+        style = style.fg(rgb(colors.fg)).add_modifier(Modifier::BOLD);
     } else if span.role == SpanRole::Plain {
-        style = style.fg(rgb(FG));
+        style = style.fg(rgb(colors.fg));
         if span.bold {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -140,10 +149,10 @@ pub(super) fn compose_header_style(
     style
 }
 
-pub(super) fn compose_status_style(color: Color, span: &SpanStyle) -> Style {
+fn compose_status_style(theme: ThemePreference, color: Color, span: &SpanStyle) -> Style {
     let mut style = Style::default().fg(color);
     if let Some(bg) = span.bg {
-        style = style.bg(terminal_color(bg));
+        style = style.bg(terminal_color(theme, bg));
     }
     if span.bold {
         style = style.add_modifier(Modifier::BOLD);
@@ -175,17 +184,19 @@ pub(super) fn compose_body_style(
     let colors = palette(theme);
     let text_fg = body_text_fg(theme);
     let mut style = match line {
-        LineStyle::User => Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
+        LineStyle::User => Style::default()
+            .fg(rgb(theme.user_row().text))
+            .bg(rgb(colors.user_bg)),
         LineStyle::Heading => Style::default().fg(text_fg).add_modifier(Modifier::BOLD),
-        LineStyle::ToolHeader(_) => Style::default().fg(rgb(FG)),
-        LineStyle::ToolOutput => Style::default().fg(rgb(TOOL_OUTPUT)),
+        LineStyle::ToolHeader(_) => Style::default().fg(rgb(colors.fg)),
+        LineStyle::ToolOutput => Style::default().fg(rgb(colors.tool_output)),
         LineStyle::System(SystemKind::Info) => Style::default().fg(rgb(colors.fg_secondary)),
-        LineStyle::System(SystemKind::Error) => Style::default().fg(rgb(FAILED)),
+        LineStyle::System(SystemKind::Error) => Style::default().fg(rgb(colors.failed)),
         LineStyle::Plain => Style::default().fg(text_fg),
     };
     match span.role {
         SpanRole::InlineCode | SpanRole::CodeBlock => {
-            style = style.fg(rgb(ACCENT_PRIMARY));
+            style = style.fg(rgb(colors.accent_primary));
         }
         SpanRole::ToolPath => {
             style = style.fg(rgb(colors.tool_path));
@@ -194,37 +205,37 @@ pub(super) fn compose_body_style(
             style = style.fg(rgb(colors.fg_secondary));
         }
         SpanRole::ToolPrompt | SpanRole::ToolAuxiliary => {
-            style = style.fg(rgb(DIM));
+            style = style.fg(rgb(colors.dim));
         }
         SpanRole::ToolDiffMeta => {
-            style = style.fg(rgb(DIFF_META));
+            style = style.fg(rgb(colors.diff_meta));
         }
         SpanRole::ToolDiffHunk => {
-            style = style.fg(rgb(DIFF_HUNK));
+            style = style.fg(rgb(colors.diff_hunk));
         }
         SpanRole::ToolDiffInsert => {
-            style = style.fg(rgb(DIFF_INSERT));
+            style = style.fg(rgb(colors.diff_insert));
         }
         SpanRole::ToolDiffDelete => {
-            style = style.fg(rgb(DIFF_DELETE));
+            style = style.fg(rgb(colors.diff_delete));
         }
         SpanRole::ToolNumber | SpanRole::ToolMatch => {
-            style = style.fg(rgb(TOOL_NUMBER));
+            style = style.fg(rgb(colors.tool_number));
         }
         SpanRole::ToolCommand => {
-            style = style.fg(rgb(RUNNING));
+            style = style.fg(rgb(colors.running));
         }
         SpanRole::ToolString => {
-            style = style.fg(rgb(WRITING));
+            style = style.fg(rgb(colors.writing));
         }
         SpanRole::ToolVariable => {
-            style = style.fg(rgb(ACCENT_PRIMARY));
+            style = style.fg(rgb(colors.accent_primary));
         }
         SpanRole::ToolRunning => {
-            style = style.fg(rgb(RUNNING));
+            style = style.fg(rgb(colors.running));
         }
         SpanRole::ToolFailed => {
-            style = style.fg(rgb(FAILED));
+            style = style.fg(rgb(colors.failed));
         }
         SpanRole::ToolOperator
         | SpanRole::ToolKeyword
@@ -239,10 +250,10 @@ pub(super) fn compose_body_style(
         | SpanRole::StreamingTail => {}
     }
     if let Some(fg) = span.fg {
-        style = style.fg(terminal_color(fg));
+        style = style.fg(terminal_color(theme, fg));
     }
     if let Some(bg) = span.bg {
-        style = style.bg(terminal_color(bg));
+        style = style.bg(terminal_color(theme, bg));
     }
     if span.bold {
         style = style.add_modifier(Modifier::BOLD);
@@ -262,9 +273,14 @@ pub(super) fn compose_body_style(
     style
 }
 
-pub(super) fn terminal_color(color: TerminalColor) -> Color {
+fn terminal_color(theme: ThemePreference, color: TerminalColor) -> Color {
     match color {
         TerminalColor::Indexed(index) => Color::Indexed(index),
         TerminalColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        TerminalColor::Syntax(r, g, b) => {
+            rgb(crate::tui::syntax_highlight::syntax_rgb(theme, (r, g, b)))
+        }
+        TerminalColor::DiffInsertBg => rgb(palette(theme).diff_insert_bg),
+        TerminalColor::DiffDeleteBg => rgb(palette(theme).diff_delete_bg),
     }
 }

@@ -406,7 +406,7 @@ impl TuiView {
             cwd: &self.cwd,
             subagents: &self.subagents,
         };
-        self.overlays.scroll_details(delta, ctx)
+        self.overlays.scroll_details(self.theme, delta, ctx)
     }
 
     #[cfg(test)]

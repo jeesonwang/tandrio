@@ -9,6 +9,7 @@ use super::{
     modal_hit, overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx,
     SEARCH_MODAL_SHORTCUTS,
 };
+use crate::config::ThemePreference;
 use crate::settings_menu::{description, group_of, rows, SettingId, SettingsSnapshot};
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
@@ -21,8 +22,8 @@ use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
     ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
+use crate::tui::permission_label;
 use crate::tui::wrap::wrap_display;
-use crate::tui::{permission_label, DIM};
 use crate::ui::InputEvent;
 
 const SETTINGS_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ expand", "Enter cycle", "Esc close"];
@@ -288,6 +289,7 @@ fn pin_settings(modal_list: &mut ModalListState, rows: &[VisibleRow], term_w: u1
 }
 
 fn paint_settings_row(
+    theme: ThemePreference,
     snapshot: &SettingsSnapshot,
     row: &VisibleRow,
     selected: bool,
@@ -301,6 +303,7 @@ fn paint_settings_row(
             count,
             collapsed,
         } => paint_modal_header(
+            theme,
             &format!("{group_id} ({count})"),
             *collapsed,
             selected,
@@ -310,8 +313,8 @@ fn paint_settings_row(
         VisibleRow::Leaf { item_id, .. } => {
             let Some((label, id)) = find_leaf(item_id) else {
                 return paint_modal_leaf(
-                    item_id,
-                    "",
+                    theme,
+                    (item_id, ""),
                     selected,
                     width,
                     None,
@@ -321,8 +324,8 @@ fn paint_settings_row(
             };
             let value = value_text(snapshot, id);
             paint_modal_leaf(
-                label,
-                &value,
+                theme,
+                (label, &value),
                 selected,
                 width,
                 Some(!expanded),
@@ -333,10 +336,10 @@ fn paint_settings_row(
     }
 }
 
-fn paint_description_line(text: &str) -> Line<'static> {
+fn paint_description_line(theme: ThemePreference, text: &str) -> Line<'static> {
     Line::from(Span::styled(
         text.to_string(),
-        Style::default().fg(rgb(DIM)),
+        Style::default().fg(rgb(theme.colors().dim)),
     ))
 }
 
@@ -530,6 +533,7 @@ pub(crate) fn push_query_chars(
 }
 
 pub(crate) fn render(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
@@ -546,7 +550,7 @@ pub(crate) fn render(
         sizing: ModalSizing::large(),
     };
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
-    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+    let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
     let content = areas.content;
@@ -561,8 +565,8 @@ pub(crate) fn render(
         return;
     };
     chrome.search_bar_rect = Some(search);
-    paint_search_bar(frame, search, &list.query, list.search_active);
-    paint_search_divider(frame.buffer_mut(), divider);
+    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    paint_search_divider(theme, frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
     let list_w = list_area.width as usize;
     let inner_w = content_width(list_w, &rows, list, view_rows);
@@ -583,7 +587,7 @@ pub(crate) fn render(
         frame.render_widget(
             Paragraph::new(Span::styled(
                 "No matches",
-                ratatui::style::Style::default().fg(rgb(DIM)),
+                ratatui::style::Style::default().fg(rgb(theme.colors().dim)),
             )),
             list_area,
         );
@@ -601,7 +605,15 @@ pub(crate) fn render(
         };
         let hide_title = detail_hides_title(selected, view_rows, list.detail_scroll);
         if !hide_title {
-            let line = paint_settings_row(snapshot, row, selected, expanded, inner_w, &list.query);
+            let line = paint_settings_row(
+                theme,
+                snapshot,
+                row,
+                selected,
+                expanded,
+                inner_w,
+                &list.query,
+            );
             let row_rect = Rect {
                 x: list_area.x,
                 y: list_area.y.saturating_add(visual as u16),
@@ -630,7 +642,7 @@ pub(crate) fn render(
                             height: 1,
                         };
                         frame.render_widget(
-                            Paragraph::new(paint_description_line(&text)),
+                            Paragraph::new(paint_description_line(theme, &text)),
                             desc_rect,
                         );
                         visual = visual.saturating_add(1);
@@ -641,7 +653,7 @@ pub(crate) fn render(
         idx = idx.saturating_add(1);
     }
     if let Some(thumb) = thumb {
-        paint_overlay_scrollbar(frame, list_area, thumb);
+        paint_overlay_scrollbar(theme, frame, list_area, thumb);
     }
 }
 
@@ -672,7 +684,7 @@ fn render_lines(snapshot: &SettingsSnapshot, width: usize) -> Vec<String> {
     visible_rows(&groups, &list)
         .iter()
         .map(|row| {
-            paint_settings_row(snapshot, row, false, false, width, "")
+            paint_settings_row(snapshot.theme, snapshot, row, false, false, width, "")
                 .spans
                 .iter()
                 .map(|span| span.content.as_ref())
@@ -716,6 +728,21 @@ mod tests {
     }
 
     #[test]
+    fn theme_row_shows_the_selected_palette_after_each_cycle() {
+        let mut snapshot = sample_snapshot();
+        for name in ["terminal", "paper", "neon-pink", "kitty-pink", "oscura"] {
+            snapshot = crate::settings_menu::cycle(&snapshot, SettingId::Theme);
+            let lines = render_lines(&snapshot, 80);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Theme") && line.contains(name)),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
     fn settings_render_shows_group_and_value() {
         let lines = render_lines(&sample_snapshot(), 80);
         let text = lines.join("\n");
@@ -738,6 +765,7 @@ mod tests {
             };
             lines.push(
                 paint_settings_row(
+                    snapshot.theme,
                     snapshot,
                     row,
                     index == list.selected,

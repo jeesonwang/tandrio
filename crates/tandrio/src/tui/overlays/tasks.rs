@@ -7,6 +7,7 @@ use ratatui::Frame;
 use tools::{LogAvailability, TaskLogPage, TaskPhase, TaskRecordSnapshot, TerminationReason};
 
 use super::{overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::tui::modal_window::{
     render_empty_modal, render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig,
     ModalWindowState,
@@ -447,6 +448,7 @@ pub(crate) fn format_log_availability(avail: &LogAvailability) -> &'static str {
 }
 
 pub(crate) fn paint_task_row(
+    theme: ThemePreference,
     task: &TaskRecordSnapshot,
     selected: bool,
     width: usize,
@@ -467,8 +469,8 @@ pub(crate) fn paint_task_row(
     let log_avail = format_log_availability(&task.log_availability);
     let right = format!("{duration}  {status}  log: {log_avail}");
     paint_modal_leaf(
-        &label,
-        &right,
+        theme,
+        (&label, &right),
         selected,
         width,
         None,
@@ -478,6 +480,7 @@ pub(crate) fn paint_task_row(
 }
 
 pub(crate) fn render(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     hits: &mut Vec<(usize, Rect, Option<String>)>,
@@ -486,6 +489,7 @@ pub(crate) fn render(
     hits.clear();
     if state.is_list_view() && state.tasks.is_empty() {
         render_empty_modal(
+            theme,
             frame,
             chrome,
             "Background Tasks",
@@ -514,11 +518,12 @@ pub(crate) fn render(
                 shortcuts,
                 sizing,
             };
-            let Some(content_area) = render_modal_window(frame.buffer_mut(), area, chrome, &config)
+            let Some(content_area) =
+                render_modal_window(theme, frame.buffer_mut(), area, chrome, &config)
             else {
                 return;
             };
-            render_list_view(frame.buffer_mut(), content_area.content, hits, state);
+            render_list_view(theme, frame.buffer_mut(), content_area.content, hits, state);
         }
         TasksViewMode::LogPage {
             owner_session_id,
@@ -549,7 +554,8 @@ pub(crate) fn render(
                 shortcuts,
                 sizing,
             };
-            let Some(content_area) = render_modal_window(frame.buffer_mut(), area, chrome, &config)
+            let Some(content_area) =
+                render_modal_window(theme, frame.buffer_mut(), area, chrome, &config)
             else {
                 return;
             };
@@ -557,6 +563,7 @@ pub(crate) fn render(
                 .log_wrap_width
                 .set(content_area.content.width as usize);
             render_log_page_view(
+                theme,
                 frame.buffer_mut(),
                 content_area.content,
                 task_id,
@@ -568,6 +575,7 @@ pub(crate) fn render(
 }
 
 fn render_list_view(
+    theme: ThemePreference,
     buf: &mut ratatui::buffer::Buffer,
     content: Rect,
     hits: &mut Vec<(usize, Rect, Option<String>)>,
@@ -580,8 +588,8 @@ fn render_list_view(
 
     if state.tasks.is_empty() {
         let line = paint_modal_leaf(
-            "No background tasks",
-            "",
+            theme,
+            ("No background tasks", ""),
             false,
             width,
             None,
@@ -620,6 +628,7 @@ fn render_list_view(
         all_lines.push((
             None,
             paint_modal_header(
+                theme,
                 &format!("{name} ({})", items.len()),
                 false,
                 false,
@@ -632,7 +641,7 @@ fn render_list_view(
             if is_sel {
                 selected_visual_idx = all_lines.len();
             }
-            all_lines.push((Some(task_idx), paint_task_row(task, is_sel, width)));
+            all_lines.push((Some(task_idx), paint_task_row(theme, task, is_sel, width)));
         }
     }
 
@@ -671,6 +680,7 @@ fn render_list_view(
 }
 
 fn render_log_page_view(
+    theme: ThemePreference,
     buf: &mut ratatui::buffer::Buffer,
     content: Rect,
     task_id: &str,
@@ -683,10 +693,15 @@ fn render_log_page_view(
     let width = content.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
+    let colors = theme.colors();
+    let (r, g, b) = colors.dim;
+    let hint = Style::default().fg(ratatui::style::Color::Rgb(r, g, b));
+    let (r, g, b) = colors.border_muted;
+    let divider = Style::default().fg(ratatui::style::Color::Rgb(r, g, b));
     let Some(page) = page else {
         lines.push(Line::from(Span::styled(
             format!("Loading log for task {task_id}..."),
-            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
+            hint,
         )));
         for (i, line) in lines.into_iter().take(content.height as usize).enumerate() {
             let row_area = Rect {
@@ -711,40 +726,25 @@ fn render_log_page_view(
     )]));
 
     let mut note_spans = vec![
-        Span::styled(
-            "Log status: ",
-            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
-        ),
+        Span::styled("Log status: ", hint),
         Span::styled(
             format_log_availability(&page.log_availability),
             Style::default(),
         ),
     ];
     if let LogAvailability::Incomplete(reason) = &page.log_availability {
-        note_spans.push(Span::styled(
-            format!(" ({reason})"),
-            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
-        ));
+        note_spans.push(Span::styled(format!(" ({reason})"), hint));
     }
     if let Some(note) = &page.integrity_note {
-        note_spans.push(Span::styled(
-            " | Note: ",
-            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
-        ));
+        note_spans.push(Span::styled(" | Note: ", hint));
         note_spans.push(Span::styled(note.clone(), Style::default()));
     }
     lines.push(Line::from(note_spans));
 
-    lines.push(Line::from(Span::styled(
-        "─".repeat(width),
-        Style::default().fg(ratatui::style::Color::Rgb(80, 80, 80)),
-    )));
+    lines.push(Line::from(Span::styled("─".repeat(width), divider)));
 
     if page.content.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "(no output)",
-            Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
-        )));
+        lines.push(Line::from(Span::styled("(no output)", hint)));
     } else {
         for row in crate::tui::wrap::wrap_display(&page.content, width)
             .into_iter()
@@ -858,7 +858,14 @@ mod regression_tests {
         assert_eq!(*scroll, 3);
         let area = Rect::new(0, 0, 20, 8);
         let mut buf = ratatui::buffer::Buffer::empty(area);
-        render_log_page_view(&mut buf, area, "t", page.as_ref(), *scroll);
+        render_log_page_view(
+            ThemePreference::Oscura,
+            &mut buf,
+            area,
+            "t",
+            page.as_ref(),
+            *scroll,
+        );
         let rendered: String = buf.content.iter().map(|cell| cell.symbol()).collect();
         assert!(rendered.contains("TAILMARK"), "{rendered}");
     }
@@ -899,7 +906,7 @@ mod regression_tests {
 
         // Running selected -> shows "x stop" and records 2 task row hits (headers excluded).
         terminal
-            .draw(|f| render(f, &mut chrome, &mut hits, &state))
+            .draw(|f| render(ThemePreference::Oscura, f, &mut chrome, &mut hits, &state))
             .unwrap();
         let screen: String = terminal
             .backend()
@@ -916,7 +923,7 @@ mod regression_tests {
         // Select Terminal -> hides "x stop".
         state.selected = 1;
         terminal
-            .draw(|f| render(f, &mut chrome, &mut hits, &state))
+            .draw(|f| render(ThemePreference::Oscura, f, &mut chrome, &mut hits, &state))
             .unwrap();
         let screen: String = terminal
             .backend()

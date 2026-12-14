@@ -19,12 +19,15 @@ fn mention_part_at(
     None
 }
 
-fn mention_span_style(part: Option<MentionChipPart>) -> Style {
+fn mention_span_style(theme: ThemePreference, part: Option<MentionChipPart>) -> Style {
+    let colors = theme.colors();
     match part {
         None => Style::default(),
-        Some(MentionChipPart::At | MentionChipPart::RangeSep) => Style::default().fg(rgb(DIM)),
-        Some(MentionChipPart::Path) => Style::default().fg(rgb(TOOL_PATH)),
-        Some(MentionChipPart::Range) => Style::default().fg(rgb(TOOL_NUMBER)),
+        Some(MentionChipPart::At | MentionChipPart::RangeSep) => {
+            Style::default().fg(rgb(colors.dim))
+        }
+        Some(MentionChipPart::Path) => Style::default().fg(rgb(colors.tool_path)),
+        Some(MentionChipPart::Range) => Style::default().fg(rgb(colors.tool_number)),
     }
 }
 
@@ -61,17 +64,19 @@ fn input_paint_at(
     InputPaint::Plain
 }
 
-fn input_paint_style(paint: InputPaint) -> Style {
+fn input_paint_style(theme: ThemePreference, paint: InputPaint) -> Style {
+    let colors = theme.colors();
     match paint {
         InputPaint::Plain => Style::default(),
-        InputPaint::Mention(part) => mention_span_style(Some(part)),
-        InputPaint::Slash => Style::default().fg(rgb(ACCENT_PRIMARY)),
-        InputPaint::Image => Style::default().fg(rgb(FG)),
+        InputPaint::Mention(part) => mention_span_style(theme, Some(part)),
+        InputPaint::Slash => Style::default().fg(rgb(colors.accent_primary)),
+        InputPaint::Image => Style::default().fg(rgb(colors.fg)),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_input(
+    theme: ThemePreference,
     buffer: &str,
     cursor: usize,
     inner_width: usize,
@@ -138,7 +143,7 @@ pub(crate) fn layout_input(
                 .filter(|(text, _)| !text.is_empty())
                 .map(|(text, paint)| match paint {
                     InputPaint::Plain => Span::raw(text.clone()),
-                    _ => Span::styled(text.clone(), input_paint_style(*paint)),
+                    _ => Span::styled(text.clone(), input_paint_style(theme, *paint)),
                 })
                 .collect();
             if show_ghost && abs_row == last_row {
@@ -150,7 +155,7 @@ pub(crate) fn layout_input(
                 if budget > 0 {
                     line_spans.push(Span::styled(
                         truncate_cols(ghost, budget),
-                        Style::default().fg(rgb(DIM)),
+                        Style::default().fg(rgb(theme.colors().dim)),
                     ));
                 }
             }

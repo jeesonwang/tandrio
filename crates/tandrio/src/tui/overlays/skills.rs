@@ -12,6 +12,7 @@ use super::{
     modal_hit, overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx,
     SEARCH_MODAL_SHORTCUTS,
 };
+use crate::config::ThemePreference;
 use crate::extensions_ui::{
     compact_source, diagnostic_kind_label, skill_group_header, skill_modal_badge, SkillModalGroup,
 };
@@ -28,7 +29,7 @@ use crate::tui::modal_window::{
     ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
-use crate::tui::{ACCENT_ERROR, DIM};
+
 use crate::ui::{InputEvent, SkillsOverlayItem};
 
 const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
@@ -376,14 +377,19 @@ fn pin_skills(
     ensure_heights_visible(modal_list, &heights, view_rows);
 }
 
+pub(crate) struct SkillPaths<'a> {
+    pub cwd: &'a Path,
+    pub home: Option<&'a Path>,
+}
+
 fn paint_skill_line(
+    theme: ThemePreference,
     overlay: &SkillsState,
     list: &ModalListState,
     row: &VisibleRow,
     selected: bool,
     inner_w: usize,
-    cwd: &Path,
-    home: Option<&Path>,
+    paths: &SkillPaths<'_>,
 ) -> Line<'static> {
     match row {
         VisibleRow::Header {
@@ -398,6 +404,7 @@ fn paint_skill_line(
                 _ => SkillModalGroup::Project,
             };
             paint_modal_header(
+                theme,
                 &skill_group_header(group, *count),
                 *collapsed,
                 selected,
@@ -412,15 +419,16 @@ fn paint_skill_line(
             .map(|item| match item {
                 SkillsOverlayItem::Skill { skill, .. } => {
                     let expanded = list.expanded.contains(item_id);
-                    let (label, right) = skills_skill_columns(skill, cwd, home, expanded);
+                    let (label, right) =
+                        skills_skill_columns(skill, paths.cwd, paths.home, expanded);
                     let badge = skill_modal_badge(skill).map(|text| ModalListBadge {
                         text,
-                        fg: ACCENT_ERROR,
+                        fg: theme.colors().accent_error,
                     });
                     let dim_label = badge.is_some() && !selected;
                     paint_modal_leaf(
-                        &label,
-                        &right,
+                        theme,
+                        (&label, &right),
                         selected,
                         inner_w,
                         expanded.then_some(false),
@@ -434,10 +442,11 @@ fn paint_skill_line(
                 }
                 SkillsOverlayItem::Diagnostic(diagnostic) => {
                     let expanded = list.expanded.contains(item_id);
-                    let (label, right) = skills_diagnostic_columns(diagnostic, cwd, home, expanded);
+                    let (label, right) =
+                        skills_diagnostic_columns(diagnostic, paths.cwd, paths.home, expanded);
                     paint_modal_leaf(
-                        &label,
-                        &right,
+                        theme,
+                        (&label, &right),
                         selected,
                         inner_w,
                         expanded.then_some(false),
@@ -451,8 +460,8 @@ fn paint_skill_line(
             })
             .unwrap_or_else(|| {
                 paint_modal_leaf(
-                    item_id,
-                    "",
+                    theme,
+                    (item_id, ""),
                     selected,
                     inner_w,
                     None,
@@ -463,10 +472,10 @@ fn paint_skill_line(
     }
 }
 
-fn paint_detail_line(text: &str) -> Line<'static> {
+fn paint_detail_line(theme: ThemePreference, text: &str) -> Line<'static> {
     Line::from(Span::styled(
         text.to_string(),
-        Style::default().fg(rgb(DIM)),
+        Style::default().fg(rgb(theme.colors().dim)),
     ))
 }
 
@@ -727,16 +736,17 @@ pub(crate) fn refresh(
 }
 
 pub(crate) fn render(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     list: &mut ModalListState,
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     overlay: &SkillsState,
-    cwd: &Path,
-    home: Option<&Path>,
+    paths: &SkillPaths<'_>,
 ) {
     if overlay.items.is_empty() {
         render_empty_modal(
+            theme,
             frame,
             chrome,
             "Skills",
@@ -764,7 +774,7 @@ pub(crate) fn render(
         sizing: ModalSizing::large(),
     };
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
-    let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
+    let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
     let content = areas.content;
@@ -775,8 +785,8 @@ pub(crate) fn render(
         return;
     };
     chrome.search_bar_rect = Some(search);
-    paint_search_bar(frame, search, &list.query, list.search_active);
-    paint_search_divider(frame.buffer_mut(), divider);
+    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    paint_search_divider(theme, frame.buffer_mut(), divider);
     let prep = prepare_skills_modal(overlay);
     let groups = skills_modal_groups(&prep);
     let rows = visible_rows(&groups, list);
@@ -799,7 +809,10 @@ pub(crate) fn render(
     );
     if rows.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled("No matches", Style::default().fg(rgb(DIM)))),
+            Paragraph::new(Span::styled(
+                "No matches",
+                Style::default().fg(rgb(theme.colors().dim)),
+            )),
             list_area,
         );
         return;
@@ -812,7 +825,7 @@ pub(crate) fn render(
         let selected = !list.search_active && idx == list.selected;
         let hide_title = detail_hides_title(selected, view_rows, list.detail_scroll);
         if !hide_title {
-            let line = paint_skill_line(overlay, list, row, selected, inner_w, cwd, home);
+            let line = paint_skill_line(theme, overlay, list, row, selected, inner_w, paths);
             let row_rect = Rect {
                 x: list_area.x,
                 y: list_area.y.saturating_add(visual as u16),
@@ -837,12 +850,12 @@ pub(crate) fn render(
                 width: list_area.width,
                 height: 1,
             };
-            frame.render_widget(Paragraph::new(paint_detail_line(&text)), detail_rect);
+            frame.render_widget(Paragraph::new(paint_detail_line(theme, &text)), detail_rect);
             visual = visual.saturating_add(1);
         }
         idx = idx.saturating_add(1);
     }
     if let Some(thumb) = thumb {
-        paint_overlay_scrollbar(frame, list_area, thumb);
+        paint_overlay_scrollbar(theme, frame, list_area, thumb);
     }
 }

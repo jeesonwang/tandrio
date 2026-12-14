@@ -1228,6 +1228,7 @@ fn input_layout_paints_completed_slash_command() {
     box_.tab_complete();
     let buf = box_.buffer().to_string();
     let layout = layout_input(
+        ThemePreference::Oscura,
         &buf,
         box_.cursor(),
         40,
@@ -1255,12 +1256,23 @@ fn input_layout_paints_completed_file_ref_from_input_box() {
     box_.complete_mention("src/main.rs");
     let buf = box_.buffer().to_string();
     let refs = box_.file_ref_ranges();
-    let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs, None, &[]);
+    let layout = layout_input(
+        ThemePreference::Oscura,
+        &buf,
+        buf.len(),
+        40,
+        1,
+        "",
+        &refs,
+        None,
+        &[],
+    );
     assert_fg_only(span_containing(&layout.lines[0], "src/main.rs"), TOOL_PATH);
     box_.clear();
     box_.insert_str("@对吧");
     let buf = box_.buffer().to_string();
     let layout = layout_input(
+        ThemePreference::Oscura,
         &buf,
         buf.len(),
         40,
@@ -1818,6 +1830,7 @@ fn paste_preserves_newlines() {
 #[test]
 fn input_layout_wraps_multiline_text_and_keeps_cursor_visible() {
     let layout = layout_input(
+        ThemePreference::Oscura,
         "abcd\n你efgh",
         "abcd\n你efgh".len(),
         6,
@@ -2203,6 +2216,46 @@ fn wide_layout_leaves_gutter_and_rounded_input() {
     assert_eq!(cell_symbol(&v, input.right() - 1, input.y), "╮");
     assert_eq!(cell_symbol(&v, input.x, input.bottom() - 1), "╰");
     assert_eq!(cell_symbol(&v, input.right() - 1, input.bottom() - 1), "╯");
+}
+
+#[test]
+fn kitty_pink_bow_stays_on_the_input_border_across_theme_switches() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_input("你好");
+    v.set_permission_mode(false, true, false);
+    v.draw().unwrap();
+    let input = v.geometry.input_area;
+    for theme in [
+        ThemePreference::KittyPink,
+        ThemePreference::NeonPink,
+        ThemePreference::Paper,
+        ThemePreference::Terminal,
+        ThemePreference::Oscura,
+    ] {
+        v.set_theme(theme);
+        v.draw().unwrap();
+        assert_eq!(v.geometry.input_area, input);
+        let top = visual_buffer_row(&v, input.y);
+        if theme == ThemePreference::KittyPink {
+            assert!(top.trim_end().ends_with("─ 🎀 ─╮"), "{top:?}");
+        } else {
+            assert!(!top.contains('🎀'), "{theme:?}: {top:?}");
+        }
+        assert!(buffer_row(&v, input.bottom() - 1).contains("accept-edits"));
+        assert!(visual_buffer_row(&v, input.y + 1).contains("你好"));
+        assert_eq!(v.input_text(), "你好");
+    }
+}
+
+#[test]
+fn kitty_pink_omits_the_bow_when_it_cannot_fit() {
+    let mut v = TuiView::headless_for_test(6, 12);
+    v.set_theme(ThemePreference::KittyPink);
+    v.draw().unwrap();
+    let input = v.geometry.input_area;
+    assert_eq!(cell_symbol(&v, input.x, input.y), "╭");
+    assert_eq!(cell_symbol(&v, input.right() - 1, input.y), "╮");
+    assert!(!buffer_row(&v, input.y).contains('🎀'));
 }
 
 #[test]
@@ -2777,7 +2830,17 @@ fn wrapped_input_down_from_last_row_loads_next_history() {
 #[test]
 fn emoji_cursor_and_wrap_share_grapheme_widths() {
     for value in ["👩‍💻", "e\u{301}", "🇨🇳", "👍🏽", "中👩‍💻文"] {
-        let layout = layout_input(value, value.len(), 40, 6, "", &[], None, &[]);
+        let layout = layout_input(
+            ThemePreference::Oscura,
+            value,
+            value.len(),
+            40,
+            6,
+            "",
+            &[],
+            None,
+            &[],
+        );
         assert_eq!(
             layout.cursor_col as usize,
             layout.lines[0].width(),
@@ -2793,7 +2856,17 @@ fn emoji_cursor_and_wrap_share_grapheme_widths() {
         assert_eq!(input.cursor(), value.len());
     }
     let value = "👩‍💻👩‍💻";
-    let layout = layout_input(value, value.len(), 6, 6, "", &[], None, &[]);
+    let layout = layout_input(
+        ThemePreference::Oscura,
+        value,
+        value.len(),
+        6,
+        6,
+        "",
+        &[],
+        None,
+        &[],
+    );
     assert_eq!(layout.lines.len(), 2, "full row reserves next-row caret");
     assert_eq!(layout.cursor_col, 2);
     assert_eq!(layout.cursor_row, 1);

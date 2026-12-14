@@ -8,13 +8,14 @@ use tools::{ChangesAvailability, FileChangeSnapshot, FileChangeStatus, TurnDiffS
 use unicode_width::UnicodeWidthStr;
 
 use super::overlay_blocks_modified_char;
+use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_window::{
     modal_regions, render_modal_window, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
-use crate::tui::{ChangesTurnScope, DIFF_DELETE, DIFF_INSERT, DIM, FG, WRITING};
+use crate::tui::ChangesTurnScope;
 
 const CHANGES_MODAL_SHORTCUTS: &[&str] = &["↑/↓ scroll", "Esc close"];
 
@@ -68,7 +69,12 @@ pub(crate) fn sanitize_single_line_display(text: &str) -> String {
     tools::sanitize_display_text(&folded)
 }
 
-fn metadata_lines(ctx: &ChangesRenderContext<'_>, width: usize) -> Vec<Line<'static>> {
+fn metadata_lines(
+    theme: ThemePreference,
+    ctx: &ChangesRenderContext<'_>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let colors = theme.colors();
     let mut lines = Vec::new();
     if ctx.in_subagent {
         let raw_name = ctx
@@ -79,7 +85,7 @@ fn metadata_lines(ctx: &ChangesRenderContext<'_>, width: usize) -> Vec<Line<'sta
         let clean_name = sanitize_single_line_display(raw_name);
         let parent_line = format!("Parent session \u{00b7} {clean_name}");
         for row in wrap_display(&parent_line, width) {
-            lines.push(Line::styled(row, Style::default().fg(rgb(FG))));
+            lines.push(Line::styled(row, Style::default().fg(rgb(colors.fg))));
         }
     }
     let scope_label = match ctx.turn_scope {
@@ -89,16 +95,20 @@ fn metadata_lines(ctx: &ChangesRenderContext<'_>, width: usize) -> Vec<Line<'sta
     };
     if let Some(label) = scope_label {
         for row in wrap_display(label, width) {
-            lines.push(Line::styled(row, Style::default().fg(rgb(FG))));
+            lines.push(Line::styled(row, Style::default().fg(rgb(colors.fg))));
         }
     }
     for row in wrap_display("Observed write and edit tool changes for this turn.", width) {
-        lines.push(Line::styled(row, Style::default().fg(rgb(DIM))));
+        lines.push(Line::styled(row, Style::default().fg(rgb(colors.dim))));
     }
     lines
 }
 
-fn content_layout(content: Rect, ctx: &ChangesRenderContext<'_>) -> ChangesContentLayout {
+fn content_layout(
+    theme: ThemePreference,
+    content: Rect,
+    ctx: &ChangesRenderContext<'_>,
+) -> ChangesContentLayout {
     if content.width < 5 || content.height == 0 {
         return ChangesContentLayout {
             metadata: Vec::new(),
@@ -106,7 +116,7 @@ fn content_layout(content: Rect, ctx: &ChangesRenderContext<'_>) -> ChangesConte
             body: Rect::default(),
         };
     }
-    let mut metadata = metadata_lines(ctx, content.width as usize);
+    let mut metadata = metadata_lines(theme, ctx, content.width as usize);
     let avail_h = content.height as usize;
     let (meta_rows, has_divider) = if avail_h > metadata.len() + 1 {
         (metadata.len(), true)
@@ -160,15 +170,20 @@ fn resolve_body<'a>(ctx: &'a ChangesRenderContext<'a>) -> ChangesBody<'a> {
     ChangesBody::Files(files)
 }
 
-fn format_file_row(file: &FileChangeSnapshot, width: usize) -> Line<'static> {
+fn format_file_row(
+    theme: ThemePreference,
+    file: &FileChangeSnapshot,
+    width: usize,
+) -> Line<'static> {
+    let colors = theme.colors();
     if width == 0 {
         return Line::default();
     }
     let (status_text, status_color) = match file.status {
-        FileChangeStatus::Added => ("Added", DIFF_INSERT),
-        FileChangeStatus::Modified => ("Modified", WRITING),
-        FileChangeStatus::Deleted => ("Deleted", DIFF_DELETE),
-        FileChangeStatus::Unknown => ("Unknown", DIM),
+        FileChangeStatus::Added => ("Added", colors.diff_insert),
+        FileChangeStatus::Modified => ("Modified", colors.writing),
+        FileChangeStatus::Deleted => ("Deleted", colors.diff_delete),
+        FileChangeStatus::Unknown => ("Unknown", colors.dim),
     };
     let status_col = format!("{status_text:<8}");
     let status_w = UnicodeWidthStr::width(status_col.as_str());
@@ -200,28 +215,44 @@ fn format_file_row(file: &FileChangeSnapshot, width: usize) -> Line<'static> {
             let shown_path_w = UnicodeWidthStr::width(shown_path.as_str());
             let gap = path_budget.saturating_sub(shown_path_w) + 2;
             spans.push(Span::raw("  "));
-            spans.push(Span::styled(shown_path, Style::default().fg(rgb(FG))));
+            spans.push(Span::styled(
+                shown_path,
+                Style::default().fg(rgb(colors.fg)),
+            ));
             spans.push(Span::raw(" ".repeat(gap)));
-            spans.push(Span::styled(added, Style::default().fg(rgb(DIFF_INSERT))));
+            spans.push(Span::styled(
+                added,
+                Style::default().fg(rgb(colors.diff_insert)),
+            ));
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(deleted, Style::default().fg(rgb(DIFF_DELETE))));
+            spans.push(Span::styled(
+                deleted,
+                Style::default().fg(rgb(colors.diff_delete)),
+            ));
             return Line::from(spans);
         }
     }
     let path_budget = remaining.saturating_sub(2);
     let shown_path = truncate_ellipsis(&clean_path, path_budget);
     spans.push(Span::raw("  "));
-    spans.push(Span::styled(shown_path, Style::default().fg(rgb(FG))));
+    spans.push(Span::styled(
+        shown_path,
+        Style::default().fg(rgb(colors.fg)),
+    ));
     Line::from(spans)
 }
 
-pub(crate) fn viewport_metrics(area: Rect, ctx: &ChangesRenderContext<'_>) -> (usize, usize) {
+pub(crate) fn viewport_metrics(
+    theme: ThemePreference,
+    area: Rect,
+    ctx: &ChangesRenderContext<'_>,
+) -> (usize, usize) {
     let (modal_area, content, _) =
         modal_regions(area, &ModalSizing::large(), CHANGES_MODAL_SHORTCUTS);
     if modal_area.width < 20 || modal_area.height < 6 {
         return (0, 0);
     }
-    let layout = content_layout(content, ctx);
+    let layout = content_layout(theme, content, ctx);
     let visible_rows = layout.body.height as usize;
     let total_rows = match resolve_body(ctx) {
         ChangesBody::Message { .. } => 0,
@@ -286,24 +317,26 @@ pub(crate) fn handle_key(
 }
 
 pub(crate) fn render(
+    theme: ThemePreference,
     f: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     state: &mut ChangesState,
     ctx: ChangesRenderContext<'_>,
 ) {
+    let colors = theme.colors();
     let area = chrome.available_area.unwrap_or_else(|| f.area());
     let config = ModalWindowConfig {
         title: "Changes this turn",
         shortcuts: CHANGES_MODAL_SHORTCUTS,
         sizing: ModalSizing::large(),
     };
-    let Some(areas) = render_modal_window(f.buffer_mut(), area, chrome, &config) else {
+    let Some(areas) = render_modal_window(theme, f.buffer_mut(), area, chrome, &config) else {
         return;
     };
     if areas.content.width < 5 || areas.content.height == 0 {
         return;
     }
-    let layout = content_layout(areas.content, &ctx);
+    let layout = content_layout(theme, areas.content, &ctx);
     let buf = f.buffer_mut();
     for (i, line) in layout.metadata.into_iter().enumerate() {
         let row_area = Rect {
@@ -317,7 +350,7 @@ pub(crate) fn render(
     if let Some(divider_area) = layout.divider {
         Line::from(Span::styled(
             "\u{2500}".repeat(divider_area.width as usize),
-            Style::default().fg(rgb(DIM)),
+            Style::default().fg(rgb(colors.dim)),
         ))
         .render(divider_area, buf);
     }
@@ -327,7 +360,7 @@ pub(crate) fn render(
     match resolve_body(&ctx) {
         ChangesBody::Message { text, dim } => {
             state.scroll = 0;
-            let style = Style::default().fg(rgb(if dim { DIM } else { FG }));
+            let style = Style::default().fg(rgb(if dim { colors.dim } else { colors.fg }));
             for (i, row) in wrap_display(text, layout.body.width as usize)
                 .into_iter()
                 .take(layout.body.height as usize)
@@ -359,10 +392,10 @@ pub(crate) fn render(
                     width: row_width,
                     height: 1,
                 };
-                format_file_row(file, row_width as usize).render(row_area, buf);
+                format_file_row(theme, file, row_width as usize).render(row_area, buf);
             }
             if let Some(thumb) = thumb {
-                paint_overlay_scrollbar(f, layout.body, thumb);
+                paint_overlay_scrollbar(theme, f, layout.body, thumb);
             }
         }
     }
@@ -388,7 +421,7 @@ mod tests {
             deletions: Some(45),
         };
 
-        let narrow = line_text(&format_file_row(&file, 40));
+        let narrow = line_text(&format_file_row(ThemePreference::Oscura, &file, 40));
         assert_eq!(UnicodeWidthStr::width(narrow.as_str()), 40, "{narrow:?}");
         assert!(
             narrow.starts_with("Modified  crates/tandrio/src/"),
@@ -398,7 +431,7 @@ mod tests {
         assert!(narrow.ends_with("  +123 \u{2212}45"), "{narrow:?}");
 
         // Exact boundary where remaining == 2 + counts_w + 2 (counts_w = 10 -> width = 22).
-        let boundary = line_text(&format_file_row(&file, 22));
+        let boundary = line_text(&format_file_row(ThemePreference::Oscura, &file, 22));
         assert_eq!(boundary, "Modified  c\u{2026}  +123 \u{2212}45");
         assert_eq!(UnicodeWidthStr::width(boundary.as_str()), 22);
     }
@@ -413,17 +446,26 @@ mod tests {
         };
 
         // Exact boundary where remaining == 2 + counts_w + 1 (counts_w = 10 -> width = 21).
-        let no_counts = line_text(&format_file_row(&file, 21));
+        let no_counts = line_text(&format_file_row(ThemePreference::Oscura, &file, 21));
         assert_eq!(no_counts, "Modified  crates/tan\u{2026}");
         assert_eq!(UnicodeWidthStr::width(no_counts.as_str()), 21);
         assert!(!no_counts.contains('+') && !no_counts.contains('\u{2212}'));
 
         // remaining == 2 keeps only the status label.
-        assert_eq!(line_text(&format_file_row(&file, 10)), "Modified");
+        assert_eq!(
+            line_text(&format_file_row(ThemePreference::Oscura, &file, 10)),
+            "Modified"
+        );
 
         // width <= status_w truncates the status label itself.
-        assert_eq!(line_text(&format_file_row(&file, 6)), "Modif\u{2026}");
-        assert_eq!(line_text(&format_file_row(&file, 0)), "");
+        assert_eq!(
+            line_text(&format_file_row(ThemePreference::Oscura, &file, 6)),
+            "Modif\u{2026}"
+        );
+        assert_eq!(
+            line_text(&format_file_row(ThemePreference::Oscura, &file, 0)),
+            ""
+        );
     }
 
     #[test]
@@ -439,7 +481,7 @@ mod tests {
             additions: Some(4),
             deletions: Some(1),
         };
-        let row = line_text(&format_file_row(&file, 44));
+        let row = line_text(&format_file_row(ThemePreference::Oscura, &file, 44));
         assert!(!row.contains('\t') && !row.contains('\n') && !row.contains('\r'));
         assert_eq!(UnicodeWidthStr::width(row.as_str()), 44, "{row:?}");
         assert!(row.contains("src/ deep path name.rs"), "{row:?}");
@@ -460,7 +502,7 @@ mod tests {
             parent_session_name: Some("Fix\tlogin\nbug\rnow"),
             in_subagent: true,
         };
-        let meta = metadata_lines(&ctx, 80);
+        let meta = metadata_lines(ThemePreference::Oscura, &ctx, 80);
         let parent_line = line_text(&meta[0]);
         assert_eq!(parent_line, "Parent session \u{00b7} Fix login bug now");
         assert!(

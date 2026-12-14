@@ -9,11 +9,12 @@ use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthStr;
 
 use super::overlay_blocks_modified_char;
+use crate::config::ThemePreference;
 use crate::tui::card::{truncate_width, MAX_BODY_ROWS};
 use crate::tui::modal_list::{backspace_query, push_query_paste, ModalListState};
 use crate::tui::search_highlight::substring_spans;
 use crate::tui::transcript::{format_replay_clock, reusable_user_text};
-use crate::tui::{TranscriptEntry, TranscriptModel, DIM, FG};
+use crate::tui::{TranscriptEntry, TranscriptModel};
 
 pub(crate) const SEARCH_HEADER_ROWS: u16 = 2;
 
@@ -183,9 +184,11 @@ impl PromptHistory {
 
     pub(crate) fn render_card_rows(
         &self,
+        theme: ThemePreference,
         list: &ModalListState,
         width: usize,
     ) -> Vec<Line<'static>> {
+        let colors = theme.colors();
         if width == 0 {
             return Vec::new();
         }
@@ -201,13 +204,13 @@ impl PromptHistory {
             };
             return vec![Line::from(Span::styled(
                 truncate_width(message, width),
-                Style::default().fg(rgb(DIM)),
+                Style::default().fg(rgb(colors.dim)),
             ))];
         }
 
         let query = list.query.trim();
-        let base_style = Style::default().fg(rgb(FG));
-        let dim_style = Style::default().fg(rgb(DIM));
+        let base_style = Style::default().fg(rgb(colors.fg));
+        let dim_style = Style::default().fg(rgb(colors.dim));
         self.matches
             .iter()
             .map(|&index| {
@@ -223,13 +226,13 @@ impl PromptHistory {
                     let shown = truncate_width(&label, max_label);
                     let shown_w = UnicodeWidthStr::width(shown.as_str());
                     let gap = width.saturating_sub(shown_w).saturating_sub(time_w).max(2);
-                    let mut spans = substring_spans(&label, &shown, query, base_style);
+                    let mut spans = substring_spans(theme, &label, &shown, query, base_style);
                     spans.push(Span::raw(" ".repeat(gap)));
                     spans.push(Span::styled(time.to_string(), dim_style));
                     Line::from(spans)
                 } else {
                     let shown = truncate_width(&label, width);
-                    Line::from(substring_spans(&label, &shown, query, base_style))
+                    Line::from(substring_spans(theme, &label, &shown, query, base_style))
                 }
             })
             .collect()

@@ -2,6 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::Line;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::tui::card::selection_row;
 use crate::ui::InputEvent;
 
@@ -57,9 +58,14 @@ pub(crate) fn title() -> &'static str {
     "Delete this session permanently?"
 }
 
-pub(crate) fn render(state: &DeleteState, inner_width: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(
+    theme: ThemePreference,
+    state: &DeleteState,
+    inner_width: usize,
+) -> Vec<Line<'static>> {
     vec![
         selection_row(
+            theme,
             "Delete",
             if inner_width >= 45 {
                 "Remove history and return to shell"
@@ -70,6 +76,6 @@ pub(crate) fn render(state: &DeleteState, inner_width: usize) -> Vec<Line<'stati
             inner_width,
             inner_width >= 20,
         ),
-        selection_row("Cancel", "", state.selected == 1, inner_width, false),
+        selection_row(theme, "Cancel", "", state.selected == 1, inner_width, false),
     ]
 }

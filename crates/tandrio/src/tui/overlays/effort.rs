@@ -2,6 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::Line;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::tui::card::plain_selection_row_with_detail;
 use crate::ui::InputEvent;
 
@@ -64,7 +65,11 @@ pub(crate) fn is_current(state: &EffortState) -> bool {
         .is_some_and(|level| level == &state.current)
 }
 
-pub(crate) fn render(state: &EffortState, content_w: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(
+    theme: ThemePreference,
+    state: &EffortState,
+    content_w: usize,
+) -> Vec<Line<'static>> {
     state
         .levels
         .iter()
@@ -75,7 +80,7 @@ pub(crate) fn render(state: &EffortState, content_w: usize) -> Vec<Line<'static>
                 "  "
             };
             let label = format!("{prefix}{level}");
-            plain_selection_row_with_detail(&label, "", content_w, false)
+            plain_selection_row_with_detail(theme, &label, "", content_w, false)
         })
         .collect()
 }

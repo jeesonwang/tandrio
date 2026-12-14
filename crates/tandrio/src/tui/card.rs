@@ -9,11 +9,10 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::search_highlight::{highlighted_spans, subsequence_indices};
-
-use super::{
-    wrap_display, ACCENT_PRIMARY, BACKGROUND, BORDER_FOCUS, DIM, FG, PERMISSION_BG,
-    PERMISSION_HOVER, SCROLLBAR_THUMB, SLASH_SEL, USER_BG,
-};
+use super::wrap_display;
+use crate::config::ThemePreference;
+#[cfg(test)]
+use crate::tui::SLASH_SEL;
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
 
@@ -53,7 +52,13 @@ pub(crate) fn scrollbar_thumb(offset: usize, n: usize, view: usize) -> Option<(u
     Some((thumb_y, thumb_h))
 }
 
-pub(crate) fn paint_overlay_scrollbar(frame: &mut Frame<'_>, body: Rect, thumb: (usize, usize)) {
+pub(crate) fn paint_overlay_scrollbar(
+    theme: ThemePreference,
+    frame: &mut Frame<'_>,
+    body: Rect,
+    thumb: (usize, usize),
+) {
+    let colors = theme.colors();
     if body.width == 0 || body.height == 0 {
         return;
     }
@@ -70,12 +75,16 @@ pub(crate) fn paint_overlay_scrollbar(frame: &mut Frame<'_>, body: Rect, thumb: 
                 cell.set_symbol(SCROLLBAR_THUMB_BLOCK);
                 cell.set_style(
                     Style::default()
-                        .fg(rgb(SCROLLBAR_THUMB))
-                        .bg(rgb(SCROLLBAR_THUMB)),
+                        .fg(rgb(colors.scrollbar_thumb))
+                        .bg(rgb(colors.scrollbar_thumb)),
                 );
             } else {
                 cell.set_symbol(" ");
-                cell.set_style(Style::default().bg(rgb(BACKGROUND)));
+                cell.set_style(
+                    Style::default()
+                        .fg(rgb(colors.fg))
+                        .bg(rgb(colors.background)),
+                );
             }
         }
     }
@@ -241,7 +250,12 @@ impl PermissionCardState {
         self.choices().len()
     }
 
-    pub(crate) fn footer_rows(&self, inner_width: usize) -> Vec<PermissionOptionRenderRow> {
+    pub(crate) fn footer_rows(
+        &self,
+        theme: ThemePreference,
+        inner_width: usize,
+    ) -> Vec<PermissionOptionRenderRow> {
+        let colors = theme.colors();
         if self.guidance_active {
             if inner_width == 0 {
                 return Vec::new();
@@ -255,10 +269,10 @@ impl PermissionCardState {
                 line: Line::from(Span::styled(
                     format!("{prompt}{prompt_pad}"),
                     Style::default()
-                        .fg(rgb(ACCENT_PRIMARY))
-                        .bg(rgb(PERMISSION_BG)),
+                        .fg(rgb(colors.accent_primary))
+                        .bg(rgb(colors.permission_bg)),
                 )),
-                bg: rgb(PERMISSION_BG),
+                bg: rgb(colors.permission_bg),
             };
             let prefix = "> ";
             let budget = inner_width.saturating_sub(2);
@@ -278,24 +292,36 @@ impl PermissionCardState {
                     Span::styled(
                         prefix,
                         Style::default()
-                            .fg(rgb(ACCENT_PRIMARY))
-                            .bg(rgb(USER_BG))
+                            .fg(rgb(theme.user_row().accent))
+                            .bg(rgb(colors.user_bg))
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         format!("{shown}{pad}"),
-                        Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
+                        Style::default()
+                            .fg(rgb(theme.user_row().text))
+                            .bg(rgb(colors.user_bg)),
                     ),
                 ]),
-                bg: rgb(USER_BG),
+                bg: rgb(colors.user_bg),
             };
             return vec![prompt_row, input_row];
         }
-        permission_option_rows(self.choices(), inner_width, self.selected, self.hovered)
+        permission_option_rows(
+            theme,
+            self.choices(),
+            inner_width,
+            self.selected,
+            self.hovered,
+        )
     }
 
-    pub(crate) fn footer_row_owners(&self, inner_width: usize) -> Vec<usize> {
-        self.footer_rows(inner_width)
+    pub(crate) fn footer_row_owners(
+        &self,
+        theme: ThemePreference,
+        inner_width: usize,
+    ) -> Vec<usize> {
+        self.footer_rows(theme, inner_width)
             .into_iter()
             .map(|row| row.option_index)
             .collect()
@@ -499,11 +525,13 @@ fn wrap_option_label(label: &str, first_budget: usize, cont_budget: usize) -> Ve
 }
 
 pub(crate) fn permission_option_rows(
+    theme: ThemePreference,
     choices: &[PermissionChoice],
     inner_width: usize,
     selected: usize,
     hovered: Option<usize>,
 ) -> Vec<PermissionOptionRenderRow> {
+    let colors = theme.colors();
     if inner_width == 0 {
         return Vec::new();
     }
@@ -512,11 +540,11 @@ pub(crate) fn permission_option_rows(
         let is_selected = selected == index;
         let is_hovered = hovered == Some(index);
         let row_bg = if is_selected {
-            rgb(SLASH_SEL)
+            rgb(colors.slash_sel)
         } else if is_hovered {
-            rgb(PERMISSION_HOVER)
+            rgb(colors.permission_hover)
         } else {
-            rgb(PERMISSION_BG)
+            rgb(colors.permission_bg)
         };
         let marker = if is_selected { "●" } else { "○" };
         let mark = format!("({marker}) ");
@@ -531,16 +559,16 @@ pub(crate) fn permission_option_rows(
         let first_budget = inner_width.saturating_sub(prefix_cols).max(1);
         let cont_budget = inner_width.saturating_sub(cont_indent).max(1);
         let segments = wrap_option_label(choice.label, first_budget, cont_budget);
-        let num_style = Style::default().fg(rgb(ACCENT_PRIMARY)).bg(row_bg);
+        let num_style = Style::default().fg(rgb(colors.accent_primary)).bg(row_bg);
         let marker_style = if is_selected {
             Style::default()
-                .fg(rgb(FG))
+                .fg(rgb(colors.fg))
                 .bg(row_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(rgb(DIM)).bg(row_bg)
+            Style::default().fg(rgb(colors.dim)).bg(row_bg)
         };
-        let mut label_style = Style::default().fg(rgb(FG)).bg(row_bg);
+        let mut label_style = Style::default().fg(rgb(colors.fg)).bg(row_bg);
         if is_selected {
             label_style = label_style.add_modifier(Modifier::BOLD);
         }
@@ -768,6 +796,7 @@ pub(crate) fn wrap_card_lines(text: &str, inner_width: usize) -> Vec<String> {
 }
 
 pub(crate) fn slash_row(
+    theme: ThemePreference,
     command: &str,
     help: &str,
     selected: bool,
@@ -775,6 +804,7 @@ pub(crate) fn slash_row(
     show_help: bool,
     query: &str,
 ) -> Line<'static> {
+    let colors = theme.colors();
     if inner_width == 0 {
         return Line::default();
     }
@@ -792,10 +822,11 @@ pub(crate) fn slash_row(
             .collect()
     };
     let mut spans = highlighted_spans(
+        theme,
         &command_text,
         &command_shown,
         &indices,
-        Style::default().fg(rgb(FG)),
+        Style::default().fg(rgb(colors.fg)),
     );
     if show_help && !help.is_empty() {
         let used = UnicodeWidthStr::width(command_shown.as_str());
@@ -805,7 +836,7 @@ pub(crate) fn slash_row(
             if !help.is_empty() {
                 spans.push(Span::styled(
                     format!(" {help}"),
-                    Style::default().fg(rgb(DIM)),
+                    Style::default().fg(rgb(colors.dim)),
                 ));
             }
         }
@@ -814,11 +845,13 @@ pub(crate) fn slash_row(
 }
 
 pub(crate) fn mention_row(
+    theme: ThemePreference,
     path: &str,
     match_indices: &[usize],
     selected: bool,
     inner_width: usize,
 ) -> Line<'static> {
+    let colors = theme.colors();
     if inner_width == 0 {
         return Line::default();
     }
@@ -827,7 +860,11 @@ pub(crate) fn mention_row(
     let mut used = 0usize;
     let marker_shown = truncate_width(marker, inner_width);
     used = used.saturating_add(UnicodeWidthStr::width(marker_shown.as_str()));
-    push_styled_span(&mut spans, marker_shown, Style::default().fg(rgb(FG)));
+    push_styled_span(
+        &mut spans,
+        marker_shown,
+        Style::default().fg(rgb(colors.fg)),
+    );
     if used >= inner_width {
         return Line::from(spans);
     }
@@ -839,9 +876,11 @@ pub(crate) fn mention_row(
             break;
         }
         used = used.saturating_add(w);
-        let mut style = Style::default().fg(rgb(FG));
+        let mut style = Style::default().fg(rgb(colors.fg));
         if match_indices.contains(&char_i) {
-            style = style.fg(rgb(ACCENT_PRIMARY)).add_modifier(Modifier::BOLD);
+            style = style
+                .fg(rgb(colors.accent_primary))
+                .add_modifier(Modifier::BOLD);
         }
         push_styled_span(&mut spans, grapheme.to_string(), style);
     }
@@ -862,12 +901,14 @@ fn push_styled_span(spans: &mut Vec<Span<'static>>, text: String, style: Style) 
 }
 
 pub(crate) fn selection_row(
+    theme: ThemePreference,
     label: &str,
     detail: &str,
     selected: bool,
     inner_width: usize,
     show_detail: bool,
 ) -> Line<'static> {
+    let colors = theme.colors();
     if inner_width == 0 {
         return Line::default();
     }
@@ -879,12 +920,17 @@ pub(crate) fn selection_row(
         Span::styled(
             marker,
             if selected {
-                Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(rgb(colors.fg))
+                    .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(rgb(DIM))
+                Style::default().fg(rgb(colors.dim))
             },
         ),
-        Span::styled(label.clone(), Style::default().fg(rgb(ACCENT_PRIMARY))),
+        Span::styled(
+            label.clone(),
+            Style::default().fg(rgb(colors.accent_primary)),
+        ),
     ];
     if show_detail && !detail.is_empty() {
         let used = marker_width.saturating_add(UnicodeWidthStr::width(label.as_str()));
@@ -894,7 +940,7 @@ pub(crate) fn selection_row(
             if !detail.is_empty() {
                 spans.push(Span::styled(
                     format!(" {detail}"),
-                    Style::default().fg(rgb(DIM)),
+                    Style::default().fg(rgb(colors.dim)),
                 ));
             }
         }
@@ -902,33 +948,51 @@ pub(crate) fn selection_row(
     Line::from(spans)
 }
 
-pub(crate) fn plain_selection_row(label: &str, inner_width: usize) -> Line<'static> {
-    plain_selection_row_with_detail(label, "", inner_width, false)
+pub(crate) fn plain_selection_row(
+    theme: ThemePreference,
+    label: &str,
+    inner_width: usize,
+) -> Line<'static> {
+    plain_selection_row_with_detail(theme, label, "", inner_width, false)
 }
 
 pub(crate) fn plain_selection_row_with_detail(
+    theme: ThemePreference,
     label: &str,
     detail: &str,
     inner_width: usize,
     show_detail: bool,
 ) -> Line<'static> {
+    let colors = theme.colors();
+    selection_row_with_styles(
+        label,
+        detail,
+        inner_width,
+        show_detail,
+        Style::default().fg(rgb(colors.accent_primary)),
+        Style::default().fg(rgb(colors.dim)),
+    )
+}
+
+pub(crate) fn selection_row_with_styles(
+    label: &str,
+    detail: &str,
+    inner_width: usize,
+    show_detail: bool,
+    label_style: Style,
+    detail_style: Style,
+) -> Line<'static> {
     if inner_width == 0 {
         return Line::default();
     }
     let label = truncate_width(label, inner_width);
-    let mut spans = vec![Span::styled(
-        label.clone(),
-        Style::default().fg(rgb(ACCENT_PRIMARY)),
-    )];
+    let mut spans = vec![Span::styled(label.clone(), label_style)];
     if show_detail && !detail.is_empty() {
         let budget = inner_width.saturating_sub(UnicodeWidthStr::width(label.as_str()));
         if budget > 1 {
             let detail = truncate_width(detail, budget.saturating_sub(1));
             if !detail.is_empty() {
-                spans.push(Span::styled(
-                    format!(" {detail}"),
-                    Style::default().fg(rgb(DIM)),
-                ));
+                spans.push(Span::styled(format!(" {detail}"), detail_style));
             }
         }
     }
@@ -1704,15 +1768,28 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     base
 }
 
-pub(crate) fn render_card(
+pub(super) struct CardPresentation {
+    pub(super) layout: Option<CardLayout>,
+    pub(super) title: String,
+    pub(super) header_lines: Vec<String>,
+    pub(super) body_lines: Vec<Line<'static>>,
+    pub(super) footer_lines: Vec<Line<'static>>,
+    pub(super) permission_footer_rows: Vec<PermissionOptionRenderRow>,
+    pub(super) selected: Option<usize>,
+    pub(super) is_permission: bool,
+    pub(super) rename_cursor_col: Option<u16>,
+    pub(super) search_query: Option<String>,
+    pub(super) scrollbar: Option<(usize, usize)>,
+}
+
+pub(super) fn render_card(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     layout: &CardLayout,
-    title: &str,
-    header_lines: &[String],
-    body_lines: &[Line<'static>],
-    footer_lines: &[Line<'static>],
-    selected: Option<usize>,
+    card: &CardPresentation,
 ) {
+    let title = &card.title;
+    let colors = theme.colors();
     if layout.outer.width == 0 || layout.outer.height == 0 {
         return;
     }
@@ -1747,14 +1824,18 @@ pub(crate) fn render_card(
     }
 
     let mut block = Block::default()
-        .style(Style::default().bg(rgb(super::BACKGROUND)))
+        .style(
+            Style::default()
+                .fg(rgb(colors.fg))
+                .bg(rgb(colors.background)),
+        )
         .borders(borders)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(rgb(BORDER_FOCUS)));
+        .border_style(Style::default().fg(rgb(colors.border_focus)));
     if has_top && !title.is_empty() {
         block = block.title(Span::styled(
             format!(" {title} "),
-            Style::default().fg(rgb(FG)),
+            Style::default().fg(rgb(colors.fg)),
         ));
     }
     frame.render_widget(block, layout.outer);
@@ -1771,7 +1852,7 @@ pub(crate) fn render_card(
                     .get(idx)
                     .map(|line| truncate_width(line, width))
                     .unwrap_or_default();
-                Line::from(Span::styled(text, Style::default().fg(rgb(FG))))
+                Line::from(Span::styled(text, Style::default().fg(rgb(colors.fg))))
             })
             .collect();
         frame.render_widget(Paragraph::new(rows), area);
@@ -1795,7 +1876,7 @@ pub(crate) fn render_card(
                     if used < width {
                         line.push_span(Span::raw(" ".repeat(width - used)));
                     }
-                    line = line.patch_style(Style::default().bg(rgb(SLASH_SEL)));
+                    line = line.patch_style(Style::default().bg(rgb(colors.slash_sel)));
                 }
                 line
             })
@@ -1803,15 +1884,15 @@ pub(crate) fn render_card(
         frame.render_widget(Paragraph::new(rows), area);
     };
 
-    paint_plain(frame, header_lines, layout.header, 0);
+    paint_plain(frame, &card.header_lines, layout.header, 0);
     paint_body(
         frame,
-        body_lines,
+        &card.body_lines,
         layout.body,
         layout.visible_body.start,
-        selected,
+        card.selected,
     );
-    paint_footer(frame, footer_lines, layout.footer);
+    paint_footer(frame, &card.footer_lines, layout.footer);
 }
 
 fn paint_footer(frame: &mut Frame<'_>, lines: &[Line<'static>], area: Rect) {
@@ -1832,12 +1913,14 @@ fn paint_footer(frame: &mut Frame<'_>, lines: &[Line<'static>], area: Rect) {
 }
 
 pub(crate) fn render_permission_card(
+    theme: ThemePreference,
     frame: &mut Frame<'_>,
     layout: &CardLayout,
     header_lines: &[String],
     body_lines: &[Line<'static>],
     footer_rows: &[PermissionOptionRenderRow],
 ) {
+    let colors = theme.colors();
     if layout.outer.width == 0 || layout.outer.height == 0 {
         return;
     }
@@ -1855,10 +1938,14 @@ pub(crate) fn render_permission_card(
     }
     frame.render_widget(
         Block::default()
-            .style(Style::default().bg(rgb(PERMISSION_BG)))
+            .style(
+                Style::default()
+                    .fg(rgb(colors.fg))
+                    .bg(rgb(colors.permission_bg)),
+            )
             .borders(borders)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(rgb(BORDER_FOCUS))),
+            .border_style(Style::default().fg(rgb(colors.border_focus))),
         layout.outer,
     );
 
@@ -1871,8 +1958,8 @@ pub(crate) fn render_permission_card(
                     layout.header.width as usize,
                 ),
                 Style::default()
-                    .fg(rgb(FG))
-                    .bg(rgb(PERMISSION_BG))
+                    .fg(rgb(colors.fg))
+                    .bg(rgb(colors.permission_bg))
                     .add_modifier(Modifier::BOLD),
             )));
         }
@@ -1881,8 +1968,8 @@ pub(crate) fn render_permission_card(
             rows.push(Line::from(Span::styled(
                 truncate_width(&tool, layout.header.width as usize),
                 Style::default()
-                    .fg(rgb(ACCENT_PRIMARY))
-                    .bg(rgb(PERMISSION_BG)),
+                    .fg(rgb(colors.accent_primary))
+                    .bg(rgb(colors.permission_bg)),
             )));
         }
         while rows.len() < layout.header.height as usize {
@@ -1900,12 +1987,12 @@ pub(crate) fn render_permission_card(
                     .get(start.saturating_add(row))
                     .cloned()
                     .unwrap_or_default();
-                line = line.patch_style(Style::default().bg(rgb(PERMISSION_BG)));
+                line = line.patch_style(Style::default().bg(rgb(colors.permission_bg)));
                 let used = line.width();
                 if used < width {
                     line.push_span(Span::styled(
                         " ".repeat(width - used),
-                        Style::default().bg(rgb(PERMISSION_BG)),
+                        Style::default().bg(rgb(colors.permission_bg)),
                     ));
                 }
                 line
@@ -2405,7 +2492,8 @@ mod tests {
 
     #[test]
     fn permission_option_lines_put_selection_marker_before_number() {
-        let rows = permission_option_rows(&PERMISSION_CHOICES, 40, 0, None);
+        let rows =
+            permission_option_rows(ThemePreference::Oscura, &PERMISSION_CHOICES, 40, 0, None);
         assert_eq!(rows[0].option_index, 0);
         assert!(rows[0].text.starts_with("(●) 1. Allow once"));
 
@@ -2438,11 +2526,12 @@ mod tests {
 
     #[test]
     fn permission_option_lines_wrap_full_labels_when_narrow() {
-        let wide = permission_option_rows(&PERMISSION_CHOICES, 40, 0, None);
+        let wide =
+            permission_option_rows(ThemePreference::Oscura, &PERMISSION_CHOICES, 40, 0, None);
         assert!(wide[0].text.contains("1. ") && wide[0].text.contains("Allow once"));
         assert!(wide[0].text.contains('●'));
 
-        let mid = permission_option_rows(&PERMISSION_CHOICES, 20, 1, None);
+        let mid = permission_option_rows(ThemePreference::Oscura, &PERMISSION_CHOICES, 20, 1, None);
         let session_rows: Vec<_> = mid.iter().filter(|r| r.option_index == 1).collect();
         assert!(
             session_rows.len() >= 2,
@@ -2470,7 +2559,8 @@ mod tests {
             "guide_joined={guide_joined}"
         );
 
-        let tight = permission_option_rows(&PERMISSION_CHOICES, 16, 0, None);
+        let tight =
+            permission_option_rows(ThemePreference::Oscura, &PERMISSION_CHOICES, 16, 0, None);
         for row in &tight {
             assert!(UnicodeWidthStr::width(row.text.trim_end()) <= 16);
         }

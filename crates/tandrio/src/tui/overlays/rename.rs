@@ -3,6 +3,7 @@ use ratatui::text::Line;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::tui::card::plain_selection_row;
 use crate::tui::input_box::edit_window;
 use crate::ui::InputEvent;
@@ -168,7 +169,12 @@ pub(crate) fn submit(state: &RenameState) -> Option<InputEvent> {
     }
 }
 
-pub(crate) fn edit_row(state: &RenameState, width: usize, compact: bool) -> (Line<'static>, u16) {
+pub(crate) fn edit_row(
+    theme: ThemePreference,
+    state: &RenameState,
+    width: usize,
+    compact: bool,
+) -> (Line<'static>, u16) {
     let prefix = if compact && width >= 10 {
         "Rename  "
     } else {
@@ -179,7 +185,7 @@ pub(crate) fn edit_row(state: &RenameState, width: usize, compact: bool) -> (Lin
         state.cursor,
         width.saturating_sub(prefix.len()),
     );
-    let row = plain_selection_row(&format!("{prefix}{shown}"), width);
+    let row = plain_selection_row(theme, &format!("{prefix}{shown}"), width);
     (row, (prefix.len() + col) as u16)
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::Palette;
 
 pub(super) fn paint_entry_line(
     line: PaintedLine,
@@ -9,10 +10,11 @@ pub(super) fn paint_entry_line(
     selected: bool,
     theme: ThemePreference,
 ) -> Line<'static> {
+    let colors = palette(theme);
     let frame = line.frame;
     let background = line.background;
     if matches!(line.style, LineStyle::User) {
-        return paint_user_line(line, width);
+        return paint_user_line(line, width, theme);
     }
     let header = line.header;
     // Focus is transient. Keep shortcuts out of cached text and copied replies.
@@ -39,18 +41,20 @@ pub(super) fn paint_entry_line(
             let mut style =
                 compose_style_with_theme(theme, line_style, &span.style, header, selected);
             if streaming_reply && span.style.role == SpanRole::StreamingCursor {
-                style = style.fg(rgb(FG)).bg(cursor_pulse_bg(theme, status_tick));
+                style = style
+                    .fg(rgb(colors.fg))
+                    .bg(cursor_pulse_bg(theme, status_tick));
             } else if streaming_reply && span.style.role == SpanRole::StreamingTail {
                 let num = cursor_pulse_intensity(status_tick);
                 let peak = (
-                    blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
-                    blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
-                    blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
+                    blend_channel(colors.background.0, colors.running.0, 55, 100),
+                    blend_channel(colors.background.1, colors.running.1, 55, 100),
+                    blend_channel(colors.background.2, colors.running.2, 55, 100),
                 );
                 style = style.fg(Color::Rgb(
-                    blend_channel(FG.0, peak.0, num, 256),
-                    blend_channel(FG.1, peak.1, num, 256),
-                    blend_channel(FG.2, peak.2, num, 256),
+                    blend_channel(colors.fg.0, peak.0, num, 256),
+                    blend_channel(colors.fg.1, peak.1, num, 256),
+                    blend_channel(colors.fg.2, peak.2, num, 256),
                 ));
             }
             let indicator_pulse = pulse_diamond && span.style.role == SpanRole::ToolIndicator;
@@ -61,13 +65,13 @@ pub(super) fn paint_entry_line(
                     SpanRole::ToolRunning | SpanRole::ToolIndicator
                 );
             if indicator_pulse || running_pulse {
-                style = style.fg(running_wave_color(animation_tick));
+                style = style.fg(wave_color(animation_tick, &colors));
             }
             Span::styled(text, style)
         })
         .collect();
     if let Some(ts) = line.timestamp {
-        spans.push(Span::styled(ts, Style::default().fg(rgb(DIM))));
+        spans.push(Span::styled(ts, Style::default().fg(rgb(colors.dim))));
     }
     let mut painted = Line::from(spans);
     if reply_action {
@@ -77,11 +81,11 @@ pub(super) fn paint_entry_line(
             " · Enter expand"
         };
         if painted.width() + action.width() <= width {
-            painted.push_span(Span::styled(action, Style::default().fg(rgb(DIM))));
+            painted.push_span(Span::styled(action, Style::default().fg(rgb(colors.dim))));
         }
     }
-    painted.spans = apply_tool_frame(painted.spans, frame, animation_tick);
-    painted.spans = apply_line_background(painted.spans, background, frame, width);
+    painted.spans = apply_tool_frame(painted.spans, frame, &colors);
+    painted.spans = apply_line_background(painted.spans, background, frame, width, &colors);
     pad_line_to_width(painted, width)
 }
 
@@ -143,10 +147,10 @@ pub(super) fn centered_label_line(label: &str, width: usize, style: Style) -> Li
     pad_line_to_width(line, width)
 }
 
-pub(super) fn apply_tool_frame(
+fn apply_tool_frame(
     spans: Vec<Span<'static>>,
     frame: ToolFrame,
-    _animation_tick: u64,
+    colors: &Palette,
 ) -> Vec<Span<'static>> {
     let ToolFrame::Rail { indent, .. } = frame else {
         return spans;
@@ -154,7 +158,7 @@ pub(super) fn apply_tool_frame(
     let mut out = Vec::with_capacity(spans.len() + 2);
     out.push(Span::styled(
         "│".to_string(),
-        Style::default().fg(rgb(BORDER_MUTED)),
+        Style::default().fg(rgb(colors.border_muted)),
     ));
     if indent > 0 {
         out.push(Span::raw(" ".repeat(indent as usize)));
@@ -163,18 +167,19 @@ pub(super) fn apply_tool_frame(
     out
 }
 
-pub(super) fn apply_line_background(
+fn apply_line_background(
     mut spans: Vec<Span<'static>>,
     background: Option<ToolLineBg>,
     frame: ToolFrame,
     width: usize,
+    colors: &Palette,
 ) -> Vec<Span<'static>> {
     let Some(background) = background else {
         return spans;
     };
     let color = rgb(match background {
-        ToolLineBg::DiffInsert => DIFF_INSERT_BG,
-        ToolLineBg::DiffDelete => DIFF_DELETE_BG,
+        ToolLineBg::DiffInsert => colors.diff_insert_bg,
+        ToolLineBg::DiffDelete => colors.diff_delete_bg,
     });
     let skip_rail = !matches!(frame, ToolFrame::None);
     for (index, span) in spans.iter_mut().enumerate() {
@@ -233,11 +238,12 @@ pub(super) fn dim_channel(base: u8, original: u8) -> u8 {
     (base as f32 * 0.5 + original as f32 * 0.5).round() as u8
 }
 
+#[cfg(test)]
 pub(super) fn running_wave_color(animation_tick: u64) -> Color {
-    wave_color(animation_tick, RUNNING)
+    wave_color(animation_tick, &crate::tui::OSCURA)
 }
 
-pub(super) fn wave_color(animation_tick: u64, accent: (u8, u8, u8)) -> Color {
+fn wave_color(animation_tick: u64, colors: &Palette) -> Color {
     let phase = animation_tick % TOOL_ANIMATION_STEPS;
     let half = TOOL_ANIMATION_STEPS / 2;
     let strength = if phase <= half {
@@ -245,10 +251,12 @@ pub(super) fn wave_color(animation_tick: u64, accent: (u8, u8, u8)) -> Color {
     } else {
         TOOL_ANIMATION_STEPS - phase
     };
+    let dim = colors.dim;
+    let accent = colors.running;
     Color::Rgb(
-        blend_channel(DIM.0, accent.0, strength, half),
-        blend_channel(DIM.1, accent.1, strength, half),
-        blend_channel(DIM.2, accent.2, strength, half),
+        blend_channel(dim.0, accent.0, strength, half),
+        blend_channel(dim.1, accent.1, strength, half),
+        blend_channel(dim.2, accent.2, strength, half),
     )
 }
 
@@ -289,19 +297,27 @@ pub(super) fn cursor_pulse_bg(theme: ThemePreference, status_tick: u64) -> Color
     )
 }
 
-pub(super) fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> {
-    let dim = Style::default().fg(rgb(DIM)).bg(rgb(USER_BG));
+fn paint_user_line(line: PaintedLine, width: usize, theme: ThemePreference) -> Line<'static> {
+    let colors = palette(theme);
+    let dim = Style::default()
+        .fg(rgb(theme.user_row().secondary))
+        .bg(rgb(colors.user_bg));
     let mut used = 0usize;
     let mut spans = Vec::new();
     for span in line.spans {
         used += UnicodeWidthStr::width(span.text.as_str());
         let style = if span.style.role == SpanRole::ToolIndicator {
-            Style::default()
-                .fg(rgb(DIM))
-                .bg(rgb(USER_BG))
-                .add_modifier(Modifier::BOLD | Modifier::DIM)
+            let marker = dim.add_modifier(Modifier::BOLD);
+            match theme {
+                ThemePreference::Oscura | ThemePreference::Terminal => {
+                    marker.add_modifier(Modifier::DIM)
+                }
+                ThemePreference::Paper | ThemePreference::NeonPink | ThemePreference::KittyPink => {
+                    marker
+                }
+            }
         } else {
-            compose_style(LineStyle::User, &span.style, None, false)
+            compose_style_with_theme(theme, LineStyle::User, &span.style, None, false)
         };
         spans.push(Span::styled(span.text, style));
     }
@@ -312,7 +328,7 @@ pub(super) fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> 
     if used < width {
         spans.push(Span::styled(
             " ".repeat(width - used),
-            Style::default().bg(rgb(USER_BG)),
+            Style::default().bg(rgb(colors.user_bg)),
         ));
     }
     Line::from(spans)

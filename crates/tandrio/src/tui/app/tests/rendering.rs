@@ -1284,7 +1284,7 @@ async fn ux_fix_status_copies_untruncated_value() {
 
 #[test]
 fn paint_toast_info_uses_primary_accent() {
-    let line = paint_toast("Copied selection", ToastKind::Info);
+    let line = paint_toast(ThemePreference::Oscura, "Copied selection", ToastKind::Info);
     assert_eq!(line.spans.len(), 1);
     assert_eq!(line.spans[0].content.as_ref(), "Copied selection");
     assert_fg_only(&line.spans[0], ACCENT_PRIMARY);
@@ -1292,7 +1292,11 @@ fn paint_toast_info_uses_primary_accent() {
 
 #[test]
 fn paint_toast_danger_uses_failed() {
-    let line = paint_toast("rewind cannot be stopped", ToastKind::Danger);
+    let line = paint_toast(
+        ThemePreference::Oscura,
+        "rewind cannot be stopped",
+        ToastKind::Danger,
+    );
     assert_eq!(line.spans.len(), 1);
     assert_fg_only(&line.spans[0], FAILED);
 }
@@ -1300,6 +1304,7 @@ fn paint_toast_danger_uses_failed() {
 #[test]
 fn paint_toast_always_approve_on_uses_failed() {
     let line = paint_toast(
+        ThemePreference::Oscura,
         "\u{26A0} Always-approve ON: all tool actions auto-run",
         ToastKind::Danger,
     );
@@ -1310,6 +1315,7 @@ fn paint_toast_always_approve_on_uses_failed() {
 #[test]
 fn paint_toast_accept_edits_on_uses_writing() {
     let line = paint_toast(
+        ThemePreference::Oscura,
         "\u{26A0} Accept-edits ON: file edits auto-run",
         ToastKind::Permission,
     );
@@ -1319,7 +1325,11 @@ fn paint_toast_accept_edits_on_uses_writing() {
 
 #[test]
 fn paint_toast_truncated_keeps_kind() {
-    let line = paint_toast("\u{26A0} Always-appr\u{2026}", ToastKind::Danger);
+    let line = paint_toast(
+        ThemePreference::Oscura,
+        "\u{26A0} Always-appr\u{2026}",
+        ToastKind::Danger,
+    );
     assert_eq!(line.spans.len(), 1);
     assert_fg_only(&line.spans[0], FAILED);
     assert_eq!(
@@ -1445,4 +1455,126 @@ fn sticky_header_skips_a_short_turn() {
         .filter(|y| buffer_row(&v, *y).contains("only-once-question"))
         .count();
     assert_eq!(copies, 1, "a reply that fits must not repeat the question");
+}
+
+#[test]
+fn theme_switch_repaints_existing_messages_code_and_chrome() {
+    let mut view = TuiView::headless_for_test(100, 28);
+    view.set_model("test-model");
+    view.echo_user("original prompt");
+    view.apply_event(&SessionEvent::TextDelta {
+        text: "existing reply\n\n```rust\nfn greeting() {}\n```\n".into(),
+    });
+    view.draw().unwrap();
+
+    for theme in [
+        ThemePreference::Paper,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+        ThemePreference::Oscura,
+    ] {
+        view.set_theme(theme);
+        view.draw().unwrap();
+        let colors = palette(theme);
+        let buffer = view.test_backend().buffer();
+        assert_eq!(buffer[(0, 0)].bg, rgb(colors.background));
+        let y = user_row(&view, "original prompt");
+        assert_eq!(
+            fg_of_text(&view, y, "original prompt"),
+            rgb(theme.user_row().text)
+        );
+        assert_eq!(
+            cell_of_text(&view, y, "original prompt").bg,
+            rgb(colors.user_bg)
+        );
+        if theme != ThemePreference::Oscura {
+            let timestamp = fg_of_text(&view, y, ":");
+            assert_eq!(timestamp, rgb(theme.user_row().secondary));
+            let marker = cell_of_text(&view, y, "›");
+            assert_eq!(marker.fg, timestamp);
+            assert!(!marker.modifier.contains(Modifier::DIM));
+        }
+        let y = assistant_row(&view, "existing reply");
+        assert_eq!(fg_of_text(&view, y, "existing reply"), rgb(colors.fg));
+        let y = find_row(&view, "fn greeting").unwrap();
+        let keyword = if theme == ThemePreference::Oscura {
+            Color::Rgb(0xBB, 0x9A, 0xF7)
+        } else {
+            rgb(colors.accent_primary)
+        };
+        assert_eq!(fg_of_text(&view, y, "fn"), keyword);
+        assert_eq!(
+            fg_of_text(&view, status_footer_row(&view), "test-model"),
+            rgb(colors.accent_primary)
+        );
+        let input = view.geometry.input_area;
+        assert_eq!(buffer[(input.x, input.y)].fg, rgb(colors.border_focus));
+    }
+}
+
+#[test]
+fn theme_diff_colors_follow_the_view_without_recoloring_ansi() {
+    let raw = TerminalColor::Rgb(0xBB, 0x9A, 0xF7);
+    for theme in [
+        ThemePreference::Paper,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+    ] {
+        let colors = palette(theme);
+        for (role, bg, fg, expected_bg) in [
+            (
+                SpanRole::ToolDiffInsert,
+                TerminalColor::DiffInsertBg,
+                colors.diff_insert,
+                colors.diff_insert_bg,
+            ),
+            (
+                SpanRole::ToolDiffDelete,
+                TerminalColor::DiffDeleteBg,
+                colors.diff_delete,
+                colors.diff_delete_bg,
+            ),
+        ] {
+            let span = SpanStyle {
+                role,
+                bg: Some(bg),
+                ..SpanStyle::default()
+            };
+            let style = compose_body_style(theme, LineStyle::ToolOutput, &span);
+            assert_eq!(
+                (style.fg, style.bg),
+                (Some(rgb(fg)), Some(rgb(expected_bg)))
+            );
+        }
+        let ansi = SpanStyle {
+            fg: Some(raw),
+            bg: Some(TerminalColor::Indexed(3)),
+            ..SpanStyle::default()
+        };
+        let style = compose_body_style(theme, LineStyle::ToolOutput, &ansi);
+        assert_eq!(style.fg, Some(Color::Rgb(0xBB, 0x9A, 0xF7)));
+        assert_eq!(style.bg, Some(Color::Indexed(3)));
+    }
+}
+
+#[test]
+fn theme_painters_use_the_requested_theme_outside_a_draw() {
+    for theme in [
+        ThemePreference::Paper,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+        ThemePreference::Paper,
+    ] {
+        let colors = theme.colors();
+        let toast = paint_toast(theme, "notice", ToastKind::Info);
+        assert_eq!(toast.spans[0].style.fg, Some(rgb(colors.accent_primary)));
+        let cue = follow_cue_style(theme, false);
+        assert_eq!(cue.bg, Some(rgb(colors.user_bg)));
+        assert_eq!(cue.fg, Some(rgb(theme.user_row().accent)));
+        let mut view = TuiView::headless_for_test(80, 24);
+        view.set_theme(theme);
+        view.set_model("test-model");
+        let footer = view.prepare_status_line(80);
+        assert_eq!(footer.spans[0].style.fg, Some(rgb(colors.accent_primary)));
+    }
 }

@@ -640,10 +640,17 @@ fn modal_close_button_hover_repaints_and_tracks_resizing() {
             })
             .collect::<Vec<_>>()
     };
-    for theme in [ThemePreference::Oscura, ThemePreference::Terminal] {
+    for theme in [
+        ThemePreference::Oscura,
+        ThemePreference::Terminal,
+        ThemePreference::Paper,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+    ] {
         for (width, height) in [(80, 24), (40, 12)] {
             let mut v = TuiView::headless_for_test(width, height);
-            v.theme = theme;
+            v.set_theme(theme);
+            let palette = theme.colors();
             v.overlay(OverlayCommand::Open(OverlayOpen::Help {
                 session_id: "hover".into(),
             }));
@@ -651,7 +658,9 @@ fn modal_close_button_hover_repaints_and_tracks_resizing() {
             let close = v.overlays.modal_chrome.close_button_rect.expect("close");
             let normal = button_styles(&v, close);
             assert!(normal.iter().all(|(fg, bg, modifier)| {
-                *fg == rgb(DIM) && *bg == rgb(BACKGROUND) && !modifier.contains(Modifier::BOLD)
+                *fg == rgb(palette.dim)
+                    && *bg == rgb(palette.background)
+                    && !modifier.contains(Modifier::BOLD)
             }));
 
             v.handle_crossterm(mouse_move(close.x + 2, close.y));
@@ -664,8 +673,8 @@ fn modal_close_button_hover_repaints_and_tracks_resizing() {
                 assert!(modifier.contains(Modifier::BOLD));
             }
             let border = &v.test_backend().buffer()[(close.right(), close.y)];
-            assert_eq!(border.fg, rgb(BORDER_FOCUS));
-            assert_eq!(border.bg, rgb(BACKGROUND));
+            assert_eq!(border.fg, rgb(palette.border_focus));
+            assert_eq!(border.bg, rgb(palette.background));
             assert!(v.overlays.help.is_some(), "hover must not close the panel");
 
             for x in [close.x, close.right() - 1] {
@@ -4923,6 +4932,67 @@ fn ux_fix_rename_moves_and_deletes_whole_graphemes() {
     v.handle_crossterm(key_code(KeyCode::Delete));
     assert_eq!(v.overlays.rename.as_ref().unwrap().buffer, "AXB");
 }
+#[test]
+fn theme_repaints_plain_task_log_and_agent_detail_text() {
+    let mut view = TuiView::headless_for_test(100, 30);
+    view.overlay(OverlayCommand::Open(OverlayOpen::Agents {
+        roles: vec![crate::ui::RoleCatalogItem::from_role(
+            &agent::AgentRole {
+                name: "reviewer".into(),
+                description: "Inspect changes".into(),
+                ..agent::AgentRole::default()
+            },
+            None,
+        )],
+    }));
+    view.draw().unwrap();
+    view.handle_crossterm(key_code(KeyCode::Enter));
+    for theme in [
+        ThemePreference::Paper,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+    ] {
+        view.set_theme(theme);
+        view.draw().unwrap();
+        let y = find_row(&view, "Role model").expect("agent details");
+        assert_eq!(fg_of_text(&view, y, "Role model"), rgb(theme.colors().fg));
+    }
+    view.overlay(OverlayCommand::Close(OverlayKind::Agents));
+    view.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: vec![] }));
+    view.overlays.tasks.as_mut().unwrap().mode = TasksViewMode::LogPage {
+        owner_session_id: None,
+        task_id: "log".into(),
+        page: Some(tools::TaskLogPage {
+            task_id: "log".into(),
+            offset: 0,
+            next_offset: 9,
+            total_log_bytes: 9,
+            total_stream_bytes: 9,
+            content: "log-entry".into(),
+            eof: true,
+            completed: true,
+            log_availability: tools::LogAvailability::Available,
+            integrity_note: None,
+        }),
+        scroll: 0,
+    };
+    for theme in [
+        ThemePreference::KittyPink,
+        ThemePreference::NeonPink,
+        ThemePreference::Paper,
+    ] {
+        view.set_theme(theme);
+        view.draw().unwrap();
+        let y = find_row(&view, "log-entry").expect("task log");
+        let colors = theme.colors();
+        let cell = cell_of_text(&view, y, "log-entry");
+        assert_eq!(cell.fg, rgb(colors.fg));
+        assert_eq!(cell.bg, rgb(colors.background));
+        let y = find_row(&view, "Log status:").unwrap();
+        assert_eq!(fg_of_text(&view, y, "Log status:"), rgb(colors.dim));
+    }
+}
+
 #[test]
 fn settings_terminal_theme_resets_bg_and_body_fg() {
     let mut v = TuiView::headless_for_test(80, 24);

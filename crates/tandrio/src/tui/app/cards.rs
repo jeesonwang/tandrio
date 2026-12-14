@@ -1,22 +1,8 @@
 use ratatui::text::Line;
 
-use super::super::card::{PermissionOptionRenderRow, ScreenLayout};
+use super::super::card::{CardPresentation, ScreenLayout};
 use super::super::slash::SlashEntryView;
 use super::*;
-
-pub(super) struct CardPresentation {
-    pub(super) layout: Option<CardLayout>,
-    pub(super) title: String,
-    pub(super) header_lines: Vec<String>,
-    pub(super) body_lines: Vec<Line<'static>>,
-    pub(super) footer_lines: Vec<Line<'static>>,
-    pub(super) permission_footer_rows: Vec<PermissionOptionRenderRow>,
-    pub(super) selected: Option<usize>,
-    pub(super) is_permission: bool,
-    pub(super) rename_cursor_col: Option<u16>,
-    pub(super) search_query: Option<String>,
-    pub(super) scrollbar: Option<(usize, usize)>,
-}
 
 impl TuiView {
     pub(super) fn prepare_card(
@@ -27,6 +13,7 @@ impl TuiView {
         slash_entries: &[SlashEntryView],
         mention_open: bool,
     ) -> CardPresentation {
+        let colors = self.theme.colors();
         // Keep selection visible without color and separate it from the active
         // setting. Confirmation cards and completions have their own markers.
         let cursor_gutter = self.overlays.copy.is_some()
@@ -60,8 +47,8 @@ impl TuiView {
         if let Some(state) = self.permission.as_ref().filter(|_| screen.card.height > 0) {
             let perm_inner = permission_content_width(screen.card.width as usize);
             card_header_lines = vec![state.header_tool_line()];
-            card_body_lines = permission_overlay::body_rows(state, perm_inner);
-            card_permission_footer_rows = state.footer_rows(perm_inner);
+            card_body_lines = permission_overlay::body_rows(self.theme, state, perm_inner);
+            card_permission_footer_rows = state.footer_rows(self.theme, perm_inner);
             let footer_owners: Vec<usize> = card_permission_footer_rows
                 .iter()
                 .map(|row| row.option_index)
@@ -96,7 +83,7 @@ impl TuiView {
         {
             let selected = overlay.selected;
             card_title = delete_overlay::title().to_string();
-            card_body_lines = delete_overlay::render(overlay, inner_w);
+            card_body_lines = delete_overlay::render(self.theme, overlay, inner_w);
             let vis = layout_card(screen.card, 0, card_body_lines.len(), 0, 0)
                 .body
                 .height as usize;
@@ -128,7 +115,7 @@ impl TuiView {
                 }
                 _ => rewind_overlay::title(overlay, inner_w),
             };
-            card_body_lines = rewind_overlay::render(overlay, content_w, warning);
+            card_body_lines = rewind_overlay::render(self.theme, overlay, content_w, warning);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -166,7 +153,7 @@ impl TuiView {
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Copy".to_string();
-            card_body_lines = copy_overlay::render(overlay, content_w);
+            card_body_lines = copy_overlay::render(self.theme, overlay, content_w);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -196,7 +183,7 @@ impl TuiView {
                     .map(|(label, _)| format!("Status · {label}"))
                     .unwrap_or_else(|| "Status".into());
                 let content_w = inner_w.saturating_sub(1);
-                card_body_lines = status_overlay::detail_lines(overlay, content_w);
+                card_body_lines = status_overlay::detail_lines(self.theme, overlay, content_w);
                 let visible = layout_card(screen.card, 0, card_body_lines.len(), 0, 0)
                     .body
                     .height as usize;
@@ -220,7 +207,7 @@ impl TuiView {
                 let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
                 let content_w = inner_w.saturating_sub(usize::from(n > vis));
                 card_title = "Status".to_string();
-                card_body_lines = status_overlay::render(overlay, content_w);
+                card_body_lines = status_overlay::render(self.theme, overlay, content_w);
                 let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
                 let vis = probe.body.height as usize;
                 let scroll = if vis > 0 && selected >= vis {
@@ -239,7 +226,7 @@ impl TuiView {
                 card_selected = (!overlay.lines.is_empty()).then_some(selected);
             }
         } else if self.overlays.subagents.is_some() && screen.card.height > 0 {
-            let lines = subagents_overlay::render_rows(&self.subagents, inner_w.max(1));
+            let lines = subagents_overlay::render_rows(self.theme, &self.subagents, inner_w.max(1));
             let state = self.overlays.subagents.as_ref().expect("subagents state");
             let selected = state.selected;
             let invalidated = state.selection_invalidated;
@@ -250,7 +237,7 @@ impl TuiView {
             let lines = if content_w == inner_w {
                 lines
             } else {
-                subagents_overlay::render_rows(&self.subagents, content_w.max(1))
+                subagents_overlay::render_rows(self.theme, &self.subagents, content_w.max(1))
             };
             let n = lines.len();
             card_title = "Subagents".to_string();
@@ -258,7 +245,7 @@ impl TuiView {
             if invalidated {
                 card_footer_lines = vec![Line::from(Span::styled(
                     truncate_ellipsis("Selection removed · press ↑/↓ to select", content_w.max(1)),
-                    Style::default().fg(rgb(DIM)),
+                    Style::default().fg(rgb(colors.dim)),
                 ))];
             }
             let probe = layout_card(screen.card, 0, card_body_lines.len(), footer_rows, 0);
@@ -295,8 +282,8 @@ impl TuiView {
             let vis = layout_card(screen.card, 0, n, footer_rows, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Model".to_string();
-            card_body_lines = model_overlay::render(overlay, content_w);
-            card_footer_lines = model_overlay::name_footer(overlay, content_w);
+            card_body_lines = model_overlay::render(self.theme, overlay, content_w);
+            card_footer_lines = model_overlay::name_footer(self.theme, overlay, content_w);
             let probe = layout_card(screen.card, 0, n, footer_rows, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -318,7 +305,7 @@ impl TuiView {
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Effort".to_string();
-            card_body_lines = effort_overlay::render(overlay, content_w);
+            card_body_lines = effort_overlay::render(self.theme, overlay, content_w);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -346,7 +333,7 @@ impl TuiView {
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Permissions".to_string();
-            card_body_lines = permissions_overlay::render(overlay, content_w);
+            card_body_lines = permissions_overlay::render(self.theme, overlay, content_w);
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
@@ -381,7 +368,7 @@ impl TuiView {
                     None => "Fork session".to_string(),
                 },
             };
-            card_body_lines = fork_overlay::render(overlay, inner_w);
+            card_body_lines = fork_overlay::render(self.theme, overlay, inner_w);
             let n = card_body_lines.len();
             card_layout = Some(layout_card(screen.card, 0, n, 0, 0));
             card_selected = Some(selected);
@@ -394,6 +381,7 @@ impl TuiView {
             let layout = layout_card(screen.card, 0, 1, 0, 0);
             card_title = "Rename".to_string();
             let (row, col) = rename_overlay::edit_row(
+                self.theme,
                 overlay,
                 layout.body.width as usize,
                 screen.card.height < 3,
@@ -418,7 +406,8 @@ impl TuiView {
             let scroll = self.overlays.modal_list.scroll;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "History".to_string();
-            card_body_lines = history.render_card_rows(&self.overlays.modal_list, content_w);
+            card_body_lines =
+                history.render_card_rows(self.theme, &self.overlays.modal_list, content_w);
             card_scrollbar = scrollbar_thumb(scroll, n, vis);
             card_layout = Some(layout_card(
                 screen.card,
@@ -441,6 +430,7 @@ impl TuiView {
                 .enumerate()
                 .map(|(i, entry)| {
                     slash_row(
+                        self.theme,
                         entry.command(),
                         entry.help(),
                         i == selected,
@@ -480,13 +470,21 @@ impl TuiView {
                 };
                 vec![Line::from(Span::styled(
                     label,
-                    Style::default().fg(rgb(DIM)),
+                    Style::default().fg(rgb(colors.dim)),
                 ))]
             } else {
                 self.mention_hits
                     .iter()
                     .enumerate()
-                    .map(|(i, hit)| mention_row(&hit.path, &hit.indices, i == selected, content_w))
+                    .map(|(i, hit)| {
+                        mention_row(
+                            self.theme,
+                            &hit.path,
+                            &hit.indices,
+                            i == selected,
+                            content_w,
+                        )
+                    })
                     .collect()
             };
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
@@ -515,7 +513,7 @@ impl TuiView {
                     "  "
                 };
                 line.spans
-                    .insert(0, Span::styled(marker, Style::default().fg(rgb(FG))));
+                    .insert(0, Span::styled(marker, Style::default().fg(rgb(colors.fg))));
             }
         }
         CardPresentation {

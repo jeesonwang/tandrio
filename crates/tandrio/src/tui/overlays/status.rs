@@ -4,10 +4,11 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
+use crate::config::ThemePreference;
 use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::clipboard::CopyKind;
 use crate::tui::wrap::wrap_display;
-use crate::tui::{DIM, FG};
+
 use crate::ui::InputEvent;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,26 +95,39 @@ pub(crate) fn move_selection(state: &mut StatusState, delta: i32) {
     state.selected = (state.selected as i32).saturating_add(delta).clamp(0, last) as usize;
 }
 
-pub(crate) fn detail_lines(state: &StatusState, width: usize) -> Vec<Line<'static>> {
+pub(crate) fn detail_lines(
+    theme: ThemePreference,
+    state: &StatusState,
+    width: usize,
+) -> Vec<Line<'static>> {
     state
         .lines
         .get(state.selected)
         .map(|(_, value)| {
             wrap_display(value, width)
                 .into_iter()
-                .map(|text| Line::styled(text, Style::default().fg(rgb(FG))))
+                .map(|text| Line::styled(text, Style::default().fg(rgb(theme.colors().fg))))
                 .collect()
         })
         .unwrap_or_default()
 }
 
-pub(crate) fn row(label: &str, value: &str, inner_width: usize) -> Line<'static> {
+pub(crate) fn row(
+    theme: ThemePreference,
+    label: &str,
+    value: &str,
+    inner_width: usize,
+) -> Line<'static> {
+    let colors = theme.colors();
     if inner_width == 0 {
         return Line::default();
     }
     let is_model = label == "model";
     let label = truncate_ellipsis(label, inner_width);
-    let mut spans = vec![Span::styled(label.clone(), Style::default().fg(rgb(DIM)))];
+    let mut spans = vec![Span::styled(
+        label.clone(),
+        Style::default().fg(rgb(colors.dim)),
+    )];
     let used = UnicodeWidthStr::width(label.as_str());
     let budget = inner_width.saturating_sub(used.saturating_add(2));
     let value = if is_model {
@@ -126,7 +140,7 @@ pub(crate) fn row(label: &str, value: &str, inner_width: usize) -> Line<'static>
         if !value.is_empty() {
             spans.push(Span::styled(
                 format!("  {value}"),
-                Style::default().fg(rgb(FG)),
+                Style::default().fg(rgb(colors.fg)),
             ));
         }
     }
@@ -150,11 +164,15 @@ fn model_value_that_fits(value: &str, budget: usize) -> String {
     id.to_string()
 }
 
-pub(crate) fn render(state: &StatusState, content_w: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(
+    theme: ThemePreference,
+    state: &StatusState,
+    content_w: usize,
+) -> Vec<Line<'static>> {
     state
         .lines
         .iter()
-        .map(|(label, value)| row(label, value, content_w))
+        .map(|(label, value)| row(theme, label, value, content_w))
         .collect()
 }
 
@@ -172,20 +190,40 @@ mod tests {
 
     #[test]
     fn model_row_drops_provider_when_the_value_column_is_narrow() {
-        let wide = line_text(&row("model", "(openai) gpt-5.1", 40));
+        let wide = line_text(&row(
+            crate::ThemePreference::Oscura,
+            "model",
+            "(openai) gpt-5.1",
+            40,
+        ));
         assert!(wide.contains("(openai)"), "{wide}");
-        let fitted = line_text(&row("model", "(openai) gpt-5", 16));
+        let fitted = line_text(&row(
+            crate::ThemePreference::Oscura,
+            "model",
+            "(openai) gpt-5",
+            16,
+        ));
         assert!(fitted.contains("gpt-5"), "{fitted}");
         assert!(
             !fitted.contains("(openai)"),
             "a narrow model row falls back to the bare id: {fitted}"
         );
-        let narrow = line_text(&row("model", "(openai) gpt-5.1", 12));
+        let narrow = line_text(&row(
+            crate::ThemePreference::Oscura,
+            "model",
+            "(openai) gpt-5.1",
+            12,
+        ));
         assert!(
             !narrow.contains("(openai)"),
             "a narrower model row still drops the provider: {narrow}"
         );
-        let other = line_text(&row("endpoint", "(openai) gpt-5.1", 40));
+        let other = line_text(&row(
+            crate::ThemePreference::Oscura,
+            "endpoint",
+            "(openai) gpt-5.1",
+            40,
+        ));
         assert!(other.contains("(openai)"), "{other}");
     }
 }
