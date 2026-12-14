@@ -106,7 +106,7 @@ impl ChildConfigResolver for ScriptedTestResolver {
             let rel = release.notified();
             tokio::pin!(rel);
             rel.as_mut().enable();
-            entered.notify_waiters();
+            entered.notify_one();
             rel.await;
         }
         let routes = if saved.route.model_id.starts_with("cache-") {

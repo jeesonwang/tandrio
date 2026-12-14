@@ -2072,7 +2072,7 @@ async fn user_skill_remote_read_can_be_cancelled_before_sampling() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), rx)
         .await
         .unwrap();
-    gate.notify_waiters();
+    gate.notify_one();
     let history = handle.items().await.unwrap();
     handle.shutdown().await.unwrap();
     assert!(
@@ -3832,7 +3832,7 @@ async fn cancelled_read_history_restore_is_retryable() {
     );
     assert!(bridge.file_reads().snapshot().is_empty());
     *files.hold.lock().unwrap() = None;
-    gate.notify_waiters();
+    gate.notify_one();
     let retry = handle.submit_prompt("retry update".into()).unwrap();
     assert!(matches!(
         retry.completion.await.unwrap(),
@@ -3916,7 +3916,7 @@ async fn cancelling_rewind_stops_a_stalled_read_reconciliation() {
     });
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), rx).await;
     *files.hold.lock().unwrap() = None;
-    gate.notify_waiters();
+    gate.notify_one();
     assert_eq!(
         outcome
             .expect("rewind waited for file backend after cancel")

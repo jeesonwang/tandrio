@@ -1056,8 +1056,11 @@ mod tests {
                 if n > 0 {
                     let gate = self.gate_second.lock().unwrap().take();
                     if let Some((started, release)) = gate {
+                        let released = release.notified();
+                        tokio::pin!(released);
+                        released.as_mut().enable();
                         started.notify_one();
-                        release.notified().await;
+                        released.await;
                     }
                 }
                 let mut tainted = self.tainted_points.lock().unwrap();
@@ -1193,8 +1196,11 @@ mod tests {
             async fn mark_provisional(&self, _reason: &str) -> Result<(u64, u64), String> {
                 let gate = self.block_next.lock().unwrap().take();
                 if let Some((started, release)) = gate {
+                    let released = release.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
                     started.notify_one();
-                    release.notified().await;
+                    released.await;
                 }
                 let mut tainted = self.tainted_points.lock().unwrap();
                 if !tainted.contains(&self.open_id) {

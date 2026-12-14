@@ -745,8 +745,11 @@ impl PermissionHandle for QueuedAskPermission {
             .and_then(VecDeque::pop_front);
         if let Some((decision, gate)) = next {
             if let Some((entered, release)) = gate {
-                entered.notify_waiters();
-                release.notified().await;
+                let released = release.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                entered.notify_one();
+                released.await;
             }
             return decision;
         }

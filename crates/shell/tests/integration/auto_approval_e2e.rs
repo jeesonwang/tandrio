@@ -3961,8 +3961,11 @@ async fn steer_with_at_file_and_excluded_turns_keep_untrusted_text_out_of_aux_mo
             ClassifierProjection::default()
         }
         async fn call(&self, _ctx: ToolContext, _args: serde_json::Value) -> ToolRunResult {
-            self.started.notify_waiters();
-            self.release.notified().await;
+            let released = self.release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.started.notify_one();
+            released.await;
             ToolRunResult::new(true, "held-ok", "held")
         }
     }

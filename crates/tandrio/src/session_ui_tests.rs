@@ -5717,7 +5717,7 @@ fn spawn_latched_compact_handle(
                     respond_to,
                 } => {
                     compact_count.fetch_add(1, Ordering::SeqCst);
-                    compact_started.notify_waiters();
+                    compact_started.notify_one();
                     compact_respond = Some(respond_to);
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
@@ -6111,7 +6111,7 @@ fn spawn_latched_rewind_handle_at(
             match cmd {
                 SessionCommand::Rewind { respond_to, .. } => {
                     rewind_count.fetch_add(1, Ordering::SeqCst);
-                    rewind_started.notify_waiters();
+                    rewind_started.notify_one();
                     if let Some(rx) = gate.take() {
                         let _ = rx.await;
                     }
@@ -8155,7 +8155,7 @@ async fn uninstalled_candidate_is_shutdown_on_input_exit() {
         Box::pin(async move {
             let candidate = spawn_shutdown_counting_handle(shutdown);
             let prepared = PreparedSession::from_handle(candidate).await?;
-            created.notify_waiters();
+            created.notify_one();
             std::future::pending::<()>().await;
             Ok(prepared)
         })
@@ -12240,8 +12240,11 @@ async fn non_actor_exit_delete_error_with_closed_inputs_records_delete_msg_in_ex
                     let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::Delete { respond_to } => {
+                    let released = release_rx.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
                     started_tx.notify_one();
-                    release_rx.notified().await;
+                    released.await;
                     let _ = respond_to.send(Err("disk permission denied".into()));
                 }
                 SessionCommand::ConfirmShutdown { respond_to } => {
@@ -16643,7 +16646,7 @@ impl tools::AgentControl for MockSubagentControl {
             expected_turn_id.map(str::to_string),
         ));
         let rx = self.cancel_rx.lock().unwrap().pop_front();
-        self.cancel_entered.notify_waiters();
+        self.cancel_entered.notify_one();
         match rx {
             Some(rx) => rx
                 .await
@@ -16661,7 +16664,7 @@ impl tools::AgentControl for MockSubagentControl {
     ) -> Result<tools::SubagentUserSubmitOutcome, tools::SubagentError> {
         self.submit_calls.fetch_add(1, Ordering::SeqCst);
         let rx = self.submit_rx.lock().unwrap().pop_front();
-        self.submit_entered.notify_waiters();
+        self.submit_entered.notify_one();
         match rx {
             Some(rx) => rx
                 .await
@@ -16818,13 +16821,19 @@ async fn subagent_late_submit_failure_preserves_newer_draft_and_blocks_during_ro
                     let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::Compact { respond_to, .. } => {
-                    compact_entered_actor.notify_waiters();
-                    compact_hold_actor.notified().await;
+                    let held = compact_hold_actor.notified();
+                    tokio::pin!(held);
+                    held.as_mut().enable();
+                    compact_entered_actor.notify_one();
+                    held.await;
                     let _ = respond_to.send(Ok(false));
                 }
                 SessionCommand::Rewind { respond_to, .. } => {
-                    rewind_entered_actor.notify_waiters();
-                    rewind_hold_actor.notified().await;
+                    let held = rewind_hold_actor.notified();
+                    tokio::pin!(held);
+                    held.as_mut().enable();
+                    rewind_entered_actor.notify_one();
+                    held.await;
                     let _ = respond_to.send(RewindReport {
                         message: "no rewind".into(),
                         ..Default::default()
@@ -17286,8 +17295,11 @@ async fn subagent_dirty_skill_refreshes_live_catalog_and_invokes_via_slash() {
             let gate = self.gate.lock().unwrap().take();
             Box::pin(async move {
                 if let Some((started, release)) = gate {
+                    let released = release.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
                     started.notify_one();
-                    release.notified().await;
+                    released.await;
                 }
                 let entries = match std::fs::read_dir(&path) {
                     Ok(rd) => rd,

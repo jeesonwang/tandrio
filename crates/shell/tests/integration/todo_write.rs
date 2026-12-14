@@ -158,8 +158,11 @@ impl Tool for StagedTodoTool {
             }
         };
         if let Some((written, release)) = &self.after_write {
+            let released = release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             written.notify_one();
-            release.notified().await;
+            released.await;
         }
         ToolRunResult::new(true, rendered(&snapshot.items), "todos").with_todo_list(snapshot)
     }

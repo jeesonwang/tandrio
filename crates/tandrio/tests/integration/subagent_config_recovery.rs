@@ -935,8 +935,11 @@ impl PermissionHandle for PausingGrantPermission {
         _grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
         if preview.summary.contains(&self.pause_substring) {
+            let released = self.release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             self.entered.notify_one();
-            self.release.notified().await;
+            released.await;
             PermissionDecision::Allow
         } else {
             PermissionDecision::AllowSession

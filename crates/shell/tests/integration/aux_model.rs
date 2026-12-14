@@ -268,7 +268,7 @@ impl SamplingAccess for ScriptedSamplingAccess {
         self.seen_scopes.lock().unwrap().push(scope.clone());
         if let Some((entered, rx)) = &self.gate {
             let mut rx = rx.clone();
-            entered.notify_waiters();
+            entered.notify_one();
             let _ = tokio::runtime::Handle::current().block_on(rx.wait_for(|&released| released));
         }
         if *self.revoked.lock().unwrap() {

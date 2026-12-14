@@ -1274,10 +1274,13 @@ async fn await_before_compaction_commit_pause(ctx: &TurnCtx, cancel: &Cancellati
     let Some((started, release)) = pair else {
         return;
     };
+    let released = release.notified();
+    tokio::pin!(released);
+    released.as_mut().enable();
     started.notify_one();
     tokio::select! {
         _ = cancel.cancelled() => {}
-        _ = release.notified() => {}
+        _ = &mut released => {}
     }
 }
 

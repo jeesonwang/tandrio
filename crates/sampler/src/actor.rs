@@ -2624,8 +2624,11 @@ mod tests {
                 // Attempt 1 -> notify reached, hold behind barrier, then return 200 SSE
                 let (mut s1, _) = listener.accept().await.unwrap();
                 read_http_request(&mut s1).await;
+                let released = release_srv.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
                 reached_srv.notify_one();
-                release_srv.notified().await;
+                released.await;
                 let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok-429\"}}]}\n\ndata: [DONE]\n\n";
                 write_http_response(
                     &mut s1,

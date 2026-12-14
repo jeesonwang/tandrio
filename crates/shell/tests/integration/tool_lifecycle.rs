@@ -206,9 +206,14 @@ impl PermissionHandle for ScriptedPermission {
         _grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
         self.seen.lock().expect("seen").push(name.to_string());
-        self.request_started.notify_one();
         if let Some(release) = &self.request_release {
-            release.notified().await;
+            let released = release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.request_started.notify_one();
+            released.await;
+        } else {
+            self.request_started.notify_one();
         }
         self.decisions
             .lock()
@@ -3117,8 +3122,11 @@ async fn guidance_batch_rejection_harvests_started_keeps_plain_n_empty_and_rejec
             _grant: Option<PermissionGrant>,
         ) -> tools::ApprovalReply<PermissionDecision> {
             self.asks.fetch_add(1, Ordering::SeqCst);
-            self.entered.notify_waiters();
-            self.release.notified().await;
+            let released = self.release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.entered.notify_one();
+            released.await;
             self.reply
                 .lock()
                 .unwrap()

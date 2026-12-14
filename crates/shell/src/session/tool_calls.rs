@@ -13077,6 +13077,7 @@ pub(super) mod tests {
             }
         }
 
+        let _env_guard = host_env_lock().read().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         init_temp_git_repo(&cwd);
@@ -14897,8 +14898,11 @@ pub(super) mod tests {
                 let mode = self.preview_mode.lock().unwrap().take();
                 match mode {
                     Some(PreviewMode::WaitThenAllowSession { entered, release }) => {
-                        entered.notify_waiters();
-                        release.notified().await;
+                        let released = release.notified();
+                        tokio::pin!(released);
+                        released.as_mut().enable();
+                        entered.notify_one();
+                        released.await;
                         tools::ApprovalReply::Decision(PermissionDecision::AllowSession)
                     }
                     Some(PreviewMode::MarkRejectedAndAllowSession { batch, earlier_seq }) => {
@@ -15136,8 +15140,11 @@ pub(super) mod tests {
                 options: &AuxCallOptions,
                 _cancel: &CancellationToken,
             ) -> Result<OneShotCompletion, AuxLlmFailure> {
-                self.entered.notify_waiters();
-                self.release.notified().await;
+                let released = self.release.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                self.entered.notify_one();
+                released.await;
                 let config = crate::sampler_config_from_route(
                     route,
                     sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
@@ -15221,8 +15228,11 @@ pub(super) mod tests {
                 request: &tools::OnceApprovalRequest,
             ) -> tools::ApprovalReply<tools::OnceApprovalReply> {
                 self.once_requests.lock().unwrap().push(request.clone());
-                self.once_entered.notify_waiters();
-                self.once_release.notified().await;
+                let released = self.once_release.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                self.once_entered.notify_one();
+                released.await;
                 let allow = self
                     .once_outcomes
                     .lock()
@@ -15557,12 +15567,15 @@ pub(super) mod tests {
                     .unwrap()
                     .push(request.binding.call_id.clone());
                 if request.tool_name == "bash" {
-                    self.bash_once_entered.notify_waiters();
+                    self.bash_once_entered.notify_one();
                     std::future::pending::<()>().await;
                     unreachable!()
                 }
-                self.write_once_entered.notify_waiters();
-                self.write_once_release.notified().await;
+                let released = self.write_once_release.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                self.write_once_entered.notify_one();
+                released.await;
                 tools::ApprovalReply::Decision(tools::OnceApprovalReply::Denied)
             }
 

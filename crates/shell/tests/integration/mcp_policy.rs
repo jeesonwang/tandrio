@@ -109,9 +109,14 @@ impl PermissionHandle for CountingPermission {
     ) -> PermissionDecision {
         self.requests.fetch_add(1, Ordering::SeqCst);
         *self.last_grant.lock().expect("last grant") = grant.clone();
-        self.request_started.notify_one();
         if let Some(release) = &self.request_release {
-            release.notified().await;
+            let released = release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.request_started.notify_one();
+            released.await;
+        } else {
+            self.request_started.notify_one();
         }
         if let Some(decision) = self
             .decisions

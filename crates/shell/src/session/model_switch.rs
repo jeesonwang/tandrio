@@ -546,9 +546,10 @@ impl super::actor::SessionActor {
         let Some((started, release)) = pair else {
             return;
         };
-        started.notify_one();
         let released = release.notified();
         tokio::pin!(released);
+        released.as_mut().enable();
+        started.notify_one();
         let chat_gate_held = matches!(stage, SwitchPauseStage::InsideCommitGateBeforeDecision);
         let mut task_events_open = true;
         loop {

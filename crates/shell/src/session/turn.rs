@@ -5212,8 +5212,11 @@ mod tests {
                 let s = Arc::clone(&s);
                 let r = Arc::clone(&r);
                 Box::pin(async move {
+                    let released = r.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
                     s.notify_one();
-                    r.notified().await;
+                    released.await;
                     Ok(())
                 })
             }));

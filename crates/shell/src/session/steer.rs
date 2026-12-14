@@ -86,9 +86,17 @@ pub(crate) async fn await_inject_pause_slot(
     let Some(started) = started else {
         return;
     };
-    started.notify_one();
-    if let Some(resume) = resume {
-        resume.notified().await;
+    match resume {
+        Some(resume) => {
+            let resumed = resume.notified();
+            tokio::pin!(resumed);
+            resumed.as_mut().enable();
+            started.notify_one();
+            resumed.await;
+        }
+        None => {
+            started.notify_one();
+        }
     }
 }
 

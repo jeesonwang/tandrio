@@ -365,9 +365,12 @@ async fn run_script(
         response,
     }) = script
     {
+        let released = release.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
         started.notify_one();
         tokio::select! {
-            _ = release.notified() => script = Some(*response),
+            _ = &mut released => script = Some(*response),
             _ = cancel.cancelled() => {
                 let _ = event_tx.send(SamplingEvent::Error {
                     request_id,
@@ -493,9 +496,12 @@ async fn run_script(
                 }
                 let _ = event_tx.send(bind_request_id(ev, &request_id));
             }
+            let released = release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             started.notify_one();
             tokio::select! {
-                _ = release.notified() => {
+                _ = &mut released => {
                     for ev in events {
                         if cancel.is_cancelled() {
                             let _ = event_tx.send(SamplingEvent::Error {
@@ -534,9 +540,12 @@ async fn run_script(
                     tokio::task::yield_now().await;
                 }
             }
+            let released = release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             started.notify_one();
             tokio::select! {
-                _ = release.notified() => {
+                _ = &mut released => {
                     for ev in suffix {
                         if cancel.is_cancelled() {
                             let _ = event_tx.send(SamplingEvent::Error {
