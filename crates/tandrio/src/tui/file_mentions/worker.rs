@@ -1951,8 +1951,11 @@ mod tests {
         engine.submit_query(make_query(1, gen1, root.clone(), "@src/cached"));
         engine.drain_for_test(Duration::from_secs(2));
         let init = engine.poll_updates();
-        assert_eq!(init.len(), 1);
-        assert_eq!(init[0].hits.len(), 2);
+        let init_final = init
+            .iter()
+            .rfind(|u| u.phase == MentionSearchPhase::Finished)
+            .expect("expected Finished update for query 1");
+        assert_eq!(init_final.hits.len(), 2);
 
         // Reopen within 2s TTL: fresh walk times out with 0 matches and shallow also finds 0.
         clock.advance(Duration::from_millis(400));
@@ -2078,13 +2081,13 @@ mod tests {
         engine.drain_for_test(Duration::from_secs(2));
 
         let updates = engine.poll_updates();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].query_id, 2);
-        assert_eq!(updates[0].workspace_root, r2);
-        assert_eq!(
-            updates[0].target,
-            ComposerTarget::Subagent("sub-1".to_string())
-        );
+        assert!(!updates.is_empty());
+        for u in &updates {
+            assert_eq!(u.query_id, 2);
+            assert_eq!(u.workspace_root, r2);
+            assert_eq!(u.target, ComposerTarget::Subagent("sub-1".to_string()));
+        }
+        assert_eq!(updates.last().unwrap().phase, MentionSearchPhase::Finished);
     }
 
     #[test]
@@ -2139,8 +2142,11 @@ mod tests {
         engine.submit_query(make_query(1, gen, ws, "@src/a_"));
         engine.drain_for_test(Duration::from_secs(5));
         let updates = engine.poll_updates();
-        assert_eq!(updates.len(), 1);
-        let paths: Vec<&str> = updates[0].hits.iter().map(|h| h.path.as_str()).collect();
+        let final_update = updates
+            .iter()
+            .rfind(|u| u.phase == MentionSearchPhase::Finished)
+            .expect("expected Finished update");
+        let paths: Vec<&str> = final_update.hits.iter().map(|h| h.path.as_str()).collect();
         assert!(!paths.iter().any(|p| p.contains("outside")));
         assert!(!paths.iter().any(|p| p.contains("a_escape")));
         assert!(!paths.iter().any(|p| p.contains("a_oldxx")));
@@ -2157,9 +2163,12 @@ mod tests {
         ng_engine.submit_query(make_query(1, ng_gen, ng_root, "@f_5049"));
         ng_engine.drain_for_test(Duration::from_secs(5));
         let ng_updates = ng_engine.poll_updates();
-        assert_eq!(ng_updates.len(), 1);
+        let ng_final = ng_updates
+            .iter()
+            .rfind(|u| u.phase == MentionSearchPhase::Finished)
+            .expect("expected Finished update");
         assert_eq!(
-            ng_updates[0].hits.first().map(|h| h.path.as_str()),
+            ng_final.hits.first().map(|h| h.path.as_str()),
             Some("f_5049.txt")
         );
     }
@@ -2432,9 +2441,12 @@ mod tests {
         engine.submit_query(make_query(1, gen1, root.clone(), "@src/deleted"));
         engine.drain_for_test(Duration::from_secs(2));
         let init = engine.poll_updates();
-        assert_eq!(init.len(), 1);
+        let init_final = init
+            .iter()
+            .rfind(|u| u.phase == MentionSearchPhase::Finished)
+            .expect("expected Finished update for query 1");
         assert_eq!(
-            init[0]
+            init_final
                 .hits
                 .iter()
                 .map(|h| h.path.as_str())
