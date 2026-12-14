@@ -3357,7 +3357,17 @@ async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
     // Complete /root turn -> list_agents observes /root as Completed.
     root_release.notify_waiters();
     let _ = root_prompt.completion.await.unwrap();
-    let listed_completed = slot.list_agents(None).await.unwrap();
+    let listed_completed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let listed = slot.list_agents(None).await.unwrap();
+            if listed.agents[0].agent_status == AgentStatus::Completed {
+                break listed;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for /root to reach Completed");
     assert_eq!(
         listed_completed.agents[0].agent_status,
         AgentStatus::Completed

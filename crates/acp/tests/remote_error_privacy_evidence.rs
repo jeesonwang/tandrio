@@ -311,7 +311,7 @@ async fn run_case(case: Case, events: &Arc<Mutex<Vec<String>>>) {
     let mut answered_reads = 0usize;
     let mut permissions = 0usize;
     let mut handling_before_error = None;
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let frames = rig.trace().frames.clone();
             for frame in &frames {

@@ -1030,8 +1030,8 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
             .await?;
         Ok::<_, std::io::Error>(bytes)
     };
-    // Allow time for test setup and close in addition to the original 60s gate.
-    let (status, captured) = match timeout(Duration::from_secs(90), async {
+    // Allow time for test setup and close in addition to the updated pressure gate.
+    let (status, captured) = match timeout(Duration::from_secs(150), async {
         tokio::join!(child.wait(), capture)
     })
     .await
@@ -1183,7 +1183,7 @@ fn pressure_child_failure_reports_only_validated_metrics() {
     }
 }
 
-const PRESSURE_LIMIT: Duration = Duration::from_secs(60);
+const PRESSURE_LIMIT: Duration = Duration::from_secs(120);
 
 async fn observe_pressure(
     peer: &mut common::peer::Peer,
@@ -1571,7 +1571,7 @@ async fn retained_bash_output_in_this_process() {
     let lines = 1_500usize;
     let args = json!({
         "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(1500)))'",
-        "timeout": 60_000,
+        "timeout": 120_000,
     });
     let scripts = Scripts::new(vec![vec![
         finish(

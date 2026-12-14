@@ -250,9 +250,12 @@ impl AuxLlmClient for MockAuxClient {
                 release,
                 result,
             }) => {
+                let release_fut = release.notified();
+                tokio::pin!(release_fut);
+                release_fut.as_mut().enable();
                 started.notify_one();
                 tokio::select! {
-                    _ = release.notified() => match result {
+                    _ = &mut release_fut => match result {
                         Ok(s) => Ok(response(&s)),
                         Err(e) => Err(e),
                     },
@@ -365,8 +368,11 @@ impl PermissionHandle for RecordingPermission {
             .push((name.to_string(), preview.clone()));
         let gate = self.gate.lock().unwrap().take();
         if let Some((started, release)) = gate {
-            started.notify_waiters();
-            release.notified().await;
+            let release_fut = release.notified();
+            tokio::pin!(release_fut);
+            release_fut.as_mut().enable();
+            started.notify_one();
+            release_fut.await;
         }
         self.decisions
             .lock()
@@ -383,8 +389,11 @@ impl PermissionHandle for RecordingPermission {
         self.once_requests.lock().unwrap().push(request.clone());
         let gate = self.once_gate.lock().unwrap().take();
         if let Some((started, release)) = gate {
+            let release_fut = release.notified();
+            tokio::pin!(release_fut);
+            release_fut.as_mut().enable();
             started.notify_one();
-            release.notified().await;
+            release_fut.await;
         }
         let decision = self.once_decisions.lock().unwrap().pop_front();
         match decision {

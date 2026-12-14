@@ -5007,11 +5007,11 @@ async fn resume_picker_entries_hide_sessions_without_user_turns() {
 async fn resume_picker_delete_listed_session_unlinks_and_refreshes() {
     let dir = tempfile::tempdir().unwrap();
     let (_, current) = chat::create_session_file(dir.path()).unwrap();
-    drop(
-        ChatStateHandle::spawn(current.clone(), "sys".into())
-            .await
-            .unwrap(),
-    );
+    let chat = ChatStateHandle::spawn(current.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
     let (_, listed) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(listed.clone(), "sys".into())
         .await
@@ -5251,11 +5251,11 @@ async fn resume_picker_cannot_delete_with_an_active_root_or_descendant_writer() 
 async fn resume_picker_delete_last_listed_session_refreshes_to_empty() {
     let dir = tempfile::tempdir().unwrap();
     let (_, current) = chat::create_session_file(dir.path()).unwrap();
-    drop(
-        ChatStateHandle::spawn(current.clone(), "sys".into())
-            .await
-            .unwrap(),
-    );
+    let chat = ChatStateHandle::spawn(current.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
     let (_, listed) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(listed.clone(), "sys".into())
         .await
@@ -5488,11 +5488,11 @@ async fn resume_busy_session_reports_a_toast_instead_of_a_transcript_error() {
 async fn resume_from_empty_current_deletes_abandoned_session() {
     let dir = tempfile::tempdir().unwrap();
     let (_, current) = chat::create_session_file(dir.path()).unwrap();
-    drop(
-        ChatStateHandle::spawn(current.clone(), "sys".into())
-            .await
-            .unwrap(),
-    );
+    let chat = ChatStateHandle::spawn(current.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
     let (_, previous) = chat::create_session_file(dir.path()).unwrap();
     let chat = ChatStateHandle::spawn(previous.clone(), "old-sys".into())
         .await
@@ -5547,11 +5547,11 @@ async fn resume_from_empty_current_deletes_abandoned_session() {
 async fn new_on_empty_session_does_not_create_another_file() {
     let dir = tempfile::tempdir().unwrap();
     let (_, current) = chat::create_session_file(dir.path()).unwrap();
-    drop(
-        ChatStateHandle::spawn(current.clone(), "sys".into())
-            .await
-            .unwrap(),
-    );
+    let chat = ChatStateHandle::spawn(current.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
     let (permission, _asks_rx) = InteractivePermission::pair();
     let done = Arc::new(AtomicUsize::new(0));
     let factory = live_host_factory(dir.path().to_path_buf(), permission.clone(), done.clone());

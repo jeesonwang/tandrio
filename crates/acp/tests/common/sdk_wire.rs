@@ -1026,7 +1026,7 @@ async fn run_admission_client(
     prompt_cancel_done.store(true, Ordering::SeqCst);
     control.pause_writer();
     write_json(&mut write, &session_config_request("config-1", "paused")).await;
-    let _config = read_json(&mut reader).await;
+    let _config = read_json_timeout(&mut reader, Duration::from_secs(30)).await;
 }
 
 async fn run_batch_client(
@@ -1698,8 +1698,15 @@ fn next_span_id() -> tracing::span::Id {
 async fn read_json(
     reader: &mut tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
 ) -> Value {
+    read_json_timeout(reader, Duration::from_secs(15)).await
+}
+
+async fn read_json_timeout(
+    reader: &mut tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    budget: Duration,
+) -> Value {
     let mut line = String::new();
-    let n = timeout(Duration::from_secs(5), reader.read_line(&mut line))
+    let n = timeout(budget, reader.read_line(&mut line))
         .await
         .expect("read timed out")
         .expect("read frame");

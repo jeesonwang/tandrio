@@ -796,18 +796,26 @@ async fn config_arriving_during_writer_pause_precedes_next_queued_worker() {
         cancel: CancellationToken::new(),
         respond_to: effort_tx,
     });
-    let (fence_tx, fence_rx) = oneshot::channel();
-    handle.send(SessionCommand::Cancel {
-        drop_queue: false,
-        quiet_drop: false,
-        respond_to: fence_tx,
-    });
-    fence_rx.await.unwrap();
+    handle.config_snapshot().await.unwrap();
     writer_release.notify_one();
-    route_rx.await.unwrap().unwrap();
-    first_rx.await.unwrap();
-    next_rx.await.unwrap();
-    effort_rx.await.unwrap().unwrap();
+    timeout(Duration::from_secs(5), route_rx)
+        .await
+        .expect("route_rx timed out")
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), first_rx)
+        .await
+        .expect("first_rx timed out")
+        .unwrap();
+    timeout(Duration::from_secs(5), next_rx)
+        .await
+        .expect("next_rx timed out")
+        .unwrap();
+    timeout(Duration::from_secs(5), effort_rx)
+        .await
+        .expect("effort_rx timed out")
+        .unwrap()
+        .unwrap();
     assert_eq!(probe.captured_requests()[1].reasoning,protocol::ReasoningRequest::Effort("high".into()),"a request admitted during writer wait must commit before next queued worker snapshots effort");
 }
 

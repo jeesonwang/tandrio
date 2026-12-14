@@ -906,7 +906,13 @@ impl Agent {
             let reply = self.wait_id(&id, Duration::from_secs(20)).await;
             let busy = method == "session/prompt"
                 && reply["error"]["code"] == -32600
-                && reply["error"]["message"] == "session already has an active prompt";
+                && matches!(
+                    reply["error"]["message"].as_str(),
+                    Some(
+                        "session already has an active prompt"
+                            | "session lifecycle operation in progress"
+                    )
+                );
             if !busy || attempts >= 20 {
                 return reply;
             }

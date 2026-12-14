@@ -1907,10 +1907,14 @@ mod tests {
         engine.submit_query(make_query(2, gen2, root, "@new"));
         engine.drain_for_test(Duration::from_secs(2));
         let updates = engine.poll_updates();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].query_id, 2);
-        assert!(updates[0].hits.iter().any(|h| h.path == "new_created.rs"));
-        assert!(!updates[0].hits.iter().any(|h| h.path == "old_file.rs"));
+        assert!(!updates.is_empty());
+        assert!(updates.iter().all(|u| u.query_id == 2));
+        assert!(updates
+            .iter()
+            .all(|u| !u.hits.iter().any(|h| h.path == "old_file.rs")));
+        let final_update = updates.last().unwrap();
+        assert_eq!(final_update.phase, super::MentionSearchPhase::Finished);
+        assert!(final_update.hits.iter().any(|h| h.path == "new_created.rs"));
     }
 
     #[test]

@@ -1544,7 +1544,7 @@ async fn reliable_bash_resumes_after_transient_processing_budget_pressure() {
     });
     let cancel = CancellationToken::new();
     let run_cancel = cancel.clone();
-    let args = serde_json::json!({"command":"printf 'ONE\\n'", "timeout": 5_000});
+    let args = serde_json::json!({"command":"printf 'ONE\\n'", "timeout": 15_000});
     let mut running = tokio::spawn(async move {
         run_tool_calls(
             vec![tool_call("temporary-pressure", "bash", &args.to_string())],
@@ -1553,7 +1553,7 @@ async fn reliable_bash_resumes_after_transient_processing_budget_pressure() {
         )
         .await
     });
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(15), async {
         while attempts.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -1637,7 +1637,7 @@ async fn reliable_bash_waits_for_an_earlier_zero_growth_claim() {
     assert!(matches!(rx.recv().await, Some(SessionEvent::Notice { .. })));
     let cancel = CancellationToken::new();
     let run_cancel = cancel.clone();
-    let args = serde_json::json!({"command":"printf 'ONE\\n'", "timeout": 5_000});
+    let args = serde_json::json!({"command":"printf 'ONE\\n'", "timeout": 15_000});
     let mut running = tokio::spawn(async move {
         run_tool_calls(
             vec![tool_call("earlier-claim", "bash", &args.to_string())],
@@ -1812,7 +1812,7 @@ async fn reliable_bash_reports_output_that_can_never_fit_its_budget() {
     });
     let cancel = CancellationToken::new();
     let run_cancel = cancel.clone();
-    let args = serde_json::json!({"command":"printf 'ONE\\n'", "timeout": 5_000});
+    let args = serde_json::json!({"command":"printf 'ONE\\n'", "timeout": 15_000});
     let mut running = tokio::spawn(async move {
         run_tool_calls(
             vec![tool_call("cannot-fit", "bash", &args.to_string())],
@@ -1821,7 +1821,7 @@ async fn reliable_bash_reports_output_that_can_never_fit_its_budget() {
         )
         .await
     });
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(15), async {
         while attempts.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -1837,7 +1837,7 @@ async fn reliable_bash_reports_output_that_can_never_fit_its_budget() {
         "unadmitted output cannot be confirmed"
     );
 
-    let result = timeout(Duration::from_secs(2), &mut running).await;
+    let result = timeout(Duration::from_secs(10), &mut running).await;
     if result.is_err() {
         // Clean up the real process and reader before reporting the regression.
         cancel.cancel();

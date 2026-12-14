@@ -11509,6 +11509,37 @@ pub(super) mod tests {
             });
             (entered_rx, release_tx)
         }
+
+        async fn wait_read_gate(
+            &self,
+            op: &tools::BackendOperationContext,
+        ) -> tools::BackendResult<()> {
+            match &self.read_mode {
+                Some(ReadGateMode::Delay(delay)) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(*delay) => {}
+                        _ = op.cancel.cancelled() => return Err(tools::BackendError::cancelled()),
+                    }
+                }
+                Some(ReadGateMode::Barrier {
+                    release_rx,
+                    honor_cancel,
+                }) => {
+                    let mut rx = release_rx.clone();
+                    if *honor_cancel {
+                        tokio::select! {
+                            biased;
+                            _ = op.cancel.cancelled() => return Err(tools::BackendError::cancelled()),
+                            _ = rx.wait_for(|v| *v) => {}
+                        }
+                    } else {
+                        let _ = rx.wait_for(|v| *v).await;
+                    }
+                }
+                None => {}
+            }
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -11571,30 +11602,7 @@ pub(super) mod tests {
             path: &tools::PathIdentity,
             op: &tools::BackendOperationContext,
         ) -> tools::BackendResult<tools::TextSnapshot> {
-            match &self.read_mode {
-                Some(ReadGateMode::Delay(delay)) => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(*delay) => {}
-                        _ = op.cancel.cancelled() => return Err(tools::BackendError::cancelled()),
-                    }
-                }
-                Some(ReadGateMode::Barrier {
-                    release_rx,
-                    honor_cancel,
-                }) => {
-                    let mut rx = release_rx.clone();
-                    if *honor_cancel {
-                        tokio::select! {
-                            biased;
-                            _ = op.cancel.cancelled() => return Err(tools::BackendError::cancelled()),
-                            _ = rx.wait_for(|v| *v) => {}
-                        }
-                    } else {
-                        let _ = rx.wait_for(|v| *v).await;
-                    }
-                }
-                None => {}
-            }
+            self.wait_read_gate(op).await?;
             self.inner.read_text(path, op).await
         }
 
@@ -11630,6 +11638,7 @@ pub(super) mod tests {
             path: &tools::PathIdentity,
             op: &tools::BackendOperationContext,
         ) -> tools::BackendResult<Vec<u8>> {
+            self.wait_read_gate(op).await?;
             self.inner.read_binary(path, op).await
         }
 

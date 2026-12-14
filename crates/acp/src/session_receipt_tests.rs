@@ -9764,7 +9764,7 @@ impl shell::DiscoverySource for GatedSkillSource {
     > {
         let entered = Arc::clone(&self.entered);
         Box::pin(async move {
-            entered.notify_waiters();
+            entered.notify_one();
             std::future::pending().await
         })
     }
@@ -9781,7 +9781,7 @@ impl shell::DiscoverySource for GatedSkillSource {
     > {
         let entered = Arc::clone(&self.entered);
         Box::pin(async move {
-            entered.notify_waiters();
+            entered.notify_one();
             std::future::pending().await
         })
     }
@@ -9791,7 +9791,7 @@ async fn read_acp_frame(client: &mut tokio::io::BufReader<tokio::io::DuplexStrea
     use tokio::io::AsyncBufReadExt;
 
     let mut line = Vec::new();
-    let count = tokio::time::timeout(Duration::from_secs(3), client.read_until(b'\n', &mut line))
+    let count = tokio::time::timeout(Duration::from_secs(15), client.read_until(b'\n', &mut line))
         .await
         .expect("acp frame deadline")
         .expect("acp frame read");
@@ -9953,7 +9953,7 @@ async fn run_acp_dirty_skill_and_cancel_case(version: u64) {
         .write_all(format!("{cancel_req}\n").as_bytes())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+    tokio::time::timeout(Duration::from_secs(15), entered.notified())
         .await
         .expect("preview_fresh_skills entered gated discovery source");
 

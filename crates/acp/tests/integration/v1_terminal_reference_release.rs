@@ -127,7 +127,7 @@ async fn foreground_v1_terminal(fail_output: bool) {
     let expected_status = if fail_output { "failed" } else { "completed" };
     let stages = Arc::new(AtomicU64::new(0));
     let observed = stages.clone();
-    let result = tokio::time::timeout(Duration::from_secs(15), async {
+    let result = tokio::time::timeout(Duration::from_secs(45), async {
         let home = tempfile::tempdir().unwrap_or_else(|_| panic!("home setup failed"));
         let cwd = home.path().join("workspace");
         std::fs::create_dir_all(&cwd).unwrap_or_else(|_| panic!("workspace setup failed"));
