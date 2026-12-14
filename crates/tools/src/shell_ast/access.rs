@@ -126,7 +126,9 @@ impl ShellEnvironmentEvidence {
         let shell = backend.shell_capability();
         let accepts_shell_wrapper = backend.accepts_shell_wrapper();
         let native_inherited = native.map(|_| {
-            let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
+            let mut env: BTreeMap<_, _> = std::env::vars_os()
+                .filter(|(k, _)| !crate::shell_state::is_internal_env_key(k))
+                .collect();
             if clean_readonly_env {
                 for key in READONLY_STARTUP_ENV_KEYS {
                     env.remove(OsStr::new(key));

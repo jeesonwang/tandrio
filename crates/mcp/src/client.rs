@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -46,12 +46,13 @@ use crate::transport::{
 };
 
 static NEXT_MCP_CONNECTION: AtomicU64 = AtomicU64::new(1);
+const MAX_RESOURCE_UPDATES: usize = 256;
 
 struct SessionHandler {
     connection: u64,
     list_changed: watch::Sender<u64>,
     resources_changed: watch::Sender<u64>,
-    resource_updates: Arc<std::sync::Mutex<Vec<String>>>,
+    resource_updates: Arc<std::sync::Mutex<VecDeque<String>>>,
     notes: broadcast::Sender<McpNotification>,
     interaction: Arc<dyn McpInteractionHandler>,
     source: McpSource,
@@ -107,10 +108,16 @@ impl ClientHandler for SessionHandler {
         params: rmcp::model::ResourceUpdatedNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        self.resource_updates
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .push(params.uri.clone());
+        {
+            let mut updates = self
+                .resource_updates
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if updates.len() >= MAX_RESOURCE_UPDATES {
+                updates.pop_front();
+            }
+            updates.push_back(params.uri.clone());
+        }
         let _ = self.notes.send(McpNotification {
             method: "notifications/resources/updated".into(),
             params: Some(serde_json::json!({"uri": params.uri})),
@@ -233,7 +240,7 @@ pub struct McpClient {
     session_id: String,
     events: Arc<std::sync::Mutex<Vec<McpElicitationEvent>>>,
     notes: broadcast::Sender<McpNotification>,
-    resource_updates: Arc<std::sync::Mutex<Vec<String>>>,
+    resource_updates: Arc<std::sync::Mutex<VecDeque<String>>>,
     book: Arc<ScopeBook>,
 }
 
@@ -627,7 +634,9 @@ impl McpClient {
         self.resource_updates
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn message_transport(self: &Arc<Self>) -> Arc<dyn McpMessageTransport> {
@@ -890,7 +899,7 @@ struct KeptSession {
     list_changed: watch::Sender<u64>,
     events: Arc<std::sync::Mutex<Vec<McpElicitationEvent>>>,
     notes: broadcast::Sender<McpNotification>,
-    resource_updates: Arc<std::sync::Mutex<Vec<String>>>,
+    resource_updates: Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 struct SessionParts {
@@ -898,7 +907,7 @@ struct SessionParts {
     list_changed: watch::Sender<u64>,
     events: Arc<std::sync::Mutex<Vec<McpElicitationEvent>>>,
     notes: broadcast::Sender<McpNotification>,
-    resource_updates: Arc<std::sync::Mutex<Vec<String>>>,
+    resource_updates: Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 impl SessionParts {
@@ -920,7 +929,7 @@ fn session_parts(
 ) -> SessionParts {
     let (list_changed, _) = watch::channel(0u64);
     let (resources_changed, _) = watch::channel(0u64);
-    let resource_updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let resource_updates = Arc::new(std::sync::Mutex::new(VecDeque::new()));
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (notes, _) = broadcast::channel(32);
     let handler = SessionHandler {
@@ -1262,11 +1271,24 @@ impl McpMessageTransport for PeerTransport {
 
 fn map_rpc_error(err: rmcp::service::ServiceError) -> McpRpcError {
     match err {
-        rmcp::service::ServiceError::McpError(data) => {
-            McpRpcError::new(i64::from(data.code.0), data.message.to_string(), data.data)
-        }
+        rmcp::service::ServiceError::McpError(data) => McpRpcError::new(
+            i64::from(data.code.0),
+            crate::runtime::redact_status_error(data.message.as_ref()),
+            data.data,
+        ),
         rmcp::service::ServiceError::Cancelled { .. } => McpRpcError::cancelled(),
-        other => McpRpcError::new(-32603, other.to_string(), None),
+        rmcp::service::ServiceError::Timeout { .. } => {
+            McpRpcError::new(-32001, "request timed out", None)
+        }
+        rmcp::service::ServiceError::TransportSend(_)
+        | rmcp::service::ServiceError::TransportClosed => {
+            McpRpcError::new(-32603, "mcp transport error", None)
+        }
+        other => McpRpcError::new(
+            -32603,
+            crate::runtime::redact_status_error(&other.to_string()),
+            None,
+        ),
     }
 }
 

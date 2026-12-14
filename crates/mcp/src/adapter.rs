@@ -147,12 +147,23 @@ impl ErasedTool for ReadMcpResourceTool {
         if !(self.permit)(server, uri) {
             return ToolRunResult::new(false, "permission denied", "permission denied");
         }
+        let cancel = ctx.cancel.clone();
         match self.access.read(server, uri, ctx.cancel).await {
             Ok(contents) => {
                 let text = render_resource_contents(&contents);
                 ToolRunResult::new(true, text, "read resource")
             }
-            Err(err) => ToolRunResult::new(false, err.to_string(), "mcp resource error"),
+            Err(err) if err.code == -32800 || cancel.is_cancelled() => {
+                ToolRunResult::from_outcome(InvocationOutcome::Cancelled, "cancelled", "cancelled")
+            }
+            Err(err) if err.code == -32001 => {
+                ToolRunResult::from_outcome(InvocationOutcome::TimedOut, "timed out", "timed out")
+            }
+            Err(err) => ToolRunResult::from_outcome(
+                InvocationOutcome::Failed,
+                crate::runtime::redact_status_error(&err.to_string()),
+                "mcp resource error",
+            ),
         }
     }
 }
@@ -514,5 +525,90 @@ mod tests {
         assert!(!parsed["server"].as_str().unwrap().contains('\r'));
         assert!(!parsed["server"].as_str().unwrap().contains('\u{0000}'));
         assert!(parsed["tool"].as_str().unwrap().contains("…[truncated "));
+    }
+
+    #[tokio::test]
+    async fn read_mcp_resource_maps_cancel_timeout_and_redacts_errors() {
+        use crate::resources::{McpResourceContent, McpResourceSubscription};
+        use crate::transport::McpRpcError;
+        use tokio_util::sync::CancellationToken;
+
+        struct ScriptedAccess(Vec<Result<Vec<McpResourceContent>, McpRpcError>>);
+
+        #[async_trait]
+        impl McpResourceAccess for ScriptedAccess {
+            async fn list(
+                &self,
+                _server: &str,
+                _cursor: Option<String>,
+                _cancel: CancellationToken,
+            ) -> Result<crate::resources::McpResourcePage, McpRpcError> {
+                unreachable!()
+            }
+
+            async fn read(
+                &self,
+                _server: &str,
+                uri: &str,
+                _cancel: CancellationToken,
+            ) -> Result<Vec<McpResourceContent>, McpRpcError> {
+                let idx = match uri {
+                    "res://cancel" => 0,
+                    "res://timeout" => 1,
+                    _ => 2,
+                };
+                self.0[idx].clone()
+            }
+
+            async fn subscribe(
+                &self,
+                _server: &str,
+                _uri: &str,
+                _cancel: CancellationToken,
+            ) -> Result<McpResourceSubscription, McpRpcError> {
+                unreachable!()
+            }
+        }
+
+        let tool = ReadMcpResourceTool {
+            access: Arc::new(ScriptedAccess(vec![
+                Err(McpRpcError::cancelled()),
+                Err(McpRpcError::new(-32001, "request timed out", None)),
+                Err(McpRpcError::new(
+                    -32603,
+                    "GET https://alice:super-secret@mcp.example.com/sse?token=secret-tok failed",
+                    None,
+                )),
+            ])),
+            role_of: Arc::new(|_| McpServerRole::ModelTools),
+            permit: Arc::new(|_, _| true),
+        };
+
+        let ctx = ToolContext::new(std::path::PathBuf::from("."), CancellationToken::new());
+        let cancel_res = tool
+            .call(
+                ctx.clone(),
+                serde_json::json!({"server": "s", "uri": "res://cancel"}),
+            )
+            .await;
+        assert_eq!(cancel_res.outcome, InvocationOutcome::Cancelled);
+
+        let timeout_res = tool
+            .call(
+                ctx.clone(),
+                serde_json::json!({"server": "s", "uri": "res://timeout"}),
+            )
+            .await;
+        assert_eq!(timeout_res.outcome, InvocationOutcome::TimedOut);
+
+        let redacted_res = tool
+            .call(ctx, serde_json::json!({"server": "s", "uri": "res://err"}))
+            .await;
+        assert_eq!(redacted_res.outcome, InvocationOutcome::Failed);
+        assert!(!redacted_res.prompt_text.contains("super-secret"));
+        assert!(!redacted_res.prompt_text.contains("secret-tok"));
+        assert!(redacted_res
+            .prompt_text
+            .contains("https://[REDACTED]@mcp.example.com/sse?…"));
     }
 }

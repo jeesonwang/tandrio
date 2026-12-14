@@ -484,7 +484,7 @@ fn dir_has_other_session_files(
 
 fn has_other_session_files(
     session_path: &Path,
-    layout: &chat::SessionStorageLayout,
+    tandrio_dir: &Path,
     loc: &ManagedWorktreeLocation,
 ) -> Result<bool, String> {
     if let Some(parent) = session_path.parent() {
@@ -495,7 +495,7 @@ fn has_other_session_files(
     if !loc.relative_subdir.as_os_str().is_empty() {
         let root_hash = chat::cwd_hash(&loc.worktree_root)
             .map_err(|err| format!("compute worktree root hash: {err}"))?;
-        let root_sessions_dir = layout.root.join(".tandrio").join("sessions").join(root_hash);
+        let root_sessions_dir = tandrio_dir.join("sessions").join(root_hash);
         if dir_has_other_session_files(&root_sessions_dir, None)? {
             return Ok(true);
         }
@@ -507,10 +507,10 @@ pub(crate) fn cleanup_managed_worktree_for_deleted_session(
     session_path: &Path,
     session_cwd: &Path,
 ) -> ManagedWorktreeCleanup {
-    let Ok(layout) = crate::session_ui::storage_layout_for_session_path(session_path) else {
+    let Ok(tandrio_dir) = crate::session_ui::tandrio_dir_for_session_path(session_path) else {
         return ManagedWorktreeCleanup::NotManaged;
     };
-    let worktrees_base = layout.root.join(".tandrio").join("worktrees");
+    let worktrees_base = tandrio_dir.join("worktrees");
     let Some(loc) = parse_managed_worktree_path(&worktrees_base, session_cwd) else {
         return ManagedWorktreeCleanup::NotManaged;
     };
@@ -520,7 +520,7 @@ pub(crate) fn cleanup_managed_worktree_for_deleted_session(
             reason: "cannot verify source repository registration".into(),
         };
     };
-    match has_other_session_files(session_path, &layout, &loc) {
+    match has_other_session_files(session_path, &tandrio_dir, &loc) {
         Ok(true) => return ManagedWorktreeCleanup::StillReferenced,
         Ok(false) => {}
         Err(reason) => {
@@ -1018,8 +1018,14 @@ mod tests {
         let wt4 = create_detached_worktree(&worktrees_base, &sub_dir).unwrap();
         let root_hash = chat::cwd_hash(&wt4.root).unwrap();
         let sub_hash = chat::cwd_hash(&wt4.cwd).unwrap();
-        let root_sessions_dir = storage_root.join(".tandrio").join("sessions").join(root_hash);
-        let sub_sessions_dir = storage_root.join(".tandrio").join("sessions").join(sub_hash);
+        let root_sessions_dir = storage_root
+            .join(".tandrio")
+            .join("sessions")
+            .join(root_hash);
+        let sub_sessions_dir = storage_root
+            .join(".tandrio")
+            .join("sessions")
+            .join(sub_hash);
         fs::create_dir_all(&root_sessions_dir).unwrap();
         fs::create_dir_all(&sub_sessions_dir).unwrap();
         let root_session = root_sessions_dir.join("root.jsonl");

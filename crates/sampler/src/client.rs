@@ -262,6 +262,13 @@ pub fn endpoint_url(
     Ok(url.to_string())
 }
 
+pub(crate) fn auth_requires_same_origin_redirect(
+    scheme: AuthScheme,
+    api_key: Option<&str>,
+) -> bool {
+    scheme == AuthScheme::XApiKey && api_key.is_some_and(|key| !key.trim().is_empty())
+}
+
 /// Apply only credential headers. Protocol headers such as
 /// `anthropic-version` belong in configured extra headers, not here.
 pub fn apply_auth(

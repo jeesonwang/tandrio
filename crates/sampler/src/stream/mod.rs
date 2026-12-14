@@ -243,19 +243,23 @@ impl SseParser {
         }
     }
 
-    fn decode_line<'a>(
-        &mut self,
+    fn decode_line_bytes<'a>(
+        strict_utf8: bool,
         bytes: &'a [u8],
     ) -> Result<std::borrow::Cow<'a, str>, SseParseError> {
-        if !self.strict_utf8 {
+        if !strict_utf8 {
             return Ok(String::from_utf8_lossy(bytes));
         }
         std::str::from_utf8(bytes)
             .map(std::borrow::Cow::Borrowed)
-            .map_err(|_| {
-                self.reset();
-                SseParseError::InvalidUtf8
-            })
+            .map_err(|_| SseParseError::InvalidUtf8)
+    }
+
+    fn decode_line<'a>(
+        &mut self,
+        bytes: &'a [u8],
+    ) -> Result<std::borrow::Cow<'a, str>, SseParseError> {
+        Self::decode_line_bytes(self.strict_utf8, bytes).inspect_err(|_| self.reset())
     }
 
     pub(crate) fn buffered_bytes(&self) -> usize {
@@ -294,28 +298,38 @@ impl SseParser {
             return Err(Self::too_large(n));
         }
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
-            if line.len() > MAX_SSE_EVENT_BYTES {
-                let n = line.len();
+        let buf = std::mem::take(&mut self.buf);
+        let mut offset = 0usize;
+        while let Some(rel_pos) = buf[offset..].iter().position(|&b| b == b'\n') {
+            let line_len = rel_pos + 1;
+            if line_len > MAX_SSE_EVENT_BYTES {
                 self.reset();
-                return Err(Self::too_large(n));
+                return Err(Self::too_large(line_len));
             }
-            if line.last() == Some(&b'\n') {
-                line.pop();
+            let mut slice = &buf[offset..offset + rel_pos];
+            if slice.last() == Some(&b'\r') {
+                slice = &slice[..slice.len() - 1];
             }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let line = self.decode_line(&line)?;
+            offset += line_len;
+            let line = match Self::decode_line_bytes(self.strict_utf8, slice) {
+                Ok(line) => line,
+                Err(err) => {
+                    self.reset();
+                    return Err(err);
+                }
+            };
             if let Some(ev) = self.push_line(&line)? {
                 out.push(ev);
             }
         }
-        if self.buf.len() > MAX_SSE_EVENT_BYTES {
-            let n = self.buf.len();
+        let remaining = &buf[offset..];
+        if remaining.len() > MAX_SSE_EVENT_BYTES {
+            let n = remaining.len();
             self.reset();
             return Err(Self::too_large(n));
+        }
+        if !remaining.is_empty() {
+            self.buf.extend_from_slice(remaining);
         }
         Ok(out)
     }

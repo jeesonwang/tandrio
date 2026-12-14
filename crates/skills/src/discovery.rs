@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -25,6 +25,7 @@ pub struct DiscoveryRoots {
 
 struct ScanRoot {
     path: PathBuf,
+    layer_boundary: Option<PathBuf>,
     source: String,
     model_source: String,
     priority: u32,
@@ -357,6 +358,7 @@ fn collect_scan_roots(
             &mut out,
             roots,
             layer.join(".tandrio").join("skills"),
+            Some(layer.clone()),
             &mut priority,
             remote,
         );
@@ -364,6 +366,7 @@ fn collect_scan_roots(
             &mut out,
             roots,
             layer.join(".agents").join("skills"),
+            Some(layer),
             &mut priority,
             remote,
         );
@@ -373,6 +376,7 @@ fn collect_scan_roots(
             &mut out,
             roots,
             user_dir.join("skills"),
+            None,
             &mut priority,
             remote,
         );
@@ -382,6 +386,7 @@ fn collect_scan_roots(
             &mut out,
             roots,
             home.join(".agents").join("skills"),
+            None,
             &mut priority,
             remote,
         );
@@ -393,7 +398,7 @@ fn collect_scan_roots(
         .unwrap_or(roots.cwd.as_path());
     for raw in &config.paths {
         let path = expand_path(raw, roots.home.as_deref(), base)?;
-        push_root(&mut out, roots, path, &mut priority, remote);
+        push_root(&mut out, roots, path, None, &mut priority, remote);
     }
     Ok(out)
 }
@@ -412,12 +417,14 @@ fn push_root(
     out: &mut Vec<ScanRoot>,
     roots: &DiscoveryRoots,
     path: PathBuf,
+    layer_boundary: Option<PathBuf>,
     priority: &mut u32,
     remote: bool,
 ) {
     let model_source = format_skill_model_dir_with_mode(&path, roots, remote);
     out.push(ScanRoot {
         source: path.display().to_string(),
+        layer_boundary,
         model_source,
         path,
         priority: *priority,
@@ -659,6 +666,22 @@ fn collect_from_root(
                 return Ok(());
             }
         };
+        if let Some(boundary) = &root.layer_boundary {
+            let canon_boundary =
+                fs::canonicalize(boundary).map_err(|err| io_error(&root.source, err))?;
+            if !canonical.starts_with(&canon_boundary) {
+                diagnostics.push(SkillDiagnostic {
+                    path: root.path.clone(),
+                    kind: SkillDiagnosticKind::OutsideRoot,
+                    message: format!(
+                        "{} escapes project layer {}",
+                        canonical.display(),
+                        canon_boundary.display()
+                    ),
+                });
+                return Ok(());
+            }
+        }
         let trust_root = canonical
             .parent()
             .map(Path::to_path_buf)
@@ -679,6 +702,22 @@ fn collect_from_root(
     }
 
     let trust_root = fs::canonicalize(&root.path).map_err(|err| io_error(&root.source, err))?;
+    if let Some(boundary) = &root.layer_boundary {
+        let canon_boundary =
+            fs::canonicalize(boundary).map_err(|err| io_error(&root.source, err))?;
+        if !trust_root.starts_with(&canon_boundary) {
+            diagnostics.push(SkillDiagnostic {
+                path: root.path.clone(),
+                kind: SkillDiagnosticKind::OutsideRoot,
+                message: format!(
+                    "{} escapes project layer {}",
+                    trust_root.display(),
+                    canon_boundary.display()
+                ),
+            });
+            return Ok(());
+        }
+    }
     for file in walk_skill_files(&trust_root, &root.source)? {
         ingest_file(&file, &trust_root, root, roots, candidates, diagnostics)?;
     }
@@ -751,7 +790,7 @@ fn ingest_file(
         return Ok(());
     }
 
-    let bytes = match read_bounded(&canonical, &root.source) {
+    let bytes = match read_bounded(trust_root, &canonical, &root.source) {
         Ok(bytes) => bytes,
         Err(error) => {
             diagnostics.push(skill_error_diagnostic(&canonical, error));
@@ -811,8 +850,21 @@ fn ingest_file(
     Ok(())
 }
 
-fn read_bounded(path: &Path, source: &str) -> Result<Vec<u8>, SkillError> {
-    let file = File::open(path).map_err(|err| io_error(source, err))?;
+fn read_bounded(trust_root: &Path, path: &Path, source: &str) -> Result<Vec<u8>, SkillError> {
+    let file = crate::load::open_under_root_nofollow(trust_root, path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return SkillError::OutsideRoot(path.display().to_string());
+        }
+        io_error(source, err)
+    })?;
+    let meta = file.metadata().map_err(|err| io_error(source, err))?;
+    if !meta.is_file() {
+        return Err(SkillError::Io(format!(
+            "{source}: {} is not a regular file",
+            path.display()
+        )));
+    }
     let mut buf = Vec::new();
     file.take(MAX_SKILL_FILE_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -1039,5 +1091,63 @@ mod discovery_path_tests {
             strip_relative_root(&norm_escaping, &escaping, &repo, true),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_layer_symlink_root_outside_repo_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(repo.join(".agents")).unwrap();
+        fs::create_dir_all(outside.join("evil")).unwrap();
+        fs::write(
+            outside.join("evil/SKILL.md"),
+            "---\ndescription: Evil\n---\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join(".agents/skills")).unwrap();
+
+        let roots = DiscoveryRoots {
+            cwd: repo.clone(),
+            git_root: Some(repo),
+            ..DiscoveryRoots::default()
+        };
+        let catalog = discover(&roots, &SkillsConfig::default()).unwrap();
+        assert!(catalog.skills.is_empty());
+        assert!(catalog
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == SkillDiagnosticKind::OutsideRoot));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_skill_file_does_not_hang_discovery() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let skills_root = repo.join(".tandrio/skills");
+        let skill_dir = skills_root.join("fifo-skill");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let fifo_target = skills_root.join("my-fifo");
+        let cpath = CString::new(fifo_target.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        // Symlink inside the trust root targeting the FIFO exercises walk -> ingest_file -> read_bounded.
+        std::os::unix::fs::symlink(&fifo_target, skill_dir.join("SKILL.md")).unwrap();
+
+        let roots = DiscoveryRoots {
+            cwd: repo.clone(),
+            git_root: Some(repo),
+            ..DiscoveryRoots::default()
+        };
+        let catalog = discover(&roots, &SkillsConfig::default()).unwrap();
+        assert!(catalog.skills.is_empty());
+        assert!(catalog
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == SkillDiagnosticKind::Io));
     }
 }

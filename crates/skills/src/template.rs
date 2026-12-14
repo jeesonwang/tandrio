@@ -13,10 +13,20 @@ pub fn expand_template(body: &str, args: &str, skill_dir: &Path) -> Result<Strin
     }
 
     let skill_dir = skill_dir.to_string_lossy();
-    let mut out = String::with_capacity(body.len() + args.len());
+    let mut out = String::with_capacity(body.len().min(MAX_SKILL_FILE_BYTES));
     let mut rest = body;
     let mut saw_arguments = false;
     while let Some((idx, token, replacement)) = next_token(rest, args, skill_dir.as_ref()) {
+        if out
+            .len()
+            .saturating_add(idx)
+            .saturating_add(replacement.len())
+            > MAX_SKILL_FILE_BYTES
+        {
+            return Err(SkillError::Limit(format!(
+                "expanded skill content exceeds {MAX_SKILL_FILE_BYTES} bytes"
+            )));
+        }
         out.push_str(&rest[..idx]);
         out.push_str(replacement);
         rest = &rest[idx + token.len()..];
@@ -24,9 +34,21 @@ pub fn expand_template(body: &str, args: &str, skill_dir: &Path) -> Result<Strin
             saw_arguments = true;
         }
     }
+    if out.len().saturating_add(rest.len()) > MAX_SKILL_FILE_BYTES {
+        return Err(SkillError::Limit(format!(
+            "expanded skill content exceeds {MAX_SKILL_FILE_BYTES} bytes"
+        )));
+    }
     out.push_str(rest);
 
     if !saw_arguments && !args.is_empty() {
+        let extra =
+            usize::from(!out.is_empty() && !out.ends_with('\n')) + "ARGUMENTS: ".len() + args.len();
+        if out.len().saturating_add(extra) > MAX_SKILL_FILE_BYTES {
+            return Err(SkillError::Limit(format!(
+                "expanded skill content exceeds {MAX_SKILL_FILE_BYTES} bytes"
+            )));
+        }
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
@@ -34,11 +56,6 @@ pub fn expand_template(body: &str, args: &str, skill_dir: &Path) -> Result<Strin
         out.push_str(args);
     }
 
-    if out.len() > MAX_SKILL_FILE_BYTES {
-        return Err(SkillError::Limit(format!(
-            "expanded skill content exceeds {MAX_SKILL_FILE_BYTES} bytes"
-        )));
-    }
     Ok(out)
 }
 
@@ -72,4 +89,17 @@ fn find_arguments(text: &str) -> Option<usize> {
         start = end;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_expansion_aborts_immediately_at_max_bytes() {
+        let body = "$ARGUMENTS ".repeat(1_000);
+        let args = "x".repeat(MAX_SKILL_ARGS_BYTES);
+        let err = expand_template(&body, &args, Path::new("/tmp/skill")).unwrap_err();
+        assert!(matches!(err, SkillError::Limit(_)));
+    }
 }

@@ -89,6 +89,7 @@ fn parse_terminal_args(args: &[OsString]) -> Result<(LoginRequest, Option<String
             "--config"
                 | "--provider"
                 | "--acp-state-dir"
+                | "--log-file"
                 | "--api"
                 | "--base-url"
                 | "--model"
@@ -401,9 +402,14 @@ fn pop_scalar(bytes: &mut Vec<u8>) {
     }
 }
 
+#[cfg(unix)]
+const GUARDED_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
 struct EchoGuard {
     fd: i32,
     original: libc::termios,
+    #[cfg(unix)]
+    previous_actions: [(libc::c_int, libc::sigaction); 3],
 }
 
 impl EchoGuard {
@@ -422,15 +428,25 @@ impl EchoGuard {
                 return Err("terminal login requires a TTY".into());
             }
             std::mem::forget(file);
+            let mut previous_actions = [(0, unsafe { std::mem::zeroed() }); 3];
             unsafe {
                 std::ptr::addr_of_mut!(RESTORE_TERM).write(original);
                 RESTORE_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
-                libc::signal(
-                    libc::SIGINT,
-                    restore_echo_and_exit as *const () as libc::sighandler_t,
-                );
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = restore_echo_and_exit as *const () as usize;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = 0;
+                for (slot, sig) in previous_actions.iter_mut().zip(GUARDED_SIGNALS) {
+                    let mut prev: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(sig, &sa, &mut prev);
+                    *slot = (sig, prev);
+                }
             }
-            Ok(Self { fd, original })
+            Ok(Self {
+                fd,
+                original,
+                previous_actions,
+            })
         }
         #[cfg(not(unix))]
         {
@@ -444,9 +460,11 @@ impl Drop for EchoGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         unsafe {
-            RESTORE_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            RESTORE_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
+            for (sig, prev) in &self.previous_actions {
+                libc::sigaction(*sig, prev, std::ptr::null_mut());
+            }
             libc::close(self.fd);
         }
     }
@@ -458,7 +476,7 @@ static RESTORE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::
 static mut RESTORE_TERM: libc::termios = unsafe { std::mem::zeroed() };
 
 #[cfg(unix)]
-extern "C" fn restore_echo_and_exit(_: libc::c_int) {
+extern "C" fn restore_echo_and_exit(sig: libc::c_int) {
     let fd = RESTORE_FD.load(std::sync::atomic::Ordering::SeqCst);
     if fd >= 0 {
         unsafe {
@@ -466,7 +484,7 @@ extern "C" fn restore_echo_and_exit(_: libc::c_int) {
         }
     }
     unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_DFL);
-        libc::raise(libc::SIGINT);
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
     }
 }

@@ -150,10 +150,119 @@ fn split_frontmatter(text: &str) -> Result<(Option<String>, String), SkillError>
     Ok((Some(yaml), body.join("\n")))
 }
 
+fn find_closing_quote_on_line(bytes: &[u8], open_idx: usize, quote: u8) -> Option<usize> {
+    let mut j = open_idx + 1;
+    let mut escaped = false;
+    while j < bytes.len() && !matches!(bytes[j], b'\n' | b'\r') {
+        let b = bytes[j];
+        if quote == b'\'' {
+            if b == b'\'' {
+                if bytes.get(j + 1) == Some(&b'\'') {
+                    j += 2;
+                    continue;
+                }
+                return Some(j);
+            }
+        } else if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn reject_yaml_aliases(yaml: &str) -> Result<(), String> {
+    let bytes = yaml.as_bytes();
+    let mut anchors = std::collections::HashSet::new();
+    let mut aliases = Vec::new();
+    let mut i = 0usize;
+    let mut in_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_comment {
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        let token_boundary = i == 0
+            || matches!(
+                bytes[i - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b':' | b'[' | b'{' | b',' | b'-' | b'?'
+            );
+        match b {
+            b'\'' | b'"' if token_boundary => {
+                if let Some(close) = find_closing_quote_on_line(bytes, i, b) {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r') => {
+                in_comment = true;
+            }
+            b'&' | b'*' if token_boundary => {
+                let mut end = i + 1;
+                while end < bytes.len()
+                    && !matches!(
+                        bytes[end],
+                        b' ' | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | b','
+                            | b']'
+                            | b'}'
+                            | b'['
+                            | b'{'
+                            | b':'
+                            | b'#'
+                    )
+                {
+                    end += 1;
+                }
+                if end > i + 1 {
+                    let name = &yaml[i + 1..end];
+                    if b == b'&' {
+                        anchors.insert(name);
+                        if anchors.len() > 16 {
+                            return Err(
+                                "YAML anchors and aliases are not supported in skill frontmatter"
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        aliases.push(name);
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if aliases.iter().any(|name| anchors.contains(name)) {
+        return Err("YAML anchors and aliases are not supported in skill frontmatter".into());
+    }
+    Ok(())
+}
+
 fn parse_mapping(path: &Path, yaml: &str) -> Result<Mapping, SkillError> {
     if yaml.trim().is_empty() {
         return Ok(Mapping::new());
     }
+    reject_yaml_aliases(yaml).map_err(|msg| {
+        SkillError::InvalidMetadata(format!(
+            "{}: invalid YAML frontmatter: {msg}",
+            path.display()
+        ))
+    })?;
     let value: Value = serde_yaml_ng::from_str(yaml).map_err(|err| {
         SkillError::InvalidMetadata(format!(
             "{}: invalid YAML frontmatter: {err}",
@@ -297,4 +406,40 @@ fn is_atx_heading(line: &str) -> bool {
 
 fn truncate_description(text: &str) -> String {
     text.chars().take(MAX_SKILL_DESCRIPTION_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_alias_bomb_is_rejected_while_prose_ampersand_and_star_parse() {
+        let bomb = "---\ndescription: test\na: &a [\"lol\",\"lol\"]\nb: &b [*a,*a]\n---\nbody\n";
+        assert!(matches!(
+            parse_skill_with_diagnostics(Path::new("/tmp/SKILL.md"), bomb, "h".into()),
+            Err(SkillError::InvalidMetadata(_))
+        ));
+
+        let bomb_after_apostrophe =
+            "---\ndescription: don't\na: &a [\"lol\",\"lol\"]\nb: &b [*a,*a]\n---\nbody\n";
+        assert!(matches!(
+            parse_skill_with_diagnostics(
+                Path::new("/tmp/SKILL.md"),
+                bomb_after_apostrophe,
+                "h".into()
+            ),
+            Err(SkillError::InvalidMetadata(_))
+        ));
+
+        let flow_bomb = "---\na: {&a k: \"lol\"}\nb: [*a,*a]\n---\nbody\n";
+        assert!(matches!(
+            parse_skill_with_diagnostics(Path::new("/tmp/SKILL.md"), flow_bomb, "h".into()),
+            Err(SkillError::InvalidMetadata(_))
+        ));
+
+        let prose = "---\ndescription: \"don't *panic* & keep safe\"\n---\nbody\n";
+        let (info, _) =
+            parse_skill_with_diagnostics(Path::new("/tmp/SKILL.md"), prose, "h".into()).unwrap();
+        assert_eq!(info.description, "don't *panic* & keep safe");
+    }
 }

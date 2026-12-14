@@ -73,35 +73,36 @@ impl Tool for AskUserTool {
         let Some(raw) = args.schema else {
             return waiting(&args.question);
         };
-        let schema = match with_pattern_scope(
-            &ctx.execution_owner.session_id,
-            None,
-            ctx.cancel.clone(),
-            || FormSchema::new(raw),
-        ) {
-            Ok(schema) => schema,
-            Err(InteractionError::ExecutorUnavailable) => {
+        let session_id = ctx.execution_owner.session_id.clone();
+        let cancel = ctx.cancel.clone();
+        let schema_res = tokio::task::spawn_blocking(move || {
+            with_pattern_scope(&session_id, None, cancel, || FormSchema::new(raw))
+        })
+        .await;
+        let schema = match schema_res {
+            Ok(Ok(schema)) => schema,
+            Ok(Err(InteractionError::ExecutorUnavailable)) => {
                 return ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Failed,
                     "pattern executor unavailable",
                     "pattern executor unavailable",
                 );
             }
-            Err(InteractionError::BudgetExceeded) => {
+            Ok(Err(InteractionError::BudgetExceeded)) => {
                 return ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Failed,
                     "interaction budget exceeded",
                     "interaction budget exceeded",
                 );
             }
-            Err(InteractionError::Cancelled) => {
+            Ok(Err(InteractionError::Cancelled)) => {
                 return ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Cancelled,
                     "interaction cancelled",
                     "interaction cancelled",
                 );
             }
-            Err(_) => {
+            Ok(Err(_)) | Err(_) => {
                 return ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Failed,
                     "invalid interaction schema",

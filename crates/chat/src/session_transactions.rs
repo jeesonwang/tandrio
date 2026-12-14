@@ -552,6 +552,7 @@ impl ForkCopyPlan {
 #[derive(Clone)]
 pub struct SessionTransactions {
     pub(crate) layout: SessionStorageLayout,
+    tandrio_dir: Option<PathBuf>,
     namespace: Option<String>,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
 }
@@ -689,10 +690,15 @@ impl SessionTransactions {
     }
 
     pub fn read_owned_file(path: &Path) -> ChatResult<Vec<u8>> {
-        let mut file = open_regular(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(bytes)
+        const MAX_OWNED_FILE_BYTES: usize = 64 * 1024 * 1024;
+        let file = open_regular(path)?;
+        crate::persist::read_opened_regular_bounded(file, MAX_OWNED_FILE_BYTES).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::InvalidData {
+                ChatError::ContentBudgetExceeded
+            } else {
+                ChatError::Io(err)
+            }
+        })
     }
     pub fn target(workspace: protocol::WorkspaceIdentity) -> SessionDescriptor {
         SessionDescriptor {
@@ -705,8 +711,33 @@ impl SessionTransactions {
     pub fn new(layout: SessionStorageLayout) -> Self {
         Self {
             layout,
+            tandrio_dir: None,
             namespace: None,
             budget: None,
+        }
+    }
+    pub fn new_in_tandrio_dir(tandrio_dir: PathBuf) -> Self {
+        Self {
+            layout: SessionStorageLayout {
+                root: tandrio_dir.clone(),
+            },
+            tandrio_dir: Some(tandrio_dir),
+            namespace: None,
+            budget: None,
+        }
+    }
+    fn catalog(&self) -> SessionCatalog {
+        match &self.tandrio_dir {
+            Some(dir) => SessionCatalog::new_in_tandrio_dir(dir.clone()),
+            None => SessionCatalog::new(self.layout.clone()),
+        }
+    }
+    fn session_dir_for(&self, workspace: &protocol::WorkspaceIdentity) -> ChatResult<PathBuf> {
+        match &self.tandrio_dir {
+            Some(dir) => Ok(dir
+                .join("sessions")
+                .join(crate::session_id::workspace_hash(workspace)?)),
+            None => self.layout.session_dir(workspace),
         }
     }
     pub fn with_budget(mut self, budget: std::sync::Arc<protocol::ContentBudget>) -> Self {
@@ -725,7 +756,7 @@ impl SessionTransactions {
     }
     fn resolve(&self, id: &str) -> ChatResult<PathBuf> {
         valid_id(id)?;
-        let catalog = SessionCatalog::new(self.layout.clone());
+        let catalog = self.catalog();
         let snapshot = match &self.namespace {
             Some(namespace) => catalog.snapshot_namespace(namespace)?,
             None => catalog.snapshot(None)?,
@@ -736,8 +767,7 @@ impl SessionTransactions {
             for item in &page.items {
                 if item.session_id == id {
                     return Ok(self
-                        .layout
-                        .session_dir(&item.workspace)?
+                        .session_dir_for(&item.workspace)?
                         .join(format!("{id}.jsonl")));
                 }
             }
@@ -884,7 +914,7 @@ impl SessionTransactions {
         self.revalidate_source(source_id, source, false)?;
         valid_id(&target.session_id)?;
         validate_complete_tree(source, &children)?;
-        let target_dir = self.layout.session_dir(&target.workspace)?;
+        let target_dir = self.session_dir_for(&target.workspace)?;
         crate::persist::ensure_private_session_dir(&target_dir)?;
         let path = target_dir.join(format!("{}.jsonl", target.session_id));
         if path.exists() || intent_path(&path, "fork").exists() {
@@ -1084,7 +1114,10 @@ impl SessionTransactions {
         Ok(recovered)
     }
     fn session_dirs(&self) -> ChatResult<Vec<PathBuf>> {
-        let root = self.layout.root.join(".tandrio").join("sessions");
+        let root = match &self.tandrio_dir {
+            Some(dir) => dir.join("sessions"),
+            None => self.layout.root.join(".tandrio").join("sessions"),
+        };
         let entries = match std::fs::read_dir(root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2520,9 +2553,18 @@ fn fork_journal(
     // provider call correlations, changing only its documented identity fields.
     let mut identity_bytes = Vec::new();
     match open_regular(&identity_path(source)) {
-        Ok(mut file) => {
-            let mut raw = String::new();
-            file.read_to_string(&mut raw)?;
+        Ok(file) => {
+            const MAX_IDENTITY_FILE_BYTES: usize = 16 * 1024 * 1024;
+            let raw_bytes =
+                crate::persist::read_opened_regular_bounded(file, MAX_IDENTITY_FILE_BYTES)
+                    .map_err(|err| {
+                        if err.kind() == std::io::ErrorKind::InvalidData {
+                            ChatError::ContentBudgetExceeded
+                        } else {
+                            ChatError::Io(err)
+                        }
+                    })?;
+            let raw = String::from_utf8(raw_bytes).map_err(|err| invalid(&err.to_string()))?;
             for line in raw.split_inclusive('\n') {
                 let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
                     identity_bytes.extend_from_slice(line.as_bytes());

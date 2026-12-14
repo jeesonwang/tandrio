@@ -427,9 +427,42 @@ impl SessionFactory for ShellSessionFactory {
         if scope.command_cwd.is_none() {
             scope.command_cwd = bindings.workspace.roots().first().cloned();
         }
+        #[cfg(any(test, feature = "test-support"))]
+        let injected = self.files_backend.is_some();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let injected = false;
         let files = self.session_files(&bindings)?;
+        let files = if !injected && files.authority() == "native" {
+            let lock = tools::workspace_mutations().lock_for(&"native".to_string());
+            let backend = tools::NativeFileBackend::new(
+                bindings.workspace.clone(),
+                bindings.policy.clone(),
+                lock,
+            );
+            if files.disk_edit() {
+                Arc::new(backend.with_disk_edit()) as Arc<dyn tools::FileBackend>
+            } else {
+                Arc::new(backend) as Arc<dyn tools::FileBackend>
+            }
+        } else {
+            files
+        };
         let mut tool_backends = bindings.backends.clone();
-        tool_backends.files = files;
+        tool_backends.files = Arc::clone(&files);
+        if injected {
+            tool_backends.discovery_files = files;
+        } else if !crate::gateway::shares_local_filesystem(bindings.workspace.namespace())
+            && matches!(
+                tool_backends.discovery_files.authority().as_str(),
+                "native" | "local" | "workspace-unavailable"
+            )
+        {
+            tool_backends.discovery_files = select_file_backend(
+                bindings.fs_caps.clone().v2(),
+                &bindings.workspace,
+                bindings.workspace_mcp.clone(),
+            )?;
+        }
         let wiring = SessionWiring::new(scope.provider_scope.clone())
             .with_subagents(false)
             .with_policy(bindings.policy.clone())

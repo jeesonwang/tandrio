@@ -400,6 +400,36 @@ async fn fixture_for_terminal_sampler(
     tokio::task::JoinHandle<crate::AcpResult<()>>,
     tokio::io::BufReader<tokio::io::DuplexStream>,
 ) {
+    fixture_for_terminal_sampler_in_namespace(
+        version,
+        sampler,
+        capacity,
+        session_id,
+        writer_observation,
+        bounded_setup,
+        terminal,
+        "receipt-phases",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fixture_for_terminal_sampler_in_namespace(
+    version: u64,
+    sampler: sampler::SamplerHandle,
+    capacity: usize,
+    session_id: Option<(String, Arc<Mutex<Option<LongSessionSource>>>)>,
+    writer_observation: Option<Arc<V1WriterObservation>>,
+    bounded_setup: bool,
+    terminal: bool,
+    namespace: &str,
+) -> (
+    tempfile::TempDir,
+    crate::Gateway,
+    SessionCell,
+    tokio::task::JoinHandle<crate::AcpResult<()>>,
+    tokio::io::BufReader<tokio::io::DuplexStream>,
+) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
     let home = tempfile::tempdir().unwrap();
@@ -422,7 +452,7 @@ async fn fixture_for_terminal_sampler(
             limits: crate::ServerLimits::default(),
             storage,
             workspace: crate::WorkspaceProfile {
-                namespace: "receipt-phases".into(),
+                namespace: namespace.into(),
                 writable_roots: vec![],
             },
             shutdown: CancellationToken::new(),
@@ -9780,13 +9810,15 @@ async fn run_acp_dirty_skill_and_cancel_case(version: u64) {
     ])]);
     let (home, _gateway, cell, mut driver, mut client) = tokio::time::timeout(
         Duration::from_secs(15),
-        fixture_for_sampler_capacity_and_id_with_writer(
+        fixture_for_terminal_sampler_in_namespace(
             version,
             sampler,
             256 * 1024,
             None,
             None,
             true,
+            false,
+            "local",
         ),
     )
     .await
@@ -9847,8 +9879,7 @@ async fn run_acp_dirty_skill_and_cancel_case(version: u64) {
     );
 
     // 2. Verify /reload command executes cleanly via ACP CommandExecutor:
-    // under non-local "receipt-phases" namespace without client FS, /reload updates skills cleanly
-    // while strictly refusing to read host disk AGENTS.md.
+    // under "local" namespace, /reload updates skills and AGENTS.md cleanly.
     std::fs::write(home.path().join("AGENTS.md"), "ACP-RELOAD-RULE\n").unwrap();
     std::fs::write(
         &skill_path,
@@ -9895,8 +9926,8 @@ async fn run_acp_dirty_skill_and_cancel_case(version: u64) {
         other => panic!("expected System[0], got {other:?}"),
     };
     assert!(
-        !sys0.contains("ACP-RELOAD-RULE"),
-        "non-local ACP namespace without client FS must not read host disk AGENTS.md"
+        sys0.contains("ACP-RELOAD-RULE"),
+        "local ACP /reload must reload AGENTS.md"
     );
 
     // 3. Cancel during hanging preview_fresh_skills must return Cancelled cleanly (never Internal error).
@@ -9974,7 +10005,16 @@ async fn acp_deleted_dirty_skill_returns_unknown_command_instead_of_skill_turn_e
     ])]);
     let (home, _gateway, cell, mut driver, mut client) = tokio::time::timeout(
         Duration::from_secs(15),
-        fixture_for_sampler_capacity_and_id_with_writer(1, sampler, 256 * 1024, None, None, true),
+        fixture_for_terminal_sampler_in_namespace(
+            1,
+            sampler,
+            256 * 1024,
+            None,
+            None,
+            true,
+            false,
+            "local",
+        ),
     )
     .await
     .expect("acp deleted dirty skill fixture setup");
@@ -10056,6 +10096,70 @@ async fn acp_deleted_dirty_skill_returns_unknown_command_instead_of_skill_turn_e
         probe.requests.lock().unwrap().len(),
         1,
         "deleted skill must not reach the sampler"
+    );
+
+    (cell.inner.links.close_connection)();
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(3), &mut driver).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_remote_namespace_blocks_host_disk_skill_and_agents_discovery() {
+    use tokio::io::AsyncWriteExt;
+
+    let (sampler, _probe) = sampler::scripted_handle(vec![]);
+    let (home, _gateway, cell, mut driver, mut client) = tokio::time::timeout(
+        Duration::from_secs(15),
+        fixture_for_sampler_capacity_and_id_with_writer(1, sampler, 256 * 1024, None, None, true),
+    )
+    .await
+    .expect("acp remote workspace fixture setup");
+    let _cleanup = AbortTaskOnDrop(Some(driver.abort_handle()));
+
+    let skill_path = home.path().join(".tandrio/skills/acp-fresh/SKILL.md");
+    std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill_path,
+        "---\nname: acp-fresh\ndescription: acp fresh\n---\nACP-FRESH-BODY\n",
+    )
+    .unwrap();
+    std::fs::write(home.path().join("AGENTS.md"), "ACP-RELOAD-RULE\n").unwrap();
+    cell.handle().extensions().mark_skills_dirty();
+
+    let fresh_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "p-fresh",
+        "method": "session/prompt",
+        "params": {
+            "sessionId": cell.native_id(),
+            "prompt": [{"type": "text", "text": "/acp-fresh"}]
+        }
+    });
+    client
+        .get_mut()
+        .write_all(format!("{fresh_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    loop {
+        let frame = read_acp_frame(&mut client).await;
+        if frame["id"] == "p-fresh" {
+            let msg = frame["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains("no authorized workspace file source"),
+                "expected remote discovery block, got: {frame}"
+            );
+            break;
+        }
+    }
+
+    let sys0 = match &cell.handle().items().await.unwrap()[0] {
+        protocol::ConversationItem::System(s) => s.content.clone(),
+        other => panic!("expected System[0], got {other:?}"),
+    };
+    assert!(
+        !sys0.contains("ACP-RELOAD-RULE"),
+        "non-local ACP namespace without client FS must not read host disk AGENTS.md"
     );
 
     (cell.inner.links.close_connection)();

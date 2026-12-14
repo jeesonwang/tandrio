@@ -5,8 +5,11 @@ use async_trait::async_trait;
 use ignore::WalkBuilder;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 
+use crate::backends::{BackendErrorKind, FileIntent};
 use crate::paths::resolve_session_path;
+use crate::rules::{ReadGuardPhase, ReadPathGuard};
 use crate::tool::{ClassifierProjection, Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, ListDisplay, ListRow, ToolDisplayData, MAX_DISPLAY_BYTES};
 
@@ -83,16 +86,126 @@ impl Tool for ListDirTool {
         if authority != "native" && authority != "local" {
             return list_via_backend(ctx, &args, &root, &summary_path).await;
         }
-        if !root.is_dir() {
-            return ToolRunResult::new(
-                false,
-                format!("not a directory: {summary_path}"),
-                "list_dir failed",
+        if ctx.cancel.is_cancelled() {
+            return ToolRunResult::from_outcome(
+                protocol::InvocationOutcome::Cancelled,
+                "cancelled",
+                "cancelled",
             );
         }
+        if authority == "native" {
+            if let Err(err) = ctx
+                .file_backend()
+                .resolve(&root, FileIntent::Read, &ctx.backend_operation())
+                .await
+            {
+                return match err.kind {
+                    BackendErrorKind::Cancelled => ToolRunResult::from_outcome(
+                        protocol::InvocationOutcome::Cancelled,
+                        "cancelled",
+                        "cancelled",
+                    ),
+                    BackendErrorKind::Denied => crate::tool::permission_denied(""),
+                    BackendErrorKind::NotFound => ToolRunResult::new(
+                        false,
+                        format!("not a directory: {summary_path}"),
+                        "list_dir failed",
+                    ),
+                    _ => ToolRunResult::new(
+                        false,
+                        format!("Error calling tool: {}", err.message),
+                        "list_dir failed",
+                    ),
+                };
+            }
+        }
+        let anchor = ctx.anchored_open_root(&root).or_else(|| {
+            ctx.workspace.as_ref().and_then(|ws| {
+                crate::rules::anchored_workspace_root(&root, &ws.roots()).map(Path::to_path_buf)
+            })
+        });
+        enum WalkOutcome {
+            Ready(DirNode, bool),
+            Failed(ToolRunResult),
+        }
+        let walk_root = root.clone();
+        let walk_summary = summary_path.clone();
+        let read_guard = ctx.read_guard.clone();
+        let read_phase = ctx.read_phase.clone();
+        let cancel = ctx.cancel.clone();
+        let walk_res = tokio::task::spawn_blocking(move || -> WalkOutcome {
+            if cancel.is_cancelled() {
+                return WalkOutcome::Failed(ToolRunResult::from_outcome(
+                    protocol::InvocationOutcome::Cancelled,
+                    "cancelled",
+                    "cancelled",
+                ));
+            }
+            let meta = match std::fs::symlink_metadata(&walk_root) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    return WalkOutcome::Failed(ToolRunResult::new(
+                        false,
+                        format!("not a directory: {walk_summary}"),
+                        "list_dir failed",
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() {
+                return WalkOutcome::Failed(ToolRunResult::new(
+                    false,
+                    format!("Path is a symlink: {walk_summary}"),
+                    "list_dir failed",
+                ));
+            }
+            if !meta.is_dir() {
+                return WalkOutcome::Failed(ToolRunResult::new(
+                    false,
+                    format!("not a directory: {walk_summary}"),
+                    "list_dir failed",
+                ));
+            }
+            if let Some(anchor) = anchor {
+                if let Err(err) = crate::anchored::verify_dir_nofollow(&anchor, &walk_root) {
+                    if crate::anchored::is_nofollow_err(&err) {
+                        return WalkOutcome::Failed(ToolRunResult::new(
+                            false,
+                            format!("Path traverses a symlink: {walk_summary}"),
+                            "list_dir failed",
+                        ));
+                    }
+                    return WalkOutcome::Failed(ToolRunResult::new(
+                        false,
+                        format!("not a directory: {walk_summary}"),
+                        "list_dir failed",
+                    ));
+                }
+            }
+            let (tree, truncated) =
+                build_tree_with_guard(&walk_root, read_guard.as_ref(), &read_phase, &cancel);
+            if cancel.is_cancelled() {
+                return WalkOutcome::Failed(ToolRunResult::from_outcome(
+                    protocol::InvocationOutcome::Cancelled,
+                    "cancelled",
+                    "cancelled",
+                ));
+            }
+            WalkOutcome::Ready(tree, truncated)
+        })
+        .await;
+        let (mut tree, truncated) = match walk_res {
+            Ok(WalkOutcome::Ready(tree, truncated)) => (tree, truncated),
+            Ok(WalkOutcome::Failed(result)) => return result,
+            Err(err) => {
+                return ToolRunResult::new(
+                    false,
+                    format!("list_dir failed: {err}"),
+                    "list_dir failed",
+                );
+            }
+        };
 
         let display_path = compute_display_path(ctx, &args.target_directory, &root);
-        let (mut tree, truncated) = build_tree(&root, ctx);
         let entry_count = tree.files.len().saturating_add(tree.subdirs.len());
         let (body, rows) = budget_expand(
             &mut tree,
@@ -160,27 +273,34 @@ async fn list_via_backend(
     names.sort();
     let entry_count = names.len();
     let display_path = compute_display_path(ctx, &args.target_directory, root);
-    let body = names
-        .iter()
-        .map(|name| format!("  - {name}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let prompt_text = if body.is_empty() {
-        format!("- {display_path}/")
-    } else {
-        format!("- {display_path}/\n{body}")
-    };
+    let header = format!("- {display_path}/");
+    let mut out = header.clone();
+    let mut truncated = false;
+    let notice_overhead = 1usize + ROOT_TRUNCATION_NOTICE.len();
+    let line_budget = DEFAULT_MAX_OUTPUT_CHARS.saturating_sub(notice_overhead);
+    for name in &names {
+        let line = format!("\n  - {name}");
+        if out.len().saturating_add(line.len()) > line_budget.max(header.len()) {
+            truncated = true;
+            break;
+        }
+        out.push_str(&line);
+    }
+    if truncated {
+        out.push('\n');
+        out.push_str(ROOT_TRUNCATION_NOTICE);
+    }
     let noun = if entry_count == 1 { "entry" } else { "entries" };
-    ToolRunResult::new(
-        true,
-        prompt_text,
-        format!("{summary_path} ({entry_count} {noun})"),
-    )
-    .with_display(ToolDisplayData::List(ListDisplay {
+    let summary = if truncated {
+        format!("{summary_path} (truncated) ({entry_count} {noun})")
+    } else {
+        format!("{summary_path} ({entry_count} {noun})")
+    };
+    ToolRunResult::new(true, out, summary).with_display(ToolDisplayData::List(ListDisplay {
         root: clamp_display_text(summary_path, MAX_DISPLAY_BYTES),
         rows: Vec::new(),
         entry_count,
-        truncated: false,
+        truncated,
     }))
 }
 
@@ -194,12 +314,18 @@ fn compute_display_path(ctx: &ToolContext, target: &str, root: &Path) -> String 
 }
 
 fn blocked(ctx: &ToolContext, path: &Path) -> bool {
-    ctx.read_guard
-        .as_ref()
-        .is_some_and(|g| g.blocks_read(path, &ctx.read_phase))
+    blocked_with_guard(ctx.read_guard.as_ref(), &ctx.read_phase, path)
 }
 
-fn list_dir_walk_builder(root: &Path, ctx: &ToolContext) -> WalkBuilder {
+fn blocked_with_guard(guard: Option<&ReadPathGuard>, phase: &ReadGuardPhase, path: &Path) -> bool {
+    guard.is_some_and(|g| g.blocks_read(path, phase))
+}
+
+fn list_dir_walk_builder_with_guard(
+    root: &Path,
+    guard: Option<ReadPathGuard>,
+    phase: ReadGuardPhase,
+) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
         .standard_filters(true)
@@ -207,8 +333,7 @@ fn list_dir_walk_builder(root: &Path, ctx: &ToolContext) -> WalkBuilder {
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true);
-    if let Some(guard) = ctx.read_guard.clone() {
-        let phase = ctx.read_phase.clone();
+    if let Some(guard) = guard {
         builder.filter_entry(move |entry| !guard.blocks_read(entry.path(), &phase));
     }
     builder
@@ -398,15 +523,26 @@ impl DirNode {
     }
 }
 
-fn seed_depth1_children(root: &Path, root_node: &mut DirNode, ctx: &ToolContext) -> bool {
-    let walker = list_dir_walk_builder(root, ctx).max_depth(Some(1)).build();
+fn seed_depth1_children(
+    root: &Path,
+    root_node: &mut DirNode,
+    guard: Option<&ReadPathGuard>,
+    phase: &ReadGuardPhase,
+    cancel: &CancellationToken,
+) -> bool {
+    let walker = list_dir_walk_builder_with_guard(root, guard.cloned(), phase.clone())
+        .max_depth(Some(1))
+        .build();
     let mut seed_count: usize = 0;
     for entry in walker {
+        if cancel.is_cancelled() {
+            return false;
+        }
         let Ok(entry) = entry else { continue };
         if entry.depth() != 1 {
             continue;
         }
-        if blocked(ctx, entry.path()) {
+        if blocked_with_guard(guard, phase, entry.path()) {
             continue;
         }
         let Some(ft) = entry.file_type() else {
@@ -424,13 +560,21 @@ fn seed_depth1_children(root: &Path, root_node: &mut DirNode, ctx: &ToolContext)
     false
 }
 
-fn build_tree(root: &Path, ctx: &ToolContext) -> (DirNode, bool) {
+fn build_tree_with_guard(
+    root: &Path,
+    guard: Option<&ReadPathGuard>,
+    phase: &ReadGuardPhase,
+    cancel: &CancellationToken,
+) -> (DirNode, bool) {
     let mut root_node = DirNode::new(0);
-    let seed_truncated = seed_depth1_children(root, &mut root_node, ctx);
-    let walker = list_dir_walk_builder(root, ctx).build();
+    let seed_truncated = seed_depth1_children(root, &mut root_node, guard, phase, cancel);
+    let walker = list_dir_walk_builder_with_guard(root, guard.cloned(), phase.clone()).build();
     let mut item_count: usize = 0;
     let mut walk_truncated = false;
     for entry in walker {
+        if cancel.is_cancelled() {
+            break;
+        }
         let Ok(entry) = entry else { continue };
         let Some(ft) = entry.file_type() else {
             continue;
@@ -438,7 +582,7 @@ fn build_tree(root: &Path, ctx: &ToolContext) -> (DirNode, bool) {
         if entry.depth() <= 1 {
             continue;
         }
-        if blocked(ctx, entry.path()) {
+        if blocked_with_guard(guard, phase, entry.path()) {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
@@ -904,5 +1048,151 @@ mod tests {
             row,
             ListRow::File { path, .. } if path.contains("file_00_aaaaaaaaaaaaaaaa.rs")
         )));
+    }
+
+    #[tokio::test]
+    async fn list_dir_native_backend_blocks_outside_workspace_and_symlinks() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path().join("sub")).unwrap();
+        std::fs::write(outside.path().join("sub/leak.txt"), "secret").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("link_dir")).unwrap();
+
+        let identity =
+            protocol::WorkspaceIdentity::new("native".into(), ws.path().to_path_buf(), vec![])
+                .unwrap();
+        let policy = crate::SessionPolicy {
+            policy: crate::PermissionPolicy::compile(&crate::default_sensitive_rules()).unwrap(),
+            enforce_workspace_boundary: true,
+            ..crate::SessionPolicy::default()
+        };
+        let backend = std::sync::Arc::new(crate::NativeFileBackend::new(
+            identity.clone(),
+            policy.clone(),
+            crate::FileOpLock::new(),
+        ));
+        let ctx = ToolContext::new(ws.path().to_path_buf(), CancellationToken::new())
+            .with_workspace(identity)
+            .with_files(backend);
+
+        let outside_res = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    target_directory: outside.path().to_string_lossy().into_owned(),
+                },
+            )
+            .await;
+        assert!(!outside_res.ok);
+
+        #[cfg(unix)]
+        {
+            let link_root_res = ListDirTool
+                .run(
+                    &ctx,
+                    ListDirArgs {
+                        target_directory: "link_dir".into(),
+                    },
+                )
+                .await;
+            assert!(!link_root_res.ok);
+
+            let link_sub_res = ListDirTool
+                .run(
+                    &ctx,
+                    ListDirArgs {
+                        target_directory: "link_dir/sub".into(),
+                    },
+                )
+                .await;
+            assert!(!link_sub_res.ok);
+            assert!(!link_sub_res.prompt_text.contains("leak.txt"));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_via_backend_truncates_oversized_remote_listing() {
+        struct ManyEntriesBackend(usize);
+
+        #[async_trait]
+        impl crate::backends::FileBackend for ManyEntriesBackend {
+            fn authority(&self) -> crate::backends::BackendAuthorityId {
+                "remote".into()
+            }
+            async fn resolve(
+                &self,
+                path: &Path,
+                _intent: FileIntent,
+                _op: &crate::backends::BackendOperationContext,
+            ) -> crate::backends::BackendResult<crate::backends::PathIdentity> {
+                Ok(crate::backends::PathIdentity {
+                    authority: "remote".into(),
+                    namespace: "remote".into(),
+                    logical_path: path.to_path_buf(),
+                    verified: path.to_string_lossy().into_owned(),
+                })
+            }
+            async fn read_text(
+                &self,
+                _path: &crate::backends::PathIdentity,
+                _op: &crate::backends::BackendOperationContext,
+            ) -> crate::backends::BackendResult<crate::backends::TextSnapshot> {
+                Err(crate::backends::BackendError::unsupported("unused"))
+            }
+            async fn read_binary(
+                &self,
+                _path: &crate::backends::PathIdentity,
+                _op: &crate::backends::BackendOperationContext,
+            ) -> crate::backends::BackendResult<Vec<u8>> {
+                Err(crate::backends::BackendError::unsupported("unused"))
+            }
+            async fn list_dir(
+                &self,
+                path: &crate::backends::PathIdentity,
+                _op: &crate::backends::BackendOperationContext,
+            ) -> crate::backends::BackendResult<Vec<crate::backends::DirectoryEntry>> {
+                Ok((0..self.0)
+                    .map(|i| crate::backends::DirectoryEntry {
+                        path: path
+                            .logical_path
+                            .join(format!("very_long_entry_name_{i:05}.txt")),
+                        kind: crate::backends::DirectoryEntryKind::File,
+                    })
+                    .collect())
+            }
+            async fn write_text(
+                &self,
+                _path: &crate::backends::PathIdentity,
+                _text: &str,
+                _precondition: crate::backends::WritePrecondition,
+                _op: &crate::backends::BackendOperationContext,
+            ) -> crate::backends::BackendResult<crate::backends::WriteReceipt> {
+                Err(crate::backends::BackendError::unsupported("unused"))
+            }
+        }
+
+        let ctx = ToolContext::new(
+            std::path::PathBuf::from("/remote"),
+            CancellationToken::new(),
+        )
+        .with_files(std::sync::Arc::new(ManyEntriesBackend(600)));
+        let res = ListDirTool
+            .run(
+                &ctx,
+                ListDirArgs {
+                    target_directory: ".".into(),
+                },
+            )
+            .await;
+        assert!(res.ok);
+        assert!(res.prompt_text.len() <= DEFAULT_MAX_OUTPUT_CHARS);
+        assert!(res.summary.contains("(truncated)"));
+        let Some(ToolDisplayData::List(display)) = res.display else {
+            panic!("expected ListDisplay");
+        };
+        assert!(display.truncated);
+        assert_eq!(display.entry_count, 600);
     }
 }

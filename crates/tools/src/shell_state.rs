@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -7,9 +8,27 @@ use protocol::ExecutionOwner;
 use crate::backends::BackendShell;
 
 pub(crate) const READONLY_STARTUP_ENV_KEYS: [&str; 2] = ["BASH_ENV", "ENV"];
+pub(crate) const MAX_STATE_DUMP_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_SHELL_EXPORTS_BYTES: usize = 64 * 1024;
 
 const DROP_PREFIX: &str = "TANDRIO_";
 const DROP_EXACT: &[&str] = &["_", "SHLVL", "PPID", "PWD", "OLDPWD", "PS1", "PS2"];
+
+pub(crate) fn is_internal_env_key(key: &std::ffi::OsStr) -> bool {
+    key.as_encoded_bytes().starts_with(DROP_PREFIX.as_bytes())
+}
+
+pub(crate) fn read_state_dump_bounded(path: &Path) -> Option<Vec<u8>> {
+    let file = crate::anchored::open_regular_path(path, true).ok()?;
+    if file.metadata().ok()?.len() > MAX_STATE_DUMP_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_STATE_DUMP_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= MAX_STATE_DUMP_BYTES).then_some(bytes)
+}
 
 pub struct ShellState {
     pub cwd: PathBuf,
@@ -106,10 +125,15 @@ impl ShellState {
             {
                 continue;
             }
+            let quoted = shell_single_quote(&String::from_utf8_lossy(value));
+            let line_len = "export ".len() + name.len() + 1 + quoted.len() + 1;
+            if kept.len().saturating_add(line_len) > MAX_SHELL_EXPORTS_BYTES {
+                continue;
+            }
             kept.push_str("export ");
             kept.push_str(name);
             kept.push('=');
-            kept.push_str(&shell_single_quote(&String::from_utf8_lossy(value)));
+            kept.push_str(&quoted);
             kept.push('\n');
         }
         self.cwd = cwd;
@@ -306,7 +330,7 @@ impl OwnedStateDump {
 
     pub fn read_snapshot(&self) -> Option<ShellStateSnapshot> {
         let file = self.file.as_ref()?;
-        let bytes = std::fs::read(file.path()).ok()?;
+        let bytes = read_state_dump_bounded(file.path())?;
         let mut state = ShellState::new(PathBuf::new());
         state.apply_dump(&bytes).then(|| state.snapshot())
     }
@@ -842,5 +866,36 @@ mod tests {
         std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!is_executable_file(&non_exec));
         assert!(is_executable_file(&abs_bash));
+    }
+
+    #[test]
+    fn apply_dump_caps_exports_at_limit_preserving_parse_validity() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_val = "x".repeat(MAX_SHELL_EXPORTS_BYTES);
+        let mut dump = format!("{}\0SMALL=ok\0BIG={big_val}\0", dir.path().display());
+        for i in 0..40 {
+            dump.push_str(&format!("K{i}={}\0", "y".repeat(2048)));
+        }
+        let mut state = ShellState::new(dir.path().to_path_buf());
+        assert!(state.apply_dump(dump.as_bytes()));
+        assert!(state.exports.len() <= MAX_SHELL_EXPORTS_BYTES);
+        assert!(state.exports.contains("SMALL='ok'"));
+        assert!(!state.exports.contains("BIG="));
+        assert!(state.parse_exports().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_state_dump_bounded_rejects_symlink_and_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.dump");
+        let link = dir.path().join("link.dump");
+        std::fs::write(&target, b"ok").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_state_dump_bounded(&link).is_none());
+
+        let big = dir.path().join("big.dump");
+        std::fs::write(&big, vec![b'a'; MAX_STATE_DUMP_BYTES + 1]).unwrap();
+        assert!(read_state_dump_bounded(&big).is_none());
     }
 }

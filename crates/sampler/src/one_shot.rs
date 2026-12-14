@@ -509,8 +509,13 @@ fn resolve_one_shot_output_budget(
     Ok(configured_max.min(available))
 }
 
-const MAX_DIAGNOSTIC_ERROR_BODY_BYTES: usize = 64 * 1024;
-const ERROR_BODY_GRACE: Duration = Duration::from_millis(200);
+pub(crate) const MAX_DIAGNOSTIC_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const ERROR_BODY_GRACE: Duration = Duration::from_millis(200);
+
+pub(crate) enum ErrorBodyAbort {
+    Cancelled,
+    Timeout,
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn complete_once_inner_with_deadline(
@@ -584,7 +589,8 @@ async fn complete_once_inner_with_deadline(
         .await;
         match first_attempt {
             Err(OneShotSamplingError::Sampling(
-                SamplingError::Auth { status: 401, .. } | SamplingError::Api { status: 401, .. },
+                SamplingError::Auth { status: 401 | 403, .. }
+                | SamplingError::Api { status: 401 | 403, .. },
             )) if retry_body.is_some() =>
             {
                 invalidate_header_command_keys(&headers.command_keys);
@@ -684,7 +690,11 @@ async fn run_single_attempt(
         _ => None,
     };
     let identified = body.get("prompt_cache_key").is_some();
-    let requires_same_origin = headers.requires_same_origin_redirect();
+    let auth_same_origin = crate::client::auth_requires_same_origin_redirect(
+        config.auth_scheme,
+        config.api_key.as_deref(),
+    );
+    let requires_same_origin = headers.requires_same_origin_redirect() || auth_same_origin;
     let same_origin_only = identified || requires_same_origin;
     let redirect_scope = if guard.is_some() {
         RedirectScope::FixedEndpoint
@@ -855,16 +865,16 @@ async fn run_single_attempt(
     ))
 }
 
-async fn read_error_body_bounded(
+pub(crate) async fn read_error_body_bounded_raw(
     response: reqwest::Response,
     max_bytes: usize,
     body_deadline: tokio::time::Instant,
     cancel: &CancellationToken,
     fail_on_timeout: bool,
-) -> Result<String, OneShotSamplingError> {
+) -> Result<String, ErrorBodyAbort> {
     if tokio::time::Instant::now() >= body_deadline {
         return if fail_on_timeout {
-            Err(OneShotSamplingError::Timeout)
+            Err(ErrorBodyAbort::Timeout)
         } else {
             Ok(String::new())
         };
@@ -874,10 +884,10 @@ async fn read_error_body_bounded(
     while collected.len() < max_bytes {
         let next = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(OneShotSamplingError::Cancelled),
+            _ = cancel.cancelled() => return Err(ErrorBodyAbort::Cancelled),
             _ = tokio::time::sleep_until(body_deadline) => {
                 if fail_on_timeout {
-                    return Err(OneShotSamplingError::Timeout);
+                    return Err(ErrorBodyAbort::Timeout);
                 }
                 break;
             }
@@ -894,13 +904,28 @@ async fn read_error_body_bounded(
             }
             Err(err) => {
                 if fail_on_timeout && err.is_timeout() {
-                    return Err(OneShotSamplingError::Timeout);
+                    return Err(ErrorBodyAbort::Timeout);
                 }
                 break;
             }
         }
     }
     Ok(String::from_utf8_lossy(&collected).into_owned())
+}
+
+async fn read_error_body_bounded(
+    response: reqwest::Response,
+    max_bytes: usize,
+    body_deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    fail_on_timeout: bool,
+) -> Result<String, OneShotSamplingError> {
+    read_error_body_bounded_raw(response, max_bytes, body_deadline, cancel, fail_on_timeout)
+        .await
+        .map_err(|abort| match abort {
+            ErrorBodyAbort::Cancelled => OneShotSamplingError::Cancelled,
+            ErrorBodyAbort::Timeout => OneShotSamplingError::Timeout,
+        })
 }
 
 // The shared retry hint also handles request-body limits and context metadata.
@@ -1105,12 +1130,12 @@ async fn build_http_error(
     }
 }
 
-fn charge_retained_session(
+pub(crate) fn charge_retained_session_raw(
     budget: Option<&Arc<ContentBudget>>,
     held: &mut Option<ContentReservation>,
     charged_bytes: &mut usize,
     now_retained_bytes: usize,
-) -> Result<(), OneShotSamplingError> {
+) -> Result<(), usize> {
     let delta = now_retained_bytes.saturating_sub(*charged_bytes);
     if delta == 0 {
         return Ok(());
@@ -1118,28 +1143,51 @@ fn charge_retained_session(
     if let Some(budget) = budget {
         match held {
             None => {
-                let res = budget.try_reserve(1, delta).map_err(|err| {
-                    OneShotSamplingError::Sampling(SamplingError::BudgetExceeded {
-                        bytes: err.requested_bytes,
-                    })
-                })?;
+                let res = budget
+                    .try_reserve(1, delta)
+                    .map_err(|err| err.requested_bytes)?;
                 *held = Some(res);
             }
             Some(existing) => {
-                let mut more = budget.try_reserve(0, delta).map_err(|err| {
-                    OneShotSamplingError::Sampling(SamplingError::BudgetExceeded {
-                        bytes: err.requested_bytes,
-                    })
-                })?;
-                existing.merge_same_owner(&mut more).map_err(|err| {
-                    OneShotSamplingError::Sampling(SamplingError::BudgetExceeded {
-                        bytes: err.requested_bytes,
-                    })
-                })?;
+                let mut more = budget
+                    .try_reserve(0, delta)
+                    .map_err(|err| err.requested_bytes)?;
+                existing
+                    .merge_same_owner(&mut more)
+                    .map_err(|err| err.requested_bytes)?;
             }
         }
     }
     *charged_bytes = now_retained_bytes;
+    Ok(())
+}
+
+fn charge_retained_session(
+    budget: Option<&Arc<ContentBudget>>,
+    held: &mut Option<ContentReservation>,
+    charged_bytes: &mut usize,
+    now_retained_bytes: usize,
+) -> Result<(), OneShotSamplingError> {
+    charge_retained_session_raw(budget, held, charged_bytes, now_retained_bytes)
+        .map_err(|bytes| OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { bytes }))
+}
+
+pub(crate) fn sync_parser_budget_raw(
+    budget: Option<&Arc<ContentBudget>>,
+    held: &mut Option<ContentReservation>,
+    target_bytes: usize,
+) -> Result<(), usize> {
+    drop(held.take());
+    let Some(budget) = budget else {
+        return Ok(());
+    };
+    if target_bytes == 0 {
+        return Ok(());
+    }
+    let res = budget
+        .try_reserve(1, target_bytes)
+        .map_err(|err| err.requested_bytes)?;
+    *held = Some(res);
     Ok(())
 }
 
@@ -1148,34 +1196,29 @@ fn sync_parser_budget(
     held: &mut Option<ContentReservation>,
     target_bytes: usize,
 ) -> Result<(), OneShotSamplingError> {
-    drop(held.take());
+    sync_parser_budget_raw(budget, held, target_bytes)
+        .map_err(|bytes| OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { bytes }))
+}
+
+pub(crate) fn reserve_sse_copy_raw(
+    budget: Option<&Arc<ContentBudget>>,
+    bytes: usize,
+) -> Result<Option<ContentReservation>, usize> {
     let Some(budget) = budget else {
-        return Ok(());
+        return Ok(None);
     };
-    if target_bytes == 0 {
-        return Ok(());
-    }
-    let res = budget.try_reserve(1, target_bytes).map_err(|err| {
-        OneShotSamplingError::Sampling(SamplingError::BudgetExceeded {
-            bytes: err.requested_bytes,
-        })
-    })?;
-    *held = Some(res);
-    Ok(())
+    budget
+        .try_reserve(1, bytes)
+        .map(Some)
+        .map_err(|err| err.requested_bytes)
 }
 
 fn reserve_sse_copy(
     budget: Option<&Arc<ContentBudget>>,
     bytes: usize,
 ) -> Result<Option<ContentReservation>, OneShotSamplingError> {
-    let Some(budget) = budget else {
-        return Ok(None);
-    };
-    budget.try_reserve(1, bytes).map(Some).map_err(|err| {
-        OneShotSamplingError::Sampling(SamplingError::BudgetExceeded {
-            bytes: err.requested_bytes,
-        })
-    })
+    reserve_sse_copy_raw(budget, bytes)
+        .map_err(|bytes| OneShotSamplingError::Sampling(SamplingError::BudgetExceeded { bytes }))
 }
 
 fn apply_one_shot_event(

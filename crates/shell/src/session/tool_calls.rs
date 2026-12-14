@@ -9334,64 +9334,50 @@ pub(super) mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_slow_auto_allow_reads_overlap() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo1 = dir.path().join("a");
-        let fifo2 = dir.path().join("b");
-        mkfifo(&fifo1);
-        mkfifo(&fifo2);
-
-        let helper = {
-            let fifo1 = fifo1.clone();
-            let fifo2 = fifo2.clone();
-            std::thread::spawn(move || {
-                let mut w1 = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&fifo1)
-                    .expect("open fifo a for write");
-                let mut w2 = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&fifo2)
-                    .expect("open fifo b for write");
-                std::thread::sleep(Duration::from_millis(300));
-                use std::io::Write;
-                let _ = w1.write_all(b"one\n");
-                let _ = w2.write_all(b"two\n");
-            })
-        };
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::write(cwd.join("a"), "one\n").unwrap();
+        std::fs::write(cwd.join("b"), "two\n").unwrap();
 
         let permission = Arc::new(AtomicPermission::deny_by_default());
-        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let lock = tools::FileOpLock::new();
+        let files = Arc::new(
+            GatedFileBackend::new(&cwd, lock.clone())
+                .with_read_delay(Duration::from_millis(300)),
+        );
+        let (commands, _) = MockCommandBackend::new();
+        let (ctx, chat, _) = turn_ctx_with_backends(
+            cwd,
+            permission,
+            Some(files),
+            Arc::new(commands),
+            lock,
+            false,
+        )
+        .await;
         let start = Instant::now();
         let calls = vec![
             tool_call("c1", "read_file", r#"{"target_file":"a"}"#),
             tool_call("c2", "read_file", r#"{"target_file":"b"}"#),
         ];
-        let spawned =
-            tokio::spawn(
-                async move { run_tool_calls(calls, &ctx, &CancellationToken::new()).await },
-            );
-        let timed = timeout(Duration::from_secs(2), spawned).await;
-        if timed.is_err() {
-            unblock_fifo(&fifo1);
-            unblock_fifo(&fifo2);
-        }
-        timed
-            .expect("two blocked reads must overlap instead of deadlocking")
-            .expect("execute_tool_calls task");
+        timeout(
+            Duration::from_secs(2),
+            run_tool_calls(calls, &ctx, &CancellationToken::new()),
+        )
+        .await
+        .expect("two slow reads must overlap instead of deadlocking");
         let elapsed = start.elapsed();
-        let _ = helper.join();
 
         let results = tool_results(&chat.items().await.unwrap());
         assert!(
             results.iter().any(|c| c.contains("one")),
-            "c1 must read fifo a: {results:?}"
+            "c1 must read file a: {results:?}"
         );
         assert!(
             results.iter().any(|c| c.contains("two")),
-            "c2 must read fifo b: {results:?}"
+            "c2 must read file b: {results:?}"
         );
         assert!(
             elapsed < Duration::from_millis(800),
@@ -9399,29 +9385,29 @@ pub(super) mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancel_while_overlapping_reads_writes_terminal_results() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo1 = dir.path().join("a");
-        let fifo2 = dir.path().join("b");
-        mkfifo(&fifo1);
-        mkfifo(&fifo2);
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::write(cwd.join("a"), "one\n").unwrap();
+        std::fs::write(cwd.join("b"), "two\n").unwrap();
 
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let helper = {
-            let fifo1 = fifo1.clone();
-            let fifo2 = fifo2.clone();
-            std::thread::spawn(move || {
-                let w1 = std::fs::OpenOptions::new().write(true).open(&fifo1);
-                let w2 = std::fs::OpenOptions::new().write(true).open(&fifo2);
-                let _ = release_rx.recv();
-                drop((w1, w2));
-            })
-        };
-
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
         let permission = Arc::new(AtomicPermission::deny_by_default());
-        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let lock = tools::FileOpLock::new();
+        let files = Arc::new(
+            GatedFileBackend::new(&cwd, lock.clone()).with_read_barrier(release_rx, false),
+        );
+        let (commands, _) = MockCommandBackend::new();
+        let (ctx, chat, mut event_rx) = turn_ctx_with_backends(
+            cwd,
+            permission,
+            Some(files),
+            Arc::new(commands),
+            lock,
+            false,
+        )
+        .await;
         let cancel = CancellationToken::new();
         let cancel_task = cancel.clone();
         let calls = vec![
@@ -9429,12 +9415,25 @@ pub(super) mod tests {
             tool_call("c2", "read_file", r#"{"target_file":"b"}"#),
         ];
         let spawned = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel_task).await });
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut started = std::collections::BTreeSet::new();
+        timeout(Duration::from_secs(2), async {
+            while started.len() < 2 {
+                match event_rx.recv().await {
+                    Some(SessionEvent::ToolStarted { call_id, .. })
+                        if call_id == "c1" || call_id == "c2" =>
+                    {
+                        started.insert(call_id);
+                    }
+                    Some(_) => {}
+                    None => panic!("event channel closed before both ToolStarted events"),
+                }
+            }
+        })
+        .await
+        .expect("both overlapping reads must start before cancel");
         cancel.cancel();
         let batch = timeout(Duration::from_secs(2), spawned).await;
-        let _ = release_tx.send(());
-        unblock_fifo(&fifo1);
-        unblock_fifo(&fifo2);
+        let _ = release_tx.send(true);
         let batch = batch
             .expect("cancel must not wait for blocked reads")
             .expect("execute_tool_calls task");
@@ -9443,7 +9442,7 @@ pub(super) mod tests {
                 batch,
                 super::ToolBatch::Stop(crate::session::TurnOutcome::Cancelled)
             ),
-            "in-flight cancel should stop the batch"
+            "in-flight cancel should stop the batch, got {batch:?}"
         );
 
         let items = chat.items().await.unwrap();
@@ -9465,7 +9464,6 @@ pub(super) mod tests {
             results.iter().all(|(_, content)| *content == "cancelled"),
             "unfinished overlapping reads must persist cancelled: {results:?}"
         );
-        let _ = helper.join();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -10795,28 +10793,41 @@ pub(super) mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancel_inflight_read_file_aborts_promptly_and_releases_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo_path = dir.path().join("test.fifo");
-        mkfifo(&fifo_path);
-        let norm_fifo = tools::normalize_path(fifo_path.clone())
+        let cwd = dir.path().canonicalize().unwrap();
+        let file_path = cwd.join("test.txt");
+        std::fs::write(&file_path, "blocked\n").unwrap();
+        let norm_path = tools::normalize_path(file_path.clone())
             .to_string_lossy()
             .into_owned();
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
         let permission = Arc::new(ScriptedPermission::new([]));
-        let (ctx, _chat, mut event_rx) =
-            turn_ctx_with_events(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let lock = tools::FileOpLock::new();
+        let files = Arc::new(
+            GatedFileBackend::new(&cwd, lock.clone()).with_read_barrier(release_rx, false),
+        );
+        let (commands, _) = MockCommandBackend::new();
+        let (ctx, _chat, mut event_rx) = turn_ctx_with_backends(
+            cwd,
+            permission,
+            Some(files),
+            Arc::new(commands),
+            lock,
+            false,
+        )
+        .await;
 
         let cancel = CancellationToken::new();
         let cancel_task = cancel.clone();
-        let fifo_str = fifo_path.to_str().unwrap();
+        let file_str = file_path.to_str().unwrap();
         let batch_handle = tokio::spawn({
             let ctx = ctx.clone();
-            let fifo_arg = format!(r#"{{"target_file":"{fifo_str}"}}"#);
+            let file_arg = format!(r#"{{"target_file":"{file_str}"}}"#);
             async move {
                 run_tool_calls(
-                    vec![tool_call("c1", "read_file", &fifo_arg)],
+                    vec![tool_call("c1", "read_file", &file_arg)],
                     &ctx,
                     &cancel_task,
                 )
@@ -10838,7 +10849,7 @@ pub(super) mod tests {
         }
         assert!(
             started,
-            "ToolStarted must arrive proving read_file is blocked in sync open"
+            "ToolStarted must arrive proving read_file is blocked on barrier"
         );
 
         cancel.cancel();
@@ -10849,42 +10860,55 @@ pub(super) mod tests {
             .unwrap();
         assert!(matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)));
 
-        // BEFORE calling unblock_fifo, assert timeout(200ms, ctx.bridge.file_op_lock().wait_for_path(&norm_fifo)) succeeds
+        // BEFORE calling release_tx.send(true), assert timeout(200ms, ctx.bridge.file_op_lock().wait_for_path(&norm_path)) succeeds
         let reacquired = timeout(
             Duration::from_millis(200),
-            ctx.bridge.file_op_lock().wait_for_path(&norm_fifo),
+            ctx.bridge.file_op_lock().wait_for_path(&norm_path),
         )
         .await;
         assert!(
             reacquired.is_ok(),
-            "external FileOpLockReleaser must release lock before unblock_fifo is called"
+            "external FileOpLockReleaser must release lock before barrier release"
         );
 
-        unblock_fifo(&fifo_path);
+        let _ = release_tx.send(true);
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stream_dispatcher_abort_discard_releases_inflight_read_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo_path = dir.path().join("test.fifo");
-        mkfifo(&fifo_path);
-        let norm_fifo = tools::normalize_path(fifo_path.clone())
+        let cwd = dir.path().canonicalize().unwrap();
+        let file_path = cwd.join("test.txt");
+        std::fs::write(&file_path, "blocked\n").unwrap();
+        let norm_path = tools::normalize_path(file_path.clone())
             .to_string_lossy()
             .into_owned();
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
         let permission = Arc::new(ScriptedPermission::new([]));
-        let (ctx, _chat, mut event_rx) =
-            turn_ctx_with_events(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let lock = tools::FileOpLock::new();
+        let files = Arc::new(
+            GatedFileBackend::new(&cwd, lock.clone()).with_read_barrier(release_rx, false),
+        );
+        let (commands, _) = MockCommandBackend::new();
+        let (ctx, _chat, mut event_rx) = turn_ctx_with_backends(
+            cwd,
+            permission,
+            Some(files),
+            Arc::new(commands),
+            lock,
+            false,
+        )
+        .await;
 
         let cancel = CancellationToken::new();
         let tools = ctx.bridge.snapshot();
         let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
 
-        let fifo_str = fifo_path.to_str().unwrap();
+        let file_str = file_path.to_str().unwrap();
         dispatcher.push(tool_call(
             "c1",
             "read_file",
-            &format!(r#"{{"target_file":"{fifo_str}"}}"#),
+            &format!(r#"{{"target_file":"{file_str}"}}"#),
         ));
 
         let mut started = false;
@@ -10904,18 +10928,18 @@ pub(super) mod tests {
         let discarded = dispatcher.abort_discard().await;
         assert!(discarded.contains_key("c1"));
 
-        // BEFORE calling unblock_fifo, assert timeout(200ms, ctx.bridge.file_op_lock().wait_for_path(&norm_fifo)) succeeds
+        // BEFORE calling release_tx.send(true), assert timeout(200ms, ctx.bridge.file_op_lock().wait_for_path(&norm_path)) succeeds
         let reacquired = timeout(
             Duration::from_millis(200),
-            ctx.bridge.file_op_lock().wait_for_path(&norm_fifo),
+            ctx.bridge.file_op_lock().wait_for_path(&norm_path),
         )
         .await;
         assert!(
             reacquired.is_ok(),
-            "abort_discard must release lock before unblock_fifo is called"
+            "abort_discard must release lock before barrier release"
         );
 
-        unblock_fifo(&fifo_path);
+        let _ = release_tx.send(true);
     }
 
     #[tokio::test]
@@ -11425,10 +11449,19 @@ pub(super) mod tests {
         release_rx: tokio::sync::watch::Receiver<bool>,
     }
 
+    enum ReadGateMode {
+        Delay(Duration),
+        Barrier {
+            release_rx: tokio::sync::watch::Receiver<bool>,
+            honor_cancel: bool,
+        },
+    }
+
     struct GatedFileBackend {
         inner: tools::NativeFileBackend,
         write_gate: Mutex<Option<WriteGate>>,
         write_count: std::sync::atomic::AtomicUsize,
+        read_mode: Option<ReadGateMode>,
     }
 
     impl GatedFileBackend {
@@ -11440,7 +11473,25 @@ pub(super) mod tests {
                 inner: tools::NativeFileBackend::new(workspace, empty_policy(), lock),
                 write_gate: Mutex::new(None),
                 write_count: std::sync::atomic::AtomicUsize::new(0),
+                read_mode: None,
             }
+        }
+
+        fn with_read_delay(mut self, delay: Duration) -> Self {
+            self.read_mode = Some(ReadGateMode::Delay(delay));
+            self
+        }
+
+        fn with_read_barrier(
+            mut self,
+            release_rx: tokio::sync::watch::Receiver<bool>,
+            honor_cancel: bool,
+        ) -> Self {
+            self.read_mode = Some(ReadGateMode::Barrier {
+                release_rx,
+                honor_cancel,
+            });
+            self
         }
 
         fn arm_write_gate(
@@ -11521,6 +11572,30 @@ pub(super) mod tests {
             path: &tools::PathIdentity,
             op: &tools::BackendOperationContext,
         ) -> tools::BackendResult<tools::TextSnapshot> {
+            match &self.read_mode {
+                Some(ReadGateMode::Delay(delay)) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(*delay) => {}
+                        _ = op.cancel.cancelled() => return Err(tools::BackendError::cancelled()),
+                    }
+                }
+                Some(ReadGateMode::Barrier {
+                    release_rx,
+                    honor_cancel,
+                }) => {
+                    let mut rx = release_rx.clone();
+                    if *honor_cancel {
+                        tokio::select! {
+                            biased;
+                            _ = op.cancel.cancelled() => return Err(tools::BackendError::cancelled()),
+                            _ = rx.wait_for(|v| *v) => {}
+                        }
+                    } else {
+                        let _ = rx.wait_for(|v| *v).await;
+                    }
+                }
+                None => {}
+            }
             self.inner.read_text(path, op).await
         }
 

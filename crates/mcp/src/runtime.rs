@@ -947,11 +947,21 @@ pub fn redact_status_error(text: &str) -> String {
             .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
             .unwrap_or(after.len());
         let url = &after[..end];
-        if let Some(query) = url.find('?') {
-            out.push_str(&url[..query]);
-            out.push_str("?…");
+        let (base_part, has_query) = match url.find('?') {
+            Some(query) => (&url[..query], true),
+            None => (url, false),
+        };
+        let authority_end = base_part[3..]
+            .find(['/', '#'])
+            .map_or(base_part.len(), |i| i + 3);
+        if let Some(at) = base_part[3..authority_end].rfind('@') {
+            out.push_str("://[REDACTED]");
+            out.push_str(&base_part[3 + at..]);
         } else {
-            out.push_str(url);
+            out.push_str(base_part);
+        }
+        if has_query {
+            out.push_str("?…");
         }
         rest = &after[end..];
     }

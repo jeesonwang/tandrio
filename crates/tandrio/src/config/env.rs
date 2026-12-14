@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::Parser;
 
 use crate::cli::Cli;
@@ -66,17 +68,28 @@ pub struct EnvSnapshot {
     pub context_window: Option<u64>,
     pub max_completion_tokens: Option<u32>,
     pub auto_compact_threshold_percent: Option<u8>,
+    pub tandrio_home: Option<PathBuf>,
+    pub warnings: Vec<String>,
 }
 
 impl EnvSnapshot {
     pub fn from_env() -> Self {
+        let mut warnings = Vec::new();
         Self {
             api_key: env_nonempty("TANDRIO_API_KEY"),
             base_url: env_nonempty("TANDRIO_BASE_URL"),
             model: env_nonempty("TANDRIO_MODEL"),
-            context_window: env_u64("TANDRIO_CONTEXT_WINDOW"),
-            max_completion_tokens: env_u32("TANDRIO_MAX_COMPLETION_TOKENS"),
-            auto_compact_threshold_percent: env_u8("TANDRIO_AUTO_COMPACT_THRESHOLD"),
+            context_window: parse_env_u64("TANDRIO_CONTEXT_WINDOW", &mut warnings),
+            max_completion_tokens: parse_env_u32("TANDRIO_MAX_COMPLETION_TOKENS", &mut warnings),
+            auto_compact_threshold_percent: parse_env_u8_range(
+                "TANDRIO_AUTO_COMPACT_THRESHOLD",
+                1..=100,
+                &mut warnings,
+            ),
+            tandrio_home: std::env::var_os("TANDRIO_HOME")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            warnings,
         }
     }
 }
@@ -98,14 +111,55 @@ pub(super) fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().and_then(|s| nonempty(Some(&s)))
 }
 
-fn env_u64(key: &str) -> Option<u64> {
-    std::env::var(key).ok()?.trim().parse().ok()
+fn parse_env_u64(key: &str, warnings: &mut Vec<String>) -> Option<u64> {
+    let raw = std::env::var(key).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(value) if value > 0 => Some(value),
+        _ => {
+            warnings.push(format!("ignoring invalid {key}: expected positive integer"));
+            None
+        }
+    }
 }
 
-fn env_u32(key: &str) -> Option<u32> {
-    std::env::var(key).ok()?.trim().parse().ok()
+fn parse_env_u32(key: &str, warnings: &mut Vec<String>) -> Option<u32> {
+    let raw = std::env::var(key).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(value) if value > 0 => Some(value),
+        _ => {
+            warnings.push(format!("ignoring invalid {key}: expected positive integer"));
+            None
+        }
+    }
 }
 
-fn env_u8(key: &str) -> Option<u8> {
-    std::env::var(key).ok()?.trim().parse().ok()
+fn parse_env_u8_range(
+    key: &str,
+    range: std::ops::RangeInclusive<u8>,
+    warnings: &mut Vec<String>,
+) -> Option<u8> {
+    let raw = std::env::var(key).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.parse::<u8>() {
+        Ok(value) if range.contains(&value) => Some(value),
+        _ => {
+            warnings.push(format!(
+                "ignoring invalid {key}: expected integer in {}..={}",
+                range.start(),
+                range.end()
+            ));
+            None
+        }
+    }
 }

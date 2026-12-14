@@ -643,7 +643,8 @@ id = "m"
         ]
     );
     let extra_warn = "provider relay: extra_headers is deprecated; use headers";
-    let env_warn = "provider relay: env_http_headers is deprecated; use headers with \"$VAR\" or \"${VAR}\"";
+    let env_warn =
+        "provider relay: env_http_headers is deprecated; use headers with \"$VAR\" or \"${VAR}\"";
     assert_eq!(
         cfg.catalog
             .warnings
@@ -692,7 +693,8 @@ id = "gpt-5"
     );
     assert!(cfg.headers.is_empty());
     let default_extra = "provider default: extra_headers is deprecated; use headers";
-    let default_env = "provider default: env_http_headers is deprecated; use headers with \"$VAR\" or \"${VAR}\"";
+    let default_env =
+        "provider default: env_http_headers is deprecated; use headers with \"$VAR\" or \"${VAR}\"";
     assert_eq!(
         cfg.catalog
             .warnings
@@ -1540,14 +1542,7 @@ impl Drop for EnvGuard {
 }
 
 fn blank_env() -> EnvSnapshot {
-    EnvSnapshot {
-        api_key: None,
-        base_url: None,
-        model: None,
-        context_window: None,
-        max_completion_tokens: None,
-        auto_compact_threshold_percent: None,
-    }
+    EnvSnapshot::default()
 }
 
 fn source_cli() -> Cli {
@@ -2211,10 +2206,7 @@ headers = { "x-env" = "$TANDRIO_TASK6_HEADER" }
         top_unset.route.endpoint.header_values,
     )
     .await;
-    assert!(!resolved_unset
-        .pairs
-        .iter()
-        .any(|(name, _)| name == "x-env"));
+    assert!(!resolved_unset.pairs.iter().any(|(name, _)| name == "x-env"));
     env_guard.put("TANDRIO_TASK6_HEADER", "hdr-secret-v1");
     let top_model = top_text.replace("model = \"top-model\"", "model = \"top-model-2\"");
     std::fs::write(&top_path, top_model).unwrap();
@@ -4506,4 +4498,131 @@ fn post_merge_validation_locates_toml_field_env_cli_and_combined_origins() {
         "{stderr7}"
     );
     assert!(stderr7.contains("env TANDRIO_API_KEY"), "{stderr7}");
+}
+
+#[test]
+fn cli_version_and_flag_conflicts_for_provider_and_login_state_dir() {
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_tandrio");
+    let ver = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio --version");
+    assert_eq!(ver.status.code(), Some(0));
+    let ver_stdout = String::from_utf8_lossy(&ver.stdout);
+    assert!(ver_stdout.contains("tandrio"), "{ver_stdout}");
+
+    let provider_err = Command::new(bin)
+        .args(["--provider", "openai", "-p", "hi"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio --provider");
+    assert_eq!(provider_err.status.code(), Some(2));
+    let provider_stderr = String::from_utf8_lossy(&provider_err.stderr);
+    assert!(
+        provider_stderr.contains("--provider") && provider_stderr.contains("--acp-login"),
+        "{provider_stderr}"
+    );
+
+    let login_state_err = Command::new(bin)
+        .args([
+            "--acp-login",
+            "--acp-state-dir",
+            "/tmp/x",
+            "--provider",
+            "a",
+            "--config",
+            "c.toml",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn tandrio --acp-login --acp-state-dir");
+    assert_eq!(login_state_err.status.code(), Some(2));
+    let login_state_stderr = String::from_utf8_lossy(&login_state_err.stderr);
+    assert!(
+        login_state_stderr.contains("--acp-state-dir"),
+        "{login_state_stderr}"
+    );
+}
+
+#[test]
+fn tandrio_home_resolves_config_and_resume_consistently() {
+    let home = tempfile::tempdir().unwrap();
+    let custom_tandrio_home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+
+    std::fs::create_dir_all(home.path().join(".tandrio")).unwrap();
+    std::fs::write(
+        home.path().join(".tandrio").join("config.toml"),
+        "model = \"wrong-model\"\nauth_scheme = \"none\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        custom_tandrio_home.path().join("config.toml"),
+        "model = \"gpt-5\"\nauth_scheme = \"none\"\n",
+    )
+    .unwrap();
+
+    let env = EnvSnapshot {
+        tandrio_home: Some(custom_tandrio_home.path().to_path_buf()),
+        ..Default::default()
+    };
+    let cfg = load_startup_config(&empty_cli(), &env, Some(home.path())).unwrap();
+    assert_eq!(cfg.model, "gpt-5");
+
+    let sessions_dir = custom_tandrio_home
+        .path()
+        .join("sessions")
+        .join(chat::cwd_hash(cwd.path()).unwrap());
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let session_path = sessions_dir.join("17000000-0000-7000-8000-000000000001.jsonl");
+    std::fs::write(
+        &session_path,
+        "{\"schema_version\":2}\n{\"type\":\"user\",\"content\":\"hello\"}\n",
+    )
+    .unwrap();
+
+    let resumed = tandrio::lookup_resume_path_in_tandrio_dir(
+        Some(custom_tandrio_home.path()),
+        cwd.path(),
+        &Some(None),
+    )
+    .unwrap();
+    assert_eq!(resumed, Some(session_path));
+}
+
+#[test]
+fn config_warnings_surface_unknown_keys_out_of_range_and_invalid_env() {
+    let env = EnvSnapshot {
+        auto_compact_threshold_percent: Some(200),
+        warnings: vec!["ignoring invalid TANDRIO_CONTEXT_WINDOW: expected positive integer".into()],
+        ..Default::default()
+    };
+    let toml = r#"
+model = "gpt-5"
+auth_scheme = "none"
+my_unknown_secret_key = "super-secret-value-999"
+auto_compact_threshold_percent = 150
+theme = "bogus"
+"#;
+    let cfg = load_config(&empty_cli(), &env, Some(toml)).unwrap();
+    assert_eq!(
+        cfg.auto_compact_threshold_percent,
+        sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT
+    );
+    let joined = cfg.catalog.warnings.join("\n");
+    assert!(joined.contains("my_unknown_secret_key"), "{joined}");
+    assert!(!joined.contains("super-secret-value-999"), "{joined}");
+    assert!(
+        joined.contains("auto_compact_threshold_percent"),
+        "{joined}"
+    );
+    assert!(joined.contains("invalid theme"), "{joined}");
+    assert!(joined.contains("TANDRIO_CONTEXT_WINDOW"), "{joined}");
+    assert!(
+        joined.contains("TANDRIO_AUTO_COMPACT_THRESHOLD"),
+        "{joined}"
+    );
 }

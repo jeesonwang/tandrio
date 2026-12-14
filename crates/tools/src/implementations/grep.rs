@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::backends::{DirectoryEntryKind, TextSnapshot};
+use crate::backends::{BackendErrorKind, DirectoryEntryKind, FileIntent, TextSnapshot};
 use crate::paths::{format_session_display_path, resolve_session_path, scrub_home_dir_text};
 use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, ClassifierProjection, Tool, ToolContext, ToolRunResult};
@@ -460,6 +460,41 @@ impl Tool for GrepTool {
         if authority != "native" && authority != "local" {
             return grep_via_backend(ctx, &args, &root).await;
         }
+        if ctx.cancel.is_cancelled() {
+            return ToolRunResult::from_outcome(
+                protocol::InvocationOutcome::Cancelled,
+                "cancelled",
+                "cancelled",
+            );
+        }
+        if authority == "native" {
+            if let Err(err) = ctx
+                .file_backend()
+                .resolve(&root, FileIntent::Read, &ctx.backend_operation())
+                .await
+            {
+                let display_root =
+                    format_session_display_path(&ctx.cwd, ctx.home_dir.as_deref(), &root);
+                return match err.kind {
+                    BackendErrorKind::Cancelled => ToolRunResult::from_outcome(
+                        protocol::InvocationOutcome::Cancelled,
+                        "cancelled",
+                        "cancelled",
+                    ),
+                    BackendErrorKind::Denied => permission_denied(""),
+                    BackendErrorKind::NotFound => ToolRunResult::new(
+                        false,
+                        format!("path not found: {display_root}"),
+                        "grep failed",
+                    ),
+                    _ => ToolRunResult::new(
+                        false,
+                        format!("Error calling tool: {}", err.message),
+                        "grep failed",
+                    ),
+                };
+            }
+        }
         run_local_grep_with_program(
             ctx,
             &args,
@@ -501,6 +536,32 @@ async fn run_local_grep_with_program(
     }
 
     let head_limit = effective_head_limit(args);
+    if meta.is_dir() {
+        let anchor = ctx.anchored_open_root(root).or_else(|| {
+            ctx.workspace.as_ref().and_then(|ws| {
+                crate::rules::anchored_workspace_root(root, &ws.roots()).map(Path::to_path_buf)
+            })
+        });
+        if let Some(anchor) = anchor {
+            if let Err(err) = crate::anchored::verify_dir_nofollow(&anchor, root) {
+                if crate::anchored::is_nofollow_err(&err) {
+                    return no_matches();
+                }
+                if err.kind() == ErrorKind::NotFound {
+                    return ToolRunResult::new(
+                        false,
+                        format!("path not found: {display_root}"),
+                        "grep failed",
+                    );
+                }
+                return ToolRunResult::new(
+                    false,
+                    format!("Error calling tool: {err}"),
+                    "grep failed",
+                );
+            }
+        }
+    }
     let stdin_file = if meta.is_file() {
         match open_search_file(ctx, root) {
             Ok(file) => Some(file),
@@ -3069,5 +3130,64 @@ mod tests {
                 "1:fn main() {}\n",
             )
         );
+    }
+
+    #[tokio::test]
+    async fn grep_native_backend_blocks_outside_workspace_and_intermediate_symlinks() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("inside.txt"), "needle\n").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "needle\n").unwrap();
+        std::fs::create_dir_all(outside.path().join("sub")).unwrap();
+        std::fs::write(outside.path().join("sub/leak.txt"), "needle\n").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("link_dir")).unwrap();
+
+        let identity =
+            protocol::WorkspaceIdentity::new("native".into(), ws.path().to_path_buf(), vec![])
+                .unwrap();
+        let policy = crate::SessionPolicy {
+            policy: crate::PermissionPolicy::compile(&crate::default_sensitive_rules()).unwrap(),
+            enforce_workspace_boundary: true,
+            ..crate::SessionPolicy::default()
+        };
+        let backend = std::sync::Arc::new(crate::NativeFileBackend::new(
+            identity.clone(),
+            policy.clone(),
+            crate::FileOpLock::new(),
+        ));
+        let ctx = ToolContext::new(ws.path().to_path_buf(), CancellationToken::new())
+            .with_workspace(identity)
+            .with_files(backend);
+
+        // Out-of-workspace path is denied.
+        let out_res = GrepTool
+            .run(
+                &ctx,
+                GrepArgs {
+                    pattern: "needle".into(),
+                    path: Some(outside.path().to_string_lossy().into_owned()),
+                    ..GrepArgs::default()
+                },
+            )
+            .await;
+        assert!(!out_res.ok);
+
+        // Intermediate symlink directory under workspace does not leak outside matches.
+        #[cfg(unix)]
+        {
+            let link_res = GrepTool
+                .run(
+                    &ctx,
+                    GrepArgs {
+                        pattern: "needle".into(),
+                        path: Some("link_dir/sub".into()),
+                        ..GrepArgs::default()
+                    },
+                )
+                .await;
+            assert!(!link_res.prompt_text.contains("leak.txt"), "{link_res:?}");
+        }
     }
 }

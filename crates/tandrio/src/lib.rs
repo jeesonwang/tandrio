@@ -22,7 +22,7 @@ mod tui;
 mod ui;
 mod worktree;
 
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -45,24 +45,26 @@ pub use acp_login::{
 };
 pub use cli::{
     acp_conflict, config_flag_conflict, launch_plan, login_conflict, lookup_resume_path,
-    permission_conflict, permission_mode_from_cli, resolve_resume_path, resolve_session_id, Cli,
-    LaunchPlan, ResumeError,
+    lookup_resume_path_in_tandrio_dir, permission_conflict, permission_mode_from_cli,
+    provider_flag_conflict, resolve_resume_path, resolve_session_id, Cli, LaunchPlan, ResumeError,
 };
 pub use config::{
     config_path, emit_startup_config_diagnostic, load_acp_config, load_config,
     load_config_from_path, load_config_with_dir, load_model_catalog, load_provider_catalog,
-    load_startup_config, print_config_error, read_startup_model, resolve_model_token,
-    sanitize_config_diagnostic, session_policy_from_app_config, write_config_atomic,
-    write_follow_up_behavior, write_skills_disabled, write_top_level_string, write_top_level_u8,
-    AcpConfig, AppConfig, ConfigDiagnostic, ConfigError, ConfigLocation, ConfigValueOrigin,
-    ConfigWriteError, EnvSnapshot, FollowUpBehavior, HelperBinding, ModelCapabilities,
-    ModelCatalogEntry, ModelCatalogLoad, ModelTokenError, ProcessEndpointInputs, ProviderCatalog,
-    ProviderDefinition, ResolvedModel, RunEditCards, ShowTimestamps, SkillsDisabledError,
-    StartupConfigDiagnostic, ThemePreference, WorkspaceProfileConfig,
+    load_startup_config, print_config_error, read_startup_model, resolve_config_path,
+    resolve_model_token, resolve_tandrio_dir, sanitize_config_diagnostic,
+    session_policy_from_app_config, write_config_atomic, write_follow_up_behavior,
+    write_skills_disabled, write_top_level_string, write_top_level_u8, AcpConfig, AppConfig,
+    ConfigDiagnostic, ConfigError, ConfigLocation, ConfigValueOrigin, ConfigWriteError,
+    EnvSnapshot, FollowUpBehavior, HelperBinding, ModelCapabilities, ModelCatalogEntry,
+    ModelCatalogLoad, ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition,
+    ResolvedModel, RunEditCards, ShowTimestamps, SkillsDisabledError, StartupConfigDiagnostic,
+    ThemePreference, WorkspaceProfileConfig,
 };
 pub use headless::{
-    merge_stdin_prompt, run_headless, run_headless_exit, run_headless_with_event_observer,
-    run_headless_with_event_observer_exit, HeadlessExit,
+    merge_stdin_prompt, read_bounded_stdin, run_headless, run_headless_exit,
+    run_headless_with_event_observer, run_headless_with_event_observer_exit, HeadlessExit,
+    MAX_STDIN_PROMPT_BYTES,
 };
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 pub use permission_headless::HeadlessPermission;
@@ -402,6 +404,10 @@ async fn run_with_tracing(
         eprintln!("{message}");
         return ProcessExit::Code(2);
     }
+    if let Some(message) = provider_flag_conflict(&cli) {
+        eprintln!("{message}");
+        return ProcessExit::Code(2);
+    }
     if let Some(message) = login_conflict(&cli) {
         eprintln!("{message}");
         return ProcessExit::Code(2);
@@ -412,9 +418,9 @@ async fn run_with_tracing(
     if cli.acp || cli.acp_state_dir.is_some() {
         return ProcessExit::Code(acp_factory::run_acp(cli, env, home).await);
     }
-    let config_dir = home
-        .as_ref()
-        .and_then(|dir| config_path(dir).parent().map(PathBuf::from));
+    let tandrio_dir = config::resolve_tandrio_dir(&env, home.as_deref());
+    let active_config_path = tandrio_dir.as_ref().map(|dir| dir.join("config.toml"));
+    let config_dir = tandrio_dir.clone();
     let cfg = match load_startup_config(&cli, &env, home.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -422,8 +428,13 @@ async fn run_with_tracing(
             return ProcessExit::Code(2);
         }
     };
-    if standalone {
-        acp_factory::install_cache_tracing(&cfg);
+    if standalone || cli.log_file.is_some() {
+        if let Err(err) =
+            acp_factory::install_standalone_tracing(&cfg, cli.log_file.as_deref(), cli.print)
+        {
+            eprintln!("{err}");
+            return ProcessExit::Code(2);
+        }
     }
     print_mcp_diagnostics(&cfg.mcp_diagnostics);
 
@@ -435,17 +446,18 @@ async fn run_with_tracing(
         }
     };
 
-    let resume_path = match lookup_resume_path(home.as_deref(), &cwd, &cli.resume) {
-        Ok(path) => path,
-        Err(ResumeError::NotFound) => {
-            eprintln!("no session to resume in this directory");
-            return ProcessExit::Code(2);
-        }
-        Err(err) => {
-            eprintln!("{err}");
-            return ProcessExit::Code(2);
-        }
-    };
+    let resume_path =
+        match cli::lookup_resume_path_in_tandrio_dir(tandrio_dir.as_deref(), &cwd, &cli.resume) {
+            Ok(path) => path,
+            Err(ResumeError::NotFound) => {
+                eprintln!("no session to resume in this directory");
+                return ProcessExit::Code(2);
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                return ProcessExit::Code(2);
+            }
+        };
     let plan = LaunchPlan {
         print: cli.print,
         resume_path,
@@ -462,12 +474,11 @@ async fn run_with_tracing(
     let wiring = match session_wiring_from_app_config(&cfg, &cwd, provider_scope.clone()) {
         Ok(wiring) => {
             let skill_home = home.clone().or_else(dirs::home_dir);
-            let skill_user_dir = match std::env::var_os("TANDRIO_HOME") {
-                Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
-                _ => skill_home.as_ref().map(|dir| dir.join(".tandrio")),
-            };
+            let skill_user_dir = tandrio_dir
+                .clone()
+                .or_else(|| skill_home.as_ref().map(|dir| dir.join(".tandrio")));
             let trust_source = Arc::new(config::UserWorkspaceTrustSource::new(
-                home.as_deref().map(config_path),
+                active_config_path.clone(),
             ));
             wiring
                 .with_permission_mode(permission_mode_from_cli(&cli))
@@ -528,7 +539,7 @@ async fn run_with_tracing(
                 first_prompt: cli.prompt,
                 max_turns: cli.max_turns,
                 wiring: interactive_session_wiring(wiring.clone()),
-                config_path: home.as_deref().map(config_path),
+                config_path: active_config_path,
                 follow_up_behavior: cfg.follow_up_behavior,
                 theme: cfg.theme,
                 run_edit_cards: cfg.run_edit_cards,
@@ -558,14 +569,68 @@ async fn run_with_tracing(
     apply_cli_permission_flags(permission.as_ref(), &cli);
     let interrupt = CancellationToken::new();
     let sig = interrupt.clone();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        sig.cancel();
+    let sig_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sighup = signal(SignalKind::hangup()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            async fn next_term_signal(
+                sigterm: &mut Option<tokio::signal::unix::Signal>,
+                sighup: &mut Option<tokio::signal::unix::Signal>,
+                sigint: &mut Option<tokio::signal::unix::Signal>,
+            ) -> i32 {
+                let term = async {
+                    match sigterm.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let hup = async {
+                    match sighup.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let int = async {
+                    match sigint.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    Some(()) = term => libc::SIGTERM,
+                    Some(()) = hup => libc::SIGHUP,
+                    Some(()) = int => libc::SIGINT,
+                    else => std::future::pending().await,
+                }
+            }
+            let _first = next_term_signal(&mut sigterm, &mut sighup, &mut sigint).await;
+            sig.cancel();
+            let second = next_term_signal(&mut sigterm, &mut sighup, &mut sigint).await;
+            unsafe {
+                libc::signal(second, libc::SIG_DFL);
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&mut set) == 0 && libc::sigaddset(&mut set, second) == 0 {
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                }
+                libc::raise(second);
+            }
+            std::process::exit(128 + second);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            sig.cancel();
+            let _ = tokio::signal::ctrl_c().await;
+            std::process::exit(130);
+        }
     });
 
     let headless_wiring = headless_session_wiring(wiring);
 
-    match AgentHost::new_session_with_max_turns(
+    let exit = match AgentHost::new_session_with_max_turns(
         cwd,
         sampler,
         permission,
@@ -587,7 +652,9 @@ async fn run_with_tracing(
             eprintln!("{err}");
             ProcessExit::Code(2)
         }
-    }
+    };
+    sig_task.abort();
+    exit
 }
 
 fn apply_cli_permission_flags(permission: &dyn PermissionHandle, cli: &Cli) {
@@ -601,11 +668,7 @@ fn read_merged_prompt(cli_prompt: Option<String>) -> Result<String, String> {
     let stdin = if stdin_is_tty {
         String::new()
     } else {
-        let mut buf = Vec::new();
-        io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|e| e.to_string())?;
-        String::from_utf8(buf).map_err(|_| "refusing to merge binary stdin".to_string())?
+        headless::read_bounded_stdin(io::stdin().lock(), headless::MAX_STDIN_PROMPT_BYTES)?
     };
     merge_stdin_prompt(cli_prompt, stdin_is_tty, &stdin)
 }

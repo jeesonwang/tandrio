@@ -71,7 +71,7 @@ use providers::{
 };
 use schema::{
     merge_origins, parse_file, parse_follow_up_behavior, parse_run_edit_cards,
-    parse_show_timestamps, parse_theme, parse_tools_config,
+    parse_show_timestamps, parse_theme, parse_tools_config, KNOWN_TOP_LEVEL_KEYS,
 };
 use small_model::{resolve_small_model, sanitize_small_model_warning_ident};
 use subagents::{ephemeral_origins, parse_subagents_config};
@@ -82,6 +82,30 @@ pub fn config_path(home: &Path) -> PathBuf {
     home.join(".tandrio").join("config.toml")
 }
 
+/// Resolve the active Tandrio data directory (`$TANDRIO_HOME` when non-empty,
+/// otherwise `<home>/.tandrio`).
+pub fn resolve_tandrio_dir(env: &EnvSnapshot, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = env
+        .tandrio_home
+        .as_ref()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        return Some(dir.clone());
+    }
+    home.map(|dir| dir.join(".tandrio"))
+}
+
+/// Resolve the active `config.toml` path respecting `TANDRIO_HOME`.
+pub fn resolve_config_path(env: &EnvSnapshot, home: Option<&Path>) -> Option<PathBuf> {
+    resolve_tandrio_dir(env, home).map(|dir| dir.join("config.toml"))
+}
+
+fn push_warning_unique(warnings: &mut Vec<String>, message: String) {
+    if !warnings.contains(&message) {
+        warnings.push(message);
+    }
+}
+
 /// Load config the way `run` does. A file that was actually read keeps its path
 /// on provider and MCP origins. A missing file or a path-less load stays ephemeral.
 pub fn load_startup_config(
@@ -89,11 +113,10 @@ pub fn load_startup_config(
     env: &EnvSnapshot,
     home: Option<&Path>,
 ) -> Result<AppConfig, ConfigError> {
-    let Some(home) = home else {
+    let Some(path) = resolve_config_path(env, home) else {
         let doc = ConfigDocument::parse(None)?;
         return load_with_source(cli, env, &doc, None);
     };
-    let path = config_path(home);
     let doc = read_startup_document(&path, |path| std::fs::read_to_string(path))?;
     load_with_source(cli, env, &doc, path.parent())
 }
@@ -402,16 +425,80 @@ pub(crate) fn load_app_document(
     let reasoning = selection.model.reasoning;
     let thinking_map = selection.model.thinking_map.clone();
 
+    for warning in &env.warnings {
+        push_warning_unique(&mut catalog.warnings, warning.clone());
+    }
+    for (key, _) in source.as_table().iter() {
+        if !KNOWN_TOP_LEVEL_KEYS.contains(&key) {
+            let shown = sanitize_small_model_warning_ident(key);
+            push_warning_unique(
+                &mut catalog.warnings,
+                format!("config.toml: unknown top-level key '{shown}'"),
+            );
+        }
+    }
+    if env.context_window == Some(0) {
+        push_warning_unique(
+            &mut catalog.warnings,
+            "ignoring invalid TANDRIO_CONTEXT_WINDOW: expected positive integer".to_string(),
+        );
+    }
+    if env.max_completion_tokens == Some(0) {
+        push_warning_unique(
+            &mut catalog.warnings,
+            "ignoring invalid TANDRIO_MAX_COMPLETION_TOKENS: expected positive integer".to_string(),
+        );
+    }
+    if file.context_window == Some(0) {
+        push_warning_unique(
+            &mut catalog.warnings,
+            "config.toml: context_window must be > 0; ignoring".to_string(),
+        );
+    }
+    if file.max_completion_tokens == Some(0) {
+        push_warning_unique(
+            &mut catalog.warnings,
+            "config.toml: max_completion_tokens must be > 0; ignoring".to_string(),
+        );
+    }
+    if env
+        .auto_compact_threshold_percent
+        .is_some_and(|value| !(1..=100).contains(&value))
+    {
+        push_warning_unique(
+            &mut catalog.warnings,
+            "ignoring invalid TANDRIO_AUTO_COMPACT_THRESHOLD: expected integer in 1..=100"
+                .to_string(),
+        );
+    }
+    if let Some(value) = file.auto_compact_threshold_percent {
+        if !(1..=100).contains(&value) {
+            push_warning_unique(
+                &mut catalog.warnings,
+                format!(
+                    "config.toml: auto_compact_threshold_percent ({value}) out of range 1..=100; ignoring"
+                ),
+            );
+        }
+    }
     let auto_compact_threshold_percent = cli
         .auto_compact_threshold_percent
-        .or(env.auto_compact_threshold_percent)
-        .or(file.auto_compact_threshold_percent)
         .filter(|value| (1..=100).contains(value))
+        .or_else(|| {
+            env.auto_compact_threshold_percent
+                .filter(|value| (1..=100).contains(value))
+        })
+        .or_else(|| {
+            file.auto_compact_threshold_percent
+                .filter(|value| (1..=100).contains(value))
+        })
         .unwrap_or(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT);
-    let follow_up_behavior = parse_follow_up_behavior(file.follow_up_behavior.as_ref());
-    let theme = parse_theme(file.theme.as_ref());
-    let run_edit_cards = parse_run_edit_cards(file.run_edit_cards.as_ref());
-    let show_timestamps = parse_show_timestamps(file.show_timestamps.as_ref());
+    let follow_up_behavior =
+        parse_follow_up_behavior(file.follow_up_behavior.as_ref(), &mut catalog.warnings);
+    let theme = parse_theme(file.theme.as_ref(), &mut catalog.warnings);
+    let run_edit_cards = parse_run_edit_cards(file.run_edit_cards.as_ref(), &mut catalog.warnings);
+    let show_timestamps =
+        parse_show_timestamps(file.show_timestamps.as_ref(), &mut catalog.warnings);
     let (mcp_servers, mcp_diagnostics) = parse_mcp_servers(file.mcp_servers, config_dir);
     let role_source = source
         .get("subagents")

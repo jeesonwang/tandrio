@@ -17,6 +17,8 @@ use crate::config::{McpError, ResolvedHttpConfig};
 use crate::http::reqwest_client;
 use crate::MAX_RPC_MESSAGE_BYTES;
 
+const SSE_EVENT_CHANNEL_CAPACITY: usize = 256;
+
 #[derive(Debug)]
 struct SseEvent {
     event: String,
@@ -27,15 +29,39 @@ struct PostState {
     client: reqwest::Client,
     post_url: String,
     headers: HeaderMap,
-    events: mpsc::UnboundedSender<SseEvent>,
+    events: mpsc::Sender<SseEvent>,
     cancel: CancellationToken,
+    exceeded: Arc<AtomicBool>,
 }
 
 pub(crate) struct LegacySseTransport {
     post: Arc<PostState>,
-    events: mpsc::UnboundedReceiver<SseEvent>,
+    events: mpsc::Receiver<SseEvent>,
     reader: Option<tokio::task::JoinHandle<()>>,
     cancel: CancellationToken,
+}
+
+impl Drop for LegacySseTransport {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
+    }
+}
+
+struct ReaderDropGuard {
+    cancel: CancellationToken,
+    reader: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ReaderDropGuard {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            self.cancel.cancel();
+            reader.abort();
+        }
+    }
 }
 
 pub(crate) async fn connect_legacy_sse(
@@ -65,7 +91,7 @@ pub(crate) async fn connect_legacy_sse(
             response.status()
         )));
     }
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::channel(SSE_EVENT_CHANNEL_CAPACITY);
     let stream = response.bytes_stream();
     let reader_cancel = cancel.clone();
     let reader_tx = event_tx.clone();
@@ -73,6 +99,10 @@ pub(crate) async fn connect_legacy_sse(
     let reader = tokio::spawn(async move {
         read_sse_stream(stream, reader_tx, reader_cancel, reader_exceeded).await;
     });
+    let mut reader_guard = ReaderDropGuard {
+        cancel: cancel.clone(),
+        reader: Some(reader),
+    };
     let endpoint = tokio::time::timeout(startup, async {
         while let Some(event) = event_rx.recv().await {
             if (event.event == "endpoint"
@@ -89,7 +119,6 @@ pub(crate) async fn connect_legacy_sse(
     .map_err(|_| McpError::Timeout)?
     .ok_or_else(|| McpError::Transport("SSE server did not send an endpoint".into()))?;
     if exceeded.load(Ordering::SeqCst) {
-        cancel.cancel();
         return Err(McpError::CatalogLimit(
             "RPC message exceeds 8 MiB before decode".into(),
         ));
@@ -102,9 +131,10 @@ pub(crate) async fn connect_legacy_sse(
             headers,
             events: event_tx,
             cancel: cancel.clone(),
+            exceeded,
         }),
         events: event_rx,
-        reader: Some(reader),
+        reader: reader_guard.reader.take(),
         cancel,
     })
 }
@@ -187,13 +217,41 @@ impl PostState {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        if let Some(len) = response.content_length() {
+            if len > MAX_RPC_MESSAGE_BYTES as u64 {
+                self.exceeded.store(true, Ordering::SeqCst);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "RPC message exceeds 8 MiB before decode",
+                ));
+            }
+        }
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    return Err(std::io::Error::other("sse transport closed"));
+                }
+                item = stream.next() => item,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
+            let chunk = chunk.map_err(|err| std::io::Error::other(err.to_string()))?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_RPC_MESSAGE_BYTES {
+                self.exceeded.store(true, Ordering::SeqCst);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "RPC message exceeds 8 MiB before decode",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if content_type.contains("text/event-stream") {
             for event in events_from_bytes(&bytes) {
-                let _ = self.events.send(event);
+                self.try_enqueue_event(event)?;
             }
             return Ok(());
         }
@@ -203,10 +261,10 @@ impl PostState {
         match serde_json::from_slice::<ServerJsonRpcMessage>(&bytes) {
             Ok(message) => {
                 let data = serde_json::to_string(&message).unwrap_or_default();
-                let _ = self.events.send(SseEvent {
+                self.try_enqueue_event(SseEvent {
                     event: "message".into(),
                     data,
-                });
+                })?;
                 Ok(())
             }
             Err(_) => {
@@ -215,6 +273,22 @@ impl PostState {
                     std::io::ErrorKind::InvalidData,
                     "invalid JSON-RPC response",
                 ))
+            }
+        }
+    }
+
+    fn try_enqueue_event(&self, event: SseEvent) -> std::io::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::other("sse transport closed"));
+        }
+        match self.events.try_send(event) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.cancel.cancel();
+                Err(std::io::Error::other("sse event channel full"))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(std::io::Error::other("sse event channel closed"))
             }
         }
     }
@@ -271,7 +345,7 @@ fn resolve_endpoint(base: &str, data: &str) -> Result<String, McpError> {
 
 async fn read_sse_stream(
     mut stream: impl futures::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
-    tx: mpsc::UnboundedSender<SseEvent>,
+    tx: mpsc::Sender<SseEvent>,
     cancel: CancellationToken,
     exceeded: Arc<AtomicBool>,
 ) {
@@ -299,8 +373,14 @@ async fn read_sse_stream(
         while let Some((block, consumed)) = split_event(&buf) {
             buf.drain(..consumed);
             let event = parse_event(&String::from_utf8_lossy(&block));
-            if tx.send(event).is_err() {
-                return;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                res = tx.send(event) => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -320,7 +400,9 @@ fn split_event(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
 
 fn events_from_bytes(bytes: &[u8]) -> Vec<SseEvent> {
     let text = String::from_utf8_lossy(bytes);
-    text.split("\n\n")
+    let normalized = text.replace("\r\n", "\n");
+    normalized
+        .split("\n\n")
         .filter(|block| !block.trim().is_empty())
         .map(parse_event)
         .collect()
@@ -348,4 +430,94 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_from_bytes_handles_crlf_and_lf_framing() {
+        let payload =
+            b"event: message\r\ndata: {\"a\":1}\r\n\r\nevent: message\r\ndata: {\"b\":2}\r\n\r\n";
+        let events = events_from_bytes(payload);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event, "message");
+        assert_eq!(events[0].data, r#"{"a":1}"#);
+        assert_eq!(events[1].data, r#"{"b":2}"#);
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_transport_drop_cancels_and_aborts_reader() {
+        let (tx, rx) = mpsc::channel(SSE_EVENT_CHANNEL_CAPACITY);
+        let cancel = CancellationToken::new();
+        let reader_cancel = cancel.clone();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        struct Guard(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_task = Arc::clone(&started);
+        let reader = tokio::spawn(async move {
+            let _guard = Guard(Some(dropped_tx));
+            started_task.notify_one();
+            std::future::pending::<()>().await;
+            drop(reader_cancel);
+        });
+        started.notified().await;
+        let transport = LegacySseTransport {
+            post: Arc::new(PostState {
+                client: reqwest::Client::new(),
+                post_url: "http://127.0.0.1:9/post".into(),
+                headers: HeaderMap::new(),
+                events: tx,
+                cancel: cancel.clone(),
+                exceeded: Arc::new(AtomicBool::new(false)),
+            }),
+            events: rx,
+            reader: Some(reader),
+            cancel: cancel.clone(),
+        };
+        drop(transport);
+        assert!(cancel.is_cancelled());
+        tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+            .await
+            .expect("reader task must abort on transport drop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_try_enqueue_event_fails_fast_when_channel_is_full() {
+        let (tx, _rx) = mpsc::channel(SSE_EVENT_CHANNEL_CAPACITY);
+        let cancel = CancellationToken::new();
+        let state = PostState {
+            client: reqwest::Client::new(),
+            post_url: "http://127.0.0.1:9/post".into(),
+            headers: HeaderMap::new(),
+            events: tx,
+            cancel: cancel.clone(),
+            exceeded: Arc::new(AtomicBool::new(false)),
+        };
+        for i in 0..SSE_EVENT_CHANNEL_CAPACITY {
+            state
+                .try_enqueue_event(SseEvent {
+                    event: "message".into(),
+                    data: format!("{i}"),
+                })
+                .expect("capacity slot must enqueue");
+        }
+        let err = state
+            .try_enqueue_event(SseEvent {
+                event: "message".into(),
+                data: "overflow".into(),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("full"), "{err}");
+        assert!(cancel.is_cancelled());
+    }
 }

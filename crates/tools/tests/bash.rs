@@ -3135,3 +3135,58 @@ async fn transfer_all_partial_success_on_capacity_full_keeps_overflow_in_foregro
     }
     drop(prefill);
 }
+
+#[tokio::test]
+async fn bash_strips_internal_tandrio_env_vars() {
+    const CHILD: &str = "TANDRIO_STRIP_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "bash_strips_internal_tandrio_env_vars"])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("TANDRIO_SECRET", "top-secret-token")
+            .env("KEEP_PUBLIC", "visible-value")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    for idx in 0..3 {
+        let tool = fg_tool().with_backend(Arc::new(NativeCommandBackend::new()));
+        let context = match idx {
+            0 => ctx(dir.path()),
+            1 => approved_context(&tool, ctx(dir.path())),
+            _ => approved_context(&tool, ctx(dir.path()))
+                .with_output_observer(Arc::new(DiscardOutput)),
+        };
+        let res = tool
+            .run(
+                &context,
+                serde_json::from_value(serde_json::json!({
+                    "command": "printf 'pub=%s;sec=%s' \"${KEEP_PUBLIC:-}\" \"${TANDRIO_SECRET:-}\""
+                }))
+                .unwrap(),
+            )
+            .await;
+        assert!(res.ok, "case {idx}: {} / {}", res.summary, res.prompt_text);
+        assert!(
+            res.prompt_text.contains("pub=visible-value;sec="),
+            "case {idx}: {}",
+            res.prompt_text
+        );
+        assert!(
+            !res.prompt_text.contains("top-secret-token"),
+            "case {idx} leaked TANDRIO_SECRET: {}",
+            res.prompt_text
+        );
+    }
+}

@@ -744,7 +744,7 @@ fn apply_snapshot(state: &Mutex<ShellState>, snapshot: &crate::ShellStateSnapsho
 }
 
 fn apply_state_dump(state: &Mutex<ShellState>, path: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Some(bytes) = crate::shell_state::read_state_dump_bounded(path) else {
         return false;
     };
     let mut guard = state.lock().expect("shell state");
@@ -1178,7 +1178,17 @@ impl BashTool {
                 .stdin(Stdio::null());
             let evidence = ctx.approved_shell_environment.as_deref();
             if let Some(inherited) = evidence.and_then(ShellEnvironmentEvidence::native_inherited) {
-                cmd.env_clear().envs(inherited);
+                cmd.env_clear().envs(
+                    inherited
+                        .iter()
+                        .filter(|(k, _)| !crate::shell_state::is_internal_env_key(k)),
+                );
+            } else {
+                for (key, _) in std::env::vars_os() {
+                    if crate::shell_state::is_internal_env_key(&key) {
+                        cmd.env_remove(key);
+                    }
+                }
             }
             cmd.envs(self.default_env_for_run(evidence));
             if ctx.read_only_bash {

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
@@ -69,6 +69,7 @@ struct CatalogInner {
 
 pub struct SessionCatalog {
     layout: SessionStorageLayout,
+    tandrio_dir: Option<PathBuf>,
     now: Arc<dyn Fn() -> Instant + Send + Sync>,
     inner: Mutex<CatalogInner>,
 }
@@ -78,16 +79,52 @@ impl SessionCatalog {
         Self::with_clock(layout, Instant::now)
     }
 
+    pub fn new_in_tandrio_dir(tandrio_dir: PathBuf) -> Self {
+        Self {
+            layout: SessionStorageLayout {
+                root: tandrio_dir.clone(),
+            },
+            tandrio_dir: Some(tandrio_dir),
+            now: Arc::new(Instant::now),
+            inner: Mutex::new(CatalogInner {
+                snapshots: Vec::new(),
+            }),
+        }
+    }
+
     pub fn with_clock(
         layout: SessionStorageLayout,
         now: impl Fn() -> Instant + Send + Sync + 'static,
     ) -> Self {
         Self {
             layout,
+            tandrio_dir: None,
             now: Arc::new(now),
             inner: Mutex::new(CatalogInner {
                 snapshots: Vec::new(),
             }),
+        }
+    }
+
+    fn tandrio_dir_path(&self) -> PathBuf {
+        self.tandrio_dir
+            .clone()
+            .unwrap_or_else(|| self.layout.root.join(".tandrio"))
+    }
+
+    fn sessions_root_path(&self) -> PathBuf {
+        match &self.tandrio_dir {
+            Some(dir) => dir.join("sessions"),
+            None => sessions_root(&self.layout),
+        }
+    }
+
+    fn session_dir_for(&self, workspace: &WorkspaceIdentity) -> ChatResult<PathBuf> {
+        match &self.tandrio_dir {
+            Some(dir) => Ok(dir
+                .join("sessions")
+                .join(session_id::workspace_hash(workspace)?)),
+            None => self.layout.session_dir(workspace),
         }
     }
 
@@ -115,10 +152,7 @@ impl SessionCatalog {
         verified: Option<&WorkspaceIdentity>,
         namespace: Option<&str>,
     ) -> ChatResult<CatalogSnapshot> {
-        for path in [
-            self.layout.root.join(".tandrio"),
-            sessions_root(&self.layout),
-        ] {
+        for path in [self.tandrio_dir_path(), self.sessions_root_path()] {
             match fs::symlink_metadata(path) {
                 Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                     return Err(ChatError::PersistenceFailed(
@@ -131,8 +165,8 @@ impl SessionCatalog {
             }
         }
         let dirs = match verified {
-            Some(workspace) => vec![self.layout.session_dir(workspace)?],
-            None => hash_session_dirs(&sessions_root(&self.layout))?,
+            Some(workspace) => vec![self.session_dir_for(workspace)?],
+            None => hash_session_dirs(&self.sessions_root_path())?,
         };
         let mut items = Vec::new();
         let mut diagnostics = Vec::new();
@@ -447,8 +481,12 @@ pub fn write_session_manifest(
         directory_hash,
         parent_session_id: None,
     };
+    let manifest_path = session_manifest_path(session_path);
+    if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let bytes = serde_json::to_vec(&manifest)?;
-    persist::write_private_bytes(&session_manifest_path(session_path), &bytes)?;
+    persist::write_private_bytes_atomic(&manifest_path, &bytes)?;
     Ok(())
 }
 
@@ -467,7 +505,7 @@ pub fn set_manifest_parent_session_id(
     let mut manifest: SessionManifestFile = serde_json::from_slice(&bytes)?;
     manifest.parent_session_id = Some(parent_session_id.to_string());
     let updated = serde_json::to_vec(&manifest)?;
-    persist::write_private_bytes(&manifest_path, &updated)?;
+    persist::write_private_bytes_atomic(&manifest_path, &updated)?;
     Ok(())
 }
 
@@ -548,42 +586,47 @@ fn path_is_child_history(path: &Path) -> bool {
         .any(|ancestor| ancestor.file_name().is_some_and(|name| name == "subagents"))
 }
 
+const MAX_MANIFEST_FILE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ENV_LINE_BYTES: usize = 1024 * 1024;
+
 fn environment_text(path: &Path) -> Option<String> {
     let file = open_catalog_file(path).ok()?;
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        if index > 32 {
-            break;
-        }
-        let line = line.ok()?;
-        let Ok(item) = serde_json::from_str::<ConversationItem>(line.trim()) else {
-            continue;
-        };
-        if item.is_environment_context() {
-            let ConversationItem::User(user) = item else {
-                continue;
-            };
-            return Some(user.content);
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    for _ in 0..=32 {
+        match persist::read_bounded_jsonl_line_with_limit(&mut reader, &mut buf, MAX_ENV_LINE_BYTES)
+        {
+            Ok(persist::BoundedLineRead::Line(line)) => {
+                let Ok(text) = std::str::from_utf8(line.content) else {
+                    continue;
+                };
+                let Ok(item) = serde_json::from_str::<ConversationItem>(text.trim()) else {
+                    continue;
+                };
+                if item.is_environment_context() {
+                    let ConversationItem::User(user) = item else {
+                        continue;
+                    };
+                    return Some(user.content);
+                }
+            }
+            Ok(persist::BoundedLineRead::Oversized { has_newline, .. }) => {
+                if !has_newline {
+                    persist::skip_rest_of_line(&mut reader).ok()?;
+                }
+            }
+            Ok(persist::BoundedLineRead::Eof) | Err(_) => break,
         }
     }
     None
 }
 
 fn open_catalog_file(path: &Path) -> std::io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path)
+    persist::open_regular_nofollow(path)
 }
 
 fn read_catalog_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    open_catalog_file(path)?.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    persist::read_regular_bounded(path, MAX_MANIFEST_FILE_BYTES)
 }
 
 fn cwd_from_environment(content: &str) -> Option<PathBuf> {

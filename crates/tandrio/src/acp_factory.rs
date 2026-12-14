@@ -2,6 +2,7 @@
 //! slot, and permission owner. Sampling uses the connection credential source.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,12 +31,14 @@ use tools::{
     ShellStateSnapshot,
 };
 use tracing::field::{Field, Visit};
+use tracing::metadata::LevelFilter;
 use tracing::span::{Attributes, Record};
 use tracing::{Id, Metadata, Subscriber};
 
 use crate::acp_auth::AppCredentialSource;
 use crate::cli::{
-    acp_conflict, config_flag_conflict, permission_conflict, permission_mode_from_cli, Cli,
+    acp_conflict, config_flag_conflict, permission_conflict, permission_mode_from_cli,
+    provider_flag_conflict, Cli,
 };
 use crate::config::{
     emit_startup_config_diagnostic, load_startup_config_with_acp, session_policy_for_workspace,
@@ -831,6 +834,10 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         eprintln!("{message}");
         return 2;
     }
+    if let Some(message) = provider_flag_conflict(&cli) {
+        eprintln!("{message}");
+        return 2;
+    }
     if let Some(message) = acp_conflict(&cli) {
         eprintln!("{message}");
         return 2;
@@ -873,13 +880,23 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         );
     }
     let secrets = secret_values(&cfg);
-    let _tracing = install_stderr_tracing(secrets.clone(), true, cache_trace_enabled());
+    let log_sink = if let Some(path) = cli.log_file.as_deref() {
+        match open_log_file(path) {
+            Ok(file) => LogSink::File(Mutex::new(file)),
+            Err(err) => {
+                eprintln!("invalid --log-file: {err}");
+                return 2;
+            }
+        }
+    } else {
+        LogSink::Stderr
+    };
+    let rust_log = std::env::var("RUST_LOG").unwrap_or_default();
+    let filter = LogFilter::parse(&rust_log, LevelFilter::INFO, LevelFilter::OFF);
+    let _tracing = install_tracing_subscriber(secrets.clone(), true, filter, log_sink);
     let permission_mode = permission_mode_from_cli(&cli);
     let skill_home = Some(state_dir.clone());
-    let skill_user_dir = match std::env::var_os("TANDRIO_HOME") {
-        Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
-        _ => Some(state_dir.join(".tandrio")),
-    };
+    let skill_user_dir = Some(state_dir.join(".tandrio"));
     let factory = Arc::new(TandrioSessionFactory::new(
         cfg.clone(),
         SessionStorageLayout {
@@ -972,7 +989,67 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         None
     };
     let registry = gateway.lifecycle().registry();
+    let sig = shutdown.clone();
+    let sig_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sighup = signal(SignalKind::hangup()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            async fn next_term_signal(
+                sigterm: &mut Option<tokio::signal::unix::Signal>,
+                sighup: &mut Option<tokio::signal::unix::Signal>,
+                sigint: &mut Option<tokio::signal::unix::Signal>,
+            ) -> i32 {
+                let term = async {
+                    match sigterm.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let hup = async {
+                    match sighup.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let int = async {
+                    match sigint.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    Some(()) = term => libc::SIGTERM,
+                    Some(()) = hup => libc::SIGHUP,
+                    Some(()) = int => libc::SIGINT,
+                    else => std::future::pending().await,
+                }
+            }
+            let _first = next_term_signal(&mut sigterm, &mut sighup, &mut sigint).await;
+            sig.cancel();
+            let second = next_term_signal(&mut sigterm, &mut sighup, &mut sigint).await;
+            unsafe {
+                libc::signal(second, libc::SIG_DFL);
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&mut set) == 0 && libc::sigaddset(&mut set, second) == 0 {
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                }
+                libc::raise(second);
+            }
+            std::process::exit(128 + second);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            sig.cancel();
+            let _ = tokio::signal::ctrl_c().await;
+            std::process::exit(130);
+        }
+    });
     let served = gateway.serve_stdio().await;
+    sig_task.abort();
     shutdown.cancel();
     let deadline = gateway
         .stdio_cleanup_deadline()
@@ -1149,29 +1226,195 @@ fn redact_secrets(text: &str, secrets: &[String]) -> String {
 
 const CACHE_TRACE_TARGET: &str = "tandrio::prompt_cache";
 
-fn cache_trace_enabled() -> bool {
-    std::env::var("RUST_LOG")
-        .unwrap_or_default()
-        .split(',')
-        .rev()
-        .find_map(|directive| {
-            let (target, level) = directive.trim().split_once('=')?;
-            (target.trim() == CACHE_TRACE_TARGET)
-                .then(|| matches!(level.trim(), "info" | "debug" | "trace"))
-        })
-        .unwrap_or(false)
-}
-
-pub(crate) fn install_cache_tracing(cfg: &AppConfig) {
-    if cache_trace_enabled() {
-        install_stderr_tracing(secret_values(cfg), false, true);
+fn parse_level_filter(raw: &str) -> Option<LevelFilter> {
+    if raw.eq_ignore_ascii_case("off") {
+        Some(LevelFilter::OFF)
+    } else if raw.eq_ignore_ascii_case("error") {
+        Some(LevelFilter::ERROR)
+    } else if raw.eq_ignore_ascii_case("warn") {
+        Some(LevelFilter::WARN)
+    } else if raw.eq_ignore_ascii_case("info") {
+        Some(LevelFilter::INFO)
+    } else if raw.eq_ignore_ascii_case("debug") {
+        Some(LevelFilter::DEBUG)
+    } else if raw.eq_ignore_ascii_case("trace") {
+        Some(LevelFilter::TRACE)
+    } else {
+        None
     }
 }
 
-fn install_stderr_tracing(secrets: Vec<String>, acp: bool, prompt_cache: bool) -> bool {
+struct LogFilter {
+    default_level: LevelFilter,
+    cache_default_level: LevelFilter,
+    directives: Vec<(String, LevelFilter)>,
+    has_directives: bool,
+}
+
+impl LogFilter {
+    fn parse(
+        rust_log: &str,
+        mut default_level: LevelFilter,
+        mut cache_default_level: LevelFilter,
+    ) -> Self {
+        let mut directives = Vec::new();
+        let mut has_directives = false;
+        for part in rust_log.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((target, level_raw)) = part.split_once('=') {
+                let target = target.trim();
+                let level_raw = level_raw.trim();
+                if !target.is_empty() {
+                    if let Some(level) = parse_level_filter(level_raw) {
+                        directives.push((target.to_string(), level));
+                        has_directives = true;
+                    }
+                }
+            } else if let Some(level) = parse_level_filter(part) {
+                default_level = level;
+                cache_default_level = level;
+                has_directives = true;
+            } else if is_valid_trace_target(part) {
+                directives.push((part.to_string(), LevelFilter::TRACE));
+                has_directives = true;
+            }
+        }
+        Self {
+            default_level,
+            cache_default_level,
+            directives,
+            has_directives,
+        }
+    }
+
+    fn limit_for_target(&self, target: &str) -> LevelFilter {
+        self.directives
+            .iter()
+            .filter(|(prefix, _)| {
+                target == prefix
+                    || target
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with("::"))
+            })
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, level)| *level)
+            .unwrap_or_else(|| {
+                if target == CACHE_TRACE_TARGET {
+                    self.cache_default_level
+                } else {
+                    self.default_level
+                }
+            })
+    }
+
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        let limit = self.limit_for_target(metadata.target());
+        LevelFilter::from_level(*metadata.level()) <= limit
+    }
+
+    fn max_level(&self) -> LevelFilter {
+        self.directives.iter().map(|(_, level)| *level).fold(
+            self.default_level.max(self.cache_default_level),
+            LevelFilter::max,
+        )
+    }
+}
+
+enum LogSink {
+    Stderr,
+    File(Mutex<std::fs::File>),
+}
+
+fn is_valid_trace_target(part: &str) -> bool {
+    !part.is_empty()
+        && part.split("::").all(|seg| {
+            let mut chars = seg.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+fn open_log_file(path: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|err| format!("failed to open log file '{}': {err}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("failed to inspect log file '{}': {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "log file '{}' must be a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(format!(
+                "failed to inspect flags for log file '{}': {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) } != 0 {
+            return Err(format!(
+                "failed to configure log file '{}': {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("failed to secure log file '{}': {err}", path.display()))?;
+    }
+    Ok(file)
+}
+
+pub(crate) fn install_standalone_tracing(
+    cfg: &AppConfig,
+    log_file: Option<&Path>,
+    print_mode: bool,
+) -> Result<(), String> {
+    let rust_log = std::env::var("RUST_LOG").unwrap_or_default();
+    if let Some(path) = log_file {
+        let file = open_log_file(path)?;
+        let filter = LogFilter::parse(&rust_log, LevelFilter::INFO, LevelFilter::INFO);
+        let _ = install_tracing_subscriber(
+            secret_values(cfg),
+            false,
+            filter,
+            LogSink::File(Mutex::new(file)),
+        );
+    } else if print_mode {
+        let filter = LogFilter::parse(&rust_log, LevelFilter::OFF, LevelFilter::OFF);
+        if filter.has_directives {
+            let _ = install_tracing_subscriber(secret_values(cfg), false, filter, LogSink::Stderr);
+        }
+    }
+    Ok(())
+}
+
+fn install_tracing_subscriber(
+    secrets: Vec<String>,
+    acp: bool,
+    filter: LogFilter,
+    sink: LogSink,
+) -> bool {
     tracing::subscriber::set_global_default(StderrTracing {
         acp,
-        prompt_cache,
+        filter,
+        sink,
         next: AtomicU64::new(1),
         secrets: Arc::new(secrets),
     })
@@ -1180,19 +1423,19 @@ fn install_stderr_tracing(secrets: Vec<String>, acp: bool, prompt_cache: bool) -
 
 struct StderrTracing {
     acp: bool,
-    prompt_cache: bool,
+    filter: LogFilter,
+    sink: LogSink,
     next: AtomicU64,
     secrets: Arc<Vec<String>>,
 }
 
 impl Subscriber for StderrTracing {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        *metadata.level() <= tracing::Level::INFO
-            && if metadata.target() == CACHE_TRACE_TARGET {
-                self.prompt_cache
-            } else {
-                self.acp
-            }
+        self.filter.enabled(metadata)
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(self.filter.max_level())
     }
 
     fn new_span(&self, _span: &Attributes<'_>) -> Id {
@@ -1204,23 +1447,41 @@ impl Subscriber for StderrTracing {
     fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
+        if !self.enabled(event.metadata()) {
+            return;
+        }
         let mut visitor = RedactingVisit {
             secrets: &self.secrets,
             cache_target: event.metadata().target() == CACHE_TRACE_TARGET,
             fields: String::new(),
         };
         event.record(&mut visitor);
-        eprintln!(
-            "{} {} {}{}",
-            if self.acp {
-                "acp_trace"
-            } else {
-                "tandrio_trace"
-            },
-            event.metadata().level(),
-            event.metadata().target(),
-            visitor.fields
-        );
+        let prefix = if self.acp {
+            "acp_trace"
+        } else {
+            "tandrio_trace"
+        };
+        match &self.sink {
+            LogSink::Stderr => {
+                eprintln!(
+                    "{prefix} {} {}{}",
+                    event.metadata().level(),
+                    event.metadata().target(),
+                    visitor.fields
+                );
+            }
+            LogSink::File(file) => {
+                let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let mut guard = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = writeln!(
+                    *guard,
+                    "{ts} {prefix} {} {}{}",
+                    event.metadata().level(),
+                    event.metadata().target(),
+                    visitor.fields
+                );
+            }
+        }
     }
 
     fn enter(&self, _span: &Id) {}
@@ -2952,5 +3213,75 @@ async fn run_acp_rejects_config_flag_before_creating_state_dir() {
     assert!(
         !uncreated.exists(),
         "run_acp must reject --config before creating state_dir"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn log_filter_honors_debug_trace_and_target_precedence() {
+    let cache_only = LogFilter::parse(
+        "tandrio::prompt_cache=debug",
+        LevelFilter::OFF,
+        LevelFilter::OFF,
+    );
+    assert_eq!(
+        cache_only.limit_for_target(CACHE_TRACE_TARGET),
+        LevelFilter::DEBUG
+    );
+    assert_eq!(
+        cache_only.limit_for_target("sampler::actor"),
+        LevelFilter::OFF
+    );
+    assert!(LevelFilter::from_level(tracing::Level::DEBUG) <= LevelFilter::DEBUG);
+    assert!(!(LevelFilter::from_level(tracing::Level::TRACE) <= LevelFilter::DEBUG));
+
+    let mixed = LogFilter::parse("info,sampler=debug", LevelFilter::OFF, LevelFilter::OFF);
+    assert_eq!(mixed.limit_for_target("sampler::actor"), LevelFilter::DEBUG);
+    assert_eq!(mixed.limit_for_target("acp::server"), LevelFilter::INFO);
+    assert_eq!(mixed.max_level(), LevelFilter::DEBUG);
+
+    let acp_default = LogFilter::parse("", LevelFilter::INFO, LevelFilter::OFF);
+    assert_eq!(
+        acp_default.limit_for_target("acp::server"),
+        LevelFilter::INFO
+    );
+    assert_eq!(
+        acp_default.limit_for_target(CACHE_TRACE_TARGET),
+        LevelFilter::OFF
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn open_log_file_creates_0600_and_rejects_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("tandrio.log");
+    let file = open_log_file(&log_path).unwrap();
+    let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(file);
+
+    // Pre-existing permissive files must be tightened to 0o600.
+    std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let tightened = open_log_file(&log_path).unwrap();
+    assert_eq!(
+        tightened.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let symlink_path = dir.path().join("link.log");
+    std::os::unix::fs::symlink(&log_path, &symlink_path).unwrap();
+    let err = open_log_file(&symlink_path).unwrap_err();
+    assert!(err.contains("failed to open log file"), "{err}");
+
+    let fifo_path = dir.path().join("pipe.log");
+    let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let fifo_err = open_log_file(&fifo_path).unwrap_err();
+    assert!(
+        fifo_err.contains("failed to open log file") || fifo_err.contains("must be a regular file"),
+        "{fifo_err}"
     );
 }

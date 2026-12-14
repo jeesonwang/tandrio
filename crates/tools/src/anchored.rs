@@ -452,6 +452,42 @@ pub fn read_dir_nofollow_limited(
     read_dir_fd(&dir, Some(max_entries))
 }
 
+pub(crate) fn verify_dir_nofollow(root: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        open_dir_nofollow(root, path).map(|_| ())
+    }
+    #[cfg(not(unix))]
+    {
+        let rel = relative_to_root(root, path)?;
+        let mut cur = root.to_path_buf();
+        let root_meta = std::fs::symlink_metadata(&cur)?;
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected directory",
+            ));
+        }
+        for comp in rel.components() {
+            let std::path::Component::Normal(part) = comp else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid relative component",
+                ));
+            };
+            cur.push(part);
+            let meta = std::fs::symlink_metadata(&cur)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected directory",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn open_dir_nofollow(root: &Path, path: &Path) -> io::Result<File> {
     #[cfg(not(unix))]
     {
@@ -639,8 +675,13 @@ fn regular_open_error(err: io::Error, is_socket: impl FnOnce() -> bool) -> io::E
 }
 
 #[cfg(unix)]
-fn is_nofollow_err(err: &io::Error) -> bool {
+pub(crate) fn is_nofollow_err(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::ELOOP)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_nofollow_err(_err: &io::Error) -> bool {
+    false
 }
 
 /// Opt-in authority pinned to a directory inode at trusted service startup.

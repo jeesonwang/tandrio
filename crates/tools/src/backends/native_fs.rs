@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use protocol::WorkspaceIdentity;
 
 use crate::anchored::{
-    open_nofollow, open_regular_nofollow, read_dir_nofollow, read_dir_nofollow_limited,
-    write_nofollow_anchored, AnchoredDirKind, AnchoredWrite, PinnedRoot,
+    open_regular_nofollow, read_dir_nofollow, read_dir_nofollow_limited, write_nofollow_anchored,
+    AnchoredDirKind, AnchoredWrite, PinnedRoot,
 };
 use crate::file_op_lock::FileOpLock;
 use crate::paths::{canonicalize_nearest_existing, logical_workspace_path};
@@ -22,6 +22,7 @@ use super::{
 };
 
 pub const NATIVE_AUTHORITY: &str = "native";
+pub(crate) const DEFAULT_MAX_FILE_READ_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct NativeFileBackend {
@@ -277,39 +278,45 @@ impl NativeFileBackend {
         Ok(verified.to_string_lossy().into_owned())
     }
 
-    fn read_bytes(&self, logical: &Path, regular_only: bool) -> Result<Vec<u8>, Box<BackendError>> {
+    fn read_bytes(&self, logical: &Path) -> Result<Vec<u8>, Box<BackendError>> {
         let root = self.anchor(logical)?;
-        let regular_only = regular_only || self.read_limits.is_some();
-        let mut file = if let Some(root) = self.pinned_root(logical)? {
-            root.open_read(logical, regular_only)
-        } else if regular_only {
-            open_regular_nofollow(&root, logical)
+        let file = if let Some(root) = self.pinned_root(logical)? {
+            root.open_read(logical, true)
         } else {
-            open_nofollow(&root, logical)
+            open_regular_nofollow(&root, logical)
         }
         .map_err(map_read_error)?;
-        let mut buf = Vec::new();
-        if let Some((max_bytes, _)) = self.read_limits {
-            let probe = max_bytes
-                .checked_add(1)
-                .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| BackendError::unsupported("invalid native read limit"))?;
-            file.take(probe)
-                .read_to_end(&mut buf)
-                .map_err(map_read_error)?;
-            if buf.len() > max_bytes {
-                return Err(Box::new(BackendError::unsupported(
-                    "native read content limit exceeded",
-                )));
+        let max_bytes = self
+            .read_limits
+            .map_or(DEFAULT_MAX_FILE_READ_BYTES, |(max, _)| max);
+        let limit_err = || {
+            if self.read_limits.is_some() {
+                BackendError::unsupported("native read content limit exceeded")
+            } else {
+                BackendError::io(format!(
+                    "file exceeds maximum read size ({max_bytes} bytes)"
+                ))
             }
-        } else {
-            file.read_to_end(&mut buf).map_err(map_read_error)?;
+        };
+        if file.metadata().map_err(map_read_error)?.len() > max_bytes as u64 {
+            return Err(Box::new(limit_err()));
+        }
+        let probe = max_bytes
+            .checked_add(1)
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or_else(|| BackendError::unsupported("invalid native read limit"))?;
+        let mut buf = Vec::new();
+        file.take(probe)
+            .read_to_end(&mut buf)
+            .map_err(map_read_error)?;
+        if buf.len() > max_bytes {
+            return Err(Box::new(limit_err()));
         }
         Ok(buf)
     }
 
     fn read_snapshot(&self, logical: &Path) -> Result<TextSnapshot, Box<BackendError>> {
-        match self.read_bytes(logical, true) {
+        match self.read_bytes(logical) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|err| {
                     BackendError::unsupported(format!("file is not utf-8: {err}"))
@@ -417,8 +424,17 @@ impl FileBackend for NativeFileBackend {
         Self::ensure_active(op)?;
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path, FileIntent::Read, op)?;
-        self.read_snapshot(&path.logical_path)
-            .map_err(BackendError::from)
+        let this = self.clone();
+        let logical = path.logical_path.clone();
+        let cancel = op.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
+            }
+            this.read_snapshot(&logical).map_err(BackendError::from)
+        })
+        .await
+        .map_err(|err| BackendError::io(format!("blocking read task failed: {err}")))?
     }
 
     async fn read_binary(
@@ -429,8 +445,17 @@ impl FileBackend for NativeFileBackend {
         Self::ensure_active(op)?;
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path, FileIntent::Read, op)?;
-        self.read_bytes(&path.logical_path, false)
-            .map_err(BackendError::from)
+        let this = self.clone();
+        let logical = path.logical_path.clone();
+        let cancel = op.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
+            }
+            this.read_bytes(&logical).map_err(BackendError::from)
+        })
+        .await
+        .map_err(|err| BackendError::io(format!("blocking read task failed: {err}")))?
     }
 
     async fn read_image(
@@ -441,43 +466,51 @@ impl FileBackend for NativeFileBackend {
         Self::ensure_active(op)?;
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path, FileIntent::Read, op)?;
-        let root = self.anchor(&path.logical_path)?;
-        let mut file = if let Some(root) = self.pinned_root(&path.logical_path)? {
-            root.open_read(&path.logical_path, self.read_limits.is_some())
-        } else if self.read_limits.is_some() {
-            open_regular_nofollow(&root, &path.logical_path)
-        } else {
-            open_nofollow(&root, &path.logical_path)
-        }
-        .map_err(map_read_error)?;
-        let mut prefix = [0_u8; 12];
-        let mut count = 0;
-        while count < prefix.len() {
-            match file.read(&mut prefix[count..]) {
-                Ok(0) => break,
-                Ok(n) => count += n,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(map_read_error(error)),
+        let this = self.clone();
+        let logical = path.logical_path.clone();
+        let cancel = op.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
             }
-        }
-        if !super::is_image_signature(&prefix[..count]) {
-            return Ok(None);
-        }
-        let cap = self
-            .read_limits
-            .map_or(protocol::MAX_RAW_IMAGE_BYTES + 1, |(max, _)| {
-                max.saturating_add(1).min(protocol::MAX_RAW_IMAGE_BYTES + 1)
-            });
-        let mut bytes = prefix[..count.min(cap)].to_vec();
-        file.take(cap.saturating_sub(bytes.len()) as u64)
-            .read_to_end(&mut bytes)
+            let root = this.anchor(&logical)?;
+            let mut file = if let Some(root) = this.pinned_root(&logical)? {
+                root.open_read(&logical, true)
+            } else {
+                open_regular_nofollow(&root, &logical)
+            }
             .map_err(map_read_error)?;
-        if self.read_limits.is_some_and(|(max, _)| bytes.len() > max) {
-            return Err(BackendError::unsupported(
-                "native read content limit exceeded",
-            ));
-        }
-        Ok(Some(bytes))
+            let mut prefix = [0_u8; 12];
+            let mut count = 0;
+            while count < prefix.len() {
+                match file.read(&mut prefix[count..]) {
+                    Ok(0) => break,
+                    Ok(n) => count += n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(map_read_error(error)),
+                }
+            }
+            if !super::is_image_signature(&prefix[..count]) {
+                return Ok(None);
+            }
+            let cap = this
+                .read_limits
+                .map_or(protocol::MAX_RAW_IMAGE_BYTES + 1, |(max, _)| {
+                    max.saturating_add(1).min(protocol::MAX_RAW_IMAGE_BYTES + 1)
+                });
+            let mut bytes = prefix[..count.min(cap)].to_vec();
+            file.take(cap.saturating_sub(bytes.len()) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(map_read_error)?;
+            if this.read_limits.is_some_and(|(max, _)| bytes.len() > max) {
+                return Err(BackendError::unsupported(
+                    "native read content limit exceeded",
+                ));
+            }
+            Ok(Some(bytes))
+        })
+        .await
+        .map_err(|err| BackendError::io(format!("blocking image read task failed: {err}")))?
     }
 
     async fn list_dir(
@@ -488,36 +521,44 @@ impl FileBackend for NativeFileBackend {
         Self::ensure_active(op)?;
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path, FileIntent::Read, op)?;
-        let root = self.anchor(&path.logical_path)?;
-        let entries = if let Some(root) = self.pinned_root(&path.logical_path)? {
-            root.list(
-                &path.logical_path,
-                self.read_limits.map(|(_, entries)| entries),
-            )
-        } else {
-            match self.read_limits {
-                Some((_, max_entries)) => {
-                    read_dir_nofollow_limited(&root, &path.logical_path, max_entries)
+        let this = self.clone();
+        let logical = path.logical_path.clone();
+        let phase = op.phase.clone();
+        let cancel = op.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
+            }
+            let root = this.anchor(&logical)?;
+            let entries = if let Some(root) = this.pinned_root(&logical)? {
+                root.list(&logical, this.read_limits.map(|(_, entries)| entries))
+            } else {
+                match this.read_limits {
+                    Some((_, max_entries)) => {
+                        read_dir_nofollow_limited(&root, &logical, max_entries)
+                    }
+                    None => read_dir_nofollow(&root, &logical),
                 }
-                None => read_dir_nofollow(&root, &path.logical_path),
             }
-        }
-        .map_err(map_read_error)?;
-        let mut listed = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let kind = match entry.kind {
-                AnchoredDirKind::File => DirectoryEntryKind::File,
-                AnchoredDirKind::Directory => DirectoryEntryKind::Directory,
-                AnchoredDirKind::Symlink => DirectoryEntryKind::Symlink,
-                AnchoredDirKind::Other => continue,
-            };
-            let child = path.logical_path.join(entry.name);
-            if self.read_guard.blocks_read(&child, &op.phase) {
-                continue;
+            .map_err(map_read_error)?;
+            let mut listed = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let kind = match entry.kind {
+                    AnchoredDirKind::File => DirectoryEntryKind::File,
+                    AnchoredDirKind::Directory => DirectoryEntryKind::Directory,
+                    AnchoredDirKind::Symlink => DirectoryEntryKind::Symlink,
+                    AnchoredDirKind::Other => continue,
+                };
+                let child = logical.join(entry.name);
+                if this.read_guard.blocks_read(&child, &phase) {
+                    continue;
+                }
+                listed.push(DirectoryEntry { path: child, kind });
             }
-            listed.push(DirectoryEntry { path: child, kind });
-        }
-        Ok(listed)
+            Ok(listed)
+        })
+        .await
+        .map_err(|err| BackendError::io(format!("blocking list_dir task failed: {err}")))?
     }
 
     async fn write_text(
@@ -1533,5 +1574,28 @@ mod tests {
             Some("session-1")
         );
         assert_eq!(fs::read_to_string(&file).unwrap(), "changed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_binary_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let backend = backend(dir.path());
+        let op = operation();
+        let identity = backend.resolve(&fifo, FileIntent::Read, &op).await.unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            backend.read_binary(&identity, &op),
+        )
+        .await
+        .expect("read_binary must not block on FIFO")
+        .unwrap_err();
+        assert_eq!(err.kind(), BackendErrorKind::Unsupported);
     }
 }

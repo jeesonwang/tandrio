@@ -192,10 +192,22 @@ fn map_open_err(model_path: &str, err: io::Error) -> SkillError {
     io_error(model_path, err)
 }
 
+pub(crate) fn open_under_root_nofollow(root: &Path, path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        open_under_root_nofollow_unix(root, path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        File::open(path)
+    }
+}
+
 fn open_path_nofollow(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
-        open_path_nofollow_unix(path)
+        open_under_root_nofollow_unix(Path::new("/"), path)
     }
     #[cfg(not(unix))]
     {
@@ -204,7 +216,7 @@ fn open_path_nofollow(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn open_path_nofollow_unix(path: &Path) -> io::Result<File> {
+fn open_under_root_nofollow_unix(root: &Path, path: &Path) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -217,8 +229,14 @@ fn open_path_nofollow_unix(path: &Path) -> io::Result<File> {
             "skill path must be absolute",
         ));
     }
+    let rel = path.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "skill path is outside trust root",
+        )
+    })?;
 
-    let mut components: Vec<_> = path.components().collect();
+    let mut components: Vec<_> = rel.components().collect();
     let leaf = match components.pop() {
         Some(Component::Normal(name)) => CString::new(name.as_bytes()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL")
@@ -234,7 +252,7 @@ fn open_path_nofollow_unix(path: &Path) -> io::Result<File> {
     let mut current = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open("/")?;
+        .open(root)?;
     for component in components {
         match component {
             Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
@@ -267,7 +285,7 @@ fn open_path_nofollow_unix(path: &Path) -> io::Result<File> {
         libc::openat(
             current.as_raw_fd(),
             leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {

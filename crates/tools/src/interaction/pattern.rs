@@ -135,6 +135,9 @@ fn acquire_worker(connection: &str, bytes: usize) -> Result<WorkerGuard, Pattern
             slots.global = slots.global.saturating_sub(1);
             if let Some(count) = slots.per_connection.get_mut(connection) {
                 *count = count.saturating_sub(1);
+                if *count == 0 {
+                    slots.per_connection.remove(connection);
+                }
             }
             Err(PatternError::Budget)
         }
@@ -178,6 +181,9 @@ pub fn syntax_ok(pattern: &str) -> Result<bool, PatternError> {
         return Err(PatternError::Syntax);
     }
     let out = batch(&[(pattern, &[] as &[&str])])?;
+    if out.len() != 1 {
+        return Err(PatternError::Protocol);
+    }
     Ok(out[0].0)
 }
 
@@ -186,10 +192,16 @@ pub fn is_match(pattern: &str, text: &str) -> Result<bool, PatternError> {
         return Err(PatternError::Syntax);
     }
     let out = batch(&[(pattern, &[text])])?;
-    if !out[0].0 {
+    let Some((valid, matches)) = out.first() else {
+        return Err(PatternError::Protocol);
+    };
+    if !*valid {
         return Err(PatternError::Syntax);
     }
-    Ok(out[0].1[0])
+    let [matched] = matches.as_slice() else {
+        return Err(PatternError::Protocol);
+    };
+    Ok(*matched)
 }
 
 fn batch(checks: &[(&str, &[&str])]) -> Result<Vec<(bool, Vec<bool>)>, PatternError> {
@@ -217,6 +229,26 @@ fn batch(checks: &[(&str, &[&str])]) -> Result<Vec<(bool, Vec<bool>)>, PatternEr
 }
 
 fn run_process(program: &Path, payload: &Value) -> Result<Vec<(bool, Vec<bool>)>, PatternError> {
+    run_possibly_blocking(|| run_process_inner(program, payload))
+}
+
+fn run_possibly_blocking<T>(work: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
+        matches!(
+            h.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        )
+    }) {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
+fn run_process_inner(
+    program: &Path,
+    payload: &Value,
+) -> Result<Vec<(bool, Vec<bool>)>, PatternError> {
     let (connection, _, cancel) = current_scope();
     if cancel.is_cancelled() {
         return Err(PatternError::Cancelled);
@@ -287,8 +319,10 @@ fn parse_output(output: &[u8]) -> Result<Vec<(bool, Vec<bool>)>, PatternError> {
         let matches = result
             .get("matches")
             .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(Value::as_bool).collect::<Vec<_>>())
-            .unwrap_or_default();
+            .ok_or(PatternError::Protocol)?
+            .iter()
+            .map(|item| item.as_bool().ok_or(PatternError::Protocol))
+            .collect::<Result<Vec<_>, _>>()?;
         parsed.push((syntax, matches));
     }
     Ok(parsed)
@@ -349,5 +383,19 @@ mod cap_tests {
             Err(PatternError::Budget)
         ));
         drop((first, second, other, fourth));
+    }
+
+    #[test]
+    fn parse_output_rejects_missing_or_non_bool_matches() {
+        assert!(matches!(
+            super::parse_output(br#"{"results":[{"syntax":true,"matches":["nope"]}]}"#),
+            Err(PatternError::Protocol)
+        ));
+        assert!(matches!(
+            super::parse_output(br#"{"results":[{"syntax":true}]}"#),
+            Err(PatternError::Protocol)
+        ));
+        let parsed = super::parse_output(br#"{"results":[]}"#).unwrap();
+        assert!(parsed.is_empty());
     }
 }

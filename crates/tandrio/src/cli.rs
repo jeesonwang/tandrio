@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "tandrio")]
+#[command(
+    name = "tandrio",
+    version,
+    about = "Interactive and headless AI coding harness"
+)]
 pub struct Cli {
     /// First session prompt, or the prompt used with -p.
     pub prompt: Option<String>,
@@ -55,12 +59,24 @@ pub struct Cli {
     /// Home used for ACP config and session storage. Does not change process `HOME`.
     #[arg(long = "acp-state-dir", value_name = "PATH")]
     pub acp_state_dir: Option<PathBuf>,
+    /// Write redacted diagnostic logs to this file instead of stderr.
+    #[arg(long = "log-file", value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
 }
 
 /// Reject `--config` outside `--acp-login`.
 pub fn config_flag_conflict(cli: &Cli) -> Option<&'static str> {
     if cli.config.is_some() && !cli.acp_login {
         Some("`--config` requires --acp-login")
+    } else {
+        None
+    }
+}
+
+/// Reject `--provider` outside `--acp-login`.
+pub fn provider_flag_conflict(cli: &Cli) -> Option<&'static str> {
+    if cli.provider.is_some() && !cli.acp_login {
+        Some("`--provider` requires --acp-login")
     } else {
         None
     }
@@ -87,6 +103,8 @@ pub fn login_conflict(cli: &Cli) -> Option<&'static str> {
     }
     if cli.acp || cli.print || cli.prompt.is_some() || cli.resume.is_some() {
         Some("`--acp-login` cannot be combined with --acp, --print, a prompt, or --resume")
+    } else if cli.acp_state_dir.is_some() {
+        Some("`--acp-state-dir` requires --acp")
     } else {
         None
     }
@@ -169,19 +187,30 @@ pub fn resolve_session_id(dir: &Path, id: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Resolve `--resume` / `--resume <id>` against this cwd's session directory.
+/// Resolve `--resume` / `--resume <id>` against this cwd's session directory under `home/.tandrio`.
 pub fn lookup_resume_path(
     home: Option<&Path>,
+    cwd: &Path,
+    resume: &Option<Option<String>>,
+) -> Result<Option<PathBuf>, ResumeError> {
+    let tandrio_dir = home.map(|dir| dir.join(".tandrio"));
+    lookup_resume_path_in_tandrio_dir(tandrio_dir.as_deref(), cwd, resume)
+}
+
+/// Resolve `--resume` / `--resume <id>` against this cwd's session directory inside `tandrio_dir`.
+pub fn lookup_resume_path_in_tandrio_dir(
+    tandrio_dir: Option<&Path>,
     cwd: &Path,
     resume: &Option<Option<String>>,
 ) -> Result<Option<PathBuf>, ResumeError> {
     match resume {
         None => Ok(None),
         Some(None) => {
-            let latest = match home {
-                Some(home) => {
-                    let dir = chat::sessions_dir(home, cwd)
-                        .map_err(|err| ResumeError::Lookup(err.to_string()))?;
+            let latest = match tandrio_dir {
+                Some(tandrio_dir) => {
+                    let dir = tandrio_dir.join("sessions").join(
+                        chat::cwd_hash(cwd).map_err(|err| ResumeError::Lookup(err.to_string()))?,
+                    );
                     chat::latest_interactive_session_path(&dir)
                         .map_err(|err| ResumeError::Lookup(err.to_string()))?
                 }
@@ -190,11 +219,12 @@ pub fn lookup_resume_path(
             resolve_resume_path(true, latest)
         }
         Some(Some(id)) => {
-            let Some(home) = home else {
+            let Some(tandrio_dir) = tandrio_dir else {
                 return Err(ResumeError::NotFound);
             };
-            let dir = chat::sessions_dir(home, cwd)
-                .map_err(|err| ResumeError::Lookup(err.to_string()))?;
+            let dir = tandrio_dir
+                .join("sessions")
+                .join(chat::cwd_hash(cwd).map_err(|err| ResumeError::Lookup(err.to_string()))?);
             resolve_session_id(&dir, id)
                 .map(Some)
                 .map_err(ResumeError::Lookup)
@@ -263,5 +293,51 @@ mod tests {
 
         let absent = Cli::try_parse_from(["tandrio", "-p", "hi"]).unwrap();
         assert_eq!(config_flag_conflict(&absent), None);
+    }
+
+    #[test]
+    fn provider_flag_conflict_and_login_state_dir_and_version_work() {
+        for argv in [
+            vec!["tandrio", "--provider", "openai"],
+            vec!["tandrio", "-p", "hi", "--provider", "openai"],
+            vec!["tandrio", "--acp", "--provider", "openai"],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert_eq!(
+                provider_flag_conflict(&cli),
+                Some("`--provider` requires --acp-login"),
+                "{argv:?}"
+            );
+        }
+
+        let login_ok = Cli::try_parse_from([
+            "tandrio",
+            "--acp-login",
+            "--provider",
+            "openai",
+            "--config",
+            "c.toml",
+        ])
+        .unwrap();
+        assert_eq!(provider_flag_conflict(&login_ok), None);
+
+        let login_with_state = Cli::try_parse_from([
+            "tandrio",
+            "--acp-login",
+            "--acp-state-dir",
+            "/tmp/state",
+            "--provider",
+            "openai",
+            "--config",
+            "c.toml",
+        ])
+        .unwrap();
+        assert_eq!(
+            login_conflict(&login_with_state),
+            Some("`--acp-state-dir` requires --acp")
+        );
+
+        let version_err = Cli::try_parse_from(["tandrio", "--version"]).unwrap_err();
+        assert_eq!(version_err.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 }

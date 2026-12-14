@@ -469,7 +469,7 @@ impl ToolContext {
         self.read_guard.is_some() || self.write_guard.is_some()
     }
 
-    fn anchored_open_root(&self, path: &Path) -> Option<PathBuf> {
+    pub(crate) fn anchored_open_root(&self, path: &Path) -> Option<PathBuf> {
         if let Some(root) = self
             .write_guard
             .as_ref()
@@ -759,6 +759,7 @@ async fn select_backend<T>(
     }
 }
 
+#[derive(Clone)]
 struct LocalToolFiles {
     cwd: PathBuf,
     read_guard: Option<ReadPathGuard>,
@@ -799,7 +800,7 @@ impl LocalToolFiles {
         Ok((root, target))
     }
 
-    fn open_read(&self, path: &Path, regular_only: bool) -> std::io::Result<File> {
+    fn open_read(&self, path: &Path) -> std::io::Result<File> {
         let anchored = self
             .write_guard
             .as_ref()
@@ -812,29 +813,14 @@ impl LocalToolFiles {
                 }
             });
         let guarded = self.read_guard.is_some() || self.write_guard.is_some();
-        if regular_only {
-            return match anchored {
-                #[cfg(unix)]
-                Some(root) => crate::anchored::open_regular_nofollow(&root, path),
-                _ => crate::anchored::open_regular_path(path, guarded),
-            };
-        }
-        let result = if let Some(root) = anchored {
-            crate::anchored::open_nofollow(&root, path)
-        } else if guarded {
-            crate::anchored::open_leaf_nofollow(path)
-        } else {
-            #[cfg(test)]
-            crate::anchored::fault::take_before_open(path);
-            return File::open(path);
-        };
-        match result {
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => File::open(path),
-            other => other,
+        match anchored {
+            #[cfg(unix)]
+            Some(root) => crate::anchored::open_regular_nofollow(&root, path),
+            _ => crate::anchored::open_regular_path(path, guarded),
         }
     }
 
-    fn read_bytes(&self, path: &Path, regular_only: bool) -> Result<Vec<u8>, Box<BackendError>> {
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, Box<BackendError>> {
         if self
             .read_guard
             .as_ref()
@@ -845,20 +831,35 @@ impl LocalToolFiles {
             )));
         }
         let map_error = |err| {
-            if regular_only && crate::anchored::is_unsupported_file_read(&err) {
+            if crate::anchored::is_unsupported_file_read(&err) {
                 BackendError::unsupported(err.to_string())
             } else {
                 map_local_io(err)
             }
         };
-        let mut file = self.open_read(path, regular_only).map_err(map_error)?;
+        let file = self.open_read(path).map_err(map_error)?;
+        let max_bytes = crate::backends::DEFAULT_MAX_FILE_READ_BYTES;
+        if file.metadata().map_err(map_error)?.len() > max_bytes as u64 {
+            return Err(Box::new(BackendError::io(format!(
+                "file exceeds maximum read size ({max_bytes} bytes)"
+            ))));
+        }
         let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut buf).map_err(map_error)?;
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, (max_bytes.saturating_add(1)) as u64),
+            &mut buf,
+        )
+        .map_err(map_error)?;
+        if buf.len() > max_bytes {
+            return Err(Box::new(BackendError::io(format!(
+                "file exceeds maximum read size ({max_bytes} bytes)"
+            ))));
+        }
         Ok(buf)
     }
 
     fn snapshot(&self, path: &Path) -> Result<TextSnapshot, Box<BackendError>> {
-        match self.read_bytes(path, true) {
+        match self.read_bytes(path) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|err| {
                     BackendError::unsupported(format!("file is not utf-8: {err}"))
@@ -1047,8 +1048,17 @@ impl FileBackend for LocalToolFiles {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled());
         }
-        self.snapshot(&path.logical_path)
-            .map_err(BackendError::from)
+        let this = self.clone();
+        let logical = path.logical_path.clone();
+        let cancel = op.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
+            }
+            this.snapshot(&logical).map_err(BackendError::from)
+        })
+        .await
+        .map_err(|err| BackendError::io(format!("blocking read task failed: {err}")))?
     }
 
     async fn read_binary(
@@ -1059,8 +1069,17 @@ impl FileBackend for LocalToolFiles {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled());
         }
-        self.read_bytes(&path.logical_path, false)
-            .map_err(BackendError::from)
+        let this = self.clone();
+        let logical = path.logical_path.clone();
+        let cancel = op.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
+            }
+            this.read_bytes(&logical).map_err(BackendError::from)
+        })
+        .await
+        .map_err(|err| BackendError::io(format!("blocking read task failed: {err}")))?
     }
 
     async fn list_dir(
@@ -1071,27 +1090,41 @@ impl FileBackend for LocalToolFiles {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled());
         }
-        let entries = std::fs::read_dir(&path.logical_path).map_err(map_local_io)?;
-        let mut listed = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(map_local_io)?;
-            let child = entry.path();
-            if self
-                .read_guard
-                .as_ref()
-                .is_some_and(|guard| guard.blocks_read(&child, &op.phase))
-            {
-                continue;
+        let this = self.clone();
+        let logical = path.logical_path.clone();
+        let phase = op.phase.clone();
+        let cancel = op.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(BackendError::cancelled());
             }
-            let kind = match entry.file_type().map_err(map_local_io)? {
-                meta if meta.is_symlink() => crate::DirectoryEntryKind::Symlink,
-                meta if meta.is_dir() => crate::DirectoryEntryKind::Directory,
-                meta if meta.is_file() => crate::DirectoryEntryKind::File,
-                _ => continue,
-            };
-            listed.push(crate::DirectoryEntry { path: child, kind });
-        }
-        Ok(listed)
+            let entries = std::fs::read_dir(&logical).map_err(map_local_io)?;
+            let mut listed = Vec::new();
+            for entry in entries {
+                if cancel.is_cancelled() {
+                    return Err(BackendError::cancelled());
+                }
+                let entry = entry.map_err(map_local_io)?;
+                let child = entry.path();
+                if this
+                    .read_guard
+                    .as_ref()
+                    .is_some_and(|guard| guard.blocks_read(&child, &phase))
+                {
+                    continue;
+                }
+                let kind = match entry.file_type().map_err(map_local_io)? {
+                    meta if meta.is_symlink() => crate::DirectoryEntryKind::Symlink,
+                    meta if meta.is_dir() => crate::DirectoryEntryKind::Directory,
+                    meta if meta.is_file() => crate::DirectoryEntryKind::File,
+                    _ => continue,
+                };
+                listed.push(crate::DirectoryEntry { path: child, kind });
+            }
+            Ok(listed)
+        })
+        .await
+        .map_err(|err| BackendError::io(format!("blocking list_dir task failed: {err}")))?
     }
 
     async fn write_text(

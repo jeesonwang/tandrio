@@ -218,12 +218,34 @@ fn retry_after_header_ms(value: &str) -> Option<u64> {
 }
 
 pub fn backoff_ms(attempt: u32, retry_after_ms: Option<u64>) -> u64 {
+    backoff_ms_with_jitter(attempt, retry_after_ms, jitter_seed())
+}
+
+pub(crate) fn backoff_ms_with_jitter(
+    attempt: u32,
+    retry_after_ms: Option<u64>,
+    jitter_raw: u64,
+) -> u64 {
     if let Some(ms) = retry_after_ms {
         if ms > 0 {
             return ms;
         }
     }
-    200u64.saturating_mul(1u64 << attempt.min(4))
+    let base = 200u64.saturating_mul(1u64 << attempt.min(4));
+    let half = base / 2;
+    let span = base.saturating_sub(half).saturating_add(1);
+    half.saturating_add(jitter_raw % span)
+}
+
+fn jitter_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let state = std::collections::hash_map::RandomState::new();
+    let mut hasher = state.build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    hasher.finish()
 }
 
 pub const MAX_RETRIES: u32 = 2;
@@ -688,5 +710,23 @@ mod tests {
             ),
             RetryReasonKind::StreamInterrupted
         );
+    }
+
+    #[test]
+    fn backoff_ms_preserves_retry_after_and_jitters_exponential_base() {
+        assert_eq!(backoff_ms_with_jitter(0, Some(4000), 0), 4000);
+        assert_eq!(backoff_ms_with_jitter(3, Some(40), 999), 40);
+
+        for attempt in 0..=4 {
+            let base = 200u64 << attempt;
+            let low = backoff_ms_with_jitter(attempt, None, 0);
+            let high = backoff_ms_with_jitter(attempt, Some(0), base / 2);
+            assert!(
+                (base / 2..=base).contains(&low) && (base / 2..=base).contains(&high),
+                "attempt {attempt}: low={low} high={high} base={base}"
+            );
+            assert_eq!(low, base / 2);
+            assert_eq!(high, base);
+        }
     }
 }

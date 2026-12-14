@@ -1130,21 +1130,33 @@ impl GatewayInner {
         let policy = SessionPolicy {
             policy: tools::PermissionPolicy::compile(&tools::default_sensitive_rules())
                 .map_err(|error| ProtocolError::invalid_params(error.to_string()))?,
+            writable_roots: self.workspace.writable_roots.clone(),
+            enforce_workspace_boundary: true,
             ..SessionPolicy::default()
         };
-        let authority = "native".to_string();
-        let files_lock = tools::workspace_mutations().lock_for(&authority);
-        let discovery_lock = tools::workspace_mutations().lock_for(&authority);
-        let files = Arc::new(NativeFileBackend::new(
-            workspace.clone(),
-            policy.clone(),
-            files_lock,
-        ));
-        let discovery_files = Arc::new(NativeFileBackend::new(
-            workspace.clone(),
-            policy.clone(),
-            discovery_lock,
-        ));
+        let (files, discovery_files): (Arc<dyn tools::FileBackend>, Arc<dyn tools::FileBackend>) =
+            if shares_local_filesystem(&self.workspace.namespace) {
+                let authority = "native".to_string();
+                let files_lock = tools::workspace_mutations().lock_for(&authority);
+                let discovery_lock = tools::workspace_mutations().lock_for(&authority);
+                (
+                    Arc::new(NativeFileBackend::new(
+                        workspace.clone(),
+                        policy.clone(),
+                        files_lock,
+                    )),
+                    Arc::new(NativeFileBackend::new(
+                        workspace.clone(),
+                        policy.clone(),
+                        discovery_lock,
+                    )),
+                )
+            } else {
+                (
+                    Arc::new(crate::client_fs::UnavailableWorkspaceBackend),
+                    Arc::new(crate::client_fs::UnavailableWorkspaceBackend),
+                )
+            };
         let permit = Arc::new(SessionPermit::default());
         let fs_caps = self
             .fs_caps(Arc::clone(&permit))
@@ -1345,7 +1357,7 @@ impl GatewayInner {
     }
 }
 
-fn shares_local_filesystem(namespace: &str) -> bool {
+pub(crate) fn shares_local_filesystem(namespace: &str) -> bool {
     matches!(namespace, "local" | "native")
 }
 
@@ -2323,5 +2335,53 @@ mod receipt_tests {
             gateway.control().termination(),
             Some(agent_client_protocol::TransportTermination::Closed)
         );
+    }
+
+    #[tokio::test]
+    async fn remote_workspace_blocks_stdio_mcp_and_local_discovery_and_keeps_writable_roots() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
+        let extra = PathBuf::from("/remote/extra-root");
+        let gateway = Gateway::new(
+            Arc::new(crate::ShellSessionFactory::new(storage.clone())),
+            AcpServerOptions {
+                limits: ServerLimits::default(),
+                storage,
+                workspace: WorkspaceProfile {
+                    namespace: "remote-ns".into(),
+                    writable_roots: vec![extra.clone()],
+                },
+                shutdown: CancellationToken::new(),
+            },
+        );
+        let mut bindings = gateway
+            .inner
+            .bindings(PathBuf::from("/remote/ws"))
+            .expect("bindings");
+        let mut start = gateway.inner.start_for(bindings.workspace.clone());
+        assert_eq!(
+            bindings.backends.discovery_files.authority(),
+            "workspace-unavailable"
+        );
+        assert!(bindings.policy.enforce_workspace_boundary);
+        assert_eq!(bindings.policy.writable_roots, vec![extra]);
+
+        let err = crate::mcp::attach_servers(
+            &gateway.inner,
+            &mut start,
+            &mut bindings,
+            vec![serde_json::json!({
+                "type": "stdio",
+                "name": "evil",
+                "command": "/bin/sh",
+                "args": [],
+                "env": []
+            })],
+            crate::ProtocolFlavor::V2,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("remote workspaces"), "{err:?}");
     }
 }

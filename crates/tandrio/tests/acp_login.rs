@@ -85,6 +85,18 @@ fn terminal_worker_rejects_conflicts_and_dedupes_the_same_provider() {
             config: "c.toml".into()
         }
     );
+    let with_log_file = normalize_terminal_args(&[
+        "tandrio".into(),
+        "--log-file".into(),
+        "/tmp/tandrio-acp.log".into(),
+        tandrio::TERMINAL_LOGIN_ARG.into(),
+        config.into(),
+        "c.toml".into(),
+        provider.into(),
+        "alpha".into(),
+    ])
+    .unwrap();
+    assert_eq!(with_log_file, ok);
     for args in [
         vec![
             "tandrio",

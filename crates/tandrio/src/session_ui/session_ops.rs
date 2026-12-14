@@ -664,29 +664,21 @@ pub(crate) fn reject_fork_message(
     }
 }
 
-pub(crate) fn storage_layout_for_session_path(
-    path: &Path,
-) -> Result<chat::SessionStorageLayout, String> {
+pub(crate) fn tandrio_dir_for_session_path(path: &Path) -> Result<PathBuf, String> {
     let hash_dir = path
         .parent()
         .ok_or_else(|| "session storage layout unavailable".to_string())?;
     let sessions_dir = hash_dir
         .parent()
         .ok_or_else(|| "session storage layout unavailable".to_string())?;
-    let dot_tandrio = sessions_dir
+    let tandrio_dir = sessions_dir
         .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
         .ok_or_else(|| "session storage layout unavailable".to_string())?;
-    let root = dot_tandrio
-        .parent()
-        .ok_or_else(|| "session storage layout unavailable".to_string())?;
-    if sessions_dir.file_name().and_then(|s| s.to_str()) != Some("sessions")
-        || dot_tandrio.file_name().and_then(|s| s.to_str()) != Some(".tandrio")
-    {
+    if sessions_dir.file_name().and_then(|s| s.to_str()) != Some("sessions") {
         return Err("session storage layout unavailable".to_string());
     }
-    Ok(chat::SessionStorageLayout {
-        root: root.to_path_buf(),
-    })
+    Ok(tandrio_dir.to_path_buf())
 }
 
 pub(crate) fn format_retained_worktree_error(err: &str, path: &Path) -> String {
@@ -726,7 +718,8 @@ pub(crate) fn derive_auto_fork_title(items: &[ConversationItem]) -> Option<(Stri
     if base.ends_with(FORK_SUFFIX) {
         return None;
     }
-    let max_base_chars = chat::SESSION_PREVIEW_TITLE_CHARS.saturating_sub(FORK_SUFFIX.chars().count());
+    let max_base_chars =
+        chat::SESSION_PREVIEW_TITLE_CHARS.saturating_sub(FORK_SUFFIX.chars().count());
     let truncated: String = base.chars().take(max_base_chars).collect();
     let trimmed = truncated.trim_end();
     let title = if trimmed.is_empty() {
@@ -771,10 +764,32 @@ async fn rollback_with_context(guard: &mut WorktreeRollbackGuard, err: String) -
     }
 }
 
+#[cfg(test)]
 async fn finalize_fork_with_worktree<F, Fut>(
-    mut created_guard: WorktreeRollbackGuard,
+    created_guard: WorktreeRollbackGuard,
     src_cwd: PathBuf,
     layout: chat::SessionStorageLayout,
+    worktree_factory: SessionFactory,
+    run_fork: F,
+) -> Result<PreparedSession, String>
+where
+    F: FnOnce(chat::SessionTransactions, chat::SessionDescriptor) -> Fut,
+    Fut: Future<Output = Result<chat::ForkedSession, shell::ForkHistoryError>> + Send + 'static,
+{
+    finalize_fork_with_worktree_transactions(
+        created_guard,
+        src_cwd,
+        chat::SessionTransactions::new(layout),
+        worktree_factory,
+        run_fork,
+    )
+    .await
+}
+
+async fn finalize_fork_with_worktree_transactions<F, Fut>(
+    mut created_guard: WorktreeRollbackGuard,
+    src_cwd: PathBuf,
+    transactions: chat::SessionTransactions,
     worktree_factory: SessionFactory,
     run_fork: F,
 ) -> Result<PreparedSession, String>
@@ -809,7 +824,6 @@ where
     };
 
     let target = chat::SessionTransactions::target(workspace);
-    let transactions = chat::SessionTransactions::new(layout);
     // Transfer rollback ownership to a detached task that can still observe the
     // transaction outcome if the UI exits and drops this future in flight.
     let pending_wt = created_guard.take();
@@ -897,9 +911,9 @@ async fn execute_fork_replace(
     worktree: bool,
     factory: SessionFactory,
 ) -> Result<PreparedSession, String> {
-    let layout = storage_layout_for_session_path(&session_path)?;
+    let tandrio_dir = tandrio_dir_for_session_path(&session_path)?;
     let created_guard = if worktree {
-        let wt_base = layout.root.join(".tandrio").join("worktrees");
+        let wt_base = tandrio_dir.join("worktrees");
         let wt_cwd = src_cwd.clone();
         tokio::task::spawn_blocking(move || {
             crate::worktree::create_detached_worktree(&wt_base, &wt_cwd)
@@ -911,10 +925,10 @@ async fn execute_fork_replace(
         WorktreeRollbackGuard(None)
     };
 
-    finalize_fork_with_worktree(
+    finalize_fork_with_worktree_transactions(
         created_guard,
         src_cwd,
-        layout,
+        chat::SessionTransactions::new_in_tandrio_dir(tandrio_dir),
         factory,
         |transactions, target| {
             fork_handle.fork_history_detailed_with_source(
@@ -1814,7 +1828,23 @@ mod tests {
             memory.live.lock().unwrap().endpoint.command_cwd,
             original_startup_cmd_cwd
         );
-        assert_eq!(memory.startup.endpoint.command_cwd, original_startup_cmd_cwd);
+        assert_eq!(
+            memory.startup.endpoint.command_cwd,
+            original_startup_cmd_cwd
+        );
         prepared.guard.discard().await;
+    }
+
+    #[test]
+    fn tandrio_dir_for_session_path_accepts_custom_tandrio_home() {
+        let custom = std::path::PathBuf::from("/tmp/my-custom-profile");
+        let session = custom
+            .join("sessions")
+            .join("0123456789abcdef")
+            .join("sess.jsonl");
+        assert_eq!(
+            super::tandrio_dir_for_session_path(&session).unwrap(),
+            custom
+        );
     }
 }

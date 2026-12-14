@@ -505,13 +505,15 @@ pub fn meta_path_for(session: &std::path::Path) -> std::path::PathBuf {
     session.with_file_name(name)
 }
 
+const MAX_META_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn read_meta(path: &std::path::Path) -> std::io::Result<Option<SessionMeta>> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let bytes = match persist::read_regular_bounded(path, MAX_META_FILE_BYTES) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let meta = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
+    let meta = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
     Ok(Some(meta))
 }
 
@@ -524,7 +526,7 @@ pub fn write_meta_file(path: &std::path::Path, meta: &SessionMeta) -> std::io::R
 }
 
 pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     // `s.jsonl.meta.json`.with_extension("meta.tmp") 会变成 `s.jsonl.meta.meta.tmp`。
@@ -538,11 +540,15 @@ pub fn write_meta_atomic(path: &std::path::Path, meta: &SessionMeta) -> std::io:
     let staged = {
         use std::io::Write;
         let mut file = persist::open_private_create_sync(&tmp)?;
-        file.write_all(&bytes).and_then(|()| file.flush())
+        file.write_all(&bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
     };
-    // The temporary inode already has the private mode. Once rename
-    // publishes it, report success so callers can commit their in-memory state.
-    let result = staged.and_then(|()| std::fs::rename(&tmp, path));
+    // The temporary inode already has the private mode. Once rename and parent
+    // dir sync publish it, report success so callers can commit their state.
+    let result = staged
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .and_then(|()| persist::sync_parent_dir(path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

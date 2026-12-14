@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::persist;
 
@@ -104,14 +104,20 @@ pub fn with_changes_lock<T>(
 }
 
 fn process_mutex(path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
     let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = locks
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.entry(path.to_path_buf())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    if let Some(existing) = map.get(path).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if map.len() > 256 {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let mutex = Arc::new(Mutex::new(()));
+    map.insert(path.to_path_buf(), Arc::downgrade(&mutex));
+    mutex
 }
 
 fn lock_file(session_path: &Path) -> io::Result<FileLock> {
@@ -121,36 +127,60 @@ fn lock_file(session_path: &Path) -> io::Result<FileLock> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts.open(&path)?;
-    let meta = file.metadata()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "changes lock must be a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+    for _ in 0..16 {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
+        let file = opts.open(&path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "changes lock must be a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            match std::fs::symlink_metadata(&path) {
+                Ok(path_meta)
+                    if !path_meta.file_type().is_symlink()
+                        && path_meta.is_file()
+                        && path_meta.dev() == meta.dev()
+                        && path_meta.ino() == meta.ino() =>
+                {
+                    return Ok(FileLock { file });
+                }
+                Ok(path_meta) if path_meta.file_type().is_symlink() || !path_meta.is_file() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "changes lock must be a regular file",
+                    ));
+                }
+                _ => continue,
+            }
+        }
+        #[cfg(not(unix))]
+        return Ok(FileLock { file });
     }
-    Ok(FileLock { file })
+    Err(io::Error::other(
+        "changes lock file replaced while acquiring lock",
+    ))
 }
 
 struct FileLock {
@@ -272,7 +302,7 @@ mod tests {
         std::fs::write(&temp, b"temp").unwrap();
         remove_session_artifacts(&session).await.unwrap();
         assert!(!changes_path_for(&session).exists());
-        assert!(!lock.exists());
+        assert!(lock.exists(), "live changes lock anchor must be preserved");
         assert!(!temp.exists());
         assert!(!session.exists());
         remove_session_artifacts(&session).await.unwrap();

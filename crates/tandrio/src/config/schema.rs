@@ -577,6 +577,53 @@ pub(super) struct FileConfig {
     pub(super) small_model: Option<toml::Value>,
 }
 
+pub(super) const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "prompt_cache",
+    "supports_prompt_cache_key",
+    "shared_prompt_cache",
+    "supports_prompt_cache_breakpoints",
+    "prompt_cache_key",
+    "prompt_cache_session_header",
+    "prompt_cache_mode",
+    "prompt_cache_ttl",
+    "prompt_cache_breakpoint",
+    "api",
+    "auth_scheme",
+    "base_url",
+    "api_key",
+    "provider",
+    "model",
+    "models",
+    "headers",
+    "query_params",
+    "model_discovery",
+    "models_url",
+    "models_inherit_request_config",
+    "include_stream_options",
+    "context_window",
+    "max_completion_tokens",
+    "auto_compact_threshold_percent",
+    "permission",
+    "workspace",
+    "mcp_servers",
+    "skills",
+    "follow_up_behavior",
+    "theme",
+    "run_edit_cards",
+    "show_timestamps",
+    "background_task_auto_wake",
+    "task_log_limit_mib",
+    "task_log_session_limit_mib",
+    "subagents",
+    "tools",
+    "small_model",
+    "providers",
+    "default_thinking_level",
+    "extra_headers",
+    "env_http_headers",
+    "acp",
+];
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ToolsFileConfig {
@@ -1165,31 +1212,75 @@ pub fn print_config_error(err: &ConfigError) {
     emit_startup_config_diagnostic(err, false, &mut io::stderr().lock());
 }
 
-pub(super) fn parse_follow_up_behavior(value: Option<&toml::Value>) -> FollowUpBehavior {
+pub(super) fn parse_follow_up_behavior(
+    value: Option<&toml::Value>,
+    warnings: &mut Vec<String>,
+) -> FollowUpBehavior {
     match value {
-        Some(toml::Value::String(raw)) => FollowUpBehavior::parse(raw),
-        _ => FollowUpBehavior::Queue,
+        None => FollowUpBehavior::Queue,
+        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("steer") => {
+            FollowUpBehavior::Steer
+        }
+        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("queue") => {
+            FollowUpBehavior::Queue
+        }
+        Some(_) => {
+            warnings.push("config.toml: invalid follow_up_behavior; using default 'queue'".into());
+            FollowUpBehavior::Queue
+        }
     }
 }
 
-pub(super) fn parse_theme(value: Option<&toml::Value>) -> ThemePreference {
-    match value.and_then(|value| value.as_str()) {
-        Some(raw) => ThemePreference::parse(raw),
+pub(super) fn parse_theme(
+    value: Option<&toml::Value>,
+    warnings: &mut Vec<String>,
+) -> ThemePreference {
+    match value {
         None => ThemePreference::Oscura,
+        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("terminal") => {
+            ThemePreference::Terminal
+        }
+        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("oscura") => {
+            ThemePreference::Oscura
+        }
+        Some(_) => {
+            warnings.push("config.toml: invalid theme; using default 'oscura'".into());
+            ThemePreference::Oscura
+        }
     }
 }
 
-pub(super) fn parse_run_edit_cards(value: Option<&toml::Value>) -> RunEditCards {
-    match value.and_then(|value| value.as_str()) {
-        Some(raw) => RunEditCards::parse(raw),
+pub(super) fn parse_run_edit_cards(
+    value: Option<&toml::Value>,
+    warnings: &mut Vec<String>,
+) -> RunEditCards {
+    match value {
         None => RunEditCards::Expanded,
+        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("collapsed") => {
+            RunEditCards::Collapsed
+        }
+        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("expanded") => {
+            RunEditCards::Expanded
+        }
+        Some(_) => {
+            warnings.push("config.toml: invalid run_edit_cards; using default 'expanded'".into());
+            RunEditCards::Expanded
+        }
     }
 }
 
-pub(super) fn parse_show_timestamps(value: Option<&toml::Value>) -> ShowTimestamps {
-    match value.and_then(|value| value.as_str()) {
-        Some(raw) => ShowTimestamps::parse(raw),
+pub(super) fn parse_show_timestamps(
+    value: Option<&toml::Value>,
+    warnings: &mut Vec<String>,
+) -> ShowTimestamps {
+    match value {
         None => ShowTimestamps::On,
+        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("off") => ShowTimestamps::Off,
+        Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("on") => ShowTimestamps::On,
+        Some(_) => {
+            warnings.push("config.toml: invalid show_timestamps; using default 'on'".into());
+            ShowTimestamps::On
+        }
     }
 }
 

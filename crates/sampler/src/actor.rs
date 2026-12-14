@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,8 +8,8 @@ use protocol::conversation::chat_completions::encode_chat_completions_with_optio
 use protocol::conversation::messages::encode_messages_with_cache_control;
 use protocol::conversation::responses::encode_responses_with_options;
 use protocol::{
-    ApiBackend, ConversationRequest, ConversationResponse, ProviderScope, RequestPayload,
-    StopReason,
+    ApiBackend, ContentReservation, ConversationRequest, ConversationResponse, ProviderScope,
+    RequestPayload, StopReason,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -38,6 +38,53 @@ use crate::stream::messages::MessagesAccumulator;
 use crate::stream::responses::ResponsesAccumulator;
 use crate::stream::{Delta, ParsedSseEvent, SseParseError, SseParser, StreamFault, StreamKind};
 
+const MAX_PENDING_CANCELS: usize = 4096;
+const STREAM_ERROR_BODY_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+struct PendingCancels {
+    map: HashMap<String, u64>,
+    order: VecDeque<(String, u64)>,
+    next_seq: u64,
+    max: usize,
+}
+
+impl PendingCancels {
+    fn new(max: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            max,
+        }
+    }
+
+    fn insert(&mut self, id: String) {
+        if self.max == 0 || self.map.contains_key(&id) {
+            return;
+        }
+        while self.map.len() >= self.max {
+            let Some((oldest, seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&oldest) == Some(&seq) {
+                self.map.remove(&oldest);
+                break;
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.order.push_back((id.clone(), seq));
+        self.map.insert(id, seq);
+        if self.order.len() > self.max.saturating_mul(2) {
+            self.order.retain(|(item, s)| self.map.get(item) == Some(s));
+        }
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        self.map.remove(id).is_some()
+    }
+}
+
 pub async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
@@ -56,7 +103,7 @@ pub async fn run(
     let mut pending_requests = VecDeque::new();
     let mut pending_bindings = Vec::new();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
-    let mut pending_cancels: HashSet<String> = HashSet::new();
+    let mut pending_cancels = PendingCancels::new(MAX_PENDING_CANCELS);
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd.resolve_model_update() {
@@ -402,7 +449,7 @@ fn spawn_guarded_resolution(
     request: RequestPayload,
     token_estimate: RequestTokenEstimate,
     tokens: &mut HashMap<String, CancellationToken>,
-    pending_cancels: &mut HashSet<String>,
+    pending_cancels: &mut PendingCancels,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
     event_tx: &crate::delivery::SamplingSink,
 ) {
@@ -585,7 +632,7 @@ fn flush_pending(
     client: &SamplingHttpClient,
     pending_requests: &mut VecDeque<(String, RequestPayload, RequestTokenEstimate)>,
     tokens: &mut HashMap<String, CancellationToken>,
-    pending_cancels: &mut HashSet<String>,
+    pending_cancels: &mut PendingCancels,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
     event_tx: &crate::delivery::SamplingSink,
 ) {
@@ -621,7 +668,7 @@ fn spawn_request(
     request: RequestPayload,
     token_estimate: RequestTokenEstimate,
     tokens: &mut HashMap<String, CancellationToken>,
-    pending_cancels: &mut HashSet<String>,
+    pending_cancels: &mut PendingCancels,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
     event_tx: &crate::delivery::SamplingSink,
 ) {
@@ -1100,7 +1147,8 @@ async fn run_request(
                 return;
             }
             AttemptOutcome::Fatal(
-                SamplingError::Auth { status: 401, .. } | SamplingError::Api { status: 401, .. },
+                SamplingError::Auth { status: 401 | 403, .. }
+                | SamplingError::Api { status: 401 | 403, .. },
             ) if !refreshed_commands_on_401 && !headers.command_keys.is_empty() =>
             {
                 refreshed_commands_on_401 = true;
@@ -1203,7 +1251,7 @@ async fn do_attempt(
     let budget = event_tx.budget();
     let allow_messages_cache =
         config.prompt_cache.enabled && format.initial != MessagesCacheFormat::Disabled;
-    let (body, _encode_charges) = if crate::image_prepare::request_has_images(request) {
+    let (body, encode_charges) = if crate::image_prepare::request_has_images(request) {
         match encode_body_off_runtime(
             cancel,
             config.api_backend,
@@ -1211,7 +1259,7 @@ async fn do_attempt(
             config.max_completion_tokens,
             config.include_stream_options,
             allow_messages_cache,
-            budget,
+            budget.clone(),
         )
         .await
         {
@@ -1225,7 +1273,7 @@ async fn do_attempt(
             config.max_completion_tokens,
             config.include_stream_options,
             allow_messages_cache,
-            budget,
+            budget.clone(),
         ) {
             Ok(body) => body,
             Err(error) => return AttemptOutcome::Fatal(error),
@@ -1246,6 +1294,7 @@ async fn do_attempt(
         Ok(response) => response,
         Err(outcome) => return outcome,
     };
+    drop(encode_charges);
 
     format.accepted_directly = !redirected;
     format.sent = sent;
@@ -1258,6 +1307,9 @@ async fn do_attempt(
     );
     let mut parser = SseParser::default();
     let mut stream = response.bytes_stream();
+    let mut parser_budget: Option<ContentReservation> = None;
+    let mut retained_budget: Option<ContentReservation> = None;
+    let mut charged_retained_bytes: usize = 0;
 
     loop {
         let chunk = tokio::select! {
@@ -1278,13 +1330,53 @@ async fn do_attempt(
                 };
             }
             Some(Ok(bytes)) => {
-                if let Err(error) =
-                    drain_sse(&mut parser, &mut session, &bytes, request_id, event_tx)
-                {
-                    return AttemptOutcome::Fatal(error);
+                let pending_parser_bytes = parser.buffered_bytes().saturating_add(bytes.len());
+                if let Err(bytes) = crate::one_shot::sync_parser_budget_raw(
+                    budget.as_ref(),
+                    &mut parser_budget,
+                    pending_parser_bytes,
+                ) {
+                    return AttemptOutcome::Fatal(SamplingError::BudgetExceeded { bytes });
                 }
-                if session.is_finished() {
-                    return finish_session(session);
+                let events = match parser.push(&bytes) {
+                    Ok(events) => events,
+                    Err(error) => return AttemptOutcome::Fatal(map_sse_error(error)),
+                };
+                let batch_bytes: usize = events
+                    .iter()
+                    .map(|ev| ev.event.len().saturating_add(ev.raw_data.len()))
+                    .sum();
+                let _batch_held = match crate::one_shot::reserve_sse_copy_raw(
+                    budget.as_ref(),
+                    batch_bytes,
+                ) {
+                    Ok(held) => held,
+                    Err(bytes) => {
+                        return AttemptOutcome::Fatal(SamplingError::BudgetExceeded { bytes })
+                    }
+                };
+                if let Err(bytes) = crate::one_shot::sync_parser_budget_raw(
+                    budget.as_ref(),
+                    &mut parser_budget,
+                    parser.buffered_bytes(),
+                ) {
+                    return AttemptOutcome::Fatal(SamplingError::BudgetExceeded { bytes });
+                }
+                for ev in events {
+                    if let Err(error) = apply_sse(&mut session, &ev, request_id, event_tx) {
+                        return AttemptOutcome::Fatal(error);
+                    }
+                    if let Err(bytes) = crate::one_shot::charge_retained_session_raw(
+                        budget.as_ref(),
+                        &mut retained_budget,
+                        &mut charged_retained_bytes,
+                        session.retained_bytes(),
+                    ) {
+                        return AttemptOutcome::Fatal(SamplingError::BudgetExceeded { bytes });
+                    }
+                    if session.is_finished() {
+                        return finish_session(session);
+                    }
                 }
             }
         }
@@ -1292,11 +1384,29 @@ async fn do_attempt(
 
     match parser.finish() {
         Ok(Some(ev)) => {
+            let _held = match crate::one_shot::reserve_sse_copy_raw(
+                budget.as_ref(),
+                ev.event.len().saturating_add(ev.raw_data.len()),
+            ) {
+                Ok(held) => held,
+                Err(bytes) => {
+                    return AttemptOutcome::Fatal(SamplingError::BudgetExceeded { bytes })
+                }
+            };
+            drop(parser_budget.take());
             if let Err(error) = apply_sse(&mut session, &ev, request_id, event_tx) {
                 return AttemptOutcome::Fatal(error);
             }
+            if let Err(bytes) = crate::one_shot::charge_retained_session_raw(
+                budget.as_ref(),
+                &mut retained_budget,
+                &mut charged_retained_bytes,
+                session.retained_bytes(),
+            ) {
+                return AttemptOutcome::Fatal(SamplingError::BudgetExceeded { bytes });
+            }
         }
-        Ok(None) => {}
+        Ok(None) => drop(parser_budget.take()),
         Err(error) => return AttemptOutcome::Fatal(map_sse_error(error)),
     }
 
@@ -1387,13 +1497,20 @@ async fn send_encoded(
                 }
             }
         }
-        let same_origin_only = cache_identified || headers.requires_same_origin_redirect();
+        let auth_same_origin = crate::client::auth_requires_same_origin_redirect(
+            config.auth_scheme,
+            config.api_key.as_deref(),
+        );
+        let has_sensitive_headers =
+            (headers.requires_same_origin_redirect() || auth_same_origin) && !headers.has_dynamic_values;
+        let same_origin_only =
+            cache_identified || headers.requires_same_origin_redirect() || auth_same_origin;
         if same_origin_only && !client.tracks_redirects() {
             return Err(AttemptOutcome::Fatal(SamplingError::Config {
                 message: untracked_redirect_client_message(
                     cache_identified,
                     headers.has_dynamic_values,
-                    headers.requires_same_origin_redirect() && !headers.has_dynamic_values,
+                    has_sensitive_headers,
                 )
                 .into(),
             }));
@@ -1419,7 +1536,7 @@ async fn send_encoded(
                 status,
                 cache_identified,
                 headers.has_dynamic_values,
-                headers.requires_same_origin_redirect() && !headers.has_dynamic_values,
+                has_sensitive_headers,
             )));
         }
         let redirected = redirect == RedirectOutcome::Followed;
@@ -1429,9 +1546,21 @@ async fn send_encoded(
         let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
         let retry_after = header_text(response.headers(), reqwest::header::RETRY_AFTER.as_str());
         let should_retry = header_bool(response.headers(), "x-should-retry");
-        let body = tokio::select! {
-            _ = cancel.cancelled() => return Err(AttemptOutcome::Cancelled),
-            text = response.text() => text.unwrap_or_default(),
+        let body_deadline = tokio::time::Instant::now() + STREAM_ERROR_BODY_GRACE;
+        let body = match crate::one_shot::read_error_body_bounded_raw(
+            response,
+            crate::one_shot::MAX_DIAGNOSTIC_ERROR_BODY_BYTES,
+            body_deadline,
+            cancel,
+            false,
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(crate::one_shot::ErrorBodyAbort::Cancelled) => {
+                return Err(AttemptOutcome::Cancelled);
+            }
+            Err(crate::one_shot::ErrorBodyAbort::Timeout) => String::new(),
         };
         if !redirected {
             if let Some(next) = next_cache_format(sent, status, &body) {
@@ -1588,22 +1717,6 @@ pub(crate) fn map_sse_error(error: SseParseError) -> SamplingError {
             }
         }
     }
-}
-
-fn drain_sse(
-    parser: &mut SseParser,
-    session: &mut StreamSession,
-    bytes: &[u8],
-    request_id: &str,
-    event_tx: &crate::delivery::SamplingSink,
-) -> Result<(), SamplingError> {
-    for ev in parser.push(bytes).map_err(map_sse_error)? {
-        apply_sse(session, &ev, request_id, event_tx)?;
-        if session.is_finished() {
-            break;
-        }
-    }
-    Ok(())
 }
 
 fn apply_sse(
@@ -2947,6 +3060,37 @@ mod tests {
             assert!(saw_transient);
             server_task.await.unwrap();
         }
+    }
+
+    #[test]
+    fn pending_cancels_evicts_oldest_when_bounded() {
+        let mut cancels = super::PendingCancels::new(2);
+        cancels.insert("r1".into());
+        cancels.insert("r2".into());
+        cancels.insert("r2".into());
+        cancels.insert("r3".into());
+        assert!(!cancels.remove("r1"));
+        assert!(cancels.remove("r2"));
+        assert!(cancels.remove("r3"));
+
+        // Re-inserting a removed id must preserve true FIFO order and bound queue length.
+        let mut fifo = super::PendingCancels::new(2);
+        fifo.insert("a".into());
+        assert!(fifo.remove("a"));
+        fifo.insert("b".into());
+        fifo.insert("a".into());
+        fifo.insert("c".into());
+        assert!(!fifo.remove("b"), "oldest 'b' must be evicted, not newer 'a'");
+        assert!(fifo.remove("a"));
+        assert!(fifo.remove("c"));
+
+        for i in 0..20 {
+            let key = "reused".to_string();
+            fifo.insert(key.clone());
+            assert!(fifo.remove(&key));
+            fifo.insert(format!("other-{i}"));
+        }
+        assert!(fifo.order.len() <= 4);
     }
 }
 

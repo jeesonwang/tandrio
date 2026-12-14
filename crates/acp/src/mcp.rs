@@ -120,6 +120,11 @@ pub(crate) fn attach_servers(
                 config
             }
             "stdio" => {
+                if !crate::gateway::shares_local_filesystem(&inner.workspace.namespace) {
+                    return Err(crate::ProtocolError::invalid_params(
+                        "stdio MCP servers are not permitted for remote workspaces",
+                    ));
+                }
                 let command = server
                     .get("command")
                     .and_then(Value::as_str)

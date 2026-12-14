@@ -624,6 +624,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         }
     }
 
+    let mut term_signals = TerminationSignals::new();
+
     loop {
         rt.sync_resume_overlay_open(view);
         settle_idle_permissions(&mut rt, view);
@@ -637,6 +639,22 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         let rail_retry_deadline = rail_tasks.retry_deadline();
         tokio::select! {
             biased;
+            code = term_signals.recv() => {
+                rt.cancel_resume_scan();
+                tokio::select! {
+                    biased;
+                    code2 = term_signals.recv() => {
+                        return finish_session_loop(view, rt.replace_phase, code2);
+                    }
+                    warnings = handle_exit_with_warnings(
+                        &rt.handle,
+                        cancellable_busy(&rt.queue, &rt.compact_rx, &rt.pending_model_switch),
+                    ) => {
+                        view.add_exit_warnings(warnings);
+                        return finish_session_loop(view, rt.replace_phase, code);
+                    }
+                }
+            }
             ask = asks_rx.recv() => if let Some(ask) = ask {
                 if !ask.reply.is_closed() {
                     dismiss_delete_overlay(&mut rt.pending_delete, view);
@@ -1464,6 +1482,67 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             _ = branch_polls.tick(), if view.branch_poll_interval().is_some() => {
                 view.tick(Instant::now())
             },
+        }
+    }
+}
+
+struct TerminationSignals {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sighup: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+}
+
+impl TerminationSignals {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                sigterm: signal(SignalKind::terminate()).ok(),
+                sighup: signal(SignalKind::hangup()).ok(),
+                sigint: signal(SignalKind::interrupt()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv(&mut self) -> i32 {
+        #[cfg(unix)]
+        {
+            let term = async {
+                match self.sigterm.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let hup = async {
+                match self.sighup.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let int = async {
+                match self.sigint.as_mut() {
+                    Some(sig) => sig.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                Some(()) = term => 128 + libc::SIGTERM,
+                Some(()) = hup => 128 + libc::SIGHUP,
+                Some(()) = int => 128 + libc::SIGINT,
+                else => std::future::pending().await,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::future::pending::<i32>().await
         }
     }
 }

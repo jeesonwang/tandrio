@@ -356,7 +356,17 @@ fn shell_command(
     if let Some(inherited) =
         approved_environment.and_then(ShellEnvironmentEvidence::native_inherited)
     {
-        cmd.env_clear().envs(inherited);
+        cmd.env_clear().envs(
+            inherited
+                .iter()
+                .filter(|(k, _)| !crate::shell_state::is_internal_env_key(k)),
+        );
+    } else {
+        for (key, _) in std::env::vars_os() {
+            if crate::shell_state::is_internal_env_key(&key) {
+                cmd.env_remove(key);
+            }
+        }
     }
     cmd.envs(env);
     if clean_readonly_env {

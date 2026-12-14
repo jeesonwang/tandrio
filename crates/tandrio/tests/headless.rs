@@ -1016,3 +1016,108 @@ async fn headless_broken_pipe_terminates_via_sigpipe_after_cleanup() {
         String::from_utf8_lossy(&sh_output.stderr)
     );
 }
+
+#[test]
+fn headless_empty_prompt_exits_2_and_bounded_stdin_rejects_oversized() {
+    use std::process::{Command, Stdio};
+
+    assert!(merge_stdin_prompt(None, true, "").is_err());
+    assert!(merge_stdin_prompt(Some("  ".into()), false, "\n").is_err());
+
+    let huge = vec![b'a'; 129];
+    let err = tandrio::read_bounded_stdin(&huge[..], 128).unwrap_err();
+    assert!(err.contains("exceeds maximum prompt size"), "{err}");
+
+    let home = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join(".tandrio");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "api='chat_completions'\nmodel='m'\nbase_url='http://127.0.0.1:9/v1'\nauth_scheme='none'\nmodel_discovery=false\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tandrio"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("TANDRIO_HOME", &config_dir)
+        .stdin(Stdio::null())
+        .arg("-p")
+        .output()
+        .expect("spawn tandrio -p");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn headless_log_file_writes_redacted_traces_with_debug_level() {
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let chunk = serde_json::json!({
+        "choices": [{
+            "index": 0,
+            "delta": { "content": "logged-ok" },
+            "finish_reason": "stop"
+        }]
+    });
+    Mock::given(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let config_dir = home.path().join(".tandrio");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let secret = "sk-secret-log-sentinel-444";
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "api='chat_completions'\nmodel='m'\nbase_url='{}'\napi_key='{secret}'\nmodel_discovery=false\nsupports_prompt_cache_key=true\nprompt_cache_key='{secret}'\n",
+            server.uri()
+        ),
+    )
+    .unwrap();
+
+    let log_path = workspace.path().join("tandrio.log");
+    let out = timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_tandrio"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home.path())
+            .env("TANDRIO_HOME", &config_dir)
+            .env("RUST_LOG", "tandrio::prompt_cache=debug")
+            .current_dir(workspace.path())
+            .stdin(std::process::Stdio::null())
+            .args(["-p", "hi", "--log-file"])
+            .arg(&log_path)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(out.stdout, b"logged-ok\n");
+    assert!(!stderr.contains("tandrio::prompt_cache"), "{stderr}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let log_text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log_text.contains("tandrio::prompt_cache"), "{log_text}");
+    assert!(!log_text.contains(secret), "{log_text}");
+}

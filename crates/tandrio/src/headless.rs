@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 
 use shell::{
     FollowUpRoute, RestoredQueueItem, SessionCommand, SessionEvent, SessionHandle, TurnOutcome,
@@ -376,25 +376,48 @@ fn write_line(out: &mut impl Write, text: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub const MAX_STDIN_PROMPT_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn read_bounded_stdin(mut reader: impl Read, max_bytes: usize) -> Result<String, String> {
+    let limit = max_bytes.saturating_add(1);
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(limit as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "piped stdin exceeds maximum prompt size ({max_bytes} bytes)"
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| "refusing to merge binary stdin".to_string())
+}
+
 pub fn merge_stdin_prompt(
     cli_prompt: Option<String>,
     stdin_is_tty: bool,
     stdin: &str,
 ) -> Result<String, String> {
-    if stdin_is_tty {
-        return Ok(cli_prompt.unwrap_or_default());
-    }
-    if stdin.contains('\0') {
-        return Err("refusing to merge binary stdin".into());
-    }
-    let cli = cli_prompt.unwrap_or_default();
-    if stdin.is_empty() {
-        Ok(cli)
-    } else if cli.is_empty() {
-        Ok(stdin.to_string())
+    let merged = if stdin_is_tty {
+        cli_prompt.unwrap_or_default()
     } else {
-        Ok(format!("{cli}\n{stdin}"))
+        if stdin.contains('\0') {
+            return Err("refusing to merge binary stdin".into());
+        }
+        let cli = cli_prompt.unwrap_or_default();
+        if stdin.is_empty() {
+            cli
+        } else if cli.is_empty() {
+            stdin.to_string()
+        } else {
+            format!("{cli}\n{stdin}")
+        }
+    };
+    if merged.trim().is_empty() {
+        return Err("print mode (-p) requires a non-empty prompt or stdin".into());
     }
+    Ok(merged)
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -247,11 +247,13 @@ impl McpResourceAccess for McpResourceService {
     }
 }
 
+const MAX_CATALOG_RESOURCE_UPDATES: usize = 256;
+
 pub struct McpResourceCatalog {
     access: Arc<dyn McpResourceAccess>,
     resources: Mutex<Vec<McpResourceDescriptor>>,
     dirty: AtomicBool,
-    updates: Mutex<Vec<String>>,
+    updates: Mutex<VecDeque<String>>,
 }
 
 impl McpResourceCatalog {
@@ -260,7 +262,7 @@ impl McpResourceCatalog {
             access,
             resources: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(false),
-            updates: Mutex::new(Vec::new()),
+            updates: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -290,7 +292,9 @@ impl McpResourceCatalog {
         self.updates
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn apply_notification(&self, note: &McpNotification) {
@@ -305,10 +309,11 @@ impl McpResourceCatalog {
                     .and_then(|params| params.get("uri"))
                     .and_then(Value::as_str)
                 {
-                    self.updates
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .push(uri.to_string());
+                    let mut updates = self.updates.lock().unwrap_or_else(|err| err.into_inner());
+                    if updates.len() >= MAX_CATALOG_RESOURCE_UPDATES {
+                        updates.pop_front();
+                    }
+                    updates.push_back(uri.to_string());
                 }
             }
             _ => {}

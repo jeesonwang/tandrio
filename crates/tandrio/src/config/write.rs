@@ -1,26 +1,103 @@
+use std::io::Write;
 use std::path::Path;
 
 use protocol::ThinkingLevel;
 
 use super::{ConfigDocument, FollowUpBehavior, DEFAULT_MODEL};
 
-pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, contents)?;
-    if has_key {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&tmp)?.permissions();
-            perms.set_mode(0o600);
-            std::fs::set_permissions(&tmp, perms)?;
+#[cfg(unix)]
+fn lock_config(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::OsString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut name = OsString::from(".");
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name")
+    })?;
+    name.push(file_name);
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(parent.join(name))?;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
         }
     }
-    std::fs::rename(&tmp, path)?;
+}
+
+pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let _lock = lock_config(path)?;
+    write_config_atomic_unlocked(path, contents, has_key)
+}
+
+fn write_config_atomic_unlocked(path: &Path, contents: &str, has_key: bool) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp = path.with_extension(format!("toml.{}.tmp", uuid::Uuid::now_v7().simple()));
+    let mut file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        if has_key {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = has_key;
+        options.open(&tmp)?
+    };
+    if let Err(err) = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()?;
+    }
     Ok(())
+}
+
+fn with_config_lock<T>(
+    path: &Path,
+    f: impl FnOnce() -> Result<T, ConfigWriteError>,
+) -> Result<T, ConfigWriteError> {
+    #[cfg(unix)]
+    let _lock = lock_config(path).map_err(|err| ConfigWriteError::Io(err.to_string()))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    f()
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -44,86 +121,90 @@ pub fn write_skills_disabled(
     name: &str,
     enabled: bool,
 ) -> Result<(), ConfigWriteError> {
-    let original = match std::fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
-    };
-    let mut doc = match original.as_deref() {
-        None => toml_edit::DocumentMut::new(),
-        Some(text) => text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| ConfigWriteError::InvalidToml)?,
-    };
-    let skills = doc
-        .entry("skills")
-        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-    let table = skills.as_table_mut().ok_or(ConfigWriteError::InvalidToml)?;
-    if table.contains_key("disabled") && !table["disabled"].is_array() {
-        return Err(ConfigWriteError::DisabledNotArray);
-    }
-    let disabled = table
-        .entry("disabled")
-        .or_insert(toml_edit::value(toml_edit::Array::new()));
-    let arr = disabled
-        .as_array_mut()
-        .ok_or(ConfigWriteError::DisabledNotArray)?;
-    let key = {
-        let normalized = skills::normalize_skill_name(name);
-        if normalized.is_empty() {
-            name.to_string()
+    with_config_lock(path, || {
+        let original = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+        };
+        let mut doc = match original.as_deref() {
+            None => toml_edit::DocumentMut::new(),
+            Some(text) => text
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| ConfigWriteError::InvalidToml)?,
+        };
+        let skills = doc
+            .entry("skills")
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+        let table = skills.as_table_mut().ok_or(ConfigWriteError::InvalidToml)?;
+        if table.contains_key("disabled") && !table["disabled"].is_array() {
+            return Err(ConfigWriteError::DisabledNotArray);
+        }
+        let disabled = table
+            .entry("disabled")
+            .or_insert(toml_edit::value(toml_edit::Array::new()));
+        let arr = disabled
+            .as_array_mut()
+            .ok_or(ConfigWriteError::DisabledNotArray)?;
+        let key = {
+            let normalized = skills::normalize_skill_name(name);
+            if normalized.is_empty() {
+                name.to_string()
+            } else {
+                normalized
+            }
+        };
+        if enabled {
+            arr.retain(|v| {
+                v.as_str()
+                    .map(|entry| skills::normalize_skill_name(entry) != key)
+                    .unwrap_or(true)
+            });
         } else {
-            normalized
-        }
-    };
-    if enabled {
-        arr.retain(|v| {
-            v.as_str()
-                .map(|entry| skills::normalize_skill_name(entry) != key)
-                .unwrap_or(true)
-        });
-    } else {
-        let mut matched = false;
-        for i in 0..arr.len() {
-            let Some(entry) = arr.get(i).and_then(|v| v.as_str()).map(str::to_owned) else {
-                continue;
-            };
-            if skills::normalize_skill_name(&entry) != key {
-                continue;
+            let mut matched = false;
+            for i in 0..arr.len() {
+                let Some(entry) = arr.get(i).and_then(|v| v.as_str()).map(str::to_owned) else {
+                    continue;
+                };
+                if skills::normalize_skill_name(&entry) != key {
+                    continue;
+                }
+                matched = true;
+                if entry != key {
+                    arr.replace(i, key.as_str());
+                }
             }
-            matched = true;
-            if entry != key {
-                arr.replace(i, key.as_str());
+            if !matched {
+                arr.push(key.as_str());
             }
         }
-        if !matched {
-            arr.push(key.as_str());
-        }
-    }
-    let has_key = document_has_api_key(&doc);
-    write_config_atomic(path, &doc.to_string(), has_key)
-        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+        let has_key = document_has_api_key(&doc);
+        write_config_atomic_unlocked(path, &doc.to_string(), has_key)
+            .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    })
 }
 
 pub fn write_follow_up_behavior(
     path: &Path,
     behavior: FollowUpBehavior,
 ) -> Result<(), ConfigWriteError> {
-    let original = match std::fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
-    };
-    let mut doc = match original.as_deref() {
-        None => toml_edit::DocumentMut::new(),
-        Some(text) => text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| ConfigWriteError::InvalidToml)?,
-    };
-    doc["follow_up_behavior"] = toml_edit::value(behavior.as_str());
-    let has_key = document_has_api_key(&doc);
-    write_config_atomic(path, &doc.to_string(), has_key)
-        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    with_config_lock(path, || {
+        let original = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+        };
+        let mut doc = match original.as_deref() {
+            None => toml_edit::DocumentMut::new(),
+            Some(text) => text
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| ConfigWriteError::InvalidToml)?,
+        };
+        doc["follow_up_behavior"] = toml_edit::value(behavior.as_str());
+        let has_key = document_has_api_key(&doc);
+        write_config_atomic_unlocked(path, &doc.to_string(), has_key)
+            .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    })
 }
 
 pub fn write_top_level_string(path: &Path, key: &str, value: &str) -> Result<(), ConfigWriteError> {
@@ -138,26 +219,28 @@ pub fn write_startup_selection(
     model: &str,
     clear_provider: bool,
 ) -> Result<(), ConfigWriteError> {
-    let original = match std::fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
-    };
-    let mut doc = match original.as_deref() {
-        None => toml_edit::DocumentMut::new(),
-        Some(text) => text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| ConfigWriteError::InvalidToml)?,
-    };
-    doc["model"] = toml_edit::value(model);
-    if let Some(provider) = provider {
-        doc["provider"] = toml_edit::value(provider);
-    } else if clear_provider {
-        doc.remove("provider");
-    }
-    let has_key = document_has_api_key(&doc);
-    write_config_atomic(path, &doc.to_string(), has_key)
-        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    with_config_lock(path, || {
+        let original = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+        };
+        let mut doc = match original.as_deref() {
+            None => toml_edit::DocumentMut::new(),
+            Some(text) => text
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| ConfigWriteError::InvalidToml)?,
+        };
+        doc["model"] = toml_edit::value(model);
+        if let Some(provider) = provider {
+            doc["provider"] = toml_edit::value(provider);
+        } else if clear_provider {
+            doc.remove("provider");
+        }
+        let has_key = document_has_api_key(&doc);
+        write_config_atomic_unlocked(path, &doc.to_string(), has_key)
+            .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    })
 }
 
 /// Write `level` onto an existing model row. `default` is the implicit
@@ -178,31 +261,33 @@ pub fn write_model_thinking_level(
     if model_id.is_empty() {
         return Err(ConfigWriteError::ModelNotInConfig);
     }
-    let original = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    with_config_lock(path, || {
+        let original = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ConfigWriteError::ModelNotInConfig);
+            }
+            Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+        };
+        let mut doc = original
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| ConfigWriteError::InvalidToml)?;
+        let level_name = level.as_str();
+        let found = if route_name == "default" {
+            match doc.get_mut("models") {
+                Some(models) => assign_model_thinking(models, model_id, level_name)?,
+                None => false,
+            }
+        } else {
+            assign_named_provider_thinking(&mut doc, route_name, model_id, level_name)?
+        };
+        if !found {
             return Err(ConfigWriteError::ModelNotInConfig);
         }
-        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
-    };
-    let mut doc = original
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| ConfigWriteError::InvalidToml)?;
-    let level_name = level.as_str();
-    let found = if route_name == "default" {
-        match doc.get_mut("models") {
-            Some(models) => assign_model_thinking(models, model_id, level_name)?,
-            None => false,
-        }
-    } else {
-        assign_named_provider_thinking(&mut doc, route_name, model_id, level_name)?
-    };
-    if !found {
-        return Err(ConfigWriteError::ModelNotInConfig);
-    }
-    let has_key = document_has_api_key(&doc);
-    write_config_atomic(path, &doc.to_string(), has_key)
-        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+        let has_key = document_has_api_key(&doc);
+        write_config_atomic_unlocked(path, &doc.to_string(), has_key)
+            .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    })
 }
 
 fn assign_named_provider_thinking(
@@ -314,21 +399,23 @@ fn write_top_level_item(
     key: &str,
     value: toml_edit::Item,
 ) -> Result<(), ConfigWriteError> {
-    let original = match std::fs::read_to_string(path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
-    };
-    let mut doc = match original.as_deref() {
-        None => toml_edit::DocumentMut::new(),
-        Some(text) => text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| ConfigWriteError::InvalidToml)?,
-    };
-    doc[key] = value;
-    let has_key = document_has_api_key(&doc);
-    write_config_atomic(path, &doc.to_string(), has_key)
-        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    with_config_lock(path, || {
+        let original = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+        };
+        let mut doc = match original.as_deref() {
+            None => toml_edit::DocumentMut::new(),
+            Some(text) => text
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| ConfigWriteError::InvalidToml)?,
+        };
+        doc[key] = value;
+        let has_key = document_has_api_key(&doc);
+        write_config_atomic_unlocked(path, &doc.to_string(), has_key)
+            .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    })
 }
 
 pub fn read_startup_model(path: &Path) -> Result<String, ConfigWriteError> {
@@ -392,8 +479,9 @@ fn value_has_api_key(value: &toml_edit::Value) -> bool {
 mod tests {
     use super::super::load_provider_catalog;
     use super::{
-        read_startup_model, write_follow_up_behavior, write_model_thinking_level,
-        write_top_level_string, write_top_level_u8, ConfigWriteError, FollowUpBehavior,
+        read_startup_model, write_config_atomic, write_follow_up_behavior,
+        write_model_thinking_level, write_skills_disabled, write_top_level_string,
+        write_top_level_u8, ConfigWriteError, FollowUpBehavior,
     };
     use protocol::ThinkingLevel;
 
@@ -776,5 +864,64 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
         assert!(text.contains("api_key = \"secret\""));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn write_config_atomic_creates_0600_without_leftover_tmp() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_config_atomic(&path, "api_key = \"sk-test\"\n", true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "api_key = \"sk-test\"\n"
+        );
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tmp files: {leftover:?}");
+    }
+
+    #[test]
+    fn concurrent_read_modify_writes_preserve_both_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "model = \"gpt-5\"\n").unwrap();
+
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..10 {
+                write_skills_disabled(&p1, &format!("skill-{i}"), false).unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..10 {
+                let behavior = if i % 2 == 0 {
+                    FollowUpBehavior::Steer
+                } else {
+                    FollowUpBehavior::Queue
+                };
+                write_follow_up_behavior(&p2, behavior).unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc: toml_edit::DocumentMut = text.parse().unwrap();
+        assert_eq!(doc["follow_up_behavior"].as_str(), Some("queue"));
+        let disabled = doc["skills"]["disabled"].as_array().unwrap();
+        assert_eq!(disabled.len(), 10, "{text}");
     }
 }

@@ -139,9 +139,10 @@ pub(crate) fn load_rewind_history_transcript(
 
 /// JSONL plus usage / rewind / changes sidecars that belong to one session file.
 ///
-/// The history writer anchor (`*.writer.lock`) is not included. Deleting a live
-/// anchor and creating another file would let a second process lock a new inode.
-pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 11] {
+/// The history writer anchor (`*.writer.lock`) and changes lock anchor
+/// (`*.changes.json.lock`) are not included. Deleting a live anchor and creating
+/// another file would let a second process lock a new inode.
+pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 10] {
     [
         crate::session_transactions::identity_path(session_path),
         crate::session_transactions::fork_identity_path(session_path),
@@ -150,7 +151,6 @@ pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 11] {
         crate::rewind_txn::rewind_txn_path(session_path),
         rewind_history_path(session_path),
         crate::changes::changes_path_for(session_path),
-        crate::changes::changes_lock_path(session_path),
         crate::catalog::session_manifest_path(session_path),
         session_path.with_extension("config.json"),
         session_path.to_path_buf(),
@@ -340,12 +340,12 @@ async fn remove_dir_nofollow(path: &Path, descendant_depth: Option<usize>) -> io
     let mut entries = tokio::fs::read_dir(path).await?;
     while let Some(entry) = entries.next_entry().await? {
         let child = entry.path();
-        // Stable history lock anchors survive deletion, including child trees.
-        // Unlinking an anchor while its lease is held permits a second writer.
-        if child
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().ends_with(".jsonl.writer.lock"))
-        {
+        // Stable lock anchors survive deletion, including child trees.
+        // Unlinking an anchor while its lease/flock is held permits a second writer.
+        if child.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name.ends_with(".jsonl.writer.lock") || name.ends_with(".jsonl.changes.json.lock")
+        }) {
             continue;
         }
         if take_fail_remove(&child) {
@@ -2758,12 +2758,19 @@ pub(crate) async fn rewrite_jsonl_keeping_raw_v4(
 /// An append error may leave a separator or a partial new record in the existing file.
 pub async fn append_route_item(path: &Path, item: RouteItem) -> ChatResult<()> {
     let mut transcript = read_jsonl_transcript(path)?;
-    let _upgrade_lease = if transcript.version < ROUTE_SCHEMA_VERSION {
+    let _write_lease = if transcript.version < ROUTE_SCHEMA_VERSION {
         // Replacing the canonical inode needs the same authority as a
-        // supervised rewrite. V3/V4 appends keep their original direct path.
+        // supervised rewrite.
         drop(transcript);
         let lease = crate::SessionWriteLease::acquire(path)?;
         recover_history_stage(path)?;
+        transcript = read_jsonl_transcript(path)?;
+        Some(lease)
+    } else if transcript.version >= JSONL_SCHEMA_VERSION {
+        // V4 transcripts fail closed on torn JSONL lines, so serialize appends
+        // against any active writer.
+        drop(transcript);
+        let lease = crate::SessionWriteLease::acquire(path)?;
         transcript = read_jsonl_transcript(path)?;
         Some(lease)
     } else {
@@ -3279,6 +3286,71 @@ fn macos_sync(file: &std::fs::File, command: libc::c_int) -> io::Result<()> {
     }
 }
 
+pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(not(unix))]
+    {
+        let pre = std::fs::symlink_metadata(path)?;
+        if pre.file_type().is_symlink() || !pre.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected regular file",
+            ));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_regular_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = open_regular_nofollow(path)?;
+    read_opened_regular_bounded(file, max_bytes)
+}
+
+pub(crate) fn read_opened_regular_bounded(
+    file: std::fs::File,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected regular file",
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum read size ({max_bytes} bytes)"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes.saturating_add(1)) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds maximum read size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn copy_private_file(from: &Path, to: &Path) -> io::Result<()> {
     let bytes = std::fs::read(from)?;
     write_private_bytes(to, &bytes)
@@ -3286,11 +3358,21 @@ pub(crate) fn copy_private_file(from: &Path, to: &Path) -> io::Result<()> {
 
 pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     check_parent_sync_fault(path)?;
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    let dir = std::fs::File::open(parent)?;
-    dir.sync_all()
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            Some(_) => Path::new("."),
+            None => return Ok(()),
+        };
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -5025,6 +5107,12 @@ mod tests {
             .items
             .iter()
             .any(|i| matches!(i, ConversationItem::Route(_))));
+
+        let _active_lease = crate::SessionWriteLease::acquire(&v4_path).unwrap();
+        let err = append_route_item(&v4_path, sample_route(None))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChatError::WriterActive), "{err:?}");
     }
 
     #[tokio::test]
@@ -5410,5 +5498,28 @@ mod tests {
         )
         .expect("chunk cancellation must succeed");
         assert!(matches!(line_outcome, ScanOutcome::Cancelled));
+    }
+
+    #[test]
+    fn read_regular_bounded_rejects_oversized_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_file = dir.path().join("ok.bin");
+        std::fs::write(&ok_file, b"hello").unwrap();
+        assert_eq!(read_regular_bounded(&ok_file, 5).unwrap(), b"hello");
+
+        let big_err = read_regular_bounded(&ok_file, 4).unwrap_err();
+        assert_eq!(big_err.kind(), io::ErrorKind::InvalidData);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&ok_file, &link).unwrap();
+            let link_err = read_regular_bounded(&link, 16).unwrap_err();
+            assert!(
+                link_err.kind() == io::ErrorKind::InvalidInput
+                    || link_err.raw_os_error() == Some(libc::ELOOP),
+                "unexpected symlink error: {link_err:?}"
+            );
+        }
     }
 }

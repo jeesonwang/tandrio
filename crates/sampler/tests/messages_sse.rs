@@ -1290,3 +1290,36 @@ async fn pc_fallback_redirected_success_cannot_confirm_endpoint_format() {
         target.verify().await;
     }
 }
+
+#[tokio::test]
+async fn x_api_key_blocks_cross_origin_redirect_without_leaking_key() {
+    let target = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&target)
+        .await;
+
+    let origin = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(ResponseTemplate::new(307).insert_header("location", target.uri()))
+        .expect(1)
+        .mount(&origin)
+        .await;
+
+    let mut config = cfg(&origin);
+    config.auth_scheme = AuthScheme::XApiKey;
+    config.api_key = Some("secret-x-api-key".into());
+    let handle = SamplerHandle::spawn(config);
+    let events = fallback_turn(&handle, "redirect-x-api-key").await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(SamplingEvent::Error { error: SamplingError::Api { status: 307, message, .. }, .. })
+                if message.contains("sensitive headers")
+        ),
+        "cross-origin redirect with XApiKey must be blocked with sensitive-headers diagnostic: {events:?}"
+    );
+    target.verify().await;
+}

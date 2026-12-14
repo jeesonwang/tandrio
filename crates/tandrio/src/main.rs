@@ -39,6 +39,10 @@ fn main() {
         eprintln!("{message}");
         std::process::exit(2);
     }
+    if let Some(message) = tandrio::provider_flag_conflict(&cli) {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
     if cli.acp_login {
         if let Some(message) = tandrio::login_conflict(&cli) {
             eprintln!("{message}");

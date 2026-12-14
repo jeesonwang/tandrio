@@ -997,7 +997,7 @@ fn fallback_backend(workspace: &tools::WorkspaceIdentity, disk_edit: bool) -> Ar
     }
 }
 
-struct UnavailableWorkspaceBackend;
+pub(crate) struct UnavailableWorkspaceBackend;
 
 #[async_trait]
 impl FileBackend for UnavailableWorkspaceBackend {
@@ -1308,7 +1308,13 @@ fn matching_mcp(
 
 fn native_backend(workspace: &tools::WorkspaceIdentity, disk_edit: bool) -> Arc<dyn FileBackend> {
     let lock = workspace_mutations().lock_for(&"native".to_string());
-    let backend = NativeFileBackend::new(workspace.clone(), SessionPolicy::default(), lock);
+    let policy = SessionPolicy {
+        policy: tools::PermissionPolicy::compile(&tools::default_sensitive_rules())
+            .expect("default sensitive rules must compile"),
+        enforce_workspace_boundary: true,
+        ..SessionPolicy::default()
+    };
+    let backend = NativeFileBackend::new(workspace.clone(), policy, lock);
     if disk_edit {
         Arc::new(backend.with_disk_edit())
     } else {
@@ -1413,5 +1419,32 @@ mod read_response_tests {
             error,
             BackendError::io("client read response is missing content")
         );
+    }
+
+    #[tokio::test]
+    async fn native_backend_fallback_blocks_sensitive_files() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join(".env"), "SECRET=1\n").unwrap();
+        let identity =
+            tools::WorkspaceIdentity::new("local".into(), ws.path().to_path_buf(), vec![]).unwrap();
+        let backend = select_file_backend(FsCaps::new(false, false), &identity, None).unwrap();
+        assert_eq!(backend.authority(), "native");
+        let err = backend
+            .resolve(
+                &ws.path().join(".env"),
+                FileIntent::Read,
+                &BackendOperationContext {
+                    owner: tools::ExecutionOwner {
+                        session_id: "test".into(),
+                        executor_id: None,
+                        turn_id: None,
+                    },
+                    cancel: CancellationToken::new(),
+                    phase: tools::ReadGuardPhase::Preview,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, BackendErrorKind::Denied);
     }
 }

@@ -259,7 +259,7 @@ async fn native_request_actual_guarded_ready_queue_keeps_same_allocation() {
         request,
         estimate,
         &mut HashMap::new(),
-        &mut HashSet::new(),
+        &mut PendingCancels::new(MAX_PENDING_CANCELS),
         &tx,
         &sink,
     );
@@ -325,7 +325,7 @@ async fn native_request_actual_guarded_resolution_await_keeps_owner_until_cancel
         request,
         estimate,
         &mut tokens,
-        &mut HashSet::new(),
+        &mut PendingCancels::new(MAX_PENDING_CANCELS),
         &tx,
         &sink,
     );

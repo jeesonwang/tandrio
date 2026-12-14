@@ -104,6 +104,9 @@ struct CommandCacheKey {
     cmd_text: String,
 }
 
+const DEFAULT_COMMAND_CACHE_TTL: Duration = Duration::from_secs(300);
+const DEFAULT_COMMAND_CACHE_MAX_ENTRIES: usize = 256;
+
 struct HeaderCommandCache {
     inner: Arc<CacheInner>,
 }
@@ -111,22 +114,40 @@ struct HeaderCommandCache {
 struct CacheInner {
     timeout: Duration,
     backoff: Duration,
+    ttl: Duration,
+    max_entries: usize,
     state: Mutex<CacheState>,
 }
 
 struct CacheState {
     generation: u64,
-    key_generations: HashMap<CommandCacheKey, u64>,
+    next_in_flight_id: u64,
     entries: HashMap<CommandCacheKey, CacheEntry>,
     in_flight: HashMap<CommandCacheKey, InFlightEntry>,
 }
 
 enum CacheEntry {
-    Value(String),
+    Value {
+        value: String,
+        expires_at: tokio::time::Instant,
+    },
     FailedUntil(tokio::time::Instant),
 }
 
+impl CacheEntry {
+    fn expiry(&self) -> tokio::time::Instant {
+        match self {
+            Self::Value { expires_at, .. } | Self::FailedUntil(expires_at) => *expires_at,
+        }
+    }
+
+    fn is_expired(&self, now: tokio::time::Instant) -> bool {
+        now >= self.expiry()
+    }
+}
+
 struct InFlightEntry {
+    id: u64,
     rx: watch::Receiver<Option<Option<String>>>,
     waiters: Arc<AtomicUsize>,
 }
@@ -144,7 +165,7 @@ impl Drop for WaiterCountGuard {
 struct InFlightDropGuard {
     inner: Arc<CacheInner>,
     generation: u64,
-    key_generation: u64,
+    id: u64,
     key: CommandCacheKey,
     tx: watch::Sender<Option<Option<String>>>,
     disarmed: bool,
@@ -154,16 +175,40 @@ impl InFlightDropGuard {
     fn finish(mut self, outcome: Option<String>) {
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let current_key_gen = state.key_generations.get(&self.key).copied().unwrap_or(0);
-            if state.generation == self.generation && current_key_gen == self.key_generation {
+            let still_current = state.generation == self.generation
+                && state
+                    .in_flight
+                    .get(&self.key)
+                    .is_some_and(|entry| entry.id == self.id);
+            if still_current {
                 state.in_flight.remove(&self.key);
-                let entry = match &outcome {
-                    Some(value) => CacheEntry::Value(value.clone()),
-                    None => {
-                        CacheEntry::FailedUntil(tokio::time::Instant::now() + self.inner.backoff)
+                if self.inner.max_entries > 0 {
+                    let now = tokio::time::Instant::now();
+                    if !state.entries.contains_key(&self.key)
+                        && state.entries.len() >= self.inner.max_entries
+                    {
+                        state.entries.retain(|_, entry| !entry.is_expired(now));
+                        while state.entries.len() >= self.inner.max_entries {
+                            let Some(evict_key) = state
+                                .entries
+                                .iter()
+                                .min_by_key(|(_, entry)| entry.expiry())
+                                .map(|(k, _)| k.clone())
+                            else {
+                                break;
+                            };
+                            state.entries.remove(&evict_key);
+                        }
                     }
-                };
-                state.entries.insert(self.key.clone(), entry);
+                    let entry = match &outcome {
+                        Some(value) => CacheEntry::Value {
+                            value: value.clone(),
+                            expires_at: now + self.inner.ttl,
+                        },
+                        None => CacheEntry::FailedUntil(now + self.inner.backoff),
+                    };
+                    state.entries.insert(self.key.clone(), entry);
+                }
             }
         }
         self.disarmed = true;
@@ -178,8 +223,12 @@ impl Drop for InFlightDropGuard {
         }
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            let current_key_gen = state.key_generations.get(&self.key).copied().unwrap_or(0);
-            if state.generation == self.generation && current_key_gen == self.key_generation {
+            if state.generation == self.generation
+                && state
+                    .in_flight
+                    .get(&self.key)
+                    .is_some_and(|entry| entry.id == self.id)
+            {
                 state.in_flight.remove(&self.key);
             }
         }
@@ -189,13 +238,29 @@ impl Drop for InFlightDropGuard {
 
 impl HeaderCommandCache {
     fn new(timeout: Duration, backoff: Duration) -> Self {
+        Self::with_limits(
+            timeout,
+            backoff,
+            DEFAULT_COMMAND_CACHE_TTL,
+            DEFAULT_COMMAND_CACHE_MAX_ENTRIES,
+        )
+    }
+
+    fn with_limits(
+        timeout: Duration,
+        backoff: Duration,
+        ttl: Duration,
+        max_entries: usize,
+    ) -> Self {
         Self {
             inner: Arc::new(CacheInner {
                 timeout,
                 backoff,
+                ttl,
+                max_entries,
                 state: Mutex::new(CacheState {
                     generation: 0,
-                    key_generations: HashMap::new(),
+                    next_in_flight_id: 1,
                     entries: HashMap::new(),
                     in_flight: HashMap::new(),
                 }),
@@ -206,7 +271,6 @@ impl HeaderCommandCache {
     fn invalidate(&self) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
-        state.key_generations.clear();
         state.entries.clear();
         state.in_flight.clear();
     }
@@ -217,13 +281,6 @@ impl HeaderCommandCache {
         }
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
-            let next_gen = state
-                .key_generations
-                .get(key)
-                .copied()
-                .unwrap_or(0)
-                .wrapping_add(1);
-            state.key_generations.insert(key.clone(), next_gen);
             state.entries.remove(key);
             state.in_flight.remove(key);
         }
@@ -252,9 +309,11 @@ impl HeaderCommandCache {
             let now = tokio::time::Instant::now();
             if let Some(entry) = state.entries.get(&key) {
                 match entry {
-                    CacheEntry::Value(value) => return Some(value.clone()),
+                    CacheEntry::Value { value, expires_at } if now < *expires_at => {
+                        return Some(value.clone())
+                    }
                     CacheEntry::FailedUntil(until) if now < *until => return None,
-                    CacheEntry::FailedUntil(_) => {
+                    CacheEntry::Value { .. } | CacheEntry::FailedUntil(_) => {
                         state.entries.remove(&key);
                     }
                 }
@@ -272,12 +331,14 @@ impl HeaderCommandCache {
                 // Register the shared watch entry before spawning so concurrent
                 // callers and early cancellations share the same execution.
                 let generation = state.generation;
-                let key_generation = state.key_generations.get(&key).copied().unwrap_or(0);
+                let id = state.next_in_flight_id;
+                state.next_in_flight_id = state.next_in_flight_id.wrapping_add(1);
                 let (tx, rx) = watch::channel(None);
                 let waiters = Arc::new(AtomicUsize::new(1));
                 state.in_flight.insert(
                     key.clone(),
                     InFlightEntry {
+                        id,
                         rx: rx.clone(),
                         waiters: Arc::clone(&waiters),
                     },
@@ -285,7 +346,7 @@ impl HeaderCommandCache {
                 let guard = InFlightDropGuard {
                     inner: Arc::clone(&self.inner),
                     generation,
-                    key_generation,
+                    id,
                     key,
                     tx,
                     disarmed: false,
@@ -454,7 +515,8 @@ async fn resolve_config_entry(
             command_key,
         };
     }
-    let resolved = resolve_template_value(value).map(|(val, is_dynamic)| (name.to_string(), val, is_dynamic));
+    let resolved =
+        resolve_template_value(value).map(|(val, is_dynamic)| (name.to_string(), val, is_dynamic));
     ResolvedConfigEntry {
         resolved,
         command_key: None,
@@ -856,7 +918,9 @@ mod tests {
 
         let second = runtime();
         assert_eq!(
-            second.block_on(cache.resolve_command(command, None)).as_deref(),
+            second
+                .block_on(cache.resolve_command(command, None))
+                .as_deref(),
             Some("restarted")
         );
     }
@@ -928,8 +992,14 @@ mod tests {
         // Explicit $NAME and ${NAME} templates expand non-empty variables.
         let set_res = resolve_request_headers(
             &[
-                ("Authorization".to_string(), "Bearer $TANDRIO_HV_CFG_SET".to_string()),
-                ("X-Braced".to_string(), "${TANDRIO_HV_CFG_SET}/v1".to_string()),
+                (
+                    "Authorization".to_string(),
+                    "Bearer $TANDRIO_HV_CFG_SET".to_string(),
+                ),
+                (
+                    "X-Braced".to_string(),
+                    "${TANDRIO_HV_CFG_SET}/v1".to_string(),
+                ),
             ],
             HeaderValues::Config,
         )
@@ -937,7 +1007,10 @@ mod tests {
         assert_eq!(
             set_res.pairs,
             vec![
-                ("Authorization".to_string(), "Bearer resolved-secret".to_string()),
+                (
+                    "Authorization".to_string(),
+                    "Bearer resolved-secret".to_string()
+                ),
                 ("X-Braced".to_string(), "resolved-secret/v1".to_string()),
             ]
         );
@@ -958,7 +1031,10 @@ mod tests {
         // Missing or empty env vars omit the header completely.
         let missing_res = resolve_request_headers(
             &[
-                ("X-Miss".to_string(), "Bearer $TANDRIO_HV_CFG_MISSING".to_string()),
+                (
+                    "X-Miss".to_string(),
+                    "Bearer $TANDRIO_HV_CFG_MISSING".to_string(),
+                ),
                 ("X-Empty".to_string(), "${TANDRIO_HV_CFG_EMPTY}".to_string()),
             ],
             HeaderValues::Config,
@@ -1101,8 +1177,14 @@ mod tests {
             &cache,
         )
         .await;
-        assert_eq!(res_a.pairs, vec![("X-Cwd".to_string(), "token-a".to_string())]);
-        assert_eq!(res_b.pairs, vec![("X-Cwd".to_string(), "token-b".to_string())]);
+        assert_eq!(
+            res_a.pairs,
+            vec![("X-Cwd".to_string(), "token-a".to_string())]
+        );
+        assert_eq!(
+            res_b.pairs,
+            vec![("X-Cwd".to_string(), "token-b".to_string())]
+        );
 
         // Invalidate only dir_a's key; dir_b stays cached.
         std::fs::write(dir_a.path().join("tok.txt"), "token-a-2").unwrap();
@@ -1125,8 +1207,14 @@ mod tests {
             &cache,
         )
         .await;
-        assert_eq!(res_a2.pairs, vec![("X-Cwd".to_string(), "token-a-2".to_string())]);
-        assert_eq!(res_b2.pairs, vec![("X-Cwd".to_string(), "token-b".to_string())]);
+        assert_eq!(
+            res_a2.pairs,
+            vec![("X-Cwd".to_string(), "token-a-2".to_string())]
+        );
+        assert_eq!(
+            res_b2.pairs,
+            vec![("X-Cwd".to_string(), "token-b".to_string())]
+        );
 
         // Missing/non-existent directory omits header cleanly.
         let missing_dir = dir_a.path().join("does-not-exist");
@@ -1538,5 +1626,104 @@ mod tests {
         );
         assert!(recovered.has_dynamic_values);
         assert_eq!(runs(&fail_count), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn header_command_cache_expires_ttl_and_evicts_over_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("ttl-count");
+        let cmd = counter_cmd(&count_file, "echo ttl-val");
+        let raw = vec![("X-Ttl".to_string(), cmd)];
+        let cache = HeaderCommandCache::with_limits(
+            COMMAND_TIMEOUT,
+            FAILURE_BACKOFF,
+            Duration::from_millis(120),
+            2,
+        );
+
+        let first =
+            resolve_request_headers_with_cache(&raw, HeaderValues::Config, None, &cache).await;
+        assert_eq!(
+            first.pairs,
+            vec![("X-Ttl".to_string(), "ttl-val".to_string())]
+        );
+        assert_eq!(runs(&count_file), 1);
+
+        let second =
+            resolve_request_headers_with_cache(&raw, HeaderValues::Config, None, &cache).await;
+        assert_eq!(
+            second.pairs,
+            vec![("X-Ttl".to_string(), "ttl-val".to_string())]
+        );
+        assert_eq!(runs(&count_file), 1);
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let third =
+            resolve_request_headers_with_cache(&raw, HeaderValues::Config, None, &cache).await;
+        assert_eq!(
+            third.pairs,
+            vec![("X-Ttl".to_string(), "ttl-val".to_string())]
+        );
+        assert_eq!(runs(&count_file), 2);
+
+        for i in 0..4 {
+            let other = format!("echo v-{i}");
+            assert_eq!(
+                cache.resolve_command(&other, None).await.as_deref(),
+                Some(format!("v-{i}").as_str())
+            );
+        }
+        assert!(cache.inner.state.lock().unwrap().entries.len() <= 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn header_command_cache_in_flight_invalidate_keys_resists_eviction_aba() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let release = dir.path().join("release");
+        let cmd_text = format!(
+            "touch {}; while [ ! -f {} ]; do sleep 0.01; done; echo stale-val",
+            sh_quote(&started.to_string_lossy()),
+            sh_quote(&release.to_string_lossy()),
+        );
+        let key = CommandCacheKey {
+            cwd: None,
+            cmd_text: cmd_text.clone(),
+        };
+        let cache = HeaderCommandCache::with_limits(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            DEFAULT_COMMAND_CACHE_TTL,
+            1,
+        );
+
+        let inflight = tokio::spawn({
+            let cache = HeaderCommandCache {
+                inner: Arc::clone(&cache.inner),
+            };
+            let cmd_text = cmd_text.clone();
+            async move { cache.resolve_command(&cmd_text, None).await }
+        });
+        wait_for_file(&started).await;
+
+        // Invalidate the in-flight key, then trigger capacity eviction with unrelated entries.
+        cache.invalidate_keys(std::slice::from_ref(&key));
+        assert_eq!(
+            cache.resolve_command("echo x1", None).await.as_deref(),
+            Some("x1")
+        );
+        assert_eq!(
+            cache.resolve_command("echo x2", None).await.as_deref(),
+            Some("x2")
+        );
+
+        std::fs::write(&release, b"").unwrap();
+        assert_eq!(inflight.await.unwrap().as_deref(), Some("stale-val"));
+        assert!(
+            !cache.inner.state.lock().unwrap().entries.contains_key(&key),
+            "invalidated stale command result must never be written back after eviction"
+        );
     }
 }

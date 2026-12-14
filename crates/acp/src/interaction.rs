@@ -369,13 +369,17 @@ impl AcpInteraction {
         match action_of(&value) {
             "accept" => {
                 let content = value.get("content").cloned().unwrap_or(Value::Null);
-                with_pattern_scope(
-                    &format!("acp:{}", self.connection.raw()),
-                    Some(Arc::clone(&self.budget)),
-                    validate_cancel,
-                    || schema.validate(&content),
-                )?;
-                Ok(UserAnswer::Accept(content))
+                let conn = format!("acp:{}", self.connection.raw());
+                let budget = Arc::clone(&self.budget);
+                let schema = schema.clone();
+                tokio::task::spawn_blocking(move || {
+                    with_pattern_scope(&conn, Some(budget), validate_cancel, || {
+                        schema.validate(&content)
+                    })
+                    .map(|()| UserAnswer::Accept(content))
+                })
+                .await
+                .map_err(|_| InteractionError::ExecutorUnavailable)?
             }
             "decline" => Ok(UserAnswer::Decline),
             "cancel" => Ok(UserAnswer::Cancel),
@@ -680,12 +684,17 @@ impl AcpInteraction {
                 if !self.form_capable() {
                     return Ok(decline);
                 }
-                let schema = with_pattern_scope(
-                    &format!("acp:{}", self.connection.raw()),
-                    Some(Arc::clone(&self.budget)),
-                    cancel.clone(),
-                    || FormSchema::new(requested_schema),
-                )
+                let conn = format!("acp:{}", self.connection.raw());
+                let budget = Some(Arc::clone(&self.budget));
+                let schema_cancel = cancel.clone();
+                let schema = tokio::task::spawn_blocking(move || {
+                    with_pattern_scope(&conn, budget, schema_cancel, || {
+                        FormSchema::new(requested_schema)
+                    })
+                })
+                .await
+                .map_err(|_| InteractionError::ExecutorUnavailable)
+                .and_then(|res| res)
                 .map_err(|err| {
                     McpInteractionError::Failed(
                         match err {

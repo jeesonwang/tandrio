@@ -8,6 +8,7 @@ use crate::client::{
 };
 use crate::config::SamplerConfig;
 use crate::headers::{resolve_request_headers, resolve_request_headers_in_dir, HeaderValues};
+use crate::redact::ErrorRedactor;
 
 const MODELS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -64,11 +65,13 @@ async fn fetch_model_capabilities(
     config: &SamplerConfig,
     client: &SamplingHttpClient,
 ) -> Option<ModelCapabilities> {
+    let mut redactor = ErrorRedactor::from_config_for_request(config);
     let (models_base_url, path, inherit_request_config) = match &config.models_url {
         Some(models_url) => {
             let same_origin = match same_origin(&config.base_url, models_url) {
                 Ok(same_origin) => same_origin,
                 Err(message) => {
+                    let message = redactor.text(&message);
                     tracing::debug!(message, "model discovery url invalid");
                     return None;
                 }
@@ -90,6 +93,7 @@ async fn fetch_model_capabilities(
     let url = match url {
         Ok(url) => url,
         Err(message) => {
+            let message = redactor.text(&message);
             tracing::debug!(message, "model discovery url invalid");
             return None;
         }
@@ -103,7 +107,12 @@ async fn fetch_model_capabilities(
             config.command_cwd.as_deref(),
         )
         .await;
-        same_origin_only = resolved.requires_same_origin_redirect();
+        redactor.add_resolved_headers(&resolved);
+        same_origin_only = resolved.requires_same_origin_redirect()
+            || crate::client::auth_requires_same_origin_redirect(
+                config.auth_scheme,
+                config.api_key.as_deref(),
+            );
         if same_origin_only && !client.tracks_redirects() {
             tracing::debug!("model discovery dynamic headers require redirect-tracking client");
             return None;
@@ -111,6 +120,7 @@ async fn fetch_model_capabilities(
         builder = match apply_auth(builder, config.auth_scheme, config.api_key.as_deref()) {
             Ok(builder) => builder,
             Err(message) => {
+                let message = redactor.text(&message);
                 tracing::debug!(message, "model discovery auth unavailable");
                 return None;
             }
@@ -118,6 +128,7 @@ async fn fetch_model_capabilities(
         builder = match apply_headers(builder, &resolved.pairs) {
             Ok(builder) => builder,
             Err(message) => {
+                let message = redactor.text(&message);
                 tracing::debug!(message, "model discovery headers invalid");
                 return None;
             }
@@ -126,7 +137,8 @@ async fn fetch_model_capabilities(
     let http = match builder.build() {
         Ok(http) => http,
         Err(error) => {
-            tracing::debug!(error = %error, "model discovery request invalid");
+            let error = redactor.text(&error.without_url().to_string());
+            tracing::debug!(%error, "model discovery request invalid");
             return None;
         }
     };
@@ -146,7 +158,27 @@ async fn fetch_model_capabilities(
         tracing::debug!(status = %response.status(), "model discovery unavailable");
         return None;
     }
-    let body = response.json::<Value>().await.ok()?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > DISCOVERY_BODY_LIMIT as u64)
+    {
+        tracing::debug!("model discovery response exceeds metadata budget");
+        return None;
+    }
+    let mut body_bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    use futures::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return None;
+        };
+        if body_bytes.len().saturating_add(chunk.len()) > DISCOVERY_BODY_LIMIT {
+            tracing::debug!("model discovery response exceeds metadata budget");
+            return None;
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
+    let body = serde_json::from_slice::<Value>(&body_bytes).ok()?;
     parse_model_capabilities(&body, &config.model)
 }
 

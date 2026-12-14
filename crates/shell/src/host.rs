@@ -2310,13 +2310,14 @@ impl AgentHost {
                 let path = if let Some(layout) = &wiring.workspace_config.storage {
                     chat::create_session(layout, &workspace)?.1
                 } else {
-                    let home = dirs::home_dir().ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "home directory not found",
-                        )
-                    })?;
-                    let dir = chat::sessions_dir(&home, &cwd)?;
+                    let tandrio_dir =
+                        crate::prompt_environment::tandrio_user_dir().ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "home directory not found",
+                            )
+                        })?;
+                    let dir = tandrio_dir.join("sessions").join(chat::cwd_hash(&cwd)?);
                     chat::ensure_private_session_dir(&dir)?;
                     chat::create_session_file(&dir)?.1
                 };

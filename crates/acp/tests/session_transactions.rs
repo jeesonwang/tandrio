@@ -179,7 +179,7 @@ async fn transaction_rig_with_gate(
         acp::ServerLimits::default(),
         factory.clone(),
         home,
-        "test",
+        "local",
         gate,
     )
     .await;
@@ -227,10 +227,11 @@ async fn sdk_fork_uses_connection_namespace_target_cwd_and_fresh_configuration()
             .unwrap_or_else(|| panic!("{fork}"))
             .to_string();
         let branch = factory.handles.lock().unwrap()[1].clone();
-        assert_eq!(branch.cwd(), target_cwd);
+        let canonical_target_cwd = std::fs::canonicalize(&target_cwd).unwrap();
+        assert_eq!(branch.cwd(), canonical_target_cwd);
         assert_eq!(
             branch.inheritance().unwrap().workspace.roots(),
-            &[target_cwd.clone()]
+            &[canonical_target_cwd]
         );
         let actual_mcp = branch.mcp_snapshot().unwrap();
         assert!(actual_mcp.statuses.contains_key("target-only"));
