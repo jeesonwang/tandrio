@@ -49,16 +49,17 @@ jobs:
             os: ubuntu-22.04-arm
             run_smoke: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             run_smoke: true
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             run_smoke: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.88.0"
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
