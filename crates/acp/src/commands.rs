@@ -195,7 +195,16 @@ impl CommandExecutor {
                 ))
             }
             SlashCommand::Permissions { mode } => self.permissions(cell, mode).await,
-            SlashCommand::New | SlashCommand::Clear => self.create_session(cell).await,
+            SlashCommand::New {
+                worktree: Some(true),
+            } => Ok(done(
+                "worktree creation is not supported via ACP /new; create the worktree on the client and call session/new with its cwd"
+                    .into(),
+            )),
+            SlashCommand::New {
+                worktree: None | Some(false),
+            }
+            | SlashCommand::Clear => self.create_session(cell).await,
             SlashCommand::Delete => {
                 cell.arm_lifecycle_hold();
                 Ok(later(
@@ -208,6 +217,10 @@ impl CommandExecutor {
             SlashCommand::Resume => self.resume_list(cell),
             SlashCommand::Fork { .. } => Ok(done(
                 "use session/fork to fork this session (slash flags and title are ignored; create any worktree on the client, pass its cwd, and use /rename afterwards)"
+                    .into(),
+            )),
+            SlashCommand::Worktree(_) => Ok(done(
+                "use `tandrio worktree list` or `tandrio worktree prune` from the CLI to manage worktrees"
                     .into(),
             )),
             SlashCommand::McpList => Ok(done(mcp_text(cell))),

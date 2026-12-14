@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{
     FollowUpBehavior, ProviderCatalog, RunEditCards, ShowTimestamps, ThemePreference,
+    WorktreeConfig,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{NullView, SessionView, TuiView};
@@ -132,6 +133,9 @@ pub struct SessionUiOptions {
     pub endpoint_override_notice: Option<&'static str>,
     pub endpoint_inputs: crate::config::ProcessEndpointInputs,
     pub writable_roots: Vec<PathBuf>,
+    pub worktree: WorktreeConfig,
+    pub startup_notices: Vec<String>,
+    pub startup_worktree_rollback: Option<(PathBuf, PathBuf)>,
 }
 
 pub async fn run_session_ui_with_options(
@@ -176,10 +180,33 @@ pub async fn run_session_ui_with_input(
             endpoint_override_notice: None,
             endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
             writable_roots: Vec::new(),
+            worktree: WorktreeConfig::default(),
+            startup_notices: Vec::new(),
+            startup_worktree_rollback: None,
         },
         input_rx,
     )
     .await
+}
+
+async fn rollback_startup_worktree_and_print(rollback: Option<(PathBuf, PathBuf)>, err: &str) {
+    if let Some((source_root, wt_root)) = rollback {
+        let cleanup = tokio::task::spawn_blocking(move || {
+            crate::worktree::remove_worktree(&source_root, &wt_root)
+        })
+        .await;
+        match cleanup {
+            Ok(Ok(())) => eprintln!("{err}"),
+            Ok(Err(cleanup_err)) => {
+                eprintln!("{err} (worktree cleanup unconfirmed: {cleanup_err})")
+            }
+            Err(join_err) => {
+                eprintln!("{err} (worktree cleanup unconfirmed: {join_err})")
+            }
+        }
+    } else {
+        eprintln!("{err}");
+    }
 }
 
 /// Runs the terminal UI or an injected input channel. For injected input,
@@ -208,6 +235,9 @@ pub async fn run_session_ui_with_input_options(
         endpoint_override_notice,
         endpoint_inputs,
         writable_roots,
+        worktree,
+        startup_notices,
+        startup_worktree_rollback,
     } = options;
     let mut wiring = wiring;
     let mut route_memory = RouteMemory::install(&mut wiring, &sampler);
@@ -224,14 +254,18 @@ pub async fn run_session_ui_with_input_options(
     {
         Ok(handle) => handle,
         Err(err) => {
-            eprintln!("{err}");
+            rollback_startup_worktree_and_print(startup_worktree_rollback, &err.to_string()).await;
             return 2;
         }
     };
     let events = match handle.subscribe() {
         Ok(events) => events,
         Err(err) => {
-            eprintln!("{err:?}");
+            if startup_worktree_rollback.is_some() {
+                let _ = session_ops::handle_exit_with_warnings(&handle, false).await;
+            }
+            rollback_startup_worktree_and_print(startup_worktree_rollback, &format!("{err:?}"))
+                .await;
             return 2;
         }
     };
@@ -277,6 +311,8 @@ pub async fn run_session_ui_with_input_options(
             route_memory.clone(),
             provider_catalog.clone(),
             endpoint_override_notice,
+            worktree,
+            startup_notices,
             &mut view,
         )
         .await
@@ -285,7 +321,11 @@ pub async fn run_session_ui_with_input_options(
         let mut view = match TuiView::enter() {
             Ok(view) => view,
             Err(err) => {
-                eprintln!("{err}");
+                if startup_worktree_rollback.is_some() {
+                    let _ = session_ops::handle_exit_with_warnings(&handle, false).await;
+                }
+                rollback_startup_worktree_and_print(startup_worktree_rollback, &err.to_string())
+                    .await;
                 return 2;
             }
         };
@@ -318,6 +358,8 @@ pub async fn run_session_ui_with_input_options(
             route_memory,
             provider_catalog,
             endpoint_override_notice,
+            worktree,
+            startup_notices,
             &mut view,
         )
         .await
@@ -388,6 +430,7 @@ mod tests {
             cwd: None,
             resume_path: None,
             abandon_path: None,
+            create_worktree: None,
             post_replace: PostReplaceAction::None,
         }
     }
@@ -2887,6 +2930,8 @@ id = "gpt-5-mini"
             memory,
             None,
             None,
+            WorktreeConfig::default(),
+            Vec::new(),
             &mut view,
         )
         .await;
@@ -3956,6 +4001,7 @@ models = [{ id = "a-model" }]
         skill_toggle_rx: None,
         skills_cache,
         reload_rx: None,
+        worktree_rx: None,
         delete_rx: None,
         pending_model_switch: None,
         pending_delete: false,
@@ -3994,6 +4040,8 @@ models = [{ id = "a-model" }]
         theme: ThemePreference::Oscura,
         run_edit: RunEditCards::Expanded,
         show_timestamps: ShowTimestamps::On,
+        worktree_mode: crate::config::WorktreePreference::Ask,
+        worktree_clone_deps: true,
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
         route_memory,
         effective_permission: Default::default(),

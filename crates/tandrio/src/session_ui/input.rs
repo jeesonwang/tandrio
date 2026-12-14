@@ -17,10 +17,9 @@ use super::runtime::{AfterCancel, SessionRuntime, SubagentCancelResult, Subagent
 use super::session_ops::{
     cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
     delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c,
-    handle_exit_with_warnings, has_active_background_tasks, reject_fork_message,
-    reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
-    session_busy, session_is_empty, settle_idle_permissions, start_fork_replace, start_rewind,
-    SessionReplacePhase, SessionReplaceRequest,
+    handle_exit_with_warnings, reject_rewind_message, remember_exit_after_cancel, request_cancel,
+    request_session_replace, session_busy, session_is_empty, settle_idle_permissions,
+    start_fork_replace, start_rewind, SessionReplacePhase, SessionReplaceRequest,
 };
 use super::UiOperation;
 
@@ -399,77 +398,80 @@ impl SessionRuntime {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Fork));
                 None
             }
-            InputEvent::ForkConfirm { worktree, title } => {
+            InputEvent::ForkConfirm {
+                kind,
+                worktree,
+                remember,
+                title,
+            } => {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Fork));
-                if self.active_ask.is_some() || !self.queued_asks.is_empty() {
-                    session_operation_error(
-                        view,
-                        "cannot fork while a permission prompt is pending",
-                    );
-                    return None;
-                }
-                if self.replace_phase.is_some()
-                    || delete_pending(&self.delete_rx, &self.after_cancel)
-                {
-                    session_operation_error(view, "session operation in progress");
-                    return None;
-                }
-                if self.reload_rx.is_some() {
-                    session_operation_error(view, "cannot fork while reload is running");
-                    return None;
-                }
-                let tasks_busy = has_active_background_tasks(&self.handle);
-                if session_busy(
-                    &self.queue,
-                    &self.compact_rx,
-                    &self.rewind_rx,
-                    &self.pending_model_switch,
-                ) || tasks_busy
-                {
-                    session_operation_error(
-                        view,
-                        reject_fork_message(
-                            self.compact_rx.is_some(),
-                            self.rewind_rx.is_some(),
-                            self.pending_model_switch.is_some(),
-                            tasks_busy,
-                        ),
-                    );
-                    return None;
-                }
-                if session_is_empty(&self.handle).await {
-                    session_operation_error(view, "cannot fork an empty session");
-                    return None;
-                }
-                let dirty = if worktree {
-                    let cwd = self.handle.cwd();
-                    let (in_git, dirty) = tokio::task::spawn_blocking(move || {
-                        let in_git = crate::worktree::is_git_repo(&cwd);
-                        let dirty = in_git && crate::worktree::is_git_dirty(&cwd);
-                        (in_git, dirty)
-                    })
-                    .await
-                    .unwrap_or((false, false));
-                    if !in_git {
-                        session_operation_error(
+                match kind {
+                    crate::ui::WorktreeChoiceKind::Fork => {
+                        if !self.check_fork_preconditions(view).await {
+                            return None;
+                        }
+                        let dirty = if worktree {
+                            let (in_git, dirty) =
+                                SessionRuntime::probe_git_state(self.handle.cwd()).await;
+                            if !in_git {
+                                session_operation_error(
+                                    view,
+                                    "cannot create worktree: not in a git repository",
+                                );
+                                return None;
+                            }
+                            dirty
+                        } else {
+                            false
+                        };
+                        if let Some(pref) = remember {
+                            self.persist_worktree_preference(pref, view);
+                        }
+                        start_fork_replace(
+                            &self.handle,
+                            worktree,
+                            self.worktree_clone_deps,
+                            dirty,
+                            title,
+                            &self.factory,
+                            &mut self.replace_phase,
                             view,
-                            "cannot create worktree: not in a git repository",
                         );
-                        return None;
                     }
-                    dirty
-                } else {
-                    false
-                };
-                start_fork_replace(
-                    &self.handle,
-                    worktree,
-                    dirty,
-                    title,
-                    &self.factory,
-                    &mut self.replace_phase,
-                    view,
-                );
+                    crate::ui::WorktreeChoiceKind::New => {
+                        if self.replace_phase.is_some()
+                            || delete_pending(&self.delete_rx, &self.after_cancel)
+                        {
+                            session_operation_error(view, "session operation in progress");
+                            return None;
+                        }
+                        if self.reload_rx.is_some() {
+                            session_operation_error(
+                                view,
+                                "cannot start a new session while reload is running",
+                            );
+                            return None;
+                        }
+                        let dirty = if worktree {
+                            let (in_git, dirty) =
+                                SessionRuntime::probe_git_state(self.handle.cwd()).await;
+                            if !in_git {
+                                session_operation_error(
+                                    view,
+                                    "cannot create worktree: not in a git repository",
+                                );
+                                return None;
+                            }
+                            dirty
+                        } else {
+                            false
+                        };
+                        if let Some(pref) = remember {
+                            self.persist_worktree_preference(pref, view);
+                        }
+                        self.start_new_session(worktree, dirty, view).await;
+                    }
+                }
                 None
             }
             InputEvent::LoadResumePreview(request) => {
@@ -559,6 +561,7 @@ impl SessionRuntime {
                         cwd: Some(self.handle.cwd()),
                         resume_path: Some(path),
                         abandon_path,
+                        create_worktree: None,
                         post_replace: super::session_ops::PostReplaceAction::None,
                     },
                     &self.handle,

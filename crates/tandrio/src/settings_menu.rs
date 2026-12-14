@@ -1,6 +1,6 @@
 use crate::config::{catalog_is_implicit_only, ProviderCatalog};
 use crate::tui::cycle_permission_mode;
-use crate::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference};
+use crate::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference, WorktreePreference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingId {
@@ -11,6 +11,8 @@ pub enum SettingId {
     RunEdit,
     Timestamps,
     Theme,
+    WorktreeMode,
+    WorktreeCloneDeps,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +28,8 @@ pub struct SettingsSnapshot {
     pub run_edit: RunEditCards,
     pub show_timestamps: ShowTimestamps,
     pub theme: ThemePreference,
+    pub worktree_mode: WorktreePreference,
+    pub worktree_clone_deps: bool,
 }
 
 pub fn rows() -> &'static [(&'static str, SettingId)] {
@@ -37,6 +41,8 @@ pub fn rows() -> &'static [(&'static str, SettingId)] {
         ("Run and Edit cards", SettingId::RunEdit),
         ("Timestamps", SettingId::Timestamps),
         ("Theme", SettingId::Theme),
+        ("Worktree mode", SettingId::WorktreeMode),
+        ("Worktree CoW clone", SettingId::WorktreeCloneDeps),
     ]
 }
 
@@ -46,6 +52,7 @@ pub fn group_of(id: SettingId) -> &'static str {
         SettingId::StartupModel => "Models",
         SettingId::Threshold => "Compaction",
         SettingId::RunEdit | SettingId::Timestamps | SettingId::Theme => "Appearance",
+        SettingId::WorktreeMode | SettingId::WorktreeCloneDeps => "Worktree",
     }
 }
 
@@ -58,6 +65,8 @@ pub fn description(id: SettingId) -> &'static str {
         SettingId::RunEdit => "How new and restored Run and Edit cards start.",
         SettingId::Timestamps => "Clock on each user message. Off hides every timestamp.",
         SettingId::Theme => "oscura uses the dark palette. terminal uses the terminal background.",
+        SettingId::WorktreeMode => "How /new and /fork behave inside a Git repository (ask, always, never).",
+        SettingId::WorktreeCloneDeps => "Copy-on-write clone gitignored dependency directories (target, node_modules) into new worktrees.",
     }
 }
 
@@ -111,6 +120,16 @@ pub fn cycle(snapshot: &SettingsSnapshot, id: SettingId) -> SettingsSnapshot {
                 ThemePreference::Oscura => ThemePreference::Terminal,
                 ThemePreference::Terminal => ThemePreference::Oscura,
             };
+        }
+        SettingId::WorktreeMode => {
+            next.worktree_mode = match snapshot.worktree_mode {
+                WorktreePreference::Ask => WorktreePreference::Always,
+                WorktreePreference::Always => WorktreePreference::Never,
+                WorktreePreference::Never => WorktreePreference::Ask,
+            };
+        }
+        SettingId::WorktreeCloneDeps => {
+            next.worktree_clone_deps = !snapshot.worktree_clone_deps;
         }
     }
     next
@@ -253,6 +272,8 @@ mod tests {
                 "Run and Edit cards",
                 "Timestamps",
                 "Theme",
+                "Worktree mode",
+                "Worktree CoW clone",
             ]
         );
         assert_eq!(group_of(SettingId::Permission), "Agent");
@@ -262,6 +283,8 @@ mod tests {
         assert_eq!(group_of(SettingId::RunEdit), "Appearance");
         assert_eq!(group_of(SettingId::Timestamps), "Appearance");
         assert_eq!(group_of(SettingId::Theme), "Appearance");
+        assert_eq!(group_of(SettingId::WorktreeMode), "Worktree");
+        assert_eq!(group_of(SettingId::WorktreeCloneDeps), "Worktree");
     }
 
     #[test]
@@ -278,6 +301,8 @@ mod tests {
             run_edit: RunEditCards::Expanded,
             show_timestamps: ShowTimestamps::On,
             theme: ThemePreference::Oscura,
+            worktree_mode: WorktreePreference::Ask,
+            worktree_clone_deps: true,
         };
         snap = cycle(&snap, SettingId::Permission);
         assert!(snap.permission_accept_edits && !snap.permission_bypass && !snap.permission_auto);
@@ -302,6 +327,16 @@ mod tests {
         assert_eq!(snap.show_timestamps, ShowTimestamps::On);
         snap = cycle(&snap, SettingId::Theme);
         assert_eq!(snap.theme, ThemePreference::Terminal);
+        snap = cycle(&snap, SettingId::WorktreeMode);
+        assert_eq!(snap.worktree_mode, WorktreePreference::Always);
+        snap = cycle(&snap, SettingId::WorktreeMode);
+        assert_eq!(snap.worktree_mode, WorktreePreference::Never);
+        snap = cycle(&snap, SettingId::WorktreeMode);
+        assert_eq!(snap.worktree_mode, WorktreePreference::Ask);
+        snap = cycle(&snap, SettingId::WorktreeCloneDeps);
+        assert!(!snap.worktree_clone_deps);
+        snap = cycle(&snap, SettingId::WorktreeCloneDeps);
+        assert!(snap.worktree_clone_deps);
     }
 
     #[test]

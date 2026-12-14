@@ -3515,6 +3515,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "futures",
+ "ignore",
  "image",
  "libc",
  "mcp",

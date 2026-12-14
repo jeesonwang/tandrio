@@ -131,10 +131,10 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
-                OverlayOpen::Fork { title, dirty } => {
+                OverlayOpen::Fork { kind, title, dirty } => {
                     self.cancel_esc_arm();
                     self.dismiss_peer_modals(OverlayKind::Fork);
-                    let ack = self.overlays.open(OverlayOpen::Fork { title, dirty });
+                    let ack = self.overlays.open(OverlayOpen::Fork { kind, title, dirty });
                     self.focus = Focus::Input;
                     self.dirty = true;
                     ack

@@ -1,5 +1,6 @@
 pub use shell::slash_commands::{
-    is_subagent_allowed_command, parse_input, ParsedInput, SlashCommand, BUILTIN_SLASH_NAMES,
+    is_subagent_allowed_command, parse_input, ParsedInput, SlashCommand, WorktreeSlashAction,
+    BUILTIN_SLASH_NAMES,
 };
 pub(crate) use shell::slash_commands::{RENAME_USAGE, SKILL_GONE};
 

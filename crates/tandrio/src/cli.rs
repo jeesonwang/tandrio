@@ -1,18 +1,53 @@
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum CliCommand {
+    /// Inspect or prune managed Git worktrees under `~/.tandrio/worktrees`.
+    Worktree(WorktreeCliArgs),
+}
+
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct WorktreeCliArgs {
+    #[command(subcommand)]
+    pub command: WorktreeSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum WorktreeSubcommand {
+    /// List managed Git worktrees and reconcile owner sessions and Git status.
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove clean managed worktrees with no owner sessions whose HEAD is reachable from a branch or tag.
+    Prune {
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
 
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "tandrio",
     version,
-    about = "Interactive and headless AI coding harness"
+    about = "Interactive and headless AI coding harness",
+    args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
     /// First session prompt, or the prompt used with -p.
     pub prompt: Option<String>,
     #[arg(long, short = 'p')]
     pub print: bool,
+    /// Start the session in a newly created managed Git worktree.
+    #[arg(long)]
+    pub worktree: bool,
     /// Skip write / replace / bash confirmation.
     #[arg(long, visible_aliases = ["yolo", "always-approve"])]
     pub bypass: bool,
@@ -90,8 +125,8 @@ pub fn acp_conflict(cli: &Cli) -> Option<&'static str> {
     if !cli.acp {
         return None;
     }
-    if cli.acp_login || cli.print || cli.prompt.is_some() || cli.resume.is_some() {
-        Some("`--acp` cannot be combined with --acp-login, --print, a prompt, or --resume")
+    if cli.acp_login || cli.print || cli.prompt.is_some() || cli.resume.is_some() || cli.worktree {
+        Some("`--acp` cannot be combined with --acp-login, --print, a prompt, --resume, or --worktree")
     } else {
         None
     }
@@ -101,10 +136,19 @@ pub fn login_conflict(cli: &Cli) -> Option<&'static str> {
     if !cli.acp_login {
         return None;
     }
-    if cli.acp || cli.print || cli.prompt.is_some() || cli.resume.is_some() {
-        Some("`--acp-login` cannot be combined with --acp, --print, a prompt, or --resume")
+    if cli.acp || cli.print || cli.prompt.is_some() || cli.resume.is_some() || cli.worktree {
+        Some("`--acp-login` cannot be combined with --acp, --print, a prompt, --resume, or --worktree")
     } else if cli.acp_state_dir.is_some() {
         Some("`--acp-state-dir` requires --acp")
+    } else {
+        None
+    }
+}
+
+/// Reject combining `--worktree` with `--resume`.
+pub fn worktree_conflict(cli: &Cli) -> Option<&'static str> {
+    if cli.worktree && cli.resume.is_some() {
+        Some("`--worktree` cannot be combined with --resume")
     } else {
         None
     }
@@ -339,5 +383,61 @@ mod tests {
 
         let version_err = Cli::try_parse_from(["tandrio", "--version"]).unwrap_err();
         assert_eq!(version_err.kind(), clap::error::ErrorKind::DisplayVersion);
+    }
+
+    #[test]
+    fn cli_parses_worktree_flag_and_management_subcommands() {
+        let wt_tui = Cli::try_parse_from(["tandrio", "--worktree"]).unwrap();
+        assert!(wt_tui.worktree);
+        assert!(wt_tui.command.is_none());
+        assert_eq!(worktree_conflict(&wt_tui), None);
+
+        let wt_headless = Cli::try_parse_from(["tandrio", "-p", "--worktree", "check"]).unwrap();
+        assert!(wt_headless.print);
+        assert!(wt_headless.worktree);
+        assert_eq!(wt_headless.prompt.as_deref(), Some("check"));
+        assert_eq!(worktree_conflict(&wt_headless), None);
+
+        let wt_resume = Cli::try_parse_from(["tandrio", "--worktree", "--resume"]).unwrap();
+        assert_eq!(
+            worktree_conflict(&wt_resume),
+            Some("`--worktree` cannot be combined with --resume")
+        );
+
+        let wt_acp = Cli::try_parse_from(["tandrio", "--acp", "--worktree"]).unwrap();
+        assert!(acp_conflict(&wt_acp).is_some());
+
+        let wt_login = Cli::try_parse_from(["tandrio", "--acp-login", "--worktree"]).unwrap();
+        assert!(login_conflict(&wt_login).is_some());
+
+        let list_cmd = Cli::try_parse_from(["tandrio", "worktree", "list", "--json"]).unwrap();
+        assert_eq!(
+            list_cmd.command,
+            Some(CliCommand::Worktree(WorktreeCliArgs {
+                command: WorktreeSubcommand::List { json: true },
+            }))
+        );
+
+        let prune_cmd =
+            Cli::try_parse_from(["tandrio", "worktree", "prune", "--dry-run", "--json"]).unwrap();
+        assert_eq!(
+            prune_cmd.command,
+            Some(CliCommand::Worktree(WorktreeCliArgs {
+                command: WorktreeSubcommand::Prune {
+                    dry_run: true,
+                    json: true,
+                },
+            }))
+        );
+
+        let prompt_phrase = Cli::try_parse_from(["tandrio", "worktree explain"]).unwrap();
+        assert!(prompt_phrase.command.is_none());
+        assert_eq!(prompt_phrase.prompt.as_deref(), Some("worktree explain"));
+
+        let prompt_dash = Cli::try_parse_from(["tandrio", "--", "worktree"]).unwrap();
+        assert!(prompt_dash.command.is_none());
+        assert_eq!(prompt_dash.prompt.as_deref(), Some("worktree"));
+
+        assert!(Cli::try_parse_from(["tandrio", "-p", "worktree", "list"]).is_err());
     }
 }

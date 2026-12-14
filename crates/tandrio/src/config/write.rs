@@ -3,7 +3,7 @@ use std::path::Path;
 
 use protocol::ThinkingLevel;
 
-use super::{ConfigDocument, FollowUpBehavior, DEFAULT_MODEL};
+use super::{ConfigDocument, FollowUpBehavior, WorktreePreference, DEFAULT_MODEL};
 
 #[cfg(unix)]
 fn lock_config(path: &Path) -> std::io::Result<std::fs::File> {
@@ -394,6 +394,45 @@ pub fn write_top_level_u8(path: &Path, key: &str, value: u8) -> Result<(), Confi
     write_top_level_item(path, key, toml_edit::value(i64::from(value)))
 }
 
+/// Persist `[worktree].mode` (`ask`, `always`, or `never`) into `config.toml`.
+pub fn write_worktree_mode(path: &Path, mode: WorktreePreference) -> Result<(), ConfigWriteError> {
+    write_table_item(path, "worktree", "mode", toml_edit::value(mode.as_str()))
+}
+
+/// Persist `[worktree].clone_deps` (`true` or `false`) into `config.toml`.
+pub fn write_worktree_clone_deps(path: &Path, enabled: bool) -> Result<(), ConfigWriteError> {
+    write_table_item(path, "worktree", "clone_deps", toml_edit::value(enabled))
+}
+
+fn write_table_item(
+    path: &Path,
+    table_name: &str,
+    key: &str,
+    value: toml_edit::Item,
+) -> Result<(), ConfigWriteError> {
+    with_config_lock(path, || {
+        let original = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+        };
+        let mut doc = match original.as_deref() {
+            None => toml_edit::DocumentMut::new(),
+            Some(text) => text
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|_| ConfigWriteError::InvalidToml)?,
+        };
+        let entry = doc
+            .entry(table_name)
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+        let table = entry.as_table_mut().ok_or(ConfigWriteError::InvalidToml)?;
+        table[key] = value;
+        let has_key = document_has_api_key(&doc);
+        write_config_atomic_unlocked(path, &doc.to_string(), has_key)
+            .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    })
+}
+
 fn write_top_level_item(
     path: &Path,
     key: &str,
@@ -481,7 +520,8 @@ mod tests {
     use super::{
         read_startup_model, write_config_atomic, write_follow_up_behavior,
         write_model_thinking_level, write_skills_disabled, write_top_level_string,
-        write_top_level_u8, ConfigWriteError, FollowUpBehavior,
+        write_top_level_u8, write_worktree_clone_deps, write_worktree_mode, ConfigWriteError,
+        FollowUpBehavior, WorktreePreference,
     };
     use protocol::ThinkingLevel;
 
@@ -923,5 +963,31 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
         assert_eq!(doc["follow_up_behavior"].as_str(), Some("queue"));
         let disabled = doc["skills"]["disabled"].as_array().unwrap();
         assert_eq!(disabled.len(), 10, "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_worktree_settings_roundtrip_preserves_keys_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "model = \"gpt-5\"\napi_key = \"secret\"\n").unwrap();
+        write_worktree_mode(&path, WorktreePreference::Always).unwrap();
+        write_worktree_clone_deps(&path, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("model = \"gpt-5\""), "{text}");
+        assert!(text.contains("api_key = \"secret\""), "{text}");
+        assert!(text.contains("[worktree]"), "{text}");
+        assert!(text.contains("mode = \"always\""), "{text}");
+        assert!(text.contains("clone_deps = false"), "{text}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        write_worktree_mode(&path, WorktreePreference::Ask).unwrap();
+        write_worktree_clone_deps(&path, true).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("mode = \"ask\""), "{text}");
+        assert!(text.contains("clone_deps = true"), "{text}");
     }
 }

@@ -690,7 +690,11 @@ impl<V: SessionView> SessionView for RecordingView<V> {
                 self.tasks_open.store(false, Ordering::SeqCst);
                 OverlayAck::Hosted
             }
-            OverlayCommand::Open(OverlayOpen::Fork { title, dirty }) => {
+            OverlayCommand::Open(OverlayOpen::Fork {
+                kind: _,
+                title,
+                dirty,
+            }) => {
                 self.fork_overlays
                     .lock()
                     .expect("fork_overlays")
@@ -855,6 +859,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         skill_toggle_rx: None,
         skills_cache: Vec::new(),
         reload_rx: None,
+        worktree_rx: None,
         delete_rx: None,
         pending_model_switch: None,
         pending_delete: false,
@@ -900,6 +905,8 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         theme: ThemePreference::Oscura,
         run_edit: RunEditCards::Expanded,
         show_timestamps: ShowTimestamps::On,
+        worktree_mode: crate::config::WorktreePreference::Ask,
+        worktree_clone_deps: true,
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
         route_memory: crate::session_ui::RouteMemory::from_wiring(
             &test_wiring(),
@@ -3654,6 +3661,9 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
         endpoint_override_notice: None,
         endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
         writable_roots: Vec::new(),
+        worktree: crate::config::WorktreeConfig::default(),
+        startup_notices: Vec::new(),
+        startup_worktree_rollback: None,
     };
     assert_eq!(options.follow_up_behavior, FollowUpBehavior::Steer);
 
@@ -10644,6 +10654,7 @@ async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing
         events: dummy_rx,
         items: chat::HistorySnapshot::default(),
         worktree_root: None,
+        worktree_warnings: Vec::new(),
     };
 
     let mut view = RecordingView::new();
@@ -11578,6 +11589,7 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
         events: new_events,
         items: chat::HistorySnapshot::default(),
         worktree_root: None,
+        worktree_warnings: Vec::new(),
     };
 
     let mut view = RecordingView::new();
@@ -12925,7 +12937,9 @@ async fn fork_in_git_repo_without_flag_opens_picker_and_confirm_proceeds() {
     let initial_bound = h.bound_changes.lock().unwrap().len();
     h.input_tx
         .send(InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::Fork,
             worktree: false,
+            remember: None,
             title: Some("Picked title".into()),
         })
         .unwrap();
@@ -13591,7 +13605,9 @@ async fn fork_picker_marks_dirty_git_repo_and_rejects_pending_permission_prompt(
     .await;
     input_tx
         .send(InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::Fork,
             worktree: false,
+            remember: None,
             title: None,
         })
         .unwrap();
@@ -13716,6 +13732,377 @@ async fn delete_managed_worktree_session_cleans_clean_and_warns_on_dirty() {
         "expected retained worktree warning: {warnings:?}"
     );
     let _ = crate::worktree::remove_worktree(&repo, &wt2_cwd);
+}
+
+async fn spawn_fork_session_with_config(
+    cwd: PathBuf,
+    storage_root: &std::path::Path,
+    config_path: PathBuf,
+    responses: Vec<ScriptedResponse>,
+    hosted: bool,
+) -> ForkUiHarness {
+    let (sampler_handle, _probe) = scripted_handle(responses);
+    let sampler = test_sampler_config();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let mut wiring = test_wiring()
+        .with_sampler_override(sampler_handle)
+        .with_storage(chat::SessionStorageLayout {
+            root: storage_root.to_path_buf(),
+        });
+    let route_memory = super::session_ui::RouteMemory::install(&mut wiring, &sampler);
+    let live = Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let factory = super::session_ui::host_session_factory(
+        cwd.clone(),
+        route_memory.clone(),
+        permission.clone(),
+        None,
+        wiring.clone(),
+        live.clone(),
+        Vec::new(),
+    );
+    let handle = AgentHost::new_session_with_max_turns(
+        cwd,
+        sampler.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .expect("spawn session");
+    let source_id = handle.session_id();
+    let source_path = handle.session_path();
+    let events = handle.subscribe().expect("subscribe");
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    view.hosted = hosted;
+    let systems = view.systems.clone();
+    let toasts = view.toasts.clone();
+    let fork_overlays = view.fork_overlays.clone();
+    let fork_overlay_dirty = view.fork_overlay_dirty.clone();
+    let tasks = handle.tasks().unwrap();
+    let exit_warnings = view.exit_warnings.clone();
+    let headers = view.headers.clone();
+    let bound_changes = view.bound_changes.clone();
+    let changes_snapshots = view.changes_snapshots.clone();
+    let turn_begun = view.turn_begun.clone();
+    let turn_ended = view.turn_ended.clone();
+    let ui_ops = view.ui_ops.clone();
+    let ui = tokio::spawn(async move {
+        super::session_ui::run_session_loop_with_max_turns(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            Some(input_rx),
+            None,
+            None,
+            sampler,
+            None,
+            factory,
+            Some(config_path),
+            FollowUpBehavior::Queue,
+            None,
+            None,
+            live,
+            ThemePreference::Oscura,
+            RunEditCards::Expanded,
+            ShowTimestamps::On,
+            route_memory,
+            None,
+            None,
+            crate::WorktreeConfig::default(),
+            Vec::new(),
+            &mut view,
+        )
+        .await
+    });
+    ForkUiHarness {
+        tasks,
+        ui,
+        input_tx,
+        systems,
+        toasts,
+        fork_overlays,
+        fork_overlay_dirty,
+        exit_warnings,
+        headers,
+        bound_changes,
+        changes_snapshots,
+        turn_begun,
+        turn_ended,
+        ui_ops,
+        source_id,
+        source_path,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_command_choice_card_persists_preference_and_shares_with_fork() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+    init_fork_git_repo(&repo);
+
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+    let config_path = storage_root.join(".tandrio").join("config.toml");
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(&config_path, "model = \"gpt-5\"\n").unwrap();
+
+    let h = spawn_fork_session_with_config(
+        repo.clone(),
+        &storage_root,
+        config_path.clone(),
+        vec![completed_text("ok"), completed_text("ok")],
+        true,
+    )
+    .await;
+    wait_fork_cond(
+        || !h.bound_changes.lock().unwrap().is_empty(),
+        "initial bind",
+    )
+    .await;
+
+    // `/clear` remains strictly in-place even in a git repo.
+    h.input_tx.send(InputEvent::Line("turn1".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn 1").await;
+    h.input_tx.send(InputEvent::Line("/clear".into())).unwrap();
+    wait_fork_cond(|| h.bound_changes.lock().unwrap().len() >= 2, "/clear bind").await;
+    assert!(
+        !h.fork_overlays.lock().unwrap().iter().any(Option::is_some),
+        "/clear must never open the worktree choice card"
+    );
+
+    // `/new` in a git repo opens the choice card even when the session is empty.
+    h.input_tx.send(InputEvent::Line("/new".into())).unwrap();
+    wait_fork_cond(
+        || h.fork_overlays.lock().unwrap().iter().any(Option::is_some),
+        "/new choice card opened",
+    )
+    .await;
+    h.input_tx
+        .send(InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::New,
+            worktree: true,
+            remember: Some(crate::WorktreePreference::Always),
+            title: None,
+        })
+        .unwrap();
+
+    let wt_base = storage_root.join(".tandrio").join("worktrees");
+    wait_fork_cond(
+        || {
+            h.bound_changes.lock().unwrap().len() >= 3
+                && h.headers
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|p| p.starts_with(&wt_base))
+                && h.toasts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.contains("Started new session in worktree"))
+        },
+        "/new worktree switch",
+    )
+    .await;
+    let wt1_cwd = h.headers.lock().unwrap().last().unwrap().clone();
+    let cfg_after_always = std::fs::read_to_string(&config_path).unwrap();
+    assert!(
+        cfg_after_always.contains("mode = \"always\""),
+        "expected persisted mode = \"always\": {cfg_after_always}"
+    );
+
+    // Subsequent `/fork` shares the persisted preference and skips the choice card.
+    h.input_tx.send(InputEvent::Line("turn2".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 2, "turn 2").await;
+    h.input_tx.send(InputEvent::Line("/fork".into())).unwrap();
+    wait_fork_cond(
+        || {
+            h.bound_changes.lock().unwrap().len() >= 4
+                && h.headers
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|p| p != &wt1_cwd && p.starts_with(&wt_base))
+                && h.toasts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.contains("Forked from"))
+        },
+        "/fork auto worktree with persisted preference",
+    )
+    .await;
+    let wt2_cwd = h.headers.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        h.fork_overlays
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.is_some())
+            .count(),
+        1,
+        "persisted preference should skip choice card on /fork"
+    );
+
+    // `/new --no-worktree` acts as a one-off override without mutating saved preference.
+    h.input_tx
+        .send(InputEvent::Line("/new --no-worktree".into()))
+        .unwrap();
+    wait_fork_cond(
+        || h.bound_changes.lock().unwrap().len() >= 5,
+        "/new --no-worktree bind",
+    )
+    .await;
+    assert_eq!(h.headers.lock().unwrap().last(), Some(&wt2_cwd));
+    let cfg_still_always = std::fs::read_to_string(&config_path).unwrap();
+    assert!(cfg_still_always.contains("mode = \"always\""));
+
+    // `/worktree list` reports verified managed worktrees in root session.
+    h.input_tx
+        .send(InputEvent::Line("/worktree list".into()))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            h.systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("[verified]") && m.contains("source:"))
+        },
+        "/worktree list output",
+    )
+    .await;
+
+    // Settings cycle resets `always -> never -> ask` in `config.toml`.
+    h.input_tx
+        .send(InputEvent::CycleSetting(SettingId::WorktreeMode))
+        .unwrap();
+    h.input_tx
+        .send(InputEvent::CycleSetting(SettingId::WorktreeMode))
+        .unwrap();
+    wait_fork_cond(
+        || {
+            std::fs::read_to_string(&config_path)
+                .map(|c| c.contains("mode = \"ask\""))
+                .unwrap_or(false)
+        },
+        "worktree mode cycled back to ask",
+    )
+    .await;
+
+    finish_fork_harness(h).await;
+    let _ = crate::worktree::remove_worktree(&repo, &wt1_cwd);
+    let _ = crate::worktree::remove_worktree(&repo, &wt2_cwd);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_command_outside_git_repo_does_not_open_choice_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let storage_dir = tempfile::tempdir().unwrap();
+    let storage_root = std::fs::canonicalize(storage_dir.path()).unwrap();
+
+    let h = spawn_fork_session(cwd.clone(), &storage_root, vec![completed_text("ok")], true).await;
+    h.input_tx.send(InputEvent::Line("hi".into())).unwrap();
+    wait_fork_cond(|| h.turn_ended.load(Ordering::SeqCst) >= 1, "turn 1").await;
+
+    h.input_tx.send(InputEvent::Line("/new".into())).unwrap();
+    wait_fork_cond(
+        || h.bound_changes.lock().unwrap().len() >= 2,
+        "/new outside git repo",
+    )
+    .await;
+    assert!(
+        !h.fork_overlays.lock().unwrap().iter().any(Option::is_some),
+        "outside git repo, /new must not open choice card"
+    );
+    assert_eq!(h.headers.lock().unwrap().last(), Some(&cwd));
+
+    finish_fork_harness(h).await;
+}
+
+#[test]
+fn worktree_slash_command_is_rejected_in_subagent_view() {
+    assert!(!crate::input::is_subagent_allowed_command(
+        &SlashCommand::Worktree(crate::input::WorktreeSlashAction::List)
+    ));
+    assert!(!crate::input::is_subagent_allowed_command(
+        &SlashCommand::New { worktree: None }
+    ));
+    assert!(!crate::input::is_subagent_allowed_command(
+        &SlashCommand::Fork {
+            worktree: None,
+            title: None,
+        }
+    ));
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.open_live_subagent("child-agent".into());
+    assert!(!v.subagent_view_stack.is_empty());
+
+    for cmd in ["/worktree list", "/worktree prune", "/new", "/fork"] {
+        v.toast = None;
+        v.input.set_text(cmd);
+        assert_eq!(
+            v.handle_crossterm(enter_key()),
+            None,
+            "{cmd} must be rejected while viewing subagent transcript"
+        );
+        assert!(
+            v.toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Only available in root session")),
+            "expected root-only toast for {cmd}: {:?}",
+            v.toast.as_ref().map(|t| t.text.as_str())
+        );
+        v.input.clear();
+    }
+}
+
+#[tokio::test]
+async fn new_and_worktree_commands_respect_busy_guards() {
+    let mut rt = test_runtime();
+    let mut view = RecordingView::new();
+    view.hosted = true;
+
+    let (_reload_tx, reload_rx) = oneshot::channel();
+    rt.reload_rx = Some(reload_rx);
+    rt.handle_line("/new".into(), &mut view).await;
+    assert!(
+        !view
+            .fork_overlays
+            .lock()
+            .unwrap()
+            .iter()
+            .any(Option::is_some),
+        "/new must not open choice card while reload is running"
+    );
+    assert!(
+        view.toasts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("cannot start a new session while reload is running")),
+        "{:?}",
+        view.toasts.lock().unwrap()
+    );
+    rt.reload_rx = None;
+
+    let (_wt_tx, wt_rx) = oneshot::channel();
+    rt.worktree_rx = Some(wt_rx);
+    rt.handle_line("/worktree list".into(), &mut view).await;
+    assert!(
+        view.toasts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("worktree command already in progress")),
+        "{:?}",
+        view.toasts.lock().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -22158,6 +22545,8 @@ model_discovery = false
                 route_memory,
                 Some(catalog),
                 None,
+                crate::config::WorktreeConfig::default(),
+                Vec::new(),
                 &mut view,
             )
             .await

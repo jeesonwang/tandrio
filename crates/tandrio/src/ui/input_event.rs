@@ -89,7 +89,9 @@ pub enum InputEvent {
     DeleteConfirm,
     DeleteCancel,
     ForkConfirm {
+        kind: super::overlay::WorktreeChoiceKind,
         worktree: bool,
+        remember: Option<crate::config::WorktreePreference>,
         title: Option<String>,
     },
     ForkCancel,

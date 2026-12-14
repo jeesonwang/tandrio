@@ -46,7 +46,8 @@ pub use acp_login::{
 pub use cli::{
     acp_conflict, config_flag_conflict, launch_plan, login_conflict, lookup_resume_path,
     lookup_resume_path_in_tandrio_dir, permission_conflict, permission_mode_from_cli,
-    provider_flag_conflict, resolve_resume_path, resolve_session_id, Cli, LaunchPlan, ResumeError,
+    provider_flag_conflict, resolve_resume_path, resolve_session_id, worktree_conflict, Cli,
+    CliCommand, LaunchPlan, ResumeError, WorktreeCliArgs, WorktreeSubcommand,
 };
 pub use config::{
     config_path, emit_startup_config_diagnostic, load_acp_config, load_config,
@@ -54,12 +55,13 @@ pub use config::{
     load_startup_config, print_config_error, read_startup_model, resolve_config_path,
     resolve_model_token, resolve_tandrio_dir, sanitize_config_diagnostic,
     session_policy_from_app_config, write_config_atomic, write_follow_up_behavior,
-    write_skills_disabled, write_top_level_string, write_top_level_u8, AcpConfig, AppConfig,
-    ConfigDiagnostic, ConfigError, ConfigLocation, ConfigValueOrigin, ConfigWriteError,
-    EnvSnapshot, FollowUpBehavior, HelperBinding, ModelCapabilities, ModelCatalogEntry,
-    ModelCatalogLoad, ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition,
-    ResolvedModel, RunEditCards, ShowTimestamps, SkillsDisabledError, StartupConfigDiagnostic,
-    ThemePreference, WorkspaceProfileConfig,
+    write_skills_disabled, write_top_level_string, write_top_level_u8, write_worktree_clone_deps,
+    write_worktree_mode, AcpConfig, AppConfig, ConfigDiagnostic, ConfigError, ConfigLocation,
+    ConfigValueOrigin, ConfigWriteError, EnvSnapshot, FollowUpBehavior, HelperBinding,
+    ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad, ModelTokenError, ProcessEndpointInputs,
+    ProviderCatalog, ProviderDefinition, ResolvedModel, RunEditCards, ShowTimestamps,
+    SkillsDisabledError, StartupConfigDiagnostic, ThemePreference, WorkspaceProfileConfig,
+    WorktreeConfig, WorktreePreference,
 };
 pub use headless::{
     merge_stdin_prompt, read_bounded_stdin, run_headless, run_headless_exit,
@@ -412,13 +414,27 @@ async fn run_with_tracing(
         eprintln!("{message}");
         return ProcessExit::Code(2);
     }
+    if let Some(message) = worktree_conflict(&cli) {
+        eprintln!("{message}");
+        return ProcessExit::Code(2);
+    }
+    let tandrio_dir = config::resolve_tandrio_dir(&env, home.as_deref());
+    if let Some(CliCommand::Worktree(wt_args)) = cli.command {
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
+        return ProcessExit::Code(run_worktree_cli_in_tandrio_dir(
+            wt_args,
+            tandrio_dir,
+            &mut stdout,
+            &mut stderr,
+        ));
+    }
     if cli.acp_login {
         return ProcessExit::Code(acp_login::run_public_login(&cli));
     }
     if cli.acp || cli.acp_state_dir.is_some() {
         return ProcessExit::Code(acp_factory::run_acp(cli, env, home).await);
     }
-    let tandrio_dir = config::resolve_tandrio_dir(&env, home.as_deref());
     let active_config_path = tandrio_dir.as_ref().map(|dir| dir.join("config.toml"));
     let config_dir = tandrio_dir.clone();
     let cfg = match load_startup_config(&cli, &env, home.as_deref()) {
@@ -463,15 +479,109 @@ async fn run_with_tracing(
         resume_path,
     };
 
-    let provider_scope =
-        match derive_provider_scope(cfg.api, None, cfg.model.clone(), &cfg.base_url) {
-            Ok(scope) => scope,
+    if !plan.print
+        && !crate::tui::can_start_interactive_tui(
+            io::stdin().is_terminal(),
+            io::stdout().is_terminal(),
+        )
+    {
+        eprintln!("tandrio interactive UI requires a TTY; use -p");
+        return ProcessExit::Code(2);
+    }
+
+    let headless_prompt = if plan.print {
+        match read_merged_prompt(cli.prompt.clone()) {
+            Ok(prompt) => Some(prompt),
             Err(err) => {
                 eprintln!("{err}");
                 return ProcessExit::Code(2);
             }
+        }
+    } else {
+        None
+    };
+
+    let (effective_cwd, startup_worktree_rollback, startup_notices) = if cli.worktree {
+        let Some(ref data_dir) = tandrio_dir else {
+            eprintln!("cannot create worktree: home directory unavailable");
+            return ProcessExit::Code(2);
         };
-    let wiring = match session_wiring_from_app_config(&cfg, &cwd, provider_scope.clone()) {
+        let worktrees_base = data_dir.join("worktrees");
+        let source_cwd = cwd.clone();
+        let clone_deps = cfg.worktree.clone_deps;
+        let wt_res = tokio::task::spawn_blocking(move || {
+            let dirty = worktree::is_git_dirty(&source_cwd);
+            worktree::create_detached_worktree_with_options(
+                &worktrees_base,
+                &source_cwd,
+                clone_deps,
+            )
+            .map(|created| (created, dirty))
+        })
+        .await;
+        let (created, source_dirty) = match wt_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                eprintln!("{err}");
+                return ProcessExit::Code(2);
+            }
+            Err(err) => {
+                eprintln!("worktree task failed: {err}");
+                return ProcessExit::Code(2);
+            }
+        };
+        let clean_cmd = worktree::shell_quote_path(&created.root);
+        let dirty_note = if source_dirty {
+            format!(" · uncommitted changes stay in {}", cwd.display())
+        } else {
+            String::new()
+        };
+        let mut notices = vec![format!(
+            "Started in worktree {} (return from {} via /resume; cleanup: `git worktree remove {clean_cmd}`{dirty_note})",
+            created.cwd.display(),
+            cwd.display()
+        )];
+        for warning in created.setup.warnings {
+            notices.push(format!("worktree warning: {warning}"));
+        }
+        let rollback = (created.source_root, created.root);
+        (created.cwd, Some(rollback), notices)
+    } else {
+        (cwd, None, Vec::new())
+    };
+
+    let rollback_startup_worktree = |rollback: Option<(PathBuf, PathBuf)>| async move {
+        if let Some((source_root, wt_root)) = rollback {
+            match tokio::task::spawn_blocking(move || {
+                worktree::remove_worktree(&source_root, &wt_root)
+            })
+            .await
+            {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(err),
+                Err(err) => Some(format!("worktree rollback task failed: {err}")),
+            }
+        } else {
+            None
+        }
+    };
+
+    let provider_scope =
+        match derive_provider_scope(cfg.api, None, cfg.model.clone(), &cfg.base_url) {
+            Ok(scope) => scope,
+            Err(err) => {
+                if let Some(cleanup_err) =
+                    rollback_startup_worktree(startup_worktree_rollback).await
+                {
+                    eprintln!("{err} (worktree cleanup unconfirmed: {cleanup_err})");
+                } else {
+                    eprintln!("{err}");
+                }
+                return ProcessExit::Code(2);
+            }
+        };
+    let wiring = match session_wiring_from_app_config(&cfg, &effective_cwd, provider_scope.clone())
+    {
         Ok(wiring) => {
             let skill_home = home.clone().or_else(dirs::home_dir);
             let skill_user_dir = tandrio_dir
@@ -487,6 +597,9 @@ async fn run_with_tracing(
         }
         Err(err) => {
             emit_startup_config_diagnostic(&err, false, &mut io::stderr().lock());
+            if let Some(cleanup_err) = rollback_startup_worktree(startup_worktree_rollback).await {
+                eprintln!("worktree cleanup unconfirmed: {cleanup_err}");
+            }
             return ProcessExit::Code(2);
         }
     };
@@ -498,7 +611,7 @@ async fn run_with_tracing(
         auth_scheme: cfg.auth,
         headers: cfg.headers,
         header_values: sampler::HeaderValues::Config,
-        command_cwd: Some(cwd.clone()),
+        command_cwd: Some(effective_cwd.clone()),
         query_params: cfg.query_params,
         context_window: cfg.context_window,
         context_window_overridden: cfg.context_window_overridden,
@@ -519,18 +632,11 @@ async fn run_with_tracing(
     };
 
     if !plan.print {
-        if !crate::tui::can_start_interactive_tui(
-            io::stdin().is_terminal(),
-            io::stdout().is_terminal(),
-        ) {
-            eprintln!("tandrio interactive UI requires a TTY; use -p");
-            return ProcessExit::Code(2);
-        }
         let (permission, asks) = InteractivePermission::pair();
         apply_cli_permission_flags(permission.as_ref(), &cli);
         let endpoint_inputs = config::ProcessEndpointInputs::from_startup(&cli, &env);
         let code = run_session_ui_with_options(
-            cwd,
+            effective_cwd,
             sampler,
             permission,
             asks,
@@ -548,19 +654,16 @@ async fn run_with_tracing(
                 endpoint_override_notice: cfg.endpoint_override_notice,
                 endpoint_inputs,
                 writable_roots: cfg.writable_roots.clone(),
+                worktree: cfg.worktree,
+                startup_notices,
+                startup_worktree_rollback,
             },
         )
         .await;
         return ProcessExit::Code(code);
     }
 
-    let prompt = match read_merged_prompt(cli.prompt.clone()) {
-        Ok(prompt) => prompt,
-        Err(err) => {
-            eprintln!("{err}");
-            return ProcessExit::Code(2);
-        }
-    };
+    let prompt = headless_prompt.expect("headless prompt prepared when plan.print");
     for warning in &cfg.catalog.warnings {
         eprintln!("warning: {warning}");
     }
@@ -631,7 +734,7 @@ async fn run_with_tracing(
     let headless_wiring = headless_session_wiring(wiring);
 
     let exit = match AgentHost::new_session_with_max_turns(
-        cwd,
+        effective_cwd,
         sampler,
         permission,
         plan.resume_path,
@@ -641,6 +744,9 @@ async fn run_with_tracing(
     .await
     {
         Ok(handle) => {
+            for notice in &startup_notices {
+                eprintln!("{notice}");
+            }
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
             match run_headless_exit(handle, prompt, &mut stdout, &mut stderr, interrupt).await {
@@ -649,12 +755,100 @@ async fn run_with_tracing(
             }
         }
         Err(err) => {
-            eprintln!("{err}");
+            if let Some(cleanup_err) = rollback_startup_worktree(startup_worktree_rollback).await {
+                eprintln!("{err} (worktree cleanup unconfirmed: {cleanup_err})");
+            } else {
+                eprintln!("{err}");
+            }
             ProcessExit::Code(2)
         }
     };
     sig_task.abort();
     exit
+}
+
+pub fn run_worktree_cli_to(
+    args: WorktreeCliArgs,
+    home: Option<PathBuf>,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> i32 {
+    run_worktree_cli_in_tandrio_dir(args, home.map(|dir| dir.join(".tandrio")), stdout, stderr)
+}
+
+fn run_worktree_cli_in_tandrio_dir(
+    args: WorktreeCliArgs,
+    tandrio_dir: Option<PathBuf>,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
+) -> i32 {
+    let Some(tandrio_dir) = tandrio_dir else {
+        let _ = writeln!(stderr, "cannot locate home directory for managed worktrees");
+        return 2;
+    };
+    match args.command {
+        WorktreeSubcommand::List { json } => match worktree::list_managed_worktrees(&tandrio_dir) {
+            Ok(entries) => {
+                let text = if json {
+                    match serde_json::to_string_pretty(&entries) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = writeln!(stderr, "failed to serialize worktree list: {err}");
+                            return 1;
+                        }
+                    }
+                } else {
+                    worktree::format_worktree_list(&entries)
+                };
+                if let Err(err) = writeln!(stdout, "{text}") {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        return 0;
+                    }
+                    let _ = writeln!(stderr, "failed to write output: {err}");
+                    return 1;
+                }
+                0
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "{err}");
+                1
+            }
+        },
+        WorktreeSubcommand::Prune { dry_run, json } => {
+            match worktree::prune_managed_worktrees(&tandrio_dir, dry_run) {
+                Ok(report) => {
+                    let has_failures = !report.failed.is_empty();
+                    let text = if json {
+                        match serde_json::to_string_pretty(&report) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                let _ = writeln!(stderr, "failed to serialize prune report: {err}");
+                                return 1;
+                            }
+                        }
+                    } else {
+                        worktree::format_prune_report(&report)
+                    };
+                    if let Err(err) = writeln!(stdout, "{text}") {
+                        if err.kind() == io::ErrorKind::BrokenPipe {
+                            return if has_failures { 1 } else { 0 };
+                        }
+                        let _ = writeln!(stderr, "failed to write output: {err}");
+                        return 1;
+                    }
+                    if has_failures {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    1
+                }
+            }
+        }
+    }
 }
 
 fn apply_cli_permission_flags(permission: &dyn PermissionHandle, cli: &Cli) {
@@ -1035,5 +1229,107 @@ headers = { "x-override" = "from-m2-reloaded", "X-M2" = "only-m2", "X-Extra" = "
         );
         assert_eq!(lit_after.route.endpoint.headers, literal_headers);
         let _ = lit_handle.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod cli_worktree_tests {
+    use super::*;
+    use clap::Parser;
+    use std::process::Command;
+
+    #[test]
+    fn worktree_cli_subcommands_list_and_prune_without_config() {
+        let home = tempfile::tempdir().unwrap();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path().join("demo");
+        std::fs::create_dir_all(&repo).unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "user.email", "t@example.com"])
+            .output()
+            .unwrap();
+        std::fs::write(repo.join("a.txt"), "hi\n").unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+
+        let wt_base = home.path().join(".tandrio").join("worktrees");
+        let created = worktree::create_detached_worktree_with_options(&wt_base, &repo, false)
+            .expect("create worktree");
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let list_cli = Cli::try_parse_from(["tandrio", "worktree", "list", "--json"]).unwrap();
+        let Some(CliCommand::Worktree(list_args)) = list_cli.command else {
+            panic!("expected worktree list");
+        };
+        let code = run_worktree_cli_to(
+            list_args,
+            Some(home.path().to_path_buf()),
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+        let json_out = String::from_utf8(stdout).unwrap();
+        assert!(
+            json_out.contains(&created.root.display().to_string()),
+            "{json_out}"
+        );
+
+        let mut p_out = Vec::new();
+        let mut p_err = Vec::new();
+        let prune_cli = Cli::try_parse_from(["tandrio", "worktree", "prune", "--json"]).unwrap();
+        let Some(CliCommand::Worktree(prune_args)) = prune_cli.command else {
+            panic!("expected worktree prune");
+        };
+        let code = run_worktree_cli_to(
+            prune_args,
+            Some(home.path().to_path_buf()),
+            &mut p_out,
+            &mut p_err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&p_err));
+        assert!(
+            !created.root.exists(),
+            "orphan clean worktree must be pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_worktree_flag_outside_git_repo_fails_without_creating_worktrees() {
+        let plain = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let worktrees_dir = home.path().join(".tandrio").join("worktrees");
+        let source_cwd = plain.path().to_path_buf();
+        let err = tokio::task::spawn_blocking(move || {
+            worktree::create_detached_worktree_with_options(&worktrees_dir, &source_cwd, true)
+        })
+        .await
+        .unwrap()
+        .expect_err("plain dir must fail");
+        assert!(err.contains("not in a git repository"), "{err}");
     }
 }

@@ -641,7 +641,7 @@ impl TuiView {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
-                        if idx < 2 {
+                        if idx < fork_overlay::FORK_CHOICE_COUNT {
                             overlay.selected = idx;
                             self.dirty = true;
                         }

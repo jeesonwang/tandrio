@@ -77,6 +77,7 @@ fn operation_cards_keep_expected_placement_and_mouse_targets_aligned() {
             initial: "session-title".into(),
         },
         OverlayOpen::Fork {
+            kind: crate::ui::WorktreeChoiceKind::Fork,
             title: None,
             dirty: false,
         },

@@ -456,7 +456,9 @@ async fn audit_fixes_pending_session_rejections_preserve_text_and_state() {
             InputEvent::ResumeSession(PathBuf::from("/tmp/other.jsonl")),
             InputEvent::DeleteListedSession(PathBuf::from("/tmp/other.jsonl")),
             InputEvent::ForkConfirm {
+                kind: crate::ui::WorktreeChoiceKind::Fork,
                 worktree: false,
+                remember: None,
                 title: None,
             },
             InputEvent::SteerSubmit,

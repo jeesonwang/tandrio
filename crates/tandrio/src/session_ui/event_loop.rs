@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{
     read_startup_model, FollowUpBehavior, ProviderCatalog, RunEditCards, ShowTimestamps,
-    ThemePreference, DEFAULT_MODEL,
+    ThemePreference, WorktreeConfig, DEFAULT_MODEL,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::ToastKind;
@@ -141,6 +141,8 @@ pub async fn run_session_loop(
         route_memory,
         None,
         None,
+        WorktreeConfig::default(),
+        Vec::new(),
         &mut view,
     )
     .await
@@ -186,6 +188,8 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         route_memory,
         None,
         None,
+        WorktreeConfig::default(),
+        Vec::new(),
         view,
     )
     .await
@@ -460,6 +464,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     route_memory: RouteMemory,
     provider_catalog: Option<ProviderCatalog>,
     endpoint_override_notice: Option<&'static str>,
+    worktree: WorktreeConfig,
+    startup_notices: Vec<String>,
     view: &mut V,
 ) -> i32 {
     let mcp_cache = handle.mcp_status();
@@ -494,6 +500,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         skill_toggle_rx: None,
         skills_cache,
         reload_rx: None,
+        worktree_rx: None,
         delete_rx: None,
         pending_model_switch: None,
         pending_delete: false,
@@ -532,6 +539,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         theme,
         run_edit,
         show_timestamps,
+        worktree_mode: worktree.mode,
+        worktree_clone_deps: worktree.clone_deps,
         live_auto_compact_threshold,
         route_memory,
         effective_permission: Default::default(),
@@ -610,6 +619,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     publish_bound_changes(view, &rt.handle, &mut changes_rx);
     if let Some(items) = initial_items.as_deref() {
         sync_changes_parent_name_from_items(items, view);
+    }
+    for notice in startup_notices {
+        view.system(&notice, SystemKind::Info);
     }
 
     if let Some(text) = first_prompt {
@@ -1015,6 +1027,21 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
                 maybe_clear_idle_cancelling(&rt, view);
             },
+            worktree_res = async {
+                match rt.worktree_rx.as_mut() {
+                    Some(rx) => Some(rx.await),
+                    None => None,
+                }
+            }, if rt.worktree_rx.is_some() => {
+                rt.worktree_rx = None;
+                match worktree_res {
+                    Some(Ok(Ok(output))) => view.system(&output, SystemKind::Info),
+                    Some(Ok(Err(err))) => session_operation_error(view, &err),
+                    Some(Err(_)) | None => {
+                        session_operation_error(view, "worktree task ended unexpectedly");
+                    }
+                }
+            },
             skill_toggle = async {
                 match rt.skill_toggle_rx.as_mut() {
                     Some(rx) => Some(rx.await),
@@ -1169,7 +1196,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                     PostReplaceAction::Forked {
                                         into_worktree: true,
                                         ..
-                                    },
+                                    }
+                                    | PostReplaceAction::NewWorktree { .. },
                                     Some(wt_root),
                                 ) => format_retained_worktree_error(&err.to_string(), wt_root),
                                 _ => err.to_string(),
@@ -1183,11 +1211,18 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             .as_ref()
                             .is_some_and(|path| path == &rt.handle.session_path())
                         {
-                            rt.handle
-                                .delete()
-                                .await
-                                .err()
-                                .map(|err| format!("failed to delete abandoned empty session: {err}"))
+                            let abandoned_path = rt.handle.session_path();
+                            let abandoned_cwd = rt.handle.cwd();
+                            match rt.handle.delete().await {
+                                Ok(_) => super::session_ops::cleanup_worktree_after_session_delete(
+                                    abandoned_path,
+                                    abandoned_cwd,
+                                )
+                                .await,
+                                Err(err) => Some(format!(
+                                    "failed to delete abandoned empty session: {err}"
+                                )),
+                            }
                         } else {
                             None
                         };
@@ -1200,6 +1235,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rail_tasks.cancel();
                         rt.cancel_resume_scan();
                         let forked_worktree_root = prepared.worktree_root.clone();
+                        let worktree_warnings = std::mem::take(&mut prepared.worktree_warnings);
                         install_prepared_session(
                             &mut rt.handle,
                             &mut events,
@@ -1322,6 +1358,40 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                     )
                                 };
                                 ephemeral_info(view, &notice, ToastKind::Info);
+                                for warning in worktree_warnings {
+                                    view.system(
+                                        &format!("worktree warning: {warning}"),
+                                        SystemKind::Info,
+                                    );
+                                }
+                            }
+                            PostReplaceAction::NewWorktree {
+                                source_cwd,
+                                source_dirty,
+                            } => {
+                                let wt_root =
+                                    forked_worktree_root.unwrap_or_else(|| rt.handle.cwd());
+                                let clean_cmd = crate::worktree::shell_quote_path(&wt_root);
+                                let dirty_note = if source_dirty {
+                                    format!(
+                                        " · uncommitted changes stay in {}",
+                                        source_cwd.display()
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                let notice = format!(
+                                    "Started new session in worktree {} (return from {} via /resume; cleanup: `git worktree remove {clean_cmd}`{dirty_note})",
+                                    rt.handle.cwd().display(),
+                                    source_cwd.display()
+                                );
+                                ephemeral_info(view, &notice, ToastKind::Info);
+                                for warning in worktree_warnings {
+                                    view.system(
+                                        &format!("worktree warning: {warning}"),
+                                        SystemKind::Info,
+                                    );
+                                }
                             }
                         }
                     }

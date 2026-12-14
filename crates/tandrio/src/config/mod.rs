@@ -32,13 +32,14 @@ pub use providers::{
 pub use schema::{
     emit_startup_config_diagnostic, print_config_error, sanitize_config_diagnostic, AppConfig,
     ConfigDiagnostic, ConfigError, ConfigLocation, ConfigValueOrigin, FollowUpBehavior,
-    RunEditCards, ShowTimestamps, StartupConfigDiagnostic, ThemePreference,
+    RunEditCards, ShowTimestamps, StartupConfigDiagnostic, ThemePreference, WorktreeConfig,
+    WorktreePreference,
 };
 pub use workspace_trust::UserWorkspaceTrustSource;
 pub use write::{
     read_startup_model, write_config_atomic, write_follow_up_behavior, write_model_thinking_level,
     write_skills_disabled, write_startup_selection, write_top_level_string, write_top_level_u8,
-    ConfigWriteError, SkillsDisabledError,
+    write_worktree_clone_deps, write_worktree_mode, ConfigWriteError, SkillsDisabledError,
 };
 
 use acp::load_acp_document;
@@ -71,7 +72,8 @@ use providers::{
 };
 use schema::{
     merge_origins, parse_file, parse_follow_up_behavior, parse_run_edit_cards,
-    parse_show_timestamps, parse_theme, parse_tools_config, KNOWN_TOP_LEVEL_KEYS,
+    parse_show_timestamps, parse_theme, parse_tools_config, parse_worktree_config,
+    KNOWN_TOP_LEVEL_KEYS,
 };
 use small_model::{resolve_small_model, sanitize_small_model_warning_ident};
 use subagents::{ephemeral_origins, parse_subagents_config};
@@ -509,6 +511,10 @@ pub(crate) fn load_app_document(
         parse_subagents_config(doc, file.subagents, role_source)?;
     let tools = parse_tools_config(doc, file.tools)?;
     let small_model = resolve_small_model(file.small_model, &mut catalog);
+    let (worktree, worktree_warnings) = parse_worktree_config(&file.worktree);
+    for warning in worktree_warnings {
+        push_warning_unique(&mut catalog.warnings, warning);
+    }
     let subagent_origins = ephemeral_origins(&catalog, &mcp_servers);
     let permission_rules_origin = if file.permission.rules.is_empty() {
         None
@@ -568,6 +574,7 @@ pub(crate) fn load_app_document(
         role_catalog,
         tools,
         small_model,
+        worktree,
         subagent_origins,
         permission_rules_origin,
         writable_roots_origin,

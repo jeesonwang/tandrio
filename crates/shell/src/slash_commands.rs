@@ -1,5 +1,11 @@
 //! Shared CLI and ACP slash-command syntax. Parsing does not execute commands.
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeSlashAction {
+    List,
+    Prune { dry_run: bool },
+}
+
 #[derive(Debug)]
 pub enum SlashCommand {
     Help,
@@ -7,7 +13,9 @@ pub enum SlashCommand {
     Permissions {
         mode: Option<crate::PermissionMode>,
     },
-    New,
+    New {
+        worktree: Option<bool>,
+    },
     Clear,
     Delete,
     Compact {
@@ -19,6 +27,7 @@ pub enum SlashCommand {
         worktree: Option<bool>,
         title: Option<String>,
     },
+    Worktree(WorktreeSlashAction),
     McpList,
     McpReconnect(String),
     SkillsList,
@@ -84,11 +93,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
                     usage: PERMISSIONS_USAGE,
                 },
             },
-            "/new" if parts.next().is_none() => SlashCommand::New,
-            "/new" => SlashCommand::InvalidUsage {
-                command: "/new",
-                usage: "/new",
-            },
+            "/new" => parse_new_command(parts),
             "/clear" if parts.next().is_none() => SlashCommand::Clear,
             "/clear" => SlashCommand::InvalidUsage {
                 command: "/clear",
@@ -114,6 +119,7 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 usage: "/resume",
             },
             "/fork" => parse_fork_command(line),
+            "/worktree" => parse_worktree_command(parts),
             "/mcps" | "/mcp" => parse_mcp_command(parts),
             "/skills" => parse_skills_command(line, parts),
             "/reload" if parts.next().is_none() => SlashCommand::Reload,
@@ -194,7 +200,9 @@ pub fn parse_input(line: &str) -> ParsedInput {
 
 const MCP_USAGE: &str = "/mcps [reconnect <server>]";
 const SKILLS_USAGE: &str = "/skills [reload | <name> [args]]";
+pub const NEW_USAGE: &str = "/new [--worktree | --no-worktree]";
 pub const FORK_USAGE: &str = "/fork [--worktree | --no-worktree] [title]";
+pub const WORKTREE_USAGE: &str = "/worktree [list | prune [--dry-run]]";
 pub const RENAME_USAGE: &str = "/rename [title | --reset]";
 pub const PERMISSIONS_USAGE: &str = "/permissions [default|accept-edits|auto|always-approve]";
 const MODEL_USAGE: &str = "/model [provider/id]";
@@ -212,6 +220,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "rewind",
     "resume",
     "fork",
+    "worktree",
     "mcp",
     "mcps",
     "skills",
@@ -230,6 +239,38 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "tasks",
     "quit",
 ];
+
+fn parse_new_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
+    match (parts.next(), parts.next()) {
+        (None, _) => SlashCommand::New { worktree: None },
+        (Some("--worktree"), None) => SlashCommand::New {
+            worktree: Some(true),
+        },
+        (Some("--no-worktree"), None) => SlashCommand::New {
+            worktree: Some(false),
+        },
+        _ => SlashCommand::InvalidUsage {
+            command: "/new",
+            usage: NEW_USAGE,
+        },
+    }
+}
+
+fn parse_worktree_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
+    match (parts.next(), parts.next(), parts.next()) {
+        (None, _, _) | (Some("list"), None, _) => SlashCommand::Worktree(WorktreeSlashAction::List),
+        (Some("prune"), None, _) => {
+            SlashCommand::Worktree(WorktreeSlashAction::Prune { dry_run: false })
+        }
+        (Some("prune"), Some("--dry-run"), None) => {
+            SlashCommand::Worktree(WorktreeSlashAction::Prune { dry_run: true })
+        }
+        _ => SlashCommand::InvalidUsage {
+            command: "/worktree",
+            usage: WORKTREE_USAGE,
+        },
+    }
+}
 
 fn parse_fork_command(line: &str) -> SlashCommand {
     let mut worktree = None;
@@ -436,7 +477,11 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
         "Show or set permission mode",
         Some("[default|accept-edits|auto|always-approve]"),
     ),
-    ("new", "Create a new session", None),
+    (
+        "new",
+        "Create a new session",
+        Some("[--worktree | --no-worktree]"),
+    ),
     ("clear", "Create a new session", None),
     (
         "delete",
@@ -450,6 +495,11 @@ pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
         "fork",
         "Fork this session with an optional title",
         Some("[--worktree | --no-worktree] [title]"),
+    ),
+    (
+        "worktree",
+        "List or prune managed Git worktrees",
+        Some("[list | prune [--dry-run]]"),
     ),
     ("mcp", "List MCP servers", Some("[reconnect <server>]")),
     ("mcps", "List MCP servers", Some("[reconnect <server>]")),
@@ -585,6 +635,7 @@ mod tests {
                 "rewind",
                 "resume",
                 "fork",
+                "worktree",
                 "mcp",
                 "mcps",
                 "skills",
@@ -650,7 +701,19 @@ mod tests {
     fn new_and_delete_are_no_argument_commands() {
         assert!(matches!(
             parse_input("/new"),
-            ParsedInput::Slash(SlashCommand::New)
+            ParsedInput::Slash(SlashCommand::New { worktree: None })
+        ));
+        assert!(matches!(
+            parse_input("/new --worktree"),
+            ParsedInput::Slash(SlashCommand::New {
+                worktree: Some(true)
+            })
+        ));
+        assert!(matches!(
+            parse_input("/new --no-worktree"),
+            ParsedInput::Slash(SlashCommand::New {
+                worktree: Some(false)
+            })
         ));
         assert!(matches!(
             parse_input("/clear"),
@@ -664,7 +727,34 @@ mod tests {
             parse_input("/new extra"),
             ParsedInput::Slash(SlashCommand::InvalidUsage {
                 command: "/new",
-                usage: "/new"
+                usage: NEW_USAGE
+            })
+        ));
+        assert!(matches!(
+            parse_input("/worktree"),
+            ParsedInput::Slash(SlashCommand::Worktree(WorktreeSlashAction::List))
+        ));
+        assert!(matches!(
+            parse_input("/worktree list"),
+            ParsedInput::Slash(SlashCommand::Worktree(WorktreeSlashAction::List))
+        ));
+        assert!(matches!(
+            parse_input("/worktree prune"),
+            ParsedInput::Slash(SlashCommand::Worktree(WorktreeSlashAction::Prune {
+                dry_run: false
+            }))
+        ));
+        assert!(matches!(
+            parse_input("/worktree prune --dry-run"),
+            ParsedInput::Slash(SlashCommand::Worktree(WorktreeSlashAction::Prune {
+                dry_run: true
+            }))
+        ));
+        assert!(matches!(
+            parse_input("/worktree bogus"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/worktree",
+                usage: WORKTREE_USAGE
             })
         ));
         assert!(matches!(
@@ -1015,6 +1105,7 @@ mod tests {
             "/skills reload",
             "/compact",
             "/new",
+            "/worktree",
             "/permissions",
             "/permissions auto",
         ] {

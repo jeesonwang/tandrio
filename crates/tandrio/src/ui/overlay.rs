@@ -92,6 +92,12 @@ pub enum ResumeOverlayUpdate {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeChoiceKind {
+    Fork,
+    New,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayOpen {
     Help {
@@ -131,6 +137,7 @@ pub enum OverlayOpen {
         configured: shell::PermissionMode,
     },
     Fork {
+        kind: WorktreeChoiceKind,
         title: Option<String>,
         dirty: bool,
     },

@@ -358,7 +358,11 @@ fn mode_pickers_advertise_navigation_select_and_close() {
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.overlays.permissions.is_none());
 
-    v.overlays.fork = Some(ForkState::new(None, false));
+    v.overlays.fork = Some(ForkState::new(
+        crate::ui::WorktreeChoiceKind::Fork,
+        None,
+        false,
+    ));
     assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
     v.overlays.fork = None;
 }

@@ -142,6 +142,7 @@ fn delete_confirm_card_shows_permanent_delete_and_return_home_action() {
 fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        kind: crate::ui::WorktreeChoiceKind::Fork,
         title: Some("Alt path".into()),
         dirty: false,
     }));
@@ -150,17 +151,22 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
     assert!(buffer_has(&v, "Use current directory"));
     assert!(buffer_has(&v, "Create new Git worktree"));
     assert!(buffer_has(&v, "clean HEAD under ~/.tandrio/worktrees"));
+    assert!(buffer_has(&v, "Always worktree"));
+    assert!(buffer_has(&v, "Never worktree"));
 
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
         Some(InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::Fork,
             worktree: false,
+            remember: None,
             title: Some("Alt path".into()),
         })
     );
     assert!(!v.overlay_open(OverlayKind::Fork));
 
     v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        kind: crate::ui::WorktreeChoiceKind::Fork,
         title: Some("WT path".into()),
         dirty: true,
     }));
@@ -170,13 +176,16 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
         Some(InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::Fork,
             worktree: true,
+            remember: None,
             title: Some("WT path".into()),
         })
     );
     assert!(!v.overlay_open(OverlayKind::Fork));
 
     v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        kind: crate::ui::WorktreeChoiceKind::Fork,
         title: None,
         dirty: false,
     }));
@@ -185,6 +194,45 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
         Some(InputEvent::ForkCancel)
     );
     assert!(!v.overlay_open(OverlayKind::Fork));
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        kind: crate::ui::WorktreeChoiceKind::New,
+        title: None,
+        dirty: true,
+    }));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "New session"));
+    assert!(buffer_has(&v, "Always worktree"));
+    assert!(buffer_has(&v, "Never worktree"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::New,
+            worktree: true,
+            remember: Some(crate::config::WorktreePreference::Always),
+            title: None,
+        })
+    );
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        kind: crate::ui::WorktreeChoiceKind::New,
+        title: None,
+        dirty: false,
+    }));
+    for _ in 0..3 {
+        assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
+    }
+    assert_eq!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::New,
+            worktree: false,
+            remember: Some(crate::config::WorktreePreference::Never),
+            title: None,
+        })
+    );
 }
 
 #[test]

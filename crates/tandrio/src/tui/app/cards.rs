@@ -370,13 +370,16 @@ impl TuiView {
             .filter(|_| screen.card.height > 0)
         {
             let selected = overlay.selected;
-            card_title = match overlay
-                .title
-                .as_deref()
-                .and_then(crate::input::sanitize_fork_title)
-            {
-                Some(title) => format!("Fork session · {title}"),
-                None => "Fork session".to_string(),
+            card_title = match overlay.kind {
+                crate::ui::WorktreeChoiceKind::New => "New session".to_string(),
+                crate::ui::WorktreeChoiceKind::Fork => match overlay
+                    .title
+                    .as_deref()
+                    .and_then(crate::input::sanitize_fork_title)
+                {
+                    Some(title) => format!("Fork session · {title}"),
+                    None => "Fork session".to_string(),
+                },
             };
             card_body_lines = fork_overlay::render(overlay, inner_w);
             let n = card_body_lines.len();

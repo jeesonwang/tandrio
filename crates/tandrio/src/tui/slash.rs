@@ -117,7 +117,7 @@ const COMMANDS: &[SlashEntry] = &[
         command: "/new",
         help: "Start a new session",
         tab: "/new ",
-        ghost: "",
+        ghost: " [--worktree | --no-worktree]",
     },
     SlashEntry {
         command: "/resume",
@@ -130,6 +130,12 @@ const COMMANDS: &[SlashEntry] = &[
         help: "Fork this session with an optional title",
         tab: "/fork ",
         ghost: " [--worktree | --no-worktree] [title]",
+    },
+    SlashEntry {
+        command: "/worktree",
+        help: "List or prune managed Git worktrees",
+        tab: "/worktree ",
+        ghost: " [list | prune [--dry-run]]",
     },
     SlashEntry {
         command: "/delete",
@@ -557,7 +563,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 24);
+        assert_eq!(slash_matches("/").len(), 25);
     }
 
     #[test]
@@ -612,7 +618,7 @@ mod tests {
                 && changes < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 24);
+        assert_eq!(names.len(), 25);
     }
 
     #[test]
@@ -763,13 +769,24 @@ mod tests {
                     "/permissions ",
                     " [default|accept-edits|auto|always-approve]"
                 ),
-                ("/new", "Start a new session", "/new ", ""),
+                (
+                    "/new",
+                    "Start a new session",
+                    "/new ",
+                    " [--worktree | --no-worktree]"
+                ),
                 ("/resume", "Resume a previous session", "/resume ", ""),
                 (
                     "/fork",
                     "Fork this session with an optional title",
                     "/fork ",
                     " [--worktree | --no-worktree] [title]"
+                ),
+                (
+                    "/worktree",
+                    "List or prune managed Git worktrees",
+                    "/worktree ",
+                    " [list | prune [--dry-run]]"
                 ),
                 ("/delete", "Delete this session", "/delete ", ""),
                 (
@@ -1081,6 +1098,7 @@ mod tests {
                 "/rewind".to_string(),
                 "/reload".to_string(),
                 "/rename".to_string(),
+                "/worktree".to_string(),
                 "/review".to_string()
             ]
         );

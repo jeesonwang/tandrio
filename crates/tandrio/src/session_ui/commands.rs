@@ -6,12 +6,13 @@ use tokio::sync::oneshot;
 
 use crate::config::{
     load_process_catalog_document, write_follow_up_behavior, write_startup_selection,
-    write_top_level_string, write_top_level_u8, ConfigDocument, ConfigWriteError, CredentialPolicy,
-    FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog, DEFAULT_MODEL,
+    write_top_level_string, write_top_level_u8, write_worktree_clone_deps, write_worktree_mode,
+    ConfigDocument, ConfigWriteError, CredentialPolicy, FollowUpBehavior, ProcessEndpointInputs,
+    ProviderCatalog, WorktreePreference, DEFAULT_MODEL,
 };
 use crate::input::{
     parse_input, parse_tui_changes_command, split_continuation, ParsedInput, SlashCommand,
-    TuiChangesCommand, SKILL_GONE,
+    TuiChangesCommand, WorktreeSlashAction, SKILL_GONE,
 };
 use crate::settings_menu::{
     cycle, startup_choices, startup_selection, SettingId, SettingsSnapshot,
@@ -19,6 +20,7 @@ use crate::settings_menu::{
 use crate::tui::{permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind};
 use crate::ui::{
     OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh, SessionView,
+    WorktreeChoiceKind,
 };
 use tools::PermissionDecision;
 
@@ -33,10 +35,11 @@ use super::overlay_build::{
 };
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
-    cancellable_busy, dismiss_delete_overlay, handle_exit_with_warnings,
+    cancellable_busy, delete_pending, dismiss_delete_overlay, handle_exit_with_warnings,
     has_active_background_tasks, reject_compact_message, reject_fork_message,
     reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
-    session_busy, session_is_empty, start_fork_replace, start_rewind, SessionReplaceRequest,
+    session_busy, session_is_empty, start_fork_replace, start_rewind, NewWorktreeSpec,
+    PostReplaceAction, SessionReplaceRequest,
 };
 use super::UiOperation;
 
@@ -80,6 +83,8 @@ fn settings_snapshot(rt: &SessionRuntime) -> SettingsSnapshot {
         run_edit: rt.run_edit,
         show_timestamps: rt.show_timestamps,
         theme: rt.theme,
+        worktree_mode: rt.worktree_mode,
+        worktree_clone_deps: rt.worktree_clone_deps,
     }
 }
 
@@ -87,7 +92,7 @@ fn toast_config(view: &mut dyn SessionView, text: &str) {
     session_operation_error(view, text);
 }
 
-fn write_or_toast(
+pub(crate) fn write_or_toast(
     path: Option<&Path>,
     view: &mut dyn SessionView,
     write: impl FnOnce(&Path) -> Result<(), ConfigWriteError>,
@@ -105,7 +110,7 @@ fn write_or_toast(
     }
 }
 
-fn refresh_settings_if_open(rt: &SessionRuntime, view: &mut dyn SessionView) {
+pub(crate) fn refresh_settings_if_open(rt: &SessionRuntime, view: &mut dyn SessionView) {
     if view.overlay_open(OverlayKind::Settings) {
         let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Settings {
             snapshot: settings_snapshot(rt),
@@ -197,6 +202,125 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
 }
 
 impl SessionRuntime {
+    pub(super) async fn probe_git_state(cwd: std::path::PathBuf) -> (bool, bool) {
+        tokio::task::spawn_blocking(move || {
+            let in_git = crate::worktree::is_git_repo(&cwd);
+            let dirty = in_git && crate::worktree::is_git_dirty(&cwd);
+            (in_git, dirty)
+        })
+        .await
+        .unwrap_or((false, false))
+    }
+
+    pub(super) async fn check_fork_preconditions(&mut self, view: &mut dyn SessionView) -> bool {
+        if self.active_ask.is_some() || !self.queued_asks.is_empty() {
+            session_operation_error(view, "cannot fork while a permission prompt is pending");
+            return false;
+        }
+        if self.replace_phase.is_some() || delete_pending(&self.delete_rx, &self.after_cancel) {
+            session_operation_error(view, "session operation in progress");
+            return false;
+        }
+        if self.reload_rx.is_some() {
+            session_operation_error(view, "cannot fork while reload is running");
+            return false;
+        }
+        let tasks_busy = has_active_background_tasks(&self.handle);
+        if session_busy(
+            &self.queue,
+            &self.compact_rx,
+            &self.rewind_rx,
+            &self.pending_model_switch,
+        ) || tasks_busy
+        {
+            session_operation_error(
+                view,
+                reject_fork_message(
+                    self.compact_rx.is_some(),
+                    self.rewind_rx.is_some(),
+                    self.pending_model_switch.is_some(),
+                    tasks_busy,
+                ),
+            );
+            return false;
+        }
+        if session_is_empty(&self.handle).await {
+            session_operation_error(view, "cannot fork an empty session");
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn persist_worktree_preference(
+        &mut self,
+        pref: WorktreePreference,
+        view: &mut dyn SessionView,
+    ) {
+        if write_or_toast(self.config_path.as_deref(), view, |path| {
+            write_worktree_mode(path, pref)
+        }) {
+            self.worktree_mode = pref;
+            refresh_settings_if_open(self, view);
+        }
+    }
+
+    pub(super) async fn start_new_session(
+        &mut self,
+        worktree: bool,
+        source_dirty: bool,
+        view: &mut dyn SessionView,
+    ) {
+        let current_empty = session_is_empty(&self.handle).await;
+        if !worktree && current_empty && self.pending_model_switch.is_none() {
+            if self.status.effort_auto {
+                let _ = self.handle.set_effort_auto(false).await;
+                self.status.effort_auto = self.handle.effort_auto();
+                publish_model_footer(view, &self.status, &self.catalog);
+            }
+            return;
+        }
+        self.cancel_resume_scan();
+        let cwd = self.handle.cwd();
+        // Moving into a new worktree leaves the current directory; drop the
+        // current session if nothing was ever said in it, as `/resume` does.
+        let abandon_path = (worktree && current_empty).then(|| self.handle.session_path());
+        let (create_worktree, post_replace, target_cwd) = if worktree {
+            (
+                Some(NewWorktreeSpec {
+                    source_cwd: cwd.clone(),
+                    session_path: self.handle.session_path(),
+                    clone_deps: self.worktree_clone_deps,
+                }),
+                PostReplaceAction::NewWorktree {
+                    source_cwd: cwd,
+                    source_dirty,
+                },
+                None,
+            )
+        } else {
+            (None, PostReplaceAction::None, Some(cwd))
+        };
+        request_session_replace(
+            SessionReplaceRequest {
+                operation: UiOperation::Clearing,
+                cwd: target_cwd,
+                resume_path: None,
+                abandon_path,
+                create_worktree,
+                post_replace,
+            },
+            &self.handle,
+            &self.queue,
+            &self.compact_rx,
+            &self.rewind_rx,
+            &self.pending_model_switch,
+            &mut self.cancel_wait,
+            &mut self.replace_phase,
+            &self.factory,
+            view,
+        );
+    }
+
     pub(super) async fn change_permission_mode(
         &mut self,
         view: &mut dyn SessionView,
@@ -364,6 +488,26 @@ pub(crate) fn apply_setting_cycle(
             } else {
                 rt.theme = next.theme;
                 view.set_theme(next.theme);
+                true
+            }
+        }
+        SettingId::WorktreeMode => {
+            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+                write_worktree_mode(path, next.worktree_mode)
+            }) {
+                false
+            } else {
+                rt.worktree_mode = next.worktree_mode;
+                true
+            }
+        }
+        SettingId::WorktreeCloneDeps => {
+            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+                write_worktree_clone_deps(path, next.worktree_clone_deps)
+            }) {
+                false
+            } else {
+                rt.worktree_clone_deps = next.worktree_clone_deps;
                 true
             }
         }
@@ -677,48 +821,10 @@ impl SessionRuntime {
                 open_session_picker(self, view);
             }
             ParsedInput::Slash(SlashCommand::Fork { worktree, title }) => {
-                if self.active_ask.is_some() || !self.queued_asks.is_empty() {
-                    session_operation_error(
-                        view,
-                        "cannot fork while a permission prompt is pending",
-                    );
+                if !self.check_fork_preconditions(view).await {
                     return None;
                 }
-                if self.reload_rx.is_some() {
-                    session_operation_error(view, "cannot fork while reload is running");
-                    return None;
-                }
-                let tasks_busy = has_active_background_tasks(&self.handle);
-                if session_busy(
-                    &self.queue,
-                    &self.compact_rx,
-                    &self.rewind_rx,
-                    &self.pending_model_switch,
-                ) || tasks_busy
-                {
-                    session_operation_error(
-                        view,
-                        reject_fork_message(
-                            self.compact_rx.is_some(),
-                            self.rewind_rx.is_some(),
-                            self.pending_model_switch.is_some(),
-                            tasks_busy,
-                        ),
-                    );
-                    return None;
-                }
-                if session_is_empty(&self.handle).await {
-                    session_operation_error(view, "cannot fork an empty session");
-                    return None;
-                }
-                let cwd = self.handle.cwd();
-                let (in_git, dirty) = tokio::task::spawn_blocking(move || {
-                    let in_git = crate::worktree::is_git_repo(&cwd);
-                    let dirty = in_git && crate::worktree::is_git_dirty(&cwd);
-                    (in_git, dirty)
-                })
-                .await
-                .unwrap_or((false, false));
+                let (in_git, dirty) = Self::probe_git_state(self.handle.cwd()).await;
                 match worktree {
                     Some(true) if !in_git => {
                         session_operation_error(
@@ -731,6 +837,7 @@ impl SessionRuntime {
                         start_fork_replace(
                             &self.handle,
                             wt,
+                            self.worktree_clone_deps,
                             wt && dirty,
                             title,
                             &self.factory,
@@ -743,6 +850,7 @@ impl SessionRuntime {
                         start_fork_replace(
                             &self.handle,
                             false,
+                            self.worktree_clone_deps,
                             false,
                             title,
                             &self.factory,
@@ -750,16 +858,26 @@ impl SessionRuntime {
                             view,
                         );
                     }
-                    None => {
-                        if view.overlay(OverlayCommand::Open(OverlayOpen::Fork {
-                            title: title.clone(),
-                            dirty,
-                        })) == OverlayAck::Unhosted
-                        {
+                    None => match self.worktree_mode {
+                        WorktreePreference::Always => {
+                            self.cancel_resume_scan();
+                            start_fork_replace(
+                                &self.handle,
+                                true,
+                                self.worktree_clone_deps,
+                                dirty,
+                                title,
+                                &self.factory,
+                                &mut self.replace_phase,
+                                view,
+                            );
+                        }
+                        WorktreePreference::Never => {
                             self.cancel_resume_scan();
                             start_fork_replace(
                                 &self.handle,
                                 false,
+                                self.worktree_clone_deps,
                                 false,
                                 title,
                                 &self.factory,
@@ -767,7 +885,27 @@ impl SessionRuntime {
                                 view,
                             );
                         }
-                    }
+                        WorktreePreference::Ask => {
+                            if view.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+                                kind: WorktreeChoiceKind::Fork,
+                                title: title.clone(),
+                                dirty,
+                            })) == OverlayAck::Unhosted
+                            {
+                                self.cancel_resume_scan();
+                                start_fork_replace(
+                                    &self.handle,
+                                    false,
+                                    self.worktree_clone_deps,
+                                    false,
+                                    title,
+                                    &self.factory,
+                                    &mut self.replace_phase,
+                                    view,
+                                );
+                            }
+                        }
+                    },
                 }
             }
             ParsedInput::Slash(SlashCommand::Compact { focus }) => {
@@ -846,38 +984,101 @@ impl SessionRuntime {
                     points: picks,
                 }));
             }
-            ParsedInput::Slash(SlashCommand::New | SlashCommand::Clear) => {
+            ParsedInput::Slash(SlashCommand::New { worktree }) => {
+                if self.replace_phase.is_some()
+                    || delete_pending(&self.delete_rx, &self.after_cancel)
+                {
+                    session_operation_error(view, "session operation in progress");
+                    return None;
+                }
+                if self.reload_rx.is_some() {
+                    session_operation_error(
+                        view,
+                        "cannot start a new session while reload is running",
+                    );
+                    return None;
+                }
+                let skip_probe = matches!(worktree, Some(false))
+                    || (worktree.is_none() && self.worktree_mode == WorktreePreference::Never);
+                if skip_probe {
+                    // Staying in place never needs Git state; avoid a blocking
+                    // `git status` on large repositories.
+                    self.start_new_session(false, false, view).await;
+                    return None;
+                }
+                let (in_git, dirty) = Self::probe_git_state(self.handle.cwd()).await;
+                match worktree {
+                    Some(true) if !in_git => {
+                        session_operation_error(
+                            view,
+                            "cannot create worktree: not in a git repository",
+                        );
+                    }
+                    Some(true) => {
+                        self.start_new_session(true, dirty, view).await;
+                    }
+                    Some(false) => {
+                        self.start_new_session(false, false, view).await;
+                    }
+                    None if !in_git => {
+                        self.start_new_session(false, false, view).await;
+                    }
+                    None => match self.worktree_mode {
+                        WorktreePreference::Always => {
+                            self.start_new_session(true, dirty, view).await;
+                        }
+                        WorktreePreference::Never => {
+                            self.start_new_session(false, false, view).await;
+                        }
+                        WorktreePreference::Ask => {
+                            if view.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+                                kind: WorktreeChoiceKind::New,
+                                title: None,
+                                dirty,
+                            })) == OverlayAck::Unhosted
+                            {
+                                self.start_new_session(false, false, view).await;
+                            }
+                        }
+                    },
+                }
+            }
+            ParsedInput::Slash(SlashCommand::Clear) => {
                 if self.reload_rx.is_some() {
                     session_operation_error(view, "cannot clear while reload is running");
                     return None;
                 }
-                if session_is_empty(&self.handle).await && self.pending_model_switch.is_none() {
-                    if self.status.effort_auto {
-                        let _ = self.handle.set_effort_auto(false).await;
-                        self.status.effort_auto = self.handle.effort_auto();
-                        publish_model_footer(view, &self.status, &self.catalog);
-                    }
+                self.start_new_session(false, false, view).await;
+            }
+            ParsedInput::Slash(SlashCommand::Worktree(action)) => {
+                if self.worktree_rx.is_some() {
+                    session_operation_error(view, "worktree command already in progress");
                     return None;
                 }
-                self.cancel_resume_scan();
-                request_session_replace(
-                    SessionReplaceRequest {
-                        operation: UiOperation::Clearing,
-                        cwd: Some(self.handle.cwd()),
-                        resume_path: None,
-                        abandon_path: None,
-                        post_replace: super::session_ops::PostReplaceAction::None,
-                    },
-                    &self.handle,
-                    &self.queue,
-                    &self.compact_rx,
-                    &self.rewind_rx,
-                    &self.pending_model_switch,
-                    &mut self.cancel_wait,
-                    &mut self.replace_phase,
-                    &self.factory,
-                    view,
-                );
+                let tandrio_dir = match super::session_ops::tandrio_dir_for_session_path(
+                    &self.handle.session_path(),
+                ) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        session_operation_error(view, &err);
+                        return None;
+                    }
+                };
+                let (tx, rx) = oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let result = match action {
+                        WorktreeSlashAction::List => {
+                            crate::worktree::list_managed_worktrees(&tandrio_dir)
+                                .map(|entries| crate::worktree::format_worktree_list(&entries))
+                        }
+                        WorktreeSlashAction::Prune { dry_run } => {
+                            crate::worktree::prune_managed_worktrees(&tandrio_dir, dry_run)
+                                .map(|report| crate::worktree::format_prune_report(&report))
+                        }
+                    };
+                    let _ = tx.send(result);
+                });
+                self.worktree_rx = Some(rx);
             }
             ParsedInput::Slash(SlashCommand::Delete) => {
                 if self.rewind_rx.is_some() {

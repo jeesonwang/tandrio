@@ -4808,6 +4808,7 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
         events: dummy_rx,
         items: snap_items,
         worktree_root: None,
+        worktree_warnings: Vec::new(),
     };
 
     let mut view = TuiView::headless_for_test(100, 24);

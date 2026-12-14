@@ -76,6 +76,7 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
         (
             OverlayKind::Fork,
             OverlayOpen::Fork {
+                kind: crate::ui::WorktreeChoiceKind::Fork,
                 title: Some("Branch".into()),
                 dirty: false,
             },
@@ -386,6 +387,7 @@ fn lightweight_fork_card_keeps_choices_and_mouse_hits_aligned_after_resize() {
     for (width, height) in [(118, 34), (52, 18), (42, 12)] {
         let mut v = TuiView::headless_for_test(118, 34);
         v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+            kind: crate::ui::WorktreeChoiceKind::Fork,
             title: Some("Branch".into()),
             dirty: false,
         }));
@@ -404,7 +406,9 @@ fn lightweight_fork_card_keeps_choices_and_mouse_hits_aligned_after_resize() {
         assert_eq!(
             v.handle_crossterm(key_enter()),
             Some(InputEvent::ForkConfirm {
+                kind: crate::ui::WorktreeChoiceKind::Fork,
                 worktree: true,
+                remember: None,
                 title: Some("Branch".into()),
             })
         );
@@ -423,6 +427,7 @@ fn lightweight_operation_errors_stay_above_the_composer() {
                 initial: "title".into(),
             },
             OverlayOpen::Fork {
+                kind: crate::ui::WorktreeChoiceKind::Fork,
                 title: None,
                 dirty: false,
             },

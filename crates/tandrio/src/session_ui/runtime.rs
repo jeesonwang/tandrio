@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{
     available_provider_count, FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog,
-    RunEditCards, ShowTimestamps, ThemePreference,
+    RunEditCards, ShowTimestamps, ThemePreference, WorktreePreference,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::settings_menu::StartupWrite;
@@ -756,6 +756,7 @@ pub(crate) struct SessionRuntime {
     pub skill_toggle_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pub skills_cache: Vec<SkillInfo>,
     pub reload_rx: Option<oneshot::Receiver<Result<String, String>>>,
+    pub worktree_rx: Option<oneshot::Receiver<Result<String, String>>>,
     pub delete_rx: Option<oneshot::Receiver<Result<(), shell::DeleteError>>>,
     pub pending_model_switch: Option<PendingModelSwitch>,
     pub pending_delete: bool,
@@ -777,6 +778,8 @@ pub(crate) struct SessionRuntime {
     pub theme: ThemePreference,
     pub run_edit: RunEditCards,
     pub show_timestamps: ShowTimestamps,
+    pub worktree_mode: WorktreePreference,
+    pub worktree_clone_deps: bool,
     pub live_auto_compact_threshold: Arc<AtomicU8>,
     pub route_memory: RouteMemory,
     pub effective_permission: PermissionModeViewState,

@@ -269,8 +269,8 @@ impl OverlayHost {
                 self.permissions = Some(PermissionsState::new(current, configured));
                 OverlayAck::Hosted
             }
-            OverlayOpen::Fork { title, dirty } => {
-                self.fork = Some(ForkState::new(title, dirty));
+            OverlayOpen::Fork { kind, title, dirty } => {
+                self.fork = Some(ForkState::new(kind, title, dirty));
                 OverlayAck::Hosted
             }
             OverlayOpen::Rename { initial } => {
@@ -946,7 +946,11 @@ impl OverlayHost {
                 .as_ref()
                 .map(|_| permissions::PERMISSION_CHOICES.len())
                 .unwrap_or(0),
-            fork_rows: self.fork.as_ref().map(|_| 2).unwrap_or(0),
+            fork_rows: self
+                .fork
+                .as_ref()
+                .map(|_| fork::FORK_CHOICE_COUNT)
+                .unwrap_or(0),
             rename_rows: self.rename.as_ref().map(|_| 1).unwrap_or(0),
             rewind_rows: self
                 .rewind

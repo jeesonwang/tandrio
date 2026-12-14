@@ -2035,6 +2035,11 @@ mod tests {
         box_.move_slash(1);
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
+            Some("/worktree")
+        );
+        box_.move_slash(1);
+        assert_eq!(
+            box_.selected_slash().as_ref().map(|e| e.command()),
             Some("/review")
         );
         box_.tab_complete();

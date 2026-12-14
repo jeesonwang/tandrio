@@ -58,6 +58,8 @@ fn leaf_id(id: SettingId) -> &'static str {
         SettingId::RunEdit => "run-edit",
         SettingId::Timestamps => "timestamps",
         SettingId::Theme => "theme",
+        SettingId::WorktreeMode => "worktree-mode",
+        SettingId::WorktreeCloneDeps => "worktree-clone-deps",
     }
 }
 
@@ -70,6 +72,8 @@ fn id_from(item_id: &str) -> Option<SettingId> {
         "run-edit" => SettingId::RunEdit,
         "timestamps" => SettingId::Timestamps,
         "theme" => SettingId::Theme,
+        "worktree-mode" => SettingId::WorktreeMode,
+        "worktree-clone-deps" => SettingId::WorktreeCloneDeps,
         _ => return None,
     })
 }
@@ -97,6 +101,14 @@ fn value_text(snapshot: &SettingsSnapshot, id: SettingId) -> String {
         SettingId::RunEdit => snapshot.run_edit.as_str().to_string(),
         SettingId::Timestamps => snapshot.show_timestamps.as_str().to_string(),
         SettingId::Theme => snapshot.theme.as_str().to_string(),
+        SettingId::WorktreeMode => snapshot.worktree_mode.as_str().to_string(),
+        SettingId::WorktreeCloneDeps => {
+            if snapshot.worktree_clone_deps {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            }
+        }
     }
 }
 
@@ -647,6 +659,8 @@ pub(crate) fn sample_snapshot() -> SettingsSnapshot {
         run_edit: crate::config::RunEditCards::Expanded,
         show_timestamps: crate::config::ShowTimestamps::On,
         theme: crate::config::ThemePreference::Oscura,
+        worktree_mode: crate::config::WorktreePreference::Ask,
+        worktree_clone_deps: true,
     }
 }
 

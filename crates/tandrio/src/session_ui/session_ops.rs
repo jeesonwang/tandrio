@@ -31,6 +31,13 @@ pub(crate) struct SessionOpenTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NewWorktreeSpec {
+    pub(crate) source_cwd: PathBuf,
+    pub(crate) session_path: PathBuf,
+    pub(crate) clone_deps: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PostReplaceAction {
     None,
     Forked {
@@ -38,6 +45,10 @@ pub(crate) enum PostReplaceAction {
         source_cwd: PathBuf,
         title: Option<String>,
         into_worktree: bool,
+        source_dirty: bool,
+    },
+    NewWorktree {
+        source_cwd: PathBuf,
         source_dirty: bool,
     },
 }
@@ -48,6 +59,7 @@ pub(crate) struct SessionReplaceRequest {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) resume_path: Option<PathBuf>,
     pub(crate) abandon_path: Option<PathBuf>,
+    pub(crate) create_worktree: Option<NewWorktreeSpec>,
     pub(crate) post_replace: PostReplaceAction,
 }
 
@@ -117,6 +129,7 @@ pub(crate) struct PreparedSession {
     pub(crate) events: SessionEventReceiver,
     pub(crate) items: chat::HistorySnapshot,
     pub(crate) worktree_root: Option<PathBuf>,
+    pub(crate) worktree_warnings: Vec<String>,
 }
 
 impl PreparedSession {
@@ -135,6 +148,7 @@ impl PreparedSession {
                 events,
                 items,
                 worktree_root: None,
+                worktree_warnings: Vec::new(),
             }),
             Err(err) => {
                 guard.discard().await;
@@ -186,10 +200,14 @@ pub(crate) fn enter_creating(
     request: SessionReplaceRequest,
     factory: &SessionFactory,
 ) -> SessionReplacePhase {
-    let future = factory(SessionOpenTarget {
-        cwd: request.cwd.clone(),
-        resume_path: request.resume_path.clone(),
-    });
+    let future = if let Some(spec) = request.create_worktree.clone() {
+        Box::pin(execute_new_worktree_replace(spec, factory.clone()))
+    } else {
+        factory(SessionOpenTarget {
+            cwd: request.cwd.clone(),
+            resume_path: request.resume_path.clone(),
+        })
+    };
     SessionReplacePhase::Creating { request, future }
 }
 
@@ -892,7 +910,10 @@ where
     .await
     {
         Ok(mut prepared) => {
-            prepared.worktree_root = committed_wt.map(|wt| wt.root);
+            if let Some(wt) = committed_wt {
+                prepared.worktree_root = Some(wt.root);
+                prepared.worktree_warnings = wt.setup.warnings;
+            }
             Ok(prepared)
         }
         Err(err) => {
@@ -904,11 +925,60 @@ where
     }
 }
 
+async fn execute_new_worktree_replace(
+    spec: NewWorktreeSpec,
+    factory: SessionFactory,
+) -> Result<PreparedSession, String> {
+    let tandrio_dir = tandrio_dir_for_session_path(&spec.session_path)?;
+    let wt_base = tandrio_dir.join("worktrees");
+    let wt_cwd = spec.source_cwd;
+    let clone_deps = spec.clone_deps;
+    let mut created_guard = tokio::task::spawn_blocking(move || {
+        crate::worktree::create_detached_worktree_with_options(&wt_base, &wt_cwd, clone_deps)
+            .map(|wt| WorktreeRollbackGuard(Some(wt)))
+    })
+    .await
+    .map_err(|err| format!("worktree task failed: {err}"))??;
+
+    let target_cwd = created_guard
+        .0
+        .as_ref()
+        .map(|wt| wt.cwd.clone())
+        .ok_or_else(|| "created worktree missing".to_string())?;
+    let canonical_cwd = match tokio::fs::canonicalize(&target_cwd).await {
+        Ok(path) => path,
+        Err(err) => {
+            return Err(rollback_with_context(
+                &mut created_guard,
+                format!("cannot resolve target cwd: {err}"),
+            )
+            .await);
+        }
+    };
+
+    match factory(SessionOpenTarget {
+        cwd: Some(canonical_cwd),
+        resume_path: None,
+    })
+    .await
+    {
+        Ok(mut prepared) => {
+            if let Some(wt) = created_guard.take() {
+                prepared.worktree_root = Some(wt.root);
+                prepared.worktree_warnings = wt.setup.warnings;
+            }
+            Ok(prepared)
+        }
+        Err(err) => Err(rollback_with_context(&mut created_guard, err).await),
+    }
+}
+
 async fn execute_fork_replace(
     src_cwd: PathBuf,
     session_path: PathBuf,
     fork_handle: shell::ForkHandle,
     worktree: bool,
+    clone_deps: bool,
     factory: SessionFactory,
 ) -> Result<PreparedSession, String> {
     let tandrio_dir = tandrio_dir_for_session_path(&session_path)?;
@@ -916,7 +986,7 @@ async fn execute_fork_replace(
         let wt_base = tandrio_dir.join("worktrees");
         let wt_cwd = src_cwd.clone();
         tokio::task::spawn_blocking(move || {
-            crate::worktree::create_detached_worktree(&wt_base, &wt_cwd)
+            crate::worktree::create_detached_worktree_with_options(&wt_base, &wt_cwd, clone_deps)
                 .map(|wt| WorktreeRollbackGuard(Some(wt)))
         })
         .await
@@ -941,9 +1011,11 @@ async fn execute_fork_replace(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_fork_replace(
     handle: &SessionHandle,
     worktree: bool,
+    clone_deps: bool,
     source_dirty: bool,
     title: Option<String>,
     factory: &SessionFactory,
@@ -965,6 +1037,7 @@ pub(crate) fn start_fork_replace(
         cwd: None,
         resume_path: None,
         abandon_path: None,
+        create_worktree: None,
         post_replace: PostReplaceAction::Forked {
             source_id: handle.session_id(),
             source_cwd: handle.cwd(),
@@ -978,6 +1051,7 @@ pub(crate) fn start_fork_replace(
         handle.session_path(),
         fork_handle,
         worktree,
+        clone_deps,
         factory.clone(),
     ));
     let phase = SessionReplacePhase::Creating { request, future };
@@ -1039,9 +1113,16 @@ pub(crate) async fn handle_exit_with_warnings(
         wait_cancel_ack(handle).await;
     }
     if session_is_empty(handle).await {
+        let deleted_path = handle.session_path();
+        let deleted_cwd = handle.cwd();
         match handle.delete_detailed().await {
             Ok(()) => {
-                return retire_session_with_warnings(handle).await;
+                let mut warnings = retire_session_with_warnings(handle).await;
+                // An empty session that is auto-deleted on exit is still a deletion:
+                // reclaim its managed worktree under the same safety rules.
+                warnings
+                    .extend(cleanup_worktree_after_session_delete(deleted_path, deleted_cwd).await);
+                return warnings;
             }
             Err(err) => {
                 let delete_warning = if err.message.starts_with("session delete failed:") {
@@ -1056,6 +1137,20 @@ pub(crate) async fn handle_exit_with_warnings(
         }
     }
     shutdown_exit_with_warnings(handle, false).await
+}
+
+/// Apply managed-worktree cleanup for a session that was just deleted and
+/// return a user-facing warning when the worktree had to be retained.
+pub(crate) async fn cleanup_worktree_after_session_delete(
+    session_path: PathBuf,
+    cwd: PathBuf,
+) -> Option<String> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::worktree::cleanup_managed_worktree_for_deleted_session(&session_path, &cwd)
+    })
+    .await
+    .ok()?;
+    crate::worktree::format_managed_worktree_cleanup_warning(&outcome)
 }
 
 pub(crate) async fn shutdown_exit_with_warnings(
@@ -1523,6 +1618,7 @@ mod tests {
             cwd: wt_root.clone(),
             source_root: root.join("missing-repo"),
             head_sha: "deadbeef".into(),
+            setup: Default::default(),
         }));
         let factory: super::SessionFactory =
             std::sync::Arc::new(|_| Box::pin(async { Err("unused".to_string()) }));
@@ -1552,6 +1648,7 @@ mod tests {
             cwd: wt_unpub.clone(),
             source_root: root.join("not-a-git-repo"),
             head_sha: "deadbeef".into(),
+            setup: Default::default(),
         }));
         let err = super::finalize_fork_with_worktree(
             unpub_guard,
@@ -1604,6 +1701,7 @@ mod tests {
             cwd: wt_root.clone(),
             source_root: root.join("missing-repo"),
             head_sha: "deadbeef".into(),
+            setup: Default::default(),
         }));
         let factory: super::SessionFactory =
             std::sync::Arc::new(|_| Box::pin(async { Err("unused".to_string()) }));

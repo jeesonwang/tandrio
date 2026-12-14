@@ -63,6 +63,7 @@ pub struct AppConfig {
     pub role_catalog: RoleCatalog,
     pub tools: tools::ToolsConfig,
     pub small_model: Option<shell::RouteSnapshot>,
+    pub worktree: WorktreeConfig,
     pub(crate) subagent_origins: SubagentOrigins,
     pub(crate) permission_rules_origin: Option<ConfigValueOrigin>,
     pub(crate) writable_roots_origin: Option<ConfigValueOrigin>,
@@ -116,6 +117,7 @@ impl PartialEq for AppConfig {
             && self.role_catalog == other.role_catalog
             && self.tools == other.tools
             && route_snapshots_eq(self.small_model.as_ref(), other.small_model.as_ref())
+            && self.worktree == other.worktree
             && self.subagent_origins == other.subagent_origins
             && self.permission_rules_origin == other.permission_rules_origin
             && self.writable_roots_origin == other.writable_roots_origin
@@ -238,6 +240,58 @@ impl ShowTimestamps {
 
     pub fn enabled(self) -> bool {
         matches!(self, Self::On)
+    }
+}
+
+/// Persisted worktree preference for `/new` and `/fork` inside Git repositories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorktreePreference {
+    #[default]
+    Ask,
+    Always,
+    Never,
+}
+
+impl WorktreePreference {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    pub(super) fn parse_opt(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("ask") {
+            Some(Self::Ask)
+        } else if trimmed.eq_ignore_ascii_case("always") {
+            Some(Self::Always)
+        } else if trimmed.eq_ignore_ascii_case("never") {
+            Some(Self::Never)
+        } else {
+            None
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        Self::parse_opt(raw).unwrap_or(Self::Ask)
+    }
+}
+
+/// Worktree preferences loaded from `[worktree]` in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorktreeConfig {
+    pub mode: WorktreePreference,
+    pub clone_deps: bool,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            mode: WorktreePreference::Ask,
+            clone_deps: true,
+        }
     }
 }
 
@@ -575,6 +629,14 @@ pub(super) struct FileConfig {
     pub(super) tools: Option<toml::Value>,
     #[serde(default)]
     pub(super) small_model: Option<toml::Value>,
+    #[serde(default)]
+    pub(super) worktree: WorktreeFileConfig,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct WorktreeFileConfig {
+    pub(super) mode: Option<toml::Value>,
+    pub(super) clone_deps: Option<toml::Value>,
 }
 
 pub(super) const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
@@ -622,6 +684,7 @@ pub(super) const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "extra_headers",
     "env_http_headers",
     "acp",
+    "worktree",
 ];
 
 #[derive(Default, Deserialize)]
@@ -1284,6 +1347,37 @@ pub(super) fn parse_show_timestamps(
     }
 }
 
+pub(super) fn parse_worktree_config(raw: &WorktreeFileConfig) -> (WorktreeConfig, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mode = match raw.mode.as_ref() {
+        None => WorktreePreference::Ask,
+        Some(value) => match value.as_str().and_then(WorktreePreference::parse_opt) {
+            Some(mode) => mode,
+            None => {
+                warnings.push(
+                    "config [worktree].mode must be \"ask\", \"always\", or \"never\"; defaulting to \"ask\""
+                        .to_string(),
+                );
+                WorktreePreference::Ask
+            }
+        },
+    };
+    let clone_deps = match raw.clone_deps.as_ref() {
+        None => true,
+        Some(value) => match value.as_bool() {
+            Some(b) => b,
+            None => {
+                warnings.push(
+                    "config [worktree].clone_deps must be a boolean; defaulting to true"
+                        .to_string(),
+                );
+                true
+            }
+        },
+    };
+    (WorktreeConfig { mode, clone_deps }, warnings)
+}
+
 pub(super) fn parse_file(doc: &super::ConfigDocument) -> Result<FileConfig, ConfigError> {
     doc.decode()
 }
@@ -1417,5 +1511,51 @@ task_log_session_limit_mib = 100
         assert_eq!(cfg.show_timestamps, ShowTimestamps::On);
         let cfg = load_config(&settings_cli(), &settings_env(), None).unwrap();
         assert_eq!(cfg.show_timestamps, ShowTimestamps::On);
+    }
+
+    #[test]
+    fn worktree_config_invalid_values_fall_back_with_warnings() {
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some("[worktree]\nmode = \"bogus\"\nclone_deps = \"yes\"\n"),
+        )
+        .expect("invalid worktree values should fall back with warnings");
+        assert_eq!(cfg.worktree.mode, super::WorktreePreference::Ask);
+        assert!(cfg.worktree.clone_deps);
+        assert!(
+            cfg.catalog
+                .warnings
+                .iter()
+                .any(|w| w.contains("[worktree].mode")),
+            "{:?}",
+            cfg.catalog.warnings
+        );
+        assert!(
+            cfg.catalog
+                .warnings
+                .iter()
+                .any(|w| w.contains("[worktree].clone_deps")),
+            "{:?}",
+            cfg.catalog.warnings
+        );
+
+        let valid = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some("[worktree]\nmode = \"always\"\nclone_deps = false\n"),
+        )
+        .unwrap();
+        assert_eq!(valid.worktree.mode, super::WorktreePreference::Always);
+        assert!(!valid.worktree.clone_deps);
+        assert!(
+            valid
+                .catalog
+                .warnings
+                .iter()
+                .all(|w| !w.contains("[worktree]")),
+            "{:?}",
+            valid.catalog.warnings
+        );
     }
 }
