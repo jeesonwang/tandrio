@@ -963,7 +963,8 @@ impl NonblockingFd {
             None => (None, None, None),
         };
         Ok(Self(
-            tokio::io::unix::AsyncFd::new(owned)?,
+            // SAFETY: `owned` is a valid, open OwnedFd dedicated exclusively to this AsyncFd for its lifetime.
+            unsafe { tokio::io::unix::AsyncFd::register(owned)? },
             progress,
             watch,
             owners,

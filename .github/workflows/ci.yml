@@ -77,6 +77,9 @@ jobs:
     name: Advisories & Licenses
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -118,8 +121,10 @@ jobs:
       - name: Ensure ripgrep (macOS)
         if: runner.os == 'macOS'
         run: command -v rg >/dev/null || brew install ripgrep
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
       - name: Run shard unit, integration, and doc tests
-        run: cargo test --locked ${{ matrix.shard.packages }} -- --test-threads=4
+        run: cargo test --locked --no-fail-fast ${{ matrix.shard.packages }} -- --test-threads=4
 
   install-smoke:
     name: Install & CLI Smoke

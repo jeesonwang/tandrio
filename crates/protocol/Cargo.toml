@@ -3,6 +3,7 @@ name = "protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 description = "Protocol-agnostic conversation types and API encoders for Tandrio"

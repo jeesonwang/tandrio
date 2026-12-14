@@ -225,6 +225,7 @@ struct Child {
     v2: V2Events,
     text: String,
     announced: bool,
+    last_native_announcement: Option<[u8; 32]>,
     transaction: Option<ChildTransaction>,
     translator_hold: Option<protocol::ContentReservation>,
     source_hold: Option<protocol::ContentReservation>,
@@ -915,6 +916,7 @@ impl SubagentProjection {
                 v2,
                 text: String::new(),
                 announced: false,
+                last_native_announcement: None,
                 transaction: None,
                 translator_hold: None,
                 source_hold: None,
@@ -1054,6 +1056,21 @@ impl SubagentProjection {
         queue.commit(row);
         Ok(ticket)
     }
+    fn native_announcement_payload(child: &Child) -> Value {
+        let a = &child.association;
+        let mut update = json!({"sessionUpdate":"subagent_update","sessionId":child.wire,"title":a.snapshot.task_line,"capabilities":if a.cancellable {json!({"cancel":{}})}else{Value::Null},"state":{"state":if a.cancellable {"running"}else{"idle"}}});
+        if let Some(message) = &a.snapshot.message {
+            update["description"] = json!(message);
+        }
+        update
+    }
+    fn native_announcement_digest(update: &Value) -> [u8; 32] {
+        let bytes = serde_json::to_vec(update).unwrap_or_default();
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
     fn announce(
         &self,
         root: &SessionHandle,
@@ -1078,11 +1095,7 @@ impl SubagentProjection {
             .map_err(|_| failure())?;
         let a = &child.association;
         let update = if self.native {
-            let mut update = json!({"sessionUpdate":"subagent_update","sessionId":child.wire,"title":a.snapshot.task_line,"capabilities":if a.cancellable {json!({"cancel":{}})}else{Value::Null},"state":{"state":if a.cancellable {"running"}else{"idle"}}});
-            if let Some(message) = &a.snapshot.message {
-                update["description"] = json!(message);
-            }
-            update
+            Self::native_announcement_payload(child)
         } else if !child.announced {
             json!({"sessionUpdate":"tool_call","toolCallId":child.wire,"title":a.snapshot.task_line.clone().unwrap_or_else(||"Subagent".into()),"status":"in_progress","kind":"other","content":[]})
         } else if let Some(title) = &a.snapshot.task_line {
@@ -1090,6 +1103,9 @@ impl SubagentProjection {
         } else {
             return Ok(vec![]);
         };
+        let native_digest = self
+            .native
+            .then(|| Self::native_announcement_digest(&update));
         let parent = if self.native {
             child.parent_wire.clone()
         } else {
@@ -1100,6 +1116,7 @@ impl SubagentProjection {
             .or_else(|| Self::child_default_turn_id(child));
         let ticket = self.send(root, &parent, child, update, effective_turn_id.as_deref())?;
         child.announced = true;
+        child.last_native_announcement = native_digest;
         Ok(vec![ticket])
     }
     pub(crate) async fn event(
@@ -1479,9 +1496,22 @@ impl SubagentProjection {
                 if (!child.announced || snapshot.is_some())
                     && !matches!(inner, Some(SessionEvent::SubagentStatusChanged { .. }))
                 {
-                    let announce_turn = txn.background_turn.clone().or_else(|| txn.turn.clone());
-                    txn.tickets
-                        .extend(self.announce(&root, child, announce_turn.as_deref())?);
+                    let redundant_native_snapshot = self.native
+                        && child.announced
+                        && snapshot.is_some()
+                        && child.last_native_announcement
+                            == Some(Self::native_announcement_digest(
+                                &Self::native_announcement_payload(child),
+                            ));
+                    if !redundant_native_snapshot {
+                        let announce_turn =
+                            txn.background_turn.clone().or_else(|| txn.turn.clone());
+                        txn.tickets.extend(self.announce(
+                            &root,
+                            child,
+                            announce_turn.as_deref(),
+                        )?);
+                    }
                 }
                 txn.announcement_done = true;
             }
@@ -1656,6 +1686,7 @@ impl SubagentProjection {
                     child.status_patch = Some(patch.clone());
                     child.status_hold = Some(guard);
                     child.announced = true;
+                    child.last_native_announcement = None;
                 }
                 if matches!(event, SessionEvent::TurnEnded { .. }) {
                     txn.turn = None;

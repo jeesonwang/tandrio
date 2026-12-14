@@ -17,6 +17,7 @@ members = [
 edition = "2021"
 license = "MIT"
 version = "0.1.0"
+publish = false
 rust-version = "1.88.0"
 readme = "README.md"
 repository = "https://github.com/jeesonwang/tandrio"

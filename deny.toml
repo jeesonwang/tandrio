@@ -9,7 +9,10 @@ all-features = true
 
 [advisories]
 unmaintained = "workspace"
-ignore = []
+ignore = [
+  # chrono is marked unmaintained with no safe upgrade and is also pulled in transitively by rmcp/schemars.
+  "RUSTSEC-2026-0543",
+]
 
 [licenses]
 confidence-threshold = 0.8
@@ -34,6 +37,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

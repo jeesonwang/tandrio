@@ -3,6 +3,7 @@ name = "skills"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 description = "Skill discovery, frontmatter parsing, and template expansion for Tandrio"

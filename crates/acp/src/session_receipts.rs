@@ -422,8 +422,13 @@ impl SessionLifecycleService {
                 .lock()
                 .expect("pending receipts");
             let removable = entries.get(&id.raw()).is_some_and(|entry| {
-                let state = entry.state.lock().expect("receipt");
-                !state.closing && state.tickets.is_none()
+                let mut state = entry.state.lock().expect("receipt");
+                if !state.closing && state.tickets.is_none() {
+                    release_setup_guards(&mut state);
+                    true
+                } else {
+                    false
+                }
             });
             if removable {
                 entries.remove(&id.raw())
@@ -516,8 +521,9 @@ impl SessionLifecycleService {
     }
 
     fn receipt_written(&self, id: RpcToken) {
-        let removed = {
-            let mut entries = self
+        let control = self.inner.links.outbox.control();
+        let (session, activate) = {
+            let entries = self
                 .inner
                 .receipts
                 .entries
@@ -526,38 +532,59 @@ impl SessionLifecycleService {
             let Some(entry) = entries.get(&id.raw()) else {
                 return;
             };
-            {
-                let mut state = entry.state.lock().expect("receipt");
-                let control = self.inner.links.outbox.control();
-                if !state.tickets.as_ref().is_some_and(|tickets| {
-                    tickets
-                        .iter()
-                        .all(|ticket| control.ticket_flush(*ticket).is_some())
-                }) {
-                    return;
-                }
-                state.written = true;
-                if state.closing || state.operation_active {
-                    return;
-                }
+            let mut state = entry.state.lock().expect("receipt");
+            if !state.tickets.as_ref().is_some_and(|tickets| {
+                tickets
+                    .iter()
+                    .all(|ticket| control.ticket_flush(*ticket).is_some())
+            }) {
+                return;
             }
-            entries.remove(&id.raw())
+            state.written = true;
+            if state.closing || state.operation_active {
+                return;
+            }
+            let activate = state.owners.iter().any(|owner| owner.setup.is_some());
+            if !activate {
+                release_setup_guards(&mut state);
+                drop(state);
+                let mut entries = entries;
+                let removed = entries.remove(&id.raw());
+                drop(entries);
+                drop(removed);
+                return;
+            }
+            (entry.session.clone(), true)
         };
-        if let Some(entry) = removed {
-            let activate = entry
-                .state
-                .lock()
-                .expect("receipt")
-                .owners
-                .iter()
-                .any(|owner| owner.setup.is_some());
-            if activate {
-                if let Some(cell) = self.session(&entry.session) {
-                    cell.activate_live();
-                }
+        if activate {
+            if let Some(cell) = self.session(&session) {
+                cell.activate_live();
             }
-            drop(entry);
         }
+        let removed = {
+            let mut entries = self
+                .inner
+                .receipts
+                .entries
+                .lock()
+                .expect("pending receipts");
+            let removable = entries.get(&id.raw()).is_some_and(|entry| {
+                let mut state = entry.state.lock().expect("receipt");
+                if state.closing || state.operation_active {
+                    return false;
+                }
+                // Release setup lifecycle guards before removing the receipt entry so a
+                // concurrent lifecycle caller never sees the entry gone while the guard is held.
+                release_setup_guards(&mut state);
+                true
+            });
+            if removable {
+                entries.remove(&id.raw())
+            } else {
+                None
+            }
+        };
+        drop(removed);
     }
 
     fn receipt_terminated(&self, id: RpcToken) {
@@ -570,13 +597,20 @@ impl SessionLifecycleService {
                 .expect("pending receipts");
             // A close waiter may have been cancelled after confirmed quiescence.
             // Keep its authority and completed phase available for the next close.
-            if entries.get(&id.raw()).is_some_and(|entry| {
-                let state = entry.state.lock().expect("receipt");
-                state.close_authority.is_some() && !state.deferred_close
-            }) {
-                return;
+            let removable = entries.get(&id.raw()).is_some_and(|entry| {
+                let mut state = entry.state.lock().expect("receipt");
+                if state.close_authority.is_some() && !state.deferred_close {
+                    false
+                } else {
+                    release_setup_guards(&mut state);
+                    true
+                }
+            });
+            if removable {
+                entries.remove(&id.raw())
+            } else {
+                None
             }
-            entries.remove(&id.raw())
         };
         drop(removed);
     }
@@ -759,6 +793,14 @@ impl SessionLifecycleService {
         drop(removed);
         for id in deferred {
             self.receipt_written(id);
+        }
+    }
+}
+
+fn release_setup_guards(state: &mut ReceiptState) {
+    for owner in &mut state.owners {
+        if let Some(setup) = &mut owner.setup {
+            setup.lifecycle_guard = None;
         }
     }
 }

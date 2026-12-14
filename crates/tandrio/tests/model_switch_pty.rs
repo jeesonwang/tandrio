@@ -299,6 +299,8 @@ impl PtySession {
             ws_ypixel: 0,
         };
         // SAFETY: Valid stack pointers for master_fd, slave_fd, and winsize; null termios uses defaults.
+        // libc::openpty takes *const winsize on Linux and *mut winsize on macOS.
+        #[allow(clippy::unnecessary_mut_passed)]
         let rc = unsafe {
             libc::openpty(
                 &mut master_fd,

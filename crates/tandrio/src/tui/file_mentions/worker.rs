@@ -1571,7 +1571,7 @@ mod tests {
         // Underlying walk continues after query timeout and populates cache.
         clock.advance(Duration::from_millis(100));
         gate2_tx.send(()).unwrap();
-        engine.wait_for_walk_done_for_test(gen, Duration::from_secs(2));
+        engine.wait_for_walk_and_dirty_done_for_test(gen, Duration::from_secs(2));
 
         // Next query within 2s TTL reuses the completed walk/cache without re-enumerating.
         assert!(engine
@@ -1810,7 +1810,7 @@ mod tests {
 
         // Now open walk completes with fresh deep files; submit id 2 ("ab") and id 3 ("a").
         deep_gate_tx.send(()).unwrap();
-        engine.wait_for_walk_done_for_test(gen, Duration::from_secs(2));
+        engine.wait_for_walk_and_dirty_done_for_test(gen, Duration::from_secs(2));
 
         engine.submit_query(make_query(2, gen, root.clone(), "@ab"));
         engine.submit_query(make_query(3, gen, root.clone(), "@a"));
@@ -2208,7 +2208,7 @@ mod tests {
             .unwrap();
 
         let gen2 = engine.begin_popup_walk(root1.clone(), String::new());
-        engine.wait_for_walk_done_for_test(gen2, Duration::from_secs(2));
+        engine.wait_for_walk_and_dirty_done_for_test(gen2, Duration::from_secs(2));
         engine.submit_query(make_query(1, gen2, root1.clone(), "@fresh"));
         engine.drain_for_test(Duration::from_secs(2));
         let _ = engine.poll_updates();
