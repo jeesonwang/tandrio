@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 description = "Session state, JSONL persistence, compaction, and rewind transactions for Tandrio"
 
 [features]

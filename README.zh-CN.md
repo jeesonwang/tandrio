@@ -41,16 +41,30 @@ Tandrio 可以在你的 git 仓库中读取文件、编辑文件并运行命令�
 
 ## 安装
 
+**macOS · Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jeesonwang/tandrio/main/scripts/install/install.sh | sh
+```
+
+安装脚本会从 GitHub Releases 下载预编译压缩包（包含 `tandrio`、`tandrio-acp-helper`、`tandrio-acp-workspace`），校验 `SHA256SUMS.txt` 后安装到 `~/.local/bin`（可通过 `--dir <路径>` 或 `TANDRIO_INSTALL_DIR` 覆盖）。
+
+- **指定版本**: `curl -fsSL https://raw.githubusercontent.com/jeesonwang/tandrio/main/scripts/install/install.sh | sh -s -- --version v0.1.0`
+- **通过脚本从源码构建**: `curl -fsSL https://raw.githubusercontent.com/jeesonwang/tandrio/main/scripts/install/install.sh | sh -s -- --source`
+
+> [!NOTE]
+> Linux 预编译二进制基于 `glibc 2.35+`（Ubuntu 22.04+ / Debian 12+）；Alpine / musl 或更旧发行版请加 `--source`。Windows 用户建议在 WSL2 中运行安装命令。
+
+### 从源码构建
+
 依赖:
 
-- Rust **1.88.0**(由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定,`rustup` 会自动安装)
+- Rust **1.88.0**(由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定,`rustup` 会自动安装;仅源码构建时需要)
 - `PATH` 中有 `rg`([ripgrep](https://github.com/BurntSushi/ripgrep)),供 `grep` 工具使用(可用 `RG_BIN_PATH` 覆盖)
 - OpenAI 兼容端点或 Anthropic Messages 端点的 API Key(无需认证的本地服务不需要:设置 `auth_scheme = "none"`)
 
-从源码构建并安装:
-
 ```bash
-git clone <repository-url> tandrio
+git clone https://github.com/jeesonwang/tandrio.git
 cd tandrio
 cargo install --path crates/tandrio
 ```

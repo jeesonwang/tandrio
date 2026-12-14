@@ -122,6 +122,10 @@ jobs:
       contents: write
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/install/install.sh
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -133,4 +137,5 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS.txt
+            scripts/install/install.sh
           generate_release_notes: true

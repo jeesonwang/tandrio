@@ -41,16 +41,30 @@ Most coding agents ship the same feature list. The difference is how the agent l
 
 ## Install
 
+**macOS · Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jeesonwang/tandrio/main/scripts/install/install.sh | sh
+```
+
+The install script downloads the prebuilt release archive (`tandrio`, `tandrio-acp-helper`, `tandrio-acp-workspace`), verifies its SHA-256 against `SHA256SUMS.txt`, and installs into `~/.local/bin` (override with `--dir <path>` or `TANDRIO_INSTALL_DIR`).
+
+- **Pin a version**: `curl -fsSL https://raw.githubusercontent.com/jeesonwang/tandrio/main/scripts/install/install.sh | sh -s -- --version v0.1.0`
+- **Build from source via installer**: `curl -fsSL https://raw.githubusercontent.com/jeesonwang/tandrio/main/scripts/install/install.sh | sh -s -- --source`
+
+> [!NOTE]
+> Prebuilt Linux binaries target `glibc 2.35+` (Ubuntu 22.04+ / Debian 12+). On Alpine/musl or older distributions, pass `--source`. On Windows, run the installer inside WSL2.
+
+### Build from source
+
 Requirements:
 
-- Rust **1.88.0** (pinned by [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` installs it automatically)
+- Rust **1.88.0** (pinned by [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` installs it automatically; only needed when building from source)
 - `rg` ([ripgrep](https://github.com/BurntSushi/ripgrep)) on `PATH` for the `grep` tool (`RG_BIN_PATH` overrides the binary)
 - An API key for an OpenAI-compatible or Anthropic Messages endpoint (not needed for unauthenticated local servers: set `auth_scheme = "none"`)
 
-Build and install from source:
-
 ```bash
-git clone <repository-url> tandrio
+git clone https://github.com/jeesonwang/tandrio.git
 cd tandrio
 cargo install --path crates/tandrio
 ```

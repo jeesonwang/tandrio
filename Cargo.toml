@@ -19,6 +19,8 @@ license = "MIT"
 version = "0.1.0"
 rust-version = "1.88.0"
 readme = "README.md"
+repository = "https://github.com/jeesonwang/tandrio"
+homepage = "https://github.com/jeesonwang/tandrio"
 
 [workspace.dependencies]
 async-trait = "0.1"
