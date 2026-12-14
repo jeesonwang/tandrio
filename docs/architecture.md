@@ -226,15 +226,24 @@ CLI  ─┬─ (no -p) → SessionUi
 ~/.tandrio/                         # or $TANDRIO_HOME
 ├── config.toml                       # MCP servers, [skills], [[providers]], and [[models]] live here
 ├── skills/                           # user-level skills (each dir has SKILL.md)
+├── agents/                           # user-level custom agent roles (<role>.md)
+├── worktrees/                        # managed Git worktrees (--worktree, /new, /fork, `tandrio worktree`)
+│   └── <8-hex>/
+│       └── <repo-name>/
 └── sessions/
     └── <16-hex cwd hash>/
-        └── <uuidv7>.jsonl
-            (+ <uuidv7>.jsonl.rewind_points sidecar, not listed as a session)
+        ├── <uuidv7>.jsonl
+        │   (+ sidecars such as <uuidv7>.jsonl.meta.json and <uuidv7>.jsonl.rewind_points, not listed as sessions)
+        └── subagents/
+            └── <parent-uuidv7>/      # child agent transcripts and metadata
 
 # also discovered, when present:
 <repo>/.tandrio/skills/
 <repo>/.agents/skills/
 ~/.agents/skills/
+<repo>/.tandrio/agents/
+<repo>/.agents/agents/
+~/.agents/agents/
 ```
 
 `AGENTS.md` files from `~/.tandrio/` (or `$TANDRIO_HOME`) then git root down to cwd are concatenated into the system prompt (cwd only if there is no git root). Only the filename `AGENTS.md` is recognized. When a tool first visits a directory outside that startup chain, Tandrio injects a path-only system reminder if a git root exists and the file is not gitignored; the model reads the file if it applies. `Claude.md` / extra rule dirs are not scanned.
