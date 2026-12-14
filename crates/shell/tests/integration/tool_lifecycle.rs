@@ -1781,9 +1781,17 @@ async fn reliable_bash_reports_output_that_can_never_fit_its_budget() {
     let budget = protocol::ContentBudget::new(4_096, 2 * 1024 * 1024);
     let attempts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&attempts);
+    let observed_snapshot = Arc::new(Mutex::new(None));
+    let snapshot_budget = budget.clone();
+    let snapshot_slot = Arc::clone(&observed_snapshot);
     let processing = shell::EventProcessingAdmission::new(budget.clone(), move |event, _| {
         let output = matches!(event, SessionEvent::ToolOutputBytes { .. });
         if output {
+            let mut guard = snapshot_slot.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(snapshot_budget.snapshot());
+            }
+            drop(guard);
             counted.fetch_add(1, Ordering::SeqCst);
         }
         shell::EventProcessingEstimate {
@@ -1828,7 +1836,10 @@ async fn reliable_bash_reports_output_that_can_never_fit_its_budget() {
     })
     .await
     .expect("the real Bash output must reach the synthetic estimator");
-    let snapshot = budget.snapshot();
+    let snapshot = observed_snapshot
+        .lock()
+        .unwrap()
+        .expect("captured budget snapshot during output admission");
     assert!(snapshot.bytes >= 2 * (8 * tools::RELIABLE_OUTPUT_BLOCK_BYTES + 4096));
     assert!(snapshot.bytes + 1536 * 1024 > snapshot.max_bytes);
     assert_eq!(

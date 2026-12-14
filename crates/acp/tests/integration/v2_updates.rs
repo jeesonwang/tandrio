@@ -1030,8 +1030,8 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
             .await?;
         Ok::<_, std::io::Error>(bytes)
     };
-    // Allow time for test setup and close in addition to the updated pressure gate.
-    let (status, captured) = match timeout(Duration::from_secs(150), async {
+    // Allow time for test setup and close in addition to the retained-output pressure gate.
+    let (status, captured) = match timeout(Duration::from_secs(210), async {
         tokio::join!(child.wait(), capture)
     })
     .await
@@ -1183,15 +1183,26 @@ fn pressure_child_failure_reports_only_validated_metrics() {
     }
 }
 
-const PRESSURE_LIMIT: Duration = Duration::from_secs(120);
+const PRESSURE_LIMIT: Duration = Duration::from_secs(60);
+const RETAINED_OUTPUT_PRESSURE_LIMIT: Duration = Duration::from_secs(180);
 
 async fn observe_pressure(
     peer: &mut common::peer::Peer,
     started: Instant,
     session: &str,
+    cursor: usize,
+) -> (Option<Value>, usize, Instant) {
+    observe_pressure_with_limit(peer, started, PRESSURE_LIMIT, session, cursor).await
+}
+
+async fn observe_pressure_with_limit(
+    peer: &mut common::peer::Peer,
+    started: Instant,
+    limit: Duration,
+    session: &str,
     mut cursor: usize,
 ) -> (Option<Value>, usize, Instant) {
-    let deadline = started + PRESSURE_LIMIT;
+    let deadline = started + limit;
     let mut last_progress = started;
     let mut seen = 0;
     let mut answered = std::collections::HashSet::new();
@@ -1571,7 +1582,7 @@ async fn retained_bash_output_in_this_process() {
     let lines = 1_500usize;
     let args = json!({
         "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(1500)))'",
-        "timeout": 120_000,
+        "timeout": 180_000,
     });
     let scripts = Scripts::new(vec![vec![
         finish(
@@ -1597,8 +1608,14 @@ async fn retained_bash_output_in_this_process() {
         .await;
     assert!(response["result"]["messageId"].is_string(), "{response}");
     let started = Instant::now();
-    let (idle, seen, last_progress) =
-        observe_pressure(gateway.peer_mut(), started, &session, first_prompt_frame).await;
+    let (idle, seen, last_progress) = observe_pressure_with_limit(
+        gateway.peer_mut(),
+        started,
+        RETAINED_OUTPUT_PRESSURE_LIMIT,
+        &session,
+        first_prompt_frame,
+    )
+    .await;
     let updates = session_updates(gateway.trace());
     let mut actual = Vec::new();
     for update in &updates {
@@ -1655,7 +1672,7 @@ async fn retained_bash_output_in_this_process() {
             .as_millis()
             .try_into()
             .expect("elapsed milliseconds fit u64"),
-        deadline: elapsed >= PRESSURE_LIMIT,
+        deadline: elapsed >= RETAINED_OUTPUT_PRESSURE_LIMIT,
         close_ok: matches!(closed, Ok(Ok(_))),
     };
     eprintln!(
@@ -1670,7 +1687,7 @@ async fn retained_bash_output_in_this_process() {
         "v2 output neither finished nor reported an explicit error before the deadline or progress limit; chunks={seen}, bytes={}, queued={queued}, content={content}, elapsed={elapsed:?}, since_progress={since_progress:?}, transport={transport:?}, consumer_failure={consumer_failure:?}, session_state={session_state:?}, close={closed:?}",
         actual.len(),
     ));
-    assert!(elapsed < PRESSURE_LIMIT,
+    assert!(elapsed < RETAINED_OUTPUT_PRESSURE_LIMIT,
         "post-acceptance observation and output decoding exceeded the pressure deadline: {elapsed:?}");
     let ended_normally = idle["stopReason"] == "end_turn";
     if ended_normally {

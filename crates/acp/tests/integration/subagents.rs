@@ -5567,9 +5567,9 @@ async fn task3b_start_association_and_body_retry_exact_envelope() {
                 pump_checkpoint(&handle).await;
                 source.owner.turn_id = Some("task3b-next".into());
                 if association_fault {
-                    acp::fail_next_journal_appends(&handle.session_path(), 1);
+                    acp::fail_next_journal_appends(&handle.session_path(), 100);
                 } else {
-                    acp::script_child_notify_faults(&handle.session_path(), vec![true]);
+                    acp::script_child_notify_faults(&handle.session_path(), vec![true; 100]);
                 }
                 let sender = handle.frozen_event_sender_for_test().unwrap();
                 let make_event = || shell::SessionEvent::SubagentTranscript {
@@ -5609,6 +5609,7 @@ async fn task3b_start_association_and_body_retry_exact_envelope() {
                 }
                 sender.send(old).unwrap();
                 acp::fail_next_journal_appends(&handle.session_path(), 0);
+                acp::script_child_notify_faults(&handle.session_path(), Vec::new());
                 cell.close().await.unwrap();
                 let expected = if native {
                     shell::SubagentWriteStatus::Written
@@ -5655,7 +5656,7 @@ async fn task3b_generic_completion_retry_closes_cursor_and_discards_new_token_re
         .unwrap();
         let (source, generation, wire) = child_turn_source(&handle, &child.agent_id).await;
         pump_checkpoint(&handle).await;
-        acp::script_child_notify_faults(&handle.session_path(), vec![true]);
+        acp::script_child_notify_faults(&handle.session_path(), vec![true; 100]);
         let make = |receipt| shell::SessionEvent::SubagentTranscript {
             written: Some(receipt),
             source: Some(source.clone()),
@@ -5686,6 +5687,7 @@ async fn task3b_generic_completion_retry_closes_cursor_and_discards_new_token_re
         ));
         let (duplicate, duplicate_rx) = shell::SubagentWriteReceipt::channel();
         sender.send(make(duplicate)).unwrap();
+        acp::script_child_notify_faults(&handle.session_path(), Vec::new());
         cell.close().await.unwrap();
         assert_eq!(rx.await.unwrap(), shell::SubagentWriteStatus::Written);
         assert_eq!(
@@ -6315,7 +6317,7 @@ async fn task3b_nested_receipts_follow_exact_prefix_and_suffix() {
                 if flavor == ProtocolFlavor::V2 {
                     vec![false, true]
                 } else {
-                    vec![true]
+                    vec![true; 100]
                 },
             );
         }
@@ -6390,6 +6392,8 @@ async fn task3b_nested_receipts_follow_exact_prefix_and_suffix() {
             )
             .await
             .unwrap();
+        } else {
+            acp::script_child_notify_faults(&handle.session_path(), Vec::new());
         }
         cell.close().await.unwrap();
         let expected = if failed {
