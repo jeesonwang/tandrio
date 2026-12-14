@@ -1,5 +1,3 @@
-version = 2
-
 [graph]
 targets = [
   "x86_64-unknown-linux-gnu",

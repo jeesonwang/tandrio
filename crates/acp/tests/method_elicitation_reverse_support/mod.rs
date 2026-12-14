@@ -1150,20 +1150,19 @@ impl HttpsEntry {
         let home = tempfile::tempdir().unwrap();
         let key = home.path().join("key.pem");
         let cert = home.path().join("cert.pem");
+        let cnf = home.path().join("openssl.cnf");
+        std::fs::write(
+            &cnf,
+            "[req]\ndistinguished_name = dn\nx509_extensions = v3_req\nprompt = no\n\n[dn]\nCN = localhost\n\n[v3_req]\nsubjectAltName = DNS:localhost,IP:127.0.0.1\n",
+        )
+        .unwrap();
         let mut generate = tokio::process::Command::new("openssl");
         generate
             .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-subj",
-                "/CN=localhost",
-                "-days",
-                "1",
-                "-keyout",
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config",
             ])
+            .arg(&cnf)
+            .arg("-keyout")
             .arg(&key)
             .arg("-out")
             .arg(&cert)

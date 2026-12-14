@@ -742,10 +742,9 @@ fn fork_surface_publish_lock_path(path: &Path) -> PathBuf {
 #[cfg(unix)]
 fn is_hardlink_unsupported(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::Unsupported
-        || matches!(
-            err.raw_os_error(),
-            Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS | libc::EXDEV)
-        )
+        || err.raw_os_error().is_some_and(|code| {
+            [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS, libc::EXDEV].contains(&code)
+        })
 }
 
 #[cfg(not(unix))]

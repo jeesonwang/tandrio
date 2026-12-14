@@ -155,6 +155,13 @@ impl Tool for ReadFileTool {
             Ok(bytes) => (bytes, None),
             // A client text file has no binary proof. Read the same backend's
             // text, which is the unsaved editor buffer when the client offers it.
+            Err(err) if err.kind() == crate::BackendErrorKind::Cancelled => {
+                return ToolRunResult::from_outcome(
+                    protocol::InvocationOutcome::Cancelled,
+                    "cancelled",
+                    "cancelled",
+                );
+            }
             Err(err) if err.kind() == crate::BackendErrorKind::Unsupported => {
                 match ctx.read_text_snapshot(&path).await {
                     Ok(crate::TextSnapshot::Present { text, revision }) => {
@@ -165,6 +172,13 @@ impl Tool for ReadFileTool {
                             ctx,
                             &path,
                             std::io::Error::new(std::io::ErrorKind::NotFound, "file not found"),
+                        );
+                    }
+                    Err(err) if err.kind() == crate::BackendErrorKind::Cancelled => {
+                        return ToolRunResult::from_outcome(
+                            protocol::InvocationOutcome::Cancelled,
+                            "cancelled",
+                            "cancelled",
                         );
                     }
                     Err(err) => {

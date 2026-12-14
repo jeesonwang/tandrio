@@ -62,6 +62,11 @@ fn make_endpoint(
     }
 }
 
+fn with_command_cwd(mut endpoint: EndpointUpdate, cwd: &std::path::Path) -> EndpointUpdate {
+    endpoint.command_cwd = Some(cwd.to_path_buf());
+    endpoint
+}
+
 fn make_route(route_name: &str, endpoint: EndpointUpdate) -> RouteSnapshot {
     RouteSnapshot {
         route_name: route_name.into(),
@@ -527,7 +532,10 @@ async fn direct_fit_switches_without_compaction_request() {
             fit_status: ModelSwitchFitStatus::DirectFit,
         }
     );
-    assert_eq!(h.sampler.current_endpoint(), exact_target.endpoint);
+    assert_eq!(
+        h.sampler.current_endpoint(),
+        with_command_cwd(exact_target.endpoint.clone(), h.dir.path())
+    );
     assert_eq!(h.live_route.lock().unwrap().model_id, "exact-model");
     let rows = route_items(&h.handle).await;
     assert_eq!(rows.len(), 1);
@@ -612,7 +620,10 @@ async fn direct_fit_switches_without_compaction_request() {
         .await
         .expect("shrunken same model must compact instead of NoOp");
     assert_eq!(compacted.fit_status, ModelSwitchFitStatus::Compacted);
-    assert_eq!(h.sampler.current_endpoint(), shrunken_same.endpoint);
+    assert_eq!(
+        h.sampler.current_endpoint(),
+        with_command_cwd(shrunken_same.endpoint.clone(), h.dir.path())
+    );
 
     h.handle.shutdown().await.unwrap();
 }
@@ -916,7 +927,10 @@ async fn switch_uses_cached_discovered_window_without_network_call() {
         updated_active.fit_status,
         ModelSwitchFitStatus::SkippedUnknownWindow
     );
-    assert_eq!(h.sampler.current_endpoint(), alpha_v2.endpoint);
+    assert_eq!(
+        h.sampler.current_endpoint(),
+        with_command_cwd(alpha_v2.endpoint.clone(), h.dir.path())
+    );
 
     // Same isolation when another route is active and catalog replaces alpha's base_url.
     h.handle
@@ -954,7 +968,10 @@ async fn switch_uses_cached_discovered_window_without_network_call() {
         switched_v3.fit_status,
         ModelSwitchFitStatus::SkippedUnknownWindow
     );
-    assert_eq!(h.sampler.current_endpoint(), alpha_v3.endpoint);
+    assert_eq!(
+        h.sampler.current_endpoint(),
+        with_command_cwd(alpha_v3.endpoint.clone(), h.dir.path())
+    );
     assert_eq!(alpha_v2_server.received_requests().await.unwrap().len(), 0);
     assert_eq!(alpha_v3_server.received_requests().await.unwrap().len(), 0);
 

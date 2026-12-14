@@ -13,7 +13,7 @@ use super::{
 };
 
 const MAX_GIT_CONFIG_OUTPUT_BYTES: usize = 64 * 1024;
-const GIT_CONFIG_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
+const GIT_CONFIG_PROBE_TIMEOUT: Duration = Duration::from_millis(3000);
 const PROBE_CLEANUP_RESERVE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy)]

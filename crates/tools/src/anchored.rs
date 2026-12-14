@@ -1238,10 +1238,9 @@ fn openat_file(_parent: &File, _leaf: &std::ffi::CStr, _mode: OpenMode) -> io::R
 
 #[cfg(unix)]
 fn is_hardlink_unsupported_error(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::ENOSYS | libc::EXDEV)
-    )
+    err.raw_os_error().is_some_and(|code| {
+        [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS, libc::EXDEV].contains(&code)
+    })
 }
 
 #[cfg(unix)]

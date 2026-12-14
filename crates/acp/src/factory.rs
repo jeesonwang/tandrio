@@ -23,7 +23,7 @@ use shell::{
 use tokio_util::sync::CancellationToken;
 use tools::PermissionHandle;
 
-use crate::client_fs::{select_file_backend, FsCaps};
+use crate::client_fs::{select_file_backend_with_policy, FsCaps};
 use crate::error::{AcpResult, ProtocolError};
 use crate::session::{RuntimeSession, SessionPermit};
 use crate::transport::ConnectionId;
@@ -339,10 +339,11 @@ impl ShellSessionFactory {
         if let Some(files) = &self.files_backend {
             return Ok(Arc::clone(files));
         }
-        select_file_backend(
+        select_file_backend_with_policy(
             bindings.fs_caps.clone(),
             &bindings.workspace,
             bindings.workspace_mcp.clone(),
+            Some(&bindings.policy),
         )
     }
 }
@@ -432,21 +433,6 @@ impl SessionFactory for ShellSessionFactory {
         #[cfg(not(any(test, feature = "test-support")))]
         let injected = false;
         let files = self.session_files(&bindings)?;
-        let files = if !injected && files.authority() == "native" {
-            let lock = tools::workspace_mutations().lock_for(&"native".to_string());
-            let backend = tools::NativeFileBackend::new(
-                bindings.workspace.clone(),
-                bindings.policy.clone(),
-                lock,
-            );
-            if files.disk_edit() {
-                Arc::new(backend.with_disk_edit()) as Arc<dyn tools::FileBackend>
-            } else {
-                Arc::new(backend) as Arc<dyn tools::FileBackend>
-            }
-        } else {
-            files
-        };
         let mut tool_backends = bindings.backends.clone();
         tool_backends.files = Arc::clone(&files);
         if injected {
@@ -457,10 +443,11 @@ impl SessionFactory for ShellSessionFactory {
                 "native" | "local" | "workspace-unavailable"
             )
         {
-            tool_backends.discovery_files = select_file_backend(
+            tool_backends.discovery_files = select_file_backend_with_policy(
                 bindings.fs_caps.clone().v2(),
                 &bindings.workspace,
                 bindings.workspace_mcp.clone(),
+                Some(&bindings.policy),
             )?;
         }
         let wiring = SessionWiring::new(scope.provider_scope.clone())

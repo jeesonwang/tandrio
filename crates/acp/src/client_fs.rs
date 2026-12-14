@@ -935,11 +935,22 @@ pub fn select_file_backend(
     workspace: &tools::WorkspaceIdentity,
     mcp: Option<McpWorkspaceBinding>,
 ) -> AcpResult<Arc<dyn FileBackend>> {
+    select_file_backend_with_policy(caps, workspace, mcp, None)
+}
+
+/// Like [`select_file_backend`], preserving an explicit [`SessionPolicy`] when falling back to
+/// native filesystem access.
+pub fn select_file_backend_with_policy(
+    caps: FsCaps,
+    workspace: &tools::WorkspaceIdentity,
+    mcp: Option<McpWorkspaceBinding>,
+    policy: Option<&SessionPolicy>,
+) -> AcpResult<Arc<dyn FileBackend>> {
     if caps.v2 {
         if let Some(backend) = matching_mcp(&caps, workspace, mcp, false) {
             return Ok(backend);
         }
-        return Ok(fallback_backend(workspace, false));
+        return Ok(fallback_backend(workspace, false, policy));
     }
     if caps.read && caps.write {
         let Some(peer) = caps.peer.clone() else {
@@ -960,7 +971,7 @@ pub fn select_file_backend(
             .with_remote_verifier(if remote { verification.clone() } else { None }),
         );
         let image_source =
-            verification.or_else(|| (!remote).then(|| native_backend(workspace, false)));
+            verification.or_else(|| (!remote).then(|| native_backend(workspace, false, policy)));
         return Ok(match image_source {
             Some(image) => with_standalone_reader_and_images(Arc::clone(&editor), editor, image),
             None => editor,
@@ -971,7 +982,7 @@ pub fn select_file_backend(
         let verification = matching_mcp(&caps, workspace, mcp, true);
         let edit = verification
             .clone()
-            .unwrap_or_else(|| fallback_backend(workspace, true));
+            .unwrap_or_else(|| fallback_backend(workspace, true, policy));
         if caps.read && !caps.write && caps.has_session() {
             if let Some(peer) = caps.peer.clone() {
                 let reader = Arc::new(
@@ -986,12 +997,16 @@ pub fn select_file_backend(
     if let Some(backend) = matching_mcp(&caps, workspace, mcp, false) {
         return Ok(backend);
     }
-    Ok(fallback_backend(workspace, false))
+    Ok(fallback_backend(workspace, false, policy))
 }
 
-fn fallback_backend(workspace: &tools::WorkspaceIdentity, disk_edit: bool) -> Arc<dyn FileBackend> {
+fn fallback_backend(
+    workspace: &tools::WorkspaceIdentity,
+    disk_edit: bool,
+    policy: Option<&SessionPolicy>,
+) -> Arc<dyn FileBackend> {
     if matches!(workspace.namespace(), "native" | "local") {
-        native_backend(workspace, disk_edit)
+        native_backend(workspace, disk_edit, policy)
     } else {
         Arc::new(UnavailableWorkspaceBackend)
     }
@@ -1306,14 +1321,18 @@ fn matching_mcp(
     Some(Arc::new(backend))
 }
 
-fn native_backend(workspace: &tools::WorkspaceIdentity, disk_edit: bool) -> Arc<dyn FileBackend> {
+fn native_backend(
+    workspace: &tools::WorkspaceIdentity,
+    disk_edit: bool,
+    policy: Option<&SessionPolicy>,
+) -> Arc<dyn FileBackend> {
     let lock = workspace_mutations().lock_for(&"native".to_string());
-    let policy = SessionPolicy {
+    let policy = policy.cloned().unwrap_or_else(|| SessionPolicy {
         policy: tools::PermissionPolicy::compile(&tools::default_sensitive_rules())
             .expect("default sensitive rules must compile"),
         enforce_workspace_boundary: true,
         ..SessionPolicy::default()
-    };
+    });
     let backend = NativeFileBackend::new(workspace.clone(), policy, lock);
     if disk_edit {
         Arc::new(backend.with_disk_edit())
