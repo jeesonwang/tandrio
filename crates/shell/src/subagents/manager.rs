@@ -260,7 +260,7 @@ async fn park_wait_gate(
     tokio::pin!(release);
     release.as_mut().enable();
     gate.entered_count.fetch_add(1, Ordering::SeqCst);
-    gate.entered.notify_waiters();
+    gate.entered.notify_one();
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(SubagentError::Cancelled),
@@ -7911,7 +7911,7 @@ impl AgentTreeManager {
         tokio::pin!(release);
         release.as_mut().enable();
         gate.entered_count.fetch_add(1, Ordering::SeqCst);
-        gate.entered.notify_waiters();
+        gate.entered.notify_one();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(SubagentError::Cancelled),
@@ -8195,7 +8195,7 @@ async fn park_optional_gate(slot: &Mutex<Option<SpawnTestGate>>) {
     tokio::pin!(release);
     release.as_mut().enable();
     gate.entered_count.fetch_add(1, Ordering::SeqCst);
-    gate.entered.notify_waiters();
+    gate.entered.notify_one();
     release.await;
 }
 
@@ -8216,7 +8216,7 @@ async fn park_scoped_gate(slot: &Mutex<Option<(Option<String>, SpawnTestGate)>>,
     tokio::pin!(release);
     release.as_mut().enable();
     gate.entered_count.fetch_add(1, Ordering::SeqCst);
-    gate.entered.notify_waiters();
+    gate.entered.notify_one();
     release.await;
 }
 

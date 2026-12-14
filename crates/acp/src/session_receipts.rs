@@ -424,7 +424,7 @@ impl SessionLifecycleService {
             let removable = entries.get(&id.raw()).is_some_and(|entry| {
                 let mut state = entry.state.lock().expect("receipt");
                 if !state.closing && state.tickets.is_none() {
-                    release_setup_guards(&mut state);
+                    release_admission_guards(&mut state);
                     true
                 } else {
                     false
@@ -546,7 +546,7 @@ impl SessionLifecycleService {
             }
             let activate = state.owners.iter().any(|owner| owner.setup.is_some());
             if !activate {
-                release_setup_guards(&mut state);
+                release_admission_guards(&mut state);
                 drop(state);
                 let mut entries = entries;
                 let removed = entries.remove(&id.raw());
@@ -573,9 +573,9 @@ impl SessionLifecycleService {
                 if state.closing || state.operation_active {
                     return false;
                 }
-                // Release setup lifecycle guards before removing the receipt entry so a
-                // concurrent lifecycle caller never sees the entry gone while the guard is held.
-                release_setup_guards(&mut state);
+                // Release admission and setup guards before removing the receipt entry so a
+                // concurrent caller never sees the entry gone while turn/lifecycle state is held.
+                release_admission_guards(&mut state);
                 true
             });
             if removable {
@@ -602,7 +602,7 @@ impl SessionLifecycleService {
                 if state.close_authority.is_some() && !state.deferred_close {
                     false
                 } else {
-                    release_setup_guards(&mut state);
+                    release_admission_guards(&mut state);
                     true
                 }
             });
@@ -797,8 +797,10 @@ impl SessionLifecycleService {
     }
 }
 
-fn release_setup_guards(state: &mut ReceiptState) {
+fn release_admission_guards(state: &mut ReceiptState) {
     for owner in &mut state.owners {
+        owner._turn = None;
+        owner._foreground = None;
         if let Some(setup) = &mut owner.setup {
             setup.lifecycle_guard = None;
         }

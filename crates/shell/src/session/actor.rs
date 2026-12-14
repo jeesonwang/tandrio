@@ -5335,9 +5335,12 @@ impl SessionActor {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(hold) = hold {
+            let release = hold.release.notified();
+            tokio::pin!(release);
+            release.as_mut().enable();
             hold.started.notify_one();
             tokio::select! {
-                _ = hold.release.notified() => {}
+                _ = &mut release => {}
                 _ = respond_to.closed() => return false,
             }
         }
@@ -5422,6 +5425,7 @@ impl SessionActor {
                 if let Some(after) = hold.after_sent {
                     let release = after.release.notified();
                     tokio::pin!(release);
+                    release.as_mut().enable();
                     after.started.notify_one();
                     release.await;
                 }
@@ -6267,8 +6271,11 @@ impl SessionActor {
         match (&self.test_hooks.fired_hold_epoch, hold) {
             (Some((prev_epoch, prev_err)), _) if *prev_epoch == hold_epoch => prev_err.clone(),
             (_, Some(hold)) => {
+                let release = hold.release.notified();
+                tokio::pin!(release);
+                release.as_mut().enable();
                 hold.started.notify_one();
-                hold.release.notified().await;
+                release.await;
                 let err = hold.fail_with;
                 self.test_hooks.fired_hold_epoch = Some((hold_epoch, err.clone()));
                 err
@@ -10500,8 +10507,11 @@ async fn await_rewind_test_hold(ctx: &super::TurnCtx) {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     if let Some(hold) = hold {
+        let release = hold.release.notified();
+        tokio::pin!(release);
+        release.as_mut().enable();
         hold.started.notify_one();
-        hold.release.notified().await;
+        release.await;
     }
 }
 

@@ -1,5 +1,0 @@
-[advisories]
-ignore = [
-  # chrono is marked unmaintained with no safe upgrade and is also pulled in transitively by rmcp/schemars.
-  "RUSTSEC-2026-0543",
-]

@@ -10570,9 +10570,16 @@ async fn exit_retains_the_writer_until_a_root_without_subagents_confirms_shutdow
         })
         .await
         .expect("exit should continue retrying cleanup after the failure clears");
-        assert!(crate::session_ui::handle_exit_with_warnings(&handle, false)
-            .await
-            .is_empty());
+        timeout(Duration::from_secs(3), async {
+            while !crate::session_ui::handle_exit_with_warnings(&handle, false)
+                .await
+                .is_empty()
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retirement watch should settle with no warnings once shutdown completes");
         assert!(chat::SessionWriteLease::acquire(&path).is_ok());
     }
 }
