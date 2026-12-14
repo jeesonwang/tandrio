@@ -113,9 +113,8 @@ fn git(dir: &Path, args: &[&str]) -> std::process::Output {
         .expect("git should run")
 }
 
-fn write_test_config(home: &Path, base_url: &str, trusted_root: Option<&Path>) {
-    let cfg_dir = home.join(".tandrio");
-    std::fs::create_dir_all(&cfg_dir).unwrap();
+fn write_test_config_in_dir(cfg_dir: &Path, base_url: &str, trusted_root: Option<&Path>) {
+    std::fs::create_dir_all(cfg_dir).unwrap();
     let mut content = format!(
         "api = \"chat_completions\"\nbase_url = \"{base_url}\"\napi_key = \"test-key\"\nmodel = \"gpt-5\"\n"
     );
@@ -126,6 +125,10 @@ fn write_test_config(home: &Path, base_url: &str, trusted_root: Option<&Path>) {
         ));
     }
     std::fs::write(cfg_dir.join("config.toml"), content).unwrap();
+}
+
+fn write_test_config(home: &Path, base_url: &str, trusted_root: Option<&Path>) {
+    write_test_config_in_dir(&home.join(".tandrio"), base_url, trusted_root);
 }
 
 #[test]
@@ -292,4 +295,134 @@ async fn cli_worktree_headless_e2e_subdir_list_and_prune() {
     let prune_json: Value = serde_json::from_slice(&prune_out.stdout).unwrap();
     assert_eq!(prune_json["removed"].as_array().unwrap().len(), 1);
     assert!(!wt_root.exists(), "pruned worktree directory must be gone");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_worktree_custom_tandrio_home_e2e() {
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(home_dir.path()).unwrap();
+    let tandrio_home_dir = tempfile::tempdir().unwrap();
+    let tandrio_home = std::fs::canonicalize(tandrio_home_dir.path()).unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(repo_dir.path()).unwrap();
+
+    assert!(git(&repo, &["init"]).status.success());
+    assert!(git(&repo, &["config", "user.email", "test@example.com"])
+        .status
+        .success());
+    assert!(git(&repo, &["config", "user.name", "Test User"])
+        .status
+        .success());
+    std::fs::write(repo.join("README.md"), "# app\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+    std::fs::write(repo.join(".worktreeinclude"), ".env\n").unwrap();
+    assert!(git(&repo, &["add", "."]).status.success());
+    assert!(git(&repo, &["commit", "-m", "initial"]).status.success());
+    std::fs::write(repo.join(".env"), "CUSTOM_HOME=1\n").unwrap();
+
+    let server = MockSseServer::spawn(["wt-custom-home".to_string()]).await;
+    write_test_config_in_dir(&tandrio_home, &server.url, Some(&repo));
+
+    let run_out = Command::new(env!("CARGO_BIN_EXE_tandrio"))
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("TANDRIO_HOME", &tandrio_home)
+        .args(["--worktree", "-p", "hello"])
+        .output()
+        .unwrap();
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr).into_owned();
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout).into_owned();
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "stdout={run_stdout:?}\nstderr={run_stderr}"
+    );
+    assert_eq!(run_stdout, "wt-custom-home\n");
+    assert!(
+        run_stderr.contains("Started in worktree "),
+        "expected worktree notice on stderr: {run_stderr}"
+    );
+    assert!(
+        !home.join(".tandrio").exists(),
+        "custom TANDRIO_HOME must not write into $HOME/.tandrio"
+    );
+
+    let list_out = Command::new(env!("CARGO_BIN_EXE_tandrio"))
+        .env("HOME", &home)
+        .env("TANDRIO_HOME", &tandrio_home)
+        .args(["worktree", "list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        list_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let entries: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let arr = entries.as_array().expect("list JSON array");
+    assert_eq!(arr.len(), 1, "expected 1 managed worktree: {arr:?}");
+    let entry = &arr[0];
+    let wt_root = PathBuf::from(entry["root"].as_str().unwrap());
+    assert!(
+        wt_root.starts_with(tandrio_home.join("worktrees")),
+        "expected worktree under TANDRIO_HOME/worktrees, got: {}",
+        wt_root.display()
+    );
+    assert_eq!(entry["status"]["kind"], "verified");
+    assert_eq!(
+        PathBuf::from(entry["status"]["source_root"].as_str().unwrap()),
+        repo
+    );
+    assert_eq!(entry["status"]["dirty"], false);
+    assert_eq!(entry["status"]["head_ref"]["kind"], "referenced");
+    assert!(
+        !entry["owner_session_ids"].as_array().unwrap().is_empty(),
+        "expected active owner session: {entry:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_root.join(".env")).unwrap(),
+        "CUSTOM_HOME=1\n"
+    );
+
+    let dry_out = Command::new(env!("CARGO_BIN_EXE_tandrio"))
+        .env("HOME", &home)
+        .env("TANDRIO_HOME", &tandrio_home)
+        .args(["worktree", "prune", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(dry_out.status.code(), Some(0));
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert!(dry_json["would_remove"].as_array().unwrap().is_empty());
+    assert_eq!(dry_json["retained"].as_array().unwrap().len(), 1);
+    assert!(
+        dry_json["retained"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("still owned by session"),
+        "expected owner session retention reason: {dry_json:?}"
+    );
+
+    std::fs::remove_dir_all(tandrio_home.join("sessions")).unwrap();
+    let prune_out = Command::new(env!("CARGO_BIN_EXE_tandrio"))
+        .env("HOME", &home)
+        .env("TANDRIO_HOME", &tandrio_home)
+        .args(["worktree", "prune", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        prune_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&prune_out.stderr)
+    );
+    let prune_json: Value = serde_json::from_slice(&prune_out.stdout).unwrap();
+    let removed = prune_json["removed"].as_array().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(PathBuf::from(removed[0].as_str().unwrap()), wt_root);
+    assert!(!wt_root.exists(), "pruned worktree directory must be gone");
+    assert!(
+        !home.join(".tandrio").exists(),
+        "custom TANDRIO_HOME prune must not touch $HOME/.tandrio"
+    );
 }

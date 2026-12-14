@@ -779,6 +779,15 @@ where
         }
     };
 
+    if !clone_deps
+        && matches!(
+            fs::symlink_metadata(canonical_source_root.join(".worktreeinclude")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound
+        )
+    {
+        return report;
+    }
+
     let entries = match git_stdout_z(
         &canonical_source_root,
         &[
@@ -1167,5 +1176,19 @@ mod tests {
         }
 
         remove_worktree(&wt.source_root, &wt.root).unwrap();
+    }
+
+    #[test]
+    fn populate_worktree_dependencies_short_circuits_without_git_when_disabled_and_no_include() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        let report = populate_worktree_dependencies_with(&src, &dst, false, |_s, _d| {
+            panic!("clone_fn must not run when clone_deps is false");
+        });
+        assert_eq!(report, WorktreeSetupReport::default());
     }
 }

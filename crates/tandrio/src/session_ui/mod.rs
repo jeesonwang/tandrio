@@ -189,23 +189,26 @@ pub async fn run_session_ui_with_input(
     .await
 }
 
-async fn rollback_startup_worktree_and_print(rollback: Option<(PathBuf, PathBuf)>, err: &str) {
-    if let Some((source_root, wt_root)) = rollback {
-        let cleanup = tokio::task::spawn_blocking(move || {
-            crate::worktree::remove_worktree(&source_root, &wt_root)
-        })
-        .await;
-        match cleanup {
-            Ok(Ok(())) => eprintln!("{err}"),
-            Ok(Err(cleanup_err)) => {
-                eprintln!("{err} (worktree cleanup unconfirmed: {cleanup_err})")
-            }
-            Err(join_err) => {
-                eprintln!("{err} (worktree cleanup unconfirmed: {join_err})")
-            }
+async fn rollback_startup_worktree(rollback: Option<(PathBuf, PathBuf)>) -> Result<(), String> {
+    let Some((source_root, wt_root)) = rollback else {
+        return Ok(());
+    };
+    tokio::task::spawn_blocking(move || {
+        if !wt_root.exists() {
+            return Ok(());
         }
-    } else {
-        eprintln!("{err}");
+        crate::worktree::remove_worktree(&source_root, &wt_root)
+    })
+    .await
+    .map_err(|join_err| join_err.to_string())?
+}
+
+async fn rollback_startup_worktree_and_print(rollback: Option<(PathBuf, PathBuf)>, err: &str) {
+    match rollback_startup_worktree(rollback).await {
+        Ok(()) => eprintln!("{err}"),
+        Err(cleanup_err) => {
+            eprintln!("{err} (worktree cleanup unconfirmed: {cleanup_err})")
+        }
     }
 }
 
@@ -3840,6 +3843,52 @@ id = "gpt-5-mini"
             (false, true, false),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn rollback_startup_worktree_skips_when_already_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let non_git_source = temp.path().join("not-a-repo");
+        std::fs::create_dir_all(&non_git_source).unwrap();
+        let missing_wt = temp.path().join("already-cleaned-wt");
+        assert!(!missing_wt.exists());
+
+        rollback_startup_worktree(Some((non_git_source, missing_wt)))
+            .await
+            .expect("already-removed worktree should skip remove_worktree");
+    }
+
+    #[tokio::test]
+    async fn rollback_startup_worktree_removes_existing_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .expect("git should run")
+        };
+        assert!(git(&["init"]).status.success());
+        assert!(git(&["config", "user.name", "Test User"]).status.success());
+        assert!(git(&["config", "user.email", "test@example.com"])
+            .status
+            .success());
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        assert!(git(&["add", "README.md"]).status.success());
+        assert!(git(&["commit", "-m", "init"]).status.success());
+
+        let base = temp.path().join("worktrees");
+        let wt = crate::worktree::create_detached_worktree_with_options(&base, &repo, false)
+            .expect("create worktree");
+        assert!(wt.root.exists());
+
+        rollback_startup_worktree(Some((wt.source_root, wt.root.clone())))
+            .await
+            .expect("existing worktree should be removed");
+        assert!(!wt.root.exists());
     }
 }
 

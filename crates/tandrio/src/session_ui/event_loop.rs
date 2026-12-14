@@ -1234,6 +1234,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         while rt.subagent_cancel_rx.try_recv().is_ok() {}
                         rail_tasks.cancel();
                         rt.cancel_resume_scan();
+                        rt.worktree_rx = None;
                         let forked_worktree_root = prepared.worktree_root.clone();
                         let worktree_warnings = std::mem::take(&mut prepared.worktree_warnings);
                         install_prepared_session(

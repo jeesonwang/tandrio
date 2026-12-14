@@ -824,6 +824,24 @@ impl SessionRuntime {
                 if !self.check_fork_preconditions(view).await {
                     return None;
                 }
+                let skip_probe = matches!(worktree, Some(false))
+                    || (worktree.is_none() && self.worktree_mode == WorktreePreference::Never);
+                if skip_probe {
+                    // Staying in place never needs Git state; avoid a blocking
+                    // `git status` on large repositories.
+                    self.cancel_resume_scan();
+                    start_fork_replace(
+                        &self.handle,
+                        false,
+                        self.worktree_clone_deps,
+                        false,
+                        title,
+                        &self.factory,
+                        &mut self.replace_phase,
+                        view,
+                    );
+                    return None;
+                }
                 let (in_git, dirty) = Self::probe_git_state(self.handle.cwd()).await;
                 match worktree {
                     Some(true) if !in_git => {
