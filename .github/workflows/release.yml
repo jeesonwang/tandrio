@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-version:
+    name: Verify Tag Matches Cargo.toml
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare tag version with Cargo.toml
+        run: |
+          python3 -c "
+          import os, tomllib
+          tag = os.environ['GITHUB_REF_NAME']
+          expected = tag.removeprefix('v')
+          with open('Cargo.toml', 'rb') as f:
+              version = tomllib.load(f)['workspace']['package']['version']
+          assert version == expected, f'tag {tag} does not match Cargo.toml version {version}'
+          print(f'Verified tag {tag} == version {version}')
+          "
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: [verify-version]
+    if: always() && (needs.verify-version.result == 'success' || needs.verify-version.result == 'skipped')
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            run_smoke: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            run_smoke: true
+          - target: aarch64-apple-darwin
+            os: macos-14
+            run_smoke: true
+          - target: x86_64-apple-darwin
+            os: macos-14
+            run_smoke: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.target }}
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} -p tandrio --bins
+      - name: Package release archive
+        env:
+          TARGET: ${{ matrix.target }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="${SHA%${SHA#????????}}"
+          fi
+          STAGE="tandrio-${TAG}-${TARGET}"
+          mkdir -p "dist/${STAGE}"
+          cp "target/${TARGET}/release/tandrio" \
+             "target/${TARGET}/release/tandrio-acp-helper" \
+             "target/${TARGET}/release/tandrio-acp-workspace" \
+             LICENSE README.md README.zh-CN.md \
+             "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          echo "ARCHIVE_NAME=${STAGE}.tar.gz" >> "$GITHUB_ENV"
+          echo "STAGE_DIR=${STAGE}" >> "$GITHUB_ENV"
+          rm -rf "dist/${STAGE}"
+      - name: Smoke test packaged archive
+        env:
+          RUN_SMOKE: ${{ matrix.run_smoke }}
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          tar -C "${TMP_DIR}" -xzf "dist/${ARCHIVE_NAME}"
+          PKG_DIR="${TMP_DIR}/${STAGE_DIR}"
+          test -x "${PKG_DIR}/tandrio"
+          test -x "${PKG_DIR}/tandrio-acp-helper"
+          test -x "${PKG_DIR}/tandrio-acp-workspace"
+          if [ "${RUN_SMOKE}" = "true" ]; then
+            VERSION="$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")"
+            OUT="$("${PKG_DIR}/tandrio" --version)"
+            echo "${OUT}"
+            echo "${OUT}" | grep -Fq "${VERSION}"
+            "${PKG_DIR}/tandrio" --help >/dev/null
+          else
+            file "${PKG_DIR}/tandrio" | grep -q "x86_64"
+          fi
+          rm -rf "${TMP_DIR}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tandrio-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

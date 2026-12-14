@@ -231,9 +231,7 @@ pub(super) fn paint_activity_group(
             }
             let disambiguator_suffix = row.disambiguator.as_deref().map(|d| format!(" ({d})"));
             let body_width = width.saturating_sub(2);
-            let e_cols = elapsed_suffix
-                .as_deref()
-                .map_or(0, UnicodeWidthStr::width);
+            let e_cols = elapsed_suffix.as_deref().map_or(0, UnicodeWidthStr::width);
             let e_str = if e_cols < body_width {
                 elapsed_suffix.unwrap_or_default()
             } else {

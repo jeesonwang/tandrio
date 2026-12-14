@@ -707,12 +707,10 @@ fn assistant_phase_preserves_unknown_roundtrip_and_omits_unknown_on_wire() {
     ));
     let serialized = serde_json::to_value(&custom).unwrap();
     assert_eq!(serialized["phase"], "planning_step");
-    assert!(
-        serde_json::from_str::<ConversationItem>(
-            r#"{"type":"assistant","content":"bad","phase":"   "}"#
-        )
-        .is_err()
-    );
+    assert!(serde_json::from_str::<ConversationItem>(
+        r#"{"type":"assistant","content":"bad","phase":"   "}"#
+    )
+    .is_err());
     assert_eq!(AssistantPhase::parse(""), None);
     assert_eq!(AssistantPhase::parse(" \t "), None);
 

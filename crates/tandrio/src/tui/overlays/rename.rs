@@ -174,7 +174,11 @@ pub(crate) fn edit_row(state: &RenameState, width: usize, compact: bool) -> (Lin
     } else {
         ""
     };
-    let (shown, col) = edit_window(&state.buffer, state.cursor, width.saturating_sub(prefix.len()));
+    let (shown, col) = edit_window(
+        &state.buffer,
+        state.cursor,
+        width.saturating_sub(prefix.len()),
+    );
     let row = plain_selection_row(&format!("{prefix}{shown}"), width);
     (row, (prefix.len() + col) as u16)
 }

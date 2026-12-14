@@ -3233,7 +3233,7 @@ fn log_filter_honors_debug_trace_and_target_precedence() {
         LevelFilter::OFF
     );
     assert!(LevelFilter::from_level(tracing::Level::DEBUG) <= LevelFilter::DEBUG);
-    assert!(!(LevelFilter::from_level(tracing::Level::TRACE) <= LevelFilter::DEBUG));
+    assert!(LevelFilter::from_level(tracing::Level::TRACE) > LevelFilter::DEBUG);
 
     let mixed = LogFilter::parse("info,sampler=debug", LevelFilter::OFF, LevelFilter::OFF);
     assert_eq!(mixed.limit_for_target("sampler::actor"), LevelFilter::DEBUG);

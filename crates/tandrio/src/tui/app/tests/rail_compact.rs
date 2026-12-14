@@ -1247,8 +1247,8 @@ fn rail_compact_waiting_approval_elapsed_refresh_and_click_navigation() {
     use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 
     let mut v = TuiView::headless_for_test(80, 24);
-    let started = (Utc::now() - ChronoDuration::seconds(125))
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let started =
+        (Utc::now() - ChronoDuration::seconds(125)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let mut wait = running_agent("Inspect auth flow");
     wait.canonical_path = "/root/auth-1".into();
     wait.session_id = "sid-auth-1".into();
@@ -1280,8 +1280,12 @@ fn rail_compact_waiting_approval_elapsed_refresh_and_click_navigation() {
         .expect("clickable OpenSubagent control")
         .clone();
     assert_eq!(row_rect.y, wait_y);
-    assert!(v.handle_crossterm(mouse_down(row_rect.x + 1, row_rect.y)).is_none());
-    assert!(v.handle_crossterm(mouse_up(row_rect.x + 1, row_rect.y)).is_none());
+    assert!(v
+        .handle_crossterm(mouse_down(row_rect.x + 1, row_rect.y))
+        .is_none());
+    assert!(v
+        .handle_crossterm(mouse_up(row_rect.x + 1, row_rect.y))
+        .is_none());
     v.draw().unwrap();
     assert_eq!(v.active_subagent_path(), Some("/root/auth-1"));
 
@@ -1306,8 +1310,8 @@ fn rail_compact_collision_disambiguation_and_elapsed_stay_within_27_cols() {
     use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 
     let mut v = TuiView::headless_for_test(80, 24);
-    let started = (Utc::now() - ChronoDuration::seconds(45))
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let started =
+        (Utc::now() - ChronoDuration::seconds(45)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let mut a = running_agent("Very long identical reviewer task name");
     a.canonical_path = "/root/a1".into();
     a.session_id = "sid-a1".into();

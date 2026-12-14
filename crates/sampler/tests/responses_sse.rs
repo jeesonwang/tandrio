@@ -1508,7 +1508,11 @@ fn compact_output_preserves_interleaved_message_phases_and_tool_group() {
         assistants,
         [
             ("Checking.", Some(AssistantPhase::Commentary), 0),
-            ("Looking.", Some(AssistantPhase::Other("future_phase".into())), 0),
+            (
+                "Looking.",
+                Some(AssistantPhase::Other("future_phase".into())),
+                0
+            ),
             ("Ready.", Some(AssistantPhase::FinalAnswer), 1),
         ]
     );

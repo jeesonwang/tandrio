@@ -6,7 +6,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust 1.88](https://img.shields.io/badge/rust-1.88.0-orange.svg)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)
 
@@ -55,6 +55,8 @@ cd tandrio
 cargo install --path crates/tandrio
 ```
 
+`cargo install --path crates/tandrio` works from any local checkout (`[patch.crates-io]` is configured in the root `Cargo.toml`).
+
 Or run directly from a checkout:
 
 ```bash
@@ -82,6 +84,7 @@ Interactive mode needs a TTY on stdin and stdout; otherwise use `-p`. Type `/` f
 | --- | --- |
 | `-p` / `--print` | Headless: run one prompt, print the final assistant text, exit |
 | `--accept-edits` | Auto-allow writes; bash still confirms |
+| `--auto` | Auto-approve workspace edits and safe tools via classifier |
 | `--bypass` / `--yolo` / `--always-approve` | Skip write / replace / bash confirmation (hard deny rules and the write boundary still apply) |
 | `--resume [id]` | Resume the latest session for this cwd, or a specific id |
 | `--max-turns N` | Stop after the Nth model sample that still returns tool calls (unlimited by default) |
@@ -90,8 +93,13 @@ Interactive mode needs a TTY on stdin and stdout; otherwise use `-p`. Type `/` f
 | `--context-window TOKENS` | Local context budget used for auto-compaction |
 | `--max-completion-tokens TOKENS` | Maximum output tokens per response |
 | `--auto-compact-threshold PERCENT` | Compact at this share of the context window (default 85) |
+| `--log-file PATH` | Write redacted diagnostic logs to this file instead of stderr |
 | `--acp` | Speak ACP on stdio instead of the TUI or `-p` |
 | `--acp-state-dir PATH` | Absolute directory for ACP config and session files (requires `--acp`) |
+| `--acp-login` | Read one provider credential from the controlling terminal |
+| `--provider NAME` | Provider selected for `--acp-login` |
+| `--config PATH` | Explicit config file used by `--acp-login` (does not read home config) |
+| `-V` / `--version` | Print version information |
 
 Run `tandrio --help` for the full list.
 
@@ -120,7 +128,8 @@ model = "gpt-5"
 | `TANDRIO_CONTEXT_WINDOW` | `256000` |
 | `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
 | `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
-| `TANDRIO_HOME` | `~/.tandrio` |
+| `TANDRIO_HOME` | `~/.tandrio` (overrides the directory used for `config.toml`, `sessions/`, `skills/`, and `agents/`) |
+| `RUST_LOG` | (unset; standard `tracing` filter directive used with `--log-file`) |
 
 Named providers, model lists, permission rules, MCP servers, and skills paths are all documented in [docs/configuration.md](docs/configuration.md).
 
@@ -147,28 +156,36 @@ Tandrio is a Cargo workspace of small crates with one-way dependencies. The sess
 ```mermaid
 flowchart BT
   protocol[protocol]
+  skills[skills]
   sampler --> protocol
   tools --> protocol
+  tools --> skills
   mcp --> tools
   agent --> tools
+  agent --> skills
   chat --> protocol
+  chat --> tools
   shell --> agent
   shell --> chat
   shell --> sampler
   shell --> mcp
-  bin["tandrio (binary)"] --> shell
+  acp --> shell
+  bin["tandrio (binary)"] --> acp
+  bin --> shell
 ```
 
 | Crate | Role |
 | --- | --- |
 | `protocol` | Protocol-agnostic conversation types; encoders for the three API shapes |
+| `skills` | Skill discovery, frontmatter parsing, and template expansion |
 | `sampler` | HTTP + SSE client, retry only before output |
 | `tools` | `Tool` trait, built-in tools, permission handling |
 | `mcp` | MCP stdio / HTTP client and runtime |
 | `agent` | Agent definition, system prompt, `AGENTS.md` |
 | `chat` | Session state, JSONL persistence, compaction, rewind |
-| `shell` | Session actor and turn loop |
-| `tandrio` | CLI, config, session UI, headless mode, ACP |
+| `shell` | Session actor, turn loop, and subagent orchestration |
+| `acp` | Agent Client Protocol (ACP) gateway and session transport |
+| `tandrio` | CLI, config, session UI, headless mode, ACP binaries |
 
 Details in [docs/architecture.md](docs/architecture.md).
 
@@ -191,4 +208,4 @@ Please report vulnerabilities privately to the maintainers rather than through a
 
 ## License
 
-[MIT](#license) — see the `LICENSE` file.
+[MIT](LICENSE) — see the [`LICENSE`](LICENSE) file.

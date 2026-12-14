@@ -11175,7 +11175,9 @@ async fn ctrl_b_toasts_multi_command_background_and_partial_capacity_outcomes() 
         Ok(tools::BackgroundTransferOutcome {
             task_ids: vec!["t4".into(), "t5".into()],
             remaining_foreground: 1,
-            failure_reason: Some("capacity full: Maximum active background tasks (32) reached".into()),
+            failure_reason: Some(
+                "capacity full: Maximum active background tasks (32) reached".into(),
+            ),
         }),
         Ok(tools::BackgroundTransferOutcome {
             task_ids: vec![],
@@ -12870,9 +12872,10 @@ async fn fork_into_git_worktree_creates_clean_checkout_and_switches_cwd() {
     );
 
     let forked_id = h.bound_changes.lock().unwrap().last().unwrap().clone();
-    let forked_path = chat::SessionTransactions::new(chat::SessionStorageLayout { root: storage_root })
-        .resolve_path(&forked_id)
-        .unwrap();
+    let forked_path =
+        chat::SessionTransactions::new(chat::SessionStorageLayout { root: storage_root })
+            .resolve_path(&forked_id)
+            .unwrap();
     assert_eq!(
         chat::read_manifest_parent_session_id(&forked_path).as_deref(),
         Some(h.source_id.as_str())
@@ -13543,11 +13546,7 @@ async fn fork_picker_marks_dirty_git_repo_and_rejects_pending_permission_prompt(
     });
 
     input_tx.send(InputEvent::Line("hi".into())).unwrap();
-    wait_fork_cond(
-        || turn_ended.load(Ordering::SeqCst) >= 1,
-        "first turn end",
-    )
-    .await;
+    wait_fork_cond(|| turn_ended.load(Ordering::SeqCst) >= 1, "first turn end").await;
 
     // Clean repo -> picker receives dirty = false.
     input_tx.send(InputEvent::Line("/fork".into())).unwrap();

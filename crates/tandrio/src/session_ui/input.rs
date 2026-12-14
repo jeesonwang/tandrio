@@ -402,7 +402,10 @@ impl SessionRuntime {
             InputEvent::ForkConfirm { worktree, title } => {
                 let _ = view.overlay(OverlayCommand::Close(OverlayKind::Fork));
                 if self.active_ask.is_some() || !self.queued_asks.is_empty() {
-                    session_operation_error(view, "cannot fork while a permission prompt is pending");
+                    session_operation_error(
+                        view,
+                        "cannot fork while a permission prompt is pending",
+                    );
                     return None;
                 }
                 if self.replace_phase.is_some()

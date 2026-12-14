@@ -1147,10 +1147,13 @@ async fn run_request(
                 return;
             }
             AttemptOutcome::Fatal(
-                SamplingError::Auth { status: 401 | 403, .. }
-                | SamplingError::Api { status: 401 | 403, .. },
-            ) if !refreshed_commands_on_401 && !headers.command_keys.is_empty() =>
-            {
+                SamplingError::Auth {
+                    status: 401 | 403, ..
+                }
+                | SamplingError::Api {
+                    status: 401 | 403, ..
+                },
+            ) if !refreshed_commands_on_401 && !headers.command_keys.is_empty() => {
                 refreshed_commands_on_401 = true;
                 crate::headers::invalidate_header_command_keys(&headers.command_keys);
                 headers = tokio::select! {
@@ -1346,15 +1349,13 @@ async fn do_attempt(
                     .iter()
                     .map(|ev| ev.event.len().saturating_add(ev.raw_data.len()))
                     .sum();
-                let _batch_held = match crate::one_shot::reserve_sse_copy_raw(
-                    budget.as_ref(),
-                    batch_bytes,
-                ) {
-                    Ok(held) => held,
-                    Err(bytes) => {
-                        return AttemptOutcome::Fatal(SamplingError::BudgetExceeded { bytes })
-                    }
-                };
+                let _batch_held =
+                    match crate::one_shot::reserve_sse_copy_raw(budget.as_ref(), batch_bytes) {
+                        Ok(held) => held,
+                        Err(bytes) => {
+                            return AttemptOutcome::Fatal(SamplingError::BudgetExceeded { bytes })
+                        }
+                    };
                 if let Err(bytes) = crate::one_shot::sync_parser_budget_raw(
                     budget.as_ref(),
                     &mut parser_budget,
@@ -1501,8 +1502,8 @@ async fn send_encoded(
             config.auth_scheme,
             config.api_key.as_deref(),
         );
-        let has_sensitive_headers =
-            (headers.requires_same_origin_redirect() || auth_same_origin) && !headers.has_dynamic_values;
+        let has_sensitive_headers = (headers.requires_same_origin_redirect() || auth_same_origin)
+            && !headers.has_dynamic_values;
         let same_origin_only =
             cache_identified || headers.requires_same_origin_redirect() || auth_same_origin;
         if same_origin_only && !client.tracks_redirects() {
@@ -3080,7 +3081,10 @@ mod tests {
         fifo.insert("b".into());
         fifo.insert("a".into());
         fifo.insert("c".into());
-        assert!(!fifo.remove("b"), "oldest 'b' must be evicted, not newer 'a'");
+        assert!(
+            !fifo.remove("b"),
+            "oldest 'b' must be evicted, not newer 'a'"
+        );
         assert!(fifo.remove("a"));
         assert!(fifo.remove("c"));
 

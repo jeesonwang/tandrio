@@ -539,7 +539,7 @@ async fn run_local_grep_with_program(
     if meta.is_dir() {
         let anchor = ctx.anchored_open_root(root).or_else(|| {
             ctx.workspace.as_ref().and_then(|ws| {
-                crate::rules::anchored_workspace_root(root, &ws.roots()).map(Path::to_path_buf)
+                crate::rules::anchored_workspace_root(root, ws.roots()).map(Path::to_path_buf)
             })
         });
         if let Some(anchor) = anchor {

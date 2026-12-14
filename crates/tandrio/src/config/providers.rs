@@ -789,12 +789,7 @@ fn assemble_provider(
             return None;
         }
     };
-    collect_unsupported_command_warnings_for_platform(
-        &headers,
-        &route_name,
-        cfg!(unix),
-        warnings,
-    );
+    collect_unsupported_command_warnings_for_platform(&headers, &route_name, cfg!(unix), warnings);
     let synthesize_when_empty = parts.implicit;
     let images_when_input_omitted = parts.implicit;
     let models = parse_provider_models(
@@ -1467,8 +1462,7 @@ pub(super) fn resolve_provider_headers_with_key(
             is_valid_env_var_name(trimmed).then(|| (k, format!("${{{trimmed}}}")))
         })
         .collect::<Vec<_>>();
-    let current =
-        validate_headers_with_key(headers).map_err(|(k, err)| ("headers", k, err))?;
+    let current = validate_headers_with_key(headers).map_err(|(k, err)| ("headers", k, err))?;
     let merged = merge_headers(&extra, &env);
     Ok(merge_headers(&merged, &current))
 }

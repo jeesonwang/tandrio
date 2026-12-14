@@ -3,6 +3,8 @@ name = "agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+description = "Agent definition, system prompt assembly, and AGENTS.md loading for Tandrio"
 
 [dependencies]
 chrono = { workspace = true }

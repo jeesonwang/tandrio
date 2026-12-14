@@ -17,6 +17,8 @@ members = [
 edition = "2021"
 license = "MIT"
 version = "0.1.0"
+rust-version = "1.88.0"
+readme = "README.md"
 
 [workspace.dependencies]
 async-trait = "0.1"
@@ -61,3 +63,9 @@ wiremock = "0.6"
 
 [patch.crates-io]
 agent-client-protocol = { path = "vendor/acp-sdk/agent-client-protocol" }
+rmcp = { path = "vendor/rmcp-sdk/rmcp" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

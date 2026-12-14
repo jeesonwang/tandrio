@@ -883,7 +883,10 @@ mod tests {
         assert_eq!(medium.todo, RailTodoMode::Card);
         assert!(matches!(
             changes_block(&medium),
-            Some(RailChanges::Badge { bordered: false, .. })
+            Some(RailChanges::Badge {
+                bordered: false,
+                ..
+            })
         ));
         let summary = show(5, &[], &todos, false, &changes, &running);
         assert_eq!(summary.todo, RailTodoMode::Summary);
@@ -1125,7 +1128,10 @@ mod tests {
         let balanced = show(26, &subagents, &todos, false, &changes_ready, &running);
         let b_groups: Vec<_> = balanced.activity_groups().collect();
         let diff = b_groups[0].list.height.abs_diff(b_groups[1].list.height);
-        assert!(diff <= 1, "water-filling split must stay balanced: {b_groups:?}");
+        assert!(
+            diff <= 1,
+            "water-filling split must stay balanced: {b_groups:?}"
+        );
 
         // Height 18 (typical 80x24 rail budget):
         // Tier-1 keeps 3 items (5 rows) per group + Todo card (7 rows) + Changes 1-row summary = 18.
@@ -1151,7 +1157,10 @@ mod tests {
         assert_eq!(h12.todo, RailTodoMode::Summary);
         assert!(matches!(
             changes_block(&h12),
-            Some(RailChanges::Badge { bordered: false, .. })
+            Some(RailChanges::Badge {
+                bordered: false,
+                ..
+            })
         ));
         for g in h12.activity_groups() {
             assert_eq!(g.visible.len(), 3);
@@ -1163,7 +1172,10 @@ mod tests {
         assert_eq!(h8.todo, RailTodoMode::Summary);
         assert!(matches!(
             changes_block(&h8),
-            Some(RailChanges::Badge { bordered: false, .. })
+            Some(RailChanges::Badge {
+                bordered: false,
+                ..
+            })
         ));
         for g in h8.activity_groups() {
             assert_eq!(g.visible.len(), 1);

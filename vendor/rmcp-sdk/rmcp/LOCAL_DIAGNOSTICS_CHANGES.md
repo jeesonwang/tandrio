@@ -14,7 +14,7 @@ CC-BY-4.0 documentation statement. It is preserved without editing. The crate's
 original normalized license metadata is preserved, not rewritten as a legal
 summary. All original upstream copyright/attribution notices remain intact.
 
-Local projection prepared 2026-10-27 for the nanobuild ACP remediation. The upstream package Cargo.lock and registry cache marker are omitted; the workspace Cargo.lock remains authoritative. The original source and license provenance below are retained. Final validation belongs to the exact committed workspace revision.
+Local projection prepared 2026-10-27 for the tandrio ACP remediation. The upstream package Cargo.lock and registry cache marker are omitted; the workspace Cargo.lock remains authoritative. The original source and license provenance below are retained. Final validation belongs to the exact committed workspace revision.
 Changes project diagnostics at their source in common service, client/server
 handshake, async-RW codec, child process, HTTP worker/SSE/reqwest, and the client
 progress/server tool-notification/name-validation helpers. Logs no longer carry

@@ -436,7 +436,7 @@ fn assert_conflicts(bin: &Path) {
 }
 
 fn write_config(state: &Path, base_url: &str, api_key: &str) {
-    write_config_with_context_window(state, base_url, api_key, 8000);
+    write_config_with_context_window(state, base_url, api_key, 64_000);
 }
 
 fn write_config_with_context_window(state: &Path, base_url: &str, api_key: &str, context: u32) {

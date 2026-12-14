@@ -121,12 +121,12 @@ impl Tool for ListDirTool {
         }
         let anchor = ctx.anchored_open_root(&root).or_else(|| {
             ctx.workspace.as_ref().and_then(|ws| {
-                crate::rules::anchored_workspace_root(&root, &ws.roots()).map(Path::to_path_buf)
+                crate::rules::anchored_workspace_root(&root, ws.roots()).map(Path::to_path_buf)
             })
         });
         enum WalkOutcome {
             Ready(DirNode, bool),
-            Failed(ToolRunResult),
+            Failed(Box<ToolRunResult>),
         }
         let walk_root = root.clone();
         let walk_summary = summary_path.clone();
@@ -135,67 +135,67 @@ impl Tool for ListDirTool {
         let cancel = ctx.cancel.clone();
         let walk_res = tokio::task::spawn_blocking(move || -> WalkOutcome {
             if cancel.is_cancelled() {
-                return WalkOutcome::Failed(ToolRunResult::from_outcome(
+                return WalkOutcome::Failed(Box::new(ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Cancelled,
                     "cancelled",
                     "cancelled",
-                ));
+                )));
             }
             let meta = match std::fs::symlink_metadata(&walk_root) {
                 Ok(meta) => meta,
                 Err(_) => {
-                    return WalkOutcome::Failed(ToolRunResult::new(
+                    return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                         false,
                         format!("not a directory: {walk_summary}"),
                         "list_dir failed",
-                    ));
+                    )));
                 }
             };
             if meta.file_type().is_symlink() {
-                return WalkOutcome::Failed(ToolRunResult::new(
+                return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                     false,
                     format!("Path is a symlink: {walk_summary}"),
                     "list_dir failed",
-                ));
+                )));
             }
             if !meta.is_dir() {
-                return WalkOutcome::Failed(ToolRunResult::new(
+                return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                     false,
                     format!("not a directory: {walk_summary}"),
                     "list_dir failed",
-                ));
+                )));
             }
             if let Some(anchor) = anchor {
                 if let Err(err) = crate::anchored::verify_dir_nofollow(&anchor, &walk_root) {
                     if crate::anchored::is_nofollow_err(&err) {
-                        return WalkOutcome::Failed(ToolRunResult::new(
+                        return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                             false,
                             format!("Path traverses a symlink: {walk_summary}"),
                             "list_dir failed",
-                        ));
+                        )));
                     }
-                    return WalkOutcome::Failed(ToolRunResult::new(
+                    return WalkOutcome::Failed(Box::new(ToolRunResult::new(
                         false,
                         format!("not a directory: {walk_summary}"),
                         "list_dir failed",
-                    ));
+                    )));
                 }
             }
             let (tree, truncated) =
                 build_tree_with_guard(&walk_root, read_guard.as_ref(), &read_phase, &cancel);
             if cancel.is_cancelled() {
-                return WalkOutcome::Failed(ToolRunResult::from_outcome(
+                return WalkOutcome::Failed(Box::new(ToolRunResult::from_outcome(
                     protocol::InvocationOutcome::Cancelled,
                     "cancelled",
                     "cancelled",
-                ));
+                )));
             }
             WalkOutcome::Ready(tree, truncated)
         })
         .await;
         let (mut tree, truncated) = match walk_res {
             Ok(WalkOutcome::Ready(tree, truncated)) => (tree, truncated),
-            Ok(WalkOutcome::Failed(result)) => return result,
+            Ok(WalkOutcome::Failed(result)) => return *result,
             Err(err) => {
                 return ToolRunResult::new(
                     false,

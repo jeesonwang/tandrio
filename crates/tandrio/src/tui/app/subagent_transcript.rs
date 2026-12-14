@@ -1796,7 +1796,9 @@ impl TuiView {
             && !self.input.has_pending_continuation()
     }
 
-    pub(super) fn active_subagent_target(&self) -> Option<(String, String, String, Option<String>)> {
+    pub(super) fn active_subagent_target(
+        &self,
+    ) -> Option<(String, String, String, Option<String>)> {
         let view = self.active_subagent_view()?;
         let snap = self.subagents.iter().find(|row| view.matches_snapshot(row));
         let root_session_id = if !self.root_session_id.is_empty() {

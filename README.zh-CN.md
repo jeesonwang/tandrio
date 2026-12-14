@@ -6,7 +6,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#许可证)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust 1.88](https://img.shields.io/badge/rust-1.88.0-orange.svg)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)
 
@@ -55,6 +55,8 @@ cd tandrio
 cargo install --path crates/tandrio
 ```
 
+在任意本地检出目录均可直接执行 `cargo install --path crates/tandrio`（根目录 `Cargo.toml` 已配置 `[patch.crates-io]`）。
+
 或在仓库中直接运行:
 
 ```bash
@@ -82,6 +84,7 @@ tandrio --resume                          # 恢复当前目录最近的会话
 | --- | --- |
 | `-p` / `--print` | 无界面:运行一条提示,打印最终助手文本后退出 |
 | `--accept-edits` | 自动允许写入;bash 仍需确认 |
+| `--auto` | 通过分类器自动批准工作区编辑与安全工具 |
 | `--bypass` / `--yolo` / `--always-approve` | 跳过写入 / 替换 / bash 确认(硬性 deny 规则与写入边界仍然生效) |
 | `--resume [id]` | 恢复当前目录最近的会话,或指定 id 的会话 |
 | `--max-turns N` | 第 N 次仍返回工具调用的模型采样后停止(默认不限) |
@@ -90,8 +93,13 @@ tandrio --resume                          # 恢复当前目录最近的会话
 | `--context-window TOKENS` | 用于自动压缩的本地上下文预算 |
 | `--max-completion-tokens TOKENS` | 每次响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口该比例时压缩(默认 85) |
+| `--log-file PATH` | 将脱敏后的诊断日志写入指定文件(取代 stderr) |
 | `--acp` | 通过 stdio 使用 ACP,取代 TUI 或 `-p` |
 | `--acp-state-dir PATH` | ACP 配置与会话文件所在的绝对目录(需配合 `--acp`) |
+| `--acp-login` | 从控制终端交互读取并保存单个 provider 的凭证 |
+| `--provider NAME` | 为 `--acp-login` 指定目标 provider |
+| `--config PATH` | 为 `--acp-login` 指定配置文件(不读取主目录配置) |
+| `-V` / `--version` | 打印版本信息 |
 
 完整列表请运行 `tandrio --help`。
 
@@ -120,7 +128,8 @@ model = "gpt-5"
 | `TANDRIO_CONTEXT_WINDOW` | `256000` |
 | `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
 | `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
-| `TANDRIO_HOME` | `~/.tandrio` |
+| `TANDRIO_HOME` | `~/.tandrio`(同时覆盖 `config.toml`、`sessions/`、`skills/` 与 `agents/` 根目录) |
+| `RUST_LOG` | (未设置;标准 `tracing` 过滤表达式,搭配 `--log-file` 生效) |
 
 命名 provider、模型列表、权限规则、MCP 服务器和 skills 路径等见 [docs/configuration.md](docs/configuration.md)(英文)。
 
@@ -149,28 +158,36 @@ Tandrio 是由多个小 crate 组成的 Cargo workspace,依赖单向。会话 UI
 ```mermaid
 flowchart BT
   protocol[protocol]
+  skills[skills]
   sampler --> protocol
   tools --> protocol
+  tools --> skills
   mcp --> tools
   agent --> tools
+  agent --> skills
   chat --> protocol
+  chat --> tools
   shell --> agent
   shell --> chat
   shell --> sampler
   shell --> mcp
-  bin["tandrio (binary)"] --> shell
+  acp --> shell
+  bin["tandrio (binary)"] --> acp
+  bin --> shell
 ```
 
 | Crate | 职责 |
 | --- | --- |
 | `protocol` | 与协议无关的会话类型;三种 API 形态的编码器 |
+| `skills` | Skill 发现、frontmatter 解析与模板展开 |
 | `sampler` | HTTP + SSE 客户端,仅在产生输出前重试 |
 | `tools` | `Tool` trait、内置工具、权限处理 |
 | `mcp` | MCP stdio / HTTP 客户端与运行时 |
 | `agent` | Agent 定义、系统提示词、`AGENTS.md` |
 | `chat` | 会话状态、JSONL 持久化、压缩、回退 |
-| `shell` | 会话 actor 与回合循环 |
-| `tandrio` | CLI、配置、会话 UI、无界面模式、ACP |
+| `shell` | 会话 actor、回合循环与子代理编排 |
+| `acp` | Agent Client Protocol(ACP)网关与会话传输 |
+| `tandrio` | CLI、配置、会话 UI、无界面模式与 ACP 二进制入口 |
 
 详见 [docs/architecture.md](docs/architecture.md)。
 
@@ -193,4 +210,4 @@ cargo test --workspace
 
 ## 许可证
 
-[MIT](#许可证) — 详见 `LICENSE` 文件。
+[MIT](LICENSE) — 详见 [`LICENSE`](LICENSE) 文件。

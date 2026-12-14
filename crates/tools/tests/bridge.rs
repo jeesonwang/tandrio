@@ -942,7 +942,10 @@ async fn transfer_all_moves_all_concurrent_foreground_bashes_and_keeps_overflow_
     guard_s2.mark_transferred();
     let _ = req_s2.reply_to.send(Ok("task-s2".into()));
 
-    let first_outcome = first_call.await.unwrap().expect("first transfer_all succeeds");
+    let first_outcome = first_call
+        .await
+        .unwrap()
+        .expect("first transfer_all succeeds");
     assert_eq!(
         first_outcome.task_ids,
         vec!["task-s1".to_string(), "task-s2".to_string()]
@@ -953,7 +956,8 @@ async fn transfer_all_moves_all_concurrent_foreground_bashes_and_keeps_overflow_
     assert!(
         matches!(
             second_outcome,
-            Err(tools::TransferError::AlreadyTransferred | tools::TransferError::NoActiveSpawnedBash)
+            Err(tools::TransferError::AlreadyTransferred
+                | tools::TransferError::NoActiveSpawnedBash)
         ),
         "second serialized call must not steal items from the first batch: {second_outcome:?}"
     );

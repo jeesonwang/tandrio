@@ -5791,9 +5791,10 @@ async fn rewind_across_interrupted_subagent_checkpoint_succeeds_with_advisory_ta
             final_text: "clean-after-rewind".into()
         }
     );
-    let points_after_p2 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
-        .await
-        .unwrap();
+    let points_after_p2 =
+        chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+            .await
+            .unwrap();
     let last_point = points_after_p2.last().expect("p2 checkpoint");
     assert!(
         !last_point
@@ -18747,16 +18748,8 @@ async fn background_agent_bash_transfers_only_target_subagent_foreground_bashes(
 
     let worker_calls = vec![
         calls_response(vec![
-            make_tool_call(
-                "w-bash-1",
-                "bash",
-                serde_json::json!({"command": tail_cmd}),
-            ),
-            make_tool_call(
-                "w-bash-2",
-                "bash",
-                serde_json::json!({"command": tail_cmd}),
-            ),
+            make_tool_call("w-bash-1", "bash", serde_json::json!({"command": tail_cmd})),
+            make_tool_call("w-bash-2", "bash", serde_json::json!({"command": tail_cmd})),
         ]),
         completed_text_response("worker-done"),
     ];
@@ -18813,9 +18806,7 @@ async fn background_agent_bash_transfers_only_target_subagent_foreground_bashes(
         while let Some(ev) = rx.recv().await {
             let mut cur = &ev;
             while let crate::SessionEvent::SubagentTranscript {
-                correlation,
-                event,
-                ..
+                correlation, event, ..
             } = cur
             {
                 match event.as_ref() {
@@ -18897,11 +18888,7 @@ async fn background_agent_bash_transfers_only_target_subagent_foreground_bashes(
     assert_eq!(other_outcome.task_ids.len(), 1, "{other_outcome:?}");
     assert_eq!(other_outcome.remaining_foreground, 0, "{other_outcome:?}");
 
-    for id in outcome
-        .task_ids
-        .iter()
-        .chain(other_outcome.task_ids.iter())
-    {
+    for id in outcome.task_ids.iter().chain(other_outcome.task_ids.iter()) {
         let owner = if outcome.task_ids.contains(id) {
             worker_sid.as_str()
         } else {

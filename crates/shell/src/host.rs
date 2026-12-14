@@ -2242,8 +2242,7 @@ impl AgentHost {
                 .command_cwd
                 .get_or_insert_with(|| cwd.clone());
         }
-        if let crate::aux_model::SmallModelRoute::Available(route) =
-            &mut wiring.runtime.small_model
+        if let crate::aux_model::SmallModelRoute::Available(route) = &mut wiring.runtime.small_model
         {
             route
                 .endpoint

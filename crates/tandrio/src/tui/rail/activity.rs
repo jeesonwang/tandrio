@@ -138,9 +138,7 @@ pub(crate) fn subagent_rows(snaps: &[AgentSnapshot]) -> Vec<RailActivityRow> {
                 AgentStatus::PendingInit if snap.waiting_for_approval => {
                     RailItemState::WaitingApproval
                 }
-                AgentStatus::Running if snap.waiting_for_approval => {
-                    RailItemState::WaitingApproval
-                }
+                AgentStatus::Running if snap.waiting_for_approval => RailItemState::WaitingApproval,
                 AgentStatus::PendingInit => RailItemState::Pending,
                 AgentStatus::Running => RailItemState::Running,
                 AgentStatus::Completed => RailItemState::Completed,

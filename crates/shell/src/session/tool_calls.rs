@@ -9344,8 +9344,7 @@ pub(super) mod tests {
         let permission = Arc::new(AtomicPermission::deny_by_default());
         let lock = tools::FileOpLock::new();
         let files = Arc::new(
-            GatedFileBackend::new(&cwd, lock.clone())
-                .with_read_delay(Duration::from_millis(300)),
+            GatedFileBackend::new(&cwd, lock.clone()).with_read_delay(Duration::from_millis(300)),
         );
         let (commands, _) = MockCommandBackend::new();
         let (ctx, chat, _) = turn_ctx_with_backends(

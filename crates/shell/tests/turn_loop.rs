@@ -9730,7 +9730,9 @@ async fn pause_turn_commentary_does_not_overwrite_prior_partial_answer_on_cap() 
         "Partial answer.",
         Some(AssistantPhase::PartialAnswer),
     )];
-    scripts.extend((0..10).map(|_| paused_text("Still checking...", Some(AssistantPhase::Commentary))));
+    scripts.extend(
+        (0..10).map(|_| paused_text("Still checking...", Some(AssistantPhase::Commentary))),
+    );
     let (h, probe, _) = spawn_session(scripts).await;
     let mut ev = h.subscribe().unwrap();
 
@@ -9755,7 +9757,11 @@ async fn pause_turn_truncated_or_failed_tool_does_not_reset_consecutive_cap() {
     let mut scripts_a: Vec<_> = (0..5).map(|_| paused_text("phase1", None)).collect();
     let mut truncated_resp = ConversationResponse::with_items(vec![ConversationItem::assistant(
         "",
-        vec![tool_call("c-trunc", "list_dir", r#"{"target_directory":"."#)],
+        vec![tool_call(
+            "c-trunc",
+            "list_dir",
+            r#"{"target_directory":"."#,
+        )],
     )]);
     truncated_resp.stop_reason = Some(StopReason::MaxTokens);
     scripts_a.push(ScriptedResponse::Events(vec![SamplingEvent::Completed {

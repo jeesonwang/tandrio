@@ -53,8 +53,8 @@ pub fn encode_responses_with_options(
         ConversationItem::Route(route) => Some((route.provider.as_str(), route.model.as_str())),
         _ => None,
     });
-    let current_route_matches_request = last_route
-        .is_none_or(|(_, model)| model == req.provider_scope.model);
+    let current_route_matches_request =
+        last_route.is_none_or(|(_, model)| model == req.provider_scope.model);
     let mut active_route: Option<(&str, &str)> = None;
 
     for (index, item) in items.iter().enumerate() {

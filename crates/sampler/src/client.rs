@@ -308,7 +308,9 @@ pub fn validate_header(name: &str, value: &str) -> Result<(), String> {
 pub fn validate_configured_header_name(name: &str) -> Result<(), String> {
     validate_header(name, "")?;
     if crate::headers::is_protected_header_name(name) {
-        return Err(format!("header {name:?} is protected and cannot be configured"));
+        return Err(format!(
+            "header {name:?} is protected and cannot be configured"
+        ));
     }
     Ok(())
 }
@@ -320,7 +322,9 @@ pub fn apply_headers(
     let mut merged = HeaderMap::new();
     for (name, value) in headers {
         if crate::headers::is_protected_header_name(name) {
-            return Err(format!("header {name:?} is protected and cannot be configured"));
+            return Err(format!(
+                "header {name:?} is protected and cannot be configured"
+            ));
         }
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| format!("invalid header name {name:?}: {e}"))?;

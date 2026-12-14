@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+      - run: cargo fmt --all -- --check
+
+  lint-and-architecture:
+    name: Clippy, All Features & Layering
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --no-deps --locked -- -D warnings
+      - name: Check all workspace features
+        run: cargo check --workspace --all-features --locked
+      - name: Enforce one-way crate dependencies
+        run: |
+          cargo metadata --no-deps --format-version 1 | python3 -c "
+          import json, sys
+          meta = json.load(sys.stdin)
+          ws_ids = set(meta['workspace_members'])
+          for pkg in meta['packages']:
+              if pkg['id'] not in ws_ids or pkg['name'] == 'tandrio':
+                  continue
+              deps = [d['name'] for d in pkg['dependencies']]
+              assert 'tandrio' not in deps, f\"{pkg['name']} must not depend on binary crate tandrio\"
+          print('Crate dependency direction OK')
+          "
+
+  scripts-test:
+    name: Python Interop Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s scripts/tests -v
+
+  security:
+    name: Advisories & Licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check --all-features
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - name: Install ripgrep (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - name: Ensure ripgrep (macOS)
+        if: runner.os == 'macOS'
+        run: command -v rg >/dev/null || brew install ripgrep
+      - name: Run workspace unit and integration tests
+        run: cargo nextest run --workspace --locked --profile ci
+      - name: Run doc tests
+        run: cargo test --workspace --doc --locked
+
+  install-smoke:
+    name: Install & CLI Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+      - name: Install from local checkout
+        run: cargo install --debug --path crates/tandrio --locked --root /tmp/tandrio-install
+      - name: Verify installed binaries
+        run: |
+          /tmp/tandrio-install/bin/tandrio --version
+          /tmp/tandrio-install/bin/tandrio --help >/dev/null
+          test -x /tmp/tandrio-install/bin/tandrio-acp-helper
+          test -x /tmp/tandrio-install/bin/tandrio-acp-workspace

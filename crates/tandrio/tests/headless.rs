@@ -767,6 +767,7 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
     std::fs::create_dir(&config_dir).unwrap();
     let secret = "endpoint credential with spaces";
     let mut ids = std::collections::BTreeSet::new();
+    let mut session_id: Option<String> = None;
     for (i, (log, pinned, reading, expect_key, mode)) in [
         (false, "ordinary", Some(25), true, "implicit"),
         (true, "ordinary", Some(25), true, "implicit"),
@@ -803,7 +804,7 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
             cmd.env("RUST_LOG", "tandrio::prompt_cache=info");
         }
         if i > 0 {
-            cmd.arg("--resume");
+            cmd.args(["--resume", session_id.as_deref().unwrap()]);
         }
         let out = timeout(Duration::from_secs(30), cmd.args(["-p", "hi"]).output())
             .await
@@ -812,6 +813,28 @@ async fn pc_observe_trace_and_missing_usage_after_hit() {
         let err = String::from_utf8(out.stderr).unwrap();
         assert!(out.status.success(), "{err}");
         assert_eq!(out.stdout, b"final\n");
+        if i == 0 {
+            let mut found = Vec::new();
+            for ws_entry in std::fs::read_dir(config_dir.join("sessions")).unwrap() {
+                let ws_path = ws_entry.unwrap().path();
+                if ws_path.is_dir() {
+                    for file_entry in std::fs::read_dir(&ws_path).unwrap() {
+                        let path = file_entry.unwrap().path();
+                        if path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                            found.push(path);
+                        }
+                    }
+                }
+            }
+            assert_eq!(found.len(), 1, "expected 1 session jsonl, got {found:?}");
+            session_id = Some(
+                found[0]
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap()
+                    .to_string(),
+            );
+        }
         assert!(!err.contains(secret));
         let records: Vec<_> = err
             .lines()
@@ -1024,7 +1047,7 @@ fn headless_empty_prompt_exits_2_and_bounded_stdin_rejects_oversized() {
     assert!(merge_stdin_prompt(None, true, "").is_err());
     assert!(merge_stdin_prompt(Some("  ".into()), false, "\n").is_err());
 
-    let huge = vec![b'a'; 129];
+    let huge = [b'a'; 129];
     let err = tandrio::read_bounded_stdin(&huge[..], 128).unwrap_err();
     assert!(err.contains("exceeds maximum prompt size"), "{err}");
 

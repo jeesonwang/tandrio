@@ -65,6 +65,8 @@ use event_loop::spawn_crossterm_events;
 #[cfg(test)]
 pub(crate) use event_loop::{CapturedTerminalEvent, TerminalEventCapture};
 #[cfg(test)]
+use overlay_build::reload_model_catalog_with_origins;
+#[cfg(test)]
 pub(crate) use overlay_build::{
     cached_skill, copy_overlay_from_items, entry_from_scan_meta, finish_skills_reload,
     handle_model_command, model_overlay_from, open_mcps_overlay, open_session_picker,
@@ -74,15 +76,12 @@ pub(crate) use overlay_build::{
     status_overlay_from, toggle_skill_enabled, try_invoke_skill, SkillReloadContext,
     SkillToggleContext,
 };
-#[cfg(test)]
-use overlay_build::reload_model_catalog_with_origins;
 pub(crate) use overlay_build::{is_removed_skill_slash, unknown_skill_parts};
 pub(crate) use runtime::RouteMemory;
 #[cfg(test)]
 pub(crate) use runtime::{
     AfterCancel, CancelWait, ResumeScanTestHooks, ResumeScanWorker, SessionRuntime, StatusSnapshot,
 };
-pub(crate) use session_ops::{host_session_factory, tandrio_dir_for_session_path};
 #[cfg(test)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
@@ -94,6 +93,7 @@ pub(crate) use session_ops::{
     UninstalledHandleGuard,
 };
 pub use session_ops::{handle_clear, handle_exit};
+pub(crate) use session_ops::{host_session_factory, tandrio_dir_for_session_path};
 
 pub(crate) trait TerminalEvents {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {

@@ -669,10 +669,7 @@ impl ResponsesAccumulator {
                         }
                     }
                     if captured.value["type"].as_str() == Some("web_search_call")
-                        && matches!(
-                            captured.value["status"].as_str(),
-                            None | Some("completed")
-                        )
+                        && matches!(captured.value["status"].as_str(), None | Some("completed"))
                     {
                         self.completed_web_search = true;
                     }

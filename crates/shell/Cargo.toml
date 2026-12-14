@@ -3,6 +3,8 @@ name = "shell"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+description = "Session actor, turn loop, and subagent orchestration for Tandrio"
 
 [features]
 test-local-accepted = []

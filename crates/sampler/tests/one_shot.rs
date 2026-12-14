@@ -1587,7 +1587,10 @@ async fn headers_one_shot_authorization_fallback_and_omission() {
     let _empty = TestEnvGuard::set("TANDRIO_HV_OS_AUTH_EMPTY", "");
 
     let mut cases: Vec<(&str, &str)> = vec![
-        ("Bearer $TANDRIO_HV_OS_AUTH_MISSING", "Bearer isolated-secret-key"),
+        (
+            "Bearer $TANDRIO_HV_OS_AUTH_MISSING",
+            "Bearer isolated-secret-key",
+        ),
         ("${TANDRIO_HV_OS_AUTH_EMPTY}", "Bearer isolated-secret-key"),
         ("TANDRIO_HV_OS_AUTH_MISSING", "TANDRIO_HV_OS_AUTH_MISSING"),
         ("", "Bearer isolated-secret-key"),
@@ -1734,7 +1737,8 @@ async fn headers_one_shot_protected_header_is_config_error() {
 }
 
 #[tokio::test]
-async fn headers_one_shot_literal_sensitive_header_stays_on_origin_and_non_sensitive_not_redacted() {
+async fn headers_one_shot_literal_sensitive_header_stays_on_origin_and_non_sensitive_not_redacted()
+{
     let origin = start_mock_server().await;
     let other = start_mock_server().await;
     Mock::given(method("POST"))
@@ -1829,7 +1833,8 @@ async fn headers_one_shot_401_invalidates_command_and_retries_once() {
     cfg.command_cwd = Some(dir.path().to_path_buf());
     cfg.headers = vec![(
         "Authorization".into(),
-        "!if [ -f bumped ]; then echo Bearer tok-2; else touch bumped; echo Bearer tok-1; fi".into(),
+        "!if [ -f bumped ]; then echo Bearer tok-2; else touch bumped; echo Bearer tok-1; fi"
+            .into(),
     )];
     let req = request_for(cfg.provider_scope.clone(), "hi", Temperature::ZERO);
     let resp = complete_once(

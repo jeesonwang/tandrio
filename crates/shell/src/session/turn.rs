@@ -6103,9 +6103,12 @@ mod tests {
         drainer.push(MockTiming::Note, "note-3", "mid-pause subagent notice");
 
         let paused_item = |text: &str, phase: Option<protocol::AssistantPhase>| {
-            let mut resp = ConversationResponse::with_items(vec![
-                ConversationItem::assistant_with_phase(text, vec![], phase),
-            ]);
+            let mut resp =
+                ConversationResponse::with_items(vec![ConversationItem::assistant_with_phase(
+                    text,
+                    vec![],
+                    phase,
+                )]);
             resp.stop_reason = Some(protocol::StopReason::PauseTurn);
             ScriptedResponse::Events(vec![SamplingEvent::Completed {
                 request_id: String::new(),
@@ -6120,9 +6123,9 @@ mod tests {
             "Partial answer.",
             Some(protocol::AssistantPhase::PartialAnswer),
         )];
-        scripts.extend((0..11).map(|_| {
-            paused_item("Scanning...", Some(protocol::AssistantPhase::Commentary))
-        }));
+        scripts.extend(
+            (0..11).map(|_| paused_item("Scanning...", Some(protocol::AssistantPhase::Commentary))),
+        );
 
         let (sampler, probe) = scripted_handle_with_limits(scripts, 100_000, 100);
         let (events, _rx) = crate::session::session_event_channel();

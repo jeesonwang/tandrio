@@ -678,7 +678,10 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Fork { worktree, title }) => {
                 if self.active_ask.is_some() || !self.queued_asks.is_empty() {
-                    session_operation_error(view, "cannot fork while a permission prompt is pending");
+                    session_operation_error(
+                        view,
+                        "cannot fork while a permission prompt is pending",
+                    );
                     return None;
                 }
                 if self.reload_rx.is_some() {

@@ -3,6 +3,9 @@ name = "tandrio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+description = "A thin, hackable CLI coding assistant written in Rust"
 default-run = "tandrio"
 
 [features]

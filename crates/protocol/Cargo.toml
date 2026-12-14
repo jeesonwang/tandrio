@@ -3,6 +3,8 @@ name = "protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+description = "Protocol-agnostic conversation types and API encoders for Tandrio"
 
 [dependencies]
 base64 = { workspace = true }

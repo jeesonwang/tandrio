@@ -1215,11 +1215,7 @@ struct RailPaintCtx<'a> {
     theme: ThemePreference,
 }
 
-fn rail_content_lines(
-    frame: &RailFrame,
-    rail: Rect,
-    ctx: &RailPaintCtx<'_>,
-) -> RailActivityPaint {
+fn rail_content_lines(frame: &RailFrame, rail: Rect, ctx: &RailPaintCtx<'_>) -> RailActivityPaint {
     let width = usize::from(rail_content_rect(rail).width);
     if width == 0 || rail.height == 0 || frame.closed {
         return RailActivityPaint::default();

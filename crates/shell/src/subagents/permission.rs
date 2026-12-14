@@ -115,10 +115,8 @@ impl PermissionHandle for ChildPermissionHandle {
             preview: self.attributed_preview(&request.preview),
             ..request.clone()
         };
-        let _guard = PermissionWaitGuard::new(
-            self.waiting_counter.clone(),
-            self.on_waiting_change.clone(),
-        );
+        let _guard =
+            PermissionWaitGuard::new(self.waiting_counter.clone(), self.on_waiting_change.clone());
         self.inner.request_once(&request).await
     }
 
@@ -133,10 +131,8 @@ impl PermissionHandle for ChildPermissionHandle {
             preview: self.attributed_preview(&request.preview),
             ..request.clone()
         };
-        let _guard = PermissionWaitGuard::new(
-            self.waiting_counter.clone(),
-            self.on_waiting_change.clone(),
-        );
+        let _guard =
+            PermissionWaitGuard::new(self.waiting_counter.clone(), self.on_waiting_change.clone());
         self.inner.request_once_reply(&request).await
     }
 
@@ -190,10 +186,8 @@ impl PermissionHandle for ChildPermissionHandle {
             return tools::ApprovalReply::Decision(PermissionDecision::Cancelled);
         }
         let preview = self.attributed_preview(preview);
-        let _guard = PermissionWaitGuard::new(
-            self.waiting_counter.clone(),
-            self.on_waiting_change.clone(),
-        );
+        let _guard =
+            PermissionWaitGuard::new(self.waiting_counter.clone(), self.on_waiting_change.clone());
         self.inner
             .request_preview_reply(name, &preview, grant)
             .await

@@ -3,6 +3,8 @@ name = "skills"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+description = "Skill discovery, frontmatter parsing, and template expansion for Tandrio"
 
 [dependencies]
 libc = { workspace = true }

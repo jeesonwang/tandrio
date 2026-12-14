@@ -8,14 +8,15 @@ tandrio/
 ├── rustfmt.toml
 ├── crates/                    # all library + binary crates
 │   ├── protocol/
+│   ├── skills/
 │   ├── sampler/
 │   ├── tools/
 │   ├── mcp/
-│   ├── skills/
 │   ├── agent/
 │   ├── chat/
 │   ├── shell/
-│   └── tandrio/             # the `tandrio` binary
+│   ├── acp/
+│   └── tandrio/             # the `tandrio` binary (plus ACP helpers)
 └── docs/
     └── superpowers/
         ├── specs/             # MVP design
@@ -31,37 +32,51 @@ Dependencies go one way. Do not reverse an arrow.
 Library crates:
 
 ```text
-shell   → agent, chat, sampler,
-                    mcp, tools, protocol
+acp     → shell, agent, chat, sampler, mcp, tools, protocol
+shell   → agent, chat, sampler, mcp, skills, tools, protocol
 mcp     → tools, protocol
-agent   → tools, protocol
-tools   → protocol
-chat    → protocol
+agent   → skills, tools, protocol
+tools   → skills, protocol
+chat    → tools, protocol
 sampler → protocol
 ```
 
-The `tandrio` binary is the composition root: it depends on `shell` plus `agent` / `chat` / `sampler` / `mcp` / `protocol` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
+The `tandrio` binary is the composition root: it depends on `acp` and `shell` plus `agent` / `chat` / `sampler` / `mcp` / `skills` / `protocol` / `tools` (CLI config, resume path, `AgentDefinition`, `PermissionHandle` impls). Library crates still must not depend upward on the binary.
 
 ```mermaid
 flowchart BT
   protocol[protocol]
+  skills[skills]
   sampler[sampler] --> protocol
   tools[tools] --> protocol
+  tools --> skills
   mcp[mcp] --> tools
   mcp --> protocol
   agent[agent] --> tools
+  agent --> skills
   agent --> protocol
   chat[chat] --> protocol
+  chat --> tools
   shell[shell] --> agent
   shell --> chat
   shell --> sampler
   shell --> tools
+  shell --> skills
   shell --> protocol
   shell --> mcp
-  bin[tandrio] --> shell
+  acp[acp] --> shell
+  acp --> agent
+  acp --> chat
+  acp --> sampler
+  acp --> mcp
+  acp --> tools
+  acp --> protocol
+  bin[tandrio] --> acp
+  bin --> shell
   bin --> agent
   bin --> chat
   bin --> sampler
+  bin --> skills
   bin --> protocol
   bin --> tools
   bin --> mcp
@@ -74,13 +89,15 @@ flowchart BT
 | Crate | Role |
 | --- | --- |
 | `protocol` | Protocol-agnostic `ConversationItem` / `ConversationRequest`; `ApiBackend`, `AuthScheme`; encode to Chat Completions / Responses / Messages |
+| `skills` | Skill discovery, YAML frontmatter parsing, and bounded template expansion |
 | `sampler` | `SamplerHandle` / `SamplerActor`, HTTP + SSE, retry-only-before-output |
-| `tools` | `Tool` trait, `ToolBridge`, eight tools, `PermissionHandle` |
+| `tools` | `Tool` trait, `ToolBridge`, built-in tools, `PermissionHandle` |
 | `mcp` | MCP stdio/HTTP client, catalog, `McpRuntime` |
 | `agent` | `AgentDefinition`, `AgentBuilder`, `Agent`, system prompt + `AGENTS.md` |
 | `chat` | `ChatStateHandle` / actor, JSONL append, `build_request`, session paths |
-| `shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`) |
-| `tandrio` | CLI, config, session UI, headless `-p`, `tandrio --acp` |
+| `shell` | `AgentHost`, `SessionActor`, turn loop (stationarity + optional `--max-turns`), subagents |
+| `acp` | Agent Client Protocol (ACP) gateway, client FS/terminal bridges, session transport |
+| `tandrio` | CLI, config, session UI, headless `-p`, `tandrio --acp`, ACP helper binaries |
 
 ### `crates/protocol`
 

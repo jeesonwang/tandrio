@@ -3,6 +3,8 @@ name = "acp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+description = "Agent Client Protocol (ACP) gateway and session transport for Tandrio"
 
 [features]
 test-local-accepted = ["agent-client-protocol/test-task-drop", "shell/test-local-accepted"]
