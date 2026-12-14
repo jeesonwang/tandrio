@@ -828,7 +828,7 @@ impl TuiView {
                 }
                 if draw_tasks {
                     if let Some(state) = tasks_state.as_ref() {
-                        tasks_overlay::render(f, chrome, state);
+                        tasks_overlay::render(f, chrome, modal_row_hits, state);
                         if let Some(slot) = tasks_sync_in.as_ref() {
                             if let Ok(mut guard) = slot.lock() {
                                 *guard = Some(state.render_scroll_state());

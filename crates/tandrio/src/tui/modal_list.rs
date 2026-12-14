@@ -267,14 +267,10 @@ pub fn step_search_or_list(state: &mut ModalListState, rows: &[VisibleRow], delt
         return false;
     }
     if state.search_active {
-        if delta < 0 {
+        if delta < 0 || rows.is_empty() {
             return false;
         }
         state.search_active = false;
-        if rows.is_empty() {
-            state.selected = 0;
-            return false;
-        }
         state.selected = first_leaf_index(rows).min(rows.len() - 1);
         return true;
     }
@@ -647,5 +643,14 @@ mod tests {
         state.selected = 2;
         ensure_visible(&mut state, 20, 5);
         assert_eq!(state.scroll, 2);
+    }
+
+    #[test]
+    fn down_in_search_with_empty_results_keeps_search_active() {
+        let mut state = ModalListState::new();
+        state.search_active = true;
+        state.query = "no-match".into();
+        assert!(!step_search_or_list(&mut state, &[], 1));
+        assert!(state.search_active);
     }
 }

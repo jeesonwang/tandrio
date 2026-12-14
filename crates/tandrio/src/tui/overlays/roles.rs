@@ -1,5 +1,6 @@
 use agent::{PromptMode, RoleSourceKind};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -32,16 +33,33 @@ fn category_label(index: usize) -> &'static str {
     CATEGORIES[index].map_or("All", RoleCatalogItem::source_label)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RolesFocus {
+    Sidebar,
+    List,
+}
+
+#[derive(Debug, Default)]
+struct RolesLayoutHits {
+    sidebar_area: Option<Rect>,
+    list_area: Option<Rect>,
+    category_hits: Vec<(usize, Rect)>,
+    role_hits: Vec<(usize, Rect)>,
+}
+
 pub(crate) struct RolesOverlayState {
     roles: Vec<RoleCatalogItem>,
     counts: [usize; CATEGORIES.len()],
     category: usize,
+    focus: RolesFocus,
     query: String,
+    search_primed: bool,
     matches: Vec<usize>,
     selected: usize,
     list_scroll: usize,
     detail_scroll: Option<usize>,
     page_rows: usize,
+    hits: RolesLayoutHits,
 }
 
 impl RolesOverlayState {
@@ -52,17 +70,25 @@ impl RolesOverlayState {
                 roles.iter().filter(|role| role.source_kind == kind).count()
             })
         });
-        let matches = (0..roles.len()).collect();
+        let matches: Vec<usize> = (0..roles.len()).collect();
+        let focus = if matches.is_empty() {
+            RolesFocus::Sidebar
+        } else {
+            RolesFocus::List
+        };
         Self {
             roles,
             counts,
             category: 0,
+            focus,
             query: String::new(),
+            search_primed: false,
             matches,
             selected: 0,
             list_scroll: 0,
             detail_scroll: None,
             page_rows: 0,
+            hits: RolesLayoutHits::default(),
         }
     }
 
@@ -97,20 +123,123 @@ impl RolesOverlayState {
 
     pub(crate) fn push_query_chars(&mut self, chars: impl IntoIterator<Item = char>) {
         if self.detail_scroll.is_none() {
-            self.query
-                .extend(chars.into_iter().filter(|ch| !ch.is_control()));
-            self.update_matches();
+            let mut iter = chars.into_iter().filter(|ch| !ch.is_control()).peekable();
+            if self.query.is_empty() && !self.search_primed && iter.peek() == Some(&'/') {
+                iter.next();
+                self.search_primed = true;
+                if !self.matches.is_empty() {
+                    self.focus = RolesFocus::List;
+                }
+            }
+            let before = self.query.len();
+            self.query.extend(iter);
+            if self.query.len() != before {
+                self.search_primed = true;
+                self.update_matches();
+                if !self.matches.is_empty() {
+                    self.focus = RolesFocus::List;
+                }
+            }
         }
     }
 
     pub(crate) fn move_by(&mut self, delta: i32) {
         if let Some(offset) = self.detail_scroll.as_mut() {
             *offset = offset.saturating_add_signed(delta as isize);
+        } else if self.focus == RolesFocus::Sidebar {
+            let next = self
+                .category
+                .saturating_add_signed(delta as isize)
+                .min(CATEGORIES.len().saturating_sub(1));
+            if next != self.category {
+                self.category = next;
+                self.search_primed = false;
+                self.update_matches();
+            }
         } else {
             self.selected = self
                 .selected
                 .saturating_add_signed(delta as isize)
                 .min(self.matches.len().saturating_sub(1));
+        }
+    }
+
+    pub(crate) fn handle_click(&mut self, pos: Position) -> bool {
+        if self.detail_scroll.is_some() {
+            return false;
+        }
+        if let Some(&(cat_idx, _)) = self
+            .hits
+            .category_hits
+            .iter()
+            .find(|(_, rect)| rect.contains(pos))
+        {
+            self.focus = RolesFocus::Sidebar;
+            if cat_idx != self.category {
+                self.category = cat_idx;
+                self.search_primed = false;
+                self.update_matches();
+            }
+            return true;
+        }
+        if self.hits.category_hits.is_empty()
+            && self
+                .hits
+                .sidebar_area
+                .is_some_and(|rect| rect.contains(pos))
+        {
+            self.category = (self.category + 1) % CATEGORIES.len();
+            self.search_primed = false;
+            self.update_matches();
+            self.focus = if self.matches.is_empty() {
+                RolesFocus::Sidebar
+            } else {
+                RolesFocus::List
+            };
+            return true;
+        }
+        if let Some(&(match_idx, _)) = self
+            .hits
+            .role_hits
+            .iter()
+            .find(|(_, rect)| rect.contains(pos))
+        {
+            if match_idx < self.matches.len() {
+                self.focus = RolesFocus::List;
+                self.selected = match_idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn handle_wheel(&mut self, pos: Option<Position>, delta: i32) {
+        if self.detail_scroll.is_some() {
+            self.move_by(delta.saturating_mul(3));
+            return;
+        }
+        if pos.is_some_and(|p| self.hits.sidebar_area.is_some_and(|r| r.contains(p)))
+            && !self.hits.category_hits.is_empty()
+        {
+            let next = self
+                .category
+                .saturating_add_signed(delta as isize)
+                .min(CATEGORIES.len().saturating_sub(1));
+            if next != self.category {
+                self.category = next;
+                self.search_primed = false;
+                self.update_matches();
+                if self.matches.is_empty() {
+                    self.focus = RolesFocus::Sidebar;
+                }
+            }
+        } else if pos.is_some_and(|p| self.hits.list_area.is_some_and(|r| r.contains(p))) {
+            self.selected = self
+                .selected
+                .saturating_add_signed(delta as isize)
+                .min(self.matches.len().saturating_sub(1));
+        } else {
+            self.move_by(delta);
         }
     }
 
@@ -129,6 +258,37 @@ impl RolesOverlayState {
             KeyCode::Down => self.move_by(1),
             KeyCode::PageUp => self.move_by(-page),
             KeyCode::PageDown => self.move_by(page),
+            KeyCode::Home => {
+                if let Some(offset) = self.detail_scroll.as_mut() {
+                    *offset = 0;
+                } else if self.focus == RolesFocus::Sidebar {
+                    if self.category != 0 {
+                        self.category = 0;
+                        self.search_primed = false;
+                        self.update_matches();
+                    }
+                } else {
+                    self.selected = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(offset) = self.detail_scroll.as_mut() {
+                    *offset = usize::MAX;
+                } else if self.focus == RolesFocus::Sidebar {
+                    let last = CATEGORIES.len().saturating_sub(1);
+                    if self.category != last {
+                        self.category = last;
+                        self.search_primed = false;
+                        self.update_matches();
+                    }
+                } else {
+                    self.selected = self.matches.len().saturating_sub(1);
+                }
+            }
+            KeyCode::Left if self.detail_scroll.is_some() => {
+                self.detail_scroll = None;
+                self.page_rows = 0;
+            }
             KeyCode::Esc => {
                 if self.detail_scroll.take().is_some() {
                     self.page_rows = 0;
@@ -136,24 +296,43 @@ impl RolesOverlayState {
                     return true;
                 } else {
                     self.query.clear();
+                    self.search_primed = false;
                     self.update_matches();
                 }
             }
             _ if self.detail_scroll.is_some() => {}
-            KeyCode::Enter if key.modifiers.is_empty() && self.selected_role().is_some() => {
-                self.detail_scroll = Some(0);
-                self.page_rows = 0;
+            KeyCode::Left => self.focus = RolesFocus::Sidebar,
+            KeyCode::Right => {
+                if !self.matches.is_empty() {
+                    self.focus = RolesFocus::List;
+                }
             }
             KeyCode::Tab | KeyCode::BackTab => {
-                let backward =
-                    key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
-                let step = if backward { CATEGORIES.len() - 1 } else { 1 };
-                self.category = (self.category + step) % CATEGORIES.len();
-                self.update_matches();
+                self.focus = match self.focus {
+                    RolesFocus::Sidebar if !self.matches.is_empty() => RolesFocus::List,
+                    RolesFocus::Sidebar => RolesFocus::Sidebar,
+                    RolesFocus::List => RolesFocus::Sidebar,
+                };
             }
+            KeyCode::Enter if key.modifiers.is_empty() => match self.focus {
+                RolesFocus::Sidebar => {
+                    if !self.matches.is_empty() {
+                        self.focus = RolesFocus::List;
+                    }
+                }
+                RolesFocus::List => {
+                    if self.selected_role().is_some() {
+                        self.detail_scroll = Some(0);
+                        self.page_rows = 0;
+                    }
+                }
+            },
             KeyCode::Backspace => {
                 if let Some((at, _)) = self.query.grapheme_indices(true).next_back() {
                     self.query.truncate(at);
+                    if self.query.is_empty() {
+                        self.search_primed = false;
+                    }
                     self.update_matches();
                 }
             }
@@ -164,15 +343,22 @@ impl RolesOverlayState {
     }
 
     pub(crate) fn draw(&mut self, frame: &mut Frame<'_>, chrome: &mut ModalWindowState) {
+        self.hits = RolesLayoutHits::default();
         let shortcuts: &[&str] = if self.detail_scroll.is_some() {
-            &["↑/↓ scroll", "PgUp/PgDn page", "Esc back"]
-        } else {
+            &["↑/↓ scroll", "PgUp/PgDn page", "←/Esc back"]
+        } else if self.focus == RolesFocus::Sidebar && !self.matches.is_empty() {
+            &["↑/↓ source", "→/Tab/Enter list", "Esc clear/close"]
+        } else if self.focus == RolesFocus::Sidebar {
+            &["↑/↓ source", "Esc clear/close"]
+        } else if !self.matches.is_empty() {
             &[
                 "↑/↓ select",
-                "Tab source",
+                "←/Tab source",
                 "Enter details",
                 "Esc clear/close",
             ]
+        } else {
+            &["←/Tab source", "Esc clear/close"]
         };
         let area = chrome.available_area.unwrap_or_else(|| frame.area());
         let config = ModalWindowConfig {
@@ -185,16 +371,25 @@ impl RolesOverlayState {
         };
         if let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &config) {
             let content = areas.content;
-            let lines = self.render(content.width as usize, content.height as usize);
+            let lines = self.render_at(content);
             frame.render_widget(Paragraph::new(lines), content);
         }
     }
 
+    #[cfg(test)]
     fn render(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
+        self.render_at(Rect::new(0, 0, width as u16, height as u16))
+    }
+
+    fn render_at(&mut self, area: Rect) -> Vec<Line<'static>> {
+        self.hits = RolesLayoutHits::default();
+        let width = area.width as usize;
+        let height = area.height as usize;
         if width == 0 || height == 0 {
             return Vec::new();
         }
         if let Some(offset) = self.detail_scroll {
+            self.hits.list_area = Some(area);
             self.page_rows = height;
             let rows = self
                 .selected_role()
@@ -214,21 +409,47 @@ impl RolesOverlayState {
         let wide = width >= WIDE_LAYOUT_COLS && height > CATEGORIES.len();
         let mut lines = Vec::with_capacity(height);
         if !wide && height >= 3 {
+            self.hits.sidebar_area = Some(Rect::new(area.x, area.y, area.width, 1));
+            let (prefix, style) = if self.focus == RolesFocus::Sidebar {
+                ("› ", active_select_style())
+            } else {
+                ("", accent_style())
+            };
             lines.push(Line::styled(
                 truncate_ellipsis(
                     &format!(
-                        "Source  {} {}",
+                        "{prefix}Source  {} {}",
                         category_label(self.category),
                         self.counts[self.category]
                     ),
                     width,
                 ),
-                accent_style(),
+                style,
             ));
+        }
+        let sidebar_w = if wide {
+            SIDEBAR_WIDTH.min(width) as u16
+        } else {
+            0
+        };
+        let cat_w = SIDEBAR_WIDTH.saturating_sub(2).min(width) as u16;
+        let list_x = area.x.saturating_add(sidebar_w);
+        let list_w = area.width.saturating_sub(sidebar_w);
+        if wide {
+            self.hits.sidebar_area = Some(Rect::new(area.x, area.y, sidebar_w, area.height));
+            self.hits.list_area = Some(Rect::new(list_x, area.y, list_w, area.height));
+        } else {
+            self.hits.list_area = Some(area);
         }
         let list_width = width.saturating_sub(if wide { SIDEBAR_WIDTH } else { 0 });
         let search = format_search_row(&self.query, list_width);
         if height > lines.len() + 1 {
+            if wide {
+                let y = area.y.saturating_add(lines.len() as u16);
+                self.hits
+                    .category_hits
+                    .push((0, Rect::new(area.x, y, cat_w, 1)));
+            }
             lines.push(with_category(search, wide.then_some(0), self));
         }
         let summary = self.selected_role().map_or_else(Vec::new, summary_fields);
@@ -260,10 +481,27 @@ impl RolesOverlayState {
         } else {
             "No matching roles"
         };
+        let list_focused = self.focus == RolesFocus::List;
         for row in 0..list_rows {
+            let y = area.y.saturating_add(lines.len() as u16);
+            if wide && row + 1 < CATEGORIES.len() {
+                self.hits
+                    .category_hits
+                    .push((row + 1, Rect::new(area.x, y, cat_w, 1)));
+            }
             let index = self.list_scroll + row;
+            if index < self.matches.len() {
+                self.hits
+                    .role_hits
+                    .push((index, Rect::new(list_x, y, list_w, 1)));
+            }
             let mut entry = self.matches.get(index).map_or_else(Line::default, |&role| {
-                role_row(&self.roles[role], list_width, index == self.selected)
+                role_row(
+                    &self.roles[role],
+                    list_width,
+                    index == self.selected,
+                    list_focused,
+                )
             });
             if self.matches.is_empty() && row == 0 {
                 entry = styled_row(empty_message, list_width);
@@ -295,6 +533,10 @@ fn accent_style() -> Style {
     ))
 }
 
+fn active_select_style() -> Style {
+    accent_style().bg(Color::Rgb(SELECT_BG.0, SELECT_BG.1, SELECT_BG.2))
+}
+
 fn styled_row(text: &str, width: usize) -> Line<'static> {
     Line::from(truncate_ellipsis(&sanitize_display_text(text), width))
 }
@@ -322,12 +564,26 @@ fn with_category(
 ) -> Line<'static> {
     if let Some(index) = category {
         let mut sidebar = " ".repeat(SIDEBAR_WIDTH - 2);
-        let mut style = dim_style();
+        let sidebar_focused = state.focus == RolesFocus::Sidebar;
+        let mut style = if sidebar_focused {
+            Style::default()
+        } else {
+            dim_style()
+        };
         if let Some(count) = state.counts.get(index) {
-            sidebar = format!("{:<10} {:>4}", category_label(index), count);
-            if index == state.category {
-                style = accent_style();
-            }
+            let selected = index == state.category;
+            let prefix = if selected && sidebar_focused {
+                "› "
+            } else {
+                "  "
+            };
+            sidebar = format!("{prefix}{:<8} {:>4}", category_label(index), count);
+            style = match (selected, sidebar_focused) {
+                (true, true) => active_select_style(),
+                (true, false) => accent_style(),
+                (false, true) => Style::default(),
+                (false, false) => dim_style(),
+            };
         }
         line.spans.splice(
             0..0,
@@ -340,14 +596,15 @@ fn with_category(
     line
 }
 
-fn role_row(role: &RoleCatalogItem, width: usize, selected: bool) -> Line<'static> {
+fn role_row(role: &RoleCatalogItem, width: usize, selected: bool, focused: bool) -> Line<'static> {
     let source = RoleCatalogItem::source_label(role.source_kind);
     let name = sanitize_display_text(&role.name);
-    let prefix = if selected { "› " } else { "  " };
-    let style = if selected {
-        accent_style().bg(Color::Rgb(SELECT_BG.0, SELECT_BG.1, SELECT_BG.2))
-    } else {
-        Style::default()
+    let prefix = if selected && focused { "› " } else { "  " };
+    let style = match (selected, focused) {
+        (true, true) => active_select_style(),
+        (true, false) => accent_style(),
+        (false, true) => Style::default(),
+        (false, false) => dim_style(),
     };
     let budget = width.saturating_sub(source.len() + 4);
     if budget == 0 {
@@ -518,6 +775,7 @@ mod tests {
             role("beta", Config),
         ]);
         assert_eq!(state.counts, [5, 1, 1, 1, 1]);
+        assert_eq!(state.focus, RolesFocus::List);
         let names: Vec<_> = state.roles.iter().map(|role| role.name.as_str()).collect();
         assert_eq!(names, ["alpha", "beta", "epsilon", "gamma", "zeta"]);
         let lines = display(&mut state, 80, 20);
@@ -525,11 +783,23 @@ mod tests {
             .iter()
             .any(|row| row.contains("Project") && row.contains("alpha")));
         key(&mut state, KeyCode::Tab);
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+        key(&mut state, KeyCode::Down);
         assert_eq!(state.selected_role().unwrap().name, "alpha");
-        key(&mut state, KeyCode::Tab);
+        key(&mut state, KeyCode::Down);
         assert_eq!(state.selected_role().unwrap().name, "gamma");
-        state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 5);
+        key(&mut state, KeyCode::Up);
         assert_eq!(state.selected_role().unwrap().name, "alpha");
+        key(&mut state, KeyCode::Right);
+        assert_eq!(state.focus, RolesFocus::List);
+        key(&mut state, KeyCode::Left);
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+        key(&mut state, KeyCode::Enter);
+        assert_eq!(state.focus, RolesFocus::List);
+        key(&mut state, KeyCode::Tab);
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+        key(&mut state, KeyCode::Tab);
+        assert_eq!(state.focus, RolesFocus::List);
     }
 
     #[test]
@@ -575,7 +845,9 @@ mod tests {
         })).unwrap());
         let mut state = RolesOverlayState::new(vec![role("api", RoleSourceKind::Project), audit]);
         key(&mut state, KeyCode::Tab);
+        key(&mut state, KeyCode::Down);
         state.push_query_chars("a".chars());
+        assert_eq!(state.focus, RolesFocus::List);
         key(&mut state, KeyCode::Down);
         let narrow = display(&mut state, 40, 15);
         assert!(narrow[0].contains("Project 2"));
@@ -620,5 +892,229 @@ mod tests {
             "width exceeded: {} > {list_width} ({text:?})",
             UnicodeWidthStr::width(text.as_str())
         );
+    }
+
+    #[test]
+    fn roles_overlay_dual_pane_focus_and_empty_category_guard() {
+        let mut state = RolesOverlayState::new(vec![
+            role("alpha", RoleSourceKind::BuiltIn),
+            role("beta", RoleSourceKind::BuiltIn),
+            role("gamma", RoleSourceKind::BuiltIn),
+        ]);
+        assert_eq!(state.counts, [3, 0, 0, 0, 3]);
+        assert_eq!(state.focus, RolesFocus::List);
+
+        key(&mut state, KeyCode::Left);
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+
+        // Moving down to empty Project keeps focus in Sidebar.
+        key(&mut state, KeyCode::Down);
+        assert_eq!(category_label(state.category), "Project");
+        assert!(state.matches.is_empty());
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+
+        // Empty list cannot steal focus via Right, Tab, or Enter.
+        for code in [KeyCode::Right, KeyCode::Tab, KeyCode::Enter] {
+            key(&mut state, code);
+            assert_eq!(state.focus, RolesFocus::Sidebar);
+        }
+
+        // Move down to Built-in (3 roles).
+        key(&mut state, KeyCode::Down);
+        key(&mut state, KeyCode::Down);
+        key(&mut state, KeyCode::Down);
+        assert_eq!(category_label(state.category), "Built-in");
+        assert_eq!(state.matches.len(), 3);
+
+        // Enter / Right / Tab all enter the role list when non-empty.
+        key(&mut state, KeyCode::Enter);
+        assert_eq!(state.focus, RolesFocus::List);
+        key(&mut state, KeyCode::Down);
+        assert_eq!(state.selected_role().unwrap().name, "beta");
+
+        key(&mut state, KeyCode::Left);
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+        key(&mut state, KeyCode::Right);
+        assert_eq!(state.focus, RolesFocus::List);
+        key(&mut state, KeyCode::Tab);
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+        key(&mut state, KeyCode::Tab);
+        assert_eq!(state.focus, RolesFocus::List);
+
+        // Non-matching search in List can still return to Sidebar via Left or Tab.
+        state.push_query_chars("zzz".chars());
+        assert!(state.matches.is_empty());
+        key(&mut state, KeyCode::Left);
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+        key(&mut state, KeyCode::Esc);
+        assert_eq!(state.query, "");
+        assert_eq!(state.matches.len(), 3);
+    }
+
+    #[test]
+    fn roles_overlay_visual_focus_indicators_distinguish_active_pane() {
+        let mut state = RolesOverlayState::new(vec![
+            role("alpha", RoleSourceKind::Project),
+            role("beta", RoleSourceKind::BuiltIn),
+        ]);
+        let active_bg = Color::Rgb(SELECT_BG.0, SELECT_BG.1, SELECT_BG.2);
+        let accent_fg = Color::Rgb(ACCENT_PRIMARY.0, ACCENT_PRIMARY.1, ACCENT_PRIMARY.2);
+
+        // Initially List is focused: role row has › + active_bg; sidebar has accent_fg only.
+        let list_lines = state.render(80, 20);
+        let all_row = &list_lines[0];
+        let first_role_row = &list_lines[1];
+        assert!(all_row.spans[0].content.starts_with("  All"));
+        assert_eq!(all_row.spans[0].style.fg, Some(accent_fg));
+        assert_eq!(all_row.spans[0].style.bg, None);
+        assert!(first_role_row.spans[2].content.starts_with("› alpha"));
+        assert_eq!(first_role_row.spans[2].style.fg, Some(accent_fg));
+        assert_eq!(first_role_row.spans[2].style.bg, Some(active_bg));
+
+        // Switch to Sidebar: sidebar row gets › + active_bg; role row has accent_fg only.
+        key(&mut state, KeyCode::Tab);
+        let sidebar_lines = state.render(80, 20);
+        let all_row = &sidebar_lines[0];
+        let first_role_row = &sidebar_lines[1];
+        assert!(all_row.spans[0].content.starts_with("› All"));
+        assert_eq!(all_row.spans[0].style.fg, Some(accent_fg));
+        assert_eq!(all_row.spans[0].style.bg, Some(active_bg));
+        assert!(first_role_row.spans[2].content.starts_with("  alpha"));
+        assert_eq!(first_role_row.spans[2].style.fg, Some(accent_fg));
+        assert_eq!(first_role_row.spans[2].style.bg, None);
+    }
+
+    #[test]
+    fn roles_overlay_leading_slash_primes_search_without_filtering_builtin() {
+        let mut state = RolesOverlayState::new(vec![
+            role("reviewer", RoleSourceKind::BuiltIn),
+            role("auditor", RoleSourceKind::Project),
+        ]);
+        // Typing leading `/` primes search without inserting `/` into query.
+        key(&mut state, KeyCode::Char('/'));
+        assert_eq!(state.query, "");
+        assert_eq!(state.matches.len(), 2);
+        // Typing a second `/` right after enters a literal `/`.
+        key(&mut state, KeyCode::Char('/'));
+        assert_eq!(state.query, "/");
+        // Backspace back to empty clears `search_primed`, so another `/` primes again.
+        key(&mut state, KeyCode::Backspace);
+        assert_eq!(state.query, "");
+        key(&mut state, KeyCode::Char('/'));
+        assert_eq!(state.query, "");
+        state.push_query_chars("rev".chars());
+        assert_eq!(state.query, "rev");
+        assert_eq!(state.selected_role().unwrap().name, "reviewer");
+        // Mid-query `/` is preserved as literal.
+        key(&mut state, KeyCode::Char('/'));
+        assert_eq!(state.query, "rev/");
+        // Esc clears query; second Esc closes.
+        assert!(!key(&mut state, KeyCode::Esc));
+        assert_eq!(state.query, "");
+        // Pasting `/aud` strips leading `/`.
+        state.push_query_chars("/aud".chars());
+        assert_eq!(state.query, "aud");
+        assert_eq!(state.selected_role().unwrap().name, "auditor");
+        assert!(!key(&mut state, KeyCode::Esc));
+        assert!(key(&mut state, KeyCode::Esc));
+    }
+
+    #[test]
+    fn roles_overlay_home_end_and_detail_left_back() {
+        let mut audit = role("audit", RoleSourceKind::Project);
+        audit.description = "检查代码语义与行为。".repeat(8);
+        let mut state = RolesOverlayState::new(vec![
+            audit,
+            role("build", RoleSourceKind::User),
+            role("reviewer", RoleSourceKind::BuiltIn),
+        ]);
+
+        // List Home/End
+        key(&mut state, KeyCode::End);
+        assert_eq!(state.selected_role().unwrap().name, "reviewer");
+        key(&mut state, KeyCode::Home);
+        assert_eq!(state.selected_role().unwrap().name, "audit");
+
+        // Detail Left returns to list; Home/End scroll detail
+        key(&mut state, KeyCode::Enter);
+        assert!(state.detail_scroll.is_some());
+        key(&mut state, KeyCode::End);
+        let bottom = display(&mut state, 40, 5);
+        key(&mut state, KeyCode::Home);
+        let top = display(&mut state, 40, 5);
+        assert_ne!(bottom, top);
+        key(&mut state, KeyCode::Left);
+        assert!(state.detail_scroll.is_none());
+        assert_eq!(state.focus, RolesFocus::List);
+
+        // Sidebar Home/End
+        key(&mut state, KeyCode::Left);
+        key(&mut state, KeyCode::End);
+        assert_eq!(category_label(state.category), "Built-in");
+        key(&mut state, KeyCode::Home);
+        assert_eq!(category_label(state.category), "All");
+    }
+
+    #[test]
+    fn roles_overlay_click_and_pointer_aware_wheel() {
+        let mut state = RolesOverlayState::new(vec![
+            role("alpha", RoleSourceKind::Project),
+            role("beta", RoleSourceKind::BuiltIn),
+            role("gamma", RoleSourceKind::BuiltIn),
+        ]);
+        let _ = state.render_at(Rect::new(2, 3, 76, 16));
+
+        // Click "Project" (row index 1 -> category 1) in wide sidebar.
+        let project_rect = state
+            .hits
+            .category_hits
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .expect("Project hit")
+            .1;
+        assert!(state.handle_click(Position::new(project_rect.x + 1, project_rect.y)));
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+        assert_eq!(category_label(state.category), "Project");
+
+        // Click "All" back, then click second role "beta" in right list.
+        let all_rect = state
+            .hits
+            .category_hits
+            .iter()
+            .find(|(idx, _)| *idx == 0)
+            .expect("All hit")
+            .1;
+        assert!(state.handle_click(Position::new(all_rect.x + 1, all_rect.y)));
+        let _ = state.render_at(Rect::new(2, 3, 76, 16));
+        let beta_rect = state
+            .hits
+            .role_hits
+            .iter()
+            .find(|(idx, _)| *idx == 1)
+            .expect("beta hit")
+            .1;
+        assert!(state.handle_click(Position::new(beta_rect.x + 1, beta_rect.y)));
+        assert_eq!(state.focus, RolesFocus::List);
+        assert_eq!(state.selected_role().unwrap().name, "beta");
+
+        // Wheel over sidebar changes category even while List has focus.
+        let sidebar_pos = Position::new(all_rect.x + 1, all_rect.y + 1);
+        state.handle_wheel(Some(sidebar_pos), 1);
+        assert_eq!(category_label(state.category), "Project");
+        state.handle_wheel(Some(sidebar_pos), -1);
+        assert_eq!(category_label(state.category), "All");
+
+        // Wheel over list changes role selection even while Sidebar has focus.
+        key(&mut state, KeyCode::Left);
+        assert_eq!(state.focus, RolesFocus::Sidebar);
+        let list_pos = Position::new(beta_rect.x + 1, beta_rect.y);
+        state.handle_wheel(Some(list_pos), 1);
+        assert_eq!(state.selected_role().unwrap().name, "beta");
+
+        // Narrow layout Source header click cycles category.
+        let _ = state.render_at(Rect::new(0, 0, 40, 12));
+        let narrow_header = state.hits.sidebar_area.expect("narrow source header");
+        assert!(state.handle_click(Position::new(narrow_header.x + 1, narrow_header.y)));
+        assert_eq!(category_label(state.category), "Project");
     }
 }

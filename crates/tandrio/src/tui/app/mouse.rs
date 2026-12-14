@@ -56,7 +56,7 @@ impl TuiView {
                         .popup_area
                         .is_some_and(|area| area.contains(position))
                     {
-                        self.handle_overlay_wheel(dir);
+                        self.handle_overlay_wheel_at(dir, Some(position));
                     }
                     return None;
                 }
@@ -332,6 +332,12 @@ impl TuiView {
                 }
             }
         }
+        if let Some(agents) = self.overlays.agents.as_mut() {
+            if agents.handle_click(pos) {
+                self.dirty = true;
+                return None;
+            }
+        }
         if self
             .overlays
             .modal_chrome
@@ -348,6 +354,22 @@ impl TuiView {
             .popup_area
             .is_some_and(|rect| rect.contains(pos))
         {
+            if let Some(tasks) = self.overlays.tasks.as_mut() {
+                if tasks.is_list_view() {
+                    if let Some((idx, _, _)) = self
+                        .geometry
+                        .modal_row_hits
+                        .iter()
+                        .find(|(_, rect, _)| rect.contains(pos))
+                    {
+                        if *idx < tasks.tasks.len() {
+                            tasks.selected = *idx;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                return None;
+            }
             if let Some((idx, _, group_id)) = self
                 .geometry
                 .modal_row_hits
@@ -394,9 +416,13 @@ impl TuiView {
         }
     }
 
+    fn handle_overlay_wheel(&mut self, dir: i32) -> bool {
+        self.handle_overlay_wheel_at(dir, None)
+    }
+
     /// Original overlay wheel dispatch, shared by direct and pointer wheel input.
     /// Returning false lets the event reach an activity list or the transcript.
-    fn handle_overlay_wheel(&mut self, dir: i32) -> bool {
+    fn handle_overlay_wheel_at(&mut self, dir: i32, pos: Option<Position>) -> bool {
         if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
             let delta = dir.saturating_mul(3);
             if !self.subagent_view_stack.is_empty() {
@@ -450,6 +476,11 @@ impl TuiView {
             self.dirty = true;
             return true;
         }
+        if let Some(agents) = self.overlays.agents.as_mut() {
+            agents.handle_wheel(pos, dir);
+            self.dirty = true;
+            return true;
+        }
         if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
             || self.overlays.settings.is_some()
@@ -458,7 +489,6 @@ impl TuiView {
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
             || self.overlays.subagents.is_some()
-            || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.permissions.is_some()

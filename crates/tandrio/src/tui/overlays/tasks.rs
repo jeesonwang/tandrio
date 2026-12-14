@@ -477,7 +477,13 @@ pub(crate) fn paint_task_row(
     )
 }
 
-pub(crate) fn render(frame: &mut Frame<'_>, chrome: &mut ModalWindowState, state: &TasksState) {
+pub(crate) fn render(
+    frame: &mut Frame<'_>,
+    chrome: &mut ModalWindowState,
+    hits: &mut Vec<(usize, Rect, Option<String>)>,
+    state: &TasksState,
+) {
+    hits.clear();
     if state.is_list_view() && state.tasks.is_empty() {
         render_empty_modal(
             frame,
@@ -492,16 +498,27 @@ pub(crate) fn render(frame: &mut Frame<'_>, chrome: &mut ModalWindowState, state
     let sizing = ModalSizing::large();
     match &state.mode {
         TasksViewMode::List => {
+            let can_stop = state.selected_task().is_some_and(|t| {
+                matches!(
+                    t.phase,
+                    TaskPhase::Starting | TaskPhase::Running | TaskPhase::Draining
+                )
+            });
+            let shortcuts: &[&str] = if can_stop {
+                &["↑/↓ nav", "Enter log", "x stop", "Esc close"]
+            } else {
+                &["↑/↓ nav", "Enter log", "Esc close"]
+            };
             let config = ModalWindowConfig {
                 title: "Background Tasks",
-                shortcuts: &["↑/↓ nav", "Enter log", "x stop", "Esc close"],
+                shortcuts,
                 sizing,
             };
             let Some(content_area) = render_modal_window(frame.buffer_mut(), area, chrome, &config)
             else {
                 return;
             };
-            render_list_view(frame.buffer_mut(), content_area.content, state);
+            render_list_view(frame.buffer_mut(), content_area.content, hits, state);
         }
         TasksViewMode::LogPage {
             owner_session_id,
@@ -550,7 +567,12 @@ pub(crate) fn render(frame: &mut Frame<'_>, chrome: &mut ModalWindowState, state
     }
 }
 
-fn render_list_view(buf: &mut ratatui::buffer::Buffer, content: Rect, state: &TasksState) {
+fn render_list_view(
+    buf: &mut ratatui::buffer::Buffer,
+    content: Rect,
+    hits: &mut Vec<(usize, Rect, Option<String>)>,
+    state: &TasksState,
+) {
     if content.width < 5 || content.height == 0 {
         return;
     }
@@ -582,7 +604,7 @@ fn render_list_view(buf: &mut ratatui::buffer::Buffer, content: Rect, state: &Ta
         }
     }
 
-    let mut all_lines: Vec<Line<'static>> = Vec::new();
+    let mut all_lines: Vec<(Option<usize>, Line<'static>)> = Vec::new();
     let mut selected_visual_idx = 0;
 
     let groups = [
@@ -595,19 +617,22 @@ fn render_list_view(buf: &mut ratatui::buffer::Buffer, content: Rect, state: &Ta
         if items.is_empty() {
             continue;
         }
-        all_lines.push(paint_modal_header(
-            &format!("{name} ({})", items.len()),
-            false,
-            false,
-            width,
-            "",
+        all_lines.push((
+            None,
+            paint_modal_header(
+                &format!("{name} ({})", items.len()),
+                false,
+                false,
+                width,
+                "",
+            ),
         ));
         for (task_idx, task) in items {
             let is_sel = task_idx == state.selected;
             if is_sel {
                 selected_visual_idx = all_lines.len();
             }
-            all_lines.push(paint_task_row(task, is_sel, width));
+            all_lines.push((Some(task_idx), paint_task_row(task, is_sel, width)));
         }
     }
 
@@ -626,7 +651,7 @@ fn render_list_view(buf: &mut ratatui::buffer::Buffer, content: Rect, state: &Ta
     }
     state.list_scroll.set(scroll);
 
-    for (i, line) in all_lines
+    for (i, (task_idx, line)) in all_lines
         .into_iter()
         .skip(scroll)
         .take(visible_rows)
@@ -638,6 +663,9 @@ fn render_list_view(buf: &mut ratatui::buffer::Buffer, content: Rect, state: &Ta
             width: content.width,
             height: 1,
         };
+        if let Some(idx) = task_idx {
+            hits.push((idx, row_area, None));
+        }
         line.render(row_area, buf);
     }
 }
@@ -833,5 +861,70 @@ mod regression_tests {
         render_log_page_view(&mut buf, area, "t", page.as_ref(), *scroll);
         let rendered: String = buf.content.iter().map(|cell| cell.symbol()).collect();
         assert!(rendered.contains("TAILMARK"), "{rendered}");
+    }
+
+    fn task_snap(id: &str, phase: TaskPhase) -> TaskRecordSnapshot {
+        TaskRecordSnapshot {
+            id: id.into(),
+            tool_call_id: None,
+            owner_session_id: None,
+            owner_agent_path: None,
+            command: format!("cmd {id}"),
+            description: None,
+            cwd: None,
+            started_at_ms: 1000,
+            finished_at_ms: (phase == TaskPhase::Terminal).then_some(2000),
+            phase,
+            termination: (phase == TaskPhase::Terminal).then_some(TerminationReason::Exited(0)),
+            cleanup_unconfirmed: false,
+            output_drain_incomplete: false,
+            log_availability: LogAvailability::Available,
+            output_bytes: 128,
+            tail_preview: String::new(),
+            needs_model_delivery: false,
+            origin_branch_active: true,
+        }
+    }
+
+    #[test]
+    fn tasks_list_shortcut_hides_stop_on_terminal_and_records_row_hits() {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 16)).unwrap();
+        let mut chrome = ModalWindowState::new();
+        let mut hits = Vec::new();
+        let mut state = TasksState::new(vec![
+            task_snap("run-1", TaskPhase::Running),
+            task_snap("done-1", TaskPhase::Terminal),
+        ]);
+
+        // Running selected -> shows "x stop" and records 2 task row hits (headers excluded).
+        terminal
+            .draw(|f| render(f, &mut chrome, &mut hits, &state))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("x stop"), "{screen}");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, 0);
+        assert_eq!(hits[1].0, 1);
+
+        // Select Terminal -> hides "x stop".
+        state.selected = 1;
+        terminal
+            .draw(|f| render(f, &mut chrome, &mut hits, &state))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!screen.contains("x stop"), "{screen}");
     }
 }

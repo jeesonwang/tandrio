@@ -439,11 +439,11 @@ pub(crate) fn handle_key_at(
         KeyCode::Enter => {
             if modal_list.search_active {
                 let rows = visible_rows(&groups, modal_list);
-                modal_list.search_active = false;
                 if let Some(index) = rows
                     .iter()
                     .position(|row| matches!(row, VisibleRow::Leaf { .. }))
                 {
+                    modal_list.search_active = false;
                     modal_list.selected = index;
                     pin_settings(modal_list, &rows, width, height);
                 }

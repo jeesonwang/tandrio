@@ -6549,3 +6549,167 @@ fn set_permission_ask_and_preview_close_changes_overlay() {
         "changes overlay must not render over permission preview"
     );
 }
+
+#[test]
+fn agents_overlay_mouse_click_and_pointer_wheel() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Agents {
+        roles: vec![
+            crate::ui::RoleCatalogItem::from_role(
+                &agent::AgentRole {
+                    name: "alpha".into(),
+                    description: "Project alpha".into(),
+                    ..agent::AgentRole::default()
+                },
+                Some(&agent::RoleSource {
+                    kind: agent::RoleSourceKind::Project,
+                    location: ".tandrio/agents/alpha.md".into(),
+                }),
+            ),
+            crate::ui::RoleCatalogItem::from_role(
+                &agent::AgentRole {
+                    name: "beta".into(),
+                    description: "Built-in beta".into(),
+                    ..agent::AgentRole::default()
+                },
+                Some(&agent::RoleSource {
+                    kind: agent::RoleSourceKind::BuiltIn,
+                    location: "built-in".into(),
+                }),
+            ),
+        ],
+    }));
+    v.draw().unwrap();
+    let popup = v.overlays.modal_chrome.popup_area.expect("agents popup");
+    // Click "Project" row in the left sidebar (2nd content row inside popup).
+    let sidebar_x = popup.x + 4;
+    let project_y = popup.y + 3;
+    assert!(v
+        .handle_crossterm(mouse_down(sidebar_x, project_y))
+        .is_none());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Source  Project"));
+    assert!(!buffer_has(&v, "beta  "));
+
+    // Click "All" row back, then click "beta" in the right list.
+    let all_y = popup.y + 2;
+    assert!(v.handle_crossterm(mouse_down(sidebar_x, all_y)).is_none());
+    v.draw().unwrap();
+    let list_x = popup.x + 24;
+    let beta_y = popup.y + 4;
+    assert!(v.handle_crossterm(mouse_down(list_x, beta_y)).is_none());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "› beta"));
+
+    // Wheel over sidebar switches category back to Project without moving list selection away from beta after returning.
+    assert!(v
+        .handle_crossterm(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: sidebar_x,
+            row: project_y,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .is_none());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Source  Project"));
+}
+
+#[test]
+fn tasks_overlay_clicks_row_and_avoids_duplicate_footer_hints() {
+    use tools::{LogAvailability, TaskPhase, TaskRecordSnapshot};
+
+    let mut v = TuiView::headless_for_test(90, 24);
+    let mk_task = |id: &str, phase: TaskPhase| TaskRecordSnapshot {
+        id: id.into(),
+        tool_call_id: None,
+        owner_session_id: None,
+        owner_agent_path: None,
+        command: format!("echo {id}"),
+        description: Some(format!("Task {id}")),
+        cwd: None,
+        started_at_ms: 1000,
+        finished_at_ms: None,
+        phase,
+        termination: None,
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: LogAvailability::Available,
+        output_bytes: 64,
+        tail_preview: String::new(),
+        needs_model_delivery: false,
+        origin_branch_active: true,
+    };
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: vec![
+            mk_task("task-1", TaskPhase::Running),
+            mk_task("task-2", TaskPhase::Running),
+        ],
+    }));
+    v.draw().unwrap();
+    let footer_line = v.prepare_action_line(90, v.slash_card_open(), v.mention_card_open());
+    let footer_text: String = footer_line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(footer_text, "");
+    assert_eq!(v.overlays.tasks.as_ref().unwrap().selected, 0);
+    let second_rect = v
+        .geometry
+        .modal_row_hits
+        .iter()
+        .find(|(idx, _, _)| *idx == 1)
+        .expect("second task hit")
+        .1;
+    assert!(v
+        .handle_crossterm(mouse_down(second_rect.x + 1, second_rect.y))
+        .is_none());
+    assert_eq!(v.overlays.tasks.as_ref().unwrap().selected, 1);
+}
+
+#[test]
+fn resume_empty_page_switches_with_arrows_and_leaf_supports_h_l() {
+    use crate::ui::ResumePage;
+
+    let mut entries = resume_entries().to_vec();
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
+        entries: entries.clone(),
+    }));
+    v.draw().unwrap();
+
+    // `l` expands (loading preview) and `h` collapses the selected session leaf.
+    assert!(matches!(
+        v.handle_crossterm(key('l')),
+        Some(InputEvent::LoadResumePreview(_))
+    ));
+    assert!(v.overlays.resume.as_ref().unwrap().expanded.is_some());
+    assert!(v.handle_crossterm(key('h')).is_none());
+    assert!(v.overlays.resume.as_ref().unwrap().expanded.is_none());
+
+    // Switch to empty Headless page and switch back with Left/Right.
+    let mut empty_headless = TuiView::headless_for_test(90, 24);
+    entries.retain(|e| e.creation_source != Some(protocol::SessionCreationSource::Headless));
+    empty_headless.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
+        entries,
+    }));
+    empty_headless.draw().unwrap();
+    assert!(empty_headless
+        .handle_crossterm(key_code(KeyCode::Tab))
+        .is_none());
+    assert_eq!(
+        empty_headless.overlays.resume.as_ref().unwrap().page,
+        ResumePage::Headless
+    );
+    assert!(empty_headless
+        .handle_crossterm(key_code(KeyCode::Left))
+        .is_none());
+    assert_eq!(
+        empty_headless.overlays.resume.as_ref().unwrap().page,
+        ResumePage::Sessions
+    );
+}

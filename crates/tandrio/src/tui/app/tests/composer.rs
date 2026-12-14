@@ -2695,6 +2695,15 @@ fn search_focus_owns_letters_and_enter_only_selects_results() {
         assert_eq!(v.overlays.modal_list.query, "hljr ");
         assert!(v.overlays.modal_list.collapsed.is_empty());
         assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(
+            v.overlays.modal_list.search_active,
+            "Enter on zero matches should keep focus in the search bar"
+        );
+        // Clearing search back to matching rows allows Enter to select the first result.
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.handle_crossterm(key('/')).is_none());
+        assert!(v.overlays.modal_list.search_active);
+        assert!(v.handle_crossterm(key_enter()).is_none());
         assert!(!v.overlays.modal_list.search_active);
     }
     let mut v = TuiView::headless_for_test(80, 24);

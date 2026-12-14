@@ -417,14 +417,6 @@ impl TuiView {
                     "y rewind · Esc",
                 ),
             }
-        } else if let Some(state) = self.overlays.tasks.as_ref() {
-            if state.is_list_view() && state.tasks.is_empty() {
-                ActionHints::single("")
-            } else if state.is_list_view() {
-                ActionHints::new("Enter log · x stop · Esc close", "Enter · x stop · Esc")
-            } else {
-                ActionHints::new("n next · p prev · x stop · Esc back", "n/p page · Esc back")
-            }
         } else if self.modal_is_open() {
             ActionHints::single("")
         } else if let Some(state) = self.overlays.copy.as_ref() {

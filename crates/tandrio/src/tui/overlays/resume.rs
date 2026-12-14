@@ -44,7 +44,7 @@ const RESUME_MODAL_SHORTCUTS: &[&str] = &[
     "Esc close",
 ];
 const RESUME_DELETE_SHORTCUTS: &[&str] = &["y confirm", "n cancel"];
-const RESUME_EMPTY_SHORTCUTS: &[&str] = &["Tab page", "Esc Back to chat"];
+const RESUME_EMPTY_SHORTCUTS: &[&str] = &["←/→/Tab page", "Esc Back to chat"];
 
 #[derive(Clone)]
 pub struct ResumeState {
@@ -519,13 +519,22 @@ pub(crate) fn handle_key(
 
     let page_empty = state.directory_error.is_some() || state.page_entries().is_empty();
     if page_empty {
-        if key.code == KeyCode::Esc {
-            if state.pending_delete {
-                disarm_delete(state);
-            } else {
-                let _ = dismiss_search(modal_list);
-                state.query = modal_list.query.clone();
+        match key.code {
+            KeyCode::Left if state.page == ResumePage::Headless => {
+                switch_page(state, ResumePage::Sessions, modal_list);
             }
+            KeyCode::Right if state.page == ResumePage::Sessions => {
+                switch_page(state, ResumePage::Headless, modal_list);
+            }
+            KeyCode::Esc => {
+                if state.pending_delete {
+                    disarm_delete(state);
+                } else {
+                    let _ = dismiss_search(modal_list);
+                    state.query = modal_list.query.clone();
+                }
+            }
+            _ => {}
         }
         return None;
     }
@@ -626,8 +635,14 @@ pub(crate) fn handle_key(
             disarm_delete(state);
             None
         }
-        KeyCode::Left => {
-            if pending {
+        KeyCode::Left | KeyCode::Char('h' | 'H') => {
+            if modal_list.search_active {
+                if let KeyCode::Char(ch) = key.code {
+                    push_query_char(modal_list, ch);
+                    query_changed = true;
+                }
+                None
+            } else if pending {
                 disarm_delete(state);
                 None
             } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
@@ -644,8 +659,14 @@ pub(crate) fn handle_key(
                 None
             }
         }
-        KeyCode::Right => {
-            if pending {
+        KeyCode::Right | KeyCode::Char('l' | 'L') => {
+            if modal_list.search_active {
+                if let KeyCode::Char(ch) = key.code {
+                    push_query_char(modal_list, ch);
+                    query_changed = true;
+                }
+                None
+            } else if pending {
                 disarm_delete(state);
                 None
             } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
@@ -660,30 +681,6 @@ pub(crate) fn handle_key(
                 let req = expand_selected(state, modal_list);
                 resume_sync_scroll(modal_list, old.len(), list_view_rows);
                 req
-            }
-        }
-        KeyCode::Char('h' | 'H' | 'l' | 'L') => {
-            if pending {
-                disarm_delete(state);
-                None
-            } else if selected_row(&old, modal_list).is_some_and(VisibleRow::is_header) {
-                if let Some(id) =
-                    selected_row(&old, modal_list).map(|row| row.group_id().to_string())
-                {
-                    set_fold(
-                        modal_list,
-                        &id,
-                        matches!(key.code, KeyCode::Char('h' | 'H')),
-                    );
-                    fold_changed = true;
-                }
-                None
-            } else if let KeyCode::Char(ch) = key.code {
-                push_query_char(modal_list, ch);
-                query_changed = true;
-                None
-            } else {
-                None
             }
         }
         KeyCode::Char(ch) => {
