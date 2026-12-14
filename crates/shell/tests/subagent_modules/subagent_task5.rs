@@ -37,31 +37,31 @@ fn test_uuid(index: u128) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_shutdown() {
-    double_unload_frees_one_slot().await;
-    shutdown_failure_keeps_resident().await;
-    full_pool_unloads_oldest_idle_only().await;
-    unloaded_completed_reloads_from_store().await;
-    unloaded_terminated_send_is_not_resumable().await;
-    resident_interrupted_send_returns_to_running().await;
-    close_all_aggregates_and_reopens().await;
-    shutdown_rejects_new_spawns().await;
-    dropped_stop_future_still_finishes().await;
-    batch_stop_shares_one_budget().await;
-    batch_stop_untracks_finished_child_when_budget_is_spent().await;
-    delete_does_not_start_when_shutdown_fails().await;
-    dropped_session_shutdown_still_collects().await;
-    failed_session_shutdown_stays_visible().await;
+    Box::pin(double_unload_frees_one_slot()).await;
+    Box::pin(shutdown_failure_keeps_resident()).await;
+    Box::pin(full_pool_unloads_oldest_idle_only()).await;
+    Box::pin(unloaded_completed_reloads_from_store()).await;
+    Box::pin(unloaded_terminated_send_is_not_resumable()).await;
+    Box::pin(resident_interrupted_send_returns_to_running()).await;
+    Box::pin(close_all_aggregates_and_reopens()).await;
+    Box::pin(shutdown_rejects_new_spawns()).await;
+    Box::pin(dropped_stop_future_still_finishes()).await;
+    Box::pin(batch_stop_shares_one_budget()).await;
+    Box::pin(batch_stop_untracks_finished_child_when_budget_is_spent()).await;
+    Box::pin(delete_does_not_start_when_shutdown_fails()).await;
+    Box::pin(dropped_session_shutdown_still_collects()).await;
+    Box::pin(failed_session_shutdown_stays_visible()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_parent_rewind() {
-    subagent_taint_refuses_without_stopping_children().await;
-    clean_rewind_keeps_files_usage_and_resumable_children().await;
-    other_taints_still_rewind_conversation_and_usage().await;
-    recheck_mark_refuses_and_restores_admission().await;
-    uncommitted_reservation_without_mark_is_cancelled().await;
-    open_agents_taint_new_turns_until_unload().await;
-    failed_close_barrier_survives_rewind().await;
+    Box::pin(subagent_taint_refuses_without_stopping_children()).await;
+    Box::pin(clean_rewind_keeps_files_usage_and_resumable_children()).await;
+    Box::pin(other_taints_still_rewind_conversation_and_usage()).await;
+    Box::pin(recheck_mark_refuses_and_restores_admission()).await;
+    Box::pin(uncommitted_reservation_without_mark_is_cancelled()).await;
+    Box::pin(open_agents_taint_new_turns_until_unload()).await;
+    Box::pin(failed_close_barrier_survives_rewind()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

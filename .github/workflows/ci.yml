@@ -19,6 +19,7 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 8388608
 
 jobs:
   fmt:
@@ -92,8 +93,10 @@ jobs:
         shard:
           - name: core
             packages: -p protocol -p skills -p tools -p sampler -p mcp -p chat
-          - name: runtime
-            packages: -p agent -p shell -p acp
+          - name: shell
+            packages: -p agent -p shell
+          - name: acp
+            packages: -p acp
           - name: app
             packages: -p tandrio
     runs-on: ${{ matrix.os }}
@@ -117,8 +120,12 @@ jobs:
         run: command -v rg >/dev/null || brew install ripgrep
       - name: Fetch locked workspace dependencies
         run: cargo fetch --locked
-      - name: Run shard unit, integration, and doc tests
+      - name: Run shard unit, integration, and doc tests (Linux)
+        if: runner.os == 'Linux'
         run: cargo test --locked --no-fail-fast ${{ matrix.shard.packages }} -- --test-threads=4
+      - name: Run shard unit, integration, and doc tests (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --locked --no-fail-fast ${{ matrix.shard.packages }} -- --test-threads=2
 
   install-smoke:
     name: Install & CLI Smoke

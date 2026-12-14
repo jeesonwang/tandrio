@@ -350,8 +350,11 @@ mod tests {
             *self.last_preview.lock().unwrap() = Some(request.preview.clone());
             let gate = self.gate.lock().unwrap().clone();
             if let Some((entered, release)) = gate {
+                let release_fut = release.notified();
+                tokio::pin!(release_fut);
+                release_fut.as_mut().enable();
                 entered.notify_one();
-                release.notified().await;
+                release_fut.await;
             }
             tools::OnceApprovalReply::Confirmed(tools::OnceApprovalReceipt::for_binding(
                 &request.binding,
@@ -377,8 +380,11 @@ mod tests {
             *self.last_preview.lock().unwrap() = Some(preview.clone());
             let gate = self.gate.lock().unwrap().clone();
             if let Some((entered, release)) = gate {
+                let release_fut = release.notified();
+                tokio::pin!(release_fut);
+                release_fut.as_mut().enable();
                 entered.notify_one();
-                release.notified().await;
+                release_fut.await;
             }
             self.decision
         }
@@ -917,8 +923,11 @@ mod commit_tests {
                 _grant: Option<PermissionGrant>,
             ) -> tools::ApprovalReply<PermissionDecision> {
                 self.called.fetch_add(1, Ordering::SeqCst);
-                self.entered.notify_waiters();
-                self.release.notified().await;
+                let release = self.release.notified();
+                tokio::pin!(release);
+                release.as_mut().enable();
+                self.entered.notify_one();
+                release.await;
                 if self.cancel_on_release.load(Ordering::SeqCst) {
                     tools::ApprovalReply::Decision(PermissionDecision::Cancelled)
                 } else {
@@ -931,8 +940,11 @@ mod commit_tests {
                 request: &tools::OnceApprovalRequest,
             ) -> tools::ApprovalReply<tools::OnceApprovalReply> {
                 self.called.fetch_add(1, Ordering::SeqCst);
-                self.entered.notify_waiters();
-                self.release.notified().await;
+                let release = self.release.notified();
+                tokio::pin!(release);
+                release.as_mut().enable();
+                self.entered.notify_one();
+                release.await;
                 if self.cancel_on_release.load(Ordering::SeqCst) {
                     tools::ApprovalReply::Decision(tools::OnceApprovalReply::Cancelled)
                 } else {

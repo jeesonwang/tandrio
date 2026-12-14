@@ -380,7 +380,7 @@ fn stage_file(
 impl RewindTransaction {
     pub fn persist_journal(&self) -> io::Result<()> {
         #[cfg(test)]
-        if txn_fault::take_fail_persist() {
+        if txn_fault::take_fail_persist(&self.journal.session_path) {
             return Err(io::Error::other("injected journal persist failure"));
         }
         let path = rewind_txn_path(&self.journal.session_path);
@@ -915,7 +915,7 @@ pub(crate) mod txn_fault {
     static FAIL_AFTER_CONVERSATION: Mutex<bool> = Mutex::new(false);
     static FAIL_META_RENAME: Mutex<bool> = Mutex::new(false);
     static FAIL_HISTORY_RENAME: Mutex<bool> = Mutex::new(false);
-    static FAIL_PERSIST: Mutex<bool> = Mutex::new(false);
+    static FAIL_PERSIST: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     pub async fn lock() -> tokio::sync::MutexGuard<'static, ()> {
         FAULT_LOCK.lock().await
@@ -1022,14 +1022,17 @@ pub(crate) mod txn_fault {
         set
     }
 
-    pub fn fail_journal_persist() {
-        *FAIL_PERSIST.lock().expect("txn fault") = true;
+    pub fn fail_journal_persist_for(path: PathBuf) {
+        FAIL_PERSIST.lock().expect("txn fault").push(path);
     }
 
-    pub fn take_fail_persist() -> bool {
-        let mut flag = FAIL_PERSIST.lock().expect("txn fault");
-        let set = *flag;
-        *flag = false;
-        set
+    pub fn take_fail_persist(path: &Path) -> bool {
+        let mut pending = FAIL_PERSIST.lock().expect("txn fault");
+        if let Some(index) = pending.iter().position(|p| p == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
     }
 }

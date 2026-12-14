@@ -1466,7 +1466,7 @@ impl SessionCell {
             .expect("replies")
             .contains_key(&rpc.raw())
         {
-            let _ = self.submit_reply(rpc, Err(error), Vec::new());
+            let _ = self.submit_reply(rpc, Err(error), Vec::new(), true);
         }
     }
 
@@ -3282,19 +3282,24 @@ impl SessionCell {
         }
         if let Err(error) = barrier {
             consumer_fault(&self.inner, error.clone());
-            self.submit_reply(rpc, Err(error.clone()), tickets)?;
+            self.submit_reply(rpc, Err(error.clone()), tickets, true)?;
             return Err(error);
         }
         let _gate = self.inner.links.response_gate.lock().await;
-        let ticket = self.submit_reply(rpc, result, Vec::new())?;
+        #[cfg(test)]
+        let detach_reply_probe = receipt_owner_tests::take_v1_detach_reply_probe(&self.inner);
+        #[cfg(not(test))]
+        let detach_reply_probe: Option<()> = None;
+        let ticket = self.submit_reply(rpc, result, Vec::new(), detach_reply_probe.is_none())?;
         drop(_gate);
         #[cfg(test)]
-        if let Some(probe) = receipt_owner_tests::take_v1_detach_reply_probe(&self.inner) {
+        if let Some(probe) = detach_reply_probe {
             self.inner.links.outbox.written(ticket).await?;
             probe.reach(ticket).await;
             return Ok(());
         }
-        self.inner.links.outbox.written(ticket).await
+        let _ = ticket;
+        Ok(())
     }
 
     fn submit_reply(
@@ -3302,6 +3307,7 @@ impl SessionCell {
         rpc: RpcToken,
         result: Result<v1::PromptResponse, ProtocolError>,
         mut tickets: Vec<WriteTicket>,
+        finish_operation: bool,
     ) -> AcpResult<WriteTicket> {
         let wire_id = self
             .inner
@@ -3312,12 +3318,16 @@ impl SessionCell {
             .map(|pending| pending.wire_id.clone())
             .ok_or_else(|| ProtocolError::internal("prompt reply was already sent"))?;
         let ticket = self.inner.links.outbox.enqueue_reply(rpc, &wire_id)?;
+        tickets.push(ticket);
+        let service = self.receipt_service()?;
+        service.submit_receipt(rpc, tickets);
+        if finish_operation {
+            service.finish_receipt_operation(rpc);
+        }
         if let Err(error) = self.send_reply(rpc, result) {
             self.inner.links.outbox.release_unsent(ticket);
             return Err(error);
         }
-        tickets.push(ticket);
-        self.receipt_service()?.submit_receipt(rpc, tickets);
         Ok(ticket)
     }
 

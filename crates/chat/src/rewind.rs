@@ -1664,7 +1664,7 @@ mod tests {
         let _fault = crate::rewind_txn::txn_fault::lock().await;
         let (dir, session, a, b, before, chat, guard, mut txn) = applying_two_file_txn().await;
         guard.commit().await.unwrap();
-        crate::rewind_txn::txn_fault::fail_journal_persist();
+        crate::rewind_txn::txn_fault::fail_journal_persist_for(session.clone());
         let err = match txn.mark_conversation_applied() {
             Ok(()) => panic!("journal mark must surface persist failure"),
             Err(err) => err,
@@ -1947,7 +1947,7 @@ mod tests {
         let (dir, session, _a, _b, _before, chat, guard, mut txn) = applying_two_file_txn().await;
         guard.commit().await.unwrap();
         txn.note_session_artifacts_applied();
-        crate::rewind_txn::txn_fault::fail_journal_persist();
+        crate::rewind_txn::txn_fault::fail_journal_persist_for(session.clone());
         let err = match txn.finish_committed().await {
             Ok(()) => panic!("finish_committed must surface journal persist failure"),
             Err(err) => err,
@@ -1977,7 +1977,7 @@ mod tests {
         let _fault = crate::rewind_txn::txn_fault::lock().await;
         let (dir, session, a, b, before, chat, guard, mut txn) = applying_two_file_txn().await;
         guard.commit().await.unwrap();
-        crate::rewind_txn::txn_fault::fail_journal_persist();
+        crate::rewind_txn::txn_fault::fail_journal_persist_for(session.clone());
         let err = match txn.mark_conversation_applied() {
             Ok(()) => panic!("journal mark must surface persist failure"),
             Err(err) => err,
@@ -2009,7 +2009,7 @@ mod tests {
         guard.commit().await.unwrap();
         txn.mark_conversation_applied().unwrap();
         txn.mark_meta_applied().unwrap();
-        crate::rewind_txn::txn_fault::fail_journal_persist();
+        crate::rewind_txn::txn_fault::fail_journal_persist_for(session.clone());
         let err = match txn.finish_committed().await {
             Ok(()) => panic!("finish_committed must surface journal persist failure"),
             Err(err) => err,
@@ -2174,6 +2174,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_recovers_crash_after_file_rollback_before_journal_mark() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
         let (dir, session, a, b, before, chat, guard, mut txn) =
             applying_files_two_file_txn().await;
         let index = txn.journal.file_backups.len() - 1;

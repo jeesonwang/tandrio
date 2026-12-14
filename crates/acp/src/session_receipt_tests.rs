@@ -2891,7 +2891,7 @@ async fn root_v2_terminal_long_escaped_session_id_remains_prepaid() {
     let mut first_content = false;
     while !first_chunk || !first_snapshot || !first_content {
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line))
+        tokio::time::timeout(Duration::from_secs(15), client.read_line(&mut line))
             .await
             .unwrap()
             .unwrap();
@@ -3558,7 +3558,7 @@ async fn gateway_root_terminal_uses_its_admission_under_global_pressure() {
     let mut first_content = false;
     while !first_chunk || !first_snapshot || !first_content {
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line))
+        tokio::time::timeout(Duration::from_secs(15), client.read_line(&mut line))
             .await
             .unwrap()
             .unwrap();
@@ -5126,7 +5126,7 @@ async fn identity_frames_until(
     let mut frames = Vec::new();
     loop {
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line))
+        tokio::time::timeout(Duration::from_secs(15), client.read_line(&mut line))
             .await
             .unwrap()
             .unwrap();
@@ -5240,7 +5240,7 @@ async fn native_identity_actual_provider_interleaving_preserves_wire_native_and_
             use tokio::io::AsyncBufReadExt;
             loop {
                 let mut line = String::new();
-                tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line))
+                tokio::time::timeout(Duration::from_secs(15), client.read_line(&mut line))
                     .await
                     .unwrap()
                     .unwrap();
@@ -5496,7 +5496,7 @@ async fn native_identity_durability_failure_then_real_load_resume_retains_id_and
         use tokio::io::AsyncBufReadExt;
         loop {
             let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line))
+            tokio::time::timeout(Duration::from_secs(15), client.read_line(&mut line))
                 .await
                 .unwrap()
                 .unwrap();

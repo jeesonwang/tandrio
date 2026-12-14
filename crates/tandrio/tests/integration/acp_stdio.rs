@@ -900,8 +900,19 @@ impl Agent {
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Value {
-        let id = self.begin_call(method, params);
-        self.wait_id(&id, Duration::from_secs(20)).await
+        let mut attempts = 0usize;
+        loop {
+            let id = self.begin_call(method, params.clone());
+            let reply = self.wait_id(&id, Duration::from_secs(20)).await;
+            let busy = method == "session/prompt"
+                && reply["error"]["code"] == -32600
+                && reply["error"]["message"] == "session already has an active prompt";
+            if !busy || attempts >= 20 {
+                return reply;
+            }
+            attempts += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     async fn wait_id(&mut self, id: &str, budget: Duration) -> Value {

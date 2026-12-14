@@ -942,9 +942,12 @@ impl ChildSessionFactory {
         if gate.pause_at != SpawnPause::BeforeFactoryReturn {
             return;
         }
+        let release = gate.release.notified();
+        tokio::pin!(release);
+        release.as_mut().enable();
         gate.entered_count.fetch_add(1, Ordering::SeqCst);
         gate.entered.notify_one();
-        gate.release.notified().await;
+        release.await;
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
@@ -1308,8 +1311,11 @@ mod tests {
             *self.last_preview.lock().unwrap() = Some(preview.clone());
             let gate = self.gate.lock().unwrap().clone();
             if let Some((entered, release)) = gate {
+                let release_fut = release.notified();
+                tokio::pin!(release_fut);
+                release_fut.as_mut().enable();
                 entered.notify_one();
-                release.notified().await;
+                release_fut.await;
             }
             PermissionDecision::Allow
         }
