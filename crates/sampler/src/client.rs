@@ -280,12 +280,7 @@ pub fn apply_auth(
         api_key
             .map(str::trim)
             .filter(|key| !key.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "auth_scheme {} requires a non-empty api_key",
-                    scheme.as_str()
-                )
-            })
+            .ok_or_else(|| "API key authentication requires a non-empty api_key".to_string())
     };
     match scheme {
         AuthScheme::None => Ok(builder),

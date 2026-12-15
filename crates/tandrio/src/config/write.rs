@@ -820,11 +820,11 @@ thinking_level_map = { low = "low", high = "high" }
 # Keep the startup selection and the other providers unchanged.
 provider = "named"
 model = "m"
-auth_scheme = "none"
+auth = "none"
 models = [{ id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }]
 providers = [
-    { id = "named", base_url = "https://named.example/v1", auth_scheme = "none", api_key = "secret", models = [{ id = "m", name = "Named model", context_window = 123000, reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, { id = "other", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }] },
-    { id = "other-host", base_url = "https://other.example/v1", auth_scheme = "none", models = [{ id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }] },
+    { id = "named", base_url = "https://named.example/v1", auth = "none", api_key = "secret", models = [{ id = "m", name = "Named model", context_window = 123000, reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, { id = "other", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }] },
+    { id = "other-host", base_url = "https://other.example/v1", auth = "none", models = [{ id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }] },
 ]
 "#;
         std::fs::write(&path, original).unwrap();
@@ -875,7 +875,7 @@ providers = [
         let cases = [
             (
                 "default",
-                r#"auth_scheme = "none"
+                r#"auth = "none"
 models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, false]
 "#,
             ),
@@ -884,13 +884,13 @@ models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_
                 r#"[[providers]]
 id = "test"
 base_url = "https://example.invalid/v1"
-auth_scheme = "none"
+auth = "none"
 models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, false]
 "#,
             ),
             (
                 "test",
-                r#"providers = [false, { id = "test", base_url = "https://example.invalid/v1", auth_scheme = "none", models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, false] }]
+                r#"providers = [false, { id = "test", base_url = "https://example.invalid/v1", auth = "none", models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, false] }]
 "#,
             ),
         ];

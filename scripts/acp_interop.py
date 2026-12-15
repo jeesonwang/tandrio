@@ -605,7 +605,7 @@ def _config(port):
     return (
         'api = "chat_completions"\n'
         f'base_url = "http://127.0.0.1:{port}/v1"\n'
-        'auth_scheme = "none"\n'
+        'auth = "none"\n'
         'model = "interop-model"\n'
         "model_discovery = false\n"
         "context_window = 8000\n"

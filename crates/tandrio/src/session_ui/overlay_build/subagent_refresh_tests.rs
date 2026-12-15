@@ -21,7 +21,7 @@ use crate::{load_config_from_path, session_wiring_from_app_config, Cli, EnvSnaps
 
 const INITIAL_PROVIDER: &str = r#"
 providers = [
-  { id = "a", api = "chat_completions", base_url = "https://initial.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://initial.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }] }
 ]
 "#;
 
@@ -287,8 +287,8 @@ async fn model_refresh_added_provider_is_reloadable_in_parent_and_new_session() 
     assert_file_refresh(
         r#"
 providers = [
-  { id = "a", api = "chat_completions", base_url = "https://initial.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] },
-  { id = "b", api = "chat_completions", base_url = "https://added.example/v1", auth_scheme = "bearer", api_key = "updated-file-secret", model_discovery = false, models = [{ id = "b-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://initial.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }] },
+  { id = "b", api = "chat_completions", base_url = "https://added.example/v1", auth = "api_key", api_key = "updated-file-secret", model_discovery = false, models = [{ id = "b-model" }] }
 ]
 "#,
         "b/b-model",
@@ -302,7 +302,7 @@ async fn model_refresh_changed_provider_keeps_current_revision_and_credentials()
     assert_file_refresh(
         r#"
 providers = [
-  { id = "a", api = "chat_completions", base_url = "https://changed.example/v1", auth_scheme = "bearer", api_key = "updated-file-secret", model_discovery = false, models = [{ id = "a-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://changed.example/v1", auth = "api_key", api_key = "updated-file-secret", model_discovery = false, models = [{ id = "a-model" }] }
 ]
 "#,
         "a/a-model",
@@ -317,7 +317,7 @@ async fn model_refresh_process_endpoint_override_remains_ephemeral() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
         let parent_path = tmp.path().join("parent.jsonl");
-        let text = "base_url = \"https://file.example/v1\"\nauth_scheme = \"none\"\nmodel_discovery = false\nmodel = \"m\"\n";
+        let text = "base_url = \"https://file.example/v1\"\nauth = \"none\"\nmodel_discovery = false\nmodel = \"m\"\n";
         std::fs::write(&path, text).unwrap();
         std::fs::write(&parent_path, "").unwrap();
         let mut cli = Cli::try_parse_from(["tandrio"]).unwrap();
@@ -388,8 +388,8 @@ async fn model_refresh_during_rewind_keeps_bound_generation_and_effective_mcp_so
     let parent_path = tmp.path().join("parent.jsonl");
     let initial = r#"
 providers = [
-  { id = "a", api = "chat_completions", base_url = "https://a.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] },
-  { id = "b", api = "chat_completions", base_url = "https://old-b.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "b-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://a.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }] },
+  { id = "b", api = "chat_completions", base_url = "https://old-b.example/v1", auth = "none", model_discovery = false, models = [{ id = "b-model" }] }
 ]
 [mcp_servers.unused]
 enabled = false
@@ -803,8 +803,8 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
     // 2. Refresh catalog on disk adding provider `b` while keeping `a` unchanged so c1 remains reloadable.
     let updated_toml = r#"
 providers = [
-  { id = "a", api = "chat_completions", base_url = "https://initial.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] },
-  { id = "b", api = "chat_completions", base_url = "https://added-b.example/v1", auth_scheme = "bearer", api_key = "updated-b-secret", model_discovery = false, models = [{ id = "b-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://initial.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }] },
+  { id = "b", api = "chat_completions", base_url = "https://added-b.example/v1", auth = "api_key", api_key = "updated-b-secret", model_discovery = false, models = [{ id = "b-model" }] }
 ]
 "#;
     std::fs::write(&path, updated_toml).unwrap();
@@ -898,7 +898,7 @@ prompt_cache = {global}
 id = "a"
 api = "messages"
 base_url = "{}"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 models = [
     {{ id = "main", reasoning = true, thinking_level_map = {{ low = "low" }}, prompt_cache = {local} }},

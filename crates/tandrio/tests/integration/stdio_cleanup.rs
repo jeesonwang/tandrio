@@ -34,7 +34,7 @@ fn exercise(default_limits: bool) {
     let state = tempfile::tempdir().unwrap();
     let config = state.path().join(".tandrio");
     std::fs::create_dir_all(&config).unwrap();
-    let mut text = String::from("api = \"chat_completions\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"stdio-cleanup-fixture-canary\"\nauth_scheme = \"bearer\"\nmodel = \"stdio-model\"\nmodel_discovery = false\ncontext_window = 8000\nmax_completion_tokens = 512\n");
+    let mut text = String::from("api = \"chat_completions\"\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"stdio-cleanup-fixture-canary\"\nauth = \"api_key\"\nmodel = \"stdio-model\"\nmodel_discovery = false\ncontext_window = 8000\nmax_completion_tokens = 512\n");
     if !default_limits {
         text.push_str("\n[acp.limits]\ncleanup_soft_ms = 50\ncleanup_hard_ms = 200\n");
     }

@@ -263,7 +263,7 @@ const TOP_LEVEL_DEFINITION_KEYS: &[&str] = &[
     "api",
     "base_url",
     "api_key",
-    "auth_scheme",
+    "auth",
     "headers",
     "extra_headers",
     "query_params",
@@ -654,7 +654,7 @@ mod tests {
         let cli = settings_cli();
         let env = EnvSnapshot::default();
 
-        let implicit = "auth_scheme = \"none\"";
+        let implicit = "auth = \"none\"";
         std::fs::write(&path, implicit).unwrap();
         let cfg = load_config_from_path(&cli, &env, &path).unwrap();
         assert_eq!(
@@ -662,33 +662,33 @@ mod tests {
             ConfigRef {
                 source: file.clone(),
                 selector: "provider:default".into(),
-                revision: "3b4c5bc37be39510eeebd91933347204ceb742388db3dbeb0ae77e29ac9823f7".into(),
+                revision: "d9f72174d43b353415158eabd8007974db5ad86db1409c1ea8cb10dc51d14209".into(),
             }
         );
 
         let array_provider = r#"[[providers]]
 id = "probe"
 base_url = "https://example.invalid/v1"
-auth_scheme = "none"
+auth = "none"
 
 [[providers.models]]
 id = "probe-model""#;
         let table_mcp = "[mcp_servers.probe]\ncommand = \"mcp-recovery-probe\"";
-        let inline_provider = r#"{ id = "probe", base_url = "https://example.invalid/v1", auth_scheme = "none", models = [{ id = "probe-model" }] }"#;
+        let inline_provider = r#"{ id = "probe", base_url = "https://example.invalid/v1", auth = "none", models = [{ id = "probe-model" }] }"#;
         let inline_mcp = r#"probe = { command = "mcp-recovery-probe" }"#;
         for (text, provider_fragment, mcp_fragment, provider_revision, mcp_revision) in [
             (
                 format!("[[providers]]\nid = \"probe\"\napi = 0\n\n{array_provider}\n\n{table_mcp}\n"),
                 array_provider,
                 table_mcp,
-                "60daffaedfc3c8f69d21f4bce74eb60636e0fc7b58a438dedf3d74a63bb31b9e",
+                "2ae1774094750afaac55366aadab9f4037fc01db0662dea7d60653d5ab0c5101",
                 "4090452d6f24536e4f57bdb0a5173d84240d06ded9a1ed71c21807c4b0c1a5a6",
             ),
             (
                 format!("providers = [{{ id = \"probe\", api = 0 }}, {inline_provider}]\nmcp_servers = {{ {inline_mcp} }}\n"),
                 inline_provider,
                 inline_mcp,
-                "d93ee1129bd967eb53220d80a335d0917c69645cd6dff9d5a1085f7ea8dbe0cb",
+                "7c1c39c1a5f1065718d34c015f6e8edb1a3b0975ce3f92c8d54f932c7c18f676",
                 "5ebe5a71b0fed7471761ebd9327159b0231109056441d42f7b0be6d6951d6460",
             ),
         ] {
@@ -748,7 +748,7 @@ Ignored = 'nested table'
 id = "p"
 api = "chat_completions"
 base_url = "https://p.example/v1"
-auth_scheme = "none"
+auth = "none"
 headers = { "X-Ok" = "1" }
 [[providers.models]]
 id = "m1"
@@ -775,7 +775,7 @@ id = "m1"
 id = "p"
 api = "chat_completions"
 base_url = "https://p.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 headers = { "X-Ok" = "1" }
 [[providers.models]]
@@ -794,7 +794,7 @@ id = "m1"
 id = "p"
 api = "chat_completions"
 base_url = "https://p.example/v1"
-auth_scheme = "none"
+auth = "none"
 headers = { "X-Ok" = "1" }
 [[providers.models]]
 id = "m1"
@@ -821,7 +821,7 @@ headers = { "bad model hdr" = "1" }
 id = "p"
 api = "chat_completions"
 base_url = "https://p.example/v1"
-auth_scheme = "none"
+auth = "none"
 headers = { "bad name" = "1" }
 [[providers.models]]
 id = "m1"
@@ -840,7 +840,7 @@ id = "m1"
 id = "p"
 api = "chat_completions"
 base_url = "https://p.example/v1"
-auth_scheme = "none"
+auth = "none"
 headers = { "X-Num" = 42 }
 [[providers.models]]
 id = "m1"
@@ -857,7 +857,7 @@ id = "m1"
         let bad_top = r#"
 api = "chat_completions"
 base_url = "https://top.example/v1"
-auth_scheme = "none"
+auth = "none"
 headers = "not-a-table"
 "#;
         let doc_bad_top = ConfigDocument::parse(Some(bad_top)).unwrap();

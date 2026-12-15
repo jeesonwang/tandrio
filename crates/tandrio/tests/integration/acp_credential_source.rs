@@ -380,7 +380,7 @@ fn explicit_anonymous_source_works_but_localhost_does_not_imply_anonymous() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let source = Arc::new(loader(&path, None));
-    std::fs::write(&path,"[[providers]]\nid='alpha'\nbase_url='http://127.0.0.1:12345/v1'\nauth_scheme='none'\nmodels=[{id='m'}]\n").unwrap();
+    std::fs::write(&path,"[[providers]]\nid='alpha'\nbase_url='http://127.0.0.1:12345/v1'\nauth='none'\nmodels=[{id='m'}]\n").unwrap();
     let auth =
         ConnectionAuth::new(source.clone(), "alpha", Arc::new(CatalogAccess::default())).unwrap();
     auth.login(CONFIGURED_CREDENTIALS).unwrap();
@@ -841,7 +841,7 @@ fn missing_file_is_an_empty_source_but_other_io_errors_remain_errors() {
 fn known_providers_preserves_metadata_without_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "[[providers]]\nid=\"alpha\"\nbase_url=\"https://example.invalid/v1\"\nauth_scheme=\"bearer\"\napi_key_env=\"TANDRIO_TASK2_ABSENT\"\nmodels=[{id=\"m\"}]\n").unwrap();
+    std::fs::write(&path, "[[providers]]\nid=\"alpha\"\nbase_url=\"https://example.invalid/v1\"\nauth=\"api_key\"\napi_key_env=\"TANDRIO_TASK2_ABSENT\"\nmodels=[{id=\"m\"}]\n").unwrap();
     let source = loader(&path, None);
     assert_eq!(source.known_providers().unwrap(), vec!["alpha"]);
     assert_eq!(source.reload("alpha").unwrap_err(), AuthError::AuthRequired);
@@ -850,7 +850,7 @@ fn known_providers_preserves_metadata_without_credentials() {
 #[test]
 fn known_providers_keeps_invalid_default_cache_fallback_with_root_datetime_marker() {
     let (_dir, source) = fix1_source(
-        "'$__toml_private_datetime' = 'ordinary string'\nauth_scheme = 'none'\nprompt_cache = 'bad'\n",
+        "'$__toml_private_datetime' = 'ordinary string'\nauth = 'none'\nprompt_cache = 'bad'\n",
     );
     assert_eq!(source.known_providers().unwrap(), vec!["default"]);
     assert_eq!(
@@ -990,7 +990,7 @@ async fn pc_route_acp_discovered_model_uses_live_root_and_final_backend() {
         "prompt_cache_mode='bogus'\nmodels=[{id='remote-model'}]",
         "models=[{id='remote-model',prompt_cache_ttl='bogus'}]",
     ] {
-        std::fs::write(&path, format!("[[providers]]\nid='remote'\nbase_url='https://new.invalid'\nauth_scheme='none'\n{bad}\n{}",named("good", "key", "https://good.invalid"))).unwrap();
+        std::fs::write(&path, format!("[[providers]]\nid='remote'\nbase_url='https://new.invalid'\nauth='none'\n{bad}\n{}",named("good", "key", "https://good.invalid"))).unwrap();
         assert!(auth.begin_turn(&scope).is_err());
         assert!(auth.login(CONFIGURED_CREDENTIALS).is_err());
     }
@@ -1024,7 +1024,7 @@ fn pc_review_invalid_raw_source_blocks_discovery_fallback() {
         "models=[{id='m',prompt_cache_ttl='bogus'}]",
     ] {
         let text = format!(
-            "[[providers]]\nid='bad'\nauth_scheme='none'\nbase_url='https://a.invalid'\n{bad}\n{}",
+            "[[providers]]\nid='bad'\nauth='none'\nbase_url='https://a.invalid'\n{bad}\n{}",
             named("good", "key", "https://good.invalid")
         );
         let (_dir, source) = fix1_source(&text);
@@ -1047,7 +1047,7 @@ fn pc_review_invalid_raw_source_blocks_discovery_fallback() {
 #[test]
 fn pc_review_cache_warning_redacts_credential_colliding_model() {
     let secret = "ordinary-Mango-123";
-    let text=format!("[[providers]]\nid='msg'\napi='messages'\nauth_scheme='none'\nbase_url='https://gateway.invalid'\nheaders={{x-private='{secret}'}}\nprompt_cache_mode='explicit'\nmodels=[{{id='{secret}'}}]");
+    let text=format!("[[providers]]\nid='msg'\napi='messages'\nauth='none'\nbase_url='https://gateway.invalid'\nheaders={{x-private='{secret}'}}\nprompt_cache_mode='explicit'\nmodels=[{{id='{secret}'}}]");
     let c = tandrio::load_config(&cli(), &EnvSnapshot::default(), Some(&text)).unwrap();
     let (_dir, source) = fix1_source(&text);
     #[derive(Clone, Default)]

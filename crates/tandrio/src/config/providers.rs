@@ -58,7 +58,7 @@ pub(crate) struct ProviderFile {
     base_url: Option<String>,
     api_key: Option<String>,
     api_key_env: Option<String>,
-    auth_scheme: Option<String>,
+    auth: Option<String>,
     #[serde(default)]
     pub(crate) headers: BTreeMap<String, String>,
     #[serde(skip)]
@@ -80,7 +80,7 @@ pub(crate) struct CatalogFile {
     #[serde(flatten)]
     cache: PromptCacheOverrides,
     api: Option<String>,
-    auth_scheme: Option<String>,
+    auth: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
     #[serde(default)]
@@ -113,7 +113,7 @@ pub(crate) const CONNECTION_KEYS: &[&str] = &[
     "api",
     "base_url",
     "api_key",
-    "auth_scheme",
+    "auth",
     "headers",
     "query_params",
     "model_discovery",
@@ -493,7 +493,7 @@ fn assemble_catalog(
             base_url: file.base_url,
             api_key: file.api_key,
             api_key_env: None,
-            auth_scheme: file.auth_scheme,
+            auth: file.auth,
             headers: file.headers,
             legacy_extra_headers: file.legacy_extra_headers,
             legacy_env_http_headers: file.legacy_env_http_headers,
@@ -537,7 +537,7 @@ fn assemble_catalog(
             base_url: provider.base_url,
             api_key: provider.api_key,
             api_key_env: provider.api_key_env,
-            auth_scheme: provider.auth_scheme,
+            auth: provider.auth,
             headers: provider.headers,
             legacy_extra_headers: provider.legacy_extra_headers,
             legacy_env_http_headers: provider.legacy_env_http_headers,
@@ -578,7 +578,7 @@ struct ProviderParts {
     base_url: Option<String>,
     api_key: Option<String>,
     api_key_env: Option<String>,
-    auth_scheme: Option<String>,
+    auth: Option<String>,
     headers: BTreeMap<String, String>,
     legacy_extra_headers: BTreeMap<String, String>,
     legacy_env_http_headers: BTreeMap<String, String>,
@@ -630,6 +630,15 @@ fn accept_provider_id(
     true
 }
 
+/// Resolve the header only after the effective API (including --api) is known.
+fn resolve_auth(auth: Option<&str>, api: ApiBackend) -> Result<AuthScheme, ConfigError> {
+    match auth.map(str::trim) {
+        None | Some("api_key") => Ok(default_auth_scheme(api)),
+        Some("none") => Ok(AuthScheme::None),
+        Some(_) => Err(ConfigError::BadAuth),
+    }
+}
+
 fn assemble_provider(
     parts: ProviderParts,
     implicit_model_id: &str,
@@ -673,26 +682,13 @@ fn assemble_provider(
         },
         None => ApiBackend::ChatCompletions,
     };
-    let auth = match parts
-        .auth_scheme
-        .as_deref()
-        .and_then(|raw| nonempty(Some(raw)))
-    {
-        Some(raw) => match raw.parse::<AuthScheme>() {
-            Ok(auth) => auth,
-            Err(_) => {
-                warnings.push(format!("unknown auth_scheme: {raw}"));
-                push_failure(
-                    &mut failures,
-                    ConfigError::BadAuthScheme(raw),
-                    Some("auth_scheme"),
-                    None,
-                    1,
-                );
-                return None;
-            }
-        },
-        None => default_auth_scheme(api),
+    let auth = match resolve_auth(parts.auth.as_deref(), api) {
+        Ok(auth) => auth,
+        Err(error) => {
+            warnings.push(format!("provider {route_name}: {error}"));
+            push_failure(&mut failures, error, Some("auth"), None, 1);
+            return None;
+        }
     };
     let base_url = match nonempty(parts.base_url.as_deref()) {
         Some(url) => {
@@ -754,11 +750,7 @@ fn assemble_provider(
         push_failure(
             &mut failures,
             ConfigError::MissingApiKey,
-            parts
-                .auth_scheme
-                .as_deref()
-                .and_then(|raw| nonempty(Some(raw)))
-                .map(|_| "auth_scheme"),
+            parts.auth.as_ref().map(|_| "auth"),
             None,
             5,
         );
@@ -964,7 +956,7 @@ fn origin_for_catalog_failure(
 ) -> Option<ConfigValueOrigin> {
     if failure.route_name == "default" {
         if matches!(failure.error, ConfigError::MissingApiKey) {
-            return doc.file_origin(&["auth_scheme"]).map(|file_origin| {
+            return doc.file_origin(&["auth"]).map(|file_origin| {
                 ConfigValueOrigin::Merged(vec![
                     file_origin,
                     ConfigValueOrigin::Env("TANDRIO_API_KEY"),
@@ -1001,9 +993,6 @@ pub(super) fn empty_catalog_error(warnings: &[String]) -> ConfigError {
     if let Some(api) = warning_suffix(warnings, "unknown api: ") {
         return ConfigError::BadApi(api);
     }
-    if let Some(scheme) = warning_suffix(warnings, "unknown auth_scheme: ") {
-        return ConfigError::BadAuthScheme(scheme);
-    }
     if let Some(url) = warning_suffix(warnings, "invalid base_url: ") {
         return ConfigError::BadBaseUrl(url);
     }
@@ -1038,7 +1027,7 @@ fn file_config_from_catalog(file: &CatalogFile) -> FileConfig {
     FileConfig {
         cache: file.cache.clone(),
         api: file.api.clone(),
-        auth_scheme: file.auth_scheme.clone(),
+        auth: file.auth.clone(),
         base_url: file.base_url.clone(),
         api_key: file.api_key.clone(),
         models: file.models.clone(),
@@ -1116,13 +1105,8 @@ fn resolve_legacy_endpoint(
         })?,
         None => ApiBackend::ChatCompletions,
     };
-    let auth = match file.auth_scheme.as_deref() {
-        Some(raw) => raw.parse().map_err(|_| {
-            ConfigError::BadAuthScheme(raw.to_string())
-                .with_optional_origin(doc.file_origin(&["auth_scheme"]))
-        })?,
-        None => default_auth_scheme(api),
-    };
+    let auth = resolve_auth(file.auth.as_deref(), api)
+        .map_err(|err| err.with_optional_origin(doc.file_origin(&["auth"])))?;
     let cli_base = nonempty(cli.base_url.as_deref());
     let env_base = nonempty(env.base_url.as_deref());
     let base_url = first_nonempty([
@@ -1143,7 +1127,7 @@ fn resolve_legacy_endpoint(
     }
     let api_key = first_nonempty([env.api_key.as_deref(), file.api_key.as_deref()]);
     if policy.requires_credentials() && auth != AuthScheme::None && api_key.is_none() {
-        let origin = doc.file_origin(&["auth_scheme"]).and_then(|file_origin| {
+        let origin = doc.file_origin(&["auth"]).and_then(|file_origin| {
             merge_origins([
                 Some(file_origin),
                 Some(ConfigValueOrigin::Env("TANDRIO_API_KEY")),
@@ -1225,7 +1209,7 @@ fn rebuild_legacy_default(
         base_url: Some(legacy.base_url.clone()),
         api_key: file.api_key.clone(),
         api_key_env: None,
-        auth_scheme: file.auth_scheme.clone(),
+        auth: file.auth.clone(),
         headers: file.headers.clone(),
         legacy_extra_headers: file.legacy_extra_headers.clone(),
         legacy_env_http_headers: file.legacy_env_http_headers.clone(),
@@ -1302,9 +1286,7 @@ fn apply_provider_endpoint_overrides(
             let provider = &mut catalog.providers[index];
             if let Some(api) = api_override {
                 provider.api = api;
-                if nonempty(file.auth_scheme.as_deref()).is_none() {
-                    provider.auth = default_auth_scheme(api);
-                }
+                provider.auth = resolve_auth(file.auth.as_deref(), api)?;
             }
             if let Some(url) = base_override.clone() {
                 provider.base_url = url;
@@ -1327,11 +1309,7 @@ fn apply_provider_endpoint_overrides(
                 error: ConfigError::MissingApiKey,
                 route_name: "default".to_string(),
                 source_index: None,
-                field_key: file
-                    .auth_scheme
-                    .as_deref()
-                    .and_then(|raw| nonempty(Some(raw)))
-                    .map(|_| "auth_scheme".to_string()),
+                field_key: file.auth.as_ref().map(|_| "auth".to_string()),
                 sub_key: None,
                 priority: 5,
             });
@@ -1358,7 +1336,7 @@ fn apply_provider_endpoint_overrides(
         base_url: base_override.or_else(|| file.base_url.clone()),
         api_key: file.api_key.clone(),
         api_key_env: None,
-        auth_scheme: file.auth_scheme.clone(),
+        auth: file.auth.clone(),
         headers: file.headers.clone(),
         legacy_extra_headers: file.legacy_extra_headers.clone(),
         legacy_env_http_headers: file.legacy_env_http_headers.clone(),
@@ -1537,8 +1515,33 @@ mod tests {
     }
 
     #[test]
+    fn auth_reload_tracks_api_override_only_on_implicit_provider() {
+        let mut cli = settings_cli();
+        cli.api = Some("messages".into());
+        for (mode, expected) in [("api_key", AuthScheme::XApiKey), ("none", AuthScheme::None)] {
+            let text = format!(
+                r#"
+auth = "{mode}"
+[[providers]]
+id = "relay"
+api = "responses"
+base_url = "https://relay.example/v1"
+auth = "api_key"
+api_key = "test"
+models = [{{ id = "m" }}]
+"#
+            );
+            let catalog = load_process_catalog(Some(&text), &cli, &settings_env()).unwrap();
+            assert_eq!(catalog.providers.len(), 2);
+            assert_eq!(catalog.providers[0].route_name, "default");
+            assert_eq!(catalog.providers[0].auth, expected);
+            assert_eq!(catalog.providers[1].auth, AuthScheme::Bearer);
+        }
+    }
+
+    #[test]
     fn provider_catalog_without_models_array_synthesizes_startup_model() {
-        let catalog = load_provider_catalog(Some("auth_scheme = \"none\"\n"), "gpt-5.1").unwrap();
+        let catalog = load_provider_catalog(Some("auth = \"none\"\n"), "gpt-5.1").unwrap();
         assert_eq!(catalog.providers.len(), 1);
         let provider = &catalog.providers[0];
         assert_eq!(provider.route_name, "default");
@@ -1974,7 +1977,7 @@ thinking_level_map = { low = "l", high = "h" }
         let catalog = expect_catalog(
             r#"
 default_thinking_level = "x-high"
-auth_scheme = "none"
+auth = "none"
 "#,
         );
         assert_eq!(
@@ -2120,7 +2123,7 @@ id = "m"
 [[providers]]
 id = "open"
 base_url = "https://open.example/v1"
-auth_scheme = "none"
+auth = "none"
 
 [[providers.models]]
 id = ""
@@ -2207,7 +2210,7 @@ id = "m"
     fn provider_catalog_implicit_omitted_input_accepts_images() {
         let catalog = expect_catalog(
             r#"
-auth_scheme = "none"
+auth = "none"
 
 [[models]]
 id = "gpt-5"
@@ -2226,7 +2229,7 @@ input = ["text"]
         let catalog = expect_catalog(
             r#"
 context_window = 1000
-auth_scheme = "none"
+auth = "none"
 
 [[providers]]
 id = "openai"
@@ -2249,7 +2252,7 @@ id = "gpt-5"
             &settings_env(),
             Some(
                 r#"
-auth_scheme = "none"
+auth = "none"
 model = "vision-off"
 
 [[models]]

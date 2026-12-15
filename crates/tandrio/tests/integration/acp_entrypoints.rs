@@ -278,7 +278,10 @@ fn startup_diagnostics_do_not_disclose_raw_toml_or_invalid_urls() {
 #[test]
 fn invalid_mcp_configuration_diagnostic_does_not_disclose_secret_values() {
     let home = tempfile::tempdir().unwrap();
-    config(home.path(),"auth_scheme=\"none\"\n[mcp_servers.invalid]\ncommand=\"echo\"\nenv=\"MCP_STARTUP_SECRET\"\n");
+    config(
+        home.path(),
+        "auth=\"none\"\n[mcp_servers.invalid]\ncommand=\"echo\"\nenv=\"MCP_STARTUP_SECRET\"\n",
+    );
     let mut agent = Agent::spawn(home.path(), None);
     let init = agent.init(1);
     assert!(init.get("result").is_some(), "{init}");

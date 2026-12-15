@@ -203,7 +203,7 @@ impl CredentialSource for AppCredentialSource {
             };
             if let Some(overlay) = overlay {
                 // Remove secrets even if an implicit global key was populated by the
-                // existing parser despite auth_scheme=none. No hidden inherited route.
+                // existing parser despite auth=none. No hidden inherited route.
                 config.api_backend = overlay
                     .api_type
                     .parse()
@@ -439,7 +439,7 @@ impl SelectedSource {
             "base_url".into(),
             toml::Value::String(overlay.base_url.clone()),
         );
-        table.insert("auth_scheme".into(), toml::Value::String("none".into()));
+        table.insert("auth".into(), toml::Value::String("none".into()));
         let headers = overlay
             .headers
             .pairs()

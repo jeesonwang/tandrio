@@ -289,7 +289,7 @@ Return structured JSON.
 api = "responses"
 base_url = "{}/v1"
 api_key = "fixture"
-auth_scheme = "bearer"
+auth = "api_key"
 model = "stdio-model"
 model_discovery = false
 context_window = 64000
@@ -448,7 +448,7 @@ fn write_config_with_context_window(state: &Path, base_url: &str, api_key: &str,
 api = "chat_completions"
 base_url = "{base_url}"
 api_key = {encoded_api_key}
-auth_scheme = "bearer"
+auth = "api_key"
 model = "stdio-model"
 model_discovery = false
 context_window = {context}
@@ -1525,7 +1525,7 @@ fn write_rooted_config(
 api = "chat_completions"
 base_url = "{base_url}"
 api_key = "{api_key}"
-auth_scheme = "bearer"
+auth = "api_key"
 model = "stdio-model"
 model_discovery = false
 context_window = 64000

@@ -2310,7 +2310,7 @@ id = "gpt-5"
         for local in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("config.toml");
-            let source = format!("models=[{{id='startup',prompt_cache={local}}}]\nauth_scheme='none'\nmodel='startup'\nbase_url='https://api.x.ai/v1'\n");
+            let source = format!("models=[{{id='startup',prompt_cache={local}}}]\nauth='none'\nmodel='startup'\nbase_url='https://api.x.ai/v1'\n");
             std::fs::write(&path, source).unwrap();
             let cfg = crate::load_config_from_path(
                 &clap::Parser::try_parse_from(["tandrio"]).unwrap(),
@@ -2346,7 +2346,7 @@ id = "gpt-5"
             let mut catalog = cfg.catalog.clone();
             let mut status = sample_status("startup");
             let mut view = ModelProbe::hosted();
-            std::fs::write(&path,"prompt_cache=false\nauth_scheme='none'\nmodel='replacement'\nbase_url='https://replacement.example/v1'").unwrap();
+            std::fs::write(&path,"prompt_cache=false\nauth='none'\nmodel='replacement'\nbase_url='https://replacement.example/v1'").unwrap();
             handle_model_command(
                 &handle,
                 None,
@@ -2436,7 +2436,7 @@ id = "gpt-5"
             let fallback = resumed.config_snapshot().await.unwrap().route;
             assert_eq!(fallback.endpoint.base_url, active.endpoint.base_url);
             assert!(!fallback.endpoint.prompt_cache.enabled);
-            std::fs::write(&path, "prompt_cache=true\nauth_scheme='none'\nmodel='replacement'\nbase_url='https://replacement.example/v1'").unwrap();
+            std::fs::write(&path, "prompt_cache=true\nauth='none'\nmodel='replacement'\nbase_url='https://replacement.example/v1'").unwrap();
             handle_model_command(
                 &handle,
                 None,
@@ -2598,7 +2598,7 @@ model = "a"
 [[providers]]
 id = "alpha"
 base_url = "https://alpha.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "a"
@@ -2608,7 +2608,7 @@ thinking_level_map = { low = "low", high = "high" }
 [[providers]]
 id = "beta"
 base_url = "https://beta.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "b"
@@ -4018,7 +4018,7 @@ model = "a-model"
 id = "a"
 api = "chat_completions"
 base_url = "https://a.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 models = [{ id = "a-model" }]
 "#;
@@ -4305,7 +4305,7 @@ model = "a-model"
 id = "a"
 api = "chat_completions"
 base_url = "https://a.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 models = [{ id = "a-model" }, { id = "a-model-2" }]
 "#;

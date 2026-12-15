@@ -1056,7 +1056,7 @@ fn headless_empty_prompt_exits_2_and_bounded_stdin_rejects_oversized() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
-        "api='chat_completions'\nmodel='m'\nbase_url='http://127.0.0.1:9/v1'\nauth_scheme='none'\nmodel_discovery=false\n",
+        "api='chat_completions'\nmodel='m'\nbase_url='http://127.0.0.1:9/v1'\nauth='none'\nmodel_discovery=false\n",
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_tandrio"))

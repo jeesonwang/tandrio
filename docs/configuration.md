@@ -10,7 +10,7 @@ In `/settings`, select **Appearance → Theme** and press Enter to cycle through
 and `kitty-pink` (light pink with cocoa text and coral accents).
 Changes take effect immediately and persist in `config.toml`.
 
-The API key is never a CLI flag. It comes from `TANDRIO_API_KEY` or `api_key` in the toml. With `auth_scheme = "none"` no key is required and no credential header is sent.
+The API key is never a CLI flag. It comes from `TANDRIO_API_KEY` or `api_key` in the toml. With `auth = "none"`, Tandrio requires no API key and adds no automatic authentication header. Explicit `headers` still apply.
 
 ```toml
 # ~/.tandrio/config.toml
@@ -27,7 +27,7 @@ auto_compact_threshold_percent = 85
 # show_timestamps = "on"           # or "off"; one clock on each user message
 
 # Optional provider compatibility fields
-# auth_scheme = "bearer"          # "bearer" / "x_api_key" / "none"; default follows api
+# auth = "api_key"                # default, or "none" to disable automatic authentication
 # headers = { "x-tenant" = "acme", "x-token" = "$TENANT_TOKEN", "x-dyn" = "!pass show tenant" }
 # query_params = { "api-version" = "2024-05-01" }            # merged into every endpoint URL
 # model_discovery = true          # set false to skip {base_url}/models entirely
@@ -106,7 +106,7 @@ auto_compact_threshold_percent = 85
 # eager = ["read_file", "bash"]    # optional explicit allowlist; non-listed tools stay deferred behind tool_search + tool_call
 
 # [small_model]
-# provider = "ollama"              # provider id from [[providers]] (e.g. local Ollama with auth_scheme = "none"), or "default" for top-level provider
+# provider = "ollama"              # provider id from [[providers]] (e.g. local Ollama with auth = "none"), or "default" for top-level provider
 # model = "qwen3:8b"               # model id under that provider; invalid/missing config emits a non-fatal warning and falls back cleanly
 ```
 
@@ -114,7 +114,7 @@ auto_compact_threshold_percent = 85
 
 | Env | Default |
 | --- | --- |
-| `TANDRIO_API_KEY` | (required unless `auth_scheme = "none"`) |
+| `TANDRIO_API_KEY` | (required unless `auth = "none"`) |
 | `TANDRIO_BASE_URL` | `https://api.openai.com/v1` |
 | `TANDRIO_MODEL` | `gpt-5` |
 | `TANDRIO_CONTEXT_WINDOW` | `256000` |
@@ -122,7 +122,31 @@ auto_compact_threshold_percent = 85
 | `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
 | `TANDRIO_HOME` | `~/.tandrio` (user skills live in `$TANDRIO_HOME/skills`) |
 
-Auth defaults: Bearer for Chat Completions and Responses; `x-api-key` for Messages. `auth_scheme` overrides the default, so a Messages relay that wants Bearer (or an `x-api-key` provider that is not Anthropic) works without surprises. Provider-specific headers are opt-in: direct Anthropic Messages access requires `headers = { "anthropic-version" = "2023-06-01" }`. Configured query params override same-name keys already present in `base_url`.
+### Authentication
+
+Set `auth` at the top level for the implicit provider or inside each `[[providers]]` entry. The default `"api_key"` follows the effective API, including a `--api` override on the implicit provider.
+
+| API | Header added with `auth = "api_key"` |
+| --- | --- |
+| `chat_completions`, `responses` | `Authorization: Bearer <key>` |
+| `messages` | `x-api-key: <key>` |
+
+For an unauthenticated local proxy, set `auth = "none"`. For a gateway that uses a different header, disable automatic authentication and supply the required header explicitly. For example, a Messages relay that expects Bearer credentials can use this configuration.
+
+```toml
+api = "messages"
+base_url = "https://relay.example/v1"
+auth = "none"
+headers = { Authorization = "Bearer $RELAY_TOKEN" }
+```
+
+**Migrating existing configurations**
+
+Tandrio rejects the removed `auth_scheme` field. Replace `auth_scheme = "none"` with `auth = "none"`. For `bearer` or `x_api_key` matching the table above, remove the field or set `auth = "api_key"`. For other combinations, use `auth = "none"` with explicit `headers` as shown above. Direct Anthropic Messages access also requires `headers = { "anthropic-version" = "2023-06-01" }`.
+
+### Request headers and query parameters
+
+Configured query params override same-name keys already present in `base_url`.
 
 **Unified `headers` and default `User-Agent`:** Both providers (the top-level implicit provider or `[[providers]]`) and models (`[[models]]` or `[[providers.models]]`) support a `headers` table. Raw entries merge `provider.headers` → `model.headers` with ASCII case-insensitive name matching, so model-level entries override provider-level entries and preserve the model entry's spelling. Duplicate case-variant keys within a single table or protected transport/framing/`Content-Type` headers (`content-type`, `host`, `content-length`, `transfer-encoding`, `connection`, `te`, `trailer`, `upgrade`, `expect`, `proxy-connection`, `proxy-authorization`) are rejected at config load time. Header names are validated at config load time, while values are evaluated once per logical sampling call, one-shot request, or model-discovery request (sampling retries reuse the same resolved values, except for a single 401 command-refresh retry described below):
 
@@ -171,7 +195,7 @@ Headless `-p` runs use the same trust settings without showing the card. A permi
 id = "ollama"
 api = "chat_completions"
 base_url = "http://127.0.0.1:11434/v1"
-auth_scheme = "none"
+auth = "none"
 [[providers.models]]
 id = "qwen3:8b"
 

@@ -31,7 +31,7 @@ use tools::{
 
 const PROVIDER: &str = r#"
 providers = [
-  { id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }] }
 ]
 "#;
 const PROBE_PATH: &str = "TANDRIO_V5_MCP_RECOVERY_PROBE_PATH";
@@ -236,7 +236,7 @@ async fn resolver_preserves_explicit_catalog_without_persisting_its_url() {
             &path,
             format!(
                 r#"providers = [
-  {{ id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth_scheme = "none", model_discovery = true{catalog_url}, models_inherit_request_config = {inherit}, models = [{{ id = "a-model" }}] }}
+  {{ id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth = "none", model_discovery = true{catalog_url}, models_inherit_request_config = {inherit}, models = [{{ id = "a-model" }}] }}
 ]
 "#
             ),
@@ -802,7 +802,7 @@ async fn reload_fails_explicitly_on_missing_credential_or_changed_source_without
     let initial_toml = format!(
         r#"
 providers = [
-  {{ id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth_scheme = "bearer", api_key_env = "{env_key}", model_discovery = false, models = [{{ id = "a-model" }}] }}
+  {{ id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth = "api_key", api_key_env = "{env_key}", model_discovery = false, models = [{{ id = "a-model" }}] }}
 ]
 "#
     );
@@ -1559,8 +1559,8 @@ async fn resolver_preserves_full_catalog_routes_across_child_reload() {
     std::fs::write(
         &path,
         r#"providers = [
-  { id = "a", api = "chat_completions", base_url = "https://inference-a.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }, { id = "a-fast" }] },
-  { id = "b", api = "chat_completions", base_url = "https://inference-b.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "b-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://inference-a.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }, { id = "a-fast" }] },
+  { id = "b", api = "chat_completions", base_url = "https://inference-b.example/v1", auth = "none", model_discovery = false, models = [{ id = "b-model" }] }
 ]
 "#,
     )
@@ -1607,8 +1607,8 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
     std::fs::write(
         &path,
         r#"providers = [
-  { id = "a", api = "chat_completions", base_url = "https://inference-a.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }, { id = "a-fast" }] },
-  { id = "b", api = "chat_completions", base_url = "https://inference-b.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "b-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://inference-a.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }, { id = "a-fast" }] },
+  { id = "b", api = "chat_completions", base_url = "https://inference-b.example/v1", auth = "none", model_discovery = false, models = [{ id = "b-model" }] }
 ]
 "#,
     )
@@ -1719,7 +1719,7 @@ mod prompt_v1_probe_support {
     use shell::SubagentBoot;
 
     const PROBE_CONFIG_TOML: &str = r#"providers = [
-  { id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }] }
 ]
 
 [subagents]
@@ -2744,7 +2744,7 @@ async fn pc_route_cold_reload() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let provider = format!("providers = [{{id='a', api='{api}', base_url='https://{host}/v1', auth_scheme='none', prompt_cache=true, models=[{{id='a-model', shared_prompt_cache=true{options}}}]}}]");
+        let provider = format!("providers = [{{id='a', api='{api}', base_url='https://{host}/v1', auth='none', prompt_cache=true, models=[{{id='a-model', shared_prompt_cache=true{options}}}]}}]");
         std::fs::write(&path, format!("prompt_cache=true\n{provider}")).unwrap();
         let old = load_wiring(&path, dir.path());
         let saved = disk_snapshot(&old, dir.path());
@@ -2796,7 +2796,7 @@ async fn pc_route_cold_reload_recovers_secret_collisions_only_from_verified_sour
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let provider = PROVIDER.replace(
-        "auth_scheme = \"none\"",
+        "auth = \"none\"",
         "api_key = 'AUTH_CANARY', prompt_cache_key = 'AUTH_CANARY'",
     );
     std::fs::write(&path, &provider).unwrap();
@@ -2851,7 +2851,7 @@ async fn pc_request_cold_first_http() {
                 .mount(&server)
                 .await;
             let path = tmp.path().join("config.toml");
-            let provider = format!("providers=[{{id='a', api='{api}', base_url='{}', auth_scheme='none', model_discovery=false, prompt_cache=true, {capability} models=[{{id='a-model'}}]}}]",server.uri());
+            let provider = format!("providers=[{{id='a', api='{api}', base_url='{}', auth='none', model_discovery=false, prompt_cache=true, {capability} models=[{{id='a-model'}}]}}]",server.uri());
             std::fs::write(&path, format!("prompt_cache=true\n{provider}")).unwrap();
             let old = load_wiring(&path, tmp.path());
             let mut saved = serde_json::to_value(disk_snapshot(&old, tmp.path())).unwrap();
@@ -3083,7 +3083,7 @@ headers = { "X-Provider" = "discarded" }
 id = "a"
 api = "responses"
 base_url = "https://selected.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 headers = { "X-Provider" = "selected" }
 
@@ -3094,7 +3094,7 @@ headers = { "X-Model" = "original" }
         r#"
 providers = [
     { id = "a", api = 0, headers = { "X-Provider" = "discarded" } },
-    { id = "a", api = "responses", base_url = "https://selected.example/v1", auth_scheme = "none", model_discovery = false, headers = { "X-Provider" = "selected" }, models = [{ id = "a-model", headers = { "X-Model" = "original" } }] }
+    { id = "a", api = "responses", base_url = "https://selected.example/v1", auth = "none", model_discovery = false, headers = { "X-Provider" = "selected" }, models = [{ id = "a-model", headers = { "X-Model" = "original" } }] }
 ]
 "#,
     ] {
@@ -3211,7 +3211,7 @@ async fn headers_subagent_recovery_matches_catalog() {
 id = "named"
 api = "responses"
 base_url = "https://named.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 headers = {{ "X-Prov" = "p-val", "X-Override" = "from-prov", "X-Cmd" = "{cmd}" }}
 
@@ -3252,7 +3252,7 @@ reasoning = true
         r#"
 api = "responses"
 base_url = "https://top.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 headers = {{ "X-Top" = "t-val", "X-Override" = "from-top", "X-Cmd" = "{cmd}" }}
 
@@ -3278,7 +3278,7 @@ headers = {{ "bad name" = "nope" }}
         r#"
 api = "responses"
 base_url = "https://synth.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 model = "synth-m"
 prompt_cache_key = "synth-cache-secret"

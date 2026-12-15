@@ -30,7 +30,7 @@ python3 scripts/acp_interop.py --binary target/debug/tandrio --protocol 1 --scen
 python3 scripts/acp_interop.py --binary target/debug/tandrio --protocol 2 --scenario full
 ```
 
-Runs against a temporary workspace and `--acp-state-dir` with a local `auth_scheme = "none"` chat-completions fixture (no user credentials). Expected v1 vs v2 behavior:
+Runs against a temporary workspace and `--acp-state-dir` with a local `auth = "none"` chat-completions fixture (no user credentials). Expected v1 vs v2 behavior:
 
 - **Protocol v1**: With `fs.readTextFile` and `fs.writeTextFile` advertised, `read_file` reads the client's unsaved editor buffer via `fs/read_text_file` (`buffer_source: unsaved`, `fs_reads: 1`).
 - **Protocol v2**: Does not call v1 client filesystem RPCs; `read_file` reads from disk (`buffer_source: disk`, `fs_reads: 0`), which does not prove v2 unsaved-buffer support.
@@ -54,5 +54,5 @@ cargo test --offline -p acp --example reference_client
 ## Not Yet Verified
 
 - **Real IDE integration (`real-ide`)**: End-to-end prompts, tool calls, 4-choice permission prompts, cancellation, unsaved editor buffers, terminal execution, model switching, and `session/load` / `session/resume` have not been verified in a real IDE (Zed, Cursor, or VS Code).
-- **Real model providers**: Automated harnesses run against a local `auth_scheme = "none"` fixture rather than live model providers covering text, tools, images, and thinking controls.
+- **Real model providers**: Automated harnesses run against a local `auth = "none"` fixture rather than live model providers covering text, tools, images, and thinking controls.
 - **Remote deployments and terminal-only remotes**: Real remote namespace deployments of `tandrio-acp-helper` / `tandrio-acp-workspace` and terminal-only remote setups have not been verified end to end.

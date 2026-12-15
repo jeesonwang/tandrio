@@ -61,7 +61,7 @@ Requirements:
 
 - Rust **1.88.0** (pinned by [`rust-toolchain.toml`](rust-toolchain.toml); `rustup` installs it automatically; only needed when building from source)
 - `rg` ([ripgrep](https://github.com/BurntSushi/ripgrep)) on `PATH` for the `grep` tool (`RG_BIN_PATH` overrides the binary)
-- An API key for an OpenAI-compatible or Anthropic Messages endpoint (not needed for unauthenticated local servers: set `auth_scheme = "none"`)
+- An API key for an OpenAI-compatible or Anthropic Messages endpoint (not needed for unauthenticated local servers: set `auth = "none"`)
 
 ```bash
 git clone https://github.com/jeesonwang/tandrio.git
@@ -136,7 +136,7 @@ model = "gpt-5"
 
 | Env | Default |
 | --- | --- |
-| `TANDRIO_API_KEY` | (required unless `auth_scheme = "none"`) |
+| `TANDRIO_API_KEY` | (required unless `auth = "none"`) |
 | `TANDRIO_BASE_URL` | `https://api.openai.com/v1` |
 | `TANDRIO_MODEL` | `gpt-5` |
 | `TANDRIO_CONTEXT_WINDOW` | `256000` |

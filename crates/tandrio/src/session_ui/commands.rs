@@ -1540,7 +1540,7 @@ model = "first-model"
 
 [[providers]]
 id = "first"
-auth_scheme = "none"
+auth = "none"
 base_url = "https://first.invalid/v1"
 models = [{ id = "first-model" }]
 "#;

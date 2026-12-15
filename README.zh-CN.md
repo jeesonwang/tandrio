@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/jeesonwang/tandrio/main/scripts/ins
 
 - Rust **1.88.0**(由 [`rust-toolchain.toml`](rust-toolchain.toml) 固定,`rustup` 会自动安装;仅源码构建时需要)
 - `PATH` 中有 `rg`([ripgrep](https://github.com/BurntSushi/ripgrep)),供 `grep` 工具使用(可用 `RG_BIN_PATH` 覆盖)
-- OpenAI 兼容端点或 Anthropic Messages 端点的 API Key(无需认证的本地服务不需要:设置 `auth_scheme = "none"`)
+- OpenAI 兼容端点或 Anthropic Messages 端点的 API Key(无需认证的本地服务不需要:设置 `auth = "none"`)
 
 ```bash
 git clone https://github.com/jeesonwang/tandrio.git
@@ -136,7 +136,7 @@ model = "gpt-5"
 
 | 环境变量 | 默认值 |
 | --- | --- |
-| `TANDRIO_API_KEY` | (必填,除非 `auth_scheme = "none"`) |
+| `TANDRIO_API_KEY` | (必填,除非 `auth = "none"`) |
 | `TANDRIO_BASE_URL` | `https://api.openai.com/v1` |
 | `TANDRIO_MODEL` | `gpt-5` |
 | `TANDRIO_CONTEXT_WINDOW` | `256000` |

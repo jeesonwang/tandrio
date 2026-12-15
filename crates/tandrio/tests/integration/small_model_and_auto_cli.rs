@@ -201,7 +201,7 @@ model = "gpt-5"
         legacy_cfg.catalog.warnings
     );
 
-    // 2. Local Ollama with auth_scheme = "none" and [[providers.models]] id only
+    // 2. Local Ollama with auth = "none" and [[providers.models]] id only
     let ollama_toml = r#"
 provider = "main"
 model = "gpt-5"
@@ -218,7 +218,7 @@ id = "gpt-5"
 id = "ollama"
 api = "chat_completions"
 base_url = "http://127.0.0.1:11434/v1"
-auth_scheme = "none"
+auth = "none"
 [[providers.models]]
 id = "qwen3:8b"
 
@@ -451,7 +451,7 @@ model = "main-model"
 id = "main"
 api = "chat_completions"
 base_url = "{main_url}"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "main-model"
@@ -460,7 +460,7 @@ id = "main-model"
 id = "ollama"
 api = "chat_completions"
 base_url = "{small_url}"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "qwen3:8b"
@@ -546,7 +546,7 @@ model = "main-model"
 id = "main"
 api = "chat_completions"
 base_url = "{main_url}"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "main-model"
@@ -618,7 +618,7 @@ model = "main-model"
 id = "main"
 api = "chat_completions"
 base_url = "{}"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "main-model"
@@ -792,7 +792,7 @@ trusted_roots = [{parent:?}, "project"]
 id = "main"
 api = "chat_completions"
 base_url = "{url}"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "main-model"
@@ -874,7 +874,7 @@ trusted_roots = [{trusted:?}]
 id = "main"
 api = "chat_completions"
 base_url = "{main_url}"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "main-model"

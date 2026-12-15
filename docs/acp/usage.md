@@ -31,7 +31,7 @@ $STATE/.tandrio/config.toml
 $STATE/.tandrio/sessions/<workspace-hash>/<session-id>.jsonl
 ```
 
-Models, providers, and API keys follow the standard precedence: `CLI > TANDRIO_* > config.toml > built-in defaults`. API keys are not CLI flags. Local endpoints with `auth_scheme = "none"` do not require a key.
+Models, providers, and API keys follow the standard precedence: `CLI > TANDRIO_* > config.toml > built-in defaults`. API keys are not CLI flags. Local endpoints with `auth = "none"` do not require a key.
 
 `--model`, `--base-url`, `--api`, `--accept-edits`, `--auto`, `--bypass`, and `--max-turns` set session defaults. `--accept-edits`, `--auto`, and `--bypass` are mutually exclusive: `--accept-edits` automatically allows file writes and edits while bash still prompts; `--auto` enables auto-approval; `--bypass` skips ordinary confirmations while explicit deny rules and write-boundary checks remain enforced.
 

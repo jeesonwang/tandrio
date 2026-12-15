@@ -937,7 +937,7 @@ id = "openai"
 api = "messages"
 base_url = "https://named.example/v1"
 api_key = "named-key"
-auth_scheme = "bearer"
+auth = "api_key"
 headers = { "x-tenant" = "acme" }
 query_params = { "api-version" = "2024-05-01" }
 model_discovery = false
@@ -959,7 +959,7 @@ thinking_level_map = { low = "L", high = "H" }
         .unwrap();
         assert_eq!(cfg.route_name, "openai");
         assert_eq!(cfg.api, ApiBackend::Messages);
-        assert_eq!(cfg.auth, AuthScheme::Bearer);
+        assert_eq!(cfg.auth, AuthScheme::XApiKey);
         assert_eq!(cfg.base_url, "https://named.example/v1");
         assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
         assert_eq!(cfg.model, "gpt-named");
@@ -1172,7 +1172,7 @@ id = "gpt-5"
     #[test]
     fn implicit_top_level_windows_apply_to_omitted_models() {
         let file = r#"
-auth_scheme = "none"
+auth = "none"
 context_window = 4242
 max_completion_tokens = 100
 
@@ -1277,7 +1277,7 @@ id = "plain"
         let zero = load_process_catalog(
             Some(
                 r#"
-auth_scheme = "none"
+auth = "none"
 context_window = 0
 max_completion_tokens = 0
 
@@ -1488,7 +1488,7 @@ id = "shared"
             &EnvSnapshot::default(),
             Some(
                 r#"
-auth_scheme = "none"
+auth = "none"
 model = "default/gpt-custom"
 "#,
             ),
@@ -1503,7 +1503,7 @@ model = "default/gpt-custom"
             &EnvSnapshot::default(),
             Some(
                 r#"
-auth_scheme = "none"
+auth = "none"
 model = "Qwen/Qwen3-32B"
 
 [[providers]]

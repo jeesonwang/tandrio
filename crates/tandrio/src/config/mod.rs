@@ -749,7 +749,7 @@ mod tests {
         std::fs::write(
             &path,
             r#"
-                auth_scheme = "none"
+                auth = "none"
                 model = "first"
 
                 [acp.limits]
@@ -769,7 +769,7 @@ mod tests {
                 std::fs::write(
                     path,
                     r#"
-                        auth_scheme = "none"
+                        auth = "none"
                         model = "second"
 
                         [acp.limits]
@@ -988,7 +988,7 @@ mod tests {
         std::fs::write(
             &path5,
             concat!(
-                "auth_scheme = \"none\"\n",
+                "auth = \"none\"\n",
                 "\n",
                 "[acp.limits]\n",
                 "frame_bytes = 0\n",
@@ -1088,7 +1088,7 @@ mod tests {
         };
         let empty = Cli::parse_from(["tandrio"]);
 
-        // Named provider BadBaseUrl, BadModelsUrl, BadApi, BadAuthScheme, BadHeader, MissingApiKey
+        // Named provider BadBaseUrl, BadModelsUrl, BadApi, BadAuth, BadHeader, MissingApiKey
         let (_h, path, err) = load_text(
             "[[providers]]\nid = \"relay\"\napi = \"bogus\"\nbase_url = \"https://relay.example/v1\"\napi_key = \"k\"\n[[providers.models]]\nid = \"m\"\n",
             &empty,
@@ -1106,15 +1106,12 @@ mod tests {
         );
 
         let (_h, path, err) = load_text(
-            "[[providers]]\nid = \"relay\"\nauth_scheme = \"magic\"\nbase_url = \"https://relay.example/v1\"\napi_key = \"k\"\n[[providers.models]]\nid = \"m\"\n",
+            "[[providers]]\nid = \"relay\"\nauth = \"magic\"\nbase_url = \"https://relay.example/v1\"\napi_key = \"k\"\n[[providers.models]]\nid = \"m\"\n",
             &empty,
             &EnvSnapshot::default(),
         );
         let err = err.unwrap_err();
-        assert!(
-            matches!(err.root(), ConfigError::BadAuthScheme(_)),
-            "{err:?}"
-        );
+        assert!(matches!(err.root(), ConfigError::BadAuth), "{err:?}");
         assert_eq!(
             err.origin(),
             Some(&ConfigValueOrigin::File(ConfigLocation {
@@ -1163,9 +1160,9 @@ mod tests {
             }))
         );
 
-        // MissingApiKey: top-level explicit auth_scheme without TANDRIO_API_KEY -> Merged([File(auth_scheme), Env(TANDRIO_API_KEY)])
+        // MissingApiKey: top-level explicit auth without TANDRIO_API_KEY -> Merged([File(auth), Env(TANDRIO_API_KEY)])
         let (_h, path, err) = load_text(
-            "model = \"gpt-5\"\nauth_scheme = \"bearer\"\n",
+            "model = \"gpt-5\"\nauth = \"api_key\"\n",
             &empty,
             &EnvSnapshot::default(),
         );
@@ -1358,7 +1355,7 @@ mod tests {
         std::fs::create_dir_all(acp_path.parent().unwrap()).unwrap();
         std::fs::write(
             &acp_path,
-            "auth_scheme = \"none\"\n[acp]\nactive_profile = \"missing\"\n[[acp.workspace_profiles]]\nname = \"local\"\nnamespace = \"native\"\n",
+            "auth = \"none\"\n[acp]\nactive_profile = \"missing\"\n[[acp.workspace_profiles]]\nname = \"local\"\nnamespace = \"native\"\n",
         )
         .unwrap();
         let mut reads = 0usize;
@@ -1387,7 +1384,7 @@ mod tests {
         // ACP decode error (unknown field) locates exact line in config file
         std::fs::write(
             &acp_path,
-            "auth_scheme = \"none\"\n[acp]\nunknown_acp_field = true\n",
+            "auth = \"none\"\n[acp]\nunknown_acp_field = true\n",
         )
         .unwrap();
         let err = load_startup_config_with_acp(
@@ -1407,7 +1404,7 @@ mod tests {
         std::fs::write(
             &acp_path,
             concat!(
-                "auth_scheme = \"none\"\n",
+                "auth = \"none\"\n",
                 "[[acp.workspace_profiles]]\n",
                 "name = \"remote\"\n",
                 "namespace = \"remote-ns\"\n",

@@ -152,7 +152,26 @@ impl ConfigDocument {
     pub(crate) fn catalog_projection(&self) -> Result<&CatalogProjection, ConfigError> {
         self.catalog
             .get_or_init(|| {
-                catalog_source(self.values()?).map_err(|err| match err {
+                let values = self.values()?;
+                // Reject the removed field before a provider can silently fall back to API key auth.
+                if values.contains_key("auth_scheme") {
+                    return Err(ConfigError::RemovedAuthScheme
+                        .with_optional_origin(self.file_origin(&["auth_scheme"])));
+                }
+                if let Some(index) = values
+                    .get("providers")
+                    .and_then(toml::Value::as_array)
+                    .and_then(|providers| {
+                        providers
+                            .iter()
+                            .position(|p| p.get("auth_scheme").is_some())
+                    })
+                {
+                    return Err(ConfigError::RemovedAuthScheme.with_optional_origin(
+                        self.file_origin(&["providers", &index.to_string(), "auth_scheme"]),
+                    ));
+                }
+                catalog_source(values).map_err(|err| match err {
                     ConfigError::InvalidToml => match self.location_for_span(None) {
                         Some(loc) => ConfigError::InvalidTomlDetail {
                             message: "malformed catalog structure".to_string(),

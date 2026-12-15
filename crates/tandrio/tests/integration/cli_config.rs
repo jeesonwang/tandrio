@@ -272,9 +272,9 @@ fn write_skills_disabled_normalizes_and_matches_title_case() {
 }
 
 #[test]
-fn auth_scheme_none_allows_missing_api_key() {
+fn auth_none_allows_missing_api_key() {
     let file = r#"
-auth_scheme = "none"
+auth = "none"
 base_url = "http://192.168.1.107:7225/v1"
 "#;
     let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
@@ -283,30 +283,59 @@ base_url = "http://192.168.1.107:7225/v1"
 }
 
 #[test]
-fn bearer_and_x_api_key_still_require_api_key() {
-    for scheme in ["bearer", "x_api_key"] {
-        let file = format!("auth_scheme = \"{scheme}\"\n");
+fn auth_api_key_follows_backend_and_requires_a_key() {
+    for (api, scheme) in [
+        ("messages", AuthScheme::XApiKey),
+        ("responses", AuthScheme::Bearer),
+        ("chat_completions", AuthScheme::Bearer),
+    ] {
+        let file = format!("api = '{api}'\nauth = 'api_key'\n");
         let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file)).unwrap_err();
-        assert!(matches!(err, ConfigError::MissingApiKey), "{scheme}: {err}");
+        assert_eq!(err, ConfigError::MissingApiKey);
+        let cfg = load_config(&empty_cli(), &key_env(), Some(&file)).unwrap();
+        assert_eq!(cfg.auth, scheme);
     }
 }
 
 #[test]
-fn messages_backend_can_use_bearer_auth() {
-    let file = "api = \"messages\"\nauth_scheme = \"bearer\"\napi_key = \"k\"\n";
-    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
-    assert_eq!(cfg.api, ApiBackend::Messages);
-    assert_eq!(cfg.auth, AuthScheme::Bearer);
-    assert!(cfg.headers.is_empty());
+fn messages_relay_can_supply_its_own_bearer_header() {
+    let file = r#"
+api = "messages"
+auth = "none"
+headers = { Authorization = "Bearer $RELAY_TOKEN" }
+"#;
+    let cfg = load_config(&empty_cli(), &key_env(), Some(file)).unwrap();
+    assert_eq!(cfg.auth, AuthScheme::None);
+    assert_eq!(
+        cfg.headers,
+        [("Authorization".into(), "Bearer $RELAY_TOKEN".into())]
+    );
 }
 
 #[test]
-fn unknown_auth_scheme_is_config_error() {
-    let file = "auth_scheme = \"magic\"\napi_key = \"k\"\n";
-    assert!(matches!(
-        load_config(&empty_cli(), &EnvSnapshot::default(), Some(file)),
-        Err(ConfigError::BadAuthScheme(_))
-    ));
+fn auth_rejects_unknown_modes_and_removed_field() {
+    for mode in ["bearer", "x_api_key", "", "magic"] {
+        let file = format!("auth = '{mode}'");
+        assert_eq!(
+            load_config(&empty_cli(), &key_env(), Some(&file)).unwrap_err(),
+            ConfigError::BadAuth,
+        );
+    }
+    for file in [
+        "auth_scheme = 'none'",
+        "auth = 'none'\nauth_scheme = 'bearer'",
+        "[[providers]]\nid = 'relay'\nauth_scheme = 'x_api_key'",
+        "auth = 'none'\nproviders = [{ id = 'other', auth_scheme = 'none' }]",
+    ] {
+        let err = load_config(&empty_cli(), &key_env(), Some(file)).unwrap_err();
+        assert_eq!(err, ConfigError::RemovedAuthScheme);
+        let message = err.startup_diagnostic().format_single_line();
+        assert!(message.contains("auth_scheme was removed"));
+        assert!(
+            message.contains("api_key") && message.contains("none"),
+            "{message}"
+        );
+    }
 }
 
 #[test]
@@ -836,7 +865,7 @@ fn provider_catalog_rejects_root_datetime_marker() {
 id = "fixture"
 api = "chat_completions"
 base_url = "https://example.invalid/v1"
-auth_scheme = "none"
+auth = "none"
 models = [{ id = "fixture-model" }]
 "#;
     let catalog = tandrio::load_provider_catalog(Some(provider), "current").unwrap();
@@ -2394,7 +2423,7 @@ model = "both-model"
 id = "open"
 api = "chat_completions"
 base_url = "https://open.example/v1"
-auth_scheme = "none"
+auth = "none"
 
 [[providers.models]]
 id = "open-model"
@@ -3173,8 +3202,7 @@ thinking_level = "low"
 
 #[test]
 fn pc_route_final_chat_validates_retention_after_api_override() {
-    let file =
-        "api = 'responses'\nauth_scheme = 'none'\nmodel = 'gpt-5.6'\nprompt_cache_ttl = '12h'";
+    let file = "api = 'responses'\nauth = 'none'\nmodel = 'gpt-5.6'\nprompt_cache_ttl = '12h'";
     let cli = Cli::try_parse_from(["tandrio", "--api", "chat_completions"]).unwrap();
     assert!(load_config(&cli, &EnvSnapshot::default(), Some(file)).is_err());
     let file = file.replace("'responses'", "'chat_completions'");
@@ -3207,9 +3235,8 @@ fn pc_route_messages_ignored_options() {
                 Cli::try_parse_from(["tandrio", "--api", "messages"]).unwrap(),
             ),
         ] {
-            let file = format!(
-                "api='{file_api}'\nauth_scheme='none'\nmodel='m'\nprompt_cache=false\n{fields}"
-            );
+            let file =
+                format!("api='{file_api}'\nauth='none'\nmodel='m'\nprompt_cache=false\n{fields}");
             let cfg = load_config(&cli, &EnvSnapshot::default(), Some(&file)).unwrap();
             let warnings = &cfg.catalog.warnings;
             assert_eq!(warnings.len(), 1, "{file}: {warnings:?}");
@@ -3245,7 +3272,7 @@ fn pc_route_defaults() {
                 ("gpt-6beta", false),
                 ("deployment", false),
             ] {
-                let file = format!("api='{api}'\nbase_url='https://{host}/proxy/v1'\nauth_scheme='none'\nmodel='{model}'\nprompt_cache_ttl='30m'");
+                let file = format!("api='{api}'\nbase_url='https://{host}/proxy/v1'\nauth='none'\nmodel='{model}'\nprompt_cache_ttl='30m'");
                 let c = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file)).unwrap();
                 let policy = &c.prompt_cache;
                 assert!(policy.enabled);
@@ -3272,14 +3299,14 @@ fn pc_route_defaults() {
 #[test]
 fn pc_route_final_endpoint() {
     for api in ["responses", "chat_completions"] {
-        let file = format!("auth_scheme='none'\napi='{api}'\nbase_url='https://openrouter.ai/v1'\nsupports_prompt_cache_key=true");
+        let file = format!("auth='none'\napi='{api}'\nbase_url='https://openrouter.ai/v1'\nsupports_prompt_cache_key=true");
         assert!(
             load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file))
                 .unwrap()
                 .prompt_cache
                 .supports_prompt_cache_key
         );
-        let file = format!("auth_scheme='none'\napi='{api}'\nbase_url='https://api.x.ai/v1'\nsupports_prompt_cache_key=false\nprompt_cache_session_header=''");
+        let file = format!("auth='none'\napi='{api}'\nbase_url='https://api.x.ai/v1'\nsupports_prompt_cache_key=false\nprompt_cache_session_header=''");
         let policy = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&file))
             .unwrap()
             .prompt_cache;
@@ -3291,9 +3318,8 @@ fn pc_route_final_endpoint() {
             ("api.x.ai", "gateway.invalid", false),
             ("gateway.invalid", "api.x.ai", true),
         ] {
-            let file = format!(
-                "auth_scheme='none'\napi='chat_completions'\nbase_url='https://{before}/v1'"
-            );
+            let file =
+                format!("auth='none'\napi='chat_completions'\nbase_url='https://{before}/v1'");
             let mut cli = empty_cli();
             let mut env = EnvSnapshot::default();
             let url = format!("https://{after}/v1");
@@ -3326,7 +3352,7 @@ model = "child"
 [[providers]]
 id = "r"
 api = "responses"
-auth_scheme = "none"
+auth = "none"
 base_url = "https://openrouter.ai/v1"
 supports_prompt_cache_key = true
 shared_prompt_cache = true
@@ -3379,7 +3405,7 @@ fn pc_route_messages_provider_model_diagnostics_are_local_and_repeatable() {
 id = "msg"
 api = "messages"
 base_url = "https://api.x.ai/v1"
-auth_scheme = "none"
+auth = "none"
 prompt_cache_mode = "implicit"
 supports_prompt_cache_key = true
 prompt_cache_session_header = "x-session"
@@ -3388,7 +3414,7 @@ models = [{ id = "a" }, { id = "b", prompt_cache_mode = "explicit", prompt_cache
 id = "plain"
 api = "messages"
 base_url = "https://example.invalid/v1"
-auth_scheme = "none"
+auth = "none"
 models = [{ id = "c" }]
 "#;
     let catalog = tandrio::load_provider_catalog(Some(file), "a").unwrap();
@@ -3427,7 +3453,7 @@ fn pc_route_final_endpoint_preserves_unselected_model_and_validates_disabled() {
 prompt_cache = false
 api = "chat_completions"
 base_url = "https://off.example/v1"
-auth_scheme = "none"
+auth = "none"
 models = [{id = "m"}, {id = "gpt-5.6", prompt_cache_mode = "explicit"}]
 "#;
     let cli = Cli::try_parse_from([
@@ -4434,7 +4460,7 @@ fn post_merge_validation_locates_toml_field_env_cli_and_combined_origins() {
     std::fs::write(
         &acp_path,
         concat!(
-            "auth_scheme = \"none\"\n",
+            "auth = \"none\"\n",
             "\n",
             "[acp.limits]\n",
             "frame_bytes = 0\n",
@@ -4458,7 +4484,7 @@ fn post_merge_validation_locates_toml_field_env_cli_and_combined_origins() {
     );
 
     // 6. Error values containing credential sentinels (bad header, bad models_url, URL user:pass) are redacted,
-    //    and file-configured `auth_scheme = "bearer"` without TANDRIO_API_KEY reports merged origin.
+    //    and file-configured `auth = "api_key"` without TANDRIO_API_KEY reports merged origin.
     let home6 = tempfile::tempdir().unwrap();
     let path6 = config_path(home6.path());
     std::fs::create_dir_all(path6.parent().unwrap()).unwrap();
@@ -4488,7 +4514,7 @@ fn post_merge_validation_locates_toml_field_env_cli_and_combined_origins() {
     assert!(!stderr6.contains("sk-hdr-sentinel-666"), "{stderr6}");
     assert!(!stderr6.contains("sk-hdr-val-777"), "{stderr6}");
 
-    std::fs::write(&path6, "model = \"gpt-5\"\nauth_scheme = \"bearer\"\n").unwrap();
+    std::fs::write(&path6, "model = \"gpt-5\"\nauth = \"api_key\"\n").unwrap();
     let out7 = Command::new(bin)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -4562,12 +4588,12 @@ fn tandrio_home_resolves_config_and_resume_consistently() {
     std::fs::create_dir_all(home.path().join(".tandrio")).unwrap();
     std::fs::write(
         home.path().join(".tandrio").join("config.toml"),
-        "model = \"wrong-model\"\nauth_scheme = \"none\"\n",
+        "model = \"wrong-model\"\nauth = \"none\"\n",
     )
     .unwrap();
     std::fs::write(
         custom_tandrio_home.path().join("config.toml"),
-        "model = \"gpt-5\"\nauth_scheme = \"none\"\n",
+        "model = \"gpt-5\"\nauth = \"none\"\n",
     )
     .unwrap();
 
@@ -4608,7 +4634,7 @@ fn config_warnings_surface_unknown_keys_out_of_range_and_invalid_env() {
     };
     let toml = r#"
 model = "gpt-5"
-auth_scheme = "none"
+auth = "none"
 my_unknown_secret_key = "super-secret-value-999"
 auto_compact_threshold_percent = 150
 theme = "bogus"

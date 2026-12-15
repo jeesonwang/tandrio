@@ -414,7 +414,7 @@ mod tests {
 id = "a"
 api = "chat_completions"
 base_url = "https://inference.example/v1"
-auth_scheme = "bearer"
+auth = "api_key"
 api_key = "recovery-test-key"
 model_discovery = false
 
@@ -510,7 +510,7 @@ command = "mcp-recovery-probe"
         std::fs::write(
             &cfg_path,
             r#"providers = [
-  { id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] }
+  { id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth = "none", model_discovery = false, models = [{ id = "a-model" }] }
 ]
 "#,
         )

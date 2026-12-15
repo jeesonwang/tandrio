@@ -1767,7 +1767,7 @@ mod small_model_tests {
 id = "main"
 api = "chat_completions"
 base_url = "{base_url}"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "test-model"
@@ -2369,7 +2369,7 @@ model = "alt-small"
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn acp_factory_auth_scheme_none_small_model_unavailable_and_revocation_fail_closed() {
+    async fn acp_factory_auth_none_small_model_unavailable_and_revocation_fail_closed() {
         let ollama_mock = MockServer::spawn_auxiliary().await;
 
         let work_pre = tempfile::tempdir().unwrap();
@@ -2410,7 +2410,7 @@ high = "high"
 id = "ollama"
 api = "chat_completions"
 base_url = "{ollama_url}"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 [[providers.models]]
 id = "qwen3:8b"
@@ -2823,7 +2823,7 @@ model = "qwen3:8b"
 id = "main"
 api = "chat_completions"
 base_url = "https://main.example/v1"
-auth_scheme = "bearer"
+auth = "api_key"
 api_key = "k-main"
 [[providers.models]]
 id = "main-m"
@@ -2832,7 +2832,7 @@ id = "main-m"
 id = "alt"
 api = "chat_completions"
 base_url = "https://alt.example/v1"
-auth_scheme = "bearer"
+auth = "api_key"
 api_key = "k-alt"
 [[providers.models]]
 id = "alt-small"
@@ -2933,7 +2933,7 @@ provider = "main"
 id = "main"
 api = "chat_completions"
 base_url = "https://local-source.invalid/v1"
-auth_scheme = "bearer"
+auth = "api_key"
 api_key = "LOCAL_API_KEY_CANARY"
 model_discovery = false
 headers = {{ "X-Local-Prov" = "{LOCAL_PROV_ENV}", "X-Shared" = "from-provider" }}

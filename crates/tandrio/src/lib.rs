@@ -942,7 +942,7 @@ model = "m1"
 id = "relay"
 api = "chat_completions"
 base_url = "https://relay.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 headers = { "X-Provider" = "p-val", "X-Override" = "from-provider" }
 
@@ -1030,7 +1030,7 @@ model = "m1"
 id = "relay"
 api = "chat_completions"
 base_url = "https://relay.example/v1"
-auth_scheme = "none"
+auth = "none"
 model_discovery = false
 headers = { "X-Provider" = "p-reloaded", "X-Override" = "from-provider" }
 

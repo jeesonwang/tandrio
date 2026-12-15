@@ -448,8 +448,10 @@ pub enum ConfigError {
     BadModelsUrl(String),
     #[error("unknown api: {0}")]
     BadApi(String),
-    #[error("unknown auth_scheme: {0}")]
-    BadAuthScheme(String),
+    #[error("invalid auth, expected api_key or none")]
+    BadAuth,
+    #[error("auth_scheme was removed. Set auth to api_key for the API default or none to disable automatic authentication.")]
+    RemovedAuthScheme,
     #[error("invalid header: {}", sanitize_config_diagnostic(.0))]
     BadHeader(String),
     #[error("invalid permission rule: {0}")]
@@ -541,7 +543,8 @@ impl ConfigError {
             | Self::BadBaseUrl(_)
             | Self::BadModelsUrl(_)
             | Self::BadApi(_)
-            | Self::BadAuthScheme(_)
+            | Self::BadAuth
+            | Self::RemovedAuthScheme
             | Self::BadHeader(_)
             | Self::BadPermissionRule(_)
             | Self::BadWritableRoot(_)
@@ -595,7 +598,7 @@ pub(super) struct FileConfig {
     #[serde(flatten)]
     pub(super) cache: PromptCacheOverrides,
     pub(super) api: Option<String>,
-    pub(super) auth_scheme: Option<String>,
+    pub(super) auth: Option<String>,
     pub(super) base_url: Option<String>,
     pub(super) api_key: Option<String>,
     pub(super) provider: Option<String>,
@@ -664,7 +667,7 @@ pub(super) const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "prompt_cache_ttl",
     "prompt_cache_breakpoint",
     "api",
-    "auth_scheme",
+    "auth",
     "base_url",
     "api_key",
     "provider",
@@ -1215,7 +1218,8 @@ fn acp_safe_diagnostic(
         ConfigError::BadBaseUrl(_) => "invalid base_url",
         ConfigError::BadModelsUrl(_) => "invalid models_url",
         ConfigError::BadApi(_) => "invalid API backend",
-        ConfigError::BadAuthScheme(_) => "invalid authentication scheme",
+        ConfigError::BadAuth => "invalid auth mode",
+        ConfigError::RemovedAuthScheme => "auth_scheme was removed, use auth instead",
         ConfigError::BadHeader(_) => "invalid header",
         ConfigError::MissingApiKey => "missing credentials",
         ConfigError::BadPermissionRule(_) => "invalid permission rule",
@@ -1265,10 +1269,7 @@ pub fn emit_startup_config_diagnostic(err: &ConfigError, acp: bool, stderr: &mut
             stderr,
             "Set TANDRIO_API_KEY, or add api_key to ~/.tandrio/config.toml."
         );
-        let _ = writeln!(
-            stderr,
-            "For unauthenticated endpoints set auth_scheme = \"none\"."
-        );
+        let _ = writeln!(stderr, "For unauthenticated endpoints set auth = \"none\".");
         let _ = writeln!(stderr);
         let _ = writeln!(stderr, "Example ~/.tandrio/config.toml:");
         let _ = writeln!(stderr);
