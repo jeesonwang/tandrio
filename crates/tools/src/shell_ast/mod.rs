@@ -2,6 +2,9 @@ pub(crate) mod access;
 mod access_commands;
 mod dangerous;
 mod git_config;
+pub(crate) use git_config::inspection_paths;
+mod inspection;
+pub use git_config::{git_inspection_trust, verified_system_reader, InspectionTrust};
 mod safety_rules;
 
 use std::cell::RefCell;

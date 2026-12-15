@@ -1189,7 +1189,7 @@ fn permissions_card_enter_on_current_closes_without_command() {
     assert!(buffer_has(&v, "Permissions"), "{}", v.test_backend());
     assert!(buffer_has(&v, "✓ auto"), "{}", v.test_backend());
     assert!(
-        buffer_has(&v, "Auto-approve workspace edits and safe tools"),
+        buffer_has(&v, "Allow safe actions, review others with AI"),
         "{}",
         v.test_backend()
     );

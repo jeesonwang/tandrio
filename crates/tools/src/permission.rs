@@ -544,6 +544,11 @@ pub trait PermissionHandle: Send + Sync {
     ) -> ApprovalReply<OnceApprovalReply> {
         ApprovalReply::Decision(self.request_once(request).await)
     }
+    /// Interactive clients can return a refusal to the agent for a safer alternative.
+    /// Other hosts retain their own approval/denial protocol.
+    fn supports_auto_recovery(&self) -> bool {
+        false
+    }
     /// One coherent observation of mode and transition generation, if supported.
     fn mode_snapshot(&self) -> Option<(AtomicModeState, u64)> {
         None

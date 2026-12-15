@@ -510,3 +510,175 @@ fn review_recursive_copy_slash_retains_both_tree_destinations() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn inspection_checks_real_targets_and_repository_wide_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().canonicalize().unwrap();
+    let root = parent.join("project");
+    let sub = root.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("public.rs"), "test").unwrap();
+    std::fs::write(root.join("private.txt"), "test").unwrap();
+    let git = |argv: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null"
+            ])
+            .args(argv)
+            .status()
+            .unwrap()
+            .success())
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "test"]);
+    git(&["tag", "release.1"]);
+    let check = |cwd: &Path, cmd: &str, p: &SessionPolicy| {
+        let analysis = analyze(cmd, cwd);
+        let ctx = ToolContext::new(root.clone(), CancellationToken::new());
+        let mut resolution = ctx.resolve_shell_accesses(&analysis, p, None, true);
+        resolution.inspect_queries(&analysis, cwd, &root, &[], &ctx.cancel);
+        resolution.evaluate(cmd, &analysis, p, &root)
+    };
+    let defaults = session(&default_sensitive_rules());
+    for cmd in [
+        "git diff --stat",
+        "git status --short",
+        "git log --oneline -5",
+        "git show HEAD",
+        "rg -n example .",
+        "git diff | head -n 20",
+    ] {
+        let result = check(&root, cmd, &defaults);
+        assert!(
+            result.unverifiable.is_empty()
+                && !matches!(result.evaluation.verdict, Some(PolicyVerdict::Deny(_))),
+            "{cmd}: {result:?}"
+        );
+    }
+    let deny = session(&[rule(RuleTool::Read, RuleAction::Deny, "private.txt")]);
+    // Make the protected sibling a real change, including when invoked from src/.
+    std::fs::write(root.join("private.txt"), "private change").unwrap();
+    for cmd in [
+        "git diff --name-only",
+        "git show --name-only refs/heads/main",
+        "git show release.1",
+        "git log --check -1",
+    ] {
+        let result = check(&sub, cmd, &deny);
+        assert!(
+            matches!(result.evaluation.verdict, Some(PolicyVerdict::Deny(_))),
+            "{cmd}: {result:?}"
+        );
+    }
+    assert!(check(&root, "cd .. && pwd", &defaults)
+        .unverifiable
+        .contains(&ShellAnalysisIssue::OutsideDirectory));
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::os::unix::fs::symlink("a/b", root.join("link")).unwrap();
+    assert!(check(&root, "cd link/../.. && pwd", &defaults)
+        .unverifiable
+        .contains(&ShellAnalysisIssue::OutsideDirectory));
+    std::fs::write(root.join(".gitignore"), "private.txt\n").unwrap();
+    std::fs::write(root.join(".rgignore"), "!private.txt\n").unwrap();
+    assert!(matches!(
+        check(&root, "rg -n test .", &deny).evaluation.verdict,
+        Some(PolicyVerdict::Deny(_))
+    ));
+    std::fs::write(root.join("test.key"), "test").unwrap();
+    assert!(matches!(
+        check(&root, "rg -n test .", &defaults).evaluation.verdict,
+        Some(PolicyVerdict::Deny(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn diff_approval_checks_only_the_requested_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .current_dir(&root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null"
+            ])
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q"]);
+    let public = root.join("readme.md");
+    let protected = root.join(".env.example");
+    std::fs::write(&public, "original\n").unwrap();
+    std::fs::write(&protected, "fixture\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "initial"]);
+    let defaults = session(&default_sensitive_rules());
+    let ctx = ToolContext::new(root.clone(), CancellationToken::new());
+    let check = |command: &str, denied: bool| {
+        let analysis = analyze(command, &root);
+        assert!(analysis.git_inspection, "{command}");
+        let mut resolution = ctx.resolve_shell_accesses(&analysis, &defaults, None, true);
+        resolution.inspect_queries(&analysis, &root, &root, &[], &ctx.cancel);
+        let result = resolution.evaluate(command, &analysis, &defaults, &root);
+        assert!(result.unverifiable.is_empty(), "{command}: {result:?}");
+        assert_eq!(
+            matches!(result.evaluation.verdict, Some(PolicyVerdict::Deny(_))),
+            denied,
+            "{command}: {result:?}"
+        );
+    };
+    std::fs::write(&public, "only public changes\n").unwrap();
+    check("git diff --stat", false);
+    check("git diff HEAD", false);
+    check("git diff -- .env.example", true);
+    check("git ls-files", true);
+    git(&["add", "readme.md"]);
+    check("git diff --cached --stat", false);
+    git(&["commit", "-qm", "public"]);
+    check("git diff HEAD~1 HEAD", false);
+    std::fs::write(&protected, "changed fixture\n").unwrap();
+    std::fs::write(&public, "another public change\n").unwrap();
+    check("git diff --stat", true);
+    check("git diff --stat -- readme.md", false);
+    check("git diff --cached", false);
+    git(&["add", ".env.example"]);
+    check("git diff --staged", true);
+    check("git diff", false);
+    check("git diff HEAD", true);
+    git(&["commit", "-qm", "protected"]);
+    check("git diff HEAD~1 HEAD", true);
+    git(&["mv", ".env.example", "renamed.txt"]);
+    check("git diff --cached --name-only", true);
+
+    // The approval probe itself must not run configured helpers or update
+    // the user's index, even when the worktree contains filtered paths.
+    std::fs::write(root.join(".gitattributes"), "readme.md filter=fixture\n").unwrap();
+    git(&["config", "filter.fixture.clean", "touch filter-ran && cat"]);
+    git(&["config", "filter.fixture.required", "true"]);
+    git(&["config", "diff.external", "touch diff-ran"]);
+    let before = std::fs::read(root.join(".git/index")).unwrap();
+    check("git diff --stat", false);
+    assert!(!root.join("filter-ran").exists());
+    assert!(!root.join("diff-ran").exists());
+    assert_eq!(before, std::fs::read(root.join(".git/index")).unwrap());
+}

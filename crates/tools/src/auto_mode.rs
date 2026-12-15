@@ -223,25 +223,6 @@ fn evaluate_local_fast_path(
         }
     };
 
-    if let Some(rule) =
-        is_auto_protected_write_path(&abs_requested, tandrio_home, extra_protected_roots)
-    {
-        return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
-            requested: requested.to_path_buf(),
-            resolved: resolved_requested,
-            rule,
-        });
-    }
-    if let Some(rule) =
-        is_auto_protected_write_path(&abs_verified, tandrio_home, extra_protected_roots)
-    {
-        return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
-            requested: requested.to_path_buf(),
-            resolved: resolved_verified,
-            rule,
-        });
-    }
-
     let canon_cwd = match resolve_local_target(cwd) {
         Ok(path) => path,
         Err(reason) => {
@@ -270,6 +251,25 @@ fn evaluate_local_fast_path(
         return FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace {
             requested: requested.to_path_buf(),
             resolved: resolved_verified,
+        });
+    }
+
+    if let Some(rule) =
+        is_auto_protected_write_path(&abs_requested, tandrio_home, extra_protected_roots)
+    {
+        return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+            requested: requested.to_path_buf(),
+            resolved: resolved_requested,
+            rule,
+        });
+    }
+    if let Some(rule) =
+        is_auto_protected_write_path(&abs_verified, tandrio_home, extra_protected_roots)
+    {
+        return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+            requested: requested.to_path_buf(),
+            resolved: resolved_verified,
+            rule,
         });
     }
 
@@ -323,6 +323,84 @@ fn evaluate_remote_fast_path(
     };
 
     let remote_protected_ignore_case = true;
+    let primary_root = workspace
+        .and_then(|ws| ws.roots().first())
+        .map(PathBuf::as_path)
+        .unwrap_or(cwd);
+    let mut allowed_roots = vec![normalize_lexically(primary_root)];
+    if let Some(repo) = repo_root {
+        let normalized_repo = normalize_lexically(repo);
+        if !allowed_roots.contains(&normalized_repo) {
+            allowed_roots.push(normalized_repo);
+        }
+    }
+
+    let within_roots =
+        |candidate: &Path| allowed_roots.iter().any(|root| candidate.starts_with(root));
+
+    if !within_roots(&logical_requested) || !within_roots(&logical_identity) {
+        return FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace {
+            requested: requested.to_path_buf(),
+            resolved: logical_identity,
+        });
+    }
+    if verified_path.is_absolute() {
+        let normalized_verified = normalize_lexically(verified_path);
+        if !within_roots(&normalized_verified) {
+            return FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace {
+                requested: requested.to_path_buf(),
+                resolved: normalized_verified,
+            });
+        }
+    } else if let Some(rel) = parse_native_pinned_relative(&identity.verified) {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel.contains('\\')
+            || rel_path
+                .components()
+                .any(|comp| matches!(comp, Component::ParentDir))
+        {
+            return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
+                requested: requested.to_path_buf(),
+                reason: "invalid relative path inside pinned identity".to_string(),
+            });
+        }
+        let matches_logical = allowed_roots.iter().any(|root| {
+            logical_identity
+                .strip_prefix(root)
+                .ok()
+                .is_some_and(|stripped| stripped == rel_path)
+        });
+        if !matches_logical {
+            return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
+                requested: requested.to_path_buf(),
+                reason: "pinned identity relative path does not match logical target".to_string(),
+            });
+        }
+        if let Some(rule) = match_protected_candidate(
+            rel_path,
+            &tandrio_home_roots,
+            &extra_roots,
+            remote_protected_ignore_case,
+        ) {
+            return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
+                requested: requested.to_path_buf(),
+                resolved: logical_identity,
+                rule,
+            });
+        }
+    } else if verified_path
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+        || identity.verified.contains('/')
+        || identity.verified.contains('\\')
+    {
+        return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
+            requested: requested.to_path_buf(),
+            reason: "remote verified target must not be a relative path".to_string(),
+        });
+    }
+
     for (candidate, resolved) in [
         (requested, &logical_identity),
         (logical_requested.as_path(), &logical_identity),
@@ -385,84 +463,6 @@ fn evaluate_remote_fast_path(
                 rule,
             });
         }
-    }
-
-    let primary_root = workspace
-        .and_then(|ws| ws.roots().first())
-        .map(PathBuf::as_path)
-        .unwrap_or(cwd);
-    let mut allowed_roots = vec![normalize_lexically(primary_root)];
-    if let Some(repo) = repo_root {
-        let normalized_repo = normalize_lexically(repo);
-        if !allowed_roots.contains(&normalized_repo) {
-            allowed_roots.push(normalized_repo);
-        }
-    }
-
-    let within_roots =
-        |candidate: &Path| allowed_roots.iter().any(|root| candidate.starts_with(root));
-
-    if !within_roots(&logical_identity) {
-        return FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace {
-            requested: requested.to_path_buf(),
-            resolved: logical_identity,
-        });
-    }
-    if verified_path.is_absolute() {
-        let normalized_verified = normalize_lexically(verified_path);
-        if !within_roots(&normalized_verified) {
-            return FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace {
-                requested: requested.to_path_buf(),
-                resolved: normalized_verified,
-            });
-        }
-    } else if let Some(rel) = parse_native_pinned_relative(&identity.verified) {
-        let rel_path = Path::new(rel);
-        if rel_path.is_absolute()
-            || rel.contains('\\')
-            || rel_path
-                .components()
-                .any(|comp| matches!(comp, Component::ParentDir))
-        {
-            return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
-                requested: requested.to_path_buf(),
-                reason: "invalid relative path inside pinned identity".to_string(),
-            });
-        }
-        let matches_logical = allowed_roots.iter().any(|root| {
-            logical_identity
-                .strip_prefix(root)
-                .ok()
-                .is_some_and(|stripped| stripped == rel_path)
-        });
-        if !matches_logical {
-            return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
-                requested: requested.to_path_buf(),
-                reason: "pinned identity relative path does not match logical target".to_string(),
-            });
-        }
-        if let Some(rule) = match_protected_candidate(
-            rel_path,
-            &tandrio_home_roots,
-            &extra_roots,
-            remote_protected_ignore_case,
-        ) {
-            return FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
-                requested: requested.to_path_buf(),
-                resolved: logical_identity,
-                rule,
-            });
-        }
-    } else if verified_path
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
-        || identity.verified.contains('/')
-        || identity.verified.contains('\\')
-    {
-        return FastPathOutcome::Escalate(FastPathEscalation::UnverifiableTarget {
-            requested: requested.to_path_buf(),
-            reason: "remote verified target must not be a relative path".to_string(),
-        });
     }
 
     FastPathOutcome::Allow

@@ -177,8 +177,9 @@ pub use shell_ast::access::{
     ShellTransferKind,
 };
 pub use shell_ast::{
-    classify_shell_command_safety, classify_shell_command_safety_with_probe,
-    is_shell_command_read_only_ast, GitConfigProbe, ShellCommandSafety,
+    classify_shell_command_safety, classify_shell_command_safety_with_probe, git_inspection_trust,
+    is_shell_command_read_only_ast, verified_system_reader, GitConfigProbe, InspectionTrust,
+    ShellCommandSafety,
 };
 pub use shell_state::{
     has_unsafe_shell_env_override, is_unsafe_startup_env_key, private_state_file,

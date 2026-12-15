@@ -22,7 +22,7 @@ pub const PERMISSION_CHOICES: [(shell::PermissionMode, &str, &str); 4] = [
     (
         shell::PermissionMode::Auto,
         "auto",
-        "Auto-approve workspace edits and safe tools",
+        "Allow safe actions, review others with AI",
     ),
     (
         shell::PermissionMode::Bypass,
@@ -132,15 +132,13 @@ pub(crate) fn render(
             let short = match mode {
                 shell::PermissionMode::Default => "Ask first",
                 shell::PermissionMode::AcceptEdits => "Allow edits",
-                shell::PermissionMode::Auto
-                    if available >= "Workspace edits + safe tools".len() =>
-                {
-                    "Workspace edits + safe tools"
+                shell::PermissionMode::Auto if available >= "Workspace edits + AI review".len() => {
+                    "Workspace edits + AI review"
                 }
-                shell::PermissionMode::Auto if available >= "Edits + safe tools".len() => {
-                    "Edits + safe tools"
+                shell::PermissionMode::Auto if available >= "Edits + AI review".len() => {
+                    "Edits + AI review"
                 }
-                shell::PermissionMode::Auto => "Safe tools",
+                shell::PermissionMode::Auto => "AI review",
                 shell::PermissionMode::Bypass => "Skip prompts",
             };
             let limited = state.configured != state.current && *mode == state.configured;

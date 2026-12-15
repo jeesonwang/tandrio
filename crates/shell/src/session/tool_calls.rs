@@ -27,7 +27,7 @@ use tools::{
 use super::events::SessionSendError;
 use super::shell_approval::{
     prepare_current_shell_approval, prepare_shell_approval, ShellApprovalEvidence,
-    ShellApprovalFailure, ShellReviewRequirement,
+    ShellApprovalFailure, ShellPermissionMode, ShellReviewRequirement,
 };
 use super::turn::{fail_content_budget, persistence_outcome};
 use super::{SessionEvent, TurnCtx, TurnOutcome};
@@ -593,7 +593,9 @@ fn effective_shell_requirement(
     } else {
         match base {
             ShellReviewRequirement::HumanOnly(reason) => ShellReviewRequirement::HumanOnly(reason),
-            ShellReviewRequirement::Classifier | ShellReviewRequirement::None => {
+            ShellReviewRequirement::Classifier
+            | ShellReviewRequirement::VerifiedInspection
+            | ShellReviewRequirement::None => {
                 ShellReviewRequirement::HumanOnly(tools::OnceApprovalReason::UntrustedWorkspace)
             }
         }
@@ -601,6 +603,7 @@ fn effective_shell_requirement(
 }
 
 struct CallApprovalState {
+    mode: Option<ShellPermissionMode>,
     budget: crate::aux_model::ApprovalRequestBudget,
     origin: ApprovalOrigin,
     recheck_pause: Option<BatchPromptGuard>,
@@ -609,6 +612,7 @@ struct CallApprovalState {
 impl CallApprovalState {
     fn new() -> Self {
         Self {
+            mode: None,
             budget: crate::aux_model::ApprovalRequestBudget::new(),
             origin: ApprovalOrigin::ExplicitOrStatic,
             recheck_pause: None,
@@ -649,6 +653,31 @@ struct PreparedCall {
     invocation: PreparedInvocation,
 }
 
+/// Identify an execution independently of its call id, rationale and other UI metadata.
+fn review_action_key(
+    name: &str,
+    args: &serde_json::Value,
+    shell: Option<&ShellApprovalEvidence>,
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(name.as_bytes());
+    digest.update([0]);
+    if let Some(shell) = shell {
+        digest.update(shell.state.cwd.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        // Bash argument validation already succeeded during admission.
+        if let Ok(command) =
+            serde_json::from_value::<tools::implementations::bash::BashArgs>(args.clone())
+        {
+            digest.update(command.command.as_bytes());
+            digest.update([0, u8::from(command.block_until_ms.is_some())]);
+            return digest.finalize().into();
+        }
+    }
+    digest.update(args.to_string());
+    digest.finalize().into()
+}
+
 struct PreparedShellApproval {
     evidence: ShellApprovalEvidence,
     once: Option<(OnceApprovalReceipt, OnceApprovalBinding)>,
@@ -657,7 +686,7 @@ struct PreparedShellApproval {
     trust: crate::host::WorkspaceTrust,
 }
 
-struct ShellRecheck {
+struct ApprovalRecheck {
     call: ToolCall,
     display_id: String,
     approval_state: CallApprovalState,
@@ -992,7 +1021,7 @@ enum ExecuteOutcome {
 
 enum ExecutionAttempt {
     Complete(ExecuteOutcome),
-    RecheckShell(Box<ShellRecheck>, BatchPromptGuard),
+    RecheckApproval(Box<ApprovalRecheck>, BatchPromptGuard),
 }
 
 impl ExecutionAttempt {
@@ -4308,6 +4337,24 @@ async fn preflight_shell_approval(
             trust = ctx.effective_workspace_trust().await;
             continue;
         }
+        if evidence.can_replan
+            && trust.is_trusted()
+            && ctx.permission.supports_auto_recovery()
+            && ctx.pending_approval_guidance.try_auto_replan(
+                &tool_ctx.execution_owner,
+                review_action_key("bash", args, Some(&evidence)),
+            )
+        {
+            let text = format!(
+                "Not executed. {} Prefer an equivalent built-in tool (read_file, grep, list_dir, edit_file or write_file) or a simpler, scoped command. Each alternative is checked separately. If this exact command is essential, submit it unchanged once for user approval. Do not bypass a restriction or report success without a result.",
+                reason.message()
+            );
+            return Err(Preflight::Ready(ExecutedCall::terminal(
+                "bash",
+                InvocationOutcome::Skipped,
+                text,
+            )));
+        }
         let _prompt = if let Some((batch, seq)) = batch_pause {
             let Some(guard) = batch.try_begin_prompt(seq) else {
                 continue;
@@ -4800,6 +4847,7 @@ async fn preflight_one_with_trust(
     if !published {
         return Preflight::Cancelled;
     }
+    approval_state.mode = Some(ShellPermissionMode::current(ctx));
     let mut admission = match classify_call(call, ctx, tools, reviewed, None) {
         Ok(admission) => admission,
         Err(result) => return Preflight::Ready(*result),
@@ -4884,9 +4932,24 @@ async fn preflight_one_with_trust(
         admission.approved_target.as_deref(),
     )
     .await;
+    if matches!(admission.evaluated.verdict, Some(PolicyVerdict::Ask(_))) {
+        preview.requirement = tools::PermissionRequirement::CallOnly;
+        admission.grant = None;
+    }
     let spawn_target = (registered.origin == ToolOrigin::Builtin
         && registered.tool.id() == "spawn_agent")
         .then(|| resolve_spawn_approval_target(ctx, display_id, args));
+    if spawn_target
+        .as_ref()
+        .is_some_and(|target| target.fork_turns == "all")
+        && args.get("model").is_some_and(|v| !v.is_null())
+    {
+        return Preflight::Ready(ExecutedCall::terminal(
+            &effective_name,
+            InvocationOutcome::Failed,
+            "invalid arguments: model cannot be passed when fork_turns is 'all'.",
+        ));
+    }
     if let (Some(target), Some(ToolDisplayData::PermissionDetails(details))) =
         (&spawn_target, &mut preview.display)
     {
@@ -4946,7 +5009,9 @@ async fn preflight_one_with_trust(
         };
         trust = approval.trust;
         admission.evaluated = approval.evidence.evaluation.clone();
-        if !admission.evaluated.ask_matches.is_empty() {
+        if matches!(admission.evaluated.verdict, Some(PolicyVerdict::Ask(_)))
+            || !admission.evaluated.ask_matches.is_empty()
+        {
             admission.grant = None;
             preview.requirement = tools::PermissionRequirement::CallOnly;
         }
@@ -4985,10 +5050,22 @@ async fn preflight_one_with_trust(
         OnceApprovalBinding,
         crate::host::WorkspaceTrust,
     )> = None;
+    // Verified inspections carry no session grant. Their evidence (including
+    // the current Git probe) is rebuilt under the execution lock.
+    let verified_inspection = trust.is_trusted()
+        && shell_approval.as_ref().is_some_and(|approval| {
+            matches!(
+                approval.evidence.requirement,
+                ShellReviewRequirement::VerifiedInspection
+            )
+        })
+        && !matches!(admission.evaluated.verdict, Some(PolicyVerdict::Ask(_)));
     let (decision, approval_origin) = if trusted_once {
         (PermissionDecision::Allow, ApprovalOrigin::TrustedOnce)
     } else if let Some(origin) = automatic_origin {
         (PermissionDecision::Allow, origin)
+    } else if verified_inspection {
+        (PermissionDecision::Allow, ApprovalOrigin::AutoFastPath)
     } else if automatic_only {
         return Preflight::Ready(changed_automatic_permission(&effective_name));
     } else if !trust.is_trusted() {
@@ -5141,10 +5218,19 @@ async fn preflight_one_with_trust(
             }
         }
 
+        if matches!(
+            fast_path_escalation,
+            Some(tools::FastPathEscalation::OutsideWorkspace { .. })
+        ) {
+            unverifiable_reason =
+                Some("Writing outside the workspace requires your approval.".into());
+        }
         if fast_allow {
             (PermissionDecision::Allow, ApprovalOrigin::AutoFastPath)
         } else if let Some(reason) = unverifiable_reason {
             preview.classifier_reason = Some(reason);
+            preview.requirement = tools::PermissionRequirement::CallOnly;
+            admission.grant = None;
             let prompt_ctx = PreflightPromptCtx {
                 ctx,
                 tool_ctx: &tool_ctx,
@@ -5203,7 +5289,32 @@ async fn preflight_one_with_trust(
                     Err(early) => return *early,
                 }
             } else {
-                let verdict = {
+                let recovery = ctx.permission.supports_auto_recovery() && !classifier_ask;
+                let owner = &tool_ctx.execution_owner;
+                let action = review_action_key(
+                    &effective_name,
+                    args,
+                    shell_approval.as_ref().map(|s| &s.evidence),
+                );
+                let history = &ctx.pending_approval_guidance;
+                let fallback = recovery
+                    .then(|| history.auto_fallback(owner, &action))
+                    .flatten();
+                let verdict = if let Some(reason) = fallback {
+                    crate::aux_model::ApprovalVerdict::Block {
+                        reason: reason.to_owned(),
+                        unavailable: true,
+                        stage: crate::aux_model::ApprovalStage::First,
+                    }
+                } else {
+                    let _review = super::compact::SessionOperationGuard::start(
+                        ctx.events.clone(),
+                        if builtin_bash {
+                            super::SessionOperation::ReviewingCommand
+                        } else {
+                            super::SessionOperation::ReviewingTool
+                        },
+                    );
                     let items = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Preflight::Cancelled,
@@ -5238,8 +5349,51 @@ async fn preflight_one_with_trust(
                         ),
                     }
                 };
+                if cancel.is_cancelled() {
+                    return Preflight::Cancelled;
+                }
+                if approval_state.mode.as_ref() != Some(&ShellPermissionMode::current(ctx))
+                    || shell_approval
+                        .as_ref()
+                        .is_some_and(|s| !s.evidence.inputs.still_current(ctx))
+                {
+                    // The classifier answered for a superseded mode. Re-evaluate the
+                    // current rules and keep the original call's model request budget.
+                    return Box::pin(preflight_one(
+                        approval_state,
+                        call,
+                        display_id,
+                        ctx,
+                        cancel,
+                        tools,
+                        reads,
+                        reviewed,
+                        automatic_only,
+                        ahead_mutation,
+                        batch_pause,
+                    ))
+                    .await;
+                }
+                let recover = recovery
+                    && fallback.is_none()
+                    && ctx.permission.auto_approve()
+                    && history.record_auto_review(owner, action, &verdict);
                 if let crate::aux_model::ApprovalVerdict::Block { ref reason, .. } = verdict {
-                    let clean = sanitize_reason_or_default(reason, "");
+                    let clean =
+                        sanitize_reason_or_default(reason, "Auto could not approve this action.");
+                    if recover {
+                        // A denied tool result keeps the refusal in the classifier
+                        // history. Only a user rejection terminates the turn.
+                        return Preflight::Ready(ExecutedCall::terminal(
+                            &effective_name,
+                            InvocationOutcome::Denied,
+                            format!("Auto declined this action: {clean}\nIt did not run. Choose a safer alternative or ask the user. Do not bypass this decision."),
+                        ).with_mcp_identity(&registered.origin, args, false));
+                    }
+                    if recovery {
+                        preview.requirement = tools::PermissionRequirement::CallOnly;
+                        admission.grant = None;
+                    }
                     if !clean.is_empty() {
                         append_approval_reason(&mut preview, &clean);
                     }
@@ -5423,7 +5577,8 @@ async fn preflight_one_with_trust(
             });
             let needs_post_lock_preview = !builtin_bash
                 && (approval_origin.requires_post_lock_recheck()
-                    || ctx.has_workspace_trust_source());
+                    || ctx.has_workspace_trust_source()
+                    || ctx.live_root_policy.is_some());
             let (recheck_preview, recheck_grant, once_grant) = if needs_post_lock_preview {
                 if approval_origin == ApprovalOrigin::TrustedOnce {
                     (Some(preview), None, grant)
@@ -5522,8 +5677,9 @@ async fn execute_prepared(
         .await
         {
             ExecutionAttempt::Complete(outcome) => return outcome,
-            ExecutionAttempt::RecheckShell(recheck, pause) => (recheck, pause),
+            ExecutionAttempt::RecheckApproval(recheck, pause) => (recheck, pause),
         };
+        let retry_name = &recheck.call.name;
         let preflight = preflight_one(
             recheck.approval_state,
             &recheck.call,
@@ -5542,7 +5698,7 @@ async fn execute_prepared(
             _ = cancel.cancelled() => Preflight::Cancelled,
             _ = batch_rejection.wait_rejected_for(call_seq) => {
                 return ExecuteOutcome::Finished(Box::new(ExecutedCall::terminal(
-                    "bash", InvocationOutcome::Skipped, skipped_after_rejection_message("bash"),
+                    retry_name, InvocationOutcome::Skipped, skipped_after_rejection_message(retry_name),
                 )));
             }
             outcome = preflight => outcome,
@@ -5552,7 +5708,7 @@ async fn execute_prepared(
             Preflight::Ready(result) => return ExecuteOutcome::Finished(Box::new(result)),
             Preflight::Cancelled => {
                 return ExecuteOutcome::Finished(Box::new(ExecutedCall::terminal(
-                    "bash",
+                    retry_name,
                     InvocationOutcome::Cancelled,
                     "cancelled",
                 )))
@@ -5584,10 +5740,10 @@ async fn execute_prepared_attempt(
 ) -> ExecutionAttempt {
     // Publish the pause before returning drops the current file lock and
     // wakes conflicting calls. The next attempt owns it through acquisition.
-    let recheck_shell = |retry| {
-        ExecutionAttempt::RecheckShell(Box::new(retry), batch_rejection.begin_prompt(call_seq))
+    let recheck_approval = |retry| {
+        ExecutionAttempt::RecheckApproval(Box::new(retry), batch_rejection.begin_prompt(call_seq))
     };
-    let mut retry = ShellRecheck {
+    let mut retry = ApprovalRecheck {
         call: prepared.call,
         display_id: prepared.display_id,
         approval_state: prepared.approval_state,
@@ -5606,6 +5762,26 @@ async fn execute_prepared_attempt(
         && matches!(current_lock_key, MutationLockKey::SharedRead);
     let mut prompt_guard: Option<BatchPromptGuard> = None;
     let mut lock_live_trust: Option<crate::host::WorkspaceTrust> = None;
+    let blocked_create = |policy: &SessionPolicy| {
+        if !prepared.create_only {
+            return None;
+        }
+        let guard = ReadPathGuard::from_policy(policy, ctx.cwd.clone());
+        // Reject before edit admission can report a boundary error for a
+        // target that appeared while approval or the execution lock was pending.
+        if prepared.accesses.iter().any(|access| {
+            matches!(access, ToolAccess::Edit(path)
+                if guard.is_create_read_denied(path, prepared.approved_target.as_deref()))
+        }) {
+            return Some(ExecutionAttempt::finished(ExecutedCall::from_result(
+                &name,
+                tools::EditGuardError::BlockedRead.tool_result("write_file failed"),
+                &prepared.origin,
+                &prepared.args,
+            )));
+        }
+        None
+    };
     let lock_guard = loop {
         if cancel.is_cancelled() {
             return ExecutionAttempt::finished(cancelled_execution(
@@ -5774,7 +5950,7 @@ async fn execute_prepared_attempt(
             {
                 Ok(evidence) => evidence,
                 Err(ShellApprovalFailure::Stale) => {
-                    return recheck_shell(retry);
+                    return recheck_approval(retry);
                 }
                 Err(ShellApprovalFailure::Cancelled) => {
                     return ExecutionAttempt::finished(cancelled_execution(
@@ -5836,7 +6012,7 @@ async fn execute_prepared_attempt(
                 || (evidence.fingerprint != shell.evidence.fingerprint && !renewed_without_prompt)
                 || (shell.used_automatic_permission && !still_automatic)
             {
-                return recheck_shell(retry);
+                return recheck_approval(retry);
             }
             let effective_req = effective_shell_requirement(evidence.requirement, live_trust);
             if let ShellReviewRequirement::HumanOnly(_) = effective_req {
@@ -5872,14 +6048,46 @@ async fn execute_prepared_attempt(
             bound_shell = Some((admission.effective_policy, evidence));
             break guard;
         }
-        if !approval_origin.requires_post_lock_recheck() && !ctx.has_workspace_trust_source() {
+        let live_trust = if approval_origin.requires_post_lock_recheck()
+            || ctx.has_workspace_trust_source()
+            || ctx.live_root_policy.is_some()
+        {
+            Some(ctx.effective_workspace_trust().await)
+        } else {
+            None
+        };
+        // Trust refresh may suspend. Validate the mode *after* that await.
+        // A bypass or default-mode exemption is valid only in the mode that
+        // issued it. Never reinterpret that decision as an AI approval.
+        if matches!(
+            approval_origin,
+            ApprovalOrigin::ExplicitOrStatic
+                | ApprovalOrigin::AutoFastPath
+                | ApprovalOrigin::AutoClassifier
+        ) && retry
+            .approval_state
+            .mode
+            .as_ref()
+            .is_some_and(|mode| *mode != ShellPermissionMode::current(ctx))
+        {
+            if prepared.automatic_only {
+                // Reordered calls must never start an interactive preflight.
+                // The locked automatic-only path below reclassifies all access.
+                lock_live_trust = live_trust;
+                break guard;
+            }
+            return recheck_approval(retry);
+        }
+        let Some(live_trust) = live_trust else {
             drop(prompt_guard.take());
             break guard;
-        }
-        let live_trust = ctx.effective_workspace_trust().await;
+        };
         lock_live_trust = Some(live_trust);
         let standalone = name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin);
         let check_policy = operation_policy(ctx, standalone);
+        if let Some(result) = blocked_create(&check_policy) {
+            return result;
+        }
         let (check_eval, denied) =
             evaluate_effective_policy(&check_policy, &name, &prepared.accesses, &ctx.cwd);
         if let Some(reason) = denied {
@@ -6040,6 +6248,12 @@ async fn execute_prepared_attempt(
                     prompt_guard = Some(acquired);
                 }
                 drop(guard);
+                if matches!(check_eval.verdict, Some(PolicyVerdict::Ask(_))) {
+                    prepared.recheck_grant = None;
+                    if let Some(preview) = prepared.recheck_preview.as_mut() {
+                        preview.requirement = tools::PermissionRequirement::CallOnly;
+                    }
+                }
                 let Some(ref preview) = prepared.recheck_preview else {
                     batch_rejection.mark_rejected(call_seq);
                     drop(prompt_guard.take());
@@ -6265,19 +6479,8 @@ async fn execute_prepared_attempt(
         .create_only
         .then(|| operation_policy(ctx, standalone));
     if let Some(policy) = &create_policy {
-        let guard = ReadPathGuard::from_policy(policy, ctx.cwd.clone());
-        // Reject before edit admission can report a boundary error for a
-        // target that appeared while approval or the execution lock was pending.
-        if prepared.accesses.iter().any(|access| {
-            matches!(access, ToolAccess::Edit(path)
-                if guard.is_create_read_denied(path, prepared.approved_target.as_deref()))
-        }) {
-            return ExecutionAttempt::finished(ExecutedCall::from_result(
-                &name,
-                tools::EditGuardError::BlockedRead.tool_result("write_file failed"),
-                &prepared.origin,
-                &prepared.args,
-            ));
+        if let Some(result) = blocked_create(policy) {
+            return result;
         }
     }
     let (shell_state, shell_environment, shell_inputs, bound_shell_policy) = match bound_shell {
@@ -6598,7 +6801,7 @@ async fn execute_prepared_attempt(
     if rechecks_shell_dispatch
         && matches!(&result.control, Some(tools::ToolControl::ShellStateChanged))
     {
-        return recheck_shell(retry);
+        return recheck_approval(retry);
     }
     drop(lock_guard);
     if prepared.bridged_via_tool_call
@@ -8899,7 +9102,9 @@ pub(super) mod tests {
         let reads = super::committed_reads(&ctx);
         let reviewed = ctx.bridge.reviewed_declarations().snapshot_clone();
         let cancel = CancellationToken::new();
-        let call = tool_call("same", "bash", r#"{"command":"git status"}"#);
+        // This test needs an unconditional classifier route, independent of
+        // the installed Git binary and the repository's inspection settings.
+        let call = tool_call("same", "bash", r#"{"command":"cargo check"}"#);
         let preflight = |state| {
             super::preflight_one(
                 state,

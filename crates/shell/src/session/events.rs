@@ -276,6 +276,8 @@ pub struct AgentEventCorrelation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionOperation {
+    ReviewingCommand,
+    ReviewingTool,
     Compacting,
     Rewinding,
 }

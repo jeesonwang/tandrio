@@ -3,7 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    # Markdown under crates/ includes prompts embedded in the binary.
+    paths-ignore: &docs_only
+      - "docs/**"
+      - "README.md"
+      - "README.zh-CN.md"
   pull_request:
+    paths-ignore: *docs_only
   workflow_dispatch:
   schedule:
     - cron: "0 3 * * 1"

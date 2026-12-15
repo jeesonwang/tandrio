@@ -783,6 +783,25 @@ pub struct SpawnAgentArgs {
     pub reasoning_effort: Option<String>,
 }
 
+impl SpawnAgentArgs {
+    /// Validate request-local constraints before prompting and before dispatch.
+    pub fn validate_request(&self) -> Result<Option<ForkTurns>, String> {
+        AgentPath::validate_task_name(&self.task_name).map_err(|err| err.to_string())?;
+        validate_message(&self.message)?;
+        match self.fork_turns.as_deref().map(str::trim) {
+            Some("all") if self.model.is_some() => {
+                Err("model cannot be passed when fork_turns is 'all'.".into())
+            }
+            Some("all") => Ok(Some(ForkTurns::All)),
+            Some("none") => Ok(Some(ForkTurns::None)),
+            None => Ok(None),
+            Some(other) => Err(format!(
+                "invalid fork_turns '{other}'; expected 'all' or 'none'."
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendAgentMessageArgs {
@@ -1025,26 +1044,11 @@ impl Tool for SpawnAgentTool {
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
-        if let Err(err) = AgentPath::validate_task_name(&args.task_name) {
-            return invalid_arguments(&err.to_string());
-        }
-        if let Err(rejected) = validate_message(&args.message) {
-            return invalid_arguments(rejected);
-        }
-        let agent_type = normalize_optional_trimmed(args.agent_type);
-        let fork_turns = match args.fork_turns.as_deref().map(str::trim) {
-            None => None,
-            Some("all") => Some(ForkTurns::All),
-            Some("none") => Some(ForkTurns::None),
-            Some(other) => {
-                return invalid_arguments(&format!(
-                    "invalid fork_turns '{other}'; expected 'all' or 'none'."
-                ));
-            }
+        let fork_turns = match args.validate_request() {
+            Ok(turns) => turns,
+            Err(reason) => return invalid_arguments(&reason),
         };
-        if fork_turns == Some(ForkTurns::All) && args.model.is_some() {
-            return invalid_arguments("model cannot be passed when fork_turns is 'all'.");
-        }
+        let agent_type = normalize_optional_trimmed(args.agent_type);
         let model = args.model.as_deref().map(str::trim);
         let reasoning_effort = normalize_optional_trimmed(args.reasoning_effort);
         let call_id = match require_call_id(ctx) {

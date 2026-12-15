@@ -28,6 +28,9 @@ pub enum ShellAnalysisIssue {
     DynamicPath,
     UnknownCommand,
     UnsupportedOptions,
+    GitConfiguration,
+    SearchConfiguration,
+    OutsideDirectory,
     UnknownCwd,
     IdentityMutation,
     UnsupportedDialect,
@@ -42,6 +45,9 @@ impl ShellAnalysisIssue {
             Self::DynamicPath => "dynamic_path",
             Self::UnknownCommand => "unknown_command",
             Self::UnsupportedOptions => "unsupported_options",
+            Self::GitConfiguration => "git_configuration",
+            Self::SearchConfiguration => "search_configuration",
+            Self::OutsideDirectory => "outside_directory",
             Self::UnknownCwd => "unknown_cwd",
             Self::IdentityMutation => "identity_mutation",
             Self::UnsupportedDialect => "unsupported_dialect",
@@ -54,8 +60,17 @@ impl ShellAnalysisIssue {
         match self {
             Self::DynamicPath => "A shell word cannot be resolved statically.",
             Self::UnknownCommand => "The shell command has unverified execution semantics.",
-            Self::UnsupportedOptions => "The shell options are not fully modeled.",
+            Self::UnsupportedOptions => "Auto cannot verify the effects of these command options.",
+            Self::GitConfiguration => {
+                "Git or its configured helpers could not be verified for this directory."
+            }
             Self::UnknownCwd => "The working directory could not be verified.",
+            Self::SearchConfiguration => {
+                "Ripgrep configuration may change which files are searched."
+            }
+            Self::OutsideDirectory => {
+                "Changing to a directory outside the workspace requires confirmation."
+            }
             Self::IdentityMutation => {
                 "An earlier or concurrent operation may change a path's identity."
             }
@@ -293,6 +308,14 @@ pub struct ShellAnalysis {
     pub issues: Vec<ShellAnalysisIssue>,
     pub dangerous: Vec<DangerousShellOperation>,
     pub requires_classifier: bool,
+    /// Candidate only. Approval must still verify the workspace, paths and Git configuration.
+    pub git_inspection: bool,
+    pub(crate) git_queries: Vec<super::inspection::GitQuery>,
+    pub directories: Vec<PathBuf>,
+    pub(crate) uses_rg: bool,
+    pub(crate) search_hidden: bool,
+    /// A simple read with fully modeled operands, subject to read-only lock proof.
+    pub file_inspection: Option<String>,
     pub safety: ShellCommandSafety,
 }
 
@@ -316,6 +339,8 @@ pub(super) struct Scope {
 }
 
 pub(super) struct Analyzer {
+    initial_cwd: PathBuf,
+    pub(super) reviewable_leaf: Option<Range<usize>>,
     pub result: ShellAnalysis,
     candidates: usize,
     nodes: usize,
@@ -556,6 +581,35 @@ impl Analyzer {
             }
             "command" => {
                 let (span, words) = self.command_words(n, src, scope, depth, outer);
+                if outer.is_none()
+                    && scope.cwd == self.initial_cwd
+                    && super::inspection::literal_chain(n, src)
+                    && super::inspection::git(self, scope, &words)
+                {
+                    self.result.requires_classifier = true;
+                    return;
+                }
+                if outer.is_none()
+                    && scope.cwd == self.initial_cwd
+                    && super::inspection::simple_invocation(n, src, &self.initial_cwd)
+                {
+                    if super::inspection::git(self, scope, &words) {
+                        return;
+                    }
+                    self.result.file_inspection = words
+                        .first()
+                        .and_then(Word::text)
+                        .filter(|name| {
+                            matches!(
+                                *name,
+                                "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "ls" | "find"
+                            )
+                        })
+                        .map(str::to_owned);
+                    if super::inspection::reviewable_command(&words) {
+                        self.reviewable_leaf = Some(span.clone());
+                    }
+                }
                 self.argv(&words, scope, depth, &span, success);
             }
             "file_redirect" => {
@@ -792,6 +846,9 @@ impl Analyzer {
                     if name == "pushd" && scope.stack.len() < MAX_DEPTH {
                         scope.stack.push(scope.cwd.clone());
                     }
+                    if self.reserve() {
+                        self.result.directories.push(next.clone());
+                    }
                     scope.cwd = next;
                 } else {
                     self.issue(ShellAnalysisIssue::UnknownCwd);
@@ -1008,6 +1065,8 @@ fn literal(
 /// Analyze shell syntax against the supplied snapshot without inspecting host state.
 pub fn analyze_shell_command(command: &str, context: &ShellAnalysisContext<'_>) -> ShellAnalysis {
     let mut a = Analyzer {
+        initial_cwd: context.cwd.to_owned(),
+        reviewable_leaf: None,
         result: ShellAnalysis {
             candidate_count: 0,
             files: vec![],
@@ -1018,6 +1077,12 @@ pub fn analyze_shell_command(command: &str, context: &ShellAnalysisContext<'_>) 
             issues: vec![],
             dangerous: vec![],
             requires_classifier: false,
+            git_inspection: false,
+            git_queries: Vec::new(),
+            directories: Vec::new(),
+            uses_rg: false,
+            search_hidden: false,
+            file_inspection: None,
             safety: ShellCommandSafety::Unknown,
         },
         candidates: 0,
@@ -1065,6 +1130,36 @@ pub fn analyze_shell_command(command: &str, context: &ShellAnalysisContext<'_>) 
     a.walk(root, command, &mut scope, 0, None, false);
     if !a.result.issues.contains(&ShellAnalysisIssue::AnalysisLimit) {
         a.result.safety = classify_parsed(root, command, GitConfigProbe::Skip, true);
+    }
+    if !a.result.directories.is_empty()
+        && (context
+            .exports
+            .iter()
+            .any(|(k, v)| k == "CDPATH" && !v.is_empty())
+            || context
+                .environment
+                .native_inherited()
+                .and_then(|env| env.get(OsStr::new("CDPATH")))
+                .is_some_and(|v| !v.is_empty()))
+    {
+        a.issue(ShellAnalysisIssue::UnknownCwd);
+    }
+    if a.result.uses_rg
+        && (context
+            .exports
+            .iter()
+            .any(|(k, v)| k == "RIPGREP_CONFIG_PATH" && !v.is_empty())
+            || context
+                .environment
+                .native_inherited()
+                .and_then(|env| env.get(OsStr::new("RIPGREP_CONFIG_PATH")))
+                .is_some_and(|s| !s.is_empty()))
+    {
+        a.issue(ShellAnalysisIssue::SearchConfiguration);
+    }
+    // Never downgrade a known write just because its arguments look simple.
+    if a.reviewable_leaf.is_some() && a.result.safety == ShellCommandSafety::Write {
+        a.issue(ShellAnalysisIssue::TargetProofUnavailable);
     }
     a.result.candidate_count = a.candidates;
     // Keep public evidence in source order while preserving the transfer-to-source relation.

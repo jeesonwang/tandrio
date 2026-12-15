@@ -756,7 +756,7 @@ pub(crate) struct SessionRuntime {
     pub skill_toggle_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pub skills_cache: Vec<SkillInfo>,
     pub reload_rx: Option<oneshot::Receiver<Result<String, String>>>,
-    pub worktree_rx: Option<oneshot::Receiver<Result<String, String>>>,
+    pub worktree_rx: Option<oneshot::Receiver<Result<Option<String>, String>>>,
     pub delete_rx: Option<oneshot::Receiver<Result<(), shell::DeleteError>>>,
     pub pending_model_switch: Option<PendingModelSwitch>,
     pub pending_delete: bool,

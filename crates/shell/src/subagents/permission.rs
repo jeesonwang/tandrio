@@ -103,6 +103,10 @@ impl ChildPermissionHandle {
 
 #[async_trait]
 impl PermissionHandle for ChildPermissionHandle {
+    fn supports_auto_recovery(&self) -> bool {
+        self.inner.supports_auto_recovery()
+    }
+
     fn mode_snapshot(&self) -> Option<(tools::permission::AtomicModeState, u64)> {
         self.inner.mode_snapshot()
     }

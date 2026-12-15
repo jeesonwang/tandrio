@@ -863,8 +863,7 @@ fn compact_permission_and_status_cards_preserve_explanations() {
         view.draw().unwrap();
         let y = find_row(&view, "auto").unwrap();
         assert!(
-            buffer_row(&view, y).contains("safe tools")
-                || buffer_row(&view, y).contains("Safe tools"),
+            buffer_row(&view, y).contains("AI review"),
             "{}",
             view.test_backend()
         );

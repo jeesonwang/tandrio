@@ -67,6 +67,15 @@ pub(crate) struct PruneReport {
     pub(crate) failed: Vec<PruneFailedItem>,
 }
 
+impl PruneReport {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.would_remove.is_empty()
+            && self.removed.is_empty()
+            && self.retained.is_empty()
+            && self.failed.is_empty()
+    }
+}
+
 pub(super) struct VerifiedSafetyReport {
     pub(super) source_root: PathBuf,
     pub(super) dirty: bool,
@@ -562,7 +571,7 @@ pub(crate) fn prune_managed_worktrees(
 
 pub(crate) fn format_worktree_list(entries: &[ManagedWorktreeInfo]) -> String {
     if entries.is_empty() {
-        return "No managed worktrees found.".to_string();
+        return super::NO_MANAGED_WORKTREES.to_string();
     }
     let mut lines = Vec::new();
     for entry in entries {
@@ -629,12 +638,8 @@ pub(crate) fn format_worktree_list(entries: &[ManagedWorktreeInfo]) -> String {
 }
 
 pub(crate) fn format_prune_report(report: &PruneReport) -> String {
-    if report.would_remove.is_empty()
-        && report.removed.is_empty()
-        && report.retained.is_empty()
-        && report.failed.is_empty()
-    {
-        return "No managed worktrees found.".to_string();
+    if report.is_empty() {
+        return super::NO_MANAGED_WORKTREES.to_string();
     }
     let mut lines = Vec::new();
     if report.dry_run {

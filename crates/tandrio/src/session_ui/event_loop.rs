@@ -1182,7 +1182,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             }, if rt.worktree_rx.is_some() => {
                 rt.worktree_rx = None;
                 match worktree_res {
-                    Some(Ok(Ok(output))) => view.system(&output, SystemKind::Info),
+                    Some(Ok(Ok(Some(output)))) => view.system(&output, SystemKind::Info),
+                    Some(Ok(Ok(None))) => {
+                        ephemeral_info(view, crate::worktree::NO_MANAGED_WORKTREES, ToastKind::Info);
+                    }
                     Some(Ok(Err(err))) => session_operation_error(view, &err),
                     Some(Err(_)) | None => {
                         session_operation_error(view, "worktree task ended unexpectedly");

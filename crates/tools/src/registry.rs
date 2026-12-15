@@ -113,6 +113,12 @@ impl RegisteredTool {
         session_home: Option<&Path>,
         args: serde_json::Value,
     ) -> Result<PreparedAccess, PrepareError> {
+        if self.origin == ToolOrigin::Builtin && self.tool.id() == "spawn_agent" {
+            serde_json::from_value::<crate::SpawnAgentArgs>(args.clone())
+                .map_err(|e| e.to_string())
+                .and_then(|request| request.validate_request())
+                .map_err(|message| PrepareError::InvalidArguments { message })?;
+        }
         match (&self.origin, &self.access) {
             (ToolOrigin::Mcp { server, tool, .. }, RegistrationAccess::Mcp) => Ok(PreparedAccess {
                 accesses: vec![ToolAccess::Mcp {

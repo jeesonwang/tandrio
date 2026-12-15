@@ -2649,13 +2649,21 @@ async fn trusted_workspace_ask_rule_prompts_once_for_non_bash_and_downgrades_whe
     assert_eq!(perm.preview_requests.lock().unwrap().len(), 1);
     assert_eq!(perm.once_count(), 0);
 
-    // 2. Trusted MCP matching RuleAction::Ask: `a` (`AllowSession`) prompts ONCE and succeeds.
+    // A legacy client may reply AllowSession to an Ask. Permit this call only.
     run_tool_calls(vec![tool_call("ask-mcp", "srv__ping", "{}")], &ctx, &cancel).await;
     let out2 = drain_outcomes(&mut rx);
     assert_eq!(outcome_for(&out2, "ask-mcp"), InvocationOutcome::Succeeded);
     assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
     assert_eq!(perm.preview_requests.lock().unwrap().len(), 2);
     assert_eq!(perm.once_count(), 0);
+
+    assert_eq!(perm.grant_count(), 0);
+    assert!(perm
+        .preview_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|p| p.requirement == tools::PermissionRequirement::CallOnly));
 
     // 3. Trusted RuleAction::Ask approved in preflight, then trust revoked before lock acquisition
     //    -> must downgrade to bound UntrustedWorkspace once-confirmation.
@@ -2706,6 +2714,65 @@ async fn trusted_workspace_ask_rule_prompts_once_for_non_bash_and_downgrades_whe
         perm.once_requests.lock().unwrap()[0].reason,
         tools::OnceApprovalReason::UntrustedWorkspace
     ));
+    chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_mcp_reenters_auto_review_after_bypass_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bridge = ToolBridge::mvp();
+    bridge
+        .replace_mcp_tools(
+            1,
+            vec![tools::RegisteredTool {
+                tool: Arc::new(McpEchoTool {
+                    id: "srv__ping".into(),
+                    calls: calls.clone(),
+                    truncated_projection: true,
+                }),
+                origin: tools::ToolOrigin::Mcp {
+                    server: "srv".into(),
+                    tool: "ping".into(),
+                    config_fingerprint: "fp".into(),
+                },
+                access: tools::RegistrationAccess::Mcp,
+            }],
+        )
+        .unwrap();
+    let perm = OnceTrackingPermission::with_preview_and_once([PermissionDecision::Deny], 0);
+    perm.set_bypass(true);
+    let (mut ctx, chat, mut rx) =
+        turn_ctx(cwd.clone(), perm.clone(), empty_policy(), Arc::new(bridge)).await;
+    ctx.workspace = Some(protocol::WorkspaceIdentity::new("native".into(), cwd, vec![]).unwrap());
+    let lock = ctx.bridge.file_op_lock().reserve_exclusive().wait().await;
+    let task = tokio::spawn(async move {
+        run_tool_calls(
+            vec![tool_call("m", "srv__ping", "{}")],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+    });
+    recv_until(&mut rx, &mut Vec::new(), |e| {
+        matches!(
+            e,
+            SessionEvent::ToolPhaseChanged {
+                phase: InvocationPhase::WaitingForExecution,
+                ..
+            }
+        )
+    })
+    .await;
+    perm.set_auto_approve(true);
+    drop(lock);
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(perm.preview_requests.lock().unwrap().len(), 1);
     chat.shutdown_history().await.unwrap();
 }
 

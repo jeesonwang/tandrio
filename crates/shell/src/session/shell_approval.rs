@@ -14,6 +14,7 @@ use super::{tool_calls::operation_policy, TurnCtx};
 #[derive(Clone, Copy, Debug)]
 pub(super) enum ShellReviewRequirement {
     None,
+    VerifiedInspection,
     Classifier,
     HumanOnly(OnceApprovalReason),
 }
@@ -32,11 +33,12 @@ pub(super) struct ShellApprovalEvidence {
     pub requirement: ShellReviewRequirement,
     pub fingerprint: [u8; 32],
     pub auto: bool,
+    pub can_replan: bool,
     pub inputs: Arc<ShellApprovalInputs>,
 }
 
 #[derive(PartialEq, Eq, Debug)]
-struct ShellPermissionMode {
+pub(super) struct ShellPermissionMode {
     snapshot: Option<(AtomicModeState, u64)>,
     auto: bool,
     bypass: bool,
@@ -44,7 +46,7 @@ struct ShellPermissionMode {
 }
 
 impl ShellPermissionMode {
-    fn current(ctx: &TurnCtx) -> Self {
+    pub(super) fn current(ctx: &TurnCtx) -> Self {
         let snapshot = ctx.permission.mode_snapshot();
         let (auto, bypass, accept_edits) = match snapshot {
             Some((mode, _)) => (
@@ -194,26 +196,48 @@ pub(super) async fn prepare_shell_approval(
     );
     let native = ctx.bridge.native_shell_files().cloned();
     let native_command = backend.is_native();
-    let (analysis, resolution) = if analysis.files.is_empty() {
-        (analysis, tools::ShellPathResolution::default())
-    } else {
-        let policy = policy.clone();
-        let tool_ctx = tool_ctx.clone();
-        let job = tokio::task::spawn_blocking(move || {
-            let resolution = tool_ctx.resolve_shell_accesses(
-                &analysis,
-                &policy,
-                native.as_ref(),
-                native_command,
-            );
-            (analysis, resolution)
-        });
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(ShellApprovalFailure::Cancelled),
-            result = job => result.map_err(|_| ShellApprovalFailure::BackendFailure)?,
-        }
-    };
+    let workspace = ctx.repo_root.as_deref().unwrap_or(&tool_ctx.cwd);
+    let (analysis, resolution, physical_root) =
+        if analysis.files.is_empty() && analysis.directories.is_empty() {
+            (analysis, tools::ShellPathResolution::default(), None)
+        } else {
+            let policy = policy.clone();
+            let tool_ctx = tool_ctx.clone();
+            let root = workspace.to_owned();
+            let check_root = native_command
+                && tool_ctx.is_local_native_file_io()
+                && !policy.policy.uses_remote_paths();
+            let query_cwd = state.cwd.clone();
+            let query_env = exports.clone();
+            let job = tokio::task::spawn_blocking(move || {
+                let mut resolution = tool_ctx.resolve_shell_accesses(
+                    &analysis,
+                    &policy,
+                    native.as_ref(),
+                    native_command,
+                );
+                let physical_root = check_root.then(|| root.canonicalize().ok()).flatten();
+                if let Some(root) = &physical_root {
+                    resolution.inspect_queries(
+                        &analysis,
+                        &query_cwd,
+                        root,
+                        query_env.as_deref().unwrap_or_default(),
+                        &tool_ctx.cancel,
+                    );
+                } else if !analysis.directories.is_empty() || analysis.git_inspection {
+                    resolution
+                        .issues
+                        .push(tools::ShellAnalysisIssue::TargetProofUnavailable);
+                }
+                (analysis, resolution, physical_root)
+            });
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ShellApprovalFailure::Cancelled),
+                result = job => result.map_err(|_| ShellApprovalFailure::BackendFailure)?,
+            }
+        };
     let evaluated = resolution.evaluate(command, &analysis, policy, &tool_ctx.cwd);
     if !inputs.still_current(ctx)
         || (!analysis.files.is_empty()
@@ -232,7 +256,78 @@ pub(super) async fn prepare_shell_approval(
         ));
     }
     let auto = inputs.mode.auto;
-    let requirement = review_requirement(&analysis, &evaluated, auto);
+    let mut requirement = review_requirement(&analysis, &evaluated, auto);
+    if auto
+        && matches!(
+            requirement,
+            ShellReviewRequirement::None | ShellReviewRequirement::Classifier
+        )
+    {
+        // Policy evaluation already checked all aliases. Compare the resolved
+        // target against the physical root, not against every spelling of it
+        // (e.g. macOS /var and /private/var).
+        let in_scope = (state.cwd.starts_with(workspace)
+            || physical_root
+                .as_ref()
+                .is_some_and(|root| state.cwd.starts_with(root)))
+            && resolution.resolved.iter().all(|r| {
+                r.local_evidence
+                    .as_ref()
+                    .and_then(|e| e.policy_paths.last())
+                    .zip(physical_root.as_ref())
+                    .is_some_and(|(path, root)| path.starts_with(root))
+            });
+        let reader = analysis.file_inspection.as_ref().filter(|_| {
+            read_only
+                && !analysis.requires_classifier
+                && !analysis.files.is_empty()
+                && analysis.safety == tools::ShellCommandSafety::ReadOnly
+                && analysis
+                    .files
+                    .iter()
+                    .all(|f| f.kind == tools::ShellAccessKind::Read)
+        });
+        if !in_scope {
+            requirement = ShellReviewRequirement::HumanOnly(OnceApprovalReason::Unverifiable(
+                tools::ShellAnalysisIssue::TargetProofUnavailable,
+            ));
+        } else if reader.is_some() || analysis.git_inspection {
+            let cwd = state.cwd.clone();
+            let workspace = physical_root.unwrap_or_else(|| workspace.to_owned());
+            let reader = reader.cloned();
+            let probe = tokio::task::spawn_blocking(move || {
+                let env = exports.as_deref().unwrap_or_default();
+                match reader {
+                    Some(name) if tools::verified_system_reader(&name, env) => {
+                        tools::InspectionTrust::Verified
+                    }
+                    Some(_) => tools::InspectionTrust::Review,
+                    None => tools::git_inspection_trust(&cwd, &workspace, env),
+                }
+            });
+            let inspection = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ShellApprovalFailure::Cancelled),
+                result = probe => result.map_err(|_|ShellApprovalFailure::BackendFailure)?,
+            };
+            if !inputs.still_current(ctx)
+                || inputs.lock_epoch != ctx.bridge.file_op_lock().mutation_epoch()
+            {
+                return Err(ShellApprovalFailure::Stale);
+            }
+            requirement = match inspection {
+                tools::InspectionTrust::Verified if !analysis.requires_classifier => {
+                    ShellReviewRequirement::VerifiedInspection
+                }
+                tools::InspectionTrust::Verified | tools::InspectionTrust::Review => {
+                    ShellReviewRequirement::Classifier
+                }
+                tools::InspectionTrust::Unverified => ShellReviewRequirement::HumanOnly(
+                    OnceApprovalReason::Unverifiable(tools::ShellAnalysisIssue::GitConfiguration),
+                ),
+            };
+        }
+    }
     inputs.binds_mutation_epoch = matches!(requirement, ShellReviewRequirement::HumanOnly(_));
     let mut fingerprint = Fingerprint(Sha256::new());
     fingerprint.0.update(b"tandrio-shell-approval-v1");
@@ -266,12 +361,36 @@ pub(super) async fn prepare_shell_approval(
             ),
             shell,
             read_only,
-            &analysis,
+            (&analysis, requirement),
             &resolution,
             &evaluated.evaluation.ask_matches,
         ),
     );
+    // An opaque option or a missing command model is not permission to
+    // execute. Only a different, independently verified invocation may run.
+    // Any harder reason (including a later issue) must retain manual review.
+    let can_replan =
+        auto && matches!(
+            requirement,
+            ShellReviewRequirement::HumanOnly(OnceApprovalReason::Unverifiable(_))
+        ) && !matches!(evaluated.evaluation.verdict, Some(PolicyVerdict::Ask(_)))
+            && evaluated.evaluation.ask_matches.is_empty()
+            && environment.is_verified()
+            && analysis.safety != tools::ShellCommandSafety::Write
+            && analysis
+                .files
+                .iter()
+                .all(|file| file.kind == tools::ShellAccessKind::Read)
+            && analysis.deferred_writes.is_empty()
+            && evaluated.unverifiable.iter().all(|issue| {
+                matches!(
+                    issue,
+                    tools::ShellAnalysisIssue::UnknownCommand
+                        | tools::ShellAnalysisIssue::UnsupportedOptions
+                )
+            });
     Ok(ShellApprovalEvidence {
+        can_replan,
         state,
         environment,
         evaluation: evaluated.evaluation,

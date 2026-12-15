@@ -34,6 +34,7 @@ async fn permission_preview_checked(
 ) -> PermissionPreview {
     let (summary, display) = match name {
         "edit_file" => edit_file_preview(ctx, args, checked, approved_target).await,
+        "write_file" => write_file_preview(ctx, args, checked),
         "bash" => (
             args.get("description")
                 .and_then(Value::as_str)
@@ -366,6 +367,43 @@ fn task_id_summary(args: &Value) -> String {
     }
 }
 
+/// Only show proposed text, never fetch prior contents or disclose existence
+/// when the file is write-only. Keep the classifier projection metadata-only.
+fn write_file_preview(
+    ctx: &ToolContext,
+    args: &Value,
+    checked: Option<&EditPrecondition>,
+) -> (String, Option<ToolDisplayData>) {
+    let summary = write_file_summary(
+        &ctx.cwd,
+        ctx.home_dir.as_deref(),
+        ctx.is_local_native_file_io(),
+        args,
+    );
+    let Some(content) = args.get("content").and_then(Value::as_str) else {
+        return (summary, None);
+    };
+    let action = match checked {
+        Some(EditPrecondition::Missing) => "Create",
+        Some(EditPrecondition::Verified { .. } | EditPrecondition::VerifiedUnchanged { .. }) => {
+            "Overwrite"
+        }
+        _ => "Write",
+    };
+    let projection = crate::classifier_input::redact_and_bound_multiline(content, 4096);
+    let mut lines = projection.text.lines();
+    let mut details = lines.by_ref().take(80).collect::<Vec<_>>().join("\n");
+    if projection.truncated || lines.next().is_some() {
+        details.push_str("\n[Preview truncated]");
+    } else if details.is_empty() {
+        details.push_str("[Empty file]");
+    }
+    (
+        format!("{action} {summary}"),
+        Some(ToolDisplayData::PermissionDetails(details)),
+    )
+}
+
 fn write_file_summary(
     cwd: &std::path::Path,
     session_home: Option<&std::path::Path>,
@@ -591,6 +629,29 @@ mod permission_preview_tests {
             approved_shell_environment: None,
             shell_dispatch_check: None,
             home_dir: None,
+        }
+    }
+
+    #[test]
+    fn write_approval_shows_only_bounded_proposed_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let args = serde_json::json!({"path":"config.txt","content":"new text\n".repeat(120)});
+        for (state, expected) in [
+            (EditPrecondition::Missing, "Create"),
+            (EditPrecondition::ConfidentialWrite, "Write"),
+            (
+                EditPrecondition::VerifiedUnchanged { revision: None },
+                "Overwrite",
+            ),
+        ] {
+            let (summary, display) = write_file_preview(&ctx, &args, Some(&state));
+            assert!(summary.starts_with(expected));
+            let Some(ToolDisplayData::PermissionDetails(details)) = display else {
+                panic!()
+            };
+            assert!(details.starts_with("new text") && details.contains("truncated"));
+            assert!(details.lines().count() <= 81);
         }
     }
 

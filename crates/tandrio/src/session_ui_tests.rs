@@ -4514,7 +4514,7 @@ async fn slash_permissions_sets_modes_idempotently_and_rejects_removed_commands(
         .unwrap();
     wait_for_recorded(
         &systems,
-        "\u{26A0} Auto ON: workspace edits and safe tools auto-run",
+        "\u{26A0} Auto ON: safe actions run, others may need review",
     )
     .await;
     assert!(!permission.bypass() && !permission.accept_edits() && permission.auto_approve());
@@ -4529,7 +4529,7 @@ async fn slash_permissions_sets_modes_idempotently_and_rejects_removed_commands(
                 .expect("systems")
                 .iter()
                 .filter(|s| {
-                    s.as_str() == "\u{26A0} Auto ON: workspace edits and safe tools auto-run"
+                    s.as_str() == "\u{26A0} Auto ON: safe actions run, others may need review"
                 })
                 .count();
             if count >= 2 {
@@ -4561,7 +4561,7 @@ async fn slash_permissions_sets_modes_idempotently_and_rejects_removed_commands(
     wait_for_recorded(&systems, "  accept-edits — Auto-approve file edits").await;
     wait_for_recorded(
         &systems,
-        "  auto — Auto-approve workspace edits and safe tools",
+        "  auto — Allow safe actions, review others with AI",
     )
     .await;
     wait_for_recorded(&systems, "  always-approve — Skip all permission prompts").await;
@@ -4828,7 +4828,7 @@ async fn shift_tab_cycle_notices_land_on_each_mode() {
     input_tx.send(InputEvent::CyclePermission).unwrap();
     wait_for_recorded(
         &systems,
-        "\u{26A0} Auto ON: workspace edits and safe tools auto-run",
+        "\u{26A0} Auto ON: safe actions run, others may need review",
     )
     .await;
     input_tx.send(InputEvent::CyclePermission).unwrap();
@@ -14035,6 +14035,36 @@ async fn new_command_outside_git_repo_does_not_open_choice_card() {
     );
     assert_eq!(h.headers.lock().unwrap().last(), Some(&cwd));
 
+    finish_fork_harness(h).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_worktree_commands_use_toasts_without_scrollback() {
+    let cwd = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let h = spawn_fork_session(
+        cwd.path().canonicalize().unwrap(),
+        &storage.path().canonicalize().unwrap(),
+        vec![],
+        true,
+    )
+    .await;
+    let message = "No managed worktrees found.";
+    for command in [
+        "/worktree",
+        "/worktree list",
+        "/worktree prune --dry-run",
+        "/worktree prune",
+    ] {
+        h.toasts.lock().unwrap().clear();
+        h.input_tx.send(InputEvent::Line(command.into())).unwrap();
+        wait_fork_cond(
+            || h.toasts.lock().unwrap().iter().any(|s| s == message),
+            command,
+        )
+        .await;
+        assert!(!h.systems.lock().unwrap().iter().any(|s| s == message));
+    }
     finish_fork_harness(h).await;
 }
 

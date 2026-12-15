@@ -303,6 +303,10 @@ struct SessionScopedPermission {
 
 #[async_trait]
 impl PermissionHandle for SessionScopedPermission {
+    fn supports_auto_recovery(&self) -> bool {
+        true
+    }
+
     fn mode_snapshot(&self) -> Option<(tools::permission::AtomicModeState, u64)> {
         Some(self.parent.mode_state.snapshot())
     }
@@ -387,6 +391,10 @@ impl PermissionHandle for SessionScopedPermission {
 
 #[async_trait]
 impl PermissionHandle for InteractivePermission {
+    fn supports_auto_recovery(&self) -> bool {
+        true
+    }
+
     fn mode_snapshot(&self) -> Option<(tools::permission::AtomicModeState, u64)> {
         Some(self.mode_state.snapshot())
     }

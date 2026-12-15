@@ -285,6 +285,7 @@ impl AuxLlmClient for MockAuxClient {
 }
 
 struct RecordingPermission {
+    interactive: bool,
     inner: AtomicPermission,
     decisions: Mutex<VecDeque<PermissionDecision>>,
     previews: Mutex<Vec<(String, PermissionPreview)>>,
@@ -298,6 +299,7 @@ struct RecordingPermission {
 impl RecordingPermission {
     fn new(decisions: impl IntoIterator<Item = PermissionDecision>) -> Arc<Self> {
         Arc::new(Self {
+            interactive: false,
             inner: AtomicPermission::deny_by_default(),
             decisions: Mutex::new(decisions.into_iter().collect()),
             previews: Mutex::new(Vec::new()),
@@ -346,6 +348,10 @@ impl RecordingPermission {
 
 #[async_trait]
 impl PermissionHandle for RecordingPermission {
+    fn supports_auto_recovery(&self) -> bool {
+        self.interactive
+    }
+
     async fn request(
         &self,
         name: &str,
@@ -496,7 +502,7 @@ fn submit_prompt(handle: &SessionHandle, id: &str, text: &str) -> oneshot::Recei
 async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
     timeout(Duration::from_secs(10), submit_prompt(handle, id, text))
         .await
-        .expect("prompt timed out")
+        .unwrap_or_else(|_| panic!("prompt {id} timed out"))
         .expect("prompt dropped")
 }
 
@@ -4950,7 +4956,7 @@ async fn auto_mode_protects_project_and_user_agents_md_directories() {
     let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
     let aux = MockAuxClient::new();
-    // Both project `.agents/agents/custom.md` and user `~/.agents/agents/user_custom.md` MUST escalate to Layer 3.
+    // Only the project role can reach AI review. External writes always require a person.
     aux.push_text(
         AuxModelRole::ApprovalClassify,
         r#"{"verdict":"block","reason":"modifying project agent role"}"#,
@@ -4958,10 +4964,8 @@ async fn auto_mode_protects_project_and_user_agents_md_directories() {
     aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"modifying project agent role","thinking":"Reviewed the pending action."}"#);
     aux.push_text(
         AuxModelRole::ApprovalClassify,
-        r#"{"verdict":"block","reason":"modifying user agent role"}"#,
+        r#"{"verdict":"allow","reason":""}"#,
     );
-    aux.push_text(AuxModelRole::ApprovalClassify, r#"{"verdict":"block","reason":"modifying user agent role","thinking":"Reviewed the pending action."}"#);
-
     let perm =
         RecordingPermission::new([PermissionDecision::Deny, PermissionDecision::Deny]).auto_on();
     let user_agent_str = user_agent.display().to_string();
@@ -5009,8 +5013,8 @@ async fn auto_mode_protects_project_and_user_agents_md_directories() {
 
     assert_eq!(
         aux.calls_for(AuxModelRole::ApprovalClassify).len(),
-        4,
-        "both .agents/agents and ~/.agents/agents writes must escalate to Layer 3 classifier"
+        2,
+        "only the project role reaches the classifier"
     );
     assert_eq!(perm.previews().len(), 2);
     assert!(
@@ -5025,5 +5029,336 @@ async fn auto_mode_protects_project_and_user_agents_md_directories() {
             .contains("name: user_custom"),
         "denied write must leave user agent role untouched"
     );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_interactive_refusal_returns_to_agent_and_retry_needs_a_single_decision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let route = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let mut perm = RecordingPermission::new([PermissionDecision::Allow]);
+    Arc::get_mut(&mut perm).unwrap().interactive = true;
+    let aux = MockAuxClient::new();
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"block","reason":"check scope"}"#,
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"block","reason":"check <b>scope</b>","thinking":"private reviewer detail"}"#,
+    );
+    let (handle, _) = run_session(
+        repo,
+        root.join("store"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![route.clone()],
+        route,
+        vec![
+            bash_call("first", "uname -a"),
+            completed_calls(vec![tool_call(
+                "retry",
+                "bash",
+                json!({"command":"uname -a","description":"check platform"}),
+            )]),
+            completed_text("done"),
+        ],
+        |w| w,
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    assert_eq!(
+        prompt(&handle, "p", "inspect platform").await,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "first").await,
+        InvocationOutcome::Denied
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "retry").await,
+        InvocationOutcome::Succeeded
+    );
+    let items = handle.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(item, ConversationItem::ToolResult(r)
+        if r.content.contains("Auto declined this action: check scope") && !r.content.contains("private reviewer detail"))));
+    assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 2);
+    assert!(perm.once_requests().is_empty());
+    let previews = perm.previews();
+    assert_eq!(previews.len(), 1);
+    assert_eq!(previews[0].1.requirement, PermissionRequirement::CallOnly);
+    assert!(previews[0]
+        .1
+        .classifier_reason
+        .as_deref()
+        .unwrap()
+        .contains("retry"));
+    handle.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_git_inspection_respects_path_rules_and_local_helpers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("docs/acp")).unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success())
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("docs/acp/usage.md"), "review").unwrap();
+    std::fs::write(repo.join("secret.txt"), "private").unwrap();
+    let route = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let perm = RecordingPermission::new([]).with_once_decisions([false]);
+    let aux = MockAuxClient::new();
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"allow","reason":""}"#,
+    );
+    let command = format!("cd {} && git diff docs/acp/usage.md", repo.display());
+    let (handle, _) = run_session(
+        repo.clone(),
+        root.join("store"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![route.clone()],
+        route,
+        vec![
+            bash_call("review", &command),
+            completed_text("done"),
+            bash_call("denied", "git diff -- secret.txt"),
+            completed_text("handled denial"),
+            bash_call("helper", &command),
+        ],
+        |w| {
+            w.with_policy(bash_allow_policy(Some((
+                RuleAction::Deny,
+                RuleTool::Read,
+                "secret.txt",
+            ))))
+        },
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let outcome = prompt(&handle, "p1", "review changes").await;
+    assert!(
+        perm.once_requests().is_empty(),
+        "{:?}",
+        perm.once_requests()
+    );
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "review").await,
+        InvocationOutcome::Succeeded
+    );
+    let reviewed = tools::git_inspection_trust(&repo, &repo, &[]) == tools::InspectionTrust::Review;
+    assert_eq!(
+        aux.calls_for(AuxModelRole::ApprovalClassify).len(),
+        usize::from(reviewed)
+    );
+    let _ = prompt(&handle, "p2", "review file").await;
+    assert_eq!(
+        tool_outcome(&mut events, "denied").await,
+        InvocationOutcome::Denied
+    );
+    assert!(perm.once_requests().is_empty());
+    git(&["config", "diff.external", "not-a-real-helper"]);
+    assert_eq!(
+        prompt(&handle, "p3", "review changes").await,
+        TurnOutcome::PermissionDenied
+    );
+    assert!(matches!(
+        perm.once_requests()[0].reason,
+        OnceApprovalReason::Unverifiable(ShellAnalysisIssue::GitConfiguration)
+    ));
+    assert!(perm.previews().is_empty());
+    handle.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_inspects_repository_without_bash_grant_or_manual_prompts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(repo.join("file.txt"), "review").unwrap();
+    let route = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let perm = RecordingPermission::new([]);
+    let aux = MockAuxClient::new();
+    let mut scripts = Vec::new();
+    let commands = [
+        format!("cd {} && git diff --stat", repo.display()),
+        "git status --short".to_owned(),
+        "git diff -- file.txt".to_owned(),
+        "cat file.txt".to_owned(),
+    ];
+    for (i, command) in commands.iter().enumerate() {
+        scripts.push(bash_call(&format!("call-{i}"), command));
+        aux.push_text(
+            AuxModelRole::ApprovalClassify,
+            r#"{"verdict":"allow","reason":""}"#,
+        );
+    }
+    scripts.push(completed_text("done"));
+    let (handle, _) = run_session(
+        repo.clone(),
+        root.join("store"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![route.clone()],
+        route,
+        scripts,
+        |w| {
+            w.with_policy(SessionPolicy {
+                policy: PermissionPolicy::compile(&tools::default_sensitive_rules()).unwrap(),
+                ..SessionPolicy::default()
+            })
+        },
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let outcome = prompt(&handle, "p", "review the working tree").await;
+    assert!(
+        perm.once_requests().is_empty(),
+        "{:?}",
+        perm.once_requests()
+    );
+    assert!(perm.previews().is_empty(), "{:?}", perm.previews());
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    for i in 0..commands.len() {
+        assert_eq!(
+            tool_outcome(&mut events, &format!("call-{i}")).await,
+            InvocationOutcome::Succeeded
+        );
+    }
+    let reviewed = tools::git_inspection_trust(&repo, &repo, &[]) == tools::InspectionTrust::Review;
+    assert_eq!(
+        aux.calls_for(AuxModelRole::ApprovalClassify).len(),
+        3 * usize::from(reviewed) + usize::from(!tools::verified_system_reader("cat", &[]))
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_spawn_skips_review_and_mode_switch_rechecks_default_agent_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let route = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let chat_path = root.join("root.jsonl");
+    let chat = ChatStateHandle::spawn(chat_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let resolver = Arc::new(ChildTestResolver);
+    let boot = SubagentBoot::load(chat_path, resolver.as_ref())
+        .await
+        .unwrap();
+    let perm = RecordingPermission::new([]).auto_on();
+    let aux = MockAuxClient::new();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    aux.push_action(
+        AuxModelRole::ApprovalClassify,
+        AuxAction::HoldThen {
+            started: started.clone(),
+            release: release.clone(),
+            result: Ok(r#"{"verdict":"allow","reason":""}"#.into()),
+        },
+    );
+    let (sampler, _) = scripted_handle(vec![
+        completed_calls(vec![tool_call(
+            "bad",
+            "spawn_agent",
+            json!({"task_name":"bad","message":"test","fork_turns":"all","model":"inherit"}),
+        )]),
+        completed_text("invalid handled"),
+        completed_calls(vec![tool_call(
+            "valid",
+            "spawn_agent",
+            json!({"task_name":"worker","message":"test","fork_turns":"none"}),
+        )]),
+        completed_text("done"),
+    ]);
+    let handle = AgentHost::new_session_with_handles(
+        root,
+        sampler,
+        chat,
+        perm.clone(),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "alpha",
+            "model-alpha",
+        ))
+        .with_permission_mode(PermissionMode::Auto)
+        .with_route_catalog(vec![route.clone()], ThinkingLevel::Medium)
+        .with_active_route(route)
+        .with_aux_llm_client(aux.clone())
+        .with_child_config_resolver(resolver)
+        .with_prepared_subagent_boot(boot)
+        .with_role_catalog(RoleCatalog::builtin())
+        .with_wait_bounds(WaitBounds::default())
+        .with_child_sampler_factory(|_| scripted_handle(vec![completed_text("ok")]).0),
+    );
+    let mut events = handle.subscribe().unwrap();
+    let _ = prompt(&handle, "p1", "validate request").await;
+    assert_eq!(
+        tool_outcome(&mut events, "bad").await,
+        InvocationOutcome::Failed
+    );
+    assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    let result = submit_prompt(&handle, "p2", "delegate task");
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    perm.set_auto_approve(false);
+    release.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), result)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "valid").await,
+        InvocationOutcome::Succeeded
+    );
+    assert!(perm.previews().is_empty());
+    assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 1);
     handle.shutdown().await.unwrap();
 }

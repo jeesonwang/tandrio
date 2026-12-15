@@ -195,7 +195,7 @@ pub fn permission_toggle_notice(always_approve: bool, on: bool) -> &'static str 
 
 pub fn permission_auto_notice(on: bool) -> &'static str {
     if on {
-        "\u{26A0} Auto ON: workspace edits and safe tools auto-run"
+        "\u{26A0} Auto ON: safe actions run, others may need review"
     } else {
         "\u{2713} Auto: off"
     }
@@ -3933,7 +3933,7 @@ mod tests {
         );
         assert_eq!(
             permission_cycle_notice(false, false, true),
-            "\u{26A0} Auto ON: workspace edits and safe tools auto-run"
+            "\u{26A0} Auto ON: safe actions run, others may need review"
         );
         assert_eq!(
             permission_cycle_notice(true, false, false),

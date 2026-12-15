@@ -52,6 +52,8 @@ pub struct ShellPolicyEvaluation {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShellPathResolution {
+    inspected_paths: std::collections::BTreeSet<PathBuf>,
+    inspected_tree: bool,
     pub resolved: Vec<ResolvedShellAccess>,
     pub issues: Vec<ShellAnalysisIssue>,
     pub outside_write_boundary: bool,
@@ -207,6 +209,93 @@ fn materialize(
 }
 
 impl ShellPathResolution {
+    /// Run only on the native file/command pair after resolving the declared
+    /// targets. The resulting scope participates in the locked recheck.
+    pub fn inspect_queries(
+        &mut self,
+        analysis: &ShellAnalysis,
+        cwd: &Path,
+        workspace: &Path,
+        env: &[(String, String)],
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        use ShellAnalysisIssue::{AnalysisLimit, OutsideDirectory, TargetProofUnavailable};
+        for dir in &analysis.directories {
+            // Bash normally applies '..' to logical PWD. A symlink can make
+            // that differ from physical resolution; neither can stand in for both.
+            let physical = dir.canonicalize().ok();
+            let logical = normalize_lexically(dir).canonicalize().ok();
+            if physical != logical
+                || !physical.is_some_and(|p| p.starts_with(workspace) && p.is_dir())
+            {
+                issue(&mut self.issues, OutsideDirectory);
+                return;
+            }
+        }
+        if !analysis.issues.is_empty() || !self.issues.is_empty() || cancel.is_cancelled() {
+            return;
+        }
+        if analysis.git_inspection {
+            match crate::shell_ast::inspection_paths(&analysis.git_queries, cwd, workspace, env) {
+                Some(paths) => self.inspected_paths.extend(paths),
+                None => issue(&mut self.issues, TargetProofUnavailable),
+            }
+        }
+        if !matches!(analysis.file_inspection.as_deref(), Some("rg" | "grep")) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for record in &self.resolved {
+            if record.access.extent != ShellPathExtent::Tree {
+                continue;
+            }
+            let Some(proof) = record.evidence() else {
+                continue;
+            };
+            if proof.kind != Some(DirectoryEntryKind::Directory) {
+                continue;
+            }
+            let Some(root) = proof
+                .policy_paths
+                .last()
+                .filter(|path| path.starts_with(workspace))
+            else {
+                issue(&mut self.issues, TargetProofUnavailable);
+                return;
+            };
+            let rg = analysis.file_inspection.as_deref() == Some("rg");
+            let mut walk = ignore::WalkBuilder::new(root);
+            if rg {
+                walk.add_custom_ignore_filename(".rgignore");
+            }
+            walk.standard_filters(rg && !analysis.search_hidden)
+                .follow_links(false);
+            for entry in walk.build() {
+                if cancel.is_cancelled()
+                    || self.inspected_paths.len() >= 32768
+                    || std::time::Instant::now() > deadline
+                {
+                    issue(&mut self.issues, AnalysisLimit);
+                    return;
+                }
+                let Ok(entry) = entry else {
+                    issue(&mut self.issues, TargetProofUnavailable);
+                    return;
+                };
+                if entry.error().is_some() {
+                    issue(&mut self.issues, TargetProofUnavailable);
+                    return;
+                }
+                if let Ok(relative) = entry.path().strip_prefix(root) {
+                    for alias in &proof.policy_paths {
+                        self.inspected_paths.insert(alias.join(relative));
+                    }
+                }
+            }
+        }
+        self.inspected_tree = true;
+    }
+
     pub fn evaluate(
         &self,
         command: &str,
@@ -214,10 +303,23 @@ impl ShellPathResolution {
         policy: &SessionPolicy,
         cwd: &Path,
     ) -> ShellPolicyEvaluation {
-        let mut result =
-            policy
-                .policy
-                .evaluate_shell_files(command, analysis, &self.resolved, cwd, false);
+        let mut result = policy.policy.evaluate_shell_files(
+            command,
+            analysis,
+            &self.resolved,
+            cwd,
+            false,
+            self.inspected_tree,
+        );
+        if !self.inspected_paths.is_empty() {
+            result.evaluation = combine_evaluations(std::iter::once(result.evaluation).chain(
+                self.inspected_paths.iter().map(|path| {
+                    policy
+                        .policy
+                        .shell_entry(path, path, ShellAccessKind::Read, cwd)
+                }),
+            ));
+        }
         for reason in &self.issues {
             issue(&mut result.unverifiable, *reason);
         }
@@ -361,7 +463,7 @@ impl PermissionPolicy {
         resolved: &[ResolvedShellAccess],
         cwd: &Path,
     ) -> ShellPolicyEvaluation {
-        self.evaluate_shell_files(command, analysis, resolved, cwd, true)
+        self.evaluate_shell_files(command, analysis, resolved, cwd, true, false)
     }
 
     fn evaluate_shell_files(
@@ -371,6 +473,7 @@ impl PermissionPolicy {
         resolved: &[ResolvedShellAccess],
         cwd: &Path,
         check_materialization: bool,
+        inspected_tree: bool,
     ) -> ShellPolicyEvaluation {
         let mut result = ShellPolicyEvaluation {
             unverifiable: analysis.issues.clone(),
@@ -467,6 +570,10 @@ impl PermissionPolicy {
                 }
                 evals.push(entry);
                 if access.extent == ShellPathExtent::Tree
+                    && !(access.kind == ShellAccessKind::Read
+                        && inspected_tree
+                        && matches!(analysis.file_inspection.as_deref(), Some("rg" | "grep"))
+                        && evidence.is_some())
                     && (evidence.is_some_and(|e| e.kind == Some(DirectoryEntryKind::Directory))
                         || (!analysis.files.iter().any(|a| same_access(a, access))
                             && transfer_has_directory_source(analysis, resolved, access)))

@@ -612,12 +612,24 @@ pub struct TurnCtx {
 
 #[derive(Debug, Default)]
 struct PendingApprovalGuidanceState {
+    auto: AutoRefusals,
     actor_managed: bool,
     active_owner: Option<protocol::ExecutionOwner>,
     entry: Option<(protocol::ExecutionOwner, String)>,
 }
 
-/// Per-session single-slot guidance captured when an approval prompt is denied with `c`.
+/// Per-turn replay protection. Store digests, never arguments or model reasoning.
+#[derive(Debug, Default)]
+struct AutoRefusals {
+    // An unsupported invocation can be replaced by a verifiable tool call.
+    // Never count that as a classifier refusal or silently retry it.
+    replanned: std::collections::HashSet<[u8; 32]>,
+    actions: std::collections::HashSet<[u8; 32]>,
+    consecutive: u8,
+    unavailable: u8,
+}
+
+/// Per-session approval guidance and automatic refusals for the active turn.
 #[derive(Debug, Default)]
 pub struct PendingApprovalGuidance {
     state: Mutex<PendingApprovalGuidanceState>,
@@ -644,6 +656,7 @@ impl PendingApprovalGuidance {
     /// Marks `owner` as the currently active model turn and clears any prior turn's slot.
     pub fn begin_turn(&self, owner: &protocol::ExecutionOwner) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.auto = AutoRefusals::default();
         guard.actor_managed = true;
         guard.active_owner = guidance_owner_valid(owner).then(|| owner.clone());
         guard.entry = None;
@@ -688,6 +701,76 @@ impl PendingApprovalGuidance {
         } else {
             guidance_owner_valid(owner)
         }
+    }
+
+    /// At most one suggestion per distinct action and two per turn. A repeat
+    /// retains the original once-only review, including its evidence binding.
+    fn try_auto_replan(&self, owner: &protocol::ExecutionOwner, action: [u8; 32]) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.active_owner.as_ref() != Some(owner) {
+            return false;
+        }
+        let state = &mut guard.auto;
+        state.replanned.len() < 2
+            && !state.actions.contains(&action)
+            && state.replanned.insert(action)
+    }
+
+    fn auto_fallback(
+        &self,
+        owner: &protocol::ExecutionOwner,
+        action: &[u8; 32],
+    ) -> Option<&'static str> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = &guard.auto;
+        if guard.active_owner.as_ref() != Some(owner) {
+            Some("The active turn changed. Review this action.")
+        } else if state.actions.contains(action) {
+            Some("Auto already declined this action. Review this retry.")
+        } else if state.actions.len() >= 20 || state.consecutive >= 3 {
+            Some("Auto declined several actions. Review this action to continue.")
+        } else if state.unavailable >= 2 {
+            Some("Automatic review is unavailable. Review this action to continue.")
+        } else {
+            None
+        }
+    }
+
+    /// True only when a fresh refusal should be sent back to the agent.
+    fn record_auto_review(
+        &self,
+        owner: &protocol::ExecutionOwner,
+        action: [u8; 32],
+        verdict: &crate::aux_model::ApprovalVerdict,
+    ) -> bool {
+        use crate::aux_model::ApprovalVerdict;
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.active_owner.as_ref() != Some(owner) {
+            return false;
+        }
+        let state = &mut guard.auto;
+        match verdict {
+            ApprovalVerdict::Allow => {
+                state.consecutive = 0;
+                state.unavailable = 0;
+            }
+            ApprovalVerdict::Block {
+                unavailable: true, ..
+            } => {
+                state.unavailable = state.unavailable.saturating_add(1);
+            }
+            ApprovalVerdict::Block {
+                unavailable: false, ..
+            } => {
+                state.unavailable = 0;
+                if state.actions.len() >= 20 || !state.actions.insert(action) {
+                    return false;
+                }
+                state.consecutive = state.consecutive.saturating_add(1);
+                return state.consecutive < 3 && state.actions.len() < 20;
+            }
+        }
+        false
     }
 
     /// Records the first non-empty guidance string for `owner`; later or blank inputs return `false`.
@@ -2135,6 +2218,47 @@ pub(crate) use processing::{PresentationCache, COMPLETION_NOTICE_BYTES};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_refusals_are_bounded_and_turn_scoped() {
+        use crate::aux_model::{ApprovalStage, ApprovalVerdict};
+        let owner = protocol::ExecutionOwner {
+            session_id: "session".into(),
+            executor_id: Some("session".into()),
+            turn_id: Some("turn".into()),
+        };
+        let state = PendingApprovalGuidance::new();
+        let block = |unavailable| ApprovalVerdict::Block {
+            reason: "review".into(),
+            unavailable,
+            stage: ApprovalStage::First,
+        };
+        state.begin_turn(&owner);
+        for i in 1..=3 {
+            assert_eq!(
+                state.record_auto_review(&owner, [i; 32], &block(false)),
+                i < 3
+            );
+        }
+        assert!(state.auto_fallback(&owner, &[4; 32]).is_some());
+        state.begin_turn(&owner);
+        assert!(state.auto_fallback(&owner, &[1; 32]).is_none());
+        for i in 1..=2 {
+            assert!(!state.record_auto_review(&owner, [i; 32], &block(true)));
+            assert_eq!(state.auto_fallback(&owner, &[4; 32]).is_some(), i == 2);
+        }
+        state.begin_turn(&owner);
+        for i in 1..=20 {
+            assert_eq!(
+                state.record_auto_review(&owner, [i; 32], &block(false)),
+                i < 20
+            );
+            state.record_auto_review(&owner, [0; 32], &ApprovalVerdict::Allow);
+        }
+        assert!(state.auto_fallback(&owner, &[21; 32]).is_some());
+        state.close_turn(&owner);
+        assert!(!state.record_auto_review(&owner, [22; 32], &block(false)));
+    }
 
     #[test]
     fn set_skill_enabled_removes_title_case_disabled_entry() {

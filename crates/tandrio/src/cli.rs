@@ -51,7 +51,7 @@ pub struct Cli {
     /// Skip write / replace / bash confirmation.
     #[arg(long, visible_aliases = ["yolo", "always-approve"])]
     pub bypass: bool,
-    /// Auto-approve workspace edits and safe tools via classifier.
+    /// Run verified actions and use AI review for other eligible operations.
     #[arg(long)]
     pub auto: bool,
     /// Auto-approve write_file and edit_file; bash still asks.

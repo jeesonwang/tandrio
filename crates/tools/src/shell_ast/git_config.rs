@@ -22,6 +22,8 @@ struct LocalGitConfigRisk {
     diff_command: bool,
     diff_textconv: bool,
     fsmonitor: bool,
+    helper: bool,
+    local_helper: bool,
 }
 
 const NO_RISK: LocalGitConfigRisk = LocalGitConfigRisk {
@@ -29,6 +31,8 @@ const NO_RISK: LocalGitConfigRisk = LocalGitConfigRisk {
     diff_command: false,
     diff_textconv: false,
     fsmonitor: false,
+    helper: false,
+    local_helper: false,
 };
 
 const PROBE_FAILED: LocalGitConfigRisk = LocalGitConfigRisk {
@@ -36,6 +40,8 @@ const PROBE_FAILED: LocalGitConfigRisk = LocalGitConfigRisk {
     diff_command: true,
     diff_textconv: true,
     fsmonitor: true,
+    helper: true,
+    local_helper: true,
 };
 
 fn is_executable_file(path: &Path) -> bool {
@@ -150,6 +156,14 @@ fn session_git_matches_trusted_with_process_path(
     trusted_git: &Path,
     process_path: Option<OsString>,
 ) -> bool {
+    session_executable("git", env_pairs, process_path).as_deref() == Some(trusted_git)
+}
+
+fn session_executable(
+    name: &str,
+    env_pairs: &[(String, String)],
+    process_path: Option<OsString>,
+) -> Option<PathBuf> {
     let effective_path = env_pairs
         .iter()
         .rev()
@@ -157,10 +171,7 @@ fn session_git_matches_trusted_with_process_path(
         .map(|(_, value)| OsStr::new(value.as_str()).to_os_string())
         .or(process_path)
         .unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-    if effective_path.is_empty() {
-        return false;
-    }
-    resolve_executable_in_path("git", &effective_path, true).as_deref() == Some(trusted_git)
+    resolve_executable_in_path(name, &effective_path, true)
 }
 
 fn session_git_matches_trusted(env_pairs: &[(String, String)], trusted_git: &Path) -> bool {
@@ -419,7 +430,7 @@ fn get_local_git_config_risk(
             "--show-scope",
             "--null",
             "--get-regexp",
-            r"^(diff\.external|diff\..+\.(command|textconv)|core\.fsmonitor)$",
+            r"^(diff\.external|diff\..+\.(command|textconv)|core\.(fsmonitor|hookspath)|filter\..+\.(clean|smudge|process)|submodule\..+\.update|log\.showsignature|core\.attributesfile)$",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -489,12 +500,295 @@ fn get_local_git_config_risk(
             )
     });
 
+    let mut helper = false;
+    let mut local_helper = false;
+    for (key, (scope, value)) in &effective {
+        if (key.starts_with("filter.")
+            || key.starts_with("submodule.")
+            || matches!(
+                *key,
+                "core.hookspath" | "log.showsignature" | "core.attributesfile"
+            ))
+            && !value.trim().is_empty()
+        {
+            helper = true;
+            local_helper |= !matches!(*scope, "global" | "system");
+        }
+    }
     LocalGitConfigRisk {
+        helper,
+        local_helper,
         diff_external,
         diff_command,
         diff_textconv,
         fsmonitor,
     }
+}
+
+/// Do not give a PATH shadow the privileges of the system reader.
+pub fn verified_system_reader(name: &str, env: &[(String, String)]) -> bool {
+    #[cfg(unix)]
+    if let Some(path) = session_executable(name, env, std::env::var_os("PATH")) {
+        return ["/usr/bin", "/bin"].iter().any(|dir| {
+            is_root_owned_unwritable_path(&Path::new(dir).join(name)).as_ref() == Some(&path)
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = (name, env);
+    false
+}
+
+/// Only the trusted system Git may probe configuration. A separately installed
+/// Git outside the workspace still needs model review before execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectionTrust {
+    Verified,
+    Review,
+    Unverified,
+}
+
+pub fn git_inspection_trust(
+    cwd: &Path,
+    workspace: &Path,
+    env: &[(String, String)],
+) -> InspectionTrust {
+    let Some(trusted) = resolve_trusted_git(cwd) else {
+        return InspectionTrust::Unverified;
+    };
+    let Some(actual) = session_executable("git", env, std::env::var_os("PATH")) else {
+        return InspectionTrust::Unverified;
+    };
+    if actual.starts_with(workspace) || !cwd.is_dir() {
+        return InspectionTrust::Unverified;
+    }
+    let risk = get_local_git_config_risk(cwd, env, &trusted);
+    if risk.diff_external
+        || risk.diff_command
+        || risk.diff_textconv
+        || risk.fsmonitor
+        || risk.local_helper
+    {
+        return InspectionTrust::Unverified;
+    }
+    if actual != trusted || risk.helper {
+        InspectionTrust::Review
+    } else {
+        InspectionTrust::Verified
+    }
+}
+
+/// Even a name-only worktree comparison can consult a clean filter when
+/// the cached file stat is inconclusive. Disable configured drivers only in
+/// the probe process. Do not read their commands into approval evidence.
+fn disabled_filter_options(keys: &[u8]) -> Option<Vec<String>> {
+    let mut drivers = std::collections::BTreeSet::new();
+    for key in keys.split(|b| *b == 0) {
+        let Some(key) = key.strip_prefix(b"filter.") else {
+            continue;
+        };
+        let (driver, field) = std::str::from_utf8(key).ok()?.rsplit_once('.')?;
+        if matches!(field, "process" | "clean" | "required") {
+            if driver.is_empty() || driver.contains(['=', '\n', '\r']) {
+                return None;
+            }
+            drivers.insert(driver);
+        }
+    }
+    let mut options = Vec::new();
+    for driver in drivers {
+        for setting in ["process=", "clean=", "required=false"] {
+            options.push(format!("filter.{driver}.{setting}"));
+        }
+    }
+    Some(options)
+}
+
+/// Only the trusted system Git runs here. Use fixed name-only queries,
+/// without index refresh, external helpers or unparsed command options.
+pub(crate) fn inspection_paths(
+    queries: &[super::inspection::GitQuery],
+    cwd: &Path,
+    workspace: &Path,
+    env: &[(String, String)],
+) -> Option<std::collections::BTreeSet<PathBuf>> {
+    let git = resolve_trusted_git(cwd)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let run = |directory: &Path, args: &[&str]| -> Option<Vec<u8>> {
+        let mut cmd = Command::new(&git);
+        cmd.current_dir(directory)
+            .args([
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "diff.autoRefreshIndex=false",
+                "-c",
+                "log.showSignature=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, val) in env {
+            if is_allowed_git_probe_env(key) {
+                cmd.env(key, val);
+            }
+        }
+        let (status, data) = run_command_bounded(
+            &mut cmd,
+            deadline.checked_duration_since(Instant::now())?,
+            2 * 1024 * 1024,
+        )?;
+        status.success().then_some(data)
+    };
+    let root = run(cwd, &["rev-parse", "--show-toplevel"])?;
+    let root = Path::new(std::str::from_utf8(&root).ok()?.strip_suffix('\n')?)
+        .canonicalize()
+        .ok()?;
+    if !root.starts_with(workspace) {
+        return None;
+    }
+    let mut paths = std::collections::BTreeSet::from([root.clone()]);
+    let mut filter_options = None;
+    for query in queries {
+        if !query.names || matches!(query.verb.as_str(), "branch" | "rev-parse" | "status") {
+            continue;
+        }
+        let mut collect = |data: Vec<u8>| -> Option<()> {
+            for raw in data.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+                let name = std::str::from_utf8(raw).ok()?;
+                if name.contains(['\r', '\n'])
+                    || Path::new(name)
+                        .components()
+                        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                {
+                    return None;
+                }
+                paths.insert(root.join(name));
+                if paths.len() > 32768 {
+                    return None;
+                }
+            }
+            Some(())
+        };
+        // Git resolves ambiguous revision names (including refs/heads/... and
+        // dotted tags). Nothing before -- is assumed to be a path by spelling.
+        let mut revs = Vec::new();
+        let mut files = Vec::new();
+        let mut separator = false;
+        for arg in &query.operands {
+            if !separator && arg == "--" {
+                separator = true;
+                continue;
+            }
+            if !separator && arg.starts_with('-') {
+                return None;
+            }
+            if !separator && query.verb != "ls-files" {
+                if let Some(oid) = run(
+                    cwd,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        "--end-of-options",
+                        &format!("{arg}^{{commit}}"),
+                    ],
+                ) {
+                    let oid = std::str::from_utf8(&oid).ok()?.trim();
+                    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return None;
+                    }
+                    revs.push(oid.to_owned());
+                    continue;
+                }
+                if !cwd.join(arg).exists() {
+                    return None;
+                }
+            }
+            files.push(arg.as_str());
+        }
+        let directory = if files.is_empty() && query.verb != "ls-files" {
+            root.as_path()
+        } else {
+            cwd
+        };
+        if matches!(query.verb.as_str(), "show" | "log") {
+            let mut args = vec![
+                "log",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--format=",
+                "--name-only",
+                "-z",
+                "-m",
+            ];
+            let count;
+            if query.verb == "show" {
+                args.push("--no-walk");
+            } else if let Some(n) = &query.count {
+                count = format!("--max-count={n}");
+                args.push(&count);
+            }
+            args.extend(revs.iter().map(String::as_str));
+            args.push("--");
+            args.extend(files);
+            collect(run(directory, &args)?)?;
+        } else if query.verb == "diff" {
+            // Preserve the requested comparison: index vs working tree, staged
+            // vs HEAD (including an unborn HEAD), or explicit revisions. With
+            // rename detection off both the old and new names reach path rules.
+            if revs.len() > 2 || (query.cached && revs.len() > 1) {
+                return None;
+            }
+            let mut args = Vec::new();
+            if !query.cached && revs.len() < 2 {
+                if filter_options.is_none() {
+                    let keys = run(
+                        directory,
+                        &["config", "--includes", "--null", "--name-only", "--list"],
+                    )?;
+                    filter_options = Some(disabled_filter_options(&keys)?);
+                }
+                for option in filter_options.as_ref()? {
+                    args.extend(["-c", option.as_str()]);
+                }
+            }
+            args.extend([
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--no-relative",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+            ]);
+            if query.cached {
+                args.push("--cached");
+            }
+            args.extend(revs.iter().map(String::as_str));
+            args.push("--");
+            args.extend(files);
+            collect(run(directory, &args)?)?;
+        } else if query.verb == "ls-files" {
+            collect(run(
+                directory,
+                &["ls-files", "--cached", "--full-name", "-z", "--"],
+            )?)?;
+        } else {
+            return None;
+        }
+    }
+    Some(paths)
 }
 
 pub(crate) fn local_git_config_makes_command_unsafe(

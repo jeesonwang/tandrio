@@ -98,7 +98,7 @@ Interactive mode needs a TTY on stdin and stdout; otherwise use `-p`. Type `/` f
 | --- | --- |
 | `-p` / `--print` | Headless: run one prompt, print the final assistant text, exit |
 | `--accept-edits` | Auto-allow writes; bash still confirms |
-| `--auto` | Auto-approve workspace edits and safe tools via classifier |
+| `--auto` | Run verified actions, review eligible operations with AI, and ask when required |
 | `--bypass` / `--yolo` / `--always-approve` | Skip write / replace / bash confirmation (hard deny rules and the write boundary still apply) |
 | `--resume [id]` | Resume the latest session for this cwd, or a specific id |
 | `--max-turns N` | Stop after the Nth model sample that still returns tool calls (unlimited by default) |

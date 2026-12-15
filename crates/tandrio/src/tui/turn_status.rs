@@ -71,6 +71,7 @@ pub(crate) struct TurnStatus {
     retired_retry_requests: HashSet<String>,
     running_tools: Vec<RunningToolState>,
     shell_operation: Option<OperationState<SessionOperation>>,
+    reviews: Vec<OperationState<SessionOperation>>,
     ui_operation: Option<OperationState<UiOperation>>,
     writing_tool_names: HashMap<u32, String>,
     cancelling_started_at: Option<Instant>,
@@ -88,6 +89,7 @@ impl Default for TurnStatus {
             retired_retry_requests: HashSet::new(),
             running_tools: Vec::new(),
             shell_operation: None,
+            reviews: Vec::new(),
             ui_operation: None,
             writing_tool_names: HashMap::new(),
             cancelling_started_at: None,
@@ -360,6 +362,7 @@ impl TurnStatus {
         self.running_tools.clear();
         self.writing_tool_names.clear();
         self.shell_operation = None;
+        self.reviews.clear();
         self.cancelling_started_at = None;
         self.permission_started_at = None;
     }
@@ -368,6 +371,7 @@ impl TurnStatus {
         self.activity.is_some()
             || !self.running_tools.is_empty()
             || self.shell_operation.is_some()
+            || !self.reviews.is_empty()
             || self.ui_operation.is_some()
             || self.cancelling_started_at.is_some()
             || self.permission_started_at.is_some()
@@ -382,6 +386,7 @@ impl TurnStatus {
             || self.cancelling_started_at.is_some()
             || self.ui_operation.is_some()
             || self.shell_operation.is_some()
+            || !self.reviews.is_empty()
             || !self.running_tools.is_empty()
         {
             return false;
@@ -519,7 +524,11 @@ impl TurnStatus {
                 });
             }
         }
-        if let Some(op) = self.shell_operation.as_ref() {
+        if let Some(op) = self
+            .shell_operation
+            .as_ref()
+            .or_else(|| self.reviews.last())
+        {
             let (color, label, show_stop) = shell_operation_style(op.kind, colors);
             return Some(VisibleLine {
                 spinner,
@@ -556,15 +565,28 @@ impl TurnStatus {
     }
 
     fn start_shell_operation(&mut self, operation: SessionOperation, now: Instant) {
-        self.shell_operation = Some(OperationState {
+        let op = OperationState {
             kind: operation,
             started_at: now,
-        });
+        };
+        // Concurrent tool calls can complete out of order.
+        if matches!(
+            operation,
+            SessionOperation::ReviewingCommand | SessionOperation::ReviewingTool
+        ) {
+            self.reviews.push(op);
+        } else {
+            self.shell_operation = Some(op);
+        }
         self.animation_tick = 0;
         self.last_animation_frame = now;
     }
 
     fn finish_shell_operation(&mut self, operation: SessionOperation) {
+        if let Some(i) = self.reviews.iter().position(|op| op.kind == operation) {
+            self.reviews.remove(i);
+            return;
+        }
         if self
             .shell_operation
             .as_ref()
@@ -661,6 +683,12 @@ fn ui_operation_style(kind: &UiOperation, colors: &Palette) -> ((u8, u8, u8), St
 
 fn shell_operation_style(kind: SessionOperation, colors: &Palette) -> ((u8, u8, u8), String, bool) {
     match kind {
+        SessionOperation::ReviewingCommand => {
+            (colors.accent_primary, "Reviewing command…".to_owned(), true)
+        }
+        SessionOperation::ReviewingTool => {
+            (colors.accent_primary, "Reviewing tool…".to_owned(), true)
+        }
         SessionOperation::Compacting => (colors.accent_primary, "Compacting…".to_string(), true),
         SessionOperation::Rewinding => (colors.retrying, "Rewinding…".to_string(), false),
     }
@@ -813,6 +841,30 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn automatic_reviews_overlap_and_yield_to_a_real_prompt() {
+        let now = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(now);
+        let command = SessionOperation::ReviewingCommand;
+        let tool = SessionOperation::ReviewingTool;
+        for operation in [command, tool, command] {
+            status.apply_event(&SessionEvent::OperationStarted { operation }, now);
+        }
+        status.apply_event(&SessionEvent::OperationFinished { operation: command }, now);
+        assert!(line_text(&status, now, 80, None).contains("Reviewing command…"));
+        status.set_permission_waiting(true, now);
+        assert!(line_text(&status, now, 80, None).contains("Waiting for approval…"));
+        status.set_permission_waiting(false, now);
+        status.apply_event(&SessionEvent::OperationFinished { operation: command }, now);
+        assert!(line_text(&status, now, 80, None).contains("Reviewing tool…"));
+        status.apply_event(&SessionEvent::OperationFinished { operation: tool }, now);
+        assert!(line_text(&status, now, 80, None).contains("Waiting for response…"));
+        status.apply_event(&SessionEvent::OperationStarted { operation: command }, now);
+        status.clear();
+        assert!(!status.animation_active());
     }
 
     #[test]

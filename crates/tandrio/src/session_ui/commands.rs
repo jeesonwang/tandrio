@@ -1093,12 +1093,18 @@ impl SessionRuntime {
                 tokio::task::spawn_blocking(move || {
                     let result = match action {
                         WorktreeSlashAction::List => {
-                            crate::worktree::list_managed_worktrees(&tandrio_dir)
-                                .map(|entries| crate::worktree::format_worktree_list(&entries))
+                            crate::worktree::list_managed_worktrees(&tandrio_dir).map(|entries| {
+                                (!entries.is_empty())
+                                    .then(|| crate::worktree::format_worktree_list(&entries))
+                            })
                         }
                         WorktreeSlashAction::Prune { dry_run } => {
-                            crate::worktree::prune_managed_worktrees(&tandrio_dir, dry_run)
-                                .map(|report| crate::worktree::format_prune_report(&report))
+                            crate::worktree::prune_managed_worktrees(&tandrio_dir, dry_run).map(
+                                |report| {
+                                    (!report.is_empty())
+                                        .then(|| crate::worktree::format_prune_report(&report))
+                                },
+                            )
                         }
                     };
                     let _ = tx.send(result);

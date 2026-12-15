@@ -21,6 +21,8 @@ enum OptionRole {
     LineLength,
     Parents,
     Flag,
+    Glob,
+    Files,
     Recursive,
     FollowTreeLinks,
     Symbolic,
@@ -51,6 +53,8 @@ fn option_role(name: &str, flag: &str) -> Option<OptionRole> {
             "-A" | "-B" | "-C" | "-m" | "--after-context" | "--before-context" | "--context"
             | "--max-count",
         ) => IgnoreValue,
+        ("rg", "-g" | "--glob") => Glob,
+        ("rg", "--files") => Files,
         ("grep" | "rg", "-e" | "--regexp") => Expression,
         ("grep" | "rg", "-f" | "--file") => ReadFile,
         ("grep", "-r" | "--recursive") => Recursive,
@@ -166,6 +170,22 @@ fn parse(a: &mut Analyzer, name: &str, args: &[Word], scope: &Scope, bsd_sed: bo
                 attached = None;
             }
             let Some(role) = option_role(name, key) else {
+                // Display-only variants have no additional path operands. Keep
+                // checking every file against policy and require model review.
+                if matches!(name, "rg" | "grep")
+                    && matches!(
+                        s,
+                        "--color=auto"
+                            | "--color=never"
+                            | "--color=always"
+                            | "--line-number"
+                            | "--with-filename"
+                            | "--no-filename"
+                    )
+                {
+                    a.result.requires_classifier = true;
+                    break;
+                }
                 a.issue(UnsupportedOptions);
                 // Keep the next literal as a candidate: an unknown flag may take no value.
                 break;
@@ -180,13 +200,17 @@ fn parse(a: &mut Analyzer, name: &str, args: &[Word], scope: &Scope, bsd_sed: bo
                 }
             }
             match role {
-                OptionRole::Flag
+                OptionRole::Files
+                | OptionRole::Flag
                 | OptionRole::Parents
                 | OptionRole::Recursive
                 | OptionRole::FollowTreeLinks
                 | OptionRole::Symbolic
                 | OptionRole::InPlace
                 | OptionRole::Exact => {
+                    if matches!(role, OptionRole::Files) {
+                        out.explicit_program = true;
+                    }
                     if attached.is_some() && !matches!(role, OptionRole::InPlace) {
                         a.issue(UnsupportedOptions);
                     }
@@ -260,6 +284,10 @@ fn parse(a: &mut Analyzer, name: &str, args: &[Word], scope: &Scope, bsd_sed: bo
                             out.target = Some(val);
                             out.mode = Directory;
                         }
+                        OptionRole::Glob => {
+                            a.result.search_hidden = true;
+                            a.result.requires_classifier = true;
+                        }
                         OptionRole::Expression => {
                             out.explicit_program = true;
                             out.scripts.push(val);
@@ -313,6 +341,76 @@ pub(super) fn leaf(
 ) {
     match name {
         "echo" | ":" | "true" | "false" | "pwd" => return,
+        "ls" => {
+            let mut flags = true;
+            let mut explicit = false;
+            for arg in args {
+                match arg.text() {
+                    Some("--") if flags => flags = false,
+                    Some(flag) if flags && flag.starts_with('-') => {
+                        if !flag[1..].chars().all(|ch| "laAhFtSr1d".contains(ch)) {
+                            a.issue(UnsupportedOptions);
+                        }
+                    }
+                    _ => {
+                        a.add(scope, arg, Read, Entry);
+                        explicit = true;
+                    }
+                }
+            }
+            if !explicit {
+                a.add(
+                    scope,
+                    &Word {
+                        value: Some(".".into()),
+                        span: span.clone(),
+                    },
+                    Read,
+                    Entry,
+                );
+            }
+            return;
+        }
+        "find" => {
+            let (roots, predicates) = args.split_at(
+                args.iter()
+                    .position(|word| word.text().is_some_and(|s| s.starts_with('-') || s == "("))
+                    .unwrap_or(args.len()),
+            );
+            for root in roots {
+                a.add(scope, root, Read, Entry);
+            }
+            if roots.is_empty() {
+                a.add(
+                    scope,
+                    &Word {
+                        value: Some(".".into()),
+                        span: span.clone(),
+                    },
+                    Read,
+                    Entry,
+                );
+            }
+            let mut rest = predicates.iter();
+            while let Some(opt) = rest.next() {
+                match opt.text() {
+                    Some("-name" | "-iname" | "-type" | "-maxdepth" | "-mindepth")
+                        if rest.next().and_then(Word::text).is_some() => {}
+                    Some("-print" | "-print0") => {}
+                    _ => {
+                        a.issue(UnsupportedOptions);
+                        break;
+                    }
+                }
+            }
+            a.result.requires_classifier = true;
+            return;
+        }
+        "cargo" | "go" | "npm" | "pnpm" | "yarn" if matches!(args,[arg] if matches!(arg.text(),Some("--version"|"--help"))) =>
+        {
+            a.result.requires_classifier = true;
+            return;
+        }
         "git" | "terraform" | "pulumi" | "cdk" | "cargo" | "go" | "npm" | "pnpm" | "yarn"
         | "pytest" => {
             let argv: Vec<_> = std::iter::once(Cow::Borrowed(name))
@@ -398,10 +496,15 @@ pub(super) fn leaf(
         "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "sort" | "uniq" | "sed" | "awk" | "cp"
         | "mv" | "install" | "ln" | "mkdir" | "rmdir" | "rm" | "touch" | "tee" => {}
         _ => {
-            a.issue(UnknownCommand);
+            if a.reviewable_leaf.as_ref() == Some(span) {
+                a.result.requires_classifier = true;
+            } else {
+                a.issue(UnknownCommand);
+            }
             return;
         }
     }
+    a.result.uses_rg |= name == "rg";
     let op = parse(a, name, args, scope, false);
     match name {
         "cat" | "head" | "tail" | "wc" | "sort" => {

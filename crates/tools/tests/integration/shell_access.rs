@@ -540,3 +540,134 @@ fn round_two_sed_line_length_preserves_the_script_role() {
         .issues
         .contains(&ShellAnalysisIssue::UnsupportedOptions));
 }
+
+#[test]
+fn auto_inspections_require_literal_git_arguments_and_bind_paths() {
+    for command in [
+        "git diff",
+        "git diff --stat",
+        "git status && git diff",
+        "git diff | head -n 20",
+        "git rev-parse --show-toplevel",
+        "git branch --show-current",
+        "git ls-files",
+        "git -C . diff",
+        "cd . && git diff",
+        "git status --short",
+        "git log --oneline -10",
+        "git log -n 5 --oneline",
+        "git status -sb",
+        "git show HEAD",
+        "git diff --cached -- src/lib.rs",
+        "cd /repo && git diff docs/acp/usage.md",
+    ] {
+        let analysis = analyze(command);
+        assert!(
+            analysis.git_inspection && analysis.issues.is_empty(),
+            "{command}: {analysis:?}"
+        );
+        assert!(analysis.files.iter().all(|access| access.kind == Read));
+    }
+    for cmd in [
+        "git diff --word-diff=color -- file.txt",
+        "rg --line-number needle file.txt",
+    ] {
+        let review = analyze(cmd);
+        assert!(
+            review.requires_classifier && review.issues.is_empty(),
+            "{cmd}: {review:?}"
+        );
+        assert_eq!(review.files[0].path, Path::new("/repo/file.txt"));
+    }
+    let diff = analyze("cd /repo && git diff docs/acp/usage.md");
+    assert_eq!(diff.files[0].path, Path::new("/repo/docs/acp/usage.md"));
+    assert_eq!(diff.safety, tools::ShellCommandSafety::Unknown);
+    for command in [
+        "git diff --output=patch",
+        "git diff -o patch",
+        "git diff --ext-diff",
+        "git diff --textconv",
+        "git diff --no-index a b",
+        "git diff -- ../outside",
+        "git diff -- :(glob)*",
+        "git show --format=%G?",
+        "git diff > file",
+        "git diff ; echo extra",
+        "git diff &",
+        "cd /other && git diff",
+        "cd /repo || git diff",
+        "env git diff",
+        "git -c core.fsmonitor=custom diff",
+        "git diff $(echo file)",
+        "bash -c 'git diff'",
+    ] {
+        assert!(!analyze(command).git_inspection, "{command}");
+    }
+}
+
+#[test]
+fn only_plain_unmodeled_invocations_are_sent_for_automatic_review() {
+    for cmd in [
+        "custom-linter --help",
+        "custom-linter --version",
+        "uname -a",
+    ] {
+        let a = analyze(cmd);
+        assert!(a.requires_classifier && a.issues.is_empty(), "{cmd}: {a:?}");
+    }
+    for cmd in [
+        "custom-linter ../private",
+        "custom-linter $input",
+        "env custom-linter",
+        "custom-linter | cat",
+        "custom-linter > file",
+        "custom-linter &",
+        "unknown; true",
+        "go test -exec=other",
+        "git -c core.fsmonitor=custom status",
+        "cd /other && custom-linter",
+    ] {
+        let a = analyze(cmd);
+        assert!(!a.issues.is_empty(), "{cmd}: {a:?}");
+    }
+}
+
+#[test]
+fn informational_reads_do_not_hide_writes_or_inherited_rg_configuration() {
+    for cmd in [
+        "ls -la src",
+        "which cargo",
+        "cargo --version",
+        "rg --files",
+        "rg -n foo src -g '*.rs'",
+        "find . -name Cargo.toml",
+    ] {
+        let analysis = analyze(cmd);
+        assert!(analysis.issues.is_empty(), "{cmd}: {analysis:?}");
+    }
+    for cmd in [
+        "find -delete",
+        "find . -exec echo test \\;",
+        "unrecognized --remove-all",
+        "custom-linter",
+    ] {
+        assert!(!analyze(cmd).issues.is_empty(), "{cmd}");
+    }
+    let result = analyze_shell_command(
+        "rg -l first.rs second.rs",
+        &ShellAnalysisContext {
+            cwd: Path::new("/repo"),
+            exports: &[("RIPGREP_CONFIG_PATH".into(), "cfg".into())],
+            shell: &BackendShell::Bash {
+                program: "bash".into(),
+            },
+            environment: &ShellEnvironmentEvidence::for_analysis_test(
+                ReadonlyEnvPolicy::CleanIsolated,
+                None,
+            ),
+        },
+    );
+    assert!(result
+        .issues
+        .contains(&ShellAnalysisIssue::SearchConfiguration));
+}

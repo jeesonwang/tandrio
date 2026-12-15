@@ -384,6 +384,16 @@ fn protected_write_paths_block_persistence_self_mod_all_skill_roots_and_symlink_
             None,
             false,
         );
+        if !path.starts_with(&repo) {
+            assert!(
+                matches!(
+                    outcome,
+                    FastPathOutcome::Escalate(FastPathEscalation::OutsideWorkspace { .. })
+                ),
+                "outside must take priority for {path:?}: {outcome:?}"
+            );
+            continue;
+        }
         match outcome {
             FastPathOutcome::Escalate(FastPathEscalation::ProtectedPath {
                 resolved,
