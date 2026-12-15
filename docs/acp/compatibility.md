@@ -1,100 +1,101 @@
-# ACP SDK / schema 对照
+# ACP SDK and Schema Compatibility
 
-锁定组合（crates.io，不跟随 main）：
+Pinned dependency set (crates.io, not tracking `main`):
 
-| 组件 | 版本 | 来源 |
+| Component | Version | Source |
 | --- | --- | --- |
-| `agent-client-protocol` | `=3.3.0` | crates.io；VCS `199532c7433f1aec207dd0cada299901a5621ece`。`src/` 与候选 SDK `f5c0eef0972bbda8e75a151aeb088642911b3568` 的 `src/agent-client-protocol/src` 一致 |
-| `agent-client-protocol-schema` | `=1.11.0` | crates.io；VCS `4cf3dd858c819fc3ab99ae53f76883ede0345a10`。SDK manifest 精确依赖此版本 |
-| 协议仓库基线 | `24f3b07f44f043c617666c20208b093e919648ac` | 官方 schema 文档基线。crate 版本号仍写 1.11.0，但源码晚于已发布 crate |
-| Rust | `1.88.0` | 两份 crate 的 `rust-version`。workspace `edition` 保持 2021 |
+| `agent-client-protocol` | `=3.3.0` | crates.io; VCS `199532c7433f1aec207dd0cada299901a5621ece` (`src/` matches candidate SDK `f5c0eef0972bbda8e75a151aeb088642911b3568` `src/agent-client-protocol/src`) |
+| `agent-client-protocol-schema` | `=1.11.0` | crates.io; VCS `4cf3dd858c819fc3ab99ae53f76883ede0345a10` (exact dependency of the SDK manifest) |
+| Protocol repo baseline | `24f3b07f44f043c617666c20208b093e919648ac` | Official schema documentation baseline (still numbered `1.11.0`, newer than the published crate) |
+| Rust | `1.88.0` | `rust-version` of both crates; workspace `edition` remains `2021` |
 
-SDK 包版本不是 ACP 协议版本。`ProtocolFlavor::V1` / `V2` 对应 schema `ProtocolVersion` 1 / 2。
+The SDK crate version is distinct from the ACP protocol version. `ProtocolFlavor::V1` / `V2` correspond to schema `ProtocolVersion` `1` / `2`.
 
-## 启用的 feature
+## Enabled Features
 
-`stdio`、`unstable_protocol_v2`、`unstable_session_fork`、`unstable_llm_providers`、`unstable_mcp_over_acp`、`unstable_subagents`。
+`stdio`, `unstable_protocol_v2`, `unstable_session_fork`, `unstable_llm_providers`, `unstable_mcp_over_acp`, `unstable_subagents`.
 
-不启用笼统 `unstable`。已发布 SDK 另有、本任务未启用的 feature：`unstable_plan_operations`、`unstable_end_turn_token_usage`、`process`、`schemars`。已发布 schema 另有 `unstable_nes`，SDK 3.3.0 不转发该 feature。
+The blanket `unstable` feature is not enabled. Other features present in the published SDK that are intentionally disabled: `unstable_plan_operations`, `unstable_end_turn_token_usage`, `process`, `schemars`. The published schema also has `unstable_nes`, which SDK 3.3.0 does not re-export.
 
-## 稳定方法
+## Stable Methods
 
-与协议基线 `schema/v1/meta.json`、`schema/v2/meta.json` 一致（这两份 meta 在 `4cf3dd8..24f3b07` 没有变化）。
+Aligned with `schema/v1/meta.json` and `schema/v2/meta.json` at the protocol baseline (unchanged between `4cf3dd8` and `24f3b07`):
 
-| 面 | 方法 |
+| Surface | Methods |
 | --- | --- |
-| v1 Agent 请求 | `initialize`、`authenticate`、`logout`、`session/new`、`session/load`、`session/resume`、`session/list`、`session/close`、`session/delete`、`session/set_mode`、`session/set_config_option`、`session/prompt` |
-| v1 Agent 通知 | `session/cancel` |
-| v1 Client 请求 | `session/request_permission`、`fs/read_text_file`、`fs/write_text_file`、`terminal/create`、`terminal/output`、`terminal/wait_for_exit`、`terminal/kill`、`terminal/release`、`elicitation/create` |
-| v1 Client 通知 | `session/update`、`elicitation/complete` |
-| v2 Agent | `initialize`、`auth/login`、`auth/logout`、`session/new`、`session/resume`、`session/list`、`session/close`、`session/delete`、`session/set_config_option`、`session/prompt`、`session/cancel` |
-| v2 Client | `session/request_permission`、`elicitation/create`；通知 `session/update`、`elicitation/complete`。没有 v1 fs/terminal |
-| 两边 | `$/cancel_request` |
+| v1 Agent requests | `initialize`, `authenticate`, `logout`, `session/new`, `session/load`, `session/resume`, `session/list`, `session/close`, `session/delete`, `session/set_mode`, `session/set_config_option`, `session/prompt` |
+| v1 Agent notifications | `session/cancel` |
+| v1 Client requests | `session/request_permission`, `fs/read_text_file`, `fs/write_text_file`, `terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`, `terminal/release`, `elicitation/create` |
+| v1 Client notifications | `session/update`, `elicitation/complete` |
+| v2 Agent | `initialize`, `auth/login`, `auth/logout`, `session/new`, `session/resume`, `session/list`, `session/close`, `session/delete`, `session/set_config_option`, `session/prompt`, `session/cancel` |
+| v2 Client | `session/request_permission`, `elicitation/create`; notifications `session/update`, `elicitation/complete` (no v1 `fs/*` or `terminal/*`) |
+| Both | `$/cancel_request` |
 
-## 稳定 session update
+## Stable Session Updates
 
-v1 稳定 14 种：`user_message_chunk`、`agent_message_chunk`、`agent_thought_chunk`、`tool_call`、`tool_call_update`、`plan`、`available_commands_update`、`current_mode_update`、`config_option_update`、`session_info_update`、`usage_update`、`notice`、`compaction_update`、`compaction_summary_chunk`。
+- **v1 (14 variants)**: `user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `plan`, `available_commands_update`, `current_mode_update`, `config_option_update`, `session_info_update`, `usage_update`, `notice`, `compaction_update`, `compaction_summary_chunk`.
+- **v2 (19 variants)**: `user_message_chunk`, `user_message`, `agent_message_chunk`, `agent_message`, `agent_thought_chunk`, `agent_thought`, `state_update`, `tool_call_content_chunk`, `tool_call_update`, `terminal_update`, `terminal_output_chunk`, `plan_update`, `available_commands_update`, `config_option_update`, `session_info_update`, `usage_update`, `notice`, `compaction_update`, `compaction_summary_chunk` (plus unrecognized `Other`, not counted among the 19).
 
-v2 稳定 19 种：`user_message_chunk`、`user_message`、`agent_message_chunk`、`agent_message`、`agent_thought_chunk`、`agent_thought`、`state_update`、`tool_call_content_chunk`、`tool_call_update`、`terminal_update`、`terminal_output_chunk`、`plan_update`、`available_commands_update`、`config_option_update`、`session_info_update`、`usage_update`、`notice`、`compaction_update`、`compaction_summary_chunk`。v2 另有未识别变体 `Other`，不计入这 19 种。
+## Included Experimental Types
 
-## 纳入的实验类型
-
-| feature | 官方类型 / 方法 | 身份 |
+| Feature | Official types / methods | Status |
 | --- | --- | --- |
-| `unstable_session_fork` | `session/fork` | 实验。fork 成功后会话已按请求的 cwd、additionalDirectories、mcpServers 建立，不必再 load/resume |
-| `unstable_llm_providers` | `providers/list`、`providers/set`、`providers/disable` | 实验。`set` 替换该 provider 的完整配置 |
-| `unstable_mcp_over_acp` | `mcp/message` | 实验。内层 MCP 错误与外层 ACP 错误分开 |
-| `unstable_subagents` | `subagent_update`、`session_message`、`session_message_chunk` | 实验。v1 与 v2 都有 |
+| `unstable_session_fork` | `session/fork` | Experimental. Once forked, the session is already created with the requested `cwd`, `additionalDirectories`, and `mcpServers`; no subsequent `load`/`resume` is needed. |
+| `unstable_llm_providers` | `providers/list`, `providers/set`, `providers/disable` | Experimental. `set` replaces the full configuration for that provider. |
+| `unstable_mcp_over_acp` | `mcp/message` | Experimental. Inner MCP errors are kept separate from outer ACP errors. |
+| `unstable_subagents` | `subagent_update`, `session_message`, `session_message_chunk` | Experimental. Available in both v1 and v2. |
 
-## 与协议基线的差异
+## Differences from the Protocol Baseline
 
-已发布 schema `1.11.0`（`4cf3dd8`）相对基线 `24f3b07` 的线协议差异如下。其余 diff 是 `Eq` / 注释，不改变 JSON。
+Wire-level differences between published schema `1.11.0` (`4cf3dd8`) and baseline `24f3b07` (remaining diffs are `Eq` derives or comments and do not affect JSON):
 
-| 项 | 已发布 1.11.0 / SDK 3.3.0 | 基线 `24f3b07` 的官方定义 |
+| Item | Published `1.11.0` / SDK `3.3.0` | Baseline `24f3b07` specification |
 | --- | --- | --- |
-| `unstable_session_system_prompt` | 无此 feature，也无对应类型。SDK 不能转发 | `session/new`、`session/load`、`session/resume`、`session/fork` 可选 `systemPrompt`。省略和 `null` 都表示 Agent 使用自己的默认指令。客户端只有在 Agent 广告对应能力后才能发送：v1 为 `sessionCapabilities.systemPrompt`，v2 为 `session.systemPrompt`。`mode` 必填，`append` 是默认，`override` 还要求 `systemPrompt.mode.override`。`content` 是内容块数组。未知 mode 保留为扩展值，不能执行时必须返回错误，不能静默丢掉 |
-| v2 `capabilities.session: {}` | 类型相同。crate 文档写基线方法为 `session/new`、`session/prompt`、`session/cancel`、`session/update` | 官方说明改为：`{}` 表示支持 `session/new`、`session/list`、`session/resume`、`session/close`、`session/prompt`、`session/cancel`、`session/update`。省略或 `null` 仍表示不支持 session 面 |
-| v2 `git_patch` | 枚举值仍是 `git_patch` | 路径必须是绝对路径，包括 `rename from` / `rename to` / `copy from` / `copy to`，不能带 Git 默认的 `a/`、`b/` 前缀。`---` / `+++` 里用 `/dev/null` 表示新增或删除的缺失侧。特殊字符按 Git 的引号规则。不要附带 commit 元数据或邮件信封 |
-| v2 `state_update` | 线形状不变：`running` / `idle` / `requires_action` | 前台工作可以不由 prompt 开始（例如后台任务结束后的跟进），状态报告相同。`idle` 期间后台活动仍可发其他 `session/update`，那些通知不改变该状态 |
+| `unstable_session_system_prompt` | Feature and types absent; SDK cannot forward it | Optional `systemPrompt` on `session/new`, `session/load`, `session/resume`, and `session/fork`. Omitting or `null` uses the agent's default instructions. Clients may send it only when advertised (`sessionCapabilities.systemPrompt` in v1, `session.systemPrompt` in v2). `mode` is required (`append` default; `override` also requires `systemPrompt.mode.override`). `content` is an array of content blocks. Unknown modes remain extensible and must return an error rather than being silently dropped. |
+| v2 `capabilities.session: {}` | Identical wire type; crate docs list baseline methods as `session/new`, `session/prompt`, `session/cancel`, `session/update` | Baseline docs define `{}` as supporting `session/new`, `session/list`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`, and `session/update`. Omitted or `null` still means no session surface. |
+| v2 `git_patch` | Enum variant remains `git_patch` | Paths must be absolute (including `rename from` / `rename to` / `copy from` / `copy to`) without Git's `a/` or `b/` prefixes. `---` / `+++` use `/dev/null` for the absent side of additions/deletions. Special characters follow Git quoting rules. Omit commit metadata and mail envelopes. |
+| v2 `state_update` | Wire shape unchanged (`running` / `idle` / `requires_action`) | Foreground work can start without a prompt (e.g. follow-up after a background task finishes) and reports the same state. Background activity during `idle` may still emit other `session/update` notifications without changing `idle`. |
 
-未纳入、因此也不补进依赖的实验面：`nes/*`、`document/did*`、v1 `plan_update` / `plan_removed`、v2 plan 的 file/markdown 与 `plan_removed`、回合结束时的 token usage 字段。v2 稳定 `plan_update` 的 `items` 形状已在 fixture 中覆盖。
+Experimental surfaces intentionally excluded and not backfilled: `nes/*`, `document/did*`, v1 `plan_update` / `plan_removed`, v2 plan file/markdown variants and `plan_removed`, and end-turn token usage fields. The `items` shape of stable v2 `plan_update` is covered in fixtures.
 
-v2 不使用 v1 的 `fs/*` 与 `terminal/*`。对真实 `tandrio --acp` 的检查里，v2 读文件走本机磁盘，`fs/read_text_file` 次数为 0。这不是未保存编辑器缓冲区的证明。mock、SDK 参考客户端和 IDE 的分别记录见 [interop.md](interop.md)。
+v2 does not use v1 `fs/*` or `terminal/*`; in v2, file reads hit local disk directly (`fs/read_text_file` count is 0) rather than unsaved editor buffers. See [interop.md](interop.md) for verification scope.
 
-## 本地投影日志兼容性
+## Local Projection Log Compatibility
 
-新版可读取原有 schema 1 的 `.projection` 日志。在 macOS 上，首次持久化可压缩的 ACP v2 终端快照时，日志会随该条记录原子升级到 schema 2。两个版本的 ACP 客户端回放时都使用还原后的终端数据。其他平台使用同一解码格式，新增记录以普通格式写入。
+Current builds can read legacy schema 1 `.projection` logs. On macOS, the first time a compressible ACP v2 terminal snapshot is persisted, the log is atomically upgraded to schema 2 alongside that entry. Both v1 and v2 ACP clients replay the restored terminal data. Other platforms use the same decode format and write new entries in plain format.
 
-仅支持 schema 1 的旧版会拒绝读取已升级的日志。需要用旧版读取历史时，请使用升级前保存的会话目录备份。
+Older builds that only support schema 1 will reject upgraded logs; keep a backup of the session directory before upgrading if an older build still needs to read the history.
 
-正常生成的根会话工具调用 ID 与子会话持久 ID 通常不会冲突。如果历史中这两种 ID 完全相同，未启用原生子会话的 ACP v1 客户端调用 `session/load` 时会在发送回放更新前收到错误，避免在同一会话中出现重复的工具调用 ID。遇到此冲突时，请在发起失败的 `session/load` 请求的连接上，对同一根会话调用 `session/close`。收到关闭成功的响应后，用启用了原生子会话的 ACP v1 客户端调用 `session/load`，或用 ACP v2 客户端调用 `session/resume`，并在 v2 请求中传入 `"replayFrom": {"type": "start"}` 以从头回放历史。
+Normally, root-session tool-call IDs and persistent subagent IDs do not collide. If an existing history contains an exact collision between those two IDs, an ACP v1 client without native subagent support receives an error from `session/load` before replay updates are sent so duplicate tool-call IDs are not emitted into the same session. To recover, call `session/close` for that root session on the connection where `session/load` failed, and after it succeeds, either call `session/load` from an ACP v1 client with native subagents enabled or call `session/resume` from an ACP v2 client with `"replayFrom": {"type": "start"}`.
 
-## 默认预算
+## Default Budgets
 
-`ServerLimits::default()`：
+`ServerLimits::default()` (`crates/acp/src/limits.rs`):
 
-| 预算 | 值 |
+| Budget | Default |
 | --- | --- |
-| frame | 128 MiB |
-| 文本 | 2 MiB |
-| metadata / 引用说明 | 4 MiB |
-| 块数 | 256 |
-| 单图 raw | 32 MiB |
-| 附件合计 raw | 64 MiB |
-| 图片张数 | 20 |
-| 每连接驻留会话 | 16 |
-| 并行前台回合 | 4 |
-| 出站 | 1024 项且 128 MiB；其中控制 / 终态保留 32 项和 256 KiB，含在总上限内 |
-| 每会话权限 / elicitation | 16 |
-| 每连接反向 RPC | 64 |
-| ACP 内容资源 | 512 MiB |
-| 短 RPC / 输出无进展 | 各 30 秒 |
-| 清理 | 软期限 5 秒，硬期限 30 秒 |
+| Frame | `128 MiB` |
+| Text | `2 MiB` |
+| Metadata / reference notes | `4 MiB` |
+| Blocks | `256` |
+| Single image (raw) | `32 MiB` |
+| Total attachments (raw) | `64 MiB` |
+| Images | `20` |
+| Resident sessions per connection | `16` |
+| Parallel foreground turns | `4` |
+| Outbound queue | `1024` items and `128 MiB` (with `32` items and `256 KiB` reserved for control/terminal events within the total limit) |
+| Permissions / elicitations per session | `16` |
+| Reverse RPCs per connection | `64` |
+| ACP content resources | `512 MiB` |
+| Short RPC / output idle | `30s` each |
+| Cleanup | `5s` soft deadline, `30s` hard deadline |
 
-## 错误码
+## Error Codes
 
-`ProtocolError` 使用官方整数：解析 `-32700`，无效请求 `-32600`，方法不存在 `-32601`，无效参数 `-32602`，内部错误 `-32603`，请求取消 `-32800`，需认证 `-32000`，资源不存在 `-32002`。
+`ProtocolError` uses the standard JSON-RPC integers: parse error `-32700`, invalid request `-32600`, method not found `-32601`, invalid params `-32602`, internal error `-32603`, request cancelled `-32800`, authentication required `-32000`, resource not found `-32002`.
 
-## 收发验证
+## Wire Verification
 
-`SdkWireRig` 使用 `Agent.protocol_router().with_v1(...).with_v2(...)`、typed responder 和内存 `ByteStreams`。Agent 写出的字节只在 `poll_flush` 后才对客户端可见。公共 `ConnectTo` / `Channel` 看不到应用队列、raw transport 队列和 batch 聚合，也不能去掉 payload trace 或 parse-error 里的原始输入。锁定 SDK 因此放在 `vendor/acp-sdk/`，只加中立的 admit / rollback / dispatch / flush 钩子（配额不在 SDK 内）并去掉这些泄露。补丁清单见 `vendor/acp-sdk/PATCHES.md`。v1 prompt 先刷出 `user_message_chunk`、权限请求、`agent_message_chunk`，再刷出带 `stopReason` 的响应。v2 先返回 `messageId`，再按 `user_message`、`running`、权限请求、`agent_message_chunk`、`idle`+`end_turn` 刷出。v2 batch 一次刷出一个 JSON 数组：`session/new` 成功、未知方法 `-32601`、`session/cancel` 通知没有响应。空数组 `[]` 是无效请求 `-32600`。
+`SdkWireRig` exercises `Agent.protocol_router().with_v1(...).with_v2(...)`, typed responders, and in-memory `ByteStreams`. Bytes written by the agent become visible to the client only after `poll_flush`. Stock `ConnectTo` / `Channel` cannot observe application queues, raw transport queues, and batch aggregation, nor suppress payload traces or raw input echoed in parse errors. The locked SDK therefore lives under `vendor/acp-sdk/` with neutral admit / rollback / dispatch / flush hooks (quotas remain outside the SDK) and those leaks removed; see `vendor/acp-sdk/PATCHES.md`.
+
+A v1 prompt flushes `user_message_chunk`, permission requests, and `agent_message_chunk` before the response carrying `stopReason`. A v2 prompt returns `messageId` first, then flushes `user_message`, `running`, permission requests, `agent_message_chunk`, and `idle` + `end_turn`. A v2 batch flushes one JSON array: `session/new` succeeds, unknown methods return `-32601`, and `session/cancel` notifications emit no response. An empty array `[]` returns invalid request `-32600`.
