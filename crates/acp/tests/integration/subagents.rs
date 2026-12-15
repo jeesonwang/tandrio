@@ -1143,6 +1143,10 @@ async fn catalog_disable_rechecks_reused_child_and_queued_turn_without_changing_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn four_foreground_roots_reject_fifth_while_parent_waits_for_background_child() {
     let home = tempfile::tempdir().unwrap();
+    // Keep the tool schemas and child result in context. A compaction request
+    // would consume the scripted final response before the parent can use it.
+    let mut route = test_route();
+    route.endpoint.context_window = 64_000;
     let child_started = Arc::new(tokio::sync::Notify::new());
     let child_release = Arc::new(tokio::sync::Notify::new());
     let child_st = child_started.clone();
@@ -1181,7 +1185,7 @@ async fn four_foreground_roots_reject_fifth_while_parent_waits_for_background_ch
             root: home.path().into(),
         })
         .with_subagents()
-        .with_route(test_route())
+        .with_route(route)
         .with_sampler_factory(move || {
             let scripts = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 root_script.lock().unwrap().take().unwrap()

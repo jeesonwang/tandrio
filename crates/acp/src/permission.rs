@@ -693,6 +693,32 @@ mod tests {
     }
 
     #[test]
+    fn write_permission_details_preserve_edit_kind_in_both_protocols() {
+        let mut preview = PermissionPreview::new("write-call", "Overwrite notes.txt (1 lines)");
+        preview.display = Some(tools::ToolDisplayData::PermissionDetails(
+            "proposed text".into(),
+        ));
+        for (build, path) in [v1_params, v2_params]
+            .into_iter()
+            .zip(["/toolCall", "/subject/toolCall"])
+        {
+            let params = build(
+                std::path::Path::new("/tmp"),
+                "write_file",
+                "session",
+                "this file",
+                &preview,
+                "write-call",
+                false,
+            )
+            .unwrap();
+            let call = params.pointer(path).unwrap();
+            assert_eq!(call["kind"], "edit", "{params}");
+            assert!(call["content"].to_string().contains("proposed text"));
+        }
+    }
+
+    #[test]
     fn v1_and_v2_permission_requests_include_the_agent_message_tail() {
         let mut preview = PermissionPreview::new("agent-call", "/root/reviewer");
         let body = format!(

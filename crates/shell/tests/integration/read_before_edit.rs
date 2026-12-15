@@ -1366,17 +1366,9 @@ async fn read_ask_only_authorizes_scoped_edit_file() {
         permission.requested_tools(),
         ["read_file", "edit_file", "edit_file"]
     );
-    let expected_path = path.canonicalize().unwrap().to_str().unwrap().to_owned();
-    let requests = permission.requests.lock().unwrap();
-    assert_eq!(requests[0].1, None);
-    for (name, grant) in &requests[1..] {
-        assert_eq!(
-            grant.as_ref(),
-            Some(&tools::PermissionGrant::Path {
-                tool: name.clone(),
-                path: expected_path.clone()
-            }),
-        );
+    // Explicit Read Ask applies to the read inside each edit, so approval is call-only.
+    for (name, grant) in permission.requests.lock().unwrap().iter() {
+        assert_eq!(grant, &None, "{name} must not offer a reusable grant");
     }
 }
 
@@ -1425,6 +1417,14 @@ async fn native_create_and_chained_edits_survive_touch_and_recover_after_bash() 
     assert_eq!(
         permission.requested_tools(),
         ["write_file", "edit_file", "write_file"]
+    );
+    // Without an Ask rule, the ordinary edit still offers only the exact path.
+    assert_eq!(
+        permission.requests.lock().unwrap()[1].1,
+        Some(tools::PermissionGrant::Path {
+            tool: "edit_file".into(),
+            path: path.canonicalize().unwrap().to_str().unwrap().to_owned(),
+        })
     );
 
     prompt(&handle, "read", "read the current file").await;

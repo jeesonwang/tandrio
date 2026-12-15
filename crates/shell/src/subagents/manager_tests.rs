@@ -17245,6 +17245,7 @@ fn notify_on_child_prompt_accept(manager: &AgentTreeManager, session_id: &str) -
 async fn human_steer_preserves_model_turn_ownership_and_completion_notice() {
     let t1_started = Arc::new(Notify::new());
     let t1_release = Arc::new(Notify::new());
+    let t2_started = Arc::new(Notify::new());
     let h = TreeHarness::new_with_actor_batches(
         4,
         WaitBounds::default(),
@@ -17263,7 +17264,11 @@ async fn human_steer_preserves_model_turn_ownership_and_completion_notice() {
                     }],
                 },
                 completed_text_response("steered-turn1-done"),
-                ScriptedResponse::HangUntilCancel,
+                ScriptedResponse::Gated {
+                    started: t2_started.clone(),
+                    release: Arc::new(Notify::new()),
+                    events: vec![],
+                },
             ]],
         )],
     )
@@ -17362,7 +17367,11 @@ async fn human_steer_preserves_model_turn_ownership_and_completion_notice() {
     .await
     .expect("send_agent_message timeout")
     .unwrap();
-    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Running).await;
+    // Running is published before sampling. A steer sent in that gap can be
+    // injected into the first request before the cancellation reaches the actor.
+    tokio::time::timeout(Duration::from_secs(5), t2_started.notified())
+        .await
+        .expect("turn 2 did not start sampling");
     let t2_id = h
         .manager
         .snapshot(&worker_sid)

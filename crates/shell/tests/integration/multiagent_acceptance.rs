@@ -2384,8 +2384,9 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
                 tool_call("s-role", "spawn_agent", json!({"task_name": "roled_default", "message": "go", "agent_type": "roled_model", "fork_turns": "none"})),
                 tool_call("s-exp", "spawn_agent", json!({"task_name": "explicit_over", "message": "go", "agent_type": "roled_model", "fork_turns": "none", "model": "explicit-model", "reasoning_effort": "medium"})),
                 tool_call("s-bad-role", "spawn_agent", json!({"task_name": "bad1", "message": "go", "agent_type": "no_such_role"})),
-                tool_call("s-bad-model", "spawn_agent", json!({"task_name": "bad2", "message": "go", "model": "unknown-model"})),
-                tool_call("s-bad-eff", "spawn_agent", json!({"task_name": "bad3", "message": "go", "model": "noreason-model", "reasoning_effort": "high"})),
+                // A full fork rejects any model override before route and effort validation.
+                tool_call("s-bad-model", "spawn_agent", json!({"task_name": "bad2", "message": "go", "fork_turns": "none", "model": "unknown-model"})),
+                tool_call("s-bad-eff", "spawn_agent", json!({"task_name": "bad3", "message": "go", "fork_turns": "none", "model": "noreason-model", "reasoning_effort": "high"})),
             ]),
             completed("turn1-done"),
             // Turn 2 (after root switches to explicit-model): spawns after_switch -> inherits explicit-model.
@@ -2596,12 +2597,25 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
 
     // Verify invalid combos rejected pre-spawn without creating agents.
     let root_req1 = &f.root_probe.captured_requests()[1];
-    for bad_call_id in ["s-bad-role", "s-bad-model", "s-bad-eff"] {
-        assert!(root_req1.items.iter().any(|i| matches!(
-            i,
-            ConversationItem::ToolResult(r)
-                if r.tool_call_id == bad_call_id && r.ok == Some(false) && r.content.contains("invalid_arguments")
-        )), "expected pre-spawn rejection for {bad_call_id}");
+    for (bad_call_id, reason) in [
+        ("s-bad-role", "unknown agent_type"),
+        ("s-bad-model", "unknown model"),
+        ("s-bad-eff", "does not support reasoning_effort"),
+    ] {
+        let result = root_req1
+            .items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::ToolResult(r) if r.tool_call_id == bad_call_id => Some(r),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing result for {bad_call_id}"));
+        assert_eq!(result.ok, Some(false));
+        assert!(
+            result.content.contains("invalid_arguments") && result.content.contains(reason),
+            "expected {reason} for {bad_call_id}, got {}",
+            result.content
+        );
     }
 
     // Verify fg_worker and grandchild fg_worker/gc both omitted load_skill, get_task_output, kill_task, and block_until_ms!

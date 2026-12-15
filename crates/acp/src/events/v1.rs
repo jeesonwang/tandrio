@@ -863,7 +863,7 @@ pub(crate) fn display_parts(
             )
         }
         ToolDisplayData::PermissionDetails(text) => {
-            (v1::ToolKind::Other, Vec::new(), vec![text_tool(text)])
+            (kind_for_name(name), Vec::new(), vec![text_tool(text)])
         }
     }
 }
