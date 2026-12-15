@@ -2901,6 +2901,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_confirms_history_shutdown_queued_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        // Keep the writer parked until both requests are in its mailbox.
+        let frozen = chat.freeze_for_fork(None).await.unwrap();
+        let (deleted, closed, ()) = tokio::join!(
+            biased;
+            chat.delete(),
+            chat.shutdown_history(),
+            async { drop(frozen) },
+        );
+        deleted.unwrap();
+        closed.expect("delete must acknowledge a queued close before exiting");
+        assert!(!path.exists());
+        assert!(crate::SessionWriteLease::acquire(&path).is_ok());
+    }
+
+    #[tokio::test]
     async fn delete_removes_session_and_known_sidecars() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.jsonl");

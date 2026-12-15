@@ -1359,6 +1359,14 @@ pub(crate) async fn run(
                 let result =
                     delete_session(&mut persistence, &rewind_pause, _writer_lease.as_deref()).await;
                 let busy = matches!(result, Err(ChatError::ConcurrentMutation));
+                // Retirement may request CloseWriter as soon as delete replies.
+                // Close admission first and acknowledge any already queued closes
+                // only after the writer was successfully flushed and deleted.
+                if result.is_ok() {
+                    close_and_drain_close_waiters(&mut cmd_rx);
+                } else if !busy {
+                    cmd_rx.close();
+                }
                 let _ = reply.send(result);
                 if !busy {
                     break;

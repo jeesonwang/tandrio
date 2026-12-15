@@ -1329,6 +1329,7 @@ impl GatedTreeFixture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
+    let sibling_ready = Arc::new(Notify::new());
     let mut catalog = RoleCatalog::builtin();
     for role_name in [
         "r_build",
@@ -1413,7 +1414,7 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
             (
                 "r_build_rec",
                 vec![vec![
-                    calls_response(vec![
+                    gated_calls(Arc::new(Notify::new()), sibling_ready.clone(), vec![
                         tool_call(
                             "br-steer-root",
                             "send_agent_message",
@@ -1451,18 +1452,28 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
     let out = prompt_outcome(&f.root_handle, "p1", "create 3-level tree").await;
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
 
-    for path in [
-        "/root/build",
-        "/root/build/recovery",
-        "/root/review",
+    // The branches spawn concurrently. The sender must not address a sibling
+    // that hasn't been created yet or mistake its initial turn for the reply.
+    wait_for_settled_message(
+        ctrl.as_ref(),
         "/root/review/recovery",
-        "/root/builder",
-    ] {
+        AgentStatus::Completed,
+        "review-recovery-init",
+    )
+    .await;
+    sibling_ready.notify_one();
+    for path in ["/root/build", "/root/review", "/root/builder"] {
         wait_for_status(ctrl.as_ref(), path, AgentStatus::Completed).await;
     }
 
     // Verify /root/review/recovery actually saw cross-branch message from /root/build/recovery!
-    let rev_rec_snap = snap_by_path(ctrl.as_ref(), "/root/review/recovery").await;
+    let rev_rec_snap = wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/review/recovery",
+        AgentStatus::Completed,
+        "review-recovery-after-ping",
+    )
+    .await;
     let rev_rec_items =
         read_jsonl_items(&PathBuf::from(rev_rec_snap.session_path.clone().unwrap()));
     assert!(rev_rec_items.iter().any(|item| matches!(
@@ -1474,7 +1485,13 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
     )));
 
     // Verify /root/build/recovery saw steer->/root failure in tool result while note->/root succeeded.
-    let br_snap = snap_by_path(ctrl.as_ref(), "/root/build/recovery").await;
+    let br_snap = wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/build/recovery",
+        AgentStatus::Completed,
+        "build-recovery-done",
+    )
+    .await;
     let br_items = read_jsonl_items(&PathBuf::from(br_snap.session_path.clone().unwrap()));
     assert!(br_items.iter().any(|item| matches!(
         item,
@@ -3154,7 +3171,17 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     .unwrap();
     t1_parallel_ask_release.notify_waiters();
 
-    // Wait for T2 (triggered losslessly by on_turn_finished_and_claim_next even after T1 hits 100-loop budget) to complete!
+    // Observe progress through both long turns without continuously taking
+    // tree snapshots while the worker runs its 100 + 60 tool steps.
+    let worker_probe = f.child_probes.lock().unwrap()["default"][0].clone();
+    wait_until("queued T2 starts after T1 reaches its step limit", || {
+        worker_probe.submits.load(Ordering::SeqCst) >= 101
+    })
+    .await;
+    wait_until("T2 reaches its final sample", || {
+        worker_probe.submits.load(Ordering::SeqCst) >= 161
+    })
+    .await;
     let done_t2 = wait_for_settled_message(
         ctrl.as_ref(),
         "/root/worker",
@@ -3164,7 +3191,6 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     .await;
     assert_eq!(done_t2.message.as_deref(), Some("T2_FRESH_BUDGET_DONE"));
 
-    let worker_probe = f.child_probes.lock().unwrap()["default"][0].clone();
     let worker_reqs = worker_probe.captured_requests();
     // Verify parallel tool group finished BEFORE S1_MID_PARALLEL / N1_MID_TURN entered!
     let step2_req = &worker_reqs[1];
@@ -6839,8 +6865,13 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
     .expect("timed out waiting for BackgroundWake turn");
 
     let ctrl = f.control();
-    let snap = wait_for_status(ctrl.as_ref(), "/root/bgchild", AgentStatus::Completed).await;
-    assert_eq!(snap.message.as_deref(), Some("bgchild-ok"));
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/bgchild",
+        AgentStatus::Completed,
+        "bgchild-ok",
+    )
+    .await;
 
     let points = load_points(&rewind_points_path(&f.root_path))
         .await
