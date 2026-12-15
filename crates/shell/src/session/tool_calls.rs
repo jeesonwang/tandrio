@@ -603,6 +603,7 @@ fn effective_shell_requirement(
 struct CallApprovalState {
     budget: crate::aux_model::ApprovalRequestBudget,
     origin: ApprovalOrigin,
+    recheck_pause: Option<BatchPromptGuard>,
 }
 
 impl CallApprovalState {
@@ -610,6 +611,7 @@ impl CallApprovalState {
         Self {
             budget: crate::aux_model::ApprovalRequestBudget::new(),
             origin: ApprovalOrigin::ExplicitOrStatic,
+            recheck_pause: None,
         }
     }
 }
@@ -990,7 +992,7 @@ enum ExecuteOutcome {
 
 enum ExecutionAttempt {
     Complete(ExecuteOutcome),
-    RecheckShell(Box<ShellRecheck>),
+    RecheckShell(Box<ShellRecheck>, BatchPromptGuard),
 }
 
 impl ExecutionAttempt {
@@ -5508,7 +5510,7 @@ async fn execute_prepared(
     tools: tools::ToolSnapshot,
 ) -> ExecuteOutcome {
     loop {
-        let recheck = match execute_prepared_attempt(
+        let (recheck, pause) = match execute_prepared_attempt(
             &ctx,
             prepared,
             pending_lock,
@@ -5520,9 +5522,8 @@ async fn execute_prepared(
         .await
         {
             ExecutionAttempt::Complete(outcome) => return outcome,
-            ExecutionAttempt::RecheckShell(recheck) => recheck,
+            ExecutionAttempt::RecheckShell(recheck, pause) => (recheck, pause),
         };
-        let _prompt = batch_rejection.begin_prompt(call_seq);
         let preflight = preflight_one(
             recheck.approval_state,
             &recheck.call,
@@ -5565,6 +5566,9 @@ async fn execute_prepared(
                 )));
             }
         };
+        // A later reader may already have a grant it hasn't polled yet.
+        // Merely rejoining the lock queue cannot let that reader resume.
+        prepared.approval_state.recheck_pause = Some(pause);
         pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &prepared.lock_key);
     }
 }
@@ -5578,7 +5582,12 @@ async fn execute_prepared_attempt(
     call_seq: usize,
     tools: &tools::ToolSnapshot,
 ) -> ExecutionAttempt {
-    let retry = ShellRecheck {
+    // Publish the pause before returning drops the current file lock and
+    // wakes conflicting calls. The next attempt owns it through acquisition.
+    let recheck_shell = |retry| {
+        ExecutionAttempt::RecheckShell(Box::new(retry), batch_rejection.begin_prompt(call_seq))
+    };
+    let mut retry = ShellRecheck {
         call: prepared.call,
         display_id: prepared.display_id,
         approval_state: prepared.approval_state,
@@ -5680,6 +5689,7 @@ async fn execute_prepared_attempt(
             pending_lock = reserve_mutation_lock(ctx.bridge.file_op_lock(), &current_lock_key);
             continue;
         }
+        drop(retry.approval_state.recheck_pause.take());
         if effective_read_only_bash {
             let current_epoch = ctx.bridge.file_op_lock().mutation_epoch();
             let state_matches = prepared.bash_readonly_proof.as_ref().is_some_and(|proof| {
@@ -5764,7 +5774,7 @@ async fn execute_prepared_attempt(
             {
                 Ok(evidence) => evidence,
                 Err(ShellApprovalFailure::Stale) => {
-                    return ExecutionAttempt::RecheckShell(Box::new(retry));
+                    return recheck_shell(retry);
                 }
                 Err(ShellApprovalFailure::Cancelled) => {
                     return ExecutionAttempt::finished(cancelled_execution(
@@ -5826,8 +5836,7 @@ async fn execute_prepared_attempt(
                 || (evidence.fingerprint != shell.evidence.fingerprint && !renewed_without_prompt)
                 || (shell.used_automatic_permission && !still_automatic)
             {
-                drop(guard);
-                return ExecutionAttempt::RecheckShell(Box::new(retry));
+                return recheck_shell(retry);
             }
             let effective_req = effective_shell_requirement(evidence.requirement, live_trust);
             if let ShellReviewRequirement::HumanOnly(_) = effective_req {
@@ -6586,12 +6595,12 @@ async fn execute_prepared_attempt(
             result
         }
     };
-    drop(lock_guard);
     if rechecks_shell_dispatch
         && matches!(&result.control, Some(tools::ToolControl::ShellStateChanged))
     {
-        return ExecutionAttempt::RecheckShell(Box::new(retry));
+        return recheck_shell(retry);
     }
+    drop(lock_guard);
     if prepared.bridged_via_tool_call
         && !result.ok
         && result.prompt_text.starts_with("invalid arguments")
@@ -13463,6 +13472,84 @@ pub(super) mod tests {
             ),
             super::LiveAutoCheck::NeedsHumanPrompt
         );
+        chat.shutdown_history().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shell_recheck_keeps_later_reader_paused_until_writer_reacquires_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = tools::FileOpLock::new();
+        let (backend, mut spawns) = MockCommandBackend::new();
+        let (ctx, chat, mut events) = turn_ctx_with_backends(
+            dir.path().canonicalize().unwrap(),
+            Arc::new(AtomicPermission::allow_all()),
+            None,
+            Arc::new(backend),
+            lock.clone(),
+            false,
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let batch = super::BatchRejection::new(&cancel);
+        let writer = batch.alloc_seq();
+        let reader = batch.alloc_seq();
+        let tools = ctx.bridge.snapshot();
+        let super::Preflight::Run(mut prepared) = super::preflight_one(
+            super::CallApprovalState::new(),
+            &tool_call("w0", "bash", r#"{"command":"printf fresh > fifo.txt"}"#),
+            "w0",
+            &ctx,
+            &cancel,
+            &tools,
+            &super::committed_reads(&ctx),
+            &ctx.bridge.reviewed_declarations().snapshot_clone(),
+            false,
+            super::AheadMutation::None,
+            Some((&batch, writer)),
+        )
+        .await
+        else {
+            panic!("expected a prepared writer");
+        };
+        assert_eq!(prepared.lock_key, super::MutationLockKey::Exclusive);
+        prepared.shell_approval.as_mut().unwrap().force_recheck = true;
+        let first = lock.reserve_exclusive();
+        // Grant the reader the released lock, but don't poll it until the
+        // writer has finished preflight and queued its replacement lock.
+        let delayed_reader = lock.reserve_shared_read();
+        let task = tokio::spawn(super::execute_prepared(
+            ctx,
+            *prepared,
+            Some(first),
+            cancel,
+            batch.clone(),
+            writer,
+            tools,
+        ));
+        timeout(Duration::from_secs(5), async {
+            for _ in 0..2 {
+                loop {
+                    if matches!(events.recv().await.unwrap(), SessionEvent::ToolPhaseChanged {
+                        call_id, phase: protocol::InvocationPhase::WaitingForExecution
+                    } if call_id == "w0")
+                    {
+                        break;
+                    }
+                }
+            }
+            let grant = delayed_reader.wait().await;
+            assert!(
+                batch.is_paused_for(reader),
+                "reader overtook rechecking writer"
+            );
+            drop(grant);
+            let spawned = spawns.recv().await.unwrap();
+            assert!(!batch.is_paused_for(reader));
+            spawned.release_tx.send(()).unwrap();
+            assert!(task.await.unwrap().into_executed().ok);
+        })
+        .await
+        .expect("writer must resume after the reader yields its grant");
         chat.shutdown_history().await.unwrap();
     }
 
