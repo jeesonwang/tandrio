@@ -112,6 +112,8 @@ pub(crate) trait TerminalEvents {
         None
     }
 
+    fn edit_before_approval(&mut self, _event: &crossterm::event::Event, _active: uuid::Uuid) {}
+
     fn clear_stale_left_release(&mut self) {}
 }
 
@@ -126,6 +128,17 @@ impl TerminalEvents for TuiView {
         let out = self.handle_crossterm_at(event, captured_at);
         self.draw_if_dirty();
         out
+    }
+
+    fn edit_before_approval(&mut self, event: &crossterm::event::Event, active: uuid::Uuid) {
+        if self
+            .permission
+            .as_ref()
+            .is_some_and(|s| s.prompt_id == Some(active))
+        {
+            self.edit_behind_permission(event);
+            self.draw_if_dirty();
+        }
     }
 
     fn clear_stale_left_release(&mut self) {

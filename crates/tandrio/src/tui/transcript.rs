@@ -2413,14 +2413,16 @@ pub fn format_thought(duration: Duration) -> String {
 }
 
 fn format_timestamp(now: DateTime<Local>) -> String {
-    now.format("%-I:%M %p").to_string().trim().to_string()
+    now.format("%H:%M").to_string()
 }
 
 pub(super) fn format_replay_clock(created_at: &str, now_local: DateTime<Local>) -> Option<String> {
     let parsed = DateTime::parse_from_rfc3339(created_at).ok()?;
     let local = parsed.with_timezone(&Local);
     if local.date_naive() == now_local.date_naive() {
-        Some(local.format("%H:%M").to_string())
+        Some(format_timestamp(local))
+    } else if now_local.date_naive().pred_opt() == Some(local.date_naive()) {
+        Some(local.format("Yesterday %H:%M").to_string())
     } else {
         Some(local.format("%m-%d %H:%M").to_string())
     }
@@ -7318,8 +7320,19 @@ mod tests {
             .with_timezone(&chrono::Utc)
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let shown = format_replay_clock(&raw, now).unwrap();
-        assert_eq!(shown.chars().filter(|c| *c == ':').count(), 1);
+        assert_eq!(shown, "15:04");
+        assert_eq!(shown, format_timestamp(now));
         assert!(!shown.contains('-'));
+    }
+
+    #[test]
+    fn replay_clock_yesterday_uses_local_calendar_date() {
+        let now = Local.with_ymd_and_hms(2026, 1, 1, 0, 3, 0).unwrap();
+        let raw = (now - chrono::TimeDelta::minutes(4)).to_rfc3339();
+        assert_eq!(
+            format_replay_clock(&raw, now).as_deref(),
+            Some("Yesterday 23:59")
+        );
     }
 
     #[test]
@@ -7327,7 +7340,7 @@ mod tests {
         let now = chrono::Local
             .with_ymd_and_hms(2026, 9, 11, 15, 4, 0)
             .unwrap();
-        let earlier = now - chrono::TimeDelta::hours(36);
+        let earlier = now - chrono::TimeDelta::hours(60);
         let raw = earlier
             .with_timezone(&chrono::Utc)
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);

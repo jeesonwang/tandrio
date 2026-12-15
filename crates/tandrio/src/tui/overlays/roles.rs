@@ -95,6 +95,11 @@ impl RolesOverlayState {
         }
     }
 
+    pub(crate) fn active_search(&self) -> Option<&str> {
+        (self.detail_scroll.is_none() && (self.search_primed || !self.query.is_empty()))
+            .then_some(&self.query)
+    }
+
     fn selected_role(&self) -> Option<&RoleCatalogItem> {
         self.matches.get(self.selected).map(|&idx| &self.roles[idx])
     }

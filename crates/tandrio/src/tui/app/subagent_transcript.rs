@@ -3182,7 +3182,7 @@ mod tests {
         );
         let mut transcript = TranscriptModel::default();
         mirror.replay(&mut transcript);
-        let expected = start.wall.format("%-I:%M %p").to_string();
+        let expected = start.wall.format("%H:%M").to_string();
         assert!(
             matches!(transcript.entries().first(), Some(TranscriptEntry::User { time: Some(time), .. }) if time == &expected)
         );

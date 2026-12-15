@@ -64,6 +64,33 @@ impl TuiView {
         !self.card_slot_occupied()
     }
 
+    pub(super) fn interrupted_editor(&self) -> Option<(&'static str, &str)> {
+        let overlays = &self.overlays;
+        if let Some(rename) = &overlays.rename {
+            return Some(("Rename", &rename.buffer));
+        }
+        if let Some(roles) = &overlays.agents {
+            return roles.active_search().map(|query| ("Search", query));
+        }
+        let searchable = overlays.settings.is_some()
+            || overlays.help.is_some()
+            || overlays.resume.is_some()
+            || overlays.skills.is_some()
+            || overlays.mcps.is_some()
+            || overlays
+                .model
+                .as_ref()
+                .is_some_and(model_overlay::ModelState::is_modal);
+        (overlays.prompt_history.is_some() || (searchable && overlays.modal_list.search_active))
+            .then_some(("Search", &overlays.modal_list.query))
+    }
+
+    pub(super) fn editing_permission_draft(&self) -> bool {
+        self.permission
+            .as_ref()
+            .is_some_and(|state| state.focus == PermissionFocus::Composer)
+    }
+
     pub(crate) fn composer_has_focus(&self) -> bool {
         self.focus == Focus::Input && !self.modal_overlay_open()
     }

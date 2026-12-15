@@ -1083,6 +1083,12 @@ fn skill_user_box_does_not_cover_skill_card() {
     assert_ne!(cell_symbol(&v, right, header_y), "│");
 }
 
+fn has_clock(row: &str) -> bool {
+    row.split_whitespace()
+        .last()
+        .is_some_and(|last| chrono::NaiveTime::parse_from_str(last, "%H:%M").is_ok())
+}
+
 #[test]
 fn timestamps_only_on_user_messages_and_setting_hides_them() {
     let mut v = TuiView::headless_for_test(80, 24);
@@ -1092,22 +1098,19 @@ fn timestamps_only_on_user_messages_and_setting_hides_them() {
     });
     v.draw().expect("draw");
     let user = buffer_row(&v, find_row(&v, "clock-probe").expect("user"));
-    assert!(user.contains(" AM") || user.contains(" PM"), "{user:?}");
+    assert!(has_clock(&user), "{user:?}");
     let assistant = buffer_row(&v, find_row(&v, "assistant-line").expect("assistant"));
-    assert!(
-        !assistant.contains(" AM") && !assistant.contains(" PM"),
-        "{assistant:?}"
-    );
+    assert!(!has_clock(&assistant), "{assistant:?}");
 
     v.set_show_timestamps(ShowTimestamps::Off);
     v.draw().expect("hide");
     let user = buffer_row(&v, find_row(&v, "clock-probe").expect("user"));
-    assert!(!user.contains(" AM") && !user.contains(" PM"), "{user:?}");
+    assert!(!has_clock(&user), "{user:?}");
 
     v.set_show_timestamps(ShowTimestamps::On);
     v.draw().expect("restore");
     let user = buffer_row(&v, find_row(&v, "clock-probe").expect("user"));
-    assert!(user.contains(" AM") || user.contains(" PM"), "{user:?}");
+    assert!(has_clock(&user), "{user:?}");
 }
 
 #[test]
@@ -1118,7 +1121,7 @@ fn timestamps_follow_inset_content_width_gate() {
     let row = find_row(&narrow, "clock-probe").expect("user row");
     let text = buffer_row(&narrow, row);
     assert!(
-        !text.contains(" AM") && !text.contains(" PM"),
+        !has_clock(&text),
         "40-col terminal content is 36 cols, so clocks stay off: {text:?}"
     );
 
@@ -1128,7 +1131,7 @@ fn timestamps_follow_inset_content_width_gate() {
     let row = find_row(&wide, "clock-probe").expect("user row");
     let text = buffer_row(&wide, row);
     assert!(
-        text.contains(" AM") || text.contains(" PM"),
+        has_clock(&text),
         "44-col terminal content is 40 cols, so clocks stay on: {text:?}"
     );
 }

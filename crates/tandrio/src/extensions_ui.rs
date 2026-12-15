@@ -291,7 +291,7 @@ pub fn format_relative_time_long(ts: SystemTime, now: SystemTime) -> String {
 }
 
 pub fn format_session_timestamp(ts: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(ts)
+    chrono::DateTime::<chrono::Local>::from(ts)
         .format("%Y-%m-%d %H:%M:%S")
         .to_string()
 }
@@ -609,10 +609,14 @@ mod tests {
     }
 
     #[test]
-    fn format_session_timestamp_is_utc() {
+    fn format_session_timestamp_uses_local_time() {
+        use chrono::TimeZone;
+        let local = chrono::Local
+            .with_ymd_and_hms(2026, 5, 2, 18, 31, 8)
+            .unwrap();
         assert_eq!(
-            format_session_timestamp(UNIX_EPOCH + Duration::from_secs(1_777_732_268)),
-            "2026-05-02 14:31:08"
+            format_session_timestamp(local.into()),
+            "2026-05-02 18:31:08"
         );
     }
 

@@ -374,6 +374,23 @@ impl CapturedTerminalEvent {
             let active = rt.active_ask.as_ref().map(|ask| ask.prompt_id);
             let presented = rt.permission.presented_prompt();
             if self.prompt_id != active || self.prompt_id != presented {
+                // Never rebind a decision, a held shortcut, or input from a previous
+                // prompt. Only unbound edits may finish in an interrupted editor.
+                if let (None, Some(id), None) = (self.prompt_id, active, self.blocked_prompt) {
+                    let edit = match &self.event {
+                        Event::Paste(_) => true,
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            matches!(
+                                key.code,
+                                KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+                            ) && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        }
+                        _ => false,
+                    };
+                    if edit {
+                        view.edit_before_approval(&self.event, id);
+                    }
+                }
                 if matches!(
                     self.event,
                     Event::Mouse(MouseEvent {

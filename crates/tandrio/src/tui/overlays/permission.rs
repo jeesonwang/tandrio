@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Position, Rect};
@@ -10,7 +10,7 @@ use crate::config::ThemePreference;
 use crate::tui::app::{compose_style_with_theme, truncate_cols, TuiView};
 use crate::tui::card::{
     permission_digit_index, permission_title, truncate_width, wrap_card_lines, PermissionCardState,
-    PermissionChoice, PERMISSION_DOUBLE_CLICK_MS,
+    PermissionChoice, PermissionFocus, PERMISSION_DOUBLE_CLICK_MS,
 };
 use crate::tui::clipboard::CopyKind;
 use crate::tui::input_box::edit_window;
@@ -19,7 +19,7 @@ use crate::tui::text_selection::{
     TextPoint, TextSelection,
 };
 use crate::tui::LineStyle;
-use crate::ui::{InputEvent, PermissionAction, SessionView, ToastKind};
+use crate::ui::{InputEvent, PermissionAction, SessionView};
 
 #[derive(Clone, Debug)]
 pub(crate) struct PermissionTextSelectionState {
@@ -191,24 +191,23 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
             }),
         _ => None,
     };
-    if !context_visible(view)
-        && shortcut
-            .and_then(|idx| choices.get(idx))
-            .is_some_and(|c| c.key != 'n')
-    {
-        SessionView::toast(
-            view,
-            "Resize to review command · Esc deny",
-            Duration::from_secs(3),
-            ToastKind::Info,
-        );
-        return None;
-    }
     if overlay_blocks_modified_char(&key) {
         return None;
     }
     match key.code {
         KeyCode::PageUp | KeyCode::PageDown if view.overlays.rewind.is_some() => None,
+        KeyCode::PageUp | KeyCode::PageDown if !context_visible(view) => {
+            let step = page(view) as i32;
+            scroll(
+                view,
+                if key.code == KeyCode::PageDown {
+                    step
+                } else {
+                    -step
+                },
+            );
+            None
+        }
         KeyCode::PageUp if view.permission.as_ref().is_some_and(|s| s.edit_preview) => {
             let step = view.transcript_page_step();
             if !view.subagent_view_stack.is_empty() {
@@ -263,6 +262,13 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
             move_selection(view, 1);
             None
         }
+        KeyCode::Left | KeyCode::Right if state.classifier_reason.is_some() => {
+            let state = view.permission.as_mut()?;
+            state.expanded = key.code == KeyCode::Right;
+            state.body_scroll = 0;
+            view.permission_text_selection = None;
+            None
+        }
         KeyCode::Left | KeyCode::Right => None,
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => None,
         KeyCode::Enter => submit_selection(view),
@@ -283,12 +289,23 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
     }
 }
 
+pub(crate) fn review_hint(view: &TuiView) -> Option<&'static str> {
+    let Some((layout, action)) = view.permission_layout() else {
+        return Some("Resize");
+    };
+    if view.width < 20 || view.height < 7 || layout.visible_body.is_empty() || action.is_empty() {
+        Some("Resize")
+    } else if layout.visible_body.end <= action.start {
+        Some("PgDn review")
+    } else if layout.visible_body.start >= action.end {
+        Some("PgUp review")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn context_visible(view: &TuiView) -> bool {
-    view.width >= 20
-        && view.height >= 7
-        && view
-            .permission_layout()
-            .is_some_and(|layout| layout.body.height > 0)
+    review_hint(view).is_none()
 }
 
 pub(crate) fn begin_text_selection(view: &mut TuiView, column: u16, row: u16) {
@@ -404,7 +421,7 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
         );
     }
 
-    let body_lines = body_rows_with_joiners(view.theme, state, layout.body.width as usize);
+    let body_lines = body_rows_with_joiners(view.theme, state, layout.body.width as usize).rows;
     for row in 0..layout.body.height as usize {
         let text = body_lines
             .get(layout.visible_body.start.saturating_add(row))
@@ -468,7 +485,7 @@ pub(crate) fn submit_selection(view: &mut TuiView) -> Option<InputEvent> {
 
 pub(crate) fn submit_index(view: &mut TuiView, idx: usize) -> Option<InputEvent> {
     let state = view.permission.as_ref()?;
-    if state.guidance_active {
+    if state.guidance_active || state.focus != PermissionFocus::Review {
         return None;
     }
     let choice = *state.choices().get(idx)?;
@@ -476,12 +493,6 @@ pub(crate) fn submit_index(view: &mut TuiView, idx: usize) -> Option<InputEvent>
         return None;
     }
     if choice.key != 'n' && !context_visible(view) {
-        SessionView::toast(
-            view,
-            "Resize to review command · Esc deny",
-            Duration::from_secs(3),
-            ToastKind::Info,
-        );
         return None;
     }
     let state = view.permission.as_mut()?;
@@ -525,6 +536,7 @@ pub(crate) fn handle_click(view: &mut TuiView, pos: Position) -> Option<InputEve
     };
     let state = view.permission.as_mut()?;
     state.choices().get(idx)?;
+    state.focus = PermissionFocus::Review;
     state.select(idx);
     state.hovered = Some(idx);
     view.permission_press = Some(idx);
@@ -579,7 +591,7 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
         .as_ref()
         .map(|layout| layout.body.width as usize)
         .unwrap_or(fallback_inner);
-    if !state.expanded {
+    if !state.expanded && state.classifier_reason.is_none() {
         let collapsed_len = body_rows(view.theme, state, inner).len();
         state.expanded = true;
         let expanded_len = body_rows(view.theme, state, inner).len();
@@ -625,6 +637,7 @@ pub(crate) fn body_rows(
     width: usize,
 ) -> Vec<Line<'static>> {
     body_rows_with_joiners(theme, state, width)
+        .rows
         .into_iter()
         .map(|(line, _)| line)
         .collect()
@@ -784,13 +797,31 @@ fn append_ellipsis(line: &str, width: usize) -> String {
     }
 }
 
+/// Only the actual operation counts as reviewable, never a diagnostic,
+/// grant explanation or expansion hint that happens to fit in the viewport.
+#[derive(Default)]
+struct PermissionBody {
+    rows: Vec<(Line<'static>, SelectionJoiner)>,
+    action: std::ops::Range<usize>,
+}
+
+pub(crate) fn body_metrics(
+    theme: ThemePreference,
+    state: &PermissionCardState,
+    width: usize,
+) -> (usize, std::ops::Range<usize>) {
+    let body = body_rows_with_joiners(theme, state, width);
+    (body.rows.len(), body.action)
+}
+
 fn mcp_body_rows(
     theme: ThemePreference,
     state: &PermissionCardState,
     mcp: &tools::McpDisplay,
     width: usize,
     mut rows: Vec<(Line<'static>, SelectionJoiner)>,
-) -> Vec<(Line<'static>, SelectionJoiner)> {
+) -> PermissionBody {
+    let start = rows.len();
     const COLLAPSED_MCP_ROWS: usize = 3;
     const EXPANDED_MCP_ARGS_CAP: usize = 4096;
 
@@ -825,6 +856,7 @@ fn mcp_body_rows(
                 SelectionJoiner::Newline,
             ));
         }
+        let action = start..rows.len();
         if state.can_allow_session && (child_agent_scope(state).is_some() || !header_clear) {
             if let Some(label) = state.grant_label.as_deref() {
                 rows.extend(scope_rows(theme, state, label, width));
@@ -833,7 +865,7 @@ fn mcp_body_rows(
         if needs_collapse {
             rows.extend(expand_hint(theme, width));
         }
-        return rows;
+        return PermissionBody { rows, action };
     }
 
     let ui_truncated = clean_args.len() > EXPANDED_MCP_ARGS_CAP;
@@ -854,24 +886,94 @@ fn mcp_body_rows(
         format!("Current arguments: {clamped}")
     };
     rows.extend(plain_rows(theme, &arg_text, width));
+    let action = start..rows.len();
     if state.can_allow_session {
         if let Some(label) = state.grant_label.as_deref() {
             rows.extend(scope_rows(theme, state, label, width));
         }
     }
-    rows
+    PermissionBody { rows, action }
+}
+
+// Reasons may contain a policy warning followed by a diagnostic on another
+// line. Preserve unknown warnings verbatim and never infer a permission grant.
+fn review_summary(reason: &str) -> &str {
+    let diagnostic = reason
+        .split_once(" (")
+        .map_or(reason, |(message, _)| message);
+    match diagnostic {
+        "approval classifier timed out" => "Automatic review timed out.",
+        "structured approval classifier request failed"
+        | "approval classifier unauthorized or disabled in this connection"
+        | "approval classifier transcript preparation failed"
+        | "approval classifier could not read history"
+        | "approval classifier cancelled"
+        | "approval review endpoint changed"
+        | "Automatic review is unavailable. Review this action to continue." => {
+            "Automatic review is unavailable."
+        }
+        "approval request limit reached" => "Automatic review limit reached.",
+        "tool arguments truncated; manual review required" => {
+            "The full request could not be reviewed."
+        }
+        "workspace is not trusted; once-only confirmation required" => {
+            "Untrusted workspace. Approval applies only to this action."
+        }
+        "Auto already declined this action. Review this retry." => {
+            "Auto declined this action before. Review the retry."
+        }
+        "Auto declined several actions. Review this action to continue." => {
+            "Auto declined several actions. Please review this one."
+        }
+        "Changing to a directory outside the workspace requires confirmation."
+        | "Writing outside the workspace requires your approval." => {
+            "This action reaches outside the workspace."
+        }
+        "The shell command has unverified execution semantics." => {
+            "Auto could not verify what this command does."
+        }
+        "A shell word cannot be resolved statically." => {
+            "Some command arguments could not be verified."
+        }
+        "The shell analysis exceeded its work limit." => {
+            "This command is too complex to verify automatically."
+        }
+        "The backend shell dialect is unverified." => {
+            "Auto could not verify how the shell will run this command."
+        }
+        _ => reason,
+    }
+}
+
+fn review_banner(reason: &str, expanded: bool) -> String {
+    if expanded {
+        return format!("Auto check: {reason}");
+    }
+    let mut lines = reason.lines();
+    let first = lines.next().unwrap_or_default();
+    let summary = review_summary(first);
+    let mut text = if summary == first {
+        format!("Auto check: {first}")
+    } else {
+        summary.to_owned()
+    };
+    for line in lines {
+        text.push('\n');
+        text.push_str(review_summary(line));
+    }
+    text
 }
 
 fn body_rows_with_joiners(
     theme: ThemePreference,
     state: &PermissionCardState,
     width: usize,
-) -> Vec<(Line<'static>, SelectionJoiner)> {
+) -> PermissionBody {
     if width == 0 {
-        return Vec::new();
+        return PermissionBody::default();
     }
     let mut prefix_rows = match state.classifier_reason.as_deref() {
-        Some(reason) => wrap_card_lines(&format!("Auto check: {reason}"), width)
+        Some(reason) => wrap_card_lines(&review_banner(reason, state.expanded), width)
             .into_iter()
             .map(|text| {
                 (
@@ -918,7 +1020,9 @@ fn body_rows_with_joiners(
     } else if let Some(details) = &state.details {
         plain_rows(theme, details, width)
     } else {
+        let start = prefix_rows.len();
         prefix_rows.extend(plain_rows(theme, &state.summary, width));
+        let action = start..prefix_rows.len();
         if state.can_allow_session {
             if let Some(label) = state.grant_label.as_deref() {
                 if child_agent_scope(state).is_some()
@@ -929,7 +1033,10 @@ fn body_rows_with_joiners(
                 }
             }
         }
-        return prefix_rows;
+        return PermissionBody {
+            rows: prefix_rows,
+            action,
+        };
     };
     let description_rows =
         if !state.summary.is_empty() && state.command.as_deref() != Some(state.summary.as_str()) {
@@ -939,44 +1046,45 @@ fn body_rows_with_joiners(
         };
     const COLLAPSED_BODY: usize = 4;
     let total_details = detail_rows.len();
-    if !state.expanded && description_rows.len() + total_details > COLLAPSED_BODY + 1 {
-        let desc_keep = if state.details.is_some() {
-            // Keep the delivery mode and target visible even for a long message.
-            description_rows.len().min(COLLAPSED_BODY - 1)
+    let (desc_keep, detail_keep) =
+        if !state.expanded && description_rows.len() + total_details > COLLAPSED_BODY + 1 {
+            let desc_keep = if state.details.is_some() {
+                description_rows.len().min(COLLAPSED_BODY - 1)
+            } else {
+                COLLAPSED_BODY
+                    .saturating_sub(total_details)
+                    .min(description_rows.len())
+            };
+            (desc_keep, COLLAPSED_BODY - desc_keep)
         } else {
-            COLLAPSED_BODY
-                .saturating_sub(total_details)
-                .min(description_rows.len())
+            (description_rows.len(), total_details)
         };
-        let detail_keep = COLLAPSED_BODY - desc_keep;
-        let collapsed_truncated = desc_keep < description_rows.len() || detail_keep < total_details;
-        prefix_rows.extend(description_rows.into_iter().take(desc_keep));
-        prefix_rows.extend(detail_rows.into_iter().take(detail_keep));
-        if state.can_allow_session {
-            if let Some(label) = state.grant_label.as_deref() {
-                if child_agent_scope(state).is_some()
-                    || !non_mcp_scope_clearly_shown(state, label, collapsed_truncated, width)
-                {
-                    prefix_rows.extend(scope_rows(theme, state, label, width));
-                }
-            }
-        }
-        prefix_rows.extend(expand_hint(theme, width));
-        return prefix_rows;
+    let truncated = desc_keep < description_rows.len() || detail_keep < total_details;
+    let mut start = prefix_rows.len();
+    prefix_rows.extend(description_rows.into_iter().take(desc_keep));
+    if state.command.is_some() {
+        // A description provided by the model is not the command.
+        start = prefix_rows.len();
     }
-    prefix_rows.extend(description_rows);
-    prefix_rows.extend(detail_rows);
+    prefix_rows.extend(detail_rows.into_iter().take(detail_keep));
+    let action = start..prefix_rows.len();
     if state.can_allow_session {
         if let Some(label) = state.grant_label.as_deref() {
             if child_agent_scope(state).is_some()
                 || state.expanded
-                || !non_mcp_scope_clearly_shown(state, label, false, width)
+                || !non_mcp_scope_clearly_shown(state, label, truncated, width)
             {
                 prefix_rows.extend(scope_rows(theme, state, label, width));
             }
         }
     }
-    prefix_rows
+    if truncated {
+        prefix_rows.extend(expand_hint(theme, width));
+    }
+    PermissionBody {
+        rows: prefix_rows,
+        action,
+    }
 }
 
 fn text_point_at(

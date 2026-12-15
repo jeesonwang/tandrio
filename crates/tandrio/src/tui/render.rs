@@ -2817,7 +2817,20 @@ fn apply_timestamp(lines: &mut Vec<PaintedLine>, stamp: Option<&str>, width: usi
     }
     let line = &mut lines[0];
     let used: usize = line.spans.iter().map(|span| display_cols(&span.text)).sum();
-    let Some(padding) = content_w.checked_sub(used) else {
+    // Keep the usual eleven-column gutter. A relative date can borrow spare
+    // space from a short message, but must not overflow a full first line.
+    let compact;
+    let stamp = match stamp.strip_prefix("Yesterday ") {
+        Some(time) if width.saturating_sub(used) <= stamp.len() => {
+            compact = format!("Yday {time}");
+            compact.as_str()
+        }
+        _ => stamp,
+    };
+    let Some(padding) = width
+        .checked_sub(TIMESTAMP_COLS.max(stamp.len()))
+        .and_then(|space| space.checked_sub(used))
+    else {
         return;
     };
     if padding > 0 {
@@ -4189,7 +4202,7 @@ mod tests {
             "我是 **Tandrio**，一个 CLI 编程助手。我在这个 git 仓库里工作，可以通过文件读写、bash 命令、搜索等工具来帮你开发、修改和调试代码。",
             ts,
         );
-        let stamp = ts.format("%-I:%M %p").to_string();
+        let stamp = ts.format("%H:%M").to_string();
         let stamp = stamp.trim();
         let lines = render_transcript(&t, 80);
         for line in &lines {
@@ -5390,6 +5403,27 @@ diff --git a/script.sql b/script.sql
             .find(|s| s.text.contains("hello"))
             .expect("output body");
         assert_eq!(body.source_range, Some(0..5));
+    }
+
+    #[test]
+    fn yesterday_timestamp_keeps_its_date_in_a_tight_gutter() {
+        for (width, expected) in [(80, "Yesterday 23:59"), (40, "Yday 23:59")] {
+            let mut lines = vec![painted_line(
+                vec![PaintedSpan {
+                    text: "a".repeat(29),
+                    style: SpanStyle::default(),
+                    source_range: None,
+                }],
+                LineStyle::Plain,
+            )];
+            apply_timestamp(&mut lines, Some("Yesterday 23:59"), width);
+            let stamp = lines[0].timestamp.as_deref().unwrap();
+            assert_eq!(stamp.trim(), expected);
+            assert_eq!(
+                lines[0].spans.iter().map(|s| s.text.len()).sum::<usize>() + stamp.len(),
+                width
+            );
+        }
     }
 
     #[test]

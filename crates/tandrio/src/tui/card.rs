@@ -162,6 +162,13 @@ const ONCE_GUIDE_CHOICES: [PermissionChoice; 3] =
 
 const ONCE_CHOICES: [PermissionChoice; 2] = [CHOICE_ALLOW_ONCE, CHOICE_DENY];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PermissionFocus {
+    Composer,
+    Overlay,
+    Review,
+}
+
 pub(crate) struct PermissionCardState {
     pub(crate) prompt_id: Option<uuid::Uuid>,
     pub(crate) requirement: tools::PermissionRequirement,
@@ -169,6 +176,8 @@ pub(crate) struct PermissionCardState {
     pub(crate) can_guide: bool,
     pub(crate) grant_label: Option<String>,
     pub(crate) mcp_display: Option<tools::McpDisplay>,
+    /// Latched for this prompt until the user explicitly enters review.
+    pub(crate) focus: PermissionFocus,
     pub(crate) guidance_active: bool,
     pub(crate) guidance_editor: super::overlays::rename::RenameState,
     pub(crate) tool_name: String,
@@ -194,6 +203,7 @@ impl PermissionCardState {
             can_guide: false,
             grant_label: None,
             mcp_display: None,
+            focus: PermissionFocus::Review,
             guidance_active: false,
             guidance_editor: super::overlays::rename::RenameState {
                 buffer: String::new(),
@@ -311,7 +321,7 @@ impl PermissionCardState {
             theme,
             self.choices(),
             inner_width,
-            self.selected,
+            (self.focus == PermissionFocus::Review).then_some(self.selected),
             self.hovered,
         )
     }
@@ -528,7 +538,7 @@ pub(crate) fn permission_option_rows(
     theme: ThemePreference,
     choices: &[PermissionChoice],
     inner_width: usize,
-    selected: usize,
+    selected: Option<usize>,
     hovered: Option<usize>,
 ) -> Vec<PermissionOptionRenderRow> {
     let colors = theme.colors();
@@ -537,7 +547,7 @@ pub(crate) fn permission_option_rows(
     }
     let mut rows = Vec::new();
     for (index, choice) in choices.iter().enumerate() {
-        let is_selected = selected == index;
+        let is_selected = selected == Some(index);
         let is_hovered = hovered == Some(index);
         let row_bg = if is_selected {
             rgb(colors.slash_sel)
@@ -2492,8 +2502,13 @@ mod tests {
 
     #[test]
     fn permission_option_lines_put_selection_marker_before_number() {
-        let rows =
-            permission_option_rows(ThemePreference::Oscura, &PERMISSION_CHOICES, 40, 0, None);
+        let rows = permission_option_rows(
+            ThemePreference::Oscura,
+            &PERMISSION_CHOICES,
+            40,
+            Some(0),
+            None,
+        );
         assert_eq!(rows[0].option_index, 0);
         assert!(rows[0].text.starts_with("(●) 1. Allow once"));
 
@@ -2526,12 +2541,23 @@ mod tests {
 
     #[test]
     fn permission_option_lines_wrap_full_labels_when_narrow() {
-        let wide =
-            permission_option_rows(ThemePreference::Oscura, &PERMISSION_CHOICES, 40, 0, None);
+        let wide = permission_option_rows(
+            ThemePreference::Oscura,
+            &PERMISSION_CHOICES,
+            40,
+            Some(0),
+            None,
+        );
         assert!(wide[0].text.contains("1. ") && wide[0].text.contains("Allow once"));
         assert!(wide[0].text.contains('●'));
 
-        let mid = permission_option_rows(ThemePreference::Oscura, &PERMISSION_CHOICES, 20, 1, None);
+        let mid = permission_option_rows(
+            ThemePreference::Oscura,
+            &PERMISSION_CHOICES,
+            20,
+            Some(1),
+            None,
+        );
         let session_rows: Vec<_> = mid.iter().filter(|r| r.option_index == 1).collect();
         assert!(
             session_rows.len() >= 2,
@@ -2559,8 +2585,13 @@ mod tests {
             "guide_joined={guide_joined}"
         );
 
-        let tight =
-            permission_option_rows(ThemePreference::Oscura, &PERMISSION_CHOICES, 16, 0, None);
+        let tight = permission_option_rows(
+            ThemePreference::Oscura,
+            &PERMISSION_CHOICES,
+            16,
+            Some(0),
+            None,
+        );
         for row in &tight {
             assert!(UnicodeWidthStr::width(row.text.trim_end()) <= 16);
         }

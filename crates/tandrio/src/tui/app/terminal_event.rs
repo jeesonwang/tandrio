@@ -26,6 +26,94 @@ fn repeat_key_id(code: KeyCode) -> KeyCode {
 }
 
 impl TuiView {
+    // This path cannot submit an action, transfer focus or cancel a prompt.
+    // It also receives text captured before the first permission frame.
+    pub(crate) fn edit_behind_permission(&mut self, event: &Event) {
+        let Some(focus) = self.permission.as_ref().map(|s| s.focus) else {
+            return;
+        };
+        self.dirty = true;
+        match (focus, event) {
+            (PermissionFocus::Composer, Event::Key(key)) => {
+                self.edit_composer(*key);
+                self.sync_active_draft_version();
+            }
+            (PermissionFocus::Composer, Event::Paste(text)) => self.paste_into_composer(text),
+            (PermissionFocus::Overlay, _) if self.interrupted_editor().is_some() => {
+                self.edit_interrupted_overlay(event);
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_interrupted_overlay(&mut self, event: &Event) {
+        let ctx = OverlayCtx {
+            width: self.overlay_view_width(),
+            height: self.overlay_view_height(),
+            page_step: self.overlay_page_step(),
+            queued: &self.queued,
+            cwd: &self.cwd,
+            subagents: &self.subagents,
+        };
+        let overlays = &mut self.overlays;
+        if let Event::Key(key) = event {
+            if key.code == KeyCode::Backspace
+                || (overlays.rename.is_some()
+                    && matches!(
+                        key.code,
+                        KeyCode::Delete
+                            | KeyCode::Left
+                            | KeyCode::Right
+                            | KeyCode::Home
+                            | KeyCode::End
+                    ))
+            {
+                if let Some(history) = &mut overlays.prompt_history {
+                    history.handle_key(&mut overlays.modal_list, *key, 1);
+                } else {
+                    let _ = overlays.handle_key(*key, ctx);
+                }
+                return;
+            }
+        }
+        let text = match event {
+            Event::Paste(text) => normalize_single_line_paste(text),
+            Event::Key(key) if !has_edit_modifier(key) => match key.code {
+                KeyCode::Char(ch) if !ch.is_control() => ch.to_string(),
+                _ => return,
+            },
+            _ => return,
+        };
+        if let Some(rename) = &mut overlays.rename {
+            rename.insert_str(&text);
+        } else if let Some(history) = &mut overlays.prompt_history {
+            history.paste_query(&mut overlays.modal_list, &text);
+        } else {
+            overlays.push_query_chars(text.chars(), ctx);
+        }
+    }
+
+    fn paste_into_composer(&mut self, text: &str) {
+        self.cancel_esc_arm();
+        self.focus = Focus::Input;
+        let home = dirs::home_dir();
+        let paste_cwd = self.active_composer_cwd();
+        if let Some(paths) = image_paths_from_paste(text, &paste_cwd, home.as_deref()) {
+            for path in &paths {
+                let _ = self
+                    .input
+                    .insert_image(protocol::ImageRef::path(path.display().to_string()));
+            }
+            self.input.dismiss_slash();
+            self.input.dismiss_mention();
+        } else {
+            self.input.insert_str(text);
+        }
+        self.sync_active_draft_version();
+        self.sync_mention_list();
+        self.sync_queue_card_slot();
+    }
+
     #[cfg(test)]
     pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
         self.handle_crossterm_at(event, Instant::now())
@@ -64,10 +152,9 @@ impl TuiView {
                     if ((self.overlays.delete.is_some() || self.overlays.rewind.is_some())
                         && matches!(norm, KeyCode::Enter | KeyCode::Char('y')))
                         || self.suppressed_permission_repeats.contains(&norm)
-                        || self
-                            .permission
-                            .as_ref()
-                            .is_some_and(|state| !state.guidance_active)
+                        || self.permission.as_ref().is_some_and(|state| {
+                            !state.guidance_active && state.focus == PermissionFocus::Review
+                        })
                         || (self.permission.is_some()
                             && matches!(norm, KeyCode::Esc | KeyCode::Enter))
                     {
@@ -97,11 +184,31 @@ impl TuiView {
         }
         self.dirty = true;
         let input = match event {
-            Event::Key(key) if self.overlays.prompt_history.is_some() => {
+            Event::Key(key)
+                if self.permission.is_none() && self.overlays.prompt_history.is_some() =>
+            {
                 self.handle_prompt_history_key(key);
                 None
             }
             Event::Key(key) if permission_overlay::copy_selection_if_requested(self, &key) => None,
+            Event::Key(key)
+                if self
+                    .permission
+                    .as_ref()
+                    .is_some_and(|s| s.focus != PermissionFocus::Review)
+                    && !ctrl_char(&key, 'c') =>
+            {
+                if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+                    if self.permission_frame_drawn && key.kind == KeyEventKind::Press {
+                        if let Some(state) = self.permission.as_mut() {
+                            state.focus = PermissionFocus::Review;
+                        }
+                    }
+                } else {
+                    self.edit_behind_permission(&Event::Key(key));
+                }
+                None
+            }
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
                 if let Some(state) = self.permission.as_mut() {
                     state.expanded = !state.expanded;
@@ -227,11 +334,11 @@ impl TuiView {
                 }
                 None
             }
-            Event::Paste(_)
-                if self.permission.is_some()
-                    || self.overlays.delete.is_some()
-                    || self.overlays.rewind.is_some() =>
-            {
+            event @ Event::Paste(_) if self.permission.is_some() => {
+                self.edit_behind_permission(&event);
+                None
+            }
+            Event::Paste(_) if self.overlays.delete.is_some() || self.overlays.rewind.is_some() => {
                 None
             }
             Event::Paste(text) if self.overlays.prompt_history.is_some() => {
@@ -293,24 +400,7 @@ impl TuiView {
                 None
             }
             Event::Paste(text) => {
-                self.cancel_esc_arm();
-                self.focus = Focus::Input;
-                let home = dirs::home_dir();
-                let paste_cwd = self.active_composer_cwd();
-                if let Some(paths) = image_paths_from_paste(&text, &paste_cwd, home.as_deref()) {
-                    for path in &paths {
-                        let _ = self
-                            .input
-                            .insert_image(protocol::ImageRef::path(path.display().to_string()));
-                    }
-                    self.input.dismiss_slash();
-                    self.input.dismiss_mention();
-                } else {
-                    self.input.insert_str(&text);
-                }
-                self.sync_active_draft_version();
-                self.sync_mention_list();
-                self.sync_queue_card_slot();
+                self.paste_into_composer(&text);
                 None
             }
             Event::Mouse(mouse) => self.handle_mouse(mouse),
