@@ -150,7 +150,7 @@ pub(crate) fn estimate_with_source(
     let mut wire_field = crate::subagents::event_wire_bound(event, limit);
     if known_root_terminal {
         // The event carries one call ID, while two terminal updates also use
-        // the derived terminal ID. Each of three updates carries a session ID.
+        // the derived terminal ID.
         if let SessionEvent::ToolOutputDelta { call_id, .. }
         | SessionEvent::ToolOutputBytes { call_id, .. } = leaf
         {
@@ -166,12 +166,6 @@ pub(crate) fn estimate_with_source(
                     .saturating_mul(2),
             );
         }
-        if let Some(source) = source {
-            let id = &source.display_source().owner.session_id;
-            field = field.saturating_add(chat::projection_value_bound(id, limit).saturating_mul(3));
-            wire_field =
-                wire_field.saturating_add(chat::projection_wire_bound(id, limit).saturating_mul(3));
-        }
     }
     if flavor == ProtocolFlavor::V2
         && !child
@@ -186,10 +180,23 @@ pub(crate) fn estimate_with_source(
             ))
     {
         if let Some(source) = source {
+            let frozen = source.display_source();
+            // PromptStarted can queue both the user message and a state update
+            // before either is written. Both envelopes carry the session ID,
+            // even though only the user message gets a journal row.
+            if known_root_terminal || matches!(leaf, SessionEvent::PromptStarted { .. }) {
+                let envelopes = if known_root_terminal { 3 } else { 2 };
+                let id = &frozen.owner.session_id;
+                field = field.saturating_add(
+                    chat::projection_value_bound(id, limit).saturating_mul(envelopes),
+                );
+                wire_field = wire_field.saturating_add(
+                    chat::projection_wire_bound(id, limit).saturating_mul(envelopes),
+                );
+            }
             // Journal rows retain both the frozen source and the turn ID.
             // A queued event or a background task may outlive history_turn,
             // so the current retained state alone cannot pay these copies.
-            let frozen = source.display_source();
             let turn = frozen.owner.turn_id.as_deref().unwrap_or_default();
             let rows = if known_root_terminal { 3 } else { 1 };
             field = field.saturating_add(

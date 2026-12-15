@@ -2869,6 +2869,32 @@ async fn root_v2_terminal_long_escaped_session_id_remains_prepaid() {
             skill_name: None,
         })
         .unwrap();
+    // Both start notifications must fit the prompt's own workspace, before
+    // any terminal output is admitted. Only the user message is journaled.
+    let mut user = false;
+    let mut running = false;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !user || !running {
+            let frame = read_acp_frame(&mut client).await;
+            if frame["params"]["sessionId"] != session_id {
+                continue;
+            }
+            let update = &frame["params"]["update"];
+            user |= update["sessionUpdate"] == "user_message"
+                && update["messageId"] == "gateway-pressure";
+            running |= update["sessionUpdate"] == "state_update" && update["state"] == "running";
+        }
+        while admission.pending_claims_for_test() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "prompt start did not flush: user={user}, running={running}, consumer={:?}",
+            cell.consumer_failure()
+        )
+    });
     let display = scoped.display_id(protocol::DisplayKind::Assistant).unwrap();
     assert_eq!(display.source.owner.session_id, session_id);
     assert_eq!(
