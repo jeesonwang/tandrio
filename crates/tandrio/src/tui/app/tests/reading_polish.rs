@@ -234,7 +234,7 @@ fn polish_truncated_errors_show_a_status_detail_hint() {
 }
 
 #[test]
-fn polish_empty_overlays_are_compact_and_keep_complete_guidance() {
+fn polish_empty_overlays_keep_large_geometry_and_center_complete_guidance() {
     for (width, height) in [(42, 12), (52, 18), (80, 24), (118, 34)] {
         for (open, required) in [
             (
@@ -256,11 +256,30 @@ fn polish_empty_overlays_are_compact_and_keep_complete_guidance() {
             v.overlay(OverlayCommand::Open(open));
             v.draw().unwrap();
             let popup = v.overlays.modal_chrome.popup_area.unwrap();
-            assert!(
-                popup.height <= 10 && popup.height < height,
-                "{}",
-                v.test_backend()
+            let area = v.overlays.modal_chrome.available_area.unwrap();
+            let (expected, body, _) = crate::tui::modal_window::modal_regions(
+                area,
+                &crate::tui::modal_window::ModalSizing::large(),
+                &["Esc close"],
             );
+            assert_eq!(popup, expected, "{}", v.test_backend());
+            assert!(v.overlays.modal_chrome.close_button_rect.is_some());
+            assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
+            assert!(v.geometry.modal_row_hits.is_empty());
+            let occupied: Vec<_> = (body.y..body.bottom())
+                .filter(|&y| !buffer_row_in(&v, body, y).trim().is_empty())
+                .collect();
+            assert!(!occupied.is_empty());
+            let top = occupied[0] - body.y;
+            let bottom = body.bottom() - occupied.last().unwrap() - 1;
+            assert!(top.abs_diff(bottom) <= 1, "{}", v.test_backend());
+            for y in occupied {
+                let row = buffer_row_in(&v, body, y);
+                assert!(
+                    row.trim_start().len().abs_diff(row.trim_end().len()) <= 1,
+                    "{row:?}"
+                );
+            }
             let content = (popup.y + 1..popup.bottom() - 1)
                 .map(|y| {
                     buffer_row_in(&v, popup.inner(Margin::new(1, 0)), y)
@@ -323,12 +342,21 @@ fn polish_refresh_to_empty_dismisses_hidden_search_and_skills_can_reload() {
             _ => unreachable!(),
         };
         v.overlay(OverlayCommand::Open(open));
+        v.draw().unwrap();
+        let populated_area = v.overlays.modal_chrome.popup_area;
         v.handle_crossterm(key('/'));
         for ch in "needle".chars() {
             v.handle_crossterm(key(ch));
         }
+        v.draw().unwrap();
+        assert_eq!(v.overlays.modal_chrome.popup_area, populated_area);
+        assert!(buffer_has(&v, "No matches"));
+        assert!(!buffer_has(&v, "↓ results"));
+        assert!(buffer_has(&v, "Esc clear"));
         v.overlay(OverlayCommand::Refresh(empty.clone()));
         v.draw().unwrap();
+        assert_eq!(v.overlays.modal_chrome.popup_area, populated_area);
+        assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
         if kind == OverlayKind::Skills {
             assert!(buffer_has(&v, "r reload"));
             assert_eq!(v.handle_crossterm(key('r')), Some(InputEvent::SkillsReload));
@@ -550,14 +578,15 @@ fn polish_table_record_titles_and_empty_fields_keep_their_record_on_resize() {
 }
 
 #[test]
-fn polish_short_status_details_do_not_fill_the_card_with_blank_rows() {
+fn polish_short_status_details_stay_in_the_status_modal() {
     let mut v = TuiView::headless_for_test(52, 18);
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: vec![("error".into(), "Short error details.".into())],
     }));
     v.handle_crossterm(key_code(KeyCode::Right));
     v.draw().unwrap();
-    assert!(v.geometry.card_layout.as_ref().unwrap().outer.height <= 4);
+    assert!(v.overlays.modal_chrome.popup_area.is_some());
+    assert!(buffer_has(&v, "Status · error"));
     assert!(buffer_has(&v, "Short error details."));
 }
 
@@ -649,4 +678,230 @@ fn polish_narrow_tables_use_readable_labeled_records() {
     }
     let wide = crate::tui::render_entry_painted(&v.transcript.entries()[0], 100);
     assert!(wide.iter().any(|line| line.visual_text().contains('│')));
+}
+
+#[test]
+fn modal_hovers_follow_visible_rows_across_themes_without_selecting() {
+    for theme in [
+        ThemePreference::Terminal,
+        ThemePreference::Paper,
+        ThemePreference::Oscura,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+    ] {
+        for (w, h) in [(46, 14), (100, 32)] {
+            let mut v = TuiView::headless_for_test(w, h);
+            v.set_theme(theme);
+            v.set_input("typed text");
+            v.draw().unwrap();
+            let y = find_row(&v, "typed text").unwrap();
+            let x = buffer_row(&v, y).chars().position(|ch| ch == 't').unwrap() as u16;
+            let expected = if theme == ThemePreference::Terminal {
+                Color::Reset
+            } else {
+                rgb(theme.colors().fg)
+            };
+            assert_eq!(v.test_backend().buffer()[(x, y)].fg, expected);
+            v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+                snapshot: sample_snapshot(),
+            }));
+            v.draw().unwrap();
+            let selected = v.overlays.modal_list.selected;
+            let (_, hit, _) = v
+                .geometry
+                .modal_row_hits
+                .iter()
+                .find(|(idx, _, group)| *idx != selected && group.is_none())
+                .unwrap();
+            let (x, y) = (hit.x, hit.y);
+            let before = v.test_backend().buffer()[(x, y)].bg;
+            v.handle_crossterm(mouse_move(x, y));
+            assert!(v.dirty);
+            v.draw().unwrap();
+            assert_eq!(v.overlays.modal_list.selected, selected);
+            assert_eq!(
+                v.test_backend().buffer()[(x, y)].bg,
+                rgb(theme.colors().permission_hover)
+            );
+            v.handle_crossterm(mouse_move(x, 0));
+            v.draw().unwrap();
+            assert_eq!(v.test_backend().buffer()[(x, y)].bg, before);
+        }
+    }
+}
+
+#[test]
+fn settings_and_help_show_no_phantom_results_or_commands() {
+    for open in [
+        OverlayOpen::Help {
+            session_id: "test".into(),
+        },
+        OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        },
+    ] {
+        let mut v = TuiView::headless_for_test(90, 26);
+        v.overlay(OverlayCommand::Open(open));
+        v.handle_crossterm(Event::Paste("/zzz_no_hits".into()));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "0 / "));
+        assert!(buffer_has(&v, "No matches"));
+        assert!(buffer_has(&v, "Esc clear"));
+        assert!(!buffer_has(&v, "↓ results"));
+        assert!(v.geometry.modal_row_hits.is_empty());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+    }
+}
+
+#[test]
+fn workspace_paths_and_permission_limit_are_visible() {
+    let mut v = TuiView::headless_for_test(105, 28);
+    v.config_path = Some("/custom/tandrio/config.toml".into());
+    v.skill_user_dir = Some("/custom/tandrio".into());
+    v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: vec![] }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "/custom/tandrio/config.toml"));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Skills { items: vec![] }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "/custom/tandrio/skills"));
+    let mut snapshot = sample_snapshot();
+    snapshot.permission_limited = true;
+    snapshot.permission_bypass = true;
+    for w in [24, 32, 46, 80] {
+        let mut v = TuiView::headless_for_test(w, 16);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+            snapshot: snapshot.clone(),
+        }));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "limited"), "{}", v.test_backend());
+    }
+}
+
+#[test]
+fn mcp_expansion_wraps_long_errors_and_tool_names_with_scroll() {
+    let mut v = TuiView::headless_for_test(48, 12);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
+        servers: vec![McpsOverlayRow {
+            name: "demo".into(),
+            status: McpServerStatus::Failed,
+            tool_count: 1,
+            last_error: Some(format!("START_ERROR {} END_ERROR", "内容很长 ".repeat(36))),
+            tools: vec![format!("{} TAIL_TOOL", "long-tool-".repeat(12))],
+        }],
+    }));
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "START_ERROR"));
+    for _ in 0..24 {
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+    }
+    assert!(buffer_has(&v, "TAIL_TOOL"), "{}", v.test_backend());
+    assert!(v.overlays.modal_list.detail_scroll > 0);
+}
+
+#[test]
+fn skill_detail_pages_cover_every_line_in_both_directions() {
+    let mut view = TuiView::headless_for_test(36, 9);
+    let mut skill = overlay_skill(true, true);
+    let markers: Vec<_> = (0..12)
+        .map(|i| format!("Line{i:02}_0123456789abcdef"))
+        .collect();
+    skill.description = markers.join(" ");
+    view.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: vec![overlay_item(skill, SkillModalGroup::User)],
+    }));
+    view.handle_crossterm(key_code(KeyCode::Right));
+    for code in [KeyCode::PageDown, KeyCode::PageUp] {
+        let mut seen = String::new();
+        for _ in 0..10 {
+            view.draw().unwrap();
+            seen.push_str(&buffer_text(&view));
+            view.handle_crossterm(key_code(code));
+        }
+        for marker in &markers {
+            assert!(
+                seen.contains(marker),
+                "missing {marker} while paging {code:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_count_ignores_folding_and_escape_describes_the_next_action() {
+    let mut view = TuiView::headless_for_test(82, 24);
+    view.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    view.draw().unwrap();
+    view.handle_crossterm(key_code(KeyCode::Up));
+    view.handle_crossterm(key_code(KeyCode::Left));
+    view.handle_crossterm(key('/'));
+    view.draw().unwrap();
+    assert!(buffer_has(&view, "9 / 9"));
+    assert!(!buffer_has(&view, "Permission mode"));
+    for ch in "theme".chars() {
+        view.handle_crossterm(key(ch));
+    }
+    view.handle_crossterm(key_code(KeyCode::Down));
+    view.draw().unwrap();
+    assert!(buffer_has(&view, "1 / 9") && buffer_has(&view, "Esc clear"));
+    view.handle_crossterm(key_code(KeyCode::Esc));
+    view.draw().unwrap();
+    assert!(buffer_has(&view, "Esc close"));
+}
+
+#[test]
+fn compact_permission_and_status_cards_preserve_explanations() {
+    for width in [45, 52] {
+        let mut view = TuiView::headless_for_test(width, 14);
+        view.overlay(OverlayCommand::Open(OverlayOpen::Permissions {
+            current: shell::PermissionMode::Default,
+            configured: shell::PermissionMode::Default,
+        }));
+        view.draw().unwrap();
+        let y = find_row(&view, "auto").unwrap();
+        assert!(
+            buffer_row(&view, y).contains("safe tools")
+                || buffer_row(&view, y).contains("Safe tools"),
+            "{}",
+            view.test_backend()
+        );
+        view.overlay(OverlayCommand::Open(OverlayOpen::Status {
+            lines: vec![("cwd".into(), "/work".into())],
+        }));
+        view.draw().unwrap();
+        assert!(buffer_has(&view, "→ details"), "{}", view.test_backend());
+    }
+}
+
+#[test]
+fn resume_directory_error_keeps_heading_and_scrolls_to_the_end() {
+    use crate::ui::{ResumeScanStatus, ResumeScanUpdate};
+    let mut view = TuiView::headless_for_test(36, 9);
+    view.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: true,
+        entries: vec![],
+    }));
+    view.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Scan(ResumeScanUpdate {
+            generation: 1,
+            status: ResumeScanStatus::DirectoryError(format!(
+                "FIRST {} LAST",
+                "directory/".repeat(80)
+            )),
+        }),
+    )));
+    view.draw().unwrap();
+    assert!(buffer_has(&view, "Could not read sessions") && buffer_has(&view, "FIRST"));
+    view.handle_crossterm(key_code(KeyCode::PageDown));
+    view.draw().unwrap();
+    assert!(!buffer_has(&view, "FIRST"));
+    view.handle_crossterm(key_code(KeyCode::End));
+    view.draw().unwrap();
+    assert!(buffer_has(&view, "Could not read sessions") && buffer_has(&view, "LAST"));
+    view.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(!view.overlay_open(OverlayKind::Resume));
 }

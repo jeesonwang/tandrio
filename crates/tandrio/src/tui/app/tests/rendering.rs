@@ -1233,7 +1233,7 @@ fn help_compact_footer_does_not_advertise_enter() {
 }
 
 #[test]
-fn short_model_card_pages_and_thumb_use_visible_height() {
+fn short_model_modal_pages_and_thumb_use_visible_height() {
     let mut overlay = sample_model_overlay();
     overlay.entries = (0..20)
         .map(|i| {
@@ -1249,7 +1249,7 @@ fn short_model_card_pages_and_thumb_use_visible_height() {
         entries: overlay.entries,
     }));
     v.draw().unwrap();
-    let height = v.geometry.card_layout.as_ref().unwrap().body.height;
+    let height = v.overlays.modal_chrome.picker_viewport.unwrap().height;
     assert_eq!(v.overlay_page_step(), height as i32);
     v.handle_crossterm(key_code(KeyCode::PageDown));
     v.draw().unwrap();
@@ -1258,7 +1258,7 @@ fn short_model_card_pages_and_thumb_use_visible_height() {
         v.handle_crossterm(key_code(KeyCode::Down));
     }
     v.draw().unwrap();
-    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    let body = v.overlays.modal_chrome.picker_viewport.unwrap();
     assert_eq!(
         v.test_backend().buffer()[(body.right() - 1, body.bottom() - 1)].symbol(),
         "█"

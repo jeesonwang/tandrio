@@ -1710,7 +1710,7 @@ fn slash_completion_explains_navigation_completion_and_dismissal() {
     assert!(v.slash_card_open());
     assert_eq!(
         buffer_row(&v, footer_row(&v)).trim(),
-        "↑/↓ select · Tab complete · Esc close"
+        "↑/↓ select · Tab complete · Enter run · Esc close"
     );
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
@@ -2154,7 +2154,7 @@ fn slash_card_highlights_matching_characters_and_dims_help() {
 }
 
 #[test]
-fn slash_card_includes_skill_rows_after_builtins() {
+fn slash_card_includes_skill_prefix_before_fuzzy_commands() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_skill_slash_entries(&[SkillSlashEntry {
         command: "/review".into(),
@@ -2171,11 +2171,9 @@ fn slash_card_includes_skill_rows_after_builtins() {
     assert!(buffer_has(&v, "/reload"), "{}", buffer_text(&v));
     assert!(buffer_has(&v, "/rename"), "{}", buffer_text(&v));
     assert!(buffer_has(&v, "/review"), "{}", buffer_text(&v));
-    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
-    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
-    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
-    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
-    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    for _ in 0..4 {
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    }
     assert_eq!(
         v.input.selected_slash().as_ref().map(|e| e.command()),
         Some("/review")

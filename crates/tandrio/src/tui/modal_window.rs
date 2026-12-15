@@ -124,9 +124,44 @@ pub struct ModalWindowState {
     pub popup_area: Option<Rect>,
     pub close_button_rect: Option<Rect>,
     pub search_bar_rect: Option<Rect>,
+    pub picker_viewport: Option<Rect>,
     pub resume_tab_rects: Option<[Rect; 2]>,
+    pub resume_delete_target: Option<std::path::PathBuf>,
+    pub resume_delete_presented_at: Option<std::time::Instant>,
+    pub error_scroll: Option<ErrorScroll>,
     /// Checked against the current frame's geometry, including after a resize.
     pub pointer_position: Option<Position>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ErrorScroll {
+    offset: usize,
+    max: usize,
+    page: usize,
+}
+
+impl ErrorScroll {
+    pub(crate) fn scroll(&mut self, delta: i32) {
+        let step = self.page.max(1) as i32;
+        self.offset = self
+            .offset
+            .saturating_add_signed(delta.clamp(-step, step) as isize)
+            .min(self.max);
+    }
+
+    pub(crate) fn handle_key(&mut self, key: crossterm::event::KeyCode) -> bool {
+        use crossterm::event::KeyCode;
+        match key {
+            KeyCode::Up => self.scroll(-1),
+            KeyCode::Down => self.scroll(1),
+            KeyCode::PageUp => self.scroll(-(self.page as i32)),
+            KeyCode::PageDown => self.scroll(self.page as i32),
+            KeyCode::Home => self.offset = 0,
+            KeyCode::End => self.offset = self.max,
+            _ => return false,
+        }
+        true
+    }
 }
 
 impl ModalWindowState {
@@ -139,7 +174,111 @@ pub struct ModalContentArea {
     pub content: Rect,
 }
 
-/// A content-sized empty state with complete, wrapped guidance and useful shortcuts.
+/// Hover is visual only. Keep the keyboard selection and its marker intact.
+pub(crate) fn highlight_hover(theme: ThemePreference, buf: &mut Buffer, rect: Rect) {
+    let colors = theme.colors();
+    let rect = rect.intersection(buf.area);
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            let cell = &mut buf[(x, y)];
+            if cell.bg == rgb(colors.select_bg) || cell.bg == rgb(colors.slash_sel) {
+                cell.modifier.insert(Modifier::UNDERLINED);
+            } else {
+                cell.set_bg(rgb(colors.permission_hover));
+            }
+        }
+    }
+}
+
+/// The same viewport drives painting, scrolling and mouse targets.
+pub(crate) fn paint_picker_rows(
+    theme: ThemePreference,
+    frame: &mut Frame<'_>,
+    body: Rect,
+    hits: &mut Vec<(usize, Rect, Option<String>)>,
+    indices: &[usize],
+    selected: Option<usize>,
+    mut line: impl FnMut(usize, usize, bool) -> Line<'static>,
+) {
+    let visible = body.height as usize;
+    let focus = selected
+        .and_then(|i| indices.iter().position(|&j| i == j))
+        .unwrap_or(0);
+    let offset = focus
+        .saturating_sub(visible / 2)
+        .min(indices.len().saturating_sub(visible));
+    let thumb = super::card::scrollbar_thumb(offset, indices.len(), visible);
+    let width = body.width.saturating_sub(u16::from(thumb.is_some()));
+    for (y, &index) in indices.iter().skip(offset).take(visible).enumerate() {
+        let rect = Rect::new(body.x, body.y + y as u16, width, 1);
+        frame.render_widget(line(index, width as usize, selected == Some(index)), rect);
+        hits.push((index, rect, None));
+    }
+    if let Some(thumb) = thumb {
+        super::card::paint_overlay_scrollbar(theme, frame, body, thumb);
+    }
+}
+
+pub(crate) fn paint_details(
+    theme: ThemePreference,
+    frame: &mut Frame<'_>,
+    body: Rect,
+    scroll: &mut usize,
+    lines: Vec<Line<'static>>,
+) {
+    let visible = body.height as usize;
+    *scroll = (*scroll).min(lines.len().saturating_sub(visible));
+    let thumb = super::card::scrollbar_thumb(*scroll, lines.len(), visible);
+    for (y, line) in lines.into_iter().skip(*scroll).take(visible).enumerate() {
+        frame.render_widget(line, Rect::new(body.x, body.y + y as u16, body.width, 1));
+    }
+    if let Some(thumb) = thumb {
+        super::card::paint_overlay_scrollbar(theme, frame, body, thumb);
+    }
+}
+
+/// Keep the failure visible even when the diagnostic spans several screens.
+pub(crate) fn render_read_error(
+    theme: ThemePreference,
+    frame: &mut Frame<'_>,
+    chrome: &mut ModalWindowState,
+    area: Rect,
+    heading: &str,
+    message: &str,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let message = tools::sanitize_display_text(message);
+    let width = area.width as usize;
+    let header = wrap_display(heading, width);
+    let lines = wrap_display(&message, width.saturating_sub(1).max(1));
+    if header.len() + lines.len() + usize::from(area.height >= 8) <= area.height as usize {
+        chrome.error_scroll = None;
+        render_centered_status(theme, frame.buffer_mut(), area, &[heading, &message]);
+        return;
+    }
+    let height = (header.len() as u16).min(area.height.saturating_sub(1).max(1));
+    frame.render_widget(
+        Paragraph::new(header.join("\n"))
+            .centered()
+            .style(Modifier::BOLD),
+        Rect::new(area.x, area.y, area.width, height),
+    );
+    let body = Rect::new(area.x, area.y + height, area.width, area.height - height);
+    let scroll = chrome.error_scroll.get_or_insert_with(ErrorScroll::default);
+    scroll.page = body.height as usize;
+    scroll.max = lines.len().saturating_sub(scroll.page);
+    paint_details(
+        theme,
+        frame,
+        body,
+        &mut scroll.offset,
+        lines.into_iter().map(Line::from).collect(),
+    );
+}
+
+/// Keep the list viewport in place when there are no rows to navigate.
 pub(crate) fn render_empty_modal(
     theme: ThemePreference,
     frame: &mut Frame<'_>,
@@ -148,46 +287,59 @@ pub(crate) fn render_empty_modal(
     messages: &[&str],
     shortcuts: &[&str],
 ) {
-    let colors = theme.colors();
     let area = state.available_area.unwrap_or_else(|| frame.area());
-    let mut sizing = ModalSizing::compact();
-    let (_, content, _) = modal_regions(area, &sizing, shortcuts);
-    let lines: Vec<_> = messages
-        .iter()
-        .enumerate()
-        .flat_map(|(index, message)| {
-            let style = if index == 0 {
-                Style::default()
-                    .fg(rgb(colors.fg))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(rgb(colors.dim))
-            };
-            wrap_display(message, content.width as usize)
-                .into_iter()
-                .map(move |line| Line::styled(line, style))
-        })
-        .collect();
-    sizing.max_height = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(4)
-        .max(6);
     let cfg = ModalWindowConfig {
         title,
         shortcuts,
-        sizing,
+        sizing: ModalSizing::large(),
     };
     if let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, state, &cfg) {
-        if lines.len() > areas.content.height as usize {
-            let hint = wrap_display("Resize to read all details.", areas.content.width as usize);
-            frame.render_widget(
-                Paragraph::new(hint.join("\n")).style(Style::default().fg(rgb(colors.dim))),
-                areas.content,
-            );
-        } else {
-            frame.render_widget(Paragraph::new(lines), areas.content);
-        }
+        render_centered_status(theme, frame.buffer_mut(), areas.content, messages);
     }
+}
+
+/// Center the heading and wrapped guidance within the available body, below
+/// any tabs or search bar. Leave space between them on taller terminals.
+pub(crate) fn render_centered_status(
+    theme: ThemePreference,
+    buf: &mut Buffer,
+    area: Rect,
+    messages: &[&str],
+) {
+    if area.is_empty() {
+        return;
+    }
+    let colors = theme.colors();
+    let heading = Style::default()
+        .fg(rgb(colors.fg))
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(rgb(colors.dim));
+    let mut lines = Vec::new();
+    for (index, text) in messages.iter().enumerate() {
+        let style = if index == 0 { heading } else { dim };
+        if index == 1 && area.height >= 8 {
+            lines.push(Line::default());
+        }
+        lines.extend(
+            wrap_display(text, area.width as usize)
+                .into_iter()
+                .map(|s| Line::styled(s, style)),
+        );
+    }
+    if lines.len() > area.height as usize {
+        lines = wrap_display("Resize to read all details.", area.width as usize)
+            .into_iter()
+            .map(|s| Line::styled(s, dim))
+            .collect();
+    }
+    let height = lines.len().min(area.height as usize) as u16;
+    let body = Rect::new(
+        area.x,
+        area.y + (area.height - height) / 2,
+        area.width,
+        height,
+    );
+    Paragraph::new(lines).centered().render(body, buf);
 }
 
 fn dim_with_gutter(available: u16, max_gutter: u16, min_keep: u16) -> u16 {
@@ -282,6 +434,8 @@ pub fn render_modal_window(
     config: &ModalWindowConfig<'_>,
 ) -> Option<ModalContentArea> {
     let colors = theme.colors();
+    state.picker_viewport = None;
+    state.resume_delete_target = None;
     let (modal_area, content, footer) = modal_regions(area, &config.sizing, config.shortcuts);
     if modal_area.width < 20 || modal_area.height < 6 {
         state.popup_area = Some(area);
@@ -310,7 +464,24 @@ pub fn render_modal_window(
     state.search_bar_rect = None;
     state.resume_tab_rects = None;
     state.popup_area = Some(modal_area);
-    clear_overlay_area(buf, modal_area);
+    // Keep complete context rows above/below the dialog. Clear both gutters
+    // alongside it so fragments of the composer or a wide glyph cannot leak.
+    let band = Rect::new(area.x, modal_area.y, area.width, modal_area.height);
+    clear_overlay_area(buf, band);
+    Block::default()
+        .style(Style::default().bg(rgb(colors.background)))
+        .render(band, buf);
+    for rect in [
+        Rect::new(area.x, area.y, area.width, modal_area.y - area.y),
+        Rect::new(
+            area.x,
+            modal_area.bottom(),
+            area.width,
+            area.bottom() - modal_area.bottom(),
+        ),
+    ] {
+        buf.set_style(rect, Style::default().add_modifier(Modifier::DIM));
+    }
     Block::default()
         .style(
             Style::default()
@@ -339,18 +510,12 @@ pub fn render_modal_window(
     block.render(modal_area, buf);
     render_close_button(theme, buf, modal_area, state);
 
-    let compact_line = compact_footer_line(config.title, config.shortcuts, footer.width as usize);
-    let compact = [compact_line.as_str()];
-    render_footer(
-        theme,
-        buf,
-        footer,
-        if modal_area.height < 16 {
-            &compact
-        } else {
-            config.shortcuts
-        },
-    );
+    if modal_area.height < 16 {
+        let line = compact_footer_line(config.title, config.shortcuts, footer.width as usize);
+        render_footer(theme, buf, footer, &[&line]);
+    } else {
+        render_footer(theme, buf, footer, config.shortcuts);
+    }
     Some(ModalContentArea { content })
 }
 
@@ -369,15 +534,52 @@ fn compact_footer_line(title: &str, shortcuts: &[&str], footer_width: usize) -> 
     if title.starts_with("Delete") {
         return "y/n · Esc".into();
     }
-    let action = shortcuts
-        .iter()
-        .copied()
-        .find(|s| s.starts_with("Enter") || *s == "↓ results" || *s == "r reload");
+    let full = shortcuts.join(" · ");
+    if full.width() <= footer_width {
+        return full;
+    }
+    let action = shortcuts.iter().copied().find(|s| {
+        s.starts_with("Enter")
+            || *s == "↓ results"
+            || *s == "r retry"
+            || *s == "r reload"
+            || *s == "←/→/Tab page"
+            || *s == "PgDn review"
+            || *s == "Tab retry"
+    });
     let esc = shortcuts
         .iter()
         .copied()
         .find(|s| s.contains("Esc"))
         .unwrap_or("Esc");
+    if let Some(detail) = shortcuts.iter().find(|s| {
+        matches!(
+            **s,
+            "←/→ expand" | "→ details" | "→ paths" | "↑/↓ scroll" | "PgUp/PgDn details"
+        )
+    }) {
+        let key = match *detail {
+            "←/→ expand" => "→ expand",
+            "PgUp/PgDn details" => "PgDn more",
+            other => other,
+        };
+        let mut parts = vec![key];
+        if let Some(action) = action {
+            parts.push(action);
+        }
+        parts.push(esc);
+        let long = parts.join(" · ");
+        if long.width() <= footer_width {
+            return long;
+        }
+        if let Some(action) = action {
+            parts[1] = action.split_whitespace().next().unwrap_or(action);
+            let short = parts.join(" · ");
+            if short.width() <= footer_width {
+                return short;
+            }
+        }
+    }
     match action {
         None => esc.to_string(),
         Some(action) => {
@@ -386,7 +588,12 @@ fn compact_footer_line(title: &str, shortcuts: &[&str], footer_width: usize) -> 
                 long
             } else {
                 let key = action.split_whitespace().next().unwrap_or(action);
-                format!("{key} · Esc")
+                let short = format!("{key} · {esc}");
+                if short.width() <= footer_width {
+                    short
+                } else {
+                    format!("{key} · Esc")
+                }
             }
         }
     }
@@ -737,6 +944,48 @@ pub fn render_search_bar(
         return Some(Position::new(cursor_x, area.y));
     }
     None
+}
+
+/// Keep the caret inside the editable part and count entries, not group headings.
+pub(crate) fn paint_list_search(
+    theme: ThemePreference,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    list: &super::modal_list::ModalListState,
+    rows: &[super::modal_list::VisibleRow],
+    groups: &[super::modal_list::ModalGroup<'_>],
+) {
+    let total = groups.iter().map(|g| g.items.len()).sum();
+    let matches = if list.query.is_empty() {
+        total
+    } else {
+        rows.iter().filter(|row| !row.is_header()).count()
+    };
+    paint_counted_search(theme, frame, area, list, matches, total);
+}
+
+pub(crate) fn paint_counted_search(
+    theme: ThemePreference,
+    frame: &mut Frame<'_>,
+    mut area: Rect,
+    list: &super::modal_list::ModalListState,
+    matches: usize,
+    total: usize,
+) {
+    if !list.query.is_empty() || list.search_active {
+        let count = format!("{matches} / {total} ");
+        let width = count.len() as u16;
+        if area.width >= width + 16 {
+            area.width -= width + 1;
+            frame.buffer_mut().set_string(
+                area.right() + 1,
+                area.y,
+                count,
+                Style::default().fg(rgb(theme.colors().dim)),
+            );
+        }
+    }
+    paint_search_bar(theme, frame, area, &list.query, list.search_active);
 }
 
 pub fn paint_search_bar(

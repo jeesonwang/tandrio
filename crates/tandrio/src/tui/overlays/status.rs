@@ -122,7 +122,7 @@ pub(crate) fn row(
     if inner_width == 0 {
         return Line::default();
     }
-    let is_model = label == "model";
+    let is_model = label.trim_end() == "model";
     let label = truncate_ellipsis(label, inner_width);
     let mut spans = vec![Span::styled(
         label.clone(),
@@ -164,16 +164,86 @@ fn model_value_that_fits(value: &str, budget: usize) -> String {
     id.to_string()
 }
 
-pub(crate) fn render(
+pub(crate) fn draw(
     theme: ThemePreference,
-    state: &StatusState,
-    content_w: usize,
-) -> Vec<Line<'static>> {
-    state
+    frame: &mut ratatui::Frame<'_>,
+    chrome: &mut crate::tui::modal_window::ModalWindowState,
+    hits: &mut Vec<(usize, ratatui::layout::Rect, Option<String>)>,
+    state: &mut StatusState,
+) {
+    use crate::tui::modal_window::{
+        paint_details, paint_picker_rows, render_modal_window, ModalSizing, ModalWindowConfig,
+    };
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
+    let title = state
         .lines
-        .iter()
-        .map(|(label, value)| row(theme, label, value, content_w))
-        .collect()
+        .get(state.selected)
+        .filter(|_| state.expanded)
+        .map(|(key, _)| format!("Status · {key}"))
+        .unwrap_or_else(|| "Status".to_owned());
+    let shortcuts: &[&str] = if state.lines.is_empty() {
+        &["Esc close"]
+    } else if state.expanded {
+        &["↑/↓ scroll", "Enter copy", "←/Esc back"]
+    } else {
+        &["↑/↓ select", "→ details", "Enter copy value", "Esc close"]
+    };
+    let config = ModalWindowConfig {
+        title: &title,
+        shortcuts,
+        sizing: ModalSizing::large(),
+    };
+    let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &config) else {
+        return;
+    };
+    chrome.picker_viewport = Some(areas.content);
+    if state.lines.is_empty() {
+        crate::tui::modal_window::render_centered_status(
+            theme,
+            frame.buffer_mut(),
+            areas.content,
+            &["No session information"],
+        );
+    } else if state.expanded {
+        let lines = detail_lines(theme, state, areas.content.width.saturating_sub(1) as usize);
+        paint_details(theme, frame, areas.content, &mut state.detail_scroll, lines);
+    } else {
+        let indices = (0..state.lines.len()).collect::<Vec<_>>();
+        let label_width = state
+            .lines
+            .iter()
+            .map(|(label, _)| label.width())
+            .max()
+            .unwrap_or(0)
+            .min(areas.content.width as usize / 2);
+        paint_picker_rows(
+            theme,
+            frame,
+            areas.content,
+            hits,
+            &indices,
+            Some(state.selected),
+            |i, width, selected| {
+                let (label, value) = &state.lines[i];
+                let mut line = row(
+                    theme,
+                    &format!("{label:<label_width$}"),
+                    value,
+                    width.saturating_sub(2),
+                );
+                line.spans
+                    .insert(0, Span::raw(if selected { "› " } else { "  " }));
+                if selected {
+                    line = line.style(
+                        Style::default()
+                            .bg(rgb(theme.colors().select_bg))
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    );
+                }
+                line
+            },
+        );
+    }
 }
 
 #[cfg(test)]

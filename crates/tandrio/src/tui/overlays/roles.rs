@@ -167,6 +167,15 @@ impl RolesOverlayState {
         }
     }
 
+    pub(crate) fn hover_rect(&self, pos: Position) -> Option<Rect> {
+        self.hits
+            .category_hits
+            .iter()
+            .chain(&self.hits.role_hits)
+            .find(|(_, rect)| rect.contains(pos))
+            .map(|(_, rect)| *rect)
+    }
+
     pub(crate) fn handle_click(&mut self, pos: Position) -> bool {
         if self.detail_scroll.is_some() {
             return false;
@@ -381,6 +390,9 @@ impl RolesOverlayState {
             let content = areas.content;
             let lines = self.render_at(theme, content);
             frame.render_widget(Paragraph::new(lines), content);
+            if let Some(rect) = chrome.pointer_position.and_then(|pos| self.hover_rect(pos)) {
+                crate::tui::modal_window::highlight_hover(theme, frame.buffer_mut(), rect);
+            }
         }
     }
 
@@ -453,7 +465,22 @@ impl RolesOverlayState {
             self.hits.list_area = Some(area);
         }
         let list_width = width.saturating_sub(if wide { SIDEBAR_WIDTH } else { 0 });
-        let search = format_search_row(&self.query, list_width);
+        let count = format!("  {} / {}", self.matches.len(), self.counts[self.category]);
+        let mut search = if !self.query.is_empty() && list_width >= count.len() + 16 {
+            format_search_row(&self.query, list_width - count.len())
+        } else {
+            format_search_row(&self.query, list_width)
+        };
+        if !self.query.is_empty() && list_width >= count.len() + 16 {
+            search.push_span(Span::styled(
+                format!(
+                    "{:>width$}",
+                    count,
+                    width = list_width.saturating_sub(search.width())
+                ),
+                dim_style(theme),
+            ));
+        }
         if height > lines.len() + 1 {
             if wide {
                 let y = area.y.saturating_add(lines.len() as u16);
@@ -515,8 +542,9 @@ impl RolesOverlayState {
                     list_focused,
                 )
             });
-            if self.matches.is_empty() && row == 0 {
-                entry = styled_row(empty_message, list_width);
+            if self.matches.is_empty() && row == list_rows.saturating_sub(1) / 2 {
+                let pad = list_width.saturating_sub(empty_message.width()) / 2;
+                entry = styled_row(&format!("{}{empty_message}", " ".repeat(pad)), list_width);
             }
             lines.push(with_category(theme, entry, wide.then_some(row + 1), self));
         }

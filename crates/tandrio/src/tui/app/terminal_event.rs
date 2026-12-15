@@ -26,8 +26,34 @@ fn repeat_key_id(code: KeyCode) -> KeyCode {
 }
 
 impl TuiView {
+    #[cfg(test)]
     pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
+        self.handle_crossterm_at(event, Instant::now())
+    }
+
+    pub(crate) fn handle_crossterm_at(
+        &mut self,
+        event: Event,
+        captured_at: Instant,
+    ) -> Option<InputEvent> {
         if let Event::Key(key) = &event {
+            // The event loop can paint between two keys already queued by the reader.
+            if self.permission.is_none()
+                && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                && self
+                    .overlays
+                    .resume
+                    .as_ref()
+                    .is_some_and(|s| s.pending_delete)
+                && (key.kind == KeyEventKind::Repeat
+                    || self
+                        .overlays
+                        .modal_chrome
+                        .resume_delete_presented_at
+                        .is_some_and(|at| captured_at < at))
+            {
+                return None;
+            }
             let norm = repeat_key_id(key.code);
             match key.kind {
                 KeyEventKind::Release => {
@@ -221,7 +247,12 @@ impl TuiView {
                     || self.overlays.settings.is_some()
                     || self.overlays.skills.is_some()
                     || self.overlays.mcps.is_some()
-                    || self.overlays.agents.is_some() =>
+                    || self.overlays.agents.is_some()
+                    || self
+                        .overlays
+                        .model
+                        .as_ref()
+                        .is_some_and(model_overlay::ModelState::is_modal) =>
             {
                 let normalized = normalize_single_line_paste(&text);
                 let page_step = self.overlay_page_step();

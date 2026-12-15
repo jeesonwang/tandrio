@@ -132,15 +132,41 @@ pub(crate) fn render(
             let short = match mode {
                 shell::PermissionMode::Default => "Ask first",
                 shell::PermissionMode::AcceptEdits => "Allow edits",
-                shell::PermissionMode::Auto => "Workspace edits + safe tools",
+                shell::PermissionMode::Auto
+                    if available >= "Workspace edits + safe tools".len() =>
+                {
+                    "Workspace edits + safe tools"
+                }
+                shell::PermissionMode::Auto if available >= "Edits + safe tools".len() => {
+                    "Edits + safe tools"
+                }
+                shell::PermissionMode::Auto => "Safe tools",
                 shell::PermissionMode::Bypass => "Skip prompts",
             };
-            let detail = if state.configured != state.current && *mode == state.configured {
+            let limited = state.configured != state.current && *mode == state.configured;
+            if limited && available < "Limited".len() {
+                return plain_selection_row_with_detail(
+                    theme,
+                    &format!("· Limited: {token}"),
+                    "",
+                    content_w,
+                    false,
+                );
+            }
+            let detail = if limited {
                 if available >= "Limited by workspace trust".len() {
                     "Limited by workspace trust"
                 } else {
                     "Limited"
                 }
+            } else if short.len() > available && *mode == shell::PermissionMode::Auto {
+                return plain_selection_row_with_detail(
+                    theme,
+                    &format!("{prefix}{token}"),
+                    short,
+                    content_w,
+                    true,
+                );
             } else if detail.len() <= available {
                 *detail
             } else {

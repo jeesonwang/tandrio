@@ -12,6 +12,27 @@ impl TuiView {
         self.permission_press = None;
     }
 
+    fn hover_rect(&self, point: Position) -> Option<Rect> {
+        if let Some(agents) = self.overlays.agents.as_ref() {
+            return agents.hover_rect(point);
+        }
+        if self.modal_is_open() {
+            return self
+                .geometry
+                .modal_row_hits
+                .iter()
+                .find(|(_, r, _)| r.contains(point))
+                .map(|(_, r, _)| *r);
+        }
+        self.geometry
+            .card_layout
+            .as_ref()?
+            .row_hits
+            .iter()
+            .find(|(_, r)| r.contains(point))
+            .map(|(_, r)| *r)
+    }
+
     pub(super) fn note_pointer(&mut self, column: u16, row: u16) {
         let point = Position::new(column, row);
         if self
@@ -34,6 +55,9 @@ impl TuiView {
             if was != button.contains(point) {
                 self.dirty = true;
             }
+        }
+        if self.pointer_position.and_then(|old| self.hover_rect(old)) != self.hover_rect(point) {
+            self.dirty = true;
         }
         self.pointer_position = Some(point);
     }
@@ -377,6 +401,17 @@ impl TuiView {
                 .find(|(_, rect, _)| rect.contains(pos))
                 .cloned()
             {
+                if let Some(status) = self.overlays.status.as_mut() {
+                    status.selected = idx;
+                    self.dirty = true;
+                    return None;
+                }
+                if let Some(model) = self.overlays.model.as_mut() {
+                    model.selected = idx;
+                    self.overlays.modal_list.search_active = false;
+                    self.dirty = true;
+                    return None;
+                }
                 self.overlays.disarm_resume_delete();
                 self.overlays.modal_list.search_active = false;
                 let already_selected = self.overlays.modal_list.selected == idx;
@@ -585,18 +620,6 @@ impl TuiView {
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
                         if !overlay.items.is_empty() && idx < overlay.items.len() {
-                            overlay.selected = idx;
-                            self.dirty = true;
-                        }
-                    }
-                } else if let Some(overlay) = self.overlays.status.as_mut() {
-                    if let Some(&(idx, _)) =
-                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
-                    {
-                        if !overlay.expanded
-                            && !overlay.lines.is_empty()
-                            && idx < overlay.lines.len()
-                        {
                             overlay.selected = idx;
                             self.dirty = true;
                         }

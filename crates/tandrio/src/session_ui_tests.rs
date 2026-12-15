@@ -773,7 +773,11 @@ impl<V: SessionView> SessionView for RecordingView<V> {
 }
 
 impl<V: SessionView> TerminalEvents for RecordingView<V> {
-    fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
+    fn handle_terminal_at(
+        &mut self,
+        event: crossterm::event::Event,
+        _captured_at: std::time::Instant,
+    ) -> Option<InputEvent> {
         self.terminal_events.fetch_add(1, Ordering::SeqCst);
         let _ = event;
         None
@@ -16536,8 +16540,15 @@ impl SessionView for SharedTuiView {
 }
 
 impl TerminalEvents for SharedTuiView {
-    fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
-        self.0.lock().unwrap().handle_terminal(event)
+    fn handle_terminal_at(
+        &mut self,
+        event: crossterm::event::Event,
+        captured_at: std::time::Instant,
+    ) -> Option<InputEvent> {
+        self.0
+            .lock()
+            .unwrap()
+            .handle_terminal_at(event, captured_at)
     }
 }
 
@@ -21492,14 +21503,15 @@ mod resume_live_source_tests {
         // Delete top interactive session (s2) -> triggers rescan.
         assert!(view
             .handle_crossterm(crossterm::event::Event::Key(
-                crossterm::event::KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)
+                crossterm::event::KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)
             ))
             .is_none());
+        view.draw().unwrap();
         let del_ev = view
             .handle_crossterm(crossterm::event::Event::Key(
                 crossterm::event::KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
             ))
-            .expect("d then y emits DeleteListedSession");
+            .expect("Delete then y emits DeleteListedSession");
         rt.dispatch_input(del_ev, &mut view).await;
         pump_resume_events(&mut rt, &mut view, true).await;
         assert!(!s2.exists());

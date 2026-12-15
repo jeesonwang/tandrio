@@ -89,6 +89,7 @@ impl TuiView {
         if self.permission.is_none()
             && self.overlays.delete.is_none()
             && self.overlays.rewind.is_none()
+            && self.overlays.modal_chrome.error_scroll.is_none()
             && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         {
             let page = self

@@ -110,6 +110,12 @@ impl TuiView {
     }
 
     pub(super) fn overlay_page_step(&self) -> i32 {
+        if self.modal_is_open() && (self.overlays.status.is_some() || self.overlays.model.is_some())
+        {
+            if let Some(body) = self.overlays.modal_chrome.picker_viewport {
+                return i32::from(body.height.max(1));
+            }
+        }
         self.geometry
             .card_layout
             .as_ref()
@@ -123,7 +129,13 @@ impl TuiView {
     }
 
     pub(super) fn modal_is_open(&self) -> bool {
-        self.overlays.help.is_some()
+        self.overlays.status.is_some()
+            || self
+                .overlays
+                .model
+                .as_ref()
+                .is_some_and(model_overlay::ModelState::is_modal)
+            || self.overlays.help.is_some()
             || self.overlays.settings.is_some()
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
@@ -137,6 +149,8 @@ impl TuiView {
         if self.overlays.prompt_history.take().is_some() {
             self.overlays.modal_list = crate::tui::modal_list::ModalListState::new();
         }
+        self.overlays.close(OverlayKind::Status);
+        self.overlays.close(OverlayKind::Model);
         self.overlays.close(OverlayKind::Help);
         self.overlays.close(OverlayKind::Settings);
         self.overlays.close(OverlayKind::Mcps);

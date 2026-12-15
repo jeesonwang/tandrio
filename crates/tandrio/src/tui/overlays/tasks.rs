@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -9,8 +11,8 @@ use tools::{LogAvailability, TaskLogPage, TaskPhase, TaskRecordSnapshot, Termina
 use super::{overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx};
 use crate::config::ThemePreference;
 use crate::tui::modal_window::{
-    render_empty_modal, render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig,
-    ModalWindowState,
+    render_centered_status, render_empty_modal, render_modal_window, ModalListRowStyle,
+    ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::ui::InputEvent;
 
@@ -20,7 +22,9 @@ pub enum TasksViewMode {
     LogPage {
         owner_session_id: Option<String>,
         task_id: String,
-        page: Option<TaskLogPage>,
+        // Frames clone the overlay state. Share the immutable log payload.
+        page: Option<Arc<TaskLogPage>>,
+        error: Option<(u64, String)>,
         scroll: usize,
     },
 }
@@ -77,11 +81,32 @@ impl TasksState {
         }
     }
 
+    pub fn receive_log_error(
+        &mut self,
+        owner: Option<String>,
+        id: String,
+        offset: u64,
+        message: String,
+    ) {
+        if let TasksViewMode::LogPage {
+            owner_session_id,
+            task_id,
+            error,
+            ..
+        } = &mut self.mode
+        {
+            if *owner_session_id == owner && *task_id == id {
+                *error = Some((offset, message));
+            }
+        }
+    }
+
     pub fn receive_log_page(&mut self, owner_session_id: Option<String>, page: TaskLogPage) {
         if let TasksViewMode::LogPage {
             owner_session_id: current_owner,
             task_id,
             page: current_page,
+            error,
             scroll,
         } = &mut self.mode
         {
@@ -99,7 +124,8 @@ impl TasksState {
                         }
                     }
                 }
-                *current_page = Some(page);
+                *error = None;
+                *current_page = Some(Arc::new(page));
                 *scroll = 0;
             }
         }
@@ -155,6 +181,7 @@ pub(crate) fn handle_key(
             owner_session_id,
             task_id,
             page,
+            error,
             scroll,
         } => {
             if matches!(
@@ -163,12 +190,24 @@ pub(crate) fn handle_key(
             ) {
                 state.mode = TasksViewMode::List;
                 None
+            } else if let Some((offset, _)) = error {
+                if matches!(key.code, KeyCode::Char('r' | 'R')) {
+                    let offset = *offset;
+                    *error = None;
+                    Some(InputEvent::TasksSelectPage {
+                        owner_session_id: owner_session_id.clone(),
+                        task_id: task_id.clone(),
+                        offset,
+                    })
+                } else {
+                    None
+                }
             } else {
                 handle_log_page_key(
                     state.tasks.as_slice(),
                     owner_session_id.as_deref(),
                     task_id,
-                    page,
+                    page.as_deref(),
                     scroll,
                     key,
                     ctx,
@@ -261,6 +300,7 @@ fn handle_list_key(
                     owner_session_id: owner_session_id.clone(),
                     task_id: task_id.clone(),
                     page: None,
+                    error: None,
                     scroll: 0,
                 };
                 Some(InputEvent::TasksSelectPage {
@@ -299,7 +339,7 @@ fn handle_log_page_key(
     tasks: &[TaskRecordSnapshot],
     owner_session_id: Option<&str>,
     task_id: &str,
-    page: &mut Option<TaskLogPage>,
+    page: Option<&TaskLogPage>,
     scroll: &mut usize,
     key: KeyEvent,
     ctx: OverlayCtx<'_>,
@@ -307,7 +347,6 @@ fn handle_log_page_key(
     wrap_width: usize,
 ) -> Option<InputEvent> {
     let max_scroll = page
-        .as_ref()
         .map(|p| {
             crate::tui::wrap::wrap_display(
                 &p.content,
@@ -349,7 +388,7 @@ fn handle_log_page_key(
             None
         }
         KeyCode::Char('n' | 'N') | KeyCode::Right => {
-            if let Some(p) = page.as_ref() {
+            if let Some(p) = page {
                 if !p.eof {
                     return Some(InputEvent::TasksSelectPage {
                         owner_session_id: owner_session_id.map(str::to_string),
@@ -361,7 +400,7 @@ fn handle_log_page_key(
             None
         }
         KeyCode::Char('p' | 'P') | KeyCode::Left => {
-            if let Some(p) = page.as_ref() {
+            if let Some(p) = page {
                 if p.offset > 0 {
                     let prev_offset = page_history.last().copied().unwrap_or(0);
                     return Some(InputEvent::TasksSelectPage {
@@ -381,7 +420,7 @@ fn handle_log_page_key(
                         TaskPhase::Starting | TaskPhase::Running | TaskPhase::Draining
                     )
                 })
-                .unwrap_or_else(|| page.as_ref().map(|p| !p.completed).unwrap_or(true));
+                .unwrap_or_else(|| page.map(|p| !p.completed).unwrap_or(true));
             if active {
                 Some(InputEvent::TasksKill {
                     owner_session_id: owner_session_id.map(str::to_string),
@@ -487,6 +526,9 @@ pub(crate) fn render(
     state: &TasksState,
 ) {
     hits.clear();
+    if !matches!(state.mode, TasksViewMode::LogPage { error: Some(_), .. }) {
+        chrome.error_scroll = None;
+    }
     if state.is_list_view() && state.tasks.is_empty() {
         render_empty_modal(
             theme,
@@ -529,6 +571,7 @@ pub(crate) fn render(
             owner_session_id,
             task_id,
             page,
+            error,
             scroll,
         } => {
             let matched = find_task(state.tasks.as_slice(), owner_session_id.as_deref(), task_id);
@@ -544,14 +587,45 @@ pub(crate) fn render(
                 Some(path) if !path.is_empty() => format!("Task {task_id} [{path}] Log"),
                 _ => format!("Task {task_id} Log"),
             };
-            let shortcuts: &[&str] = if active {
-                &["↑/↓ scroll", "n next", "p prev", "x stop", "Esc back"]
-            } else {
-                &["↑/↓ scroll", "n next", "p prev", "Esc back"]
-            };
+            if let Some((_, message)) = error {
+                let config = ModalWindowConfig {
+                    title: &title,
+                    shortcuts: &["↑/↓ scroll", "r retry", "Esc back"],
+                    sizing,
+                };
+                if let Some(areas) =
+                    render_modal_window(theme, frame.buffer_mut(), area, chrome, &config)
+                {
+                    crate::tui::modal_window::render_read_error(
+                        theme,
+                        frame,
+                        chrome,
+                        areas.content,
+                        "Could not read task log",
+                        message,
+                    );
+                }
+                return;
+            }
+            let mut shortcuts = Vec::with_capacity(5);
+            if let Some(page) = page {
+                if !page.content.is_empty() {
+                    shortcuts.push("↑/↓ scroll");
+                }
+                if !page.eof {
+                    shortcuts.push("n next");
+                }
+                if page.offset > 0 {
+                    shortcuts.push("p prev");
+                }
+            }
+            if active {
+                shortcuts.push("x stop");
+            }
+            shortcuts.push("Esc back");
             let config = ModalWindowConfig {
                 title: &title,
-                shortcuts,
+                shortcuts: &shortcuts,
                 sizing,
             };
             let Some(content_area) =
@@ -567,7 +641,7 @@ pub(crate) fn render(
                 frame.buffer_mut(),
                 content_area.content,
                 task_id,
-                page.as_ref(),
+                page.as_deref(),
                 *scroll,
             );
         }
@@ -585,20 +659,6 @@ fn render_list_view(
         return;
     }
     let width = content.width as usize;
-
-    if state.tasks.is_empty() {
-        let line = paint_modal_leaf(
-            theme,
-            ("No background tasks", ""),
-            false,
-            width,
-            None,
-            ModalListRowStyle::default(),
-            "",
-        );
-        line.render(content, buf);
-        return;
-    }
 
     let mut running = Vec::new();
     let mut draining = Vec::new();
@@ -699,19 +759,12 @@ fn render_log_page_view(
     let (r, g, b) = colors.border_muted;
     let divider = Style::default().fg(ratatui::style::Color::Rgb(r, g, b));
     let Some(page) = page else {
-        lines.push(Line::from(Span::styled(
-            format!("Loading log for task {task_id}..."),
-            hint,
-        )));
-        for (i, line) in lines.into_iter().take(content.height as usize).enumerate() {
-            let row_area = Rect {
-                x: content.x,
-                y: content.y + i as u16,
-                width: content.width,
-                height: 1,
-            };
-            line.render(row_area, buf);
-        }
+        render_centered_status(
+            theme,
+            buf,
+            content,
+            &[&format!("Loading log for task {task_id}...")],
+        );
         return;
     };
 
@@ -744,7 +797,14 @@ fn render_log_page_view(
     lines.push(Line::from(Span::styled("─".repeat(width), divider)));
 
     if page.content.is_empty() {
-        lines.push(Line::from(Span::styled("(no output)", hint)));
+        let header = content.height.min(lines.len() as u16);
+        let body = Rect::new(
+            content.x,
+            content.y + header,
+            content.width,
+            content.height - header,
+        );
+        render_centered_status(theme, buf, body, &["(no output)"]);
     } else {
         for row in crate::tui::wrap::wrap_display(&page.content, width)
             .into_iter()
@@ -801,6 +861,7 @@ mod regression_tests {
             owner_session_id: None,
             task_id: "t".into(),
             page: None,
+            error: None,
             scroll: 0,
         };
         state.receive_log_page(None, page(0, 65535, "中"));
@@ -841,6 +902,7 @@ mod regression_tests {
             owner_session_id: None,
             task_id: "t".into(),
             page: None,
+            error: None,
             scroll: 0,
         };
         state.log_wrap_width.set(20);
@@ -863,7 +925,7 @@ mod regression_tests {
             &mut buf,
             area,
             "t",
-            page.as_ref(),
+            page.as_deref(),
             *scroll,
         );
         let rendered: String = buf.content.iter().map(|cell| cell.symbol()).collect();

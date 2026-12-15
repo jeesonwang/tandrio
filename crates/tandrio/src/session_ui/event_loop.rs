@@ -207,6 +207,7 @@ pub(crate) struct CapturedTerminalEvent {
     pub(crate) event: Event,
     pub(crate) prompt_id: Option<uuid::Uuid>,
     blocked_prompt: Option<uuid::Uuid>,
+    captured_at: Instant,
 }
 
 #[derive(Default)]
@@ -272,6 +273,7 @@ impl TerminalEventCapture {
                         event,
                         prompt_id,
                         blocked_prompt,
+                        captured_at: now,
                     };
                 }
             };
@@ -354,6 +356,7 @@ impl TerminalEventCapture {
             event,
             prompt_id,
             blocked_prompt,
+            captured_at: now,
         }
     }
 }
@@ -390,7 +393,7 @@ impl CapturedTerminalEvent {
                 return None;
             }
         }
-        let input = view.handle_terminal(self.event)?;
+        let input = view.handle_terminal_at(self.event, self.captured_at)?;
         match (self.prompt_id, input) {
             (Some(prompt_id), InputEvent::Line(line)) => {
                 Some(InputEvent::PermissionLine { prompt_id, line })
@@ -503,6 +506,33 @@ pub(super) async fn confirm_workspace_trust(
     Ok(())
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn trust_paging_rejects_a_queued_choice_until_the_decision_frame() {
+    let (permission, _asks) = InteractivePermission::pair();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut card = crate::tui::startup_trust::TrustCard::new(
+        std::path::Path::new(&format!("/work/{}", "folder/".repeat(30))),
+        shell::PermissionMode::Default,
+    );
+    let mut view = crate::tui::TuiView::headless_for_test(42, 10);
+    let send = async {
+        let mut capture = TerminalEventCapture::default();
+        let first = permission.presented_prompt().unwrap();
+        for key in std::iter::repeat_n(KeyCode::PageDown, 32).chain([KeyCode::Char('y')]) {
+            tx.send(capture.capture(Event::Key(key.into()), Some(first)))
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+        let final_id = permission.presented_prompt().unwrap();
+        assert_ne!(first, final_id);
+        tx.send(capture.capture(Event::Key(KeyCode::Char('n').into()), Some(final_id)))
+            .unwrap();
+    };
+    let (answer, ()) = tokio::join!(biased; prompt_workspace_root(&mut card, &permission, &mut rx, &mut view), send);
+    assert_eq!(answer, Ok(Some(false)));
+}
+
 async fn prompt_workspace_root(
     card: &mut crate::tui::startup_trust::TrustCard,
     permission: &InteractivePermission,
@@ -511,7 +541,7 @@ async fn prompt_workspace_root(
 ) -> Result<Option<bool>, i32> {
     use crate::tui::startup_trust::Action;
     let mut signals = TerminationSignals::new();
-    let id = uuid::Uuid::now_v7();
+    let mut id = uuid::Uuid::now_v7();
     view.draw_with_startup_card(Instant::now(), Some(card))
         .map_err(|_| 2)?;
     // Arm only after paint. Already buffered input cannot grant trust or reach the composer.
@@ -520,11 +550,19 @@ async fn prompt_workspace_root(
         let event = tokio::select! {
             code = signals.recv() => break Err(code),
             event = input.recv() => match event {
+                Some(captured) if captured.blocked_prompt == Some(id) => {
+                    card.blocked = true;
+                    if view.draw_with_startup_card(Instant::now(), Some(card)).is_err() {
+                        break Err(2);
+                    }
+                    continue;
+                }
                 Some(captured) if captured.prompt_id == Some(id) || matches!(captured.event, Event::Resize(..)) => captured.event,
                 Some(_) => continue,
                 None => break Err(2),
             }
         };
+        let could_choose = card.choices_visible();
         match card.handle(event) {
             Action::Ignore => continue,
             Action::Exit => break Err(130),
@@ -536,6 +574,12 @@ async fn prompt_workspace_root(
                     .is_err()
                 {
                     break Err(2);
+                }
+                // The reader drains buffered keys under the previous ID. Never
+                // accept a decision queued before the choices became visible.
+                if !could_choose && card.choices_visible() {
+                    id = uuid::Uuid::now_v7();
+                    permission.set_presented_prompt(Some(id));
                 }
             }
         }

@@ -1,6 +1,5 @@
 use super::*;
 use crate::tui::overlays::tasks::TasksViewMode;
-use crate::tui::SCROLLBAR_THUMB;
 
 #[test]
 fn tui_view_hosts_help_overlay_command() {
@@ -415,12 +414,8 @@ fn help_overlay_unfocuses_input_box() {
     let _ = v.draw();
     let input = v.geometry.input_area;
     let cell = &v.test_backend().buffer()[(input.x, input.y)];
-    assert_eq!(
-        cell.fg,
-        rgb(BORDER),
-        "help overlay must not keep the input box focused\n{}",
-        v.test_backend()
-    );
+    assert!(!v.composer_has_focus());
+    assert_eq!(cell.symbol(), " ", "hide the intersecting input border");
     assert_ne!(cell.fg, rgb(BORDER_FOCUS));
 }
 
@@ -482,9 +477,12 @@ fn settings_tui_search_space_paste_and_wheel_stay_in_the_modal() {
     v.handle_crossterm(Event::Paste("theme".into()));
     assert_eq!(v.overlays.modal_list.query, " theme");
     assert_eq!(v.input_text(), "draft");
-    let before = v.overlays.modal_list.selected;
     v.handle_wheel(1);
-    assert_ne!(v.overlays.modal_list.selected, before);
+    assert!(!v.overlays.modal_list.search_active);
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::CycleSetting(SettingId::Theme))
+    );
 }
 
 #[test]
@@ -621,7 +619,7 @@ fn resume_modal_click_outside_closes_pending_delete() {
         scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
-    assert!(v.handle_crossterm(key('d')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Delete)).is_none());
     let _ = v.draw();
     assert!(buffer_has(&v, "Delete this session?"));
     let popup = v.overlays.modal_chrome.popup_area.expect("popup");
@@ -1030,18 +1028,8 @@ fn status_overlay_is_modal() {
     );
 
     let _ = v.draw();
-    let (col, row) = v
-        .geometry
-        .header_hits
-        .first()
-        .map(|(_, rect)| (rect.x, rect.y))
-        .expect("tool header hit");
-    let card = v.geometry.card_layout.as_ref().expect("status card").outer;
-    assert!(
-        row < card.y,
-        "click target must be above the status card ({row} < {})",
-        card.y
-    );
+    let popup = v.overlays.modal_chrome.popup_area.expect("status modal");
+    let (col, row) = (popup.x.saturating_sub(1), popup.y);
     assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
     assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
     assert_eq!(
@@ -1050,7 +1038,7 @@ fn status_overlay_is_modal() {
         "click outside status must not enter scrollback"
     );
     assert!(v.selection.is_none());
-    assert!(v.overlays.status.is_some());
+    assert!(v.overlays.status.is_none());
     assert!(!v.slash_card_open());
 }
 
@@ -1538,42 +1526,38 @@ fn open_rename_closes_copy_status_model() {
 }
 
 #[test]
-fn model_overlay_scrollbar_when_more_than_eight() {
-    let mut entries: Vec<crate::ui::ModelPickerEntry> = (0..9)
-        .map(|i| crate::ui::ModelPickerEntry {
-            token: format!("m{i}"),
-            model_id: format!("m{i}"),
-            provider: String::new(),
-            name: format!("m{i}"),
-        })
+fn model_picker_search_filters_without_changing_submission_identity() {
+    let mut entries: Vec<_> = (0..24)
+        .map(|i| model_picker_entry(&format!("model-{i}"), "Demo"))
         .collect();
-    entries[0].name = "N".repeat(200);
+    entries[17].provider = "edge".into();
+    entries[17].token = "edge/model-17".into();
+    entries[17].name = format!("{} TAIL", "long ".repeat(70));
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
-        current: "m0".into(),
+        current: "model-0".into(),
         entries,
     }));
-    let _ = v.draw();
-    let layout = v.geometry.card_layout.as_ref().expect("card");
-    assert_eq!(layout.body.height, 8);
-    assert_eq!(layout.footer.height, 2);
-    let gutter = card_body_gutter_cells(&v);
-    assert!(
-        gutter.len() < 9,
-        "the model name footer stays outside the scrolling rows"
-    );
-    let name_y = layout.footer.y.saturating_add(1);
-    let cell = v.test_backend().buffer()[(layout.body.right() - 1, name_y)].symbol();
-    assert_ne!(
-        cell, "N",
-        "the model name stops before the scrollbar column"
-    );
-    assert!(
-        gutter
-            .iter()
-            .any(|(sym, fg)| sym == "█" && *fg == rgb(SCROLLBAR_THUMB)),
-        "model card with n > 8 must paint a muted scrollbar\n{}",
-        v.test_backend()
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "/ to search"));
+    assert!(buffer_has(&v, "█"));
+    v.handle_crossterm(Event::Paste("/nomatch".into()));
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "No matching models"));
+    assert!(!buffer_has(&v, "Enter choose"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.handle_crossterm(Event::Paste("/edge".into()));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "1 / 24"));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "TAIL"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line("/model edge/model-17".into()))
     );
 }
 
@@ -1679,7 +1663,7 @@ fn footer_shows_overlay_hints() {
     let _ = v.draw();
     assert_eq!(
         buffer_row(&v, footer_row(&v)).trim(),
-        "↑/↓ select · Tab complete · Esc close"
+        "↑/↓ select · Tab complete · Enter run · Esc close"
     );
     assert!(buffer_has(&v, "gpt-5"));
 }
@@ -2131,7 +2115,7 @@ fn resume_picker_selection_stops_at_ends() {
 }
 
 #[test]
-fn resume_picker_jk_moves_like_rewind_and_stops_at_ends() {
+fn resume_picker_arrow_navigation_moves_and_stops_at_ends() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
         generation: 1,
@@ -2142,25 +2126,25 @@ fn resume_picker_jk_moves_like_rewind_and_stops_at_ends() {
         ])
         .to_vec(),
     }));
-    assert!(v.handle_crossterm(key('k')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
     assert!(
         v.overlays.modal_list.search_active,
-        "k from the first row focuses search like up"
+        "Up from the first row focuses search"
     );
     assert!(v.overlays.modal_list.query.is_empty());
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(!v.overlays.modal_list.search_active);
     let first = v.overlays.modal_list.selected;
-    assert!(v.handle_crossterm(key('j')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     let last = v.overlays.modal_list.selected;
-    assert!(v.handle_crossterm(key('j')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert_eq!(v.overlays.modal_list.selected, last);
     assert!(last > first);
     assert!(
         v.overlays.modal_list.query.is_empty(),
-        "j/k must not enter the query while the list is focused"
+        "arrows must not enter the query while the list is focused"
     );
-    assert!(v.handle_crossterm(key('k')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
     assert_eq!(v.overlays.modal_list.selected, first);
 }
 
@@ -2201,7 +2185,7 @@ fn resume_picker_escape_closes_without_submitting() {
 }
 
 #[test]
-fn resume_picker_empty_is_compact_and_esc_returns_to_chat() {
+fn resume_picker_empty_keeps_full_size_and_esc_returns_to_chat() {
     let mut v = TuiView::headless_for_test(100, 32);
     assert!(v.handle_crossterm(key('h')).is_none());
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
@@ -2211,7 +2195,22 @@ fn resume_picker_empty_is_compact_and_esc_returns_to_chat() {
     }));
     let _ = v.draw();
     let popup = v.overlays.modal_chrome.popup_area.expect("resume popup");
-    assert!(popup.width <= 60 && popup.height <= 10, "{popup:?}");
+    let area = v.overlays.modal_chrome.available_area.unwrap();
+    let (expected, body, _) = crate::tui::modal_window::modal_regions(
+        area,
+        &crate::tui::modal_window::ModalSizing::full(),
+        &["←/→/Tab page", "Esc Back to chat"],
+    );
+    assert_eq!(popup, expected);
+    assert!(v.overlays.modal_chrome.resume_tab_rects.is_some());
+    assert!(buffer_has(&v, "←/→/Tab page"));
+    let row = find_row_in(&v, body, "No sessions").unwrap();
+    let detail = find_row_in(&v, body, "Send a message to start saving history.").unwrap();
+    let above = row - (body.y + 1); // The first row contains the page tabs.
+    let below = body.bottom() - detail - 1;
+    assert!(above.abs_diff(below) <= 1, "{}", v.test_backend());
+    let line = buffer_row_in(&v, body, row);
+    assert!(line.trim_start().len().abs_diff(line.trim_end().len()) <= 1);
     assert!(buffer_has(&v, "No sessions"));
     assert!(buffer_has(&v, "Esc Back to chat"));
     assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
@@ -2386,7 +2385,7 @@ fn resume_picker_enter_on_empty_filter_does_not_resume() {
 }
 
 #[test]
-fn resume_picker_d_then_y_emits_delete_listed_session() {
+fn resume_picker_delete_then_y_emits_delete_listed_session() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
         generation: 1,
@@ -2394,9 +2393,12 @@ fn resume_picker_d_then_y_emits_delete_listed_session() {
         entries: (resume_entries()).to_vec(),
     }));
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
-    assert!(v.handle_crossterm(key('d')).is_none());
-    let _ = v.draw();
+    assert!(v.handle_crossterm(key_code(KeyCode::Delete)).is_none());
+    let queued = std::time::Instant::now() - Duration::from_millis(1);
+    v.draw().unwrap();
     assert!(buffer_has(&v, "Delete this session?"));
+    assert!(buffer_has(&v, "Delete “Beta two”?"));
+    assert!(v.handle_crossterm_at(key('y'), queued).is_none());
     assert!(v.overlays.resume.is_some());
     assert!(matches!(
         v.handle_crossterm(key('y')),
@@ -2414,7 +2416,7 @@ fn resume_delete_confirm_enter_does_not_resume() {
         scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
-    assert!(v.handle_crossterm(key('d')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Delete)).is_none());
     let _ = v.draw();
     assert!(
         buffer_has(&v, "Delete this session?"),
@@ -2436,14 +2438,14 @@ fn resume_delete_confirm_enter_does_not_resume() {
 }
 
 #[test]
-fn resume_picker_d_then_n_cancels_delete_and_keeps_list() {
+fn resume_picker_delete_then_n_cancels_delete_and_keeps_list() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
         generation: 1,
         scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
-    assert!(v.handle_crossterm(key('d')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Delete)).is_none());
     assert!(v.handle_crossterm(key('n')).is_none());
     assert!(matches!(
         v.handle_crossterm(key_enter()),
@@ -2473,13 +2475,13 @@ fn resume_picker_up_from_first_leaf_does_not_select_a_header() {
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(!v.overlays.modal_list.search_active);
     assert_eq!(v.overlays.modal_list.selected, first);
-    assert!(v.handle_crossterm(key('d')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Delete)).is_none());
     assert!(
         v.overlays
             .resume
             .as_ref()
             .is_some_and(|state| state.pending_delete),
-        "first row is a leaf so d arms delete"
+        "first row is a leaf so Delete arms confirmation"
     );
     let _ = v.draw();
     assert!(
@@ -2490,39 +2492,34 @@ fn resume_picker_up_from_first_leaf_does_not_select_a_header() {
 }
 
 #[test]
-fn resume_picker_j_moves_visible_rows_not_query() {
-    let mut v = TuiView::headless_for_test(80, 24);
-    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
-        generation: 1,
-        scanning: false,
-        entries: (resume_entries()).to_vec(),
-    }));
-    assert!(v.handle_crossterm(key('j')).is_none());
-    assert!(
-        v.overlays.modal_list.query.is_empty(),
-        "list-focused j must move"
-    );
-    assert!(matches!(
-        v.handle_crossterm(key_enter()),
-        Some(InputEvent::ResumeSession(path))
-            if path.as_path() == Path::new("/tmp/beta.jsonl")
-    ));
+fn resume_typing_filters_without_deleting_or_navigating() {
+    for query in ["dynamic", "jkhld", "day"] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+            generation: 1,
+            scanning: false,
+            entries: resume_entries().to_vec(),
+        }));
+        for ch in query.chars() {
+            assert!(v.handle_crossterm(key(ch)).is_none());
+        }
+        assert_eq!(v.overlays.modal_list.query, query);
+        assert!(!v.overlays.resume.as_ref().unwrap().pending_delete);
+    }
+}
 
+#[test]
+fn resume_delete_requires_a_painted_confirmation() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
         generation: 1,
         scanning: false,
-        entries: (resume_entries()).to_vec(),
+        entries: resume_entries().to_vec(),
     }));
-    assert!(v.handle_crossterm(key('/')).is_none());
-    assert!(v.handle_crossterm(key('o')).is_none());
-    assert_eq!(v.overlays.modal_list.query, "o");
-    assert!(v.overlays.modal_list.search_active);
-    assert!(v.handle_crossterm(key('j')).is_none());
-    assert_eq!(
-        v.overlays.modal_list.query, "oj",
-        "search-focused j types into the query"
-    );
+    v.draw().unwrap();
+    assert!(v.handle_crossterm(key_code(KeyCode::Delete)).is_none());
+    assert!(v.handle_crossterm(key('y')).is_none());
+    assert!(!v.overlays.resume.as_ref().unwrap().pending_delete);
 }
 
 #[test]
@@ -2565,6 +2562,12 @@ fn resume_picker_query_clamps_selection_instead_of_resetting() {
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(v.handle_crossterm(key('e')).is_none());
+    assert_eq!(v.overlays.modal_list.query, "e");
+    assert_eq!(v.overlays.modal_list.selected, 2);
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(v.overlays.modal_list.selected, 0);
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert!(matches!(
         v.handle_crossterm(key_enter()),
         Some(InputEvent::ResumeSession(path))
@@ -2580,7 +2583,7 @@ fn resume_picker_click_disarms_pending_delete() {
         scanning: false,
         entries: (resume_entries()).to_vec(),
     }));
-    assert!(v.handle_crossterm(key('d')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Delete)).is_none());
     v.draw().expect("draw picker");
     assert!(buffer_has(&v, "Delete this session?"));
     assert!(v
@@ -3384,12 +3387,6 @@ fn resume_key_e_types_query_and_does_not_expand() {
         scanning: false,
         entries: ([entry]).to_vec(),
     }));
-    assert!(v.handle_crossterm(key('e')).is_none());
-    assert!(
-        v.overlays.modal_list.query.is_empty(),
-        "list-focused letters must not start search"
-    );
-    assert!(v.handle_crossterm(key('/')).is_none());
     assert!(v.handle_crossterm(key('e')).is_none());
     assert_eq!(v.overlays.modal_list.query, "e");
     let _ = v.draw();
@@ -4962,7 +4959,8 @@ fn theme_repaints_plain_task_log_and_agent_detail_text() {
     view.overlays.tasks.as_mut().unwrap().mode = TasksViewMode::LogPage {
         owner_session_id: None,
         task_id: "log".into(),
-        page: Some(tools::TaskLogPage {
+        error: None,
+        page: Some(std::sync::Arc::new(tools::TaskLogPage {
             task_id: "log".into(),
             offset: 0,
             next_offset: 9,
@@ -4973,7 +4971,7 @@ fn theme_repaints_plain_task_log_and_agent_detail_text() {
             completed: true,
             log_availability: tools::LogAvailability::Available,
             integrity_note: None,
-        }),
+        })),
         scroll: 0,
     };
     for theme in [
@@ -5202,6 +5200,14 @@ fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal()
     assert!(buffer_has(&v, "completed (exit 0)"));
     assert!(buffer_has(&v, "available"));
     assert!(buffer_has(&v, "incomplete"));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks {
+        tasks: vec![],
+    }));
+    v.draw().unwrap();
+    assert_eq!(v.overlays.modal_chrome.popup_area, Some(popup));
+    assert!(buffer_has(&v, "No background tasks"));
+    assert!(v.geometry.modal_row_hits.is_empty());
+    assert!(!buffer_has(&v, "Enter log"));
 }
 
 #[test]
@@ -5273,6 +5279,30 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
         })
     );
 
+    v.draw().unwrap();
+    let loading_popup = v.overlays.modal_chrome.popup_area;
+    assert!(buffer_has(&v, "Loading log for task task-live-1..."));
+    assert!(!buffer_has(&v, "n next") && !buffer_has(&v, "p prev"));
+    assert!(buffer_has(&v, "Esc back"));
+
+    for (owner, message) in [
+        (Some("other".to_owned()), "stale log"),
+        (None, "read failed"),
+    ] {
+        v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogError {
+            owner_session_id: owner,
+            task_id: "task-live-1".into(),
+            offset: 0,
+            message: message.into(),
+        }));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "stale log"));
+    }
+    assert!(buffer_has(&v, "Could not read task log"));
+    assert!(buffer_has(&v, "read failed") && buffer_has(&v, "r retry"));
+    assert!(!buffer_has(&v, "Loading log"));
+    assert_eq!(v.handle_crossterm(key('r')), ev);
+
     // Provide first 64 KiB page
     let page1 = TaskLogPage {
         task_id: "task-live-1".into(),
@@ -5292,7 +5322,9 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
     }));
     v.draw().unwrap();
 
+    assert_eq!(v.overlays.modal_chrome.popup_area, loading_popup);
     assert!(buffer_has(&v, "PAGE 1 LOG OUTPUT LINE"));
+    assert!(buffer_has(&v, "n next") && !buffer_has(&v, "p prev"));
     assert!(buffer_has(&v, "integrity verified"));
 
     // Navigate to next page: press 'n'
@@ -5307,6 +5339,14 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
     );
 
     // Provide second page (EOF)
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogError {
+        owner_session_id: None,
+        task_id: "task-live-1".into(),
+        offset: 65536,
+        message: "log unavailable".into(),
+    }));
+    v.draw().unwrap();
+    assert_eq!(v.handle_crossterm(key('r')), next_ev);
     let page2 = TaskLogPage {
         task_id: "task-live-1".into(),
         offset: 65536,
@@ -5834,6 +5874,7 @@ fn resume_picker_distinguishes_loading_empty_and_no_matches() {
         entries: Vec::new(),
     }));
     v.draw().unwrap();
+    let original = v.overlays.modal_chrome.popup_area;
     assert!(buffer_has(&v, "Scanning sessions…"), "{}", v.test_backend());
     status_labels.push(
         v.overlays
@@ -5851,6 +5892,7 @@ fn resume_picker_distinguishes_loading_empty_and_no_matches() {
         }),
     )));
     v.draw().unwrap();
+    assert_eq!(v.overlays.modal_chrome.popup_area, original);
     assert!(buffer_has(&v, "No sessions"), "{}", v.test_backend());
     status_labels.push(
         v.overlays
@@ -5863,6 +5905,7 @@ fn resume_picker_distinguishes_loading_empty_and_no_matches() {
 
     assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
     v.draw().unwrap();
+    assert_eq!(v.overlays.modal_chrome.popup_area, original);
     assert_eq!(
         v.overlays.resume.as_ref().unwrap().page,
         ResumePage::Headless
@@ -5892,11 +5935,14 @@ fn resume_picker_distinguishes_loading_empty_and_no_matches() {
         scanning: false,
         entries: vec![entry],
     }));
+    v.draw().unwrap();
+    assert_eq!(v.overlays.modal_chrome.popup_area, original);
     assert!(v.handle_crossterm(key('/')).is_none());
     for ch in "zzz".chars() {
         assert!(v.handle_crossterm(key(ch)).is_none());
     }
     v.draw().unwrap();
+    assert_eq!(v.overlays.modal_chrome.popup_area, original);
     assert!(
         buffer_has(&v, "No matching sessions"),
         "{}",
@@ -6290,6 +6336,17 @@ fn changes_panel_formats_sorted_rows_states_scroll_and_esc() {
         "{}",
         buffer_row(&v, row_z)
     );
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Changed paths"));
+    assert!(buffer_has(&v, "src/a.rs"));
+    assert!(!buffer_has(&v, "Modified"));
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().unwrap();
+    assert!(v.overlay_open(OverlayKind::Changes));
+    assert!(buffer_has(&v, "Changes this turn"));
+    assert!(buffer_has(&v, "Modified"));
 
     // 5. Out-of-order snapshot update (stale revision) does not overwrite newer revision while open.
     v.set_changes(&TurnDiffSnapshot {
@@ -6786,7 +6843,7 @@ fn tasks_overlay_clicks_row_and_avoids_duplicate_footer_hints() {
 }
 
 #[test]
-fn resume_empty_page_switches_with_arrows_and_leaf_supports_h_l() {
+fn resume_empty_page_switches_and_leaf_expands_with_arrows() {
     use crate::ui::ResumePage;
 
     let mut entries = resume_entries().to_vec();
@@ -6798,13 +6855,12 @@ fn resume_empty_page_switches_with_arrows_and_leaf_supports_h_l() {
     }));
     v.draw().unwrap();
 
-    // `l` expands (loading preview) and `h` collapses the selected session leaf.
     assert!(matches!(
-        v.handle_crossterm(key('l')),
+        v.handle_crossterm(key_code(KeyCode::Right)),
         Some(InputEvent::LoadResumePreview(_))
     ));
     assert!(v.overlays.resume.as_ref().unwrap().expanded.is_some());
-    assert!(v.handle_crossterm(key('h')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Left)).is_none());
     assert!(v.overlays.resume.as_ref().unwrap().expanded.is_none());
 
     // Switch to empty Headless page and switch back with Left/Right.

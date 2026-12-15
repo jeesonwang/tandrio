@@ -227,9 +227,9 @@ impl TuiView {
                     OverlayRefresh::Skills { .. } => self.overlays.skills.is_some(),
                     OverlayRefresh::Resume(_) => self.overlays.resume.is_some(),
                     OverlayRefresh::Settings { .. } => self.overlays.settings.is_some(),
-                    OverlayRefresh::Tasks { .. } | OverlayRefresh::TaskLogPage { .. } => {
-                        self.overlays.tasks.is_some()
-                    }
+                    OverlayRefresh::Tasks { .. }
+                    | OverlayRefresh::TaskLogPage { .. }
+                    | OverlayRefresh::TaskLogError { .. } => self.overlays.tasks.is_some(),
                 };
                 if !hosted {
                     return OverlayAck::Hosted;

@@ -19,8 +19,8 @@ use crate::tui::modal_list::{
     toggle_fold, visible_rows, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
-    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
+    modal_regions, modal_search_stack, paint_list_search, paint_search_divider,
+    render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::permission_label;
 use crate::tui::wrap::wrap_display;
@@ -30,15 +30,11 @@ const SETTINGS_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ expand", "En
 
 struct SettingsLeafPrep {
     id: &'static str,
-    label: &'static str,
-    value: String,
+    search: String,
 }
 
 struct SettingsGroupPrep {
-    id: String,
     label: String,
-    /// Group label plus each leaf label and current value.
-    search: String,
     leaves: Vec<SettingsLeafPrep>,
 }
 
@@ -119,9 +115,7 @@ fn prepare_settings(snapshot: &SettingsSnapshot) -> SettingsPrep {
         let group_label = group_of(*id);
         if groups.last().map(|group| group.label.as_str()) != Some(group_label) {
             groups.push(SettingsGroupPrep {
-                id: group_label.to_string(),
                 label: group_label.to_string(),
-                search: String::new(),
                 leaves: Vec::new(),
             });
         }
@@ -132,18 +126,8 @@ fn prepare_settings(snapshot: &SettingsSnapshot) -> SettingsPrep {
             .leaves
             .push(SettingsLeafPrep {
                 id: leaf_id(*id),
-                label,
-                value,
+                search: format!("{group_label} {label} {value} {}", description(*id)),
             });
-    }
-    for group in &mut groups {
-        let mut parts = Vec::with_capacity(1 + group.leaves.len().saturating_mul(2));
-        parts.push(group.label.clone());
-        for leaf in &group.leaves {
-            parts.push(leaf.label.to_string());
-            parts.push(leaf.value.clone());
-        }
-        group.search = parts.join(" ");
     }
     SettingsPrep { groups }
 }
@@ -152,18 +136,37 @@ fn settings_groups(prep: &SettingsPrep) -> Vec<ModalGroup<'_>> {
     prep.groups
         .iter()
         .map(|group| ModalGroup {
-            id: group.id.as_str(),
+            id: group.label.as_str(),
             label: group.label.as_str(),
             items: group
                 .leaves
                 .iter()
                 .map(|leaf| ModalLeaf {
                     id: leaf.id,
-                    search_text: group.search.as_str(),
+                    search_text: &leaf.search,
                 })
                 .collect(),
         })
         .collect()
+}
+
+pub(crate) fn refresh_selection(
+    old: &SettingsSnapshot,
+    new: &SettingsSnapshot,
+    list: &mut ModalListState,
+) {
+    if list.query.is_empty() || list.fresh {
+        return;
+    }
+    let before = visible_rows(&settings_groups(&prepare_settings(old)), list);
+    let after = visible_rows(&settings_groups(&prepare_settings(new)), list);
+    let previous = selected_leaf_id(&before, list);
+    retain_selection(list, &before, &after);
+    if previous.is_some() && previous != selected_leaf_id(&after, list) {
+        list.search_active = true;
+        list.detail_scroll = 0;
+        list.scroll = 0;
+    }
 }
 
 fn find_leaf(item_id: &str) -> Option<(&'static str, SettingId)> {
@@ -195,71 +198,53 @@ fn description_lines(text: &str, inner_w: usize) -> Vec<String> {
         .collect()
 }
 
-fn row_extra_lines(list: &ModalListState, row: &VisibleRow, inner_w: usize) -> usize {
-    let VisibleRow::Leaf { item_id, .. } = row else {
-        return 0;
-    };
-    if !leaf_expanded(list, item_id) {
-        return 0;
+fn setting_details(snapshot: &SettingsSnapshot, id: SettingId, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if id == SettingId::Permission && snapshot.permission_limited {
+        let requested = permission_label(
+            snapshot.permission_bypass,
+            snapshot.permission_accept_edits,
+            snapshot.permission_auto,
+        );
+        lines.extend(description_lines(
+            &format!("Active: default · Requested: {requested} · Limited by workspace trust"),
+            width,
+        ));
+    } else if id == SettingId::StartupModel {
+        lines.extend(description_lines(&snapshot.startup_model, width));
     }
-    let Some(id) = id_from(item_id) else {
-        return 0;
-    };
-    description_lines(description(id), inner_w).len()
+    lines.extend(description_lines(description(id), width));
+    lines
 }
 
-fn row_visual_height(row: &VisibleRow, list: &ModalListState, inner_w: usize) -> usize {
-    1 + row_extra_lines(list, row, inner_w)
-}
-
-fn visual_offset(
+fn layout_rows(
+    snapshot: &SettingsSnapshot,
     rows: &[VisibleRow],
     list: &ModalListState,
-    inner_w: usize,
-    from: usize,
-    index: usize,
-) -> usize {
-    let end = index.min(rows.len());
-    if end <= from {
-        return 0;
-    }
-    rows[from..end]
-        .iter()
-        .map(|row| row_visual_height(row, list, inner_w))
-        .sum()
-}
-
-fn visual_len(rows: &[VisibleRow], list: &ModalListState, inner_w: usize) -> usize {
-    visual_offset(rows, list, inner_w, 0, rows.len())
-}
-
-fn content_width(
-    list_w: usize,
-    rows: &[VisibleRow],
-    list: &ModalListState,
-    view_rows: usize,
-) -> usize {
-    if list_w == 0 {
-        return 0;
-    }
-    if visual_len(rows, list, list_w) > view_rows && list_w > 1 {
-        list_w - 1
+    width: usize,
+    visible: usize,
+) -> (usize, Vec<usize>) {
+    let measure = |width| {
+        rows.iter()
+            .map(|row| {
+                let VisibleRow::Leaf { item_id, .. } = row else {
+                    return 1;
+                };
+                if !leaf_expanded(list, item_id) {
+                    return 1;
+                }
+                1 + id_from(item_id)
+                    .map(|id| setting_details(snapshot, id, width).len())
+                    .unwrap_or(0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let heights = measure(width);
+    if width > 1 && heights.iter().sum::<usize>() > visible {
+        (width - 1, measure(width - 1))
     } else {
-        list_w
+        (width, heights)
     }
-}
-
-fn ensure_settings_visible(
-    state: &mut ModalListState,
-    rows: &[VisibleRow],
-    inner_w: usize,
-    view_rows: usize,
-) {
-    let heights: Vec<usize> = rows
-        .iter()
-        .map(|row| row_visual_height(row, state, inner_w))
-        .collect();
-    ensure_heights_visible(state, &heights, view_rows);
 }
 
 pub(crate) fn scroll_details(
@@ -275,17 +260,21 @@ pub(crate) fn scroll_details(
     let groups = settings_groups(&prep);
     let rows = visible_rows(&groups, modal_list);
     let (list_w, view_rows) = list_metrics(ctx.width, ctx.height, false);
-    let inner_w = content_width(list_w, &rows, modal_list, view_rows);
-    let extra = selected_row(&rows, modal_list)
-        .map(|row| row_extra_lines(modal_list, row, inner_w))
-        .unwrap_or(0);
+    let (_, heights) = layout_rows(snapshot, &rows, modal_list, list_w, view_rows);
+    let extra = heights.get(modal_list.selected).copied().unwrap_or(1) - 1;
     scroll_expanded_detail(&mut modal_list.detail_scroll, extra, view_rows, delta)
 }
 
-fn pin_settings(modal_list: &mut ModalListState, rows: &[VisibleRow], term_w: u16, term_h: u16) {
+fn pin_settings(
+    snapshot: &SettingsSnapshot,
+    modal_list: &mut ModalListState,
+    rows: &[VisibleRow],
+    term_w: u16,
+    term_h: u16,
+) {
     let (list_w, view_rows) = list_metrics(term_w, term_h, modal_list.search_active);
-    let inner_w = content_width(list_w, rows, modal_list, view_rows);
-    ensure_settings_visible(modal_list, rows, inner_w, view_rows);
+    let (_, heights) = layout_rows(snapshot, rows, modal_list, list_w, view_rows);
+    ensure_heights_visible(modal_list, &heights, view_rows);
 }
 
 fn paint_settings_row(
@@ -322,7 +311,29 @@ fn paint_settings_row(
                     query,
                 );
             };
-            let value = value_text(snapshot, id);
+            let mut value = value_text(snapshot, id);
+            if id == SettingId::Permission && snapshot.permission_limited {
+                let available = width.saturating_sub(5) / 2;
+                if available < "limited".len() {
+                    return paint_modal_leaf(
+                        theme,
+                        ("limited", ""),
+                        selected,
+                        width,
+                        Some(!expanded),
+                        Default::default(),
+                        query,
+                    );
+                }
+                if available < value.chars().count() {
+                    value = if available >= "default · limited".chars().count() {
+                        "default · limited"
+                    } else {
+                        "limited"
+                    }
+                    .into();
+                }
+            }
             paint_modal_leaf(
                 theme,
                 (label, &value),
@@ -395,23 +406,23 @@ pub(crate) fn handle_key_at(
     match key.code {
         KeyCode::Up => {
             if step_search_or_list(modal_list, &old, -1) {
-                pin_settings(modal_list, &old, width, height);
+                pin_settings(snapshot, modal_list, &old, width, height);
             }
         }
         KeyCode::Down => {
             if step_search_or_list(modal_list, &old, 1) {
-                pin_settings(modal_list, &old, width, height);
+                pin_settings(snapshot, modal_list, &old, width, height);
             }
         }
         KeyCode::PageUp => {
             modal_list.search_active = false;
             move_list_selection(modal_list, &old, -(list_view_rows.max(1) as i32));
-            pin_settings(modal_list, &old, width, height);
+            pin_settings(snapshot, modal_list, &old, width, height);
         }
         KeyCode::PageDown => {
             modal_list.search_active = false;
             move_list_selection(modal_list, &old, list_view_rows.max(1) as i32);
-            pin_settings(modal_list, &old, width, height);
+            pin_settings(snapshot, modal_list, &old, width, height);
         }
         KeyCode::Left | KeyCode::Char('h' | 'H') => {
             if modal_list.search_active {
@@ -460,7 +471,7 @@ pub(crate) fn handle_key_at(
                 {
                     modal_list.search_active = false;
                     modal_list.selected = index;
-                    pin_settings(modal_list, &rows, width, height);
+                    pin_settings(snapshot, modal_list, &rows, width, height);
                 }
             } else if let Some(VisibleRow::Header { group_id, .. }) = selected_row(&old, modal_list)
             {
@@ -498,7 +509,7 @@ pub(crate) fn handle_key_at(
     if query_changed || fold_changed {
         let new = visible_rows(&groups, modal_list);
         retain_selection(modal_list, &old, &new);
-        pin_settings(modal_list, &new, width, height);
+        pin_settings(snapshot, modal_list, &new, width, height);
     }
     None
 }
@@ -513,8 +524,8 @@ pub(crate) fn move_selection(
     let groups = settings_groups(&prep);
     let rows = visible_rows(&groups, modal_list);
     sync_selection(modal_list, &rows);
-    move_list_selection(modal_list, &rows, delta);
-    pin_settings(modal_list, &rows, ctx.width, ctx.height);
+    step_search_or_list(modal_list, &rows, delta);
+    pin_settings(snapshot, modal_list, &rows, ctx.width, ctx.height);
 }
 
 pub(crate) fn push_query_chars(
@@ -529,7 +540,7 @@ pub(crate) fn push_query_chars(
     push_query_paste(modal_list, chars);
     let new = visible_rows(&groups, modal_list);
     retain_selection(modal_list, &old, &new);
-    pin_settings(modal_list, &new, ctx.width, ctx.height);
+    pin_settings(snapshot, modal_list, &new, ctx.width, ctx.height);
 }
 
 pub(crate) fn render(
@@ -540,13 +551,21 @@ pub(crate) fn render(
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     snapshot: &SettingsSnapshot,
 ) {
+    let prep = prepare_settings(snapshot);
+    let groups = settings_groups(&prep);
+    let rows = visible_rows(&groups, list);
+    sync_selection(list, &rows);
     let cfg = ModalWindowConfig {
         title: "Settings",
-        shortcuts: if list.search_active {
-            SEARCH_MODAL_SHORTCUTS
-        } else {
-            SETTINGS_MODAL_SHORTCUTS
-        },
+        shortcuts: &super::list_shortcuts(
+            list,
+            if list.search_active || rows.is_empty() {
+                super::search_shortcuts(!rows.is_empty())
+            } else {
+                SETTINGS_MODAL_SHORTCUTS
+            },
+            true,
+        ),
         sizing: ModalSizing::large(),
     };
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
@@ -557,39 +576,32 @@ pub(crate) fn render(
     if content.width == 0 || content.height == 0 {
         return;
     }
-    let prep = prepare_settings(snapshot);
-    let groups = settings_groups(&prep);
-    let rows = visible_rows(&groups, list);
-    sync_selection(list, &rows);
     let Some((search, divider, list_area)) = modal_search_stack(content, 0) else {
         return;
     };
     chrome.search_bar_rect = Some(search);
-    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    paint_list_search(theme, frame, search, list, &rows, &groups);
     paint_search_divider(theme, frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
     let list_w = list_area.width as usize;
-    let inner_w = content_width(list_w, &rows, list, view_rows);
-    ensure_settings_visible(list, &rows, inner_w, view_rows);
-    let extra = selected_row(&rows, list)
-        .map(|row| row_extra_lines(list, row, inner_w))
-        .unwrap_or(0);
-    list.detail_scroll = list
-        .detail_scroll
-        .min((1 + extra).saturating_sub(view_rows.max(1)));
-    let visual_n = visual_len(&rows, list, inner_w);
+    let (inner_w, heights) = layout_rows(snapshot, &rows, list, list_w, view_rows);
+    ensure_heights_visible(list, &heights, view_rows);
+    let height = heights.get(list.selected).copied().unwrap_or(0);
+    list.detail_scroll = list.detail_scroll.min(height.saturating_sub(view_rows));
     let thumb = scrollbar_thumb(
-        visual_offset(&rows, list, inner_w, 0, list.scroll) + list.detail_scroll,
-        visual_n,
+        heights[..list.scroll.min(heights.len())]
+            .iter()
+            .sum::<usize>()
+            + list.detail_scroll,
+        heights.iter().sum(),
         view_rows,
     );
     if rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "No matches",
-                ratatui::style::Style::default().fg(rgb(theme.colors().dim)),
-            )),
+        crate::tui::modal_window::render_centered_status(
+            theme,
+            frame.buffer_mut(),
             list_area,
+            &["No matches"],
         );
         return;
     }
@@ -628,7 +640,7 @@ pub(crate) fn render(
             if expanded {
                 if let Some(id) = id_from(item_id) {
                     let skip = detail_body_skip(selected, view_rows, list.detail_scroll);
-                    for text in description_lines(description(id), inner_w)
+                    for text in setting_details(snapshot, id, inner_w)
                         .into_iter()
                         .skip(skip)
                     {
@@ -703,6 +715,48 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn settings_search_selects_only_matching_leaves() {
+        let snap = sample_snapshot();
+        for (query, id) in [
+            ("follow-up", SettingId::FollowUp),
+            ("theme", SettingId::Theme),
+            ("while a turn is running", SettingId::FollowUp),
+        ] {
+            let mut list = ModalListState::new();
+            let mut chrome = ModalWindowState::new();
+            list.search_active = true;
+            list.query = query.to_owned();
+            handle_key(&snap, key(KeyCode::Down), &mut list, &mut chrome);
+            let rows = visible_rows(&settings_groups(&prepare_settings(&snap)), &list);
+            assert_eq!(rows.len(), 2, "{query}: {rows:?}");
+            assert_eq!(
+                handle_key(&snap, key(KeyCode::Enter), &mut list, &mut chrome),
+                Some(InputEvent::CycleSetting(id))
+            );
+        }
+    }
+
+    #[test]
+    fn refreshing_filtered_settings_does_not_redirect_confirmation() {
+        let mut old = sample_snapshot();
+        old.permission_bypass = true;
+        let new = sample_snapshot();
+        let mut list = ModalListState::new();
+        let mut chrome = ModalWindowState::new();
+        list.query = "always".into();
+        assert_eq!(
+            handle_key(&old, key(KeyCode::Enter), &mut list, &mut chrome),
+            Some(InputEvent::CycleSetting(SettingId::Permission))
+        );
+        refresh_selection(&old, &new, &mut list);
+        assert!(list.search_active);
+        assert_eq!(
+            handle_key(&new, key(KeyCode::Enter), &mut list, &mut chrome),
+            None
+        );
     }
 
     #[test]
@@ -781,7 +835,7 @@ mod tests {
             if let VisibleRow::Leaf { item_id, .. } = row {
                 if expanded {
                     if let Some(id) = id_from(item_id) {
-                        lines.extend(description_lines(description(id), width));
+                        lines.extend(setting_details(snapshot, id, width));
                     }
                 }
             }

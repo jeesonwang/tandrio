@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
+use std::time::Instant;
 
 use sampler::SamplerConfig;
 use shell::{AgentHost, SessionWiring};
@@ -32,7 +33,7 @@ use std::collections::{BTreeMap, HashSet};
 #[cfg(test)]
 use std::path::Path;
 #[cfg(test)]
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 #[cfg(test)]
 use tokio::sync::oneshot;
 
@@ -98,8 +99,16 @@ pub use session_ops::{handle_clear, handle_exit};
 pub(crate) use session_ops::{host_session_factory, tandrio_dir_for_session_path};
 
 pub(crate) trait TerminalEvents {
+    #[cfg(test)]
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
-        let _ = event;
+        self.handle_terminal_at(event, Instant::now())
+    }
+
+    fn handle_terminal_at(
+        &mut self,
+        _event: crossterm::event::Event,
+        _captured_at: Instant,
+    ) -> Option<InputEvent> {
         None
     }
 
@@ -109,8 +118,12 @@ pub(crate) trait TerminalEvents {
 impl TerminalEvents for NullView {}
 
 impl TerminalEvents for TuiView {
-    fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
-        let out = self.handle_crossterm(event);
+    fn handle_terminal_at(
+        &mut self,
+        event: crossterm::event::Event,
+        captured_at: Instant,
+    ) -> Option<InputEvent> {
+        let out = self.handle_crossterm_at(event, captured_at);
         self.draw_if_dirty();
         out
     }
@@ -338,6 +351,8 @@ pub async fn run_session_ui_with_input_options(
                 return 2;
             }
         };
+        view.config_path = config_path.clone();
+        view.skill_user_dir = wiring.extensions().skill_user_dir.clone();
         view.set_header(None, &cwd);
         view.set_theme(theme);
         view.set_run_edit_cards(run_edit_cards);

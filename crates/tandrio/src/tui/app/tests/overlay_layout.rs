@@ -168,7 +168,7 @@ fn viewport(
 }
 
 #[test]
-fn status_card_uses_hidden_rows_without_moving_history() {
+fn status_modal_preserves_history_and_restores_queue() {
     for (scrolled, queued) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut v = TuiView::headless_for_test(118, 34);
         if queued {
@@ -187,18 +187,13 @@ fn status_card_uses_hidden_rows_without_moving_history() {
         for event in [KeyCode::End, KeyCode::Right, KeyCode::Left] {
             v.handle_crossterm(key_code(event));
             v.draw().unwrap();
-            let card = v.geometry.card_layout.as_ref().unwrap();
-            assert_eq!(
-                card.outer.bottom(),
-                v.geometry.input_area.y,
-                "scrolled={scrolled}, queued={queued}, cue={cue:?}, queue={queue:?}\n{}",
-                v.test_backend()
-            );
-            assert_eq!(v.geometry.cue_area.height, 0);
+            assert!(v.geometry.card_layout.is_none());
+            let popup = v.overlays.modal_chrome.popup_area.unwrap();
+            assert!(popup.width > 60 && popup.height > 10);
             assert_eq!(viewport(&v), before);
         }
         let y = find_row(&v, "key-10").unwrap();
-        let x = v.geometry.input_area.x + 2;
+        let x = v.overlays.modal_chrome.popup_area.unwrap().x + 4;
         v.handle_crossterm(mouse_down(x, y));
         v.handle_crossterm(mouse_up(x, y));
         assert_eq!(v.overlays.status.as_ref().unwrap().selected, 10);
@@ -211,25 +206,24 @@ fn status_card_uses_hidden_rows_without_moving_history() {
 }
 
 #[test]
-fn status_card_keeps_visible_rows_flush_above_input() {
+fn status_modal_keeps_notice_inside_and_restores_composer() {
     let mut v = TuiView::headless_for_test(60, 34);
     v.begin_turn();
     populate(&mut v, true, false, true, false);
+    v.toast("layout notice", Duration::from_secs(60), ToastKind::Info);
+    v.draw().unwrap();
+    let before = viewport(&v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
         lines: vec![("model".into(), "test-model".into())],
     }));
-    v.toast("layout notice", Duration::from_secs(60), ToastKind::Info);
     v.draw().unwrap();
-    let card = v.geometry.card_layout.as_ref().unwrap().outer;
-    let todo = v.geometry.todo_list_area;
-    assert!(todo.height > 0, "{}", v.test_backend());
-    assert_eq!(find_row(&v, "layout notice"), Some(card.bottom()));
-    assert_eq!(
-        find_row(&v, "Waiting for response"),
-        Some(card.bottom() + 1)
-    );
-    assert_eq!(todo.y, card.bottom() + 2);
-    assert_eq!(todo.bottom(), v.geometry.input_area.y);
+    let popup = v.overlays.modal_chrome.popup_area.unwrap();
+    assert!(buffer_row_in(&v, popup, popup.bottom() - 1).contains("layout notice"));
+    assert!(buffer_has(&v, "test-model"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Waiting for response"));
+    assert_eq!(viewport(&v).0, before.0);
 }
 
 #[test]
@@ -244,8 +238,7 @@ fn lightweight_operation_cards_stay_above_the_composer() {
             for (kind, open) in modal_cases().into_iter().filter(|(kind, _)| {
                 matches!(
                     kind,
-                    OverlayKind::Status
-                        | OverlayKind::Model
+                    OverlayKind::Model
                         | OverlayKind::Effort
                         | OverlayKind::Permissions
                         | OverlayKind::Copy
@@ -482,19 +475,38 @@ fn model_and_effort_cards_keep_visible_selection_and_mouse_hits_after_resize() {
             v.test_backend_mut().resize(width, height);
             v.handle_crossterm(Event::Resize(width, height));
             v.draw().unwrap();
-            let layout = v.geometry.card_layout.as_ref().unwrap();
-            let selected = match kind {
-                OverlayKind::Model => v.overlays.model.as_ref().unwrap().selected,
-                _ => v.overlays.effort.as_ref().unwrap().selected,
+            let hit = match kind {
+                OverlayKind::Model => {
+                    let selected = v.overlays.model.as_ref().unwrap().selected;
+                    let rect = v
+                        .geometry
+                        .modal_row_hits
+                        .iter()
+                        .find(|(idx, _, _)| *idx == selected)
+                        .unwrap()
+                        .1;
+                    assert!(v
+                        .overlays
+                        .modal_chrome
+                        .popup_area
+                        .unwrap()
+                        .contains(Position::new(rect.x, rect.y)));
+                    rect
+                }
+                _ => {
+                    let layout = v.geometry.card_layout.as_ref().unwrap();
+                    assert_eq!(layout.outer.bottom(), v.geometry.transcript_area.bottom());
+                    let selected = v.overlays.effort.as_ref().unwrap().selected;
+                    let hit = layout
+                        .row_hits
+                        .iter()
+                        .find(|(idx, _)| *idx == selected)
+                        .unwrap()
+                        .1;
+                    assert!(hit.y < v.geometry.input_area.y);
+                    hit
+                }
             };
-            assert_eq!(layout.outer.bottom(), v.geometry.transcript_area.bottom());
-            let hit = layout
-                .row_hits
-                .iter()
-                .find(|(index, _)| *index == selected)
-                .expect("selected item remains visible after resizing")
-                .1;
-            assert!(hit.y < v.geometry.input_area.y);
             // Clicking chooses a row; Enter applies it. The hit must still
             // refer to the painted row before the next keyboard-driven draw.
             v.handle_crossterm(key_code(KeyCode::Up));

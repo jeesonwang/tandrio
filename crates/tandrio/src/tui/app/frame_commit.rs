@@ -56,6 +56,18 @@ impl TuiView {
             rail_scrolls,
             todo_hit,
         } = commit;
+        let mut chrome = chrome;
+        if draw_result.is_err()
+            || self.permission.is_some()
+            || chrome.resume_delete_target.is_none()
+        {
+            chrome.resume_delete_target = None;
+            chrome.resume_delete_presented_at = None;
+        } else {
+            chrome
+                .resume_delete_presented_at
+                .get_or_insert_with(Instant::now);
+        }
         self.overlays.modal_chrome = chrome;
         self.overlays.modal_list = modal_list;
         self.geometry.modal_row_hits = modal_row_hits;

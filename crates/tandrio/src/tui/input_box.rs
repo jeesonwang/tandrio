@@ -2035,13 +2035,14 @@ mod tests {
         box_.move_slash(1);
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
-            Some("/worktree")
+            Some("/review")
         );
         box_.move_slash(1);
         assert_eq!(
             box_.selected_slash().as_ref().map(|e| e.command()),
-            Some("/review")
+            Some("/worktree")
         );
+        box_.move_slash(-1);
         box_.tab_complete();
         assert_eq!(box_.buffer(), "/review ");
         box_.set_skill_slash_entries(&[]);

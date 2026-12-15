@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -18,17 +18,15 @@ use super::{
 use crate::config::ThemePreference;
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
-    backspace_query, dismiss_search, ensure_visible, move_selection, push_query_char,
-    push_query_paste, retain_selection, selected_row, set_fold, step_search_or_list,
-    sync_selection, toggle_fold, visible_rows_ex, ModalGroup, ModalLeaf, ModalListState,
-    VisibleRow,
+    backspace_query, dismiss_search, ensure_visible, move_selection, push_query_paste,
+    retain_selection, selected_row, set_fold, step_search_or_list, sync_selection, toggle_fold,
+    visible_rows_ex, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
-    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    resume_expanded_detail_lines, ModalListRowStyle, ModalSizing, ModalWindowConfig,
-    ModalWindowState,
+    modal_regions, modal_search_stack, paint_list_search, paint_search_divider,
+    render_centered_status, render_modal_window, render_read_error, resume_expanded_detail_lines,
+    ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
-use crate::tui::wrap::wrap_display;
 
 use crate::ui::{
     InputEvent, ResumeOverlayUpdate, ResumePage, ResumePreviewRequest, ResumeScanStatus,
@@ -39,7 +37,7 @@ const RESUME_MODAL_SHORTCUTS: &[&str] = &[
     "↑/↓ nav",
     "Tab page",
     "Enter select",
-    "d delete",
+    "Del delete",
     "PgUp/PgDn details",
     "←/→ expand",
     "Esc close",
@@ -508,8 +506,10 @@ pub(crate) fn handle_key(
     modal_list: &mut ModalListState,
     modal_chrome: &mut ModalWindowState,
 ) -> Option<InputEvent> {
-    let _ = modal_chrome;
     if overlay_blocks_modified_char(&key) {
+        return None;
+    }
+    if state.directory_error.is_some() {
         return None;
     }
     if key.code == KeyCode::BackTab
@@ -569,20 +569,6 @@ pub(crate) fn handle_key(
             }
             None
         }
-        KeyCode::Char('k' | 'K') if !modal_list.search_active => {
-            disarm_delete(state);
-            if step_search_or_list(modal_list, &old, -1) {
-                resume_sync_scroll(modal_list, old.len(), list_view_rows);
-            }
-            None
-        }
-        KeyCode::Char('j' | 'J') if !modal_list.search_active => {
-            disarm_delete(state);
-            if step_search_or_list(modal_list, &old, 1) {
-                resume_sync_scroll(modal_list, old.len(), list_view_rows);
-            }
-            None
-        }
         KeyCode::PageUp => {
             disarm_delete(state);
             modal_list.search_active = false;
@@ -628,7 +614,9 @@ pub(crate) fn handle_key(
             }
             None
         }
-        KeyCode::Char('d' | 'D') if !modal_list.search_active => {
+        KeyCode::Delete if !modal_list.search_active && !pending && key.modifiers.is_empty() => {
+            modal_chrome.resume_delete_target = None;
+            modal_chrome.resume_delete_presented_at = None;
             if selected_path(state, modal_list).is_some() {
                 state.pending_delete = true;
             }
@@ -636,18 +624,21 @@ pub(crate) fn handle_key(
         }
         KeyCode::Char('y' | 'Y') if pending => {
             disarm_delete(state);
-            selected_path(state, modal_list).map(InputEvent::DeleteListedSession)
+            // A scan or a burst of keys must not confirm a different or unseen row.
+            modal_chrome
+                .resume_delete_target
+                .take()
+                .filter(|path| {
+                    selected_entry(state, modal_list).is_some_and(|entry| entry.path == *path)
+                })
+                .map(InputEvent::DeleteListedSession)
         }
         KeyCode::Char('n' | 'N') if pending => {
             disarm_delete(state);
             None
         }
-        KeyCode::Left | KeyCode::Char('h' | 'H') => {
+        KeyCode::Left => {
             if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
                 None
             } else if pending {
                 disarm_delete(state);
@@ -666,12 +657,8 @@ pub(crate) fn handle_key(
                 None
             }
         }
-        KeyCode::Right | KeyCode::Char('l' | 'L') => {
+        KeyCode::Right => {
             if modal_list.search_active {
-                if let KeyCode::Char(ch) = key.code {
-                    push_query_char(modal_list, ch);
-                    query_changed = true;
-                }
                 None
             } else if pending {
                 disarm_delete(state);
@@ -695,7 +682,11 @@ pub(crate) fn handle_key(
                 disarm_delete(state);
                 return None;
             }
-            push_query_char(modal_list, ch);
+            if ch == '/' && !modal_list.search_active {
+                modal_list.search_active = true;
+            } else {
+                push_query_paste(modal_list, [ch]);
+            }
             query_changed = true;
             None
         }
@@ -781,6 +772,11 @@ pub(crate) fn apply_update(
                 return true;
             }
             sync_list_selection_to_id(state, modal_list);
+            if state.pending_delete
+                && modal_chrome.resume_delete_target != selected_path(state, modal_list)
+            {
+                disarm_delete(state);
+            }
             let list_view_rows = list_view_rows(width, height, state, modal_list.search_active);
             let prep = prepare_resume_modal(state);
             let groups = resume_modal_groups(&prep);
@@ -1027,91 +1023,41 @@ fn render_status_modal(
     state: &ResumeState,
     area: Rect,
 ) {
-    let colors = theme.colors();
-    let (_, probe_content, _) =
-        modal_regions(area, &ModalSizing::compact(), RESUME_EMPTY_SHORTCUTS);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let bold_fg = Style::default()
-        .fg(rgb(colors.fg))
-        .add_modifier(Modifier::BOLD);
-    let dim = Style::default().fg(rgb(colors.dim));
-
-    if let Some(error) = state.directory_error.as_deref() {
-        lines.push(Line::styled(
-            state.status_label().unwrap_or("Could not read sessions"),
-            bold_fg,
-        ));
-        for wrapped in wrap_display(error, probe_content.width as usize)
-            .into_iter()
-            .take(2)
-        {
-            lines.push(Line::styled(wrapped, dim));
-        }
-    } else if state.scanning {
-        lines.push(Line::styled(
-            state.status_label().unwrap_or("Scanning sessions…"),
-            bold_fg,
-        ));
-        lines.push(Line::styled("Reading saved sessions in this folder.", dim));
-    } else {
-        let heading = state.status_label().unwrap_or("No sessions");
-        let subtitle = if state.unreadable > 0 {
-            unreadable_summary(state.unreadable)
-        } else {
-            match state.page {
-                ResumePage::Sessions => "Send a message to start saving history.".to_string(),
-                ResumePage::Headless => "Non-interactive sessions will appear here.".to_string(),
-            }
-        };
-        lines.push(Line::styled(heading, bold_fg));
-        for wrapped in wrap_display(&subtitle, probe_content.width as usize) {
-            lines.push(Line::styled(wrapped, dim));
-        }
-    }
-
-    let mut sizing = ModalSizing::compact();
-    sizing.max_height = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(5)
-        .max(7);
     let cfg = ModalWindowConfig {
         title: "Resume session",
-        shortcuts: RESUME_EMPTY_SHORTCUTS,
-        sizing,
+        shortcuts: if state.directory_error.is_some() {
+            &["↑/↓ scroll", "Esc close"]
+        } else {
+            RESUME_EMPTY_SHORTCUTS
+        },
+        sizing: ModalSizing::full(),
     };
     let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
-    let content = areas.content;
-    if content.width == 0 || content.height == 0 {
+    let mut body = areas.content;
+    if let Some(error) = &state.directory_error {
+        render_read_error(theme, frame, chrome, body, "Could not read sessions", error);
         return;
     }
-    let body_offset = if content.height >= 3 {
-        let tab_area = Rect::new(content.x, content.y, content.width, 1);
-        paint_resume_tabs(theme, frame, tab_area, chrome, state);
-        2
-    } else if content.height >= 2 {
-        let tab_area = Rect::new(content.x, content.y, content.width, 1);
-        paint_resume_tabs(theme, frame, tab_area, chrome, state);
-        1
+    if body.height >= 2 {
+        let tabs = Rect::new(body.x, body.y, body.width, 1);
+        paint_resume_tabs(theme, frame, tabs, chrome, state);
+        body.y += 1;
+        body.height -= 1;
+    }
+    let heading = state.status_label().unwrap_or("No sessions");
+    let detail = if state.scanning {
+        "Reading saved sessions in this folder.".to_owned()
+    } else if state.unreadable > 0 {
+        unreadable_summary(state.unreadable)
     } else {
-        0
+        match state.page {
+            ResumePage::Sessions => "Send a message to start saving history.".to_owned(),
+            ResumePage::Headless => "Non-interactive sessions will appear here.".to_owned(),
+        }
     };
-    let body_area = Rect::new(
-        content.x,
-        content.y.saturating_add(body_offset),
-        content.width,
-        content.height.saturating_sub(body_offset),
-    );
-    if body_area.height == 0 {
-        return;
-    }
-    if lines.len() > body_area.height as usize {
-        let hint = wrap_display("Resize to read all details.", body_area.width as usize);
-        frame.render_widget(Paragraph::new(hint.join("\n")).style(dim), body_area);
-    } else {
-        frame.render_widget(Paragraph::new(lines), body_area);
-    }
+    render_centered_status(theme, frame.buffer_mut(), body, &[heading, &detail]);
 }
 
 pub(crate) struct ResumeRenderContext<'a> {
@@ -1130,6 +1076,9 @@ pub(crate) fn render(
     context: ResumeRenderContext<'_>,
 ) {
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
+    if state.directory_error.is_none() {
+        chrome.error_scroll = None;
+    }
     if state.directory_error.is_some() || state.page_entries().is_empty() {
         render_status_modal(theme, frame, chrome, state, area);
         return;
@@ -1140,6 +1089,8 @@ pub(crate) fn render(
     sync_selection(list, &rows);
     let (title, all_shortcuts) = if state.pending_delete {
         ("Delete this session?", RESUME_DELETE_SHORTCUTS)
+    } else if rows.is_empty() {
+        ("Resume session", &["Tab page", "Esc clear"][..])
     } else if list.search_active {
         ("Resume session", SEARCH_MODAL_SHORTCUTS)
     } else {
@@ -1147,11 +1098,7 @@ pub(crate) fn render(
     };
     let details_area = list_area(area.width, area.height, state, list.search_active);
     let details_scrollable = detail_scroll_max(theme, state, list, details_area, &context) > 0;
-    let shortcuts: Vec<_> = all_shortcuts
-        .iter()
-        .copied()
-        .filter(|label| *label != "PgUp/PgDn details" || details_scrollable)
-        .collect();
+    let shortcuts = super::list_shortcuts(list, all_shortcuts, details_scrollable);
     let cfg = ModalWindowConfig {
         title,
         shortcuts: &shortcuts,
@@ -1172,8 +1119,28 @@ pub(crate) fn render(
     let Some((search, divider, list_area)) = modal_search_stack(content, extra_top) else {
         return;
     };
-    chrome.search_bar_rect = Some(search);
-    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    if state.pending_delete {
+        if let Some(entry) = selected_entry(state, list) {
+            let title = tools::sanitize_display_text(&entry.title);
+            let label = if title.trim().is_empty() {
+                entry_session_id(entry)
+            } else {
+                title
+            };
+            frame.render_widget(
+                Paragraph::new(crate::extensions_ui::truncate_ellipsis(
+                    &format!("Delete “{label}”?"),
+                    search.width as usize,
+                ))
+                .style(Style::default().add_modifier(Modifier::BOLD)),
+                search,
+            );
+            chrome.resume_delete_target = Some(entry.path.clone());
+        }
+    } else {
+        chrome.search_bar_rect = Some(search);
+        paint_list_search(theme, frame, search, list, &rows, &groups);
+    }
     paint_search_divider(theme, frame.buffer_mut(), divider);
     let content = resume_visible_content(theme, state, list, list_area, &context);
     let rows = content.rows;
@@ -1182,13 +1149,11 @@ pub(crate) fn render(
     sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
     if rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "No matching sessions",
-                Style::default().fg(rgb(theme.colors().dim)),
-            ))
-            .wrap(Wrap { trim: true }),
+        render_centered_status(
+            theme,
+            frame.buffer_mut(),
             list_area,
+            &["No matching sessions"],
         );
         return;
     }

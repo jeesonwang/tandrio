@@ -24,9 +24,9 @@ use crate::tui::modal_list::{
     toggle_fold, visible_rows, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
-    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_empty_modal,
-    render_modal_window, ModalListBadge, ModalListRightAlign, ModalListRowStyle, ModalSizing,
-    ModalWindowConfig, ModalWindowState,
+    modal_regions, modal_search_stack, paint_list_search, paint_search_divider,
+    render_centered_status, render_empty_modal, render_modal_window, ModalListBadge,
+    ModalListRightAlign, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
 
@@ -310,7 +310,18 @@ fn row_detail_lines(
     else {
         return Vec::new();
     };
-    detail_lines(item_detail(item), inner_w)
+    let mut lines = detail_lines(item_detail(item), inner_w);
+    let path = match item {
+        SkillsOverlayItem::Skill { skill, .. } => skill.source.to_string(),
+        SkillsOverlayItem::Diagnostic(diagnostic) => diagnostic.path.display().to_string(),
+    };
+    if !path.is_empty() {
+        lines.extend(detail_lines(
+            &crate::tui::sanitize_single_line_display(&path),
+            inner_w,
+        ));
+    }
+    lines
 }
 
 fn row_heights(
@@ -380,6 +391,7 @@ fn pin_skills(
 pub(crate) struct SkillPaths<'a> {
     pub cwd: &'a Path,
     pub home: Option<&'a Path>,
+    pub user_dir: Option<&'a Path>,
 }
 
 fn paint_skill_line(
@@ -745,6 +757,10 @@ pub(crate) fn render(
     paths: &SkillPaths<'_>,
 ) {
     if overlay.items.is_empty() {
+        let path = paths
+            .user_dir
+            .map(|dir| crate::tui::shorten_cwd(&dir.join("skills"), paths.home))
+            .unwrap_or_else(|| "~/.tandrio/skills".into());
         render_empty_modal(
             theme,
             frame,
@@ -752,7 +768,10 @@ pub(crate) fn render(
             "Skills",
             &[
                 "No skills found",
-                "Place SKILL.md under .tandrio/skills, .agents/skills, or ~/.tandrio/skills",
+                &format!(
+                    "Place SKILL.md under .tandrio/skills, .agents/skills, or {}",
+                    crate::tui::sanitize_single_line_display(&path)
+                ),
             ],
             if overlay.read_only {
                 &["Esc close"]
@@ -762,15 +781,23 @@ pub(crate) fn render(
         );
         return;
     }
+    let prep = prepare_skills_modal(overlay);
+    let groups = skills_modal_groups(&prep);
+    let rows = visible_rows(&groups, list);
+    sync_selection(list, &rows);
     let cfg = ModalWindowConfig {
         title: "Skills",
-        shortcuts: if list.search_active {
-            SEARCH_MODAL_SHORTCUTS
-        } else if overlay.read_only {
-            SKILLS_READ_ONLY_MODAL_SHORTCUTS
-        } else {
-            SKILLS_MODAL_SHORTCUTS
-        },
+        shortcuts: &super::list_shortcuts(
+            list,
+            if list.search_active || rows.is_empty() {
+                super::search_shortcuts(!rows.is_empty())
+            } else if overlay.read_only {
+                SKILLS_READ_ONLY_MODAL_SHORTCUTS
+            } else {
+                SKILLS_MODAL_SHORTCUTS
+            },
+            true,
+        ),
         sizing: ModalSizing::large(),
     };
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
@@ -785,12 +812,8 @@ pub(crate) fn render(
         return;
     };
     chrome.search_bar_rect = Some(search);
-    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    paint_list_search(theme, frame, search, list, &rows, &groups);
     paint_search_divider(theme, frame.buffer_mut(), divider);
-    let prep = prepare_skills_modal(overlay);
-    let groups = skills_modal_groups(&prep);
-    let rows = visible_rows(&groups, list);
-    sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
     let (inner_w, heights) =
         layout_widths(list_area.width as usize, view_rows, overlay, &rows, list);
@@ -808,13 +831,7 @@ pub(crate) fn render(
         view_rows,
     );
     if rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "No matches",
-                Style::default().fg(rgb(theme.colors().dim)),
-            )),
-            list_area,
-        );
+        render_centered_status(theme, frame.buffer_mut(), list_area, &["No matches"]);
         return;
     }
     let start = list.scroll.min(rows.len().saturating_sub(1));

@@ -21,8 +21,9 @@ use crate::tui::modal_list::{
     visible_rows, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
-    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_empty_modal,
-    render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
+    modal_regions, modal_search_stack, paint_list_search, paint_search_divider,
+    render_centered_status, render_empty_modal, render_modal_window, ModalListRowStyle,
+    ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::ui::{InputEvent, McpsOverlayRow};
 
@@ -150,62 +151,56 @@ fn mcp_group_from_id(group_id: &str) -> McpModalGroup {
     }
 }
 
-fn mcp_expanded_tool_lines(overlay: &McpsState, item_id: &str) -> usize {
-    if !overlay.expanded.contains(item_id) {
-        return 0;
+fn expanded_lines(server: &McpsOverlayRow, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut append = |text: &str| {
+        let text = crate::tui::sanitize_single_line_display(text);
+        lines.extend(
+            crate::tui::wrap_display(&text, width.saturating_sub(4).max(1))
+                .into_iter()
+                .map(|line| format!("    {line}")),
+        );
+    };
+    if let Some(error) = server.last_error.as_deref().filter(|e| !e.is_empty()) {
+        append(error);
     }
-    overlay
+    if server.tools.is_empty() {
+        append("no tools");
+    } else {
+        for tool in &server.tools {
+            append(tool);
+        }
+    }
+    lines
+}
+
+fn mcp_details(row: &VisibleRow, state: &McpsState, width: usize) -> Vec<String> {
+    let VisibleRow::Leaf { item_id, .. } = row else {
+        return Vec::new();
+    };
+    if !state.expanded.contains(item_id) {
+        return Vec::new();
+    }
+    state
         .servers
         .iter()
-        .find(|server| server.name == item_id)
-        .map(|server| server.tools.len().max(1))
-        .unwrap_or(0)
-}
-
-fn mcp_row_visual_height(row: &VisibleRow, overlay: &McpsState) -> usize {
-    match row {
-        VisibleRow::Header { .. } => 1,
-        VisibleRow::Leaf { item_id, .. } => 1 + mcp_expanded_tool_lines(overlay, item_id),
-    }
-}
-
-fn mcp_visual_offset(rows: &[VisibleRow], overlay: &McpsState, from: usize, index: usize) -> usize {
-    let end = index.min(rows.len());
-    if end <= from {
-        return 0;
-    }
-    rows[from..end]
-        .iter()
-        .map(|row| mcp_row_visual_height(row, overlay))
-        .sum()
+        .find(|server| server.name == *item_id)
+        .map(|s| expanded_lines(s, width))
+        .unwrap_or_default()
 }
 
 fn ensure_mcps_visible(
-    state: &mut ModalListState,
+    list: &mut ModalListState,
     rows: &[VisibleRow],
     overlay: &McpsState,
-    view_rows: usize,
-) {
-    if view_rows == 0 || rows.is_empty() {
-        state.scroll = 0;
-        return;
-    }
-    let selected = state.selected.min(rows.len() - 1);
-    if mcp_visual_offset(rows, overlay, 0, rows.len()) <= view_rows {
-        state.scroll = 0;
-        return;
-    }
-    if selected < state.scroll {
-        state.scroll = selected;
-    }
-    let needed = mcp_row_visual_height(&rows[selected], overlay).min(view_rows);
-    while state.scroll < selected {
-        let offset = mcp_visual_offset(rows, overlay, state.scroll, selected);
-        if offset.saturating_add(needed) <= view_rows {
-            break;
-        }
-        state.scroll = state.scroll.saturating_add(1);
-    }
+    (width, visible): (usize, usize),
+) -> Vec<usize> {
+    let heights: Vec<_> = rows
+        .iter()
+        .map(|row| 1 + mcp_details(row, overlay, width).len())
+        .collect();
+    crate::tui::modal_list::ensure_heights_visible(list, &heights, visible);
+    heights
 }
 
 fn mcp_status_label(status: McpServerStatus) -> &'static str {
@@ -240,12 +235,7 @@ fn mcps_server_columns(row: &McpsOverlayRow) -> (String, String) {
     (row.name.clone(), right)
 }
 
-pub(crate) fn list_view_rows(
-    width: u16,
-    height: u16,
-    search_active: bool,
-    read_only: bool,
-) -> usize {
+fn list_metrics(width: u16, height: u16, search_active: bool, read_only: bool) -> (usize, usize) {
     let (_, content, _) = modal_regions(
         Rect::new(0, 0, width, height),
         &ModalSizing::large(),
@@ -258,8 +248,17 @@ pub(crate) fn list_view_rows(
         },
     );
     modal_search_stack(content, 0)
-        .map(|(_, _, list)| list.height as usize)
-        .unwrap_or(1)
+        .map(|(_, _, list)| (list.width.saturating_sub(1) as usize, list.height as usize))
+        .unwrap_or((1, 1))
+}
+
+pub(crate) fn list_view_rows(
+    width: u16,
+    height: u16,
+    search_active: bool,
+    read_only: bool,
+) -> usize {
+    list_metrics(width, height, search_active, read_only).1
 }
 
 fn selected_server(state: &McpsState, modal_list: &ModalListState) -> Option<String> {
@@ -300,7 +299,7 @@ pub(crate) fn handle_key(
     let groups = mcps_modal_groups(&prep);
     let old = visible_rows(&groups, modal_list);
     sync_selection(modal_list, &old);
-    let list_view_rows = list_view_rows(
+    let metrics = list_metrics(
         ctx.width,
         ctx.height,
         modal_list.search_active,
@@ -311,26 +310,26 @@ pub(crate) fn handle_key(
     let event = match key.code {
         KeyCode::Up => {
             if step_search_or_list(modal_list, &old, -1) {
-                ensure_mcps_visible(modal_list, &old, state, list_view_rows);
+                ensure_mcps_visible(modal_list, &old, state, metrics);
             }
             None
         }
         KeyCode::Down => {
             if step_search_or_list(modal_list, &old, 1) {
-                ensure_mcps_visible(modal_list, &old, state, list_view_rows);
+                ensure_mcps_visible(modal_list, &old, state, metrics);
             }
             None
         }
         KeyCode::PageUp => {
             modal_list.search_active = false;
-            move_selection(modal_list, &old, -(list_view_rows.max(1) as i32));
-            ensure_mcps_visible(modal_list, &old, state, list_view_rows);
+            move_selection(modal_list, &old, -(metrics.1.max(1) as i32));
+            ensure_mcps_visible(modal_list, &old, state, metrics);
             None
         }
         KeyCode::PageDown => {
             modal_list.search_active = false;
-            move_selection(modal_list, &old, list_view_rows.max(1) as i32);
-            ensure_mcps_visible(modal_list, &old, state, list_view_rows);
+            move_selection(modal_list, &old, metrics.1.max(1) as i32);
+            ensure_mcps_visible(modal_list, &old, state, metrics);
             None
         }
         KeyCode::Left | KeyCode::Char('h' | 'H') => {
@@ -382,7 +381,7 @@ pub(crate) fn handle_key(
             }
             Some(VisibleRow::Leaf { .. }) => {
                 toggle_expanded(state, modal_list);
-                ensure_mcps_visible(modal_list, &old, state, list_view_rows);
+                ensure_mcps_visible(modal_list, &old, state, metrics);
                 None
             }
             None => None,
@@ -420,7 +419,7 @@ pub(crate) fn handle_key(
     if query_changed || fold_changed {
         let new = visible_rows(&groups, modal_list);
         retain_selection(modal_list, &old, &new);
-        ensure_mcps_visible(modal_list, &new, state, list_view_rows);
+        ensure_mcps_visible(modal_list, &new, state, metrics);
     }
     event
 }
@@ -435,14 +434,14 @@ pub(crate) fn move_selection_by(
     let groups = mcps_modal_groups(&prep);
     let rows = visible_rows(&groups, modal_list);
     sync_selection(modal_list, &rows);
-    let list_view_rows = list_view_rows(
+    let metrics = list_metrics(
         ctx.width,
         ctx.height,
         modal_list.search_active,
         state.read_only,
     );
     if step_search_or_list(modal_list, &rows, delta) {
-        ensure_mcps_visible(modal_list, &rows, state, list_view_rows);
+        ensure_mcps_visible(modal_list, &rows, state, metrics);
     }
 }
 
@@ -462,13 +461,13 @@ pub(crate) fn push_query_chars(
     push_query_paste(modal_list, chars);
     let new = visible_rows(&groups, modal_list);
     retain_selection(modal_list, &old, &new);
-    let list_view_rows = list_view_rows(
+    let metrics = list_metrics(
         ctx.width,
         ctx.height,
         modal_list.search_active,
         state.read_only,
     );
-    ensure_mcps_visible(modal_list, &new, state, list_view_rows);
+    ensure_mcps_visible(modal_list, &new, state, metrics);
 }
 
 pub(crate) fn refresh(
@@ -511,8 +510,8 @@ pub(crate) fn refresh(
     } else {
         retain_selection(modal_list, &old_rows, &new_rows);
     }
-    let list_view_rows = list_view_rows(width, height, modal_list.search_active, overlay.read_only);
-    ensure_mcps_visible(modal_list, &new_rows, overlay, list_view_rows);
+    let metrics = list_metrics(width, height, modal_list.search_active, overlay.read_only);
+    ensure_mcps_visible(modal_list, &new_rows, overlay, metrics);
 }
 
 fn detail_scroll_max(
@@ -527,10 +526,10 @@ fn detail_scroll_max(
     let prep = prepare_mcps_modal(state);
     let groups = mcps_modal_groups(&prep);
     let rows = visible_rows(&groups, modal_list);
+    let (inner, view) = list_metrics(width, height, modal_list.search_active, state.read_only);
     let total = selected_row(&rows, modal_list)
-        .map(|r| mcp_row_visual_height(r, state).saturating_sub(1))
-        .unwrap_or(0);
-    let view = list_view_rows(width, height, modal_list.search_active, state.read_only);
+        .map(|row| mcp_details(row, state, inner).len())
+        .unwrap_or_default();
     total.saturating_sub(view.saturating_sub(1))
 }
 
@@ -544,6 +543,10 @@ pub(crate) fn scroll_details(
         return false;
     }
     let max = detail_scroll_max(state, modal_list, ctx.width, ctx.height);
+    let step = list_view_rows(ctx.width, ctx.height, false, state.read_only)
+        .saturating_sub(1)
+        .max(1) as i32;
+    let delta = delta.clamp(-step, step);
     let old = modal_list.detail_scroll.min(max);
     let next = (old as i64 + delta as i64).clamp(0, max as i64) as usize;
     modal_list.detail_scroll = next;
@@ -557,8 +560,12 @@ pub(crate) fn render(
     list: &mut ModalListState,
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     overlay: &McpsState,
+    config_path: Option<&std::path::Path>,
 ) {
     if overlay.servers.is_empty() {
+        let path = config_path
+            .map(|path| crate::tui::shorten_cwd(path, dirs::home_dir().as_deref()))
+            .unwrap_or_else(|| "~/.tandrio/config.toml".into());
         render_empty_modal(
             theme,
             frame,
@@ -566,7 +573,10 @@ pub(crate) fn render(
             "MCP servers",
             &[
                 "No MCP servers configured",
-                "Add [mcp_servers.<name>] in ~/.tandrio/config.toml",
+                &format!(
+                    "Add [mcp_servers.<name>] in {}",
+                    crate::tui::sanitize_single_line_display(&path)
+                ),
             ],
             &["Esc close"],
         );
@@ -577,19 +587,15 @@ pub(crate) fn render(
     let rows = visible_rows(&groups, list);
     sync_selection(list, &rows);
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
-    let all_shortcuts = if list.search_active {
-        SEARCH_MODAL_SHORTCUTS
+    let all_shortcuts: &[&str] = if list.search_active || rows.is_empty() {
+        super::search_shortcuts(!rows.is_empty())
     } else if overlay.read_only {
         MCPS_READ_ONLY_MODAL_SHORTCUTS
     } else {
         MCPS_MODAL_SHORTCUTS
     };
     let details_scrollable = detail_scroll_max(overlay, list, area.width, area.height) > 0;
-    let shortcuts: Vec<_> = all_shortcuts
-        .iter()
-        .copied()
-        .filter(|label| *label != "PgUp/PgDn details" || details_scrollable)
-        .collect();
+    let shortcuts = super::list_shortcuts(list, all_shortcuts, details_scrollable);
     let cfg = ModalWindowConfig {
         title: "MCP servers",
         shortcuts: &shortcuts,
@@ -606,33 +612,27 @@ pub(crate) fn render(
         return;
     };
     chrome.search_bar_rect = Some(search);
-    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    paint_list_search(theme, frame, search, list, &rows, &groups);
     paint_search_divider(theme, frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
-    ensure_mcps_visible(list, &rows, overlay, view_rows);
-    let detail_max = selected_row(&rows, list)
-        .map(|r| mcp_row_visual_height(r, overlay).saturating_sub(view_rows.max(1)))
-        .unwrap_or(0);
+    let inner_w = list_area.width.saturating_sub(1) as usize;
+    let heights = ensure_mcps_visible(list, &rows, overlay, (inner_w, view_rows));
+    let detail_max = heights
+        .get(list.selected)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(view_rows.max(1));
     list.detail_scroll = list.detail_scroll.min(detail_max);
-    let visual_n = mcp_visual_offset(&rows, overlay, 0, rows.len());
     let thumb = scrollbar_thumb(
-        mcp_visual_offset(&rows, overlay, 0, list.scroll) + list.detail_scroll,
-        visual_n,
+        heights[..list.scroll.min(heights.len())]
+            .iter()
+            .sum::<usize>()
+            + list.detail_scroll,
+        heights.iter().sum(),
         view_rows,
     );
-    let inner_w = if thumb.is_some() {
-        list_area.width.saturating_sub(1) as usize
-    } else {
-        list_area.width as usize
-    };
     if rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "No matches",
-                Style::default().fg(rgb(theme.colors().dim)),
-            )),
-            list_area,
-        );
+        render_centered_status(theme, frame.buffer_mut(), list_area, &["No matches"]);
         return;
     }
     let start = list.scroll.min(rows.len().saturating_sub(1));
@@ -700,15 +700,7 @@ pub(crate) fn render(
                     .iter()
                     .find(|server| server.name == *item_id)
                 {
-                    let extras: Vec<String> = if server.tools.is_empty() {
-                        vec!["    no tools".into()]
-                    } else {
-                        server
-                            .tools
-                            .iter()
-                            .map(|tool| format!("    {tool}"))
-                            .collect()
-                    };
+                    let extras = expanded_lines(server, inner_w);
                     for text in extras.into_iter().skip(if idx == list.selected {
                         if view_rows == 1 {
                             list.detail_scroll.saturating_sub(1)

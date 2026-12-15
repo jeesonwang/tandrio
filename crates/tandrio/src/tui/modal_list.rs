@@ -225,6 +225,8 @@ pub fn scroll_expanded_detail(
     delta: i32,
 ) -> bool {
     let max = extra_lines.saturating_sub(view_rows.saturating_sub(1));
+    let step = view_rows.saturating_sub(1).max(1) as i32;
+    let delta = delta.clamp(-step, step);
     let old = (*detail_scroll).min(max);
     let next = (old as i64 + i64::from(delta)).clamp(0, max as i64) as usize;
     *detail_scroll = next;

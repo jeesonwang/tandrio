@@ -17,11 +17,13 @@ use crate::tui::modal_window::{
 use crate::tui::wrap::wrap_display;
 use crate::tui::ChangesTurnScope;
 
-const CHANGES_MODAL_SHORTCUTS: &[&str] = &["↑/↓ scroll", "Esc close"];
+const CHANGES_MODAL_SHORTCUTS: &[&str] = &["↑/↓ scroll", "→ paths", "Esc close"];
+const PATHS_SHORTCUTS: &[&str] = &["↑/↓ scroll", "←/Esc back"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChangesState {
     pub scroll: usize,
+    pub show_paths: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,13 +244,30 @@ fn format_file_row(
     Line::from(spans)
 }
 
+fn path_lines(files: &[&FileChangeSnapshot], width: u16) -> Vec<String> {
+    files
+        .iter()
+        .flat_map(|file| {
+            wrap_display(
+                &sanitize_single_line_display(&file.path),
+                width.saturating_sub(1).max(1) as usize,
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn viewport_metrics(
+    show_paths: bool,
     theme: ThemePreference,
     area: Rect,
     ctx: &ChangesRenderContext<'_>,
 ) -> (usize, usize) {
-    let (modal_area, content, _) =
-        modal_regions(area, &ModalSizing::large(), CHANGES_MODAL_SHORTCUTS);
+    let shortcuts = if show_paths {
+        PATHS_SHORTCUTS
+    } else {
+        CHANGES_MODAL_SHORTCUTS
+    };
+    let (modal_area, content, _) = modal_regions(area, &ModalSizing::large(), shortcuts);
     if modal_area.width < 20 || modal_area.height < 6 {
         return (0, 0);
     }
@@ -256,6 +275,7 @@ pub(crate) fn viewport_metrics(
     let visible_rows = layout.body.height as usize;
     let total_rows = match resolve_body(ctx) {
         ChangesBody::Message { .. } => 0,
+        ChangesBody::Files(files) if show_paths => path_lines(&files, layout.body.width).len(),
         ChangesBody::Files(files) => files.len(),
     };
     (visible_rows, total_rows)
@@ -287,6 +307,16 @@ pub(crate) fn handle_key(
     let max_scroll = total_rows.saturating_sub(step);
     state.scroll = state.scroll.min(max_scroll);
     match key.code {
+        KeyCode::Right if total_rows > 0 && !state.show_paths => {
+            state.show_paths = true;
+            state.scroll = 0;
+            ChangesKeyAction::None
+        }
+        KeyCode::Left | KeyCode::Esc if state.show_paths => {
+            state.show_paths = false;
+            state.scroll = 0;
+            ChangesKeyAction::None
+        }
         KeyCode::Esc => ChangesKeyAction::Close,
         KeyCode::Up | KeyCode::Char('k' | 'K') => {
             state.scroll = state.scroll.saturating_sub(1);
@@ -325,9 +355,23 @@ pub(crate) fn render(
 ) {
     let colors = theme.colors();
     let area = chrome.available_area.unwrap_or_else(|| f.area());
+    let body = resolve_body(&ctx);
+    if matches!(body, ChangesBody::Message { .. }) {
+        state.show_paths = false;
+    }
     let config = ModalWindowConfig {
-        title: "Changes this turn",
-        shortcuts: CHANGES_MODAL_SHORTCUTS,
+        title: if state.show_paths {
+            "Changed paths"
+        } else {
+            "Changes this turn"
+        },
+        shortcuts: if matches!(body, ChangesBody::Message { .. }) {
+            &["Esc close"]
+        } else if state.show_paths {
+            PATHS_SHORTCUTS
+        } else {
+            CHANGES_MODAL_SHORTCUTS
+        },
         sizing: ModalSizing::large(),
     };
     let Some(areas) = render_modal_window(theme, f.buffer_mut(), area, chrome, &config) else {
@@ -357,23 +401,34 @@ pub(crate) fn render(
     if layout.body.width == 0 || layout.body.height == 0 {
         return;
     }
-    match resolve_body(&ctx) {
+    match body {
         ChangesBody::Message { text, dim } => {
             state.scroll = 0;
-            let style = Style::default().fg(rgb(if dim { colors.dim } else { colors.fg }));
-            for (i, row) in wrap_display(text, layout.body.width as usize)
+            let text = wrap_display(text, layout.body.width as usize);
+            let height = text.len().min(layout.body.height as usize) as u16;
+            let area = Rect::new(
+                layout.body.x,
+                layout.body.y + (layout.body.height - height) / 2,
+                layout.body.width,
+                height,
+            );
+            ratatui::widgets::Paragraph::new(text.join("\n"))
+                .centered()
+                .style(Style::default().fg(rgb(if dim { colors.dim } else { colors.fg })))
+                .render(area, buf);
+        }
+        ChangesBody::Files(files) if state.show_paths => {
+            let lines = path_lines(&files, layout.body.width)
                 .into_iter()
-                .take(layout.body.height as usize)
-                .enumerate()
-            {
-                let row_area = Rect {
-                    x: layout.body.x,
-                    y: layout.body.y + i as u16,
-                    width: layout.body.width,
-                    height: 1,
-                };
-                Line::styled(row, style).render(row_area, buf);
-            }
+                .map(Line::from)
+                .collect();
+            crate::tui::modal_window::paint_details(
+                theme,
+                f,
+                layout.body,
+                &mut state.scroll,
+                lines,
+            );
         }
         ChangesBody::Files(files) => {
             let visible = layout.body.height as usize;

@@ -301,6 +301,9 @@ fn slash_match_rank(buffer: &str, command: &str) -> Option<u8> {
             _ => 5,
         });
     }
+    if command == buffer {
+        return Some(0);
+    }
     if command.starts_with(buffer) {
         return Some(1);
     }
@@ -367,7 +370,7 @@ pub fn slash_matches_for_scope(
         slash_match_rank(query, &entry.command)
             .map(|rank| (1, rank, index, SlashEntryView::from_skill(entry)))
     }));
-    ranked.sort_by_key(|(group, rank, index, _)| (*group, *rank, *index));
+    ranked.sort_by_key(|(group, rank, index, _)| (*rank, *group, *index));
     ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
@@ -485,7 +488,7 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
         ("Ctrl+V / Alt+V", "paste a clipboard image"),
         (
             "Ctrl+C",
-            "close a picker or stop the turn and restore queued input",
+            "close a picker. In the queue or composer, stop the turn and restore queued input",
         ),
         ("Ctrl+D", "exit when input is empty"),
         ("Ctrl+R", "replace draft with a sent prompt (Ctrl+Z undo)"),
@@ -501,10 +504,6 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
         ("Ctrl+Z", "undo"),
         ("Ctrl+Shift+Z", "redo"),
         ("? / Ctrl+.", "this help (? needs empty input)"),
-        (
-            "y / a / w / n",
-            "permission once / session / always / cancel",
-        ),
     ] {
         rows.push(HelpRow {
             label: label.into(),
@@ -512,6 +511,20 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
             heading: false,
         });
     }
+    let choices = super::card::PERMISSION_CHOICES;
+    rows.push(HelpRow {
+        label: choices.map(|choice| choice.key.to_string()).join(" / "),
+        detail: format!(
+            "permission: {} (when available)",
+            choices
+                .map(|choice| match choice.key {
+                    'c' => "deny and guide".to_string(),
+                    _ => choice.label.to_lowercase(),
+                })
+                .join(" / ")
+        ),
+        heading: false,
+    });
     rows.push(HelpRow {
         label: "Commands".into(),
         detail: String::new(),
@@ -676,6 +689,18 @@ mod tests {
             !assistant.contains(&"/copy"),
             "/assistant must not match /copy via help: {assistant:?}"
         );
+    }
+
+    #[test]
+    fn exact_skill_beats_builtin_prefix() {
+        let skills = [SkillSlashEntry {
+            command: "/ex".into(),
+            help: "Example".into(),
+            tab: "/ex ".into(),
+        }];
+        let hits = slash_matches_with("/ex", &skills);
+        assert_eq!(hits[0].command(), "/ex");
+        assert_eq!(hits[1].command(), "/exit");
     }
 
     #[test]
@@ -957,7 +982,8 @@ mod tests {
             .find(|row| row.label == "Ctrl+C")
             .expect("Ctrl+C help row");
         assert_eq!(
-            ctrl_c.detail, "close a picker or stop the turn and restore queued input",
+            ctrl_c.detail,
+            "close a picker. In the queue or composer, stop the turn and restore queued input",
             "Ctrl+C restores the queue instead of only cancelling: {}",
             ctrl_c.detail
         );
@@ -986,13 +1012,10 @@ mod tests {
         );
         let permission = rows
             .iter()
-            .find(|row| row.label.contains("y / a / w / n"))
-            .expect("permission help row");
-        assert!(
-            permission.detail.contains("cancel") && !permission.detail.contains("deny"),
-            "permission n must match the Cancel card label: {}",
-            permission.detail
-        );
+            .find(|row| row.label.contains("y / a / n / c"))
+            .unwrap();
+        assert!(permission.detail.contains("deny") && permission.detail.contains("guide"));
+        assert!(!permission.detail.contains("always"));
         assert!(rows
             .iter()
             .any(|row| row.heading && row.label == "Commands"));
@@ -1081,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_matches_includes_skill_rows_after_builtins() {
+    fn slash_matches_ranks_prefix_skills_before_fuzzy_builtins() {
         let skills = vec![SkillSlashEntry {
             command: "/review".into(),
             help: "Review the diff.".into(),
@@ -1098,8 +1121,8 @@ mod tests {
                 "/rewind".to_string(),
                 "/reload".to_string(),
                 "/rename".to_string(),
-                "/worktree".to_string(),
-                "/review".to_string()
+                "/review".to_string(),
+                "/worktree".to_string()
             ]
         );
     }

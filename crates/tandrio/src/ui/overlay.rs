@@ -179,6 +179,12 @@ pub enum OverlayRefresh {
     Tasks {
         tasks: Vec<tools::TaskRecordSnapshot>,
     },
+    TaskLogError {
+        owner_session_id: Option<String>,
+        task_id: String,
+        offset: u64,
+        message: String,
+    },
     TaskLogPage {
         owner_session_id: Option<String>,
         page: tools::TaskLogPage,

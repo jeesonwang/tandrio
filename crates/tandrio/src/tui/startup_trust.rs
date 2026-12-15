@@ -29,6 +29,10 @@ pub(crate) struct TrustCard {
     selected: usize,
     rows: Option<Rect>,
     window: ModalWindowState,
+    offset: usize,
+    page_step: usize,
+    last_offset: usize,
+    pub(crate) blocked: bool,
 }
 
 impl TrustCard {
@@ -41,6 +45,10 @@ impl TrustCard {
             selected: 1,
             rows: None,
             window: ModalWindowState::new(),
+            offset: 0,
+            last_offset: 0,
+            page_step: 1,
+            blocked: false,
         }
     }
 
@@ -52,9 +60,24 @@ impl TrustCard {
         });
     }
 
+    pub(crate) fn choices_visible(&self) -> bool {
+        self.rows.is_some()
+    }
+
     pub(crate) fn handle(&mut self, event: Event) -> Action {
         match event {
-            Event::Resize(..) => Action::Redraw,
+            Event::Resize(..) => {
+                self.offset = 0;
+                Action::Redraw
+            }
+            Event::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) =>
+            {
+                self.page(mouse.kind == MouseEventKind::ScrollDown)
+            }
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
                     return Action::Exit;
@@ -64,6 +87,12 @@ impl TrustCard {
                 }
                 match key.code {
                     KeyCode::Esc => Action::Skip,
+                    KeyCode::Tab if self.blocked => {
+                        self.blocked = false;
+                        Action::Redraw
+                    }
+                    KeyCode::PageDown => self.page(true),
+                    KeyCode::PageUp => self.page(false),
                     _ if self.rows.is_none() => Action::Ignore,
                     KeyCode::Char('y' | 'Y' | '1') => Action::Choose(true),
                     KeyCode::Char('n' | 'N' | '2') => Action::Choose(false),
@@ -82,9 +111,13 @@ impl TrustCard {
             Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => {
                 let point = Position::new(mouse.column, mouse.row);
                 let previous = self.window.pointer_position.replace(point);
-                if self.window.close_button_rect.is_some_and(|button| {
-                    previous.is_some_and(|old| button.contains(old)) != button.contains(point)
-                }) {
+                let row =
+                    |pos: Position| self.rows.filter(|rect| rect.contains(pos)).map(|_| pos.y);
+                if previous.and_then(row) != row(point)
+                    || self.window.close_button_rect.is_some_and(|button| {
+                        previous.is_some_and(|old| button.contains(old)) != button.contains(point)
+                    })
+                {
                     Action::Redraw
                 } else {
                     Action::Ignore
@@ -108,22 +141,35 @@ impl TrustCard {
         }
     }
 
+    fn page(&mut self, forward: bool) -> Action {
+        let next = if forward {
+            (self.offset + self.page_step).min(self.last_offset)
+        } else {
+            self.offset.saturating_sub(self.page_step)
+        };
+        if self.offset == next {
+            return Action::Ignore;
+        }
+        self.offset = next;
+        Action::Redraw
+    }
+
     pub(crate) fn render(&mut self, theme: ThemePreference, frame: &mut Frame<'_>) {
         self.rows = None;
         let area = frame.area();
-        let shortcuts = ["↑↓ select", "Enter confirm", "Esc ask later"];
+        let mut shortcuts: &[&str] = &["↑↓ select", "Enter confirm", "Esc ask later"];
         let mut sizing = ModalSizing {
             max_width: 76,
             ..ModalSizing::compact()
         };
-        let (_, body, _) = modal_regions(area, &sizing, &shortcuts);
+        let (_, body, _) = modal_regions(area, &sizing, shortcuts);
         let width = body.width as usize;
         let mut lines: Vec<_> = wrap_display(&self.path, width)
             .into_iter()
             .map(|s| Line::from(s).style(Modifier::BOLD))
             .collect();
         if let Some(label) = self.directory_label {
-            lines.insert(0, Line::from(label));
+            lines.splice(0..0, wrap_display(label, width).into_iter().map(Line::from));
         }
         let message = match self.mode {
             shell::PermissionMode::Bypass => {
@@ -134,6 +180,7 @@ impl TrustCard {
                 mode.as_slash_str()
             ),
         };
+        let path_end = lines.len();
         lines.push(Line::default());
         if self.directory_label.is_some() {
             lines.extend(
@@ -150,13 +197,46 @@ impl TrustCard {
         );
         lines.push(Line::default());
         sizing.max_height = (lines.len() + 6).min(u16::MAX as usize) as u16;
+        // Page through long paths before enabling any decision. Reserve two
+        // rows even on earlier pages so paging cannot jump over unseen text.
+        sizing = sizing.reserve_shortcuts(area, &["PgUp review", "Enter confirm", "Esc ask later"]);
+        let (_, preview, _) = modal_regions(area, &sizing, shortcuts);
+        let usable = width >= 26 && preview.height >= 5;
+        self.page_step = (preview.height as usize).saturating_sub(2).max(1);
+        if lines.len() > self.page_step {
+            lines.remove(path_end);
+        }
+        // Keep the end of the reviewed directory visible on the decision page.
+        if usable && path_end > 0 && lines.len().saturating_sub(path_end) >= self.page_step {
+            let tail = lines[path_end - 1].clone();
+            lines.insert(lines.len() - 1, tail);
+        }
+        self.last_offset = if usable {
+            lines.len().saturating_sub(self.page_step)
+        } else {
+            0
+        };
+        self.offset = self.offset.min(self.last_offset);
+        if !usable {
+            shortcuts = &["Esc ask later"];
+        } else if self.offset < self.last_offset {
+            shortcuts = if self.offset == 0 {
+                &["PgDn review", "Esc ask later"]
+            } else {
+                &["PgDn review", "PgUp back", "Esc ask later"]
+            };
+        } else if self.blocked {
+            shortcuts = &["Tab retry", "Esc ask later"];
+        } else if self.offset > 0 {
+            shortcuts = &["PgUp review", "Enter confirm", "Esc ask later"];
+        }
         let config = ModalWindowConfig {
             title: if self.directory_label.is_some() {
                 "Trust this directory?"
             } else {
                 "Trust this workspace?"
             },
-            shortcuts: &shortcuts,
+            shortcuts,
             sizing,
         };
         let Some(body) =
@@ -165,10 +245,26 @@ impl TrustCard {
             return;
         };
         let body = body.content;
-        // Never accept a choice when the path or actions are clipped.
-        if width < 26 || lines.len() + 2 > body.height as usize {
-            frame.render_widget(Paragraph::new("Resize · Esc ask later"), body);
+        if !usable || body.height < (self.page_step + 2) as u16 {
+            frame.render_widget(Paragraph::new("Resize to review"), body);
             return;
+        }
+        if self.offset < self.last_offset {
+            lines = lines
+                .into_iter()
+                .skip(self.offset)
+                .take(self.page_step)
+                .collect();
+            lines.push(Line::default());
+            lines.push(Line::from("PgDn to continue"));
+            frame.render_widget(Paragraph::new(lines), body);
+            return;
+        }
+        lines.drain(..self.offset);
+        if self.blocked {
+            if let Some(last) = lines.last_mut() {
+                *last = Line::from("Press Tab, then try again");
+            }
         }
         self.rows = Some(Rect::new(
             body.x,
@@ -193,6 +289,15 @@ impl TrustCard {
             ));
         }
         frame.render_widget(Paragraph::new(lines), body);
+        if let (Some(rows), Some(pos)) = (self.rows, self.window.pointer_position) {
+            if rows.contains(pos) {
+                super::modal_window::highlight_hover(
+                    theme,
+                    frame.buffer_mut(),
+                    Rect::new(rows.x, pos.y, rows.width, 1),
+                );
+            }
+        }
     }
 }
 
@@ -205,6 +310,66 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn short_workspace_fits_without_paging_on_a_shallow_terminal() {
+        let mut card = TrustCard::new(Path::new("/work"), shell::PermissionMode::Default);
+        let mut view = TuiView::headless_for_test(80, 10);
+        view.draw_with_startup_card(Instant::now(), Some(&mut card))
+            .unwrap();
+        let screen = view.test_backend().to_string();
+        assert_eq!(screen.matches("/work").count(), 1, "{screen}");
+        assert!(screen.contains("Stay restricted"), "{screen}");
+        assert!(!screen.contains("PgDn"), "{screen}");
+    }
+
+    #[test]
+    fn trust_requires_review_of_all_pages_and_only_shows_valid_actions() {
+        let mut card = TrustCard::new(
+            Path::new(&format!("/work/{}/last-directory", "长路径/".repeat(48))),
+            shell::PermissionMode::Bypass,
+        );
+        let mut view = TuiView::headless_for_test(42, 10);
+        view.draw_with_startup_card(Instant::now(), Some(&mut card))
+            .unwrap();
+        let screen = view.test_backend().to_string();
+        assert!(screen.contains("PgDn"));
+        assert!(!screen.contains("Enter confirm") && !screen.contains("? Help"));
+        assert!(matches!(
+            card.handle(key(KeyCode::Char('y'))),
+            Action::Ignore
+        ));
+        for _ in 0..100 {
+            if card.rows.is_some() {
+                break;
+            }
+            assert!(matches!(
+                card.handle(key(KeyCode::PageDown)),
+                Action::Redraw
+            ));
+            view.draw_with_startup_card(Instant::now(), Some(&mut card))
+                .unwrap();
+        }
+        assert!(card.rows.is_some());
+        card.blocked = true;
+        view.draw_with_startup_card(Instant::now(), Some(&mut card))
+            .unwrap();
+        assert!(view.test_backend().to_string().contains("Tab retry"));
+        assert!(matches!(card.handle(key(KeyCode::Tab)), Action::Redraw));
+        assert!(!card.blocked);
+        assert!(matches!(
+            card.handle(key(KeyCode::Char('y'))),
+            Action::Choose(true)
+        ));
+        card.handle(Event::Resize(24, 12));
+        let mut small = TuiView::headless_for_test(24, 12);
+        small
+            .draw_with_startup_card(Instant::now(), Some(&mut card))
+            .unwrap();
+        let screen = small.test_backend().to_string();
+        assert!(!screen.contains("Enter confirm"));
+        assert!(matches!(card.handle(key(KeyCode::Enter)), Action::Ignore));
     }
 
     #[test]

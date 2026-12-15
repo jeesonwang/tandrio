@@ -513,6 +513,13 @@ pub(crate) fn apply_setting_cycle(
         }
     };
     if applied {
+        if !matches!(id, SettingId::Permission | SettingId::FollowUp) && view.hosts_overlays() {
+            view.toast(
+                "Saved to config",
+                std::time::Duration::from_millis(1500),
+                ToastKind::Info,
+            );
+        }
         refresh_settings_if_open(rt, view);
     }
 }

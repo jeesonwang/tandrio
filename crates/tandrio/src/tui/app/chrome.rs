@@ -338,9 +338,12 @@ impl TuiView {
         )
     }
 
-    fn queue_action_hints(&self) -> ActionHints {
+    fn queue_action_hints(&self, width: usize) -> ActionHints {
         if !self.queue_actions_visible() {
-            return ActionHints::new("Resize to review · Esc back", "Esc back");
+            return ActionHints::new(
+                "Resize to review · Esc back · Ctrl+C stop turn",
+                "Esc · Ctrl+C stop",
+            );
         }
         let pane = self.overlays.queue.as_ref().expect("focused queue");
         let selected = self.queued.get(pane.selected).filter(|item| !item.leased);
@@ -348,12 +351,14 @@ impl TuiView {
         let mut compact = Vec::new();
         if !self.queued.is_empty() {
             full.push("↑/↓ select");
+            compact.push("↑/↓");
         }
         if self.queued.len() > 1
             && self.queued.get(pane.selected).is_some()
             && !self.queued.iter().any(|item| item.leased)
         {
             full.push("j/k reorder");
+            compact.push("j/k move");
         }
         if let Some(item) = selected {
             let editing = self
@@ -362,23 +367,39 @@ impl TuiView {
                 .is_some_and(|session| session.prompt_id == item.prompt_id);
             if !editing && protocol::validate_image_spans(&item.text, &item.image_spans).is_ok() {
                 full.push("e edit");
+                compact.push("e edit");
             }
             full.push("d delete");
+            compact.push("d delete");
             if !editing || self.queue_edit_can_save() {
                 full.push("Enter send now");
                 compact.push("Enter send");
             }
         }
-        full.push("Esc back");
-        compact.push(if selected.is_some() {
-            "Esc"
-        } else {
-            "Esc back"
-        });
+        full.extend(["Esc back", "Ctrl+C stop turn"]);
+        let can_send = compact.last() == Some(&"Enter send");
+        compact.extend(["Esc back", "Ctrl+C stop"]);
+        if compact.join(ACTION_SEP).width() > width {
+            compact.clear();
+            if can_send {
+                compact.push("Enter send");
+            }
+            compact.push("Esc");
+            if width >= 35 || !can_send {
+                compact.push("Ctrl+C stop turn");
+            } else if width >= 30 {
+                compact.push("Ctrl+C stop");
+            }
+        }
         ActionHints::parts(full, compact)
     }
 
-    fn context_action_hints(&self, slash_open: bool, mention_open: bool) -> Option<ActionHints> {
+    fn context_action_hints(
+        &self,
+        width: usize,
+        slash_open: bool,
+        mention_open: bool,
+    ) -> Option<ActionHints> {
         let hints = if let Some(state) = &self.permission {
             if state.guidance_active {
                 ActionHints::new("Enter send · Esc back", "Esc back")
@@ -440,28 +461,11 @@ impl TuiView {
             } else {
                 ActionHints::new("Esc close", "Esc")
             }
-        } else if let Some(state) = self.overlays.status.as_ref() {
-            if state.expanded {
-                return Some(ActionHints::new(
-                    "↑/↓ scroll · Enter copy · ←/Esc back",
-                    "↑/↓ scroll · Enter copy · Esc back",
-                ));
-            }
-            // The compact label can omit "value", but only when copying is available.
-            let mut hints = list_action_hints(
-                !state.lines.is_empty(),
-                state
-                    .lines
-                    .get(state.selected)
-                    .map(|_| "→ details · Enter copy value"),
-                "Esc close",
-            );
-            if state.lines.get(state.selected).is_some() {
-                hints.compact = "→ details · Enter copy · Esc".into();
-            }
-            hints
         } else if let Some(state) = self.overlays.model.as_ref() {
-            let action = state.entries.get(state.selected).map(|_| "Enter choose");
+            let action = state
+                .entries
+                .get(state.selected)
+                .map(|_| "→ details · Enter choose");
             list_action_hints(!state.entries.is_empty(), action, "Esc close")
         } else if let Some(state) = self.overlays.effort.as_ref() {
             let action = state.levels.get(state.selected).map(|_| "Enter choose");
@@ -483,9 +487,14 @@ impl TuiView {
                 "Esc close",
             )
         } else if self.overlays.queue_focused() {
-            self.queue_action_hints()
-        } else if slash_open {
+            self.queue_action_hints(width)
+        } else if slash_open && (self.replace_pending || self.focus != Focus::Input) {
             ActionHints::new("↑/↓ select · Tab complete · Esc close", "↑/↓ · Tab · Esc")
+        } else if slash_open {
+            ActionHints::new(
+                "↑/↓ select · Tab complete · Enter run · Esc close",
+                "↑/↓ · Tab · Enter · Esc",
+            )
         } else if mention_open {
             if self.mention_hits.is_empty() {
                 if self.mention_searching || self.replace_pending || self.focus != Focus::Input {
@@ -516,7 +525,7 @@ impl TuiView {
         mention_open: bool,
     ) -> Line<'static> {
         let hints = self
-            .context_action_hints(slash_open, mention_open)
+            .context_action_hints(width, slash_open, mention_open)
             .unwrap_or_else(|| {
                 if self.focus == Focus::Scrollback {
                     self.scrollback_action_hints()

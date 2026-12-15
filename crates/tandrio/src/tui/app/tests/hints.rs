@@ -273,6 +273,7 @@ fn empty_picker_and_copy_lists_do_not_advertise_actions() {
         match kind {
             0 => {
                 v.overlays.model = Some(ModelState {
+                    detail_scroll: None,
                     current: "m".into(),
                     entries: Vec::new(),
                     selected: 0,
@@ -318,7 +319,12 @@ fn empty_picker_and_copy_lists_do_not_advertise_actions() {
                 "Enter", "apply", "review", "copy", "save", "select", "? Help",
             ],
         );
-        assert!(action_text(&v, 80).contains("Esc"));
+        if v.modal_is_open() {
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "Esc close"));
+        } else {
+            assert!(action_text(&v, 80).contains("Esc"));
+        }
         assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     }
 }
@@ -328,11 +334,15 @@ fn mode_pickers_advertise_navigation_select_and_close() {
     let mut v = TuiView::headless_for_test(80, 24);
     let sample = sample_model_overlay();
     v.overlays.model = Some(ModelState {
+        detail_scroll: None,
         current: sample.current,
         entries: sample.entries,
         selected: 0,
     });
-    assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
+    assert_eq!(
+        action_text(&v, 80),
+        "↑/↓ select · → details · Enter choose · Esc close"
+    );
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.overlays.model.is_none());
 

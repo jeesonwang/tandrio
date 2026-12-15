@@ -18,8 +18,8 @@ use crate::tui::modal_list::{
     ModalGroup, ModalLeaf, ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
-    modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
+    modal_regions, modal_search_stack, paint_list_search, paint_search_divider,
+    render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
 use crate::tui::{help_modal_sections, HelpRow};
@@ -429,13 +429,23 @@ pub(crate) fn render(
     session_id: &str,
 ) {
     let colors = theme.colors();
+    let (session, keyboard, commands) = help_modal_sections(session_id);
+    let kb_search: Vec<String> = keyboard.iter().map(help_row_search_text).collect();
+    let cmd_search: Vec<String> = commands.iter().map(help_row_search_text).collect();
+    let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
+    let rows = visible_rows(&groups, list);
+    sync_selection(list, &rows);
     let cfg = ModalWindowConfig {
         title: "Help",
-        shortcuts: if list.search_active {
-            SEARCH_MODAL_SHORTCUTS
-        } else {
-            HELP_MODAL_SHORTCUTS
-        },
+        shortcuts: &super::list_shortcuts(
+            list,
+            if list.search_active || rows.is_empty() {
+                super::search_shortcuts(!rows.is_empty())
+            } else {
+                HELP_MODAL_SHORTCUTS
+            },
+            true,
+        ),
         sizing: ModalSizing::large(),
     };
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
@@ -446,12 +456,6 @@ pub(crate) fn render(
     if content.width == 0 || content.height == 0 {
         return;
     }
-    let (session, keyboard, commands) = help_modal_sections(session_id);
-    let kb_search: Vec<String> = keyboard.iter().map(help_row_search_text).collect();
-    let cmd_search: Vec<String> = commands.iter().map(help_row_search_text).collect();
-    let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
-    let rows = visible_rows(&groups, list);
-    sync_selection(list, &rows);
 
     let subtitle = Rect {
         x: content.x,
@@ -470,7 +474,7 @@ pub(crate) fn render(
         return;
     };
     chrome.search_bar_rect = Some(search);
-    paint_search_bar(theme, frame, search, &list.query, list.search_active);
+    paint_list_search(theme, frame, search, list, &rows, &groups);
     paint_search_divider(theme, frame.buffer_mut(), divider);
     let view_rows = list_area.height as usize;
     let list_w = list_area.width as usize;
@@ -490,12 +494,11 @@ pub(crate) fn render(
         view_rows,
     );
     if rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "No matches",
-                Style::default().fg(rgb(colors.dim)),
-            )),
+        crate::tui::modal_window::render_centered_status(
+            theme,
+            frame.buffer_mut(),
             list_area,
+            &["No matches"],
         );
         return;
     }

@@ -363,7 +363,7 @@ fn focused_queue_still_steals_keys() {
 
 #[test]
 fn empty_input_up_opens_queue_pane_when_queued() {
-    let mut v = TuiView::headless_for_test(80, 24);
+    let mut v = TuiView::headless_for_test(110, 24);
     v.input.remember("previous prompt".into());
     seed_two_queued(&mut v);
     assert!(v.input.is_empty());
@@ -390,7 +390,7 @@ fn empty_input_up_opens_queue_pane_when_queued() {
     assert!(
         buffer_has(
             &v,
-            "↑/↓ select · j/k reorder · e edit · d delete · Enter send now · Esc back"
+            "↑/↓ select · j/k reorder · e edit · d delete · Enter send now · Esc back · Ctrl+C stop turn"
         ),
         "{}",
         v.test_backend()
@@ -1950,6 +1950,9 @@ fn narrow_queue_keeps_confirm_and_cancel_hints() {
         v.draw().unwrap();
         assert!(buffer_has(&v, "Enter"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Esc"), "{}", v.test_backend());
+        if width >= 40 {
+            assert!(buffer_has(&v, "Ctrl+C stop"), "{}", v.test_backend());
+        }
     }
 }
 

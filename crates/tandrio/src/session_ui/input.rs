@@ -765,7 +765,18 @@ impl SessionRuntime {
                             }));
                     }
                     Err(err) => {
-                        session_operation_error(view, &format!("task log page error: {err}"));
+                        if view.overlay_open(OverlayKind::Tasks) {
+                            let _ = view.overlay(OverlayCommand::Refresh(
+                                OverlayRefresh::TaskLogError {
+                                    owner_session_id,
+                                    task_id,
+                                    offset,
+                                    message: err.to_string(),
+                                },
+                            ));
+                        } else {
+                            session_operation_error(view, &format!("task log page error: {err}"));
+                        }
                     }
                 }
                 None

@@ -58,7 +58,12 @@ impl TuiView {
             parent_session_name: self.bound_changes_parent_name.as_deref(),
             in_subagent: !self.subagent_view_stack.is_empty(),
         };
-        changes_overlay::viewport_metrics(self.theme, area, &ctx)
+        changes_overlay::viewport_metrics(
+            self.overlays.changes.as_ref().is_some_and(|s| s.show_paths),
+            self.theme,
+            area,
+            &ctx,
+        )
     }
 
     #[cfg(test)]

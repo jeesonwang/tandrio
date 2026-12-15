@@ -77,7 +77,6 @@ impl TuiView {
         let OverlayLayout {
             prompt_history_rows,
             copy_rows,
-            status_rows,
             model_rows,
             effort_rows,
             permissions_rows,
@@ -105,7 +104,6 @@ impl TuiView {
             .max(rewind_rows)
             .max(delete_rows)
             .max(copy_rows)
-            .max(status_rows)
             .max(model_rows)
             .max(effort_rows)
             .max(permissions_rows)
@@ -121,7 +119,7 @@ impl TuiView {
             .overlays
             .model
             .as_ref()
-            .is_some_and(|state| !state.entries.is_empty())
+            .is_some_and(|state| !state.is_modal() && !state.entries.is_empty())
         {
             model_overlay::NAME_FOOTER_ROWS
         } else if self
@@ -340,7 +338,7 @@ impl TuiView {
             .active_subagent_view()
             .map(|view| view.agent_path.clone());
         let subagent_cancel_status = self.subagent_cancel_status_line();
-        let action_line = if screen.footer.height > 0 {
+        let action_line = if startup.is_none() && screen.footer.height > 0 {
             Some(self.prepare_action_line(footer_width, slash_open, mention_open))
         } else {
             None
@@ -383,7 +381,11 @@ impl TuiView {
         } else {
             self.message_selection_box_cells(&slots, screen.transcript)
         };
-        let mut chrome = std::mem::take(&mut self.overlays.modal_chrome);
+        let mut chrome = if self.modal_is_open() {
+            std::mem::take(&mut self.overlays.modal_chrome)
+        } else {
+            Default::default()
+        };
         chrome.pointer_position = self.pointer_position;
         chrome.available_area = Some(overlay_area);
         let mut modal_list = std::mem::take(&mut self.overlays.modal_list);
@@ -403,6 +405,8 @@ impl TuiView {
         let draw_skills = skills_state.is_some() && !hide_modals;
         let skills_cwd = self.cwd.clone();
         let skills_home = dirs::home_dir();
+        let skill_user_dir = self.skill_user_dir.as_deref();
+        let config_path = self.config_path.as_deref();
         let mcps_state = self.overlays.mcps.clone();
         let draw_mcps = mcps_state.is_some() && !hide_modals;
         let resume_state = self.overlays.resume.clone();
@@ -488,7 +492,14 @@ impl TuiView {
         let changes_snapshot = &self.changes;
         let changes_parent_id = self.bound_changes_session.as_str();
         let changes_parent_name = self.bound_changes_parent_name.as_deref();
+        let show_list_modal = self.modal_is_open() && !hide_modals;
         let changes_state = self.overlays.changes.as_mut().filter(|_| !hide_modals);
+        let status_state = self.overlays.status.as_mut().filter(|_| !hide_modals);
+        let model_state = self
+            .overlays
+            .model
+            .as_mut()
+            .filter(|state| state.is_modal() && !hide_modals);
         let agents_state = self.overlays.agents.as_mut().filter(|_| !hide_modals);
         let draw_result = self.terminal.draw({
             let chrome = &mut chrome;
@@ -631,7 +642,7 @@ impl TuiView {
                     }
                     f.render_widget(
                         Paragraph::new(input_lines)
-                            .style(Style::default().fg(rgb(paint.palette.fg)))
+                            .style(Style::default().fg(clear_fg))
                             .block(block),
                         input_a,
                     );
@@ -790,6 +801,12 @@ impl TuiView {
                 if let Some((area, highlights)) = permission_selection_highlights.as_ref() {
                     render_text_selection(f, *area, highlights);
                 }
+                if let Some(state) = status_state {
+                    status_overlay::draw(theme, f, chrome, modal_row_hits, state);
+                }
+                if let Some(state) = model_state {
+                    model_overlay::draw(theme, f, chrome, modal_list, modal_row_hits, state);
+                }
                 if let Some(agents) = agents_state {
                     agents.draw(theme, f, chrome);
                 }
@@ -829,13 +846,22 @@ impl TuiView {
                             &skills_overlay::SkillPaths {
                                 cwd: &skills_cwd,
                                 home: skills_home.as_deref(),
+                                user_dir: skill_user_dir,
                             },
                         );
                     }
                 }
                 if draw_mcps {
                     if let Some(overlay) = mcps_state.as_ref() {
-                        mcps_overlay::render(theme, f, chrome, modal_list, modal_row_hits, overlay);
+                        mcps_overlay::render(
+                            theme,
+                            f,
+                            chrome,
+                            modal_list,
+                            modal_row_hits,
+                            overlay,
+                            config_path,
+                        );
                     }
                 }
                 if draw_resume {
@@ -880,6 +906,27 @@ impl TuiView {
                             in_subagent: changes_in_subagent,
                         },
                     );
+                }
+                if !hide_modals {
+                    if let Some(point) = chrome.pointer_position {
+                        let hovered = if show_list_modal {
+                            modal_row_hits
+                                .iter()
+                                .find(|(_, rect, _)| rect.contains(point))
+                                .map(|(_, rect, _)| *rect)
+                        } else {
+                            card.layout.as_ref().and_then(|layout| {
+                                layout
+                                    .row_hits
+                                    .iter()
+                                    .find(|(_, rect)| rect.contains(point))
+                                    .map(|(_, rect)| *rect)
+                            })
+                        };
+                        if let Some(rect) = hovered {
+                            crate::tui::modal_window::highlight_hover(theme, f.buffer_mut(), rect);
+                        }
+                    }
                 }
                 if let Some(mut toast_line) = draw_toast {
                     let mut area = toast_a;
@@ -1114,24 +1161,13 @@ impl TuiView {
             self.used_tokens,
             self.theme,
         );
-        let card_rows = self
-            .overlays
-            .status
-            .as_ref()
-            .filter(|state| state.expanded)
-            .map(|state| {
-                status_overlay::detail_lines(self.theme, state, column_width.saturating_sub(3))
-                    .len()
-                    .clamp(1, MAX_BODY_ROWS)
-            })
-            .unwrap_or(measure.fixed_slash_rows);
         let request = LayoutRequest {
             width: self.width.max(1),
             height: self.height,
             permission: self.permission.is_some(),
             permission_body_lines,
             permission_footer_lines,
-            slash_rows: card_rows.max(agents_rows),
+            slash_rows: measure.fixed_slash_rows.max(agents_rows),
             completion: self.slash_card_open() || self.mention_card_open(),
             card_header_rows: measure.card_header_rows,
             card_footer_rows: measure.card_footer_rows,

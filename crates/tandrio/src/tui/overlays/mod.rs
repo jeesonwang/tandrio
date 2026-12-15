@@ -55,6 +55,33 @@ pub(crate) use status::StatusState;
 pub(crate) use subagents::SubagentsState;
 pub(crate) use tasks::TasksState;
 
+pub(crate) fn list_shortcuts<'a>(
+    list: &ModalListState,
+    labels: &[&'a str],
+    scrollable: bool,
+) -> Vec<&'a str> {
+    labels
+        .iter()
+        .copied()
+        .filter(|label| *label != "PgUp/PgDn details" || scrollable)
+        .map(|label| {
+            if label == "Esc close" && !list.query.is_empty() {
+                "Esc clear"
+            } else {
+                label
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn search_shortcuts(has_results: bool) -> &'static [&'static str] {
+    if has_results {
+        SEARCH_MODAL_SHORTCUTS
+    } else {
+        &["Esc clear"]
+    }
+}
+
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Esc clear", "↓ results"];
 
 #[derive(Clone, Copy)]
@@ -70,7 +97,6 @@ pub(crate) struct OverlayCtx<'a> {
 pub(crate) struct OverlayLayout {
     pub prompt_history_rows: usize,
     pub copy_rows: usize,
-    pub status_rows: usize,
     pub model_rows: usize,
     pub effort_rows: usize,
     pub permissions_rows: usize,
@@ -219,6 +245,8 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Status { lines } => {
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
                 self.status = Some(StatusState {
                     lines,
                     selected: 0,
@@ -240,11 +268,14 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Model { current, entries } => {
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
                 let selected = entries
                     .iter()
                     .position(|entry| entry.token == current)
                     .unwrap_or(0);
                 self.model = Some(ModelState {
+                    detail_scroll: None,
                     current,
                     entries,
                     selected,
@@ -365,12 +396,26 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayRefresh::Settings { snapshot } => {
+                if let Some(old) = &self.settings {
+                    settings::refresh_selection(old, &snapshot, &mut self.modal_list);
+                }
                 self.settings = Some(snapshot);
                 OverlayAck::Hosted
             }
             OverlayRefresh::Tasks { tasks } => {
                 if let Some(state) = self.tasks.as_mut() {
                     state.refresh_tasks(tasks);
+                }
+                OverlayAck::Hosted
+            }
+            OverlayRefresh::TaskLogError {
+                owner_session_id,
+                task_id,
+                offset,
+                message,
+            } => {
+                if let Some(state) = self.tasks.as_mut() {
+                    state.receive_log_error(owner_session_id, task_id, offset, message);
                 }
                 OverlayAck::Hosted
             }
@@ -420,6 +465,8 @@ impl OverlayHost {
             kind,
             OverlayKind::Help
                 | OverlayKind::Resume
+                | OverlayKind::Status
+                | OverlayKind::Model
                 | OverlayKind::Mcps
                 | OverlayKind::Skills
                 | OverlayKind::Agents
@@ -570,6 +617,14 @@ impl OverlayHost {
             }
             return event;
         }
+        if self
+            .modal_chrome
+            .error_scroll
+            .as_mut()
+            .is_some_and(|scroll| scroll.handle_key(key.code))
+        {
+            return None;
+        }
         if self.tasks.is_some() {
             let was_list = self.tasks.as_ref().is_some_and(|s| s.is_list_view());
             let event = tasks::handle_key(self.tasks.as_mut().unwrap(), key, ctx);
@@ -703,18 +758,14 @@ impl OverlayHost {
                 &mut self.clipboard_copy,
             );
             if close {
-                self.status = None;
+                self.close(OverlayKind::Status);
             }
             return event;
         }
-        if self.model.is_some() {
-            let blocked = overlay_blocks_modified_char(&key);
-            let close_current = !blocked
-                && matches!(key.code, KeyCode::Enter)
-                && self.model.as_ref().is_some_and(model::is_current);
-            let event = model::handle_key(self.model.as_mut().unwrap(), key, ctx);
-            if (!blocked && matches!(key.code, KeyCode::Esc)) || close_current {
-                self.model = None;
+        if let Some(state) = &mut self.model {
+            let (event, close) = model::handle_key(state, &mut self.modal_list, key, ctx);
+            if close {
+                self.close(OverlayKind::Model);
             }
             return event;
         }
@@ -814,6 +865,8 @@ impl OverlayHost {
             skills::push_query_chars(state, chars, ctx, &mut self.modal_list);
         } else if let Some(state) = self.mcps.as_mut() {
             mcps::push_query_chars(state, chars, ctx, &mut self.modal_list);
+        } else if let Some(state) = self.model.as_mut() {
+            state.search(&mut self.modal_list, chars);
         } else if let Some(state) = self.agents.as_mut() {
             state.push_query_chars(chars);
         }
@@ -839,7 +892,7 @@ impl OverlayHost {
         } else if let Some(state) = self.agents.as_mut() {
             state.move_by(delta);
         } else if let Some(state) = self.model.as_mut() {
-            model::move_selection(state, delta);
+            state.move_by(&mut self.modal_list, delta);
         } else if let Some(state) = self.effort.as_mut() {
             effort::move_selection(state, delta);
         } else if let Some(state) = self.permissions.as_mut() {
@@ -859,6 +912,10 @@ impl OverlayHost {
         delta: i32,
         ctx: OverlayCtx<'_>,
     ) -> bool {
+        if let Some(scroll) = self.modal_chrome.error_scroll.as_mut() {
+            scroll.scroll(delta);
+            return true;
+        }
         if let Some(state) = self.resume.as_ref() {
             let consumed = resume::scroll_details(theme, state, &mut self.modal_list, delta, ctx);
             if consumed {
@@ -926,20 +983,10 @@ impl OverlayHost {
                 .as_ref()
                 .map(|overlay| overlay.items.len())
                 .unwrap_or(0),
-            status_rows: self
-                .status
-                .as_ref()
-                .map(|overlay| {
-                    if overlay.expanded {
-                        crate::tui::card::MAX_BODY_ROWS
-                    } else {
-                        overlay.lines.len()
-                    }
-                })
-                .unwrap_or(0),
             model_rows: self
                 .model
                 .as_ref()
+                .filter(|state| !state.is_modal())
                 .map(|overlay| overlay.entries.len())
                 .unwrap_or(0),
             effort_rows: self
