@@ -25,8 +25,8 @@ use crate::tui::modal_list::{
 };
 use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_list_search, paint_search_divider,
-    render_centered_status, render_empty_modal, render_modal_window, ModalListBadge,
-    ModalListRightAlign, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
+    render_centered_status, render_modal_window, ModalListBadge, ModalListRightAlign,
+    ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
 
@@ -53,6 +53,7 @@ const SKILL_GROUP_ORDER: [SkillModalGroup; 4] = [
 pub struct SkillsState {
     pub items: Vec<SkillsOverlayItem>,
     pub read_only: bool,
+    pub(super) setup: super::setup::Setup,
 }
 
 fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
@@ -710,6 +711,10 @@ pub(crate) fn refresh(
     let Some(overlay) = state.as_mut() else {
         return;
     };
+    if overlay.items.is_empty() && !items.is_empty() {
+        overlay.setup = Default::default();
+        *modal_list = ModalListState::new();
+    }
     if items.is_empty() {
         overlay.items = items;
         *modal_list = ModalListState::new();
@@ -761,24 +766,13 @@ pub(crate) fn render(
             .user_dir
             .map(|dir| crate::tui::shorten_cwd(&dir.join("skills"), paths.home))
             .unwrap_or_else(|| "~/.tandrio/skills".into());
-        render_empty_modal(
-            theme,
-            frame,
-            chrome,
-            "Skills",
-            &[
-                "No skills found",
-                &format!(
-                    "Place SKILL.md under .tandrio/skills, .agents/skills, or {}",
-                    crate::tui::sanitize_single_line_display(&path)
-                ),
-            ],
-            if overlay.read_only {
-                &["Esc close"]
-            } else {
-                &["r reload", "Esc close"]
-            },
-        );
+        super::setup::EmptyPanel {
+            kind: super::setup::Kind::Skill,
+            path: &path,
+            setup: &overlay.setup,
+            read_only: overlay.read_only,
+        }
+        .render(theme, frame, chrome, list, hits);
         return;
     }
     let prep = prepare_skills_modal(overlay);

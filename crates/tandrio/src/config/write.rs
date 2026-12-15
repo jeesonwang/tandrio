@@ -425,6 +425,35 @@ pub fn write_worktree_clone_deps(path: &Path, enabled: bool) -> Result<(), Confi
     write_table_item(path, "worktree", "clone_deps", toml_edit::value(enabled))
 }
 
+/// Validate the preview with the same transport rules used when loading the file.
+pub(crate) fn new_mcp_http_entry(name: &str, url: &str) -> Result<toml_edit::Item, &'static str> {
+    if url.contains(['?', '#']) || url.chars().any(char::is_whitespace) {
+        return Err("Remove query, fragment or spaces from the URL.");
+    }
+    let mut server = toml_edit::InlineTable::new();
+    server.insert("url", url.into());
+    let item = toml_edit::Item::Value(server.into());
+    let value = super::mcp_servers::recovery_value(&item).map_err(|_| "Invalid server entry")?;
+    super::parse_one_mcp_server(name, value, None)
+        .map_err(|_| "Use HTTPS or local HTTP without credentials.")?;
+    Ok(item)
+}
+
+/// Do not replace an existing (even invalid) entry.
+pub(crate) fn add_mcp_server(path: &Path, name: &str, url: &str) -> Result<(), ConfigWriteError> {
+    let item =
+        new_mcp_http_entry(name, url).map_err(|err| ConfigWriteError::Session(err.into()))?;
+    edit_table(path, "mcp_servers", |table| {
+        if table.contains_key(name) {
+            return Err(ConfigWriteError::Session(
+                "Server already configured".into(),
+            ));
+        }
+        table.insert(name, item);
+        Ok(())
+    })
+}
+
 fn write_table_item(
     path: &Path,
     table_name: &str,
@@ -617,12 +646,36 @@ fn value_has_api_key(value: &toml_edit::Value) -> bool {
 mod tests {
     use super::super::load_provider_catalog;
     use super::{
-        read_startup_model, write_config_atomic, write_follow_up_behavior,
+        add_mcp_server, read_startup_model, write_config_atomic, write_follow_up_behavior,
         write_model_thinking_level, write_skills_disabled, write_top_level_string,
         write_top_level_u8, write_worktree_clone_deps, write_worktree_mode, ConfigWriteError,
         FollowUpBehavior, WorktreePreference,
     };
     use protocol::ThinkingLevel;
+
+    #[test]
+    fn empty_setup_mcp_server_preserves_config_and_rejects_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# keep\nmodel = 'demo'\n[mcp_servers.old]\ncommand = 'old'\n",
+        )
+        .unwrap();
+        add_mcp_server(&path, "docs", "https://example.com/mcp").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep"));
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(doc["model"].as_str(), Some("demo"));
+        assert_eq!(doc["mcp_servers"]["old"]["command"].as_str(), Some("old"));
+        assert_eq!(
+            doc["mcp_servers"]["docs"]["url"].as_str(),
+            Some("https://example.com/mcp")
+        );
+        assert!(add_mcp_server(&path, "docs", "https://other.example.com").is_err());
+        assert!(add_mcp_server(&path, "bad", "not a URL").is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
 
     #[test]
     fn write_follow_up_behavior_roundtrip_preserves_other_keys() {

@@ -129,6 +129,7 @@ pub struct ModalWindowState {
     pub resume_delete_target: Option<std::path::PathBuf>,
     pub resume_delete_presented_at: Option<std::time::Instant>,
     pub error_scroll: Option<ErrorScroll>,
+    pub(crate) setup_review_visible: bool,
     /// Checked against the current frame's geometry, including after a resize.
     pub pointer_position: Option<Position>,
 }

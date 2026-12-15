@@ -98,6 +98,14 @@ pub enum InputEvent {
     McpsReconnect {
         server: String,
     },
+    AddMcpServer {
+        name: String,
+        url: String,
+    },
+    CreateSkill {
+        name: String,
+        instructions: String,
+    },
     SkillsReload,
     SkillsToggle {
         name: String,

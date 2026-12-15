@@ -22,8 +22,8 @@ use crate::tui::modal_list::{
 };
 use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_list_search, paint_search_divider,
-    render_centered_status, render_empty_modal, render_modal_window, ModalListRowStyle,
-    ModalSizing, ModalWindowConfig, ModalWindowState,
+    render_centered_status, render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig,
+    ModalWindowState,
 };
 use crate::ui::{InputEvent, McpsOverlayRow};
 
@@ -55,6 +55,7 @@ pub struct McpsState {
     pub servers: Vec<McpsOverlayRow>,
     pub expanded: BTreeSet<String>,
     pub read_only: bool,
+    pub(super) setup: super::setup::Setup,
 }
 
 fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
@@ -480,6 +481,10 @@ pub(crate) fn refresh(
     let Some(overlay) = state.as_mut() else {
         return;
     };
+    if overlay.servers.is_empty() && !servers.is_empty() {
+        overlay.setup = Default::default();
+        *modal_list = ModalListState::new();
+    }
     if servers.is_empty() {
         overlay.servers = servers;
         overlay.expanded.clear();
@@ -566,20 +571,13 @@ pub(crate) fn render(
         let path = config_path
             .map(|path| crate::tui::shorten_cwd(path, dirs::home_dir().as_deref()))
             .unwrap_or_else(|| "~/.tandrio/config.toml".into());
-        render_empty_modal(
-            theme,
-            frame,
-            chrome,
-            "MCP servers",
-            &[
-                "No MCP servers configured",
-                &format!(
-                    "Add [mcp_servers.<name>] in {}",
-                    crate::tui::sanitize_single_line_display(&path)
-                ),
-            ],
-            &["Esc close"],
-        );
+        super::setup::EmptyPanel {
+            kind: super::setup::Kind::Mcp,
+            path: &path,
+            setup: &overlay.setup,
+            read_only: overlay.read_only,
+        }
+        .render(theme, frame, chrome, list, hits);
         return;
     }
     let prep = prepare_mcps_modal(overlay);

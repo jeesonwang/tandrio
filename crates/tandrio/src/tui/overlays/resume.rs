@@ -1053,8 +1053,10 @@ fn render_status_modal(
         unreadable_summary(state.unreadable)
     } else {
         match state.page {
-            ResumePage::Sessions => "Send a message to start saving history.".to_owned(),
-            ResumePage::Headless => "Non-interactive sessions will appear here.".to_owned(),
+            ResumePage::Sessions => {
+                "Previous chats appear here. The current chat is hidden.".to_owned()
+            }
+            ResumePage::Headless => "Sessions started with tandrio -p appear here.".to_owned(),
         }
     };
     render_centered_status(theme, frame.buffer_mut(), body, &[heading, &detail]);

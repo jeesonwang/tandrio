@@ -241,15 +241,15 @@ fn polish_empty_overlays_keep_large_geometry_and_center_complete_guidance() {
                 OverlayOpen::Mcps {
                     servers: Vec::new(),
                 },
-                vec!["~/.tandrio/config.toml"],
+                vec!["Add MCP server", "View configuration"],
             ),
             (
                 OverlayOpen::Skills { items: Vec::new() },
-                vec![".tandrio/skills", ".agents/skills", "~/.tandrio/skills"],
+                vec!["Create a skill", "View skill directories"],
             ),
             (
                 OverlayOpen::Tasks { tasks: Vec::new() },
-                vec!["No background tasks"],
+                vec!["No background tasks", "Ctrl+B"],
             ),
         ] {
             let mut v = TuiView::headless_for_test(width, height);
@@ -265,7 +265,8 @@ fn polish_empty_overlays_keep_large_geometry_and_center_complete_guidance() {
             assert_eq!(popup, expected, "{}", v.test_backend());
             assert!(v.overlays.modal_chrome.close_button_rect.is_some());
             assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
-            assert!(v.geometry.modal_row_hits.is_empty());
+            let actions = if v.overlays.tasks.is_some() { 0 } else { 2 };
+            assert_eq!(v.geometry.modal_row_hits.len(), actions);
             let occupied: Vec<_> = (body.y..body.bottom())
                 .filter(|&y| !buffer_row_in(&v, body, y).trim().is_empty())
                 .collect();
@@ -903,4 +904,156 @@ fn resume_directory_error_keeps_heading_and_scrolls_to_the_end() {
     assert!(buffer_has(&view, "Could not read sessions") && buffer_has(&view, "LAST"));
     view.handle_crossterm(key_code(KeyCode::Esc));
     assert!(!view.overlay_open(OverlayKind::Resume));
+}
+
+#[test]
+fn empty_setup_guides_and_save_require_explicit_confirmation() {
+    for (open, name, value, guide, event) in [
+        (
+            OverlayOpen::Mcps { servers: vec![] },
+            "docs",
+            "https://example.com/mcp",
+            "[mcp_servers.docs]",
+            InputEvent::AddMcpServer {
+                name: "docs".into(),
+                url: "https://example.com/mcp".into(),
+            },
+        ),
+        (
+            OverlayOpen::Skills { items: vec![] },
+            "review",
+            "检查工作区",
+            ".agents/skills",
+            InputEvent::CreateSkill {
+                name: "review".into(),
+                instructions: "检查工作区".into(),
+            },
+        ),
+    ] {
+        let mut v = TuiView::headless_for_test(90, 28);
+        v.overlay(OverlayCommand::Open(open));
+        v.draw().unwrap();
+        let popup = v.overlays.modal_chrome.popup_area;
+        let row = v.geometry.modal_row_hits[1].1;
+        v.handle_crossterm(mouse_down(row.x, row.y));
+        v.handle_crossterm(mouse_up(row.x, row.y));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        v.draw().unwrap();
+        assert!(buffer_has(&v, guide), "{}", v.test_backend());
+        assert_eq!(v.overlays.modal_chrome.popup_area, popup);
+        assert!(v.geometry.modal_row_hits.is_empty());
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        v.handle_crossterm(key_enter());
+        v.handle_crossterm(Event::Paste(name.into()));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        v.handle_crossterm(Event::Paste(value.into()));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        v.draw().unwrap();
+        assert_eq!(v.overlays.modal_chrome.popup_area, popup);
+        assert!(
+            buffer_has(&v, "Review before saving"),
+            "{}",
+            v.test_backend()
+        );
+        assert!(
+            v.test_backend().to_string().contains(value),
+            "{}",
+            v.test_backend()
+        );
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm(key_enter()), Some(event));
+    }
+}
+
+#[test]
+fn empty_setup_rejects_unsafe_urls_and_preserves_drafts_on_cancel() {
+    let mut v = TuiView::headless_for_test(85, 24);
+    v.handle_crossterm(Event::Paste("draft".into()));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: vec![] }));
+    v.draw().unwrap();
+    v.handle_crossterm(key_enter());
+    v.handle_crossterm(Event::Paste("My_Server".into()));
+    v.handle_crossterm(key_enter());
+    v.handle_crossterm(Event::Paste("http://example.com/mcp".into()));
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Use HTTPS"), "{}", v.test_backend());
+    for _ in 0..3 {
+        assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    }
+    assert!(!v.modal_overlay_open());
+    assert_eq!(v.input_text(), "draft");
+}
+
+#[test]
+fn empty_setup_read_only_views_have_no_create_or_reload_action() {
+    for open in [
+        OverlayOpen::Mcps { servers: vec![] },
+        OverlayOpen::Skills { items: vec![] },
+    ] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.overlay(OverlayCommand::Open(open));
+        if let Some(state) = &mut v.overlays.mcps {
+            state.read_only = true;
+        }
+        if let Some(state) = &mut v.overlays.skills {
+            state.read_only = true;
+        }
+        v.draw().unwrap();
+        assert!(v.geometry.modal_row_hits.is_empty());
+        assert!(!buffer_has(&v, "Create a skill"));
+        assert!(!buffer_has(&v, "Add MCP server"));
+        assert_eq!(v.handle_crossterm(key('r')), None);
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(!v.modal_overlay_open());
+    }
+}
+
+#[test]
+fn empty_setup_ignores_paste_when_the_field_is_hidden() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Skills { items: vec![] }));
+    v.handle_crossterm(key_enter());
+    v.handle_crossterm(Event::Paste("review".into()));
+    for (w, h) in [(20, 6), (80, 24)] {
+        v.test_backend_mut().resize(w, h);
+        v.handle_crossterm(Event::Resize(w, h));
+        v.draw().unwrap();
+        if w == 20 {
+            assert!(buffer_has(&v, "Resize"));
+            v.handle_crossterm(Event::Paste("hidden".into()));
+        }
+    }
+    assert!(buffer_has(&v, "review"));
+    assert!(!buffer_has(&v, "hidden"));
+}
+
+#[test]
+fn empty_setup_refresh_releases_guide_navigation() {
+    let mut v = TuiView::headless_for_test(42, 10);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: vec![] }));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    v.draw().unwrap();
+    assert!(v.overlays.modal_chrome.error_scroll.is_some());
+    let servers = ["db", "docs"].map(|name| McpsOverlayRow {
+        name: name.into(),
+        status: McpServerStatus::Ready,
+        tool_count: 0,
+        last_error: None,
+        tools: vec![],
+    });
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Mcps {
+        servers: servers.into(),
+    }));
+    v.draw().unwrap();
+    assert!(v.overlays.modal_chrome.error_scroll.is_none());
+    let before = v.overlays.modal_list.selected;
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_ne!(v.overlays.modal_list.selected, before);
 }

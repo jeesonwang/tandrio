@@ -222,7 +222,7 @@ fn validate_mcp_server_file(config: &McpServerConfig) -> Result<(), ConfigDiagno
     Ok(())
 }
 
-fn valid_mcp_server_name(name: &str) -> bool {
+pub(crate) fn valid_mcp_server_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains("__")
         && name

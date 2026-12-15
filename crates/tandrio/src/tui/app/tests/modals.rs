@@ -2205,7 +2205,12 @@ fn resume_picker_empty_keeps_full_size_and_esc_returns_to_chat() {
     assert!(v.overlays.modal_chrome.resume_tab_rects.is_some());
     assert!(buffer_has(&v, "←/→/Tab page"));
     let row = find_row_in(&v, body, "No sessions").unwrap();
-    let detail = find_row_in(&v, body, "Send a message to start saving history.").unwrap();
+    let detail = find_row_in(
+        &v,
+        body,
+        "Previous chats appear here. The current chat is hidden.",
+    )
+    .unwrap();
     let above = row - (body.y + 1); // The first row contains the page tabs.
     let below = body.bottom() - detail - 1;
     assert!(above.abs_diff(below) <= 1, "{}", v.test_backend());
@@ -4280,11 +4285,7 @@ fn empty_mcps_overlay_swallows_space_and_paste_without_starting_hidden_search() 
         "{}",
         v.test_backend()
     );
-    assert!(
-        buffer_has(&v, "Add [mcp_servers.<name>] in ~/.tandrio/config.toml"),
-        "{}",
-        v.test_backend()
-    );
+    assert!(buffer_has(&v, "Add MCP server"), "{}", v.test_backend());
     assert!(v.handle_crossterm(key(' ')).is_none());
     assert!(v.handle_crossterm(Event::Paste("docs".into())).is_none());
     let _ = v.draw();

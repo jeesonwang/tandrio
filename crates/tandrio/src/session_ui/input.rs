@@ -23,6 +23,45 @@ use super::session_ops::{
 };
 use super::UiOperation;
 
+fn create_user_skill(
+    home: Option<&std::path::Path>,
+    name: &str,
+    instructions: &str,
+) -> std::io::Result<()> {
+    use std::io::{Error, Write};
+    let home = home.ok_or_else(|| Error::other("No user skills directory configured"))?;
+    if name.is_empty()
+        || name.len() > skills::MAX_SKILL_NAME_LEN
+        || skills::normalize_skill_name(name) != name
+    {
+        return Err(Error::other("Invalid skill name"));
+    }
+    let root = home.join("skills");
+    let dir = root.join(name);
+    let path = dir.join("SKILL.md");
+    // Quote numeric and boolean names so YAML preserves them as strings.
+    let body =
+        format!("---\nname: '{name}'\ndisable-model-invocation: true\n---\n\n{instructions}\n");
+    if body.len() > skills::MAX_SKILL_FILE_BYTES {
+        return Err(Error::other("Skill file exceeds the 256 KiB limit"));
+    }
+    skills::parse_skill(&path, &body)
+        .map_err(|_| Error::other("Enter a short instruction paragraph"))?;
+    std::fs::create_dir_all(&root)?;
+    // Never follow or replace an existing skill directory.
+    std::fs::create_dir(&dir)?;
+    let mut file = std::fs::File::create_new(&path).inspect_err(|_| {
+        let _ = std::fs::remove_dir(&dir);
+    })?;
+    if let Err(err) = file.write_all(body.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn restore_edit_stash(view: &mut dyn SessionView, stash: &Option<ComposerDraft>) {
     match stash {
         Some(draft) => view.set_input_draft(draft),
@@ -576,6 +615,35 @@ impl SessionRuntime {
                 );
                 None
             }
+            InputEvent::AddMcpServer { name, url } => {
+                if super::commands::write_or_toast(self.config_path.as_deref(), view, |path| {
+                    crate::config::add_mcp_server(path, &name, &url)
+                }) {
+                    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
+                    ephemeral_info(
+                        view,
+                        "Server saved · Restart Tandrio to connect",
+                        ToastKind::Info,
+                    );
+                }
+                None
+            }
+            InputEvent::CreateSkill { name, instructions } => {
+                match create_user_skill(self.skill_user_dir.as_deref(), &name, &instructions) {
+                    Ok(()) => {
+                        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
+                        ephemeral_info(
+                            view,
+                            "Skill created · Run /skills reload to use it",
+                            ToastKind::Info,
+                        );
+                    }
+                    Err(err) => {
+                        session_operation_error(view, &format!("Could not create skill: {err}"))
+                    }
+                }
+                None
+            }
             InputEvent::McpsReconnect { server } => {
                 start_mcp_reconnect(
                     &self.handle,
@@ -983,5 +1051,40 @@ impl SessionRuntime {
                 Some(1)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    #[test]
+    fn empty_setup_accepts_yaml_scalar_names_and_skips_unloadable_files() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["123", "true"] {
+            create_user_skill(Some(home.path()), name, "Review the diff.").unwrap();
+            let path = home.path().join("skills").join(name).join("SKILL.md");
+            let contents = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(skills::parse_skill(&path, &contents).unwrap().name, name);
+        }
+        let oversized = "x".repeat(skills::MAX_SKILL_FILE_BYTES);
+        assert!(create_user_skill(Some(home.path()), "large", &oversized).is_err());
+        assert!(!home.path().join("skills/large").exists());
+    }
+
+    #[test]
+    fn empty_setup_creates_only_new_user_skills() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(create_user_skill(Some(home.path()), "../outside", "Do it").is_err());
+        assert!(!home.path().join("skills").exists());
+        create_user_skill(Some(home.path()), "review", "Review the diff.").unwrap();
+        let path = home.path().join("skills/review/SKILL.md");
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let skill = skills::parse_skill(&path, &contents).unwrap();
+        assert_eq!(skill.name, "review");
+        assert_eq!(skill.description, "Review the diff.");
+        assert!(skill.disable_model_invocation);
+        assert!(create_user_skill(Some(home.path()), "review", "Replace it").is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), contents);
     }
 }

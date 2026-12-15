@@ -8,7 +8,7 @@ use crate::tui::card::plain_selection_row;
 use crate::tui::input_box::edit_window;
 use crate::ui::InputEvent;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenameState {
     pub buffer: String,
     pub cursor: usize,

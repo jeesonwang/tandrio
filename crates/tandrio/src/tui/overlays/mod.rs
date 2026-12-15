@@ -15,6 +15,7 @@ pub(crate) mod resume;
 pub(crate) mod rewind;
 pub(crate) mod roles;
 pub(crate) mod settings;
+mod setup;
 pub(crate) mod skills;
 pub(crate) mod status;
 pub(crate) mod subagents;
@@ -219,6 +220,7 @@ impl OverlayHost {
             }
             OverlayOpen::Mcps { servers } => {
                 self.mcps = Some(McpsState {
+                    setup: Default::default(),
                     servers,
                     expanded: BTreeSet::new(),
                     read_only: false,
@@ -229,6 +231,7 @@ impl OverlayHost {
             }
             OverlayOpen::Skills { items } => {
                 self.skills = Some(SkillsState {
+                    setup: Default::default(),
                     items,
                     read_only: false,
                 });
@@ -363,6 +366,10 @@ impl OverlayHost {
     pub fn refresh(&mut self, cmd: OverlayRefresh, ctx: OverlayCtx<'_>) -> OverlayAck {
         match cmd {
             OverlayRefresh::Mcps { servers } => {
+                if !servers.is_empty() {
+                    self.modal_chrome.error_scroll = None;
+                    self.modal_chrome.setup_review_visible = false;
+                }
                 mcps::refresh(
                     &mut self.mcps,
                     &mut self.modal_list,
@@ -373,6 +380,10 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayRefresh::Skills { items } => {
+                if !items.is_empty() {
+                    self.modal_chrome.error_scroll = None;
+                    self.modal_chrome.setup_review_visible = false;
+                }
                 skills::refresh(
                     &mut self.skills,
                     &mut self.modal_list,
@@ -686,12 +697,21 @@ impl OverlayHost {
             }
             return event;
         }
-        if self.mcps.is_some() {
+        if let Some(state) = self.mcps.as_mut() {
+            if state.servers.is_empty() && !state.read_only && !state.setup.closes(key.code, ctx) {
+                return state.setup.handle_key(
+                    setup::Kind::Mcp,
+                    key,
+                    ctx,
+                    &mut self.modal_list,
+                    &mut self.modal_chrome,
+                );
+            }
             let esc_closes = matches!(key.code, KeyCode::Esc)
                 && !self.modal_list.search_active
                 && self.modal_list.query.is_empty();
             let event = mcps::handle_key(
-                self.mcps.as_mut().unwrap(),
+                state,
                 key,
                 ctx,
                 &mut self.modal_list,
@@ -702,12 +722,21 @@ impl OverlayHost {
             }
             return event;
         }
-        if self.skills.is_some() {
+        if let Some(state) = self.skills.as_mut() {
+            if state.items.is_empty() && !state.read_only && !state.setup.closes(key.code, ctx) {
+                return state.setup.handle_key(
+                    setup::Kind::Skill,
+                    key,
+                    ctx,
+                    &mut self.modal_list,
+                    &mut self.modal_chrome,
+                );
+            }
             let esc_closes = matches!(key.code, KeyCode::Esc)
                 && !self.modal_list.search_active
                 && self.modal_list.query.is_empty();
             let event = skills::handle_key(
-                self.skills.as_mut().unwrap(),
+                state,
                 key,
                 ctx,
                 &mut self.modal_list,
@@ -862,9 +891,17 @@ impl OverlayHost {
         } else if let Some(snapshot) = self.settings.clone() {
             settings::push_query_chars(&snapshot, chars, ctx, &mut self.modal_list);
         } else if let Some(state) = self.skills.as_mut() {
-            skills::push_query_chars(state, chars, ctx, &mut self.modal_list);
+            if state.items.is_empty() && !state.read_only {
+                state.setup.paste(chars.into_iter(), ctx);
+            } else {
+                skills::push_query_chars(state, chars, ctx, &mut self.modal_list);
+            }
         } else if let Some(state) = self.mcps.as_mut() {
-            mcps::push_query_chars(state, chars, ctx, &mut self.modal_list);
+            if state.servers.is_empty() && !state.read_only {
+                state.setup.paste(chars.into_iter(), ctx);
+            } else {
+                mcps::push_query_chars(state, chars, ctx, &mut self.modal_list);
+            }
         } else if let Some(state) = self.model.as_mut() {
             state.search(&mut self.modal_list, chars);
         } else if let Some(state) = self.agents.as_mut() {
@@ -880,9 +917,17 @@ impl OverlayHost {
         } else if let Some(snapshot) = self.settings.clone() {
             settings::move_selection(&snapshot, delta, ctx, &mut self.modal_list);
         } else if let Some(state) = self.mcps.as_ref() {
-            mcps::move_selection_by(state, delta, ctx, &mut self.modal_list);
+            if state.servers.is_empty() && !state.read_only {
+                state.setup.move_by(&mut self.modal_list, delta);
+            } else {
+                mcps::move_selection_by(state, delta, ctx, &mut self.modal_list);
+            }
         } else if let Some(state) = self.skills.as_ref() {
-            skills::move_selection_by(state, delta, ctx, &mut self.modal_list);
+            if state.items.is_empty() && !state.read_only {
+                state.setup.move_by(&mut self.modal_list, delta);
+            } else {
+                skills::move_selection_by(state, delta, ctx, &mut self.modal_list);
+            }
         } else if let Some(state) = self.copy.as_mut() {
             copy::move_selection(state, delta);
         } else if let Some(state) = self.status.as_mut() {
