@@ -1694,10 +1694,12 @@ impl Tool for BashTool {
                     .to_string()
             }
         };
+        let scope_hint = "Prefer built-in tools for reading, searching and editing files. Use simple commands with explicit workspace paths and avoid redundant cd or shell wrappers.";
         if self.can_background_bash {
             format!(
                 "Run a shell command in a stateful session and return its output.\n\n\
                  Usage notes:\n\
+                 - {scope_hint}\n\
                  - {runs_line} (use non-interactive flags like -y / --no-pager; never launch interactive TUIs or prompts such as `git rebase -i`).\n\
                  - Timeout: optional ms up to 300000. Foreground defaults to 120000ms; commands using block_until_ms default to 10 hours total when timeout is omitted (explicit positive timeout caps total runtime end-to-end).\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\
@@ -1710,6 +1712,7 @@ impl Tool for BashTool {
             format!(
                 "Run a foreground shell command and return its output.\n\n\
                  Usage notes:\n\
+                 - {scope_hint}\n\
                  - {runs_line} (avoid interactive prompts).\n\
                  - Optional timeout in milliseconds (max 300000, default 120000ms).\n\
                  - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms.\n\

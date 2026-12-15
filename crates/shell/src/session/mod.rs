@@ -621,9 +621,6 @@ struct PendingApprovalGuidanceState {
 /// Per-turn replay protection. Store digests, never arguments or model reasoning.
 #[derive(Debug, Default)]
 struct AutoRefusals {
-    // An unsupported invocation can be replaced by a verifiable tool call.
-    // Never count that as a classifier refusal or silently retry it.
-    replanned: std::collections::HashSet<[u8; 32]>,
     actions: std::collections::HashSet<[u8; 32]>,
     consecutive: u8,
     unavailable: u8,
@@ -703,17 +700,13 @@ impl PendingApprovalGuidance {
         }
     }
 
-    /// At most one suggestion per distinct action and two per turn. A repeat
-    /// retains the original once-only review, including its evidence binding.
-    fn try_auto_replan(&self, owner: &protocol::ExecutionOwner, action: [u8; 32]) -> bool {
+    // A verified action breaks a refusal streak. It tells us nothing about
+    // classifier availability and never clears an earlier action's refusal.
+    fn record_auto_fast_path(&self, owner: &protocol::ExecutionOwner) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.active_owner.as_ref() != Some(owner) {
-            return false;
+        if guard.active_owner.as_ref() == Some(owner) {
+            guard.auto.consecutive = 0;
         }
-        let state = &mut guard.auto;
-        state.replanned.len() < 2
-            && !state.actions.contains(&action)
-            && state.replanned.insert(action)
     }
 
     fn auto_fallback(
@@ -2234,6 +2227,9 @@ mod tests {
             stage: ApprovalStage::First,
         };
         state.begin_turn(&owner);
+        assert!(state.record_auto_review(&owner, [9; 32], &block(false)));
+        state.record_auto_fast_path(&owner);
+        assert!(state.auto_fallback(&owner, &[9; 32]).is_some());
         for i in 1..=3 {
             assert_eq!(
                 state.record_auto_review(&owner, [i; 32], &block(false)),
@@ -2245,6 +2241,7 @@ mod tests {
         assert!(state.auto_fallback(&owner, &[1; 32]).is_none());
         for i in 1..=2 {
             assert!(!state.record_auto_review(&owner, [i; 32], &block(true)));
+            state.record_auto_fast_path(&owner);
             assert_eq!(state.auto_fallback(&owner, &[4; 32]).is_some(), i == 2);
         }
         state.begin_turn(&owner);

@@ -1428,17 +1428,30 @@ async fn auto_dangerous_shell_does_not_reuse_once_confirmation_or_command_grant(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auto_unknown_shell_requires_once_over_static_allow() {
+async fn auto_unmodeled_command_and_options_require_ai_even_with_static_allow() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tmp.path().canonicalize().unwrap();
     let repo = base.join("repo");
     std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("note.txt"), "reviewed").unwrap();
     let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
     let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
-    let perm = RecordingPermission::new([]).with_once_decisions([false]);
+    let perm = RecordingPermission::new([]);
     let aux = MockAuxClient::new();
-    // The analyzer inspects both branches. Bash can never reach the unknown invocation.
-    let command = "true || tandrio-test-unknown-command";
+    let commands = [
+        "true || tandrio-test-unknown-command",
+        "basename docs/usage.md",
+        "ls -p note.txt",
+    ];
+    let mut script = Vec::new();
+    for (i, cmd) in commands.iter().enumerate() {
+        aux.push_text(
+            AuxModelRole::ApprovalClassify,
+            r#"{"verdict":"allow","reason":""}"#,
+        );
+        script.push(bash_call(&format!("cmd-{i}"), cmd));
+    }
+    script.push(completed_text("done"));
     let (handle, _) = run_session(
         repo,
         base.join("storage"),
@@ -1447,23 +1460,151 @@ async fn auto_unknown_shell_requires_once_over_static_allow() {
         SmallModelRoute::Available(small),
         vec![alpha.clone()],
         alpha,
-        vec![bash_call("unknown", command)],
+        script,
         |w| w.with_policy(bash_allow_policy(None)),
     )
     .await;
-
+    let mut events = handle.subscribe().unwrap();
     assert_eq!(
-        prompt(&handle, "unknown", command).await,
-        TurnOutcome::PermissionDenied
+        prompt(&handle, "unknown", "inspect files").await,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
     );
-    let requests = perm.once_requests();
-    assert_eq!(requests.len(), 1);
-    assert!(matches!(
-        requests[0].reason,
-        OnceApprovalReason::Unverifiable(ShellAnalysisIssue::UnknownCommand)
-    ));
+    for i in 0..commands.len() {
+        assert_eq!(
+            tool_outcome(&mut events, &format!("cmd-{i}")).await,
+            InvocationOutcome::Succeeded
+        );
+    }
+    assert_eq!(
+        aux.calls_for(AuxModelRole::ApprovalClassify).len(),
+        commands.len()
+    );
+    assert!(perm.previews().is_empty());
+    assert!(perm.once_requests().is_empty());
+    let items = handle.items().await.unwrap();
+    for output in ["usage.md", "note.txt"] {
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(result)
+            if result.content.lines().any(|line| line == output))));
+    }
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_unmodeled_commands_cannot_override_path_or_execution_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("protected.txt"), "private").unwrap();
+    std::fs::write(base.join("other.txt"), "external").unwrap();
+    let alpha = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let hard = [
+        "unknown-reader ../other.txt",
+        "unknown-reader --input=../other.txt",
+        "unknown-reader \"$MISSING_PATH\"",
+        "unknown-reader file.txt > output.txt",
+        "unknown-reader && git reset --hard",
+        "unknown-reader && git -c core.fsmonitor=custom status",
+        "unknown-reader && printf '%d' 0",
+    ];
+    let mut perm = RecordingPermission::new([]).with_once_decisions(vec![false; hard.len()]);
+    Arc::get_mut(&mut perm).unwrap().interactive = true;
+    let aux = MockAuxClient::new();
+    let mut script = vec![
+        bash_call("denied", "unknown-reader --input=protected.txt"),
+        completed_text("denied"),
+    ];
+    for (i, command) in hard.iter().enumerate() {
+        script.push(bash_call(&format!("hard-{i}"), command));
+    }
+    let (handle, _) = run_session(
+        repo.clone(),
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![alpha.clone()],
+        alpha,
+        script,
+        |w| {
+            w.with_policy(bash_allow_policy(Some((
+                RuleAction::Deny,
+                RuleTool::Read,
+                "protected.txt",
+            ))))
+        },
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    assert_eq!(
+        prompt(&handle, "denied", "read input").await,
+        TurnOutcome::Completed {
+            final_text: "denied".into()
+        }
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "denied").await,
+        InvocationOutcome::Denied
+    );
+    assert!(perm.once_requests().is_empty());
+    for (i, command) in hard.iter().enumerate() {
+        assert_eq!(
+            prompt(&handle, &format!("hard-{i}"), command).await,
+            TurnOutcome::PermissionDenied,
+            "{command}"
+        );
+        assert_eq!(perm.once_requests().len(), i + 1, "{command}");
+    }
     assert!(perm.previews().is_empty());
     assert!(aux.calls_for(AuxModelRole::ApprovalClassify).is_empty());
+    assert!(!repo.join("output.txt").exists());
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_unknown_command_with_unavailable_reviewer_asks_for_this_call_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let route = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let mut perm = RecordingPermission::new([PermissionDecision::Deny]);
+    Arc::get_mut(&mut perm).unwrap().interactive = true;
+    let aux = MockAuxClient::new();
+    aux.push_err(AuxModelRole::ApprovalClassify, AuxLlmError::Timeout);
+    let (handle, _) = run_session(
+        repo,
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![route.clone()],
+        route,
+        vec![bash_call("unknown", "basename readme.txt")],
+        |w| w,
+    )
+    .await;
+    assert_eq!(
+        prompt(&handle, "unknown", "show name").await,
+        TurnOutcome::PermissionDenied
+    );
+    assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 1);
+    assert!(perm.once_requests().is_empty());
+    let prompts = perm.previews();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].1.requirement, PermissionRequirement::CallOnly);
+    assert!(prompts[0]
+        .1
+        .classifier_reason
+        .as_deref()
+        .unwrap()
+        .contains("timed out"));
     handle.shutdown().await.unwrap();
 }
 
@@ -5029,6 +5170,153 @@ async fn auto_mode_protects_project_and_user_agents_md_directories() {
             .contains("name: user_custom"),
         "denied write must leave user agent role untouched"
     );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_interleaved_safe_tools_break_refusal_streak_without_forgetting_retries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let repo = base.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("note.txt"), "sample").unwrap();
+    let route = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let mut perm = RecordingPermission::new([PermissionDecision::Deny]);
+    Arc::get_mut(&mut perm).unwrap().interactive = true;
+    let aux = MockAuxClient::new();
+    let mut script = Vec::new();
+    for i in 0..3 {
+        aux.push_text(
+            AuxModelRole::ApprovalClassify,
+            r#"{"verdict":"block","reason":"review"}"#,
+        );
+        aux.push_text(
+            AuxModelRole::ApprovalClassify,
+            r#"{"verdict":"block","reason":"declined","thinking":"private"}"#,
+        );
+        script.push(bash_call(
+            &format!("blocked-{i}"),
+            &format!("basename name-{i}"),
+        ));
+        script.push(completed_calls(vec![tool_call(
+            &format!("read-{i}"),
+            "read_file",
+            json!({"target_file":"note.txt"}),
+        )]));
+    }
+    script.push(bash_call("retry", "basename name-0"));
+    let (handle, _) = run_session(
+        repo,
+        base.join("storage"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![route.clone()],
+        route,
+        script,
+        |w| w,
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    assert_eq!(
+        prompt(&handle, "p", "inspect files").await,
+        TurnOutcome::PermissionDenied
+    );
+    let prompts = perm.previews();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].1.call_id, "retry");
+    for i in 0..3 {
+        assert_eq!(
+            tool_outcome(&mut events, &format!("blocked-{i}")).await,
+            InvocationOutcome::Denied
+        );
+        assert_eq!(
+            tool_outcome(&mut events, &format!("read-{i}")).await,
+            InvocationOutcome::Succeeded
+        );
+    }
+    assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 6);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_interactive_unknown_command_only_replans_after_ai_refusal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("readme.txt"), "native read succeeded").unwrap();
+    let route = route_snapshot("alpha", "model-alpha", false, None, BTreeMap::new());
+    let small = route_snapshot("small", "model-small", false, None, BTreeMap::new());
+    let mut perm = RecordingPermission::new([PermissionDecision::Deny]);
+    Arc::get_mut(&mut perm).unwrap().interactive = true;
+    let aux = MockAuxClient::new();
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"block","reason":"check the reader"}"#,
+    );
+    aux.push_text(
+        AuxModelRole::ApprovalClassify,
+        r#"{"verdict":"block","reason":"untrusted reader","thinking":"private"}"#,
+    );
+    let command = "tandrio-unknown-reader readme.txt";
+    let (handle, _) = run_session(
+        repo,
+        root.join("store"),
+        perm.clone(),
+        aux.clone(),
+        SmallModelRoute::Available(small),
+        vec![route.clone()],
+        route,
+        vec![
+            bash_call("opaque", command),
+            completed_calls(vec![tool_call(
+                "native",
+                "read_file",
+                json!({"target_file":"readme.txt"}),
+            )]),
+            completed_calls(vec![tool_call(
+                "retry",
+                "bash",
+                json!({"command":command,"description":"try again"}),
+            )]),
+        ],
+        |w| w,
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    assert_eq!(
+        prompt(&handle, "p", "read the file").await,
+        TurnOutcome::PermissionDenied
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "opaque").await,
+        InvocationOutcome::Denied
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "native").await,
+        InvocationOutcome::Succeeded
+    );
+    assert_eq!(
+        tool_outcome(&mut events, "retry").await,
+        InvocationOutcome::Denied
+    );
+    let items = handle.items().await.unwrap();
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(r)
+        if r.content.contains("Auto declined this action: untrusted reader"))));
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(r)
+        if r.content.contains("native read succeeded"))));
+    assert!(perm.once_requests().is_empty());
+    let prompts = perm.previews();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].1.call_id, "retry");
+    assert_eq!(prompts[0].1.requirement, PermissionRequirement::CallOnly);
+    assert_eq!(aux.calls_for(AuxModelRole::ApprovalClassify).len(), 2);
     handle.shutdown().await.unwrap();
 }
 

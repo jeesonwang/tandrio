@@ -27,6 +27,59 @@ impl CommandReview {
     }
 }
 
+// These entry points can execute project code. They always need classifier
+// review. Do not infer that arbitrary scripts, launchers or config overrides
+// are equivalent to a local task just because their first word looks familiar.
+fn project_task(name: &str, args: &[Cow<'_, str>]) -> bool {
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+    let task = |s: &str| {
+        matches!(
+            s,
+            "build" | "check" | "test" | "lint" | "typecheck" | "type-check" | "format"
+        )
+    };
+    let test_flags = |flags: &[&str]| {
+        flags.iter().all(|flag| {
+            matches!(
+                *flag,
+                "-q" | "-v"
+                    | "-vv"
+                    | "-x"
+                    | "--quiet"
+                    | "--verbose"
+                    | "--collect-only"
+                    | "--disable-warnings"
+            )
+        })
+    };
+    match (name, args.as_slice()) {
+        ("cargo", ["metadata", flags @ ..]) => {
+            let mut flags = flags.iter().copied();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    "--no-deps" | "--locked" | "--offline" | "--frozen" | "--format-version=1" => {}
+                    "--format-version" if flags.next() == Some("1") => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+        ("cargo", ["tree"] | ["tree", "--workspace"]) => true,
+        ("cargo", ["tree", "-p" | "--package", package]) => {
+            !package.starts_with('-')
+                && !package.is_empty()
+                && package
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }
+        ("npm" | "pnpm" | "yarn", ["run", script]) | ("pnpm" | "yarn", [script]) => task(script),
+        ("npm", ["ci"] | ["ci", "--ignore-scripts"]) => true,
+        ("python" | "python3", ["-m", "pytest", flags @ ..])
+        | ("uv", ["run", "pytest", flags @ ..]) => test_flags(flags),
+        _ => false,
+    }
+}
+
 pub(super) fn classify_command(argv: &[Cow<'_, str>]) -> CommandReview {
     let Some((command, args)) = argv.split_first() else {
         return CommandReview::unsupported();
@@ -47,6 +100,10 @@ pub(super) fn classify_command(argv: &[Cow<'_, str>]) -> CommandReview {
         ("cargo", Some("check" | "build" | "test" | "fmt" | "clippy"))
         | ("npm" | "pnpm" | "yarn", Some("test"))
         | ("pytest", _) => CommandReview {
+            routine_build: true,
+            ..CommandReview::default()
+        },
+        (name, _) if project_task(name, args) => CommandReview {
             routine_build: true,
             ..CommandReview::default()
         },

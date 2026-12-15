@@ -5,12 +5,12 @@ use super::{has_shell_expansion, node_text, unquote_argument};
 use std::path::Path;
 use tree_sitter::Node;
 
-pub(super) fn simple_invocation(command: Node<'_>, src: &str, cwd: &Path) -> bool {
+pub(super) fn simple_invocation(command: Node<'_>, src: &str, cwd: &Path, scope: &Scope) -> bool {
     let Some(parent) = command.parent() else {
         return false;
     };
     let root = match parent.kind() {
-        "program" => parent,
+        "program" if scope.cwd == cwd => parent,
         "list"
             if parent.child_count() == 3
                 && parent.child(1).is_some_and(|op| op.kind() == "&&")
@@ -23,7 +23,13 @@ pub(super) fn simple_invocation(command: Node<'_>, src: &str, cwd: &Path) -> boo
                 || cd.child_count() != 2
                 || cd.child(0).is_none_or(|n| node_text(n, src) != "cd")
                 || !cd.child(1).is_some_and(|n| {
-                    !has_shell_expansion(n, src) && cwd.join(unquote_argument(n, src)) == cwd
+                    let dir = cwd.join(unquote_argument(n, src));
+                    !has_shell_expansion(n, src)
+                        && dir == scope.cwd
+                        && dir.starts_with(cwd)
+                        && !dir
+                            .components()
+                            .any(|part| part == std::path::Component::ParentDir)
                 })
             {
                 return false;
@@ -76,6 +82,27 @@ pub(super) fn literal_chain(command: Node<'_>, src: &str) -> bool {
     node.kind() == "program" && node.child_count() == 1 && !has_shell_expansion(command, src)
 }
 
+// Restrict tree enumeration to one search feeding stream filters. A second
+// search or a transfer must retain its own recursive path policy.
+pub(super) fn search_pipeline(command: Node<'_>, src: &str) -> bool {
+    let Some(parent) = command.parent().filter(|p| p.kind() == "pipeline") else {
+        return false;
+    };
+    parent.named_child(0) == Some(command)
+        && parent
+            .parent()
+            .is_some_and(|root| root.kind() == "program" && root.child_count() == 1)
+        && (1..parent.named_child_count()).all(|i| {
+            parent.named_child(i).is_some_and(|n| {
+                n.kind() == "command"
+                    && matches!(
+                        super::get_command_name(n, src).as_deref(),
+                        Some("head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "nl" | "cat")
+                    )
+            })
+        })
+}
+
 /// Unknown executables can request review only for bounded informational
 /// invocations. A leading dash alone proves nothing about an option's effects.
 pub(super) fn reviewable_command(words: &[Word]) -> bool {
@@ -93,7 +120,15 @@ pub(super) fn reviewable_command(words: &[Word]) -> bool {
         return false;
     }
     match name {
-        "which" => {
+        "which" | "command" => {
+            let args = if name == "command" {
+                match args {
+                    [flag, names @ ..] if flag.text() == Some("-v") => names,
+                    _ => return false,
+                }
+            } else {
+                args
+            };
             !args.is_empty()
                 && args.iter().all(|w| {
                     w.text().is_some_and(|s| {
@@ -106,7 +141,11 @@ pub(super) fn reviewable_command(words: &[Word]) -> bool {
         "uname" => args
             .iter()
             .all(|w| matches!(w.text(), Some("-a" | "-s" | "-m" | "-r" | "-v"))),
-        "whoami" | "hostname" | "date" | "id" => args.is_empty(),
+        "date" => {
+            args.is_empty()
+                || matches!(args, [fmt] if fmt.text().is_some_and(|s| s.starts_with('+')))
+        }
+        "whoami" | "hostname" | "id" => args.is_empty(),
         _ => matches!(args,[arg] if matches!(arg.text(),Some("--help"|"--version"))),
     }
 }
@@ -126,6 +165,16 @@ fn inspection_flag(verb: &str, flag: &str) -> bool {
         | "--porcelain=v2" => verb == "status",
         "--oneline" | "--decorate" | "--graph" | "--no-decorate" => matches!(verb, "log" | "show"),
         "--staged" | "--cached" => verb == "diff",
+        _ if matches!(verb, "log" | "show") && flag.starts_with("--pretty=") => matches!(
+            &flag["--pretty=".len()..],
+            "oneline" | "short" | "medium" | "full" | "fuller"
+        ),
+        _ if matches!(verb, "log" | "show") && flag.starts_with("--format=") => {
+            let format = &flag["--format=".len()..];
+            // Named formats can be configured aliases. Signature placeholders
+            // can run a verifier, including through a formatting modifier.
+            format.contains('%') && !format.contains('G') && !format.contains(':')
+        }
         "--stat" | "--numstat" | "--shortstat" | "--name-status" | "--name-only" | "--summary"
         | "-p" | "--patch" | "--no-patch" | "--no-color" | "--color=never" | "--no-ext-diff"
         | "--no-textconv" | "--check" | "--no-renames" | "--compact-summary" => verb != "status",
@@ -169,8 +218,9 @@ pub(super) fn git(a: &mut Analyzer, scope: &Scope, words: &[Word]) -> bool {
     {
         args.next();
     }
-    let Some(verb @ ("diff" | "log" | "show" | "status" | "rev-parse" | "branch" | "ls-files")) =
-        args.next().and_then(Word::text)
+    let Some(
+        verb @ ("diff" | "log" | "show" | "status" | "rev-parse" | "branch" | "ls-files" | "blame"),
+    ) = args.next().and_then(Word::text)
     else {
         return false;
     };
@@ -178,7 +228,7 @@ pub(super) fn git(a: &mut Analyzer, scope: &Scope, words: &[Word]) -> bool {
         verb: verb.into(),
         operands: Vec::new(),
         cached: false,
-        names: verb != "log",
+        names: !matches!(verb, "log" | "blame"),
         count: None,
     };
     let metadata = matches!(verb, "rev-parse" | "branch" | "ls-files");
@@ -191,7 +241,10 @@ pub(super) fn git(a: &mut Analyzer, scope: &Scope, words: &[Word]) -> bool {
                     ["--show-toplevel" | "--is-inside-work-tree" | "--git-dir" | "HEAD"]
                         | ["--abbrev-ref" | "--short", "HEAD"]
                 ),
-                "branch" => argv == ["--show-current"],
+                "branch" => matches!(
+                    argv.as_slice(),
+                    ["--show-current" | "-a" | "--all" | "-r" | "--remotes" | "--list"]
+                ),
                 _ => argv.is_empty() || argv == ["--cached"],
             }
         {
@@ -200,7 +253,35 @@ pub(super) fn git(a: &mut Analyzer, scope: &Scope, words: &[Word]) -> bool {
     }
     let mut separator = false;
     let mut paths = Vec::new();
-    let mut review_options = false;
+    // Blame reads one explicit file. Keep its history semantics with
+    // the reviewer and reject alternate contents, revisions or helpers.
+    let mut review_options = verb == "blame";
+    if verb == "blame" {
+        if args.peek().is_some_and(|word| word.text() == Some("-L")) {
+            args.next();
+            let number = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+            if !args
+                .next()
+                .and_then(Word::text)
+                .and_then(|s| s.split_once(','))
+                .is_some_and(|(from, to)| number(from) && number(to))
+            {
+                return false;
+            }
+        }
+        if args.peek().is_some_and(|word| word.text() == Some("--")) {
+            args.next();
+        }
+        if args.len() != 1
+            || args
+                .peek()
+                .and_then(|w| w.text())
+                .is_none_or(|s| s.starts_with('-'))
+        {
+            return false;
+        }
+        separator = true;
+    }
     while let Some(word) = args.next() {
         let Some(arg) = word.text() else { return false };
         if metadata {
@@ -273,14 +354,19 @@ pub(super) fn git(a: &mut Analyzer, scope: &Scope, words: &[Word]) -> bool {
             }
             continue;
         }
+        let head = |s: &str| {
+            s == "HEAD"
+                || s.strip_prefix("HEAD~")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        if !separator && verb == "diff" && query.operands.is_empty() {
+            if let Some((left, right)) = arg.split_once("..").filter(|(l, r)| head(l) && head(r)) {
+                query.operands.extend([left.into(), right.into()]);
+                continue;
+            }
+        }
         query.operands.push(arg.to_owned());
-        if !separator
-            && verb != "status"
-            && (arg == "HEAD"
-                || arg
-                    .strip_prefix("HEAD~")
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
-        {
+        if !separator && verb != "status" && head(arg) {
             continue;
         }
         // No Git magic pathspec, revision expressions, options with hidden
@@ -317,6 +403,7 @@ pub(super) fn git(a: &mut Analyzer, scope: &Scope, words: &[Word]) -> bool {
         a.result.git_queries.push(query);
     }
     a.result.requires_classifier |= review_options;
+    a.result.git_cwd = Some(scope.cwd.clone());
     a.result.git_inspection = true;
     true
 }

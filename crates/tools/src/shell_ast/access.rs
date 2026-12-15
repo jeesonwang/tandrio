@@ -299,6 +299,9 @@ pub struct ShellAnalysis {
     /// Budget already charged for accesses, deferred operations and control-flow candidates.
     pub candidate_count: usize,
     pub files: Vec<ShellFileAccess>,
+    /// Raw operand indices whose role is unknown. Require both Read and
+    /// Edit policy checks against the same resolved identity and aliases.
+    pub(crate) possible_edits: BTreeSet<usize>,
     // A prefix of the mutation log for each access. Concurrent scopes widen
     // this prefix to include the whole group. Sorted indices address files.
     pub(crate) mutation_accesses: Vec<usize>,
@@ -310,10 +313,12 @@ pub struct ShellAnalysis {
     pub requires_classifier: bool,
     /// Candidate only. Approval must still verify the workspace, paths and Git configuration.
     pub git_inspection: bool,
+    pub git_cwd: Option<PathBuf>,
     pub(crate) git_queries: Vec<super::inspection::GitQuery>,
     pub directories: Vec<PathBuf>,
     pub(crate) uses_rg: bool,
     pub(crate) search_hidden: bool,
+    pub(crate) search_no_ignore: bool,
     /// A simple read with fully modeled operands, subject to read-only lock proof.
     pub file_inspection: Option<String>,
     pub safety: ShellCommandSafety,
@@ -340,6 +345,8 @@ pub(super) struct Scope {
 
 pub(super) struct Analyzer {
     initial_cwd: PathBuf,
+    auto: bool,
+    model_gap: Option<ShellAnalysisIssue>,
     pub(super) reviewable_leaf: Option<Range<usize>>,
     pub result: ShellAnalysis,
     candidates: usize,
@@ -355,6 +362,19 @@ impl Analyzer {
             self.result.issues.push(i);
         }
     }
+    // Only a missing command/option model can take this path. Structural
+    // failures (including an identically named issue elsewhere in the AST)
+    // still call issue() and always take precedence over model review.
+    pub(super) fn model_gap(&mut self, reason: ShellAnalysisIssue) -> bool {
+        if !self.auto {
+            self.issue(reason);
+            return false;
+        }
+        self.model_gap.get_or_insert(reason);
+        self.result.requires_classifier = true;
+        true
+    }
+
     pub(super) fn reserve(&mut self) -> bool {
         if self.candidates >= CANDIDATE_LIMIT {
             self.issue(ShellAnalysisIssue::AnalysisLimit);
@@ -422,18 +442,23 @@ impl Analyzer {
     fn concurrent(&mut self, files: usize, writes: usize, mutations: usize) {
         let paths: Vec<_> = self.mutations[mutations..]
             .iter()
-            .map(|&i| self.result.files[i].path.clone())
+            .map(|&i| (i, self.result.files[i].path.clone()))
             .collect();
         self.result.mutation_prefixes[files..].fill(self.mutations.len());
         let mut invalid = false;
-        for f in &mut self.result.files[files..] {
-            if paths.iter().any(|p| related(p, &f.path)) {
+        for (index, f) in self.result.files.iter_mut().enumerate().skip(files) {
+            // Read and possible edit describe one operand. It cannot race
+            // with itself, but still conflicts with every other access.
+            if paths.iter().any(|(write, p)| {
+                (*write != index || !self.result.possible_edits.contains(&index))
+                    && related(p, &f.path)
+            }) {
                 f.identity_invalidated = true;
                 invalid = true;
             }
         }
         for op in &mut self.result.deferred_writes[writes..] {
-            if paths.iter().any(|p| related(p, &op.destination)) {
+            if paths.iter().any(|(_, p)| related(p, &op.destination)) {
                 op.identity_invalidated = true;
                 invalid = true;
             }
@@ -581,31 +606,32 @@ impl Analyzer {
             }
             "command" => {
                 let (span, words) = self.command_words(n, src, scope, depth, outer);
-                if outer.is_none()
+                let simple = outer.is_none()
+                    && super::inspection::simple_invocation(n, src, &self.initial_cwd, scope);
+                let chain = outer.is_none()
                     && scope.cwd == self.initial_cwd
-                    && super::inspection::literal_chain(n, src)
-                    && super::inspection::git(self, scope, &words)
-                {
-                    self.result.requires_classifier = true;
-                    return;
-                }
-                if outer.is_none()
-                    && scope.cwd == self.initial_cwd
-                    && super::inspection::simple_invocation(n, src, &self.initial_cwd)
-                {
+                    && super::inspection::literal_chain(n, src);
+                if simple || chain {
                     if super::inspection::git(self, scope, &words) {
+                        self.result.requires_classifier |= !simple;
                         return;
                     }
-                    self.result.file_inspection = words
-                        .first()
-                        .and_then(Word::text)
-                        .filter(|name| {
-                            matches!(
-                                *name,
-                                "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "ls" | "find"
-                            )
-                        })
-                        .map(str::to_owned);
+                    let name = words.first().and_then(Word::text);
+                    if simple {
+                        self.result.file_inspection = name
+                            .filter(|name| {
+                                matches!(
+                                    *name,
+                                    "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "ls" | "find"
+                                )
+                            })
+                            .map(str::to_owned);
+                    } else if matches!(name, Some("rg" | "grep"))
+                        && super::inspection::search_pipeline(n, src)
+                    {
+                        self.result.file_inspection = name.map(str::to_owned);
+                        self.result.requires_classifier = true;
+                    }
                     if super::inspection::reviewable_command(&words) {
                         self.reviewable_leaf = Some(span.clone());
                     }
@@ -881,6 +907,12 @@ impl Analyzer {
                 }
                 self.issue(ShellAnalysisIssue::UnknownCommand);
             }
+            "command"
+                if self.reviewable_leaf.as_ref() == Some(span)
+                    && args.first().and_then(Word::text) == Some("-v") =>
+            {
+                self.result.requires_classifier = true;
+            }
             "command" | "env" | "nice" | "nohup" | "timeout" => {
                 let mut args = args;
                 if name == "nice" && args.first().and_then(Word::text) == Some("-n") {
@@ -1064,12 +1096,27 @@ fn literal(
 
 /// Analyze shell syntax against the supplied snapshot without inspecting host state.
 pub fn analyze_shell_command(command: &str, context: &ShellAnalysisContext<'_>) -> ShellAnalysis {
+    analyze(command, context, false)
+}
+
+impl ShellAnalysis {
+    /// Preserve mandatory evidence checks while routing unmodeled, literal
+    /// invocations to Auto's reviewer. This never grants execution or a read lock.
+    pub fn for_auto(command: &str, context: &ShellAnalysisContext<'_>) -> Self {
+        analyze(command, context, true)
+    }
+}
+
+fn analyze(command: &str, context: &ShellAnalysisContext<'_>, auto: bool) -> ShellAnalysis {
     let mut a = Analyzer {
         initial_cwd: context.cwd.to_owned(),
+        auto,
+        model_gap: None,
         reviewable_leaf: None,
         result: ShellAnalysis {
             candidate_count: 0,
             files: vec![],
+            possible_edits: BTreeSet::new(),
             mutation_accesses: vec![],
             mutation_prefixes: vec![],
             deferred_writes: vec![],
@@ -1078,10 +1125,12 @@ pub fn analyze_shell_command(command: &str, context: &ShellAnalysisContext<'_>) 
             dangerous: vec![],
             requires_classifier: false,
             git_inspection: false,
+            git_cwd: None,
             git_queries: Vec::new(),
             directories: Vec::new(),
             uses_rg: false,
             search_hidden: false,
+            search_no_ignore: false,
             file_inspection: None,
             safety: ShellCommandSafety::Unknown,
         },
@@ -1157,6 +1206,18 @@ pub fn analyze_shell_command(command: &str, context: &ShellAnalysisContext<'_>) 
     {
         a.issue(ShellAnalysisIssue::SearchConfiguration);
     }
+    if let Some(reason) = a.model_gap {
+        if !context.environment.is_verified()
+            || a.result.safety == ShellCommandSafety::Write
+            || a.result
+                .files
+                .iter()
+                .any(|f| f.kind == ShellAccessKind::Edit)
+            || !a.result.deferred_writes.is_empty()
+        {
+            a.issue(reason);
+        }
+    }
     // Never downgrade a known write just because its arguments look simple.
     if a.reviewable_leaf.is_some() && a.result.safety == ShellCommandSafety::Write {
         a.issue(ShellAnalysisIssue::TargetProofUnavailable);
@@ -1169,6 +1230,12 @@ pub fn analyze_shell_command(command: &str, context: &ShellAnalysisContext<'_>) 
     for (new, (old, _)) in ordered.iter().enumerate() {
         new_index[*old] = new;
     }
+    a.result.possible_edits = a
+        .result
+        .possible_edits
+        .into_iter()
+        .map(|old| new_index[old])
+        .collect();
     a.result.mutation_prefixes = ordered
         .iter()
         .map(|(old, _)| a.result.mutation_prefixes[*old])

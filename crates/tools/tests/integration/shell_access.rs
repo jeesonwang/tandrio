@@ -550,6 +550,11 @@ fn auto_inspections_require_literal_git_arguments_and_bind_paths() {
         "git diff | head -n 20",
         "git rev-parse --show-toplevel",
         "git branch --show-current",
+        "git branch -a",
+        "git diff HEAD~1..HEAD",
+        "git log -3 --pretty=oneline",
+        "git log -1 --format=%s",
+        "cd src && git diff file.rs",
         "git ls-files",
         "git -C . diff",
         "cd . && git diff",
@@ -570,6 +575,7 @@ fn auto_inspections_require_literal_git_arguments_and_bind_paths() {
     }
     for cmd in [
         "git diff --word-diff=color -- file.txt",
+        "git blame -L 1,20 -- file.txt",
         "rg --line-number needle file.txt",
     ] {
         let review = analyze(cmd);
@@ -583,6 +589,8 @@ fn auto_inspections_require_literal_git_arguments_and_bind_paths() {
     assert_eq!(diff.files[0].path, Path::new("/repo/docs/acp/usage.md"));
     assert_eq!(diff.safety, tools::ShellCommandSafety::Unknown);
     for command in [
+        "git blame --contents alternate.txt file.txt",
+        "git blame -L 1,2 ../outside",
         "git diff --output=patch",
         "git diff -o patch",
         "git diff --ext-diff",
@@ -591,6 +599,10 @@ fn auto_inspections_require_literal_git_arguments_and_bind_paths() {
         "git diff -- ../outside",
         "git diff -- :(glob)*",
         "git show --format=%G?",
+        "git log --format=%+GS",
+        "git diff HEAD~1...HEAD",
+        "git log --pretty=custom",
+        "cd ../outside && git diff",
         "git diff > file",
         "git diff ; echo extra",
         "git diff &",
@@ -610,6 +622,16 @@ fn only_plain_unmodeled_invocations_are_sent_for_automatic_review() {
     for cmd in [
         "custom-linter --help",
         "custom-linter --version",
+        "command -v cargo",
+        "which cargo && cargo --version",
+        "date +%F",
+        "nl -ba README.md | sed -n '1,40p'",
+        "rg --hidden -n foo src",
+        "rg foo . | cut -d: -f1 | sort -u",
+        "rustfmt --check src/main.rs",
+        "file README.md",
+        "du -sh src",
+        "df -h .",
         "uname -a",
     ] {
         let a = analyze(cmd);

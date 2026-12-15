@@ -557,6 +557,8 @@ fn inspection_checks_real_targets_and_repository_wide_revisions() {
         "git log --oneline -5",
         "git show HEAD",
         "rg -n example .",
+        "rg -n example . | cut -d: -f1 | sort -u",
+        "cd src && git diff public.rs",
         "git diff | head -n 20",
     ] {
         let result = check(&root, cmd, &defaults);
@@ -567,6 +569,12 @@ fn inspection_checks_real_targets_and_repository_wide_revisions() {
         );
     }
     let deny = session(&[rule(RuleTool::Read, RuleAction::Deny, "private.txt")]);
+    assert!(matches!(
+        check(&root, "git blame -L 1,1 private.txt", &deny)
+            .evaluation
+            .verdict,
+        Some(PolicyVerdict::Deny(_))
+    ));
     // Make the protected sibling a real change, including when invoked from src/.
     std::fs::write(root.join("private.txt"), "private change").unwrap();
     for cmd in [
@@ -589,12 +597,31 @@ fn inspection_checks_real_targets_and_repository_wide_revisions() {
     assert!(check(&root, "cd link/../.. && pwd", &defaults)
         .unverifiable
         .contains(&ShellAnalysisIssue::OutsideDirectory));
+    assert!(matches!(
+        check(&root, "cd src && git diff", &deny).evaluation.verdict,
+        Some(PolicyVerdict::Deny(_))
+    ));
     std::fs::write(root.join(".gitignore"), "private.txt\n").unwrap();
     std::fs::write(root.join(".rgignore"), "!private.txt\n").unwrap();
     assert!(matches!(
         check(&root, "rg -n test .", &deny).evaluation.verdict,
         Some(PolicyVerdict::Deny(_))
     ));
+    for command in [
+        "rg --hidden test .",
+        "rg test . | cut -d: -f1 | sort -u",
+        "nl -ba private.txt",
+        "cut -d: -f1 private.txt",
+        "file private.txt",
+    ] {
+        assert!(
+            matches!(
+                check(&root, command, &deny).evaluation.verdict,
+                Some(PolicyVerdict::Deny(_))
+            ),
+            "{command}"
+        );
+    }
     std::fs::write(root.join("test.key"), "test").unwrap();
     assert!(matches!(
         check(&root, "rg -n test .", &defaults).evaluation.verdict,
@@ -656,6 +683,7 @@ fn diff_approval_checks_only_the_requested_comparison() {
     check("git diff --cached --stat", false);
     git(&["commit", "-qm", "public"]);
     check("git diff HEAD~1 HEAD", false);
+    check("git diff HEAD~1..HEAD", false);
     std::fs::write(&protected, "changed fixture\n").unwrap();
     std::fs::write(&public, "another public change\n").unwrap();
     check("git diff --stat", true);
@@ -667,6 +695,7 @@ fn diff_approval_checks_only_the_requested_comparison() {
     check("git diff HEAD", true);
     git(&["commit", "-qm", "protected"]);
     check("git diff HEAD~1 HEAD", true);
+    check("git diff HEAD~1..HEAD", true);
     git(&["mv", ".env.example", "renamed.txt"]);
     check("git diff --cached --name-only", true);
 
@@ -681,4 +710,166 @@ fn diff_approval_checks_only_the_requested_comparison() {
     assert!(!root.join("filter-ran").exists());
     assert!(!root.join("diff-ran").exists());
     assert_eq!(before, std::fs::read(root.join(".git/index")).unwrap());
+}
+
+#[cfg(unix)]
+fn auto_inspect(cwd: &Path, command: &str, policy: &SessionPolicy) -> ShellPolicyEvaluation {
+    let backend = NativeCommandBackend::new();
+    let state = ShellStateSnapshot {
+        cwd: cwd.to_owned(),
+        exports: String::new(),
+    };
+    let analysis = ShellAnalysis::for_auto(
+        command,
+        &ShellAnalysisContext {
+            cwd,
+            exports: &[],
+            shell: &backend.shell_capability(),
+            environment: &ShellEnvironmentEvidence::capture(&backend, &state, true),
+        },
+    );
+    let ctx = ToolContext::new(cwd.to_owned(), CancellationToken::new());
+    let mut resolution = ctx.resolve_shell_accesses(&analysis, policy, None, true);
+    resolution.inspect_queries(&analysis, cwd, cwd, &[], &ctx.cancel);
+    resolution.evaluate(command, &analysis, policy, cwd)
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_candidate_paths_check_both_read_and_edit_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "fn main() {}").unwrap();
+    std::os::unix::fs::symlink("src/lib.rs", root.join("alias.rs")).unwrap();
+    let deny = session(&[rule(RuleTool::Edit, RuleAction::Deny, "src/lib.rs")]);
+    for cmd in [
+        "rustfmt src/lib.rs",
+        "gzip alias.rs",
+        "custom-tool --target=alias.rs",
+        "custom-tool src/lib.rs",
+        "custom-tool -- src/lib.rs",
+    ] {
+        let ev = auto_inspect(&root, cmd, &deny);
+        assert!(
+            matches!(ev.evaluation.verdict, Some(PolicyVerdict::Deny(_))),
+            "{cmd}: {ev:?}"
+        );
+    }
+    for cmd in [
+        "rustfmt --check src/lib.rs",
+        "cat alias.rs",
+        "custom-tool other.rs",
+        "custom-tool other.rs | head",
+        "custom-tool other.rs | cat alias.rs",
+    ] {
+        let ev = auto_inspect(&root, cmd, &deny);
+        assert!(
+            ev.evaluation.verdict.is_none() && ev.unverifiable.is_empty(),
+            "{cmd}: {ev:?}"
+        );
+    }
+    for cmd in [
+        "custom-tool other.rs | cat other.rs",
+        "custom-tool other.rs && cat other.rs",
+    ] {
+        let ev = auto_inspect(&root, cmd, &deny);
+        assert!(
+            ev.unverifiable
+                .contains(&ShellAnalysisIssue::IdentityMutation),
+            "{cmd}: {ev:?}"
+        );
+    }
+    let ask = session(&[rule(RuleTool::Edit, RuleAction::Ask, "src/lib.rs")]);
+    let ev = auto_inspect(&root, "custom-tool --target=alias.rs", &ask);
+    assert!(
+        matches!(ev.evaluation.verdict, Some(PolicyVerdict::Ask(_)))
+            && !ev.evaluation.ask_matches.is_empty(),
+        "{ev:?}"
+    );
+    let read = session(&[rule(RuleTool::Read, RuleAction::Deny, "src/lib.rs")]);
+    assert!(matches!(
+        auto_inspect(&root, "custom-tool alias.rs", &read)
+            .evaluation
+            .verdict,
+        Some(PolicyVerdict::Deny(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_search_respects_ignore_overrides_in_commands_and_pipelines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/private.txt"), "fixture").unwrap();
+    std::fs::write(root.join("src/.rgignore"), "private.txt\n").unwrap();
+    let deny = session(&[rule(RuleTool::Read, RuleAction::Deny, "src/private.txt")]);
+    for flags in [
+        "--no-ignore",
+        "-u",
+        "-uu",
+        "-uuu",
+        "--unrestricted",
+        "--glob '*.txt'",
+    ] {
+        for pipe in ["", " | head -4"] {
+            let cmd = format!("rg {flags} fixture src{pipe}");
+            let ev = auto_inspect(&root, &cmd, &deny);
+            assert!(
+                matches!(ev.evaluation.verdict, Some(PolicyVerdict::Deny(_))),
+                "{cmd}: {ev:?}"
+            );
+        }
+    }
+    for flags in ["", "--hidden", "--ignore-case", "--smart-case"] {
+        let ev = auto_inspect(&root, &format!("rg {flags} fixture src"), &deny);
+        assert!(
+            ev.evaluation.verdict.is_none() && ev.unverifiable.is_empty(),
+            "{flags}: {ev:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_search_case_flags_leave_hidden_files_excluded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/private.rs"), "fixture").unwrap();
+    let private = session(&[rule(RuleTool::Read, RuleAction::Deny, "src/private.rs")]);
+    for cmd in ["rg --type rust fixture", "rg -t rust -i fixture | head"] {
+        let ev = auto_inspect(&root, cmd, &private);
+        assert!(
+            matches!(ev.evaluation.verdict, Some(PolicyVerdict::Deny(_))),
+            "{cmd}: {ev:?}"
+        );
+    }
+    std::fs::write(root.join("src/.hidden.txt"), "fixture").unwrap();
+    let deny = session(&[rule(RuleTool::Read, RuleAction::Deny, "src/.hidden.txt")]);
+    for flags in [
+        "-i",
+        "-S",
+        "--ignore-case",
+        "--smart-case",
+        "--case-sensitive",
+        "--no-ignore",
+        "-u",
+        "--fixed-strings",
+    ] {
+        let cmd = format!("rg {flags} fixture src | head -4");
+        let ev = auto_inspect(&root, &cmd, &deny);
+        assert!(
+            ev.evaluation.verdict.is_none() && ev.unverifiable.is_empty(),
+            "{cmd}: {ev:?}"
+        );
+    }
+    for flags in ["--hidden", "-uu", "-uuu", "-u -u", "--hidden --ignore-case"] {
+        let ev = auto_inspect(&root, &format!("rg {flags} fixture src"), &deny);
+        assert!(
+            matches!(ev.evaluation.verdict, Some(PolicyVerdict::Deny(_))),
+            "{flags}: {ev:?}"
+        );
+    }
 }

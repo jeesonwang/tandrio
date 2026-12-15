@@ -33,7 +33,6 @@ pub(super) struct ShellApprovalEvidence {
     pub requirement: ShellReviewRequirement,
     pub fingerprint: [u8; 32],
     pub auto: bool,
-    pub can_replan: bool,
     pub inputs: Arc<ShellApprovalInputs>,
 }
 
@@ -185,15 +184,17 @@ pub(super) async fn prepare_shell_approval(
         .get("command")
         .and_then(Value::as_str)
         .ok_or(ShellApprovalFailure::BackendFailure)?;
-    let analysis = analyze_shell_command(
-        command,
-        &ShellAnalysisContext {
-            cwd: &state.cwd,
-            exports: exports.as_deref().unwrap_or_default(),
-            shell: &shell,
-            environment: &environment,
-        },
-    );
+    let context = ShellAnalysisContext {
+        cwd: &state.cwd,
+        exports: exports.as_deref().unwrap_or_default(),
+        shell: &shell,
+        environment: &environment,
+    };
+    let analysis = if inputs.mode.auto {
+        ShellAnalysis::for_auto(command, &context)
+    } else {
+        analyze_shell_command(command, &context)
+    };
     let native = ctx.bridge.native_shell_files().cloned();
     let native_command = backend.is_native();
     let workspace = ctx.repo_root.as_deref().unwrap_or(&tool_ctx.cwd);
@@ -257,26 +258,21 @@ pub(super) async fn prepare_shell_approval(
     }
     let auto = inputs.mode.auto;
     let mut requirement = review_requirement(&analysis, &evaluated, auto);
-    if auto
-        && matches!(
-            requirement,
-            ShellReviewRequirement::None | ShellReviewRequirement::Classifier
-        )
-    {
-        // Policy evaluation already checked all aliases. Compare the resolved
-        // target against the physical root, not against every spelling of it
-        // (e.g. macOS /var and /private/var).
-        let in_scope = (state.cwd.starts_with(workspace)
-            || physical_root
+    // Policy evaluation already checked all aliases. Compare the resolved
+    // target against the physical root, not against every spelling of it
+    // (e.g. macOS /var and /private/var).
+    let in_scope = (state.cwd.starts_with(workspace)
+        || physical_root
+            .as_ref()
+            .is_some_and(|root| state.cwd.starts_with(root)))
+        && resolution.resolved.iter().all(|r| {
+            r.local_evidence
                 .as_ref()
-                .is_some_and(|root| state.cwd.starts_with(root)))
-            && resolution.resolved.iter().all(|r| {
-                r.local_evidence
-                    .as_ref()
-                    .and_then(|e| e.policy_paths.last())
-                    .zip(physical_root.as_ref())
-                    .is_some_and(|(path, root)| path.starts_with(root))
-            });
+                .and_then(|e| e.policy_paths.last())
+                .zip(physical_root.as_ref())
+                .is_some_and(|(path, root)| path.starts_with(root))
+        });
+    if auto && !matches!(requirement, ShellReviewRequirement::HumanOnly(_)) {
         let reader = analysis.file_inspection.as_ref().filter(|_| {
             read_only
                 && !analysis.requires_classifier
@@ -292,7 +288,10 @@ pub(super) async fn prepare_shell_approval(
                 tools::ShellAnalysisIssue::TargetProofUnavailable,
             ));
         } else if reader.is_some() || analysis.git_inspection {
-            let cwd = state.cwd.clone();
+            let cwd = analysis
+                .git_cwd
+                .clone()
+                .unwrap_or_else(|| state.cwd.clone());
             let workspace = physical_root.unwrap_or_else(|| workspace.to_owned());
             let reader = reader.cloned();
             let probe = tokio::task::spawn_blocking(move || {
@@ -366,31 +365,7 @@ pub(super) async fn prepare_shell_approval(
             &evaluated.evaluation.ask_matches,
         ),
     );
-    // An opaque option or a missing command model is not permission to
-    // execute. Only a different, independently verified invocation may run.
-    // Any harder reason (including a later issue) must retain manual review.
-    let can_replan =
-        auto && matches!(
-            requirement,
-            ShellReviewRequirement::HumanOnly(OnceApprovalReason::Unverifiable(_))
-        ) && !matches!(evaluated.evaluation.verdict, Some(PolicyVerdict::Ask(_)))
-            && evaluated.evaluation.ask_matches.is_empty()
-            && environment.is_verified()
-            && analysis.safety != tools::ShellCommandSafety::Write
-            && analysis
-                .files
-                .iter()
-                .all(|file| file.kind == tools::ShellAccessKind::Read)
-            && analysis.deferred_writes.is_empty()
-            && evaluated.unverifiable.iter().all(|issue| {
-                matches!(
-                    issue,
-                    tools::ShellAnalysisIssue::UnknownCommand
-                        | tools::ShellAnalysisIssue::UnsupportedOptions
-                )
-            });
     Ok(ShellApprovalEvidence {
-        can_replan,
         state,
         environment,
         evaluation: evaluated.evaluation,

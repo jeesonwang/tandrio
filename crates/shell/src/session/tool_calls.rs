@@ -4337,24 +4337,6 @@ async fn preflight_shell_approval(
             trust = ctx.effective_workspace_trust().await;
             continue;
         }
-        if evidence.can_replan
-            && trust.is_trusted()
-            && ctx.permission.supports_auto_recovery()
-            && ctx.pending_approval_guidance.try_auto_replan(
-                &tool_ctx.execution_owner,
-                review_action_key("bash", args, Some(&evidence)),
-            )
-        {
-            let text = format!(
-                "Not executed. {} Prefer an equivalent built-in tool (read_file, grep, list_dir, edit_file or write_file) or a simpler, scoped command. Each alternative is checked separately. If this exact command is essential, submit it unchanged once for user approval. Do not bypass a restriction or report success without a result.",
-                reason.message()
-            );
-            return Err(Preflight::Ready(ExecutedCall::terminal(
-                "bash",
-                InvocationOutcome::Skipped,
-                text,
-            )));
-        }
         let _prompt = if let Some((batch, seq)) = batch_pause {
             let Some(guard) = batch.try_begin_prompt(seq) else {
                 continue;
@@ -5387,7 +5369,7 @@ async fn preflight_one_with_trust(
                         return Preflight::Ready(ExecutedCall::terminal(
                             &effective_name,
                             InvocationOutcome::Denied,
-                            format!("Auto declined this action: {clean}\nIt did not run. Choose a safer alternative or ask the user. Do not bypass this decision."),
+                            format!("Auto declined this action: {clean}\nIt did not run. Continue with unrelated work or a genuinely safer alternative. Do not perform the denied action through another tool or script. If essential, retry the unchanged call once to request manual approval."),
                         ).with_mcp_identity(&registered.origin, args, false));
                     }
                     if recovery {
@@ -6543,6 +6525,16 @@ async fn execute_prepared_attempt(
     } else {
         prepared.summary
     };
+    // Some safe built-ins (read_file, grep, list_dir) also have a static
+    // grant. Count an automatic dispatch regardless of which grant won.
+    // Preflight alone is insufficient: the call might be cancelled or rechecked.
+    let automatic_owner = (ctx.permission.supports_auto_recovery()
+        && ctx.permission.auto_approve()
+        && matches!(
+            approval_origin,
+            ApprovalOrigin::AutoFastPath | ApprovalOrigin::ExplicitOrStatic
+        ))
+    .then(|| execution_owner_for_ctx(ctx));
     let emit_start = {
         let ctx = ctx.clone();
         let cancel = cancel.clone();
@@ -6562,6 +6554,9 @@ async fn execute_prepared_attempt(
                 fail_content_budget(&ctx, &cancel);
                 false
             } else {
+                if let Some(owner) = &automatic_owner {
+                    ctx.pending_approval_guidance.record_auto_fast_path(owner);
+                }
                 true
             }
         }

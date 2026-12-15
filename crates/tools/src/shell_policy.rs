@@ -236,6 +236,7 @@ impl ShellPathResolution {
             return;
         }
         if analysis.git_inspection {
+            let cwd = analysis.git_cwd.as_deref().unwrap_or(cwd);
             match crate::shell_ast::inspection_paths(&analysis.git_queries, cwd, workspace, env) {
                 Some(paths) => self.inspected_paths.extend(paths),
                 None => issue(&mut self.issues, TargetProofUnavailable),
@@ -265,10 +266,14 @@ impl ShellPathResolution {
             };
             let rg = analysis.file_inspection.as_deref() == Some("rg");
             let mut walk = ignore::WalkBuilder::new(root);
-            if rg {
+            // A custom ignore filename survives standard_filters(false).
+            // Never apply it to a search that can re-include those entries.
+            let honor_ignores = rg && !analysis.search_no_ignore;
+            if honor_ignores {
                 walk.add_custom_ignore_filename(".rgignore");
             }
-            walk.standard_filters(rg && !analysis.search_hidden)
+            walk.standard_filters(honor_ignores)
+                .hidden(rg && !analysis.search_hidden)
                 .follow_links(false);
             for entry in walk.build() {
                 if cancel.is_cancelled()
@@ -488,7 +493,7 @@ impl PermissionPolicy {
             ask_matches: vec![],
         }];
         // A raw access without a resolution still participates (including a raw transfer target).
-        let known = resolved.iter().map(|r| (&r.access, Some(r)));
+        let known = resolved.iter().map(|r| (r.raw_access, &r.access, Some(r)));
         let missing = analysis
             .files
             .iter()
@@ -498,8 +503,9 @@ impl PermissionPolicy {
                     .iter()
                     .any(|r| r.raw_access == *i && same_access(&r.access, raw))
             })
-            .map(|(_, raw)| (raw, None));
-        for (access, record) in known.chain(missing) {
+            .map(|(i, raw)| (i, raw, None));
+        for (index, access, record) in known.chain(missing) {
+            let possible_edit = analysis.possible_edits.contains(&index);
             let evidence = record
                 .and_then(ResolvedShellAccess::evidence)
                 .filter(|_| !self.remote_paths);
@@ -553,7 +559,11 @@ impl PermissionPolicy {
                 );
             for path in paths {
                 let mut entry = self.shell_entry(path, exact, access.kind, cwd);
-                if access.kind == ShellAccessKind::Edit && evidence.is_some() {
+                if possible_edit {
+                    evals.push(entry);
+                    entry = self.shell_entry(path, exact, ShellAccessKind::Edit, cwd);
+                }
+                if (access.kind == ShellAccessKind::Edit || possible_edit) && evidence.is_some() {
                     if let Some(link) = record.and_then(|r| r.link_entry.as_ref()) {
                         // Replacing/unlinking this leaf can affect a different
                         // entry than writing through it. Bind both identities.
@@ -1124,6 +1134,12 @@ impl ToolContext {
                 if let Some(roots) = &roots {
                     if let Err(err) = roots.inspect(&mut record, budget) {
                         issue(&mut result.issues, err);
+                    } else if analysis.possible_edits.contains(&raw_access) {
+                        // A verified read target can still be outside writable roots.
+                        record.outside_write_boundary = record
+                            .evidence()
+                            .and_then(|e| e.policy_paths.last())
+                            .is_some_and(|path| roots.outside(path));
                     }
                 } else if remote
                     && policy.enforce_workspace_boundary

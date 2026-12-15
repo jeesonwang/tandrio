@@ -21,6 +21,7 @@ enum OptionRole {
     LineLength,
     Parents,
     Flag,
+    ReviewFlag,
     Glob,
     Files,
     Recursive,
@@ -47,6 +48,12 @@ fn option_role(name: &str, flag: &str) -> Option<OptionRole> {
         ) => Flag,
         ("head" | "tail", "-n" | "-c" | "--lines" | "--bytes") => IgnoreValue,
         ("head" | "tail", "-q" | "-v") => Flag,
+        ("nl", "-b" | "-n" | "-s" | "-w" | "-v" | "-i") => IgnoreValue,
+        ("cut", "-b" | "-c" | "-d" | "-f") => IgnoreValue,
+        ("cut", "-s")
+        | ("file", "-b" | "-i" | "-L")
+        | ("df" | "du", "-h" | "-k" | "-m")
+        | ("du", "-s") => Flag,
         ("wc", "-c" | "-m" | "-l" | "-L" | "-w") => Flag,
         (
             "grep" | "rg",
@@ -55,6 +62,32 @@ fn option_role(name: &str, flag: &str) -> Option<OptionRole> {
         ) => IgnoreValue,
         ("rg", "-g" | "--glob") => Glob,
         ("rg", "--files") => Files,
+        (
+            "rg",
+            "-t" | "-T" | "--type" | "--type-not" | "-j" | "--threads" | "-M" | "--max-columns"
+            | "--max-depth" | "--max-filesize" | "--sort" | "--sortr",
+        ) => IgnoreValue,
+        ("rg", "--hidden" | "--no-ignore" | "-u" | "--unrestricted") => Flag,
+        (
+            "rg",
+            "-S"
+            | "-s"
+            | "--smart-case"
+            | "--case-sensitive"
+            | "--column"
+            | "--no-heading"
+            | "--heading"
+            | "--no-line-number"
+            | "--no-messages"
+            | "--files-with-matches"
+            | "--count"
+            | "--count-matches",
+        ) => ReviewFlag,
+        (
+            "rg" | "grep",
+            "--ignore-case" | "--fixed-strings" | "--word-regexp" | "--line-regexp"
+            | "--invert-match" | "--only-matching",
+        ) => ReviewFlag,
         ("grep" | "rg", "-e" | "--regexp") => Expression,
         ("grep" | "rg", "-f" | "--file") => ReadFile,
         ("grep", "-r" | "--recursive") => Recursive,
@@ -131,6 +164,7 @@ fn parse(a: &mut Analyzer, name: &str, args: &[Word], scope: &Scope, bsd_sed: bo
     };
     let mut i = 0;
     let mut options = true;
+    let mut unrestricted = 0u8;
     while i < args.len() {
         let arg = &args[i];
         i += 1;
@@ -186,10 +220,57 @@ fn parse(a: &mut Analyzer, name: &str, args: &[Word], scope: &Scope, bsd_sed: bo
                     a.result.requires_classifier = true;
                     break;
                 }
-                a.issue(UnsupportedOptions);
+                // Unknown reader flags are for the reviewer. Never infer
+                // the target of a transfer, edit, script or launcher this way.
+                if matches!(
+                    name,
+                    "cat"
+                        | "head"
+                        | "tail"
+                        | "wc"
+                        | "nl"
+                        | "cut"
+                        | "file"
+                        | "df"
+                        | "du"
+                        | "grep"
+                        | "rg"
+                ) && !matches!(
+                    key,
+                    "--pre"
+                        | "--pre-glob"
+                        | "--ignore-file"
+                        | "--config"
+                        | "--files-from"
+                        | "--dereference-recursive"
+                ) {
+                    if a.model_gap(UnsupportedOptions) {
+                        // An unknown search flag may re-include ignored files.
+                        if name == "rg" {
+                            a.result.search_no_ignore = true;
+                            a.result.search_hidden = true;
+                        }
+                        review_option_value(a, scope, arg);
+                    }
+                } else {
+                    a.issue(UnsupportedOptions);
+                }
                 // Keep the next literal as a candidate: an unknown flag may take no value.
                 break;
             };
+            if name == "rg" {
+                match key {
+                    "--hidden" => a.result.search_hidden = true,
+                    "--no-ignore" => a.result.search_no_ignore = true,
+                    "-u" | "--unrestricted" => {
+                        unrestricted = unrestricted.saturating_add(1);
+                        a.result.search_no_ignore = true;
+                        a.result.search_hidden |= unrestricted >= 2;
+                    }
+                    _ => {}
+                }
+                a.result.requires_classifier |= a.result.search_no_ignore || a.result.search_hidden;
+            }
             if matches!(role, OptionRole::LineLength)
                 && key == "-l"
                 && (rest.is_empty() || !rest.starts_with(|c: char| c.is_ascii_digit()))
@@ -202,6 +283,7 @@ fn parse(a: &mut Analyzer, name: &str, args: &[Word], scope: &Scope, bsd_sed: bo
             match role {
                 OptionRole::Files
                 | OptionRole::Flag
+                | OptionRole::ReviewFlag
                 | OptionRole::Parents
                 | OptionRole::Recursive
                 | OptionRole::FollowTreeLinks
@@ -215,6 +297,7 @@ fn parse(a: &mut Analyzer, name: &str, args: &[Word], scope: &Scope, bsd_sed: bo
                         a.issue(UnsupportedOptions);
                     }
                     match role {
+                        OptionRole::ReviewFlag => a.result.requires_classifier = true,
                         OptionRole::Recursive => out.recursive = true,
                         OptionRole::FollowTreeLinks => {
                             out.recursive = true;
@@ -285,6 +368,8 @@ fn parse(a: &mut Analyzer, name: &str, args: &[Word], scope: &Scope, bsd_sed: bo
                             out.mode = Directory;
                         }
                         OptionRole::Glob => {
+                            // Explicit globs can re-include ignored and hidden files.
+                            a.result.search_no_ignore = true;
                             a.result.search_hidden = true;
                             a.result.requires_classifier = true;
                         }
@@ -322,6 +407,72 @@ fn stream_path(a: &mut Analyzer, scope: &Scope, w: &Word, k: ShellAccessKind, e:
     }
 }
 
+// The model judges semantics, not workspace boundaries. Bind literal
+// operands (including --flag=value) to file policy before requesting review.
+// A candidate is not proof of read-only execution.
+fn review_option_value(a: &mut Analyzer, scope: &Scope, word: &Word) {
+    let Some(raw) = word.text() else { return };
+    let value = match raw.split_once('=') {
+        Some((_, value)) => value,
+        None if raw.contains('/') => {
+            a.issue(TargetProofUnavailable);
+            return;
+        }
+        None => return,
+    };
+    if !value.is_empty() {
+        a.add(
+            scope,
+            &Word {
+                value: Some(value.to_owned()),
+                span: word.span.clone(),
+            },
+            Read,
+            Entry,
+        );
+    }
+}
+
+fn unmodeled_command(
+    a: &mut Analyzer,
+    name: &str,
+    args: &[Word],
+    scope: &Scope,
+    span: &Range<usize>,
+) {
+    if !a.model_gap(UnknownCommand) {
+        return;
+    }
+    if name.contains('/') {
+        a.add(
+            scope,
+            &Word {
+                value: Some(name.to_owned()),
+                span: span.clone(),
+            },
+            Read,
+            Entry,
+        );
+    }
+    // No reliable input/output roles: check both policies, including on
+    // option values. After --, even a leading dash belongs to the path.
+    let mut options = true;
+    let first = a.result.files.len();
+    for arg in args {
+        if options && arg.text() == Some("--") {
+            options = false;
+        } else if options && arg.text().is_some_and(|s| s.starts_with('-')) {
+            review_option_value(a, scope, arg);
+        } else if arg.text() != Some("") {
+            a.add(scope, arg, Read, Entry);
+        }
+    }
+    for index in first..a.result.files.len() {
+        a.result.possible_edits.insert(index);
+        a.mutate(index);
+    }
+}
+
 fn safe_printf_format(format: &str) -> bool {
     let mut chars = format.chars();
     while let Some(c) = chars.next() {
@@ -348,8 +499,10 @@ pub(super) fn leaf(
                 match arg.text() {
                     Some("--") if flags => flags = false,
                     Some(flag) if flags && flag.starts_with('-') => {
-                        if !flag[1..].chars().all(|ch| "laAhFtSr1d".contains(ch)) {
-                            a.issue(UnsupportedOptions);
+                        if !flag[1..].chars().all(|ch| "laAhFtSr1d".contains(ch))
+                            && a.model_gap(UnsupportedOptions)
+                        {
+                            review_option_value(a, scope, arg);
                         }
                     }
                     _ => {
@@ -406,13 +559,40 @@ pub(super) fn leaf(
             a.result.requires_classifier = true;
             return;
         }
-        "cargo" | "go" | "npm" | "pnpm" | "yarn" if matches!(args,[arg] if matches!(arg.text(),Some("--version"|"--help"))) =>
+        "rustfmt" => {
+            let check = args.first().and_then(Word::text) == Some("--check");
+            let paths = &args[usize::from(check)..];
+            if paths.is_empty()
+                || !paths.iter().all(|w| {
+                    w.text()
+                        .is_some_and(|s| !s.starts_with('-') && s.ends_with(".rs"))
+                })
+            {
+                unmodeled_command(a, name, args, scope, span);
+                return;
+            }
+            for path in paths {
+                a.add(scope, path, Read, Entry);
+                if !check {
+                    if let Some(idx) = a.add(scope, path, Edit, Entry) {
+                        a.mutate(idx);
+                    }
+                }
+            }
+            a.result.requires_classifier = true;
+            return;
+        }
+        "git" if matches!(args, [arg] if arg.text() == Some("--version")) => {
+            a.result.requires_classifier = true;
+            return;
+        }
+        "cargo" | "go" | "npm" | "pnpm" | "yarn" | "uv" | "python" | "python3" if matches!(args,[arg] if matches!(arg.text(),Some("--version"|"--help"))) =>
         {
             a.result.requires_classifier = true;
             return;
         }
         "git" | "terraform" | "pulumi" | "cdk" | "cargo" | "go" | "npm" | "pnpm" | "yarn"
-        | "pytest" => {
+        | "pytest" | "python" | "python3" | "uv" => {
             let argv: Vec<_> = std::iter::once(Cow::Borrowed(name))
                 .chain(
                     args.iter()
@@ -429,11 +609,18 @@ pub(super) fn leaf(
             }
             a.result.requires_classifier |= review.routine_build;
             if review.unsupported_semantics {
-                a.issue(if matches!(name, "git" | "terraform" | "pulumi" | "cdk") {
-                    UnsupportedOptions
-                } else {
-                    UnknownCommand
-                });
+                match name {
+                    // Ambiguous destructive options or an explicit launcher
+                    // cannot be cleared by a model verdict.
+                    "git" | "terraform" | "pulumi" | "cdk" => a.issue(UnsupportedOptions),
+                    "go" if args.first().is_some_and(|arg| {
+                        matches!(arg.text(), Some("build" | "vet" | "test"))
+                    }) =>
+                    {
+                        a.issue(UnknownCommand)
+                    }
+                    _ => unmodeled_command(a, name, args, scope, span),
+                }
             }
             return;
         }
@@ -493,13 +680,14 @@ pub(super) fn leaf(
             }
             return;
         }
+        "nl" | "cut" | "file" | "df" | "du" => a.result.requires_classifier = true,
         "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "sort" | "uniq" | "sed" | "awk" | "cp"
         | "mv" | "install" | "ln" | "mkdir" | "rmdir" | "rm" | "touch" | "tee" => {}
         _ => {
             if a.reviewable_leaf.as_ref() == Some(span) {
                 a.result.requires_classifier = true;
             } else {
-                a.issue(UnknownCommand);
+                unmodeled_command(a, name, args, scope, span);
             }
             return;
         }
@@ -507,7 +695,7 @@ pub(super) fn leaf(
     a.result.uses_rg |= name == "rg";
     let op = parse(a, name, args, scope, false);
     match name {
-        "cat" | "head" | "tail" | "wc" | "sort" => {
+        "cat" | "head" | "tail" | "wc" | "sort" | "nl" | "cut" | "file" | "df" | "du" => {
             for w in &op.positional {
                 stream_path(a, scope, w, Read, Entry);
             }
