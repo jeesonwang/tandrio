@@ -10,6 +10,9 @@ Ctrl+V / Alt+V pastes a clipboard image; a paste that is only image paths attach
 
 ## Navigating dialogs
 
+- If an approval interrupts a draft, search or rename, you can keep typing or pasting. Enter won’t submit the text or approve the action. Press Tab or click a choice to focus the approval. After you decide, your draft or editor is still there.
+- When Auto asks for manual review, press → for the original diagnostic and ← to collapse it. Ctrl+F also toggles details. If the action is out of view, follow the Page Up, Page Down or resize hint to review it before approving. You can still deny the action with Esc while focused on the approval.
+- Live messages, restored conversations and session details use local 24-hour time. Restored messages from yesterday show `Yesterday` (`Yday` in a narrow space). Older messages include the month and day.
 - Type `/` to search a list. In `/resume`, typing a title also starts a search. Press Esc once to clear a filter and again to close the list. The search bar shows matches and the total when space permits. Press ↓ to focus a result. Hovering a row highlights it without changing the keyboard selection.
 - In `/settings`, search for the setting name, value or description. A category name shows the whole group. If a change removes the selected setting from the results, focus returns to the search field. The permission row shows **limited** when the workspace restricts your choice. Press → for the requested and active modes.
 - `/model` uses a compact picker for up to eight models. Longer lists support searching by model ID, display name or provider. Use → for the complete model details and ← to return. Enter on a list item selects it.

@@ -69,7 +69,7 @@ use super::card::{
     allocate_screen, layout_card, layout_permission_card, mention_row, outer_hpad, outer_vpad,
     paint_overlay_scrollbar, permission_content_width, render_card, render_permission_card,
     scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
-    MAX_BODY_ROWS,
+    PermissionFocus, MAX_BODY_ROWS,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 #[cfg(test)]

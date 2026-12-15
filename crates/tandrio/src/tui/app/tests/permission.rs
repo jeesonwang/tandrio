@@ -1223,6 +1223,280 @@ fn page_up_scrolls_during_permission_overlay() {
     ));
 }
 
+#[tokio::test]
+async fn approval_boundary_routes_only_edits_to_the_live_draft() {
+    use crate::session_ui::{queue_permission_ask, TerminalEventCapture};
+    let (host, mut asks) = crate::permission_ui::InteractivePermission::pair();
+    let mut rt = crate::session_ui_tests::test_runtime();
+    rt.permission = host.clone();
+    let mut v = TuiView::headless_for_test(92, 26);
+    let mut reader = TerminalEventCapture::default();
+    let mut pending = Box::pin(host.request("bash", "git status", None));
+    let ask = tokio::select! {
+        ask = asks.recv() => ask.unwrap(),
+        _ = &mut pending => panic!("must prompt"),
+    };
+    let id = ask.prompt_id;
+    type_chars(&mut v, "draft-abcdef");
+    let g = reader.capture(key('g'), None);
+    queue_permission_ask(&mut rt, &mut v, ask);
+    assert!(g.route(&rt, &mut v).is_none());
+    v.draw().unwrap();
+    rt.publish_presented_permission(&v);
+    for event in [
+        key('h'),
+        key('y'),
+        Event::Paste("中文".into()),
+        key_code(KeyCode::Tab),
+        key_enter(),
+        key_code(KeyCode::Esc),
+    ] {
+        assert!(reader.capture(event, None).route(&rt, &mut v).is_none());
+    }
+    assert!(reader
+        .capture(key('z'), Some(uuid::Uuid::now_v7()))
+        .route(&rt, &mut v)
+        .is_none());
+    assert!(reader
+        .capture(key('a'), Some(id))
+        .route(&rt, &mut v)
+        .is_none());
+    assert_eq!(v.input.buffer(), "draft-abcdefghy中文a");
+    assert!(v.editing_permission_draft());
+    assert!(reader
+        .capture(key_code(KeyCode::Tab), Some(id))
+        .route(&rt, &mut v)
+        .is_none());
+    assert!(reader.capture(key('y'), None).route(&rt, &mut v).is_none());
+    assert_eq!(v.input.buffer(), "draft-abcdefghy中文a");
+    assert!(reader
+        .capture(key('n'), Some(id))
+        .route(&rt, &mut v)
+        .is_some());
+    rt.active_ask.take().unwrap().cancel();
+}
+
+#[test]
+fn approval_boundary_preserves_setup_fields_without_submitting() {
+    for open in [
+        OverlayOpen::Mcps { servers: vec![] },
+        OverlayOpen::Skills { items: vec![] },
+    ] {
+        let mut v = TuiView::headless_for_test(92, 26);
+        v.overlay(OverlayCommand::Open(open));
+        v.handle_crossterm(key_enter());
+        for prefix in ["ke", "https://example.org/ke"] {
+            v.handle_crossterm(Event::Paste(prefix.into()));
+            v.set_permission_ask(Some(("bash", "git status")));
+            v.draw().unwrap();
+            assert_eq!(v.handle_crossterm(key('y')), None);
+            assert_eq!(v.handle_crossterm(key_enter()), None);
+            v.draw().unwrap();
+            assert!(
+                buffer_has(&v, "Tab review approval"),
+                "{}",
+                v.test_backend()
+            );
+            v.handle_crossterm(key_code(KeyCode::Tab));
+            assert_eq!(
+                v.handle_crossterm(key('n')),
+                Some(InputEvent::Line("n".into()))
+            );
+            v.permission_resolved(false);
+            v.draw().unwrap();
+            assert!(
+                buffer_has(&v, &format!("{prefix}y")),
+                "{}",
+                v.test_backend()
+            );
+            assert_eq!(v.handle_crossterm(key_enter()), None);
+        }
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Review before saving"));
+    }
+}
+
+#[test]
+fn approval_boundary_preserves_settings_search_without_authorizing() {
+    let mut v = TuiView::headless_for_test(92, 26);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    type_chars(&mut v, "/ke");
+    v.set_permission_ask(Some(("bash", "git status")));
+    v.draw().unwrap();
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.overlays.modal_list.query, "key");
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Tab review approval"),
+        "{}",
+        v.test_backend()
+    );
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().unwrap();
+    assert_eq!(
+        v.handle_crossterm(key('n')),
+        Some(InputEvent::Line("n".into()))
+    );
+    v.permission_resolved(false);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "search: key"), "{}", v.test_backend());
+}
+
+#[test]
+fn approval_boundary_blocks_shortcuts_when_only_diagnostics_fit() {
+    for (width, height, expand) in [(56, 15, false), (80, 17, true)] {
+        let mut v = TuiView::headless_for_test(width, height);
+        v.begin_turn();
+        let mut preview = tools::PermissionPreview::new("check", "git status --short");
+        preview.requirement = tools::PermissionRequirement::Once;
+        preview.execution_owner = Some(protocol::ExecutionOwner {
+            session_id: "root".into(),
+            executor_id: Some("root".into()),
+            turn_id: Some("turn".into()),
+        });
+        preview.display = Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+            command: "git status --short".into(),
+            terminal_id: None,
+            task_id: None,
+        }));
+        preview.classifier_reason =
+            Some("structured approval classifier request failed (endpoint-123/model)".into());
+        v.set_permission_preview("bash", &preview);
+        v.draw().unwrap();
+        if expand {
+            v.handle_crossterm(key_code(KeyCode::Right));
+            v.draw().unwrap();
+        }
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        assert!(layout.body.height > 0);
+        assert!(!buffer_has(&v, "git status"), "{}", v.test_backend());
+        assert!(
+            !permission_overlay::context_visible(&v),
+            "{}",
+            v.test_backend()
+        );
+        let hit = layout.row_hits[0].1;
+        for _ in 0..2 {
+            assert_eq!(v.handle_crossterm(mouse_down(hit.x, hit.y)), None);
+            assert_eq!(v.handle_crossterm(mouse_up(hit.x, hit.y)), None);
+        }
+        assert!(buffer_has(&v, "PgDn review"), "{}", v.test_backend());
+        for event in [key('y'), key('1'), key_enter()] {
+            assert_eq!(v.handle_crossterm(event), None);
+        }
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "git status"), "{}", v.test_backend());
+        assert!(permission_overlay::context_visible(&v));
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line("y".into()))
+        );
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+        v.draw().unwrap();
+        assert!(!permission_overlay::context_visible(&v));
+        assert_eq!(
+            v.handle_crossterm(key_code(KeyCode::Esc)),
+            Some(InputEvent::Line("n".into()))
+        );
+    }
+}
+
+#[test]
+fn permission_keeps_draft_until_explicit_review() {
+    let mut v = TuiView::headless_for_test(92, 26);
+    type_chars(&mut v, "check m");
+    v.set_permission_ask(Some(("bash", "git status --short")));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Tab review approval"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "●"));
+    for c in "y a1nc".chars() {
+        assert_eq!(v.handle_crossterm(key(c)), None);
+    }
+    v.handle_crossterm(Event::Paste(" 中文".into()));
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.input.buffer(), "check my a1nc 中文");
+    assert!(v.permission.is_some());
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Tab)), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "y allow"));
+    assert!(!buffer_has(&v, "Tab to review"));
+    assert!(!buffer_has(&v, "Tab review approval"));
+    assert_eq!(
+        v.handle_crossterm(key('y')),
+        Some(InputEvent::Line("y".into()))
+    );
+    v.permission_resolved(true);
+    assert_eq!(v.input.buffer(), "check my a1nc 中文");
+}
+
+#[test]
+fn permission_emptying_draft_does_not_arm_shortcuts() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('x'));
+    v.set_permission_ask(Some(("bash", "git status")));
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::Backspace));
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.handle_crossterm(key('a')), None);
+    assert_eq!(v.input.buffer(), "a");
+    let (_, hit) = v.geometry.card_layout.as_ref().unwrap().row_hits[0];
+    assert_eq!(v.handle_crossterm(mouse_down(hit.x, hit.y)), None);
+    assert_eq!(v.handle_crossterm(mouse_up(hit.x, hit.y)), None);
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line("y".into()))
+    );
+}
+
+#[test]
+fn permission_auto_diagnostics_preserve_other_warnings() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let mut preview = tools::PermissionPreview::new("bash", "git diff");
+    preview.classifier_reason = Some(
+        "Policy requires confirmation.\napproval classifier timed out (endpoint-123/model)".into(),
+    );
+    v.set_permission_preview("bash", &preview);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Policy requires confirmation."));
+    assert!(buffer_has(&v, "Automatic review timed out."));
+    assert!(!buffer_has(&v, "endpoint-123"));
+    v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "endpoint-123"));
+}
+
+#[test]
+fn permission_auto_failure_keeps_diagnostics_behind_details() {
+    let mut v = TuiView::headless_for_test(92, 26);
+    let mut preview = tools::PermissionPreview::new("bash", "git diff --stat");
+    preview.classifier_reason =
+        Some("structured approval classifier request failed (endpoint-123/model)".into());
+    v.set_permission_preview("bash", &preview);
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Automatic review is unavailable."),
+        "{}",
+        v.test_backend()
+    );
+    assert!(buffer_has(&v, "git diff --stat"));
+    assert!(buffer_has(&v, "→ details"));
+    assert!(!buffer_has(&v, "endpoint-123"));
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "endpoint-123/model"));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "endpoint-123"));
+}
+
 #[test]
 fn paste_ignored_during_permission_overlay() {
     let mut v = TuiView::headless_for_test(80, 24);
@@ -1246,6 +1520,10 @@ fn assert_permission_paste_preserves_modal_query(open: OverlayOpen, kind: Overla
     v.draw().expect("permission over modal");
     assert!(v.overlay_open(kind));
     assert!(v.overlays.modal_chrome.popup_area.is_none());
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    assert_eq!(v.overlays.modal_list.query, "revy");
+    v.handle_crossterm(key_code(KeyCode::Backspace));
+    v.handle_crossterm(key_code(KeyCode::Tab));
     assert!(v
         .handle_crossterm(Event::Paste("hidden paste".into()))
         .is_none());
@@ -1322,12 +1600,20 @@ fn ctrl_r_prompt_history_respects_permission_card() {
         None
     );
     assert!(v.overlays.prompt_history.is_some());
+    type_chars(&mut v, "ke");
     v.set_permission_ask(Some(("bash", "echo")));
-    assert!(v.overlays.prompt_history.is_none());
-    assert!(v
-        .handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL))
-        .is_none());
-    assert!(v.overlays.prompt_history.is_none());
+    v.draw().unwrap();
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.overlays.modal_list.query, "key");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(
+        v.handle_crossterm(key('n')),
+        Some(InputEvent::Line("n".into()))
+    );
+    v.permission_resolved(false);
+    assert!(v.overlays.prompt_history.is_some());
+    assert_eq!(v.overlays.modal_list.query, "key");
 }
 
 #[test]
@@ -1492,31 +1778,30 @@ fn set_permission_ask_closes_model_overlay() {
 }
 
 #[test]
-fn set_permission_preview_closes_rename_overlay() {
-    let mut v = TuiView::headless_for_test(80, 24);
-    v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
-        initial: "hello".into(),
-    }));
-    assert!(v.overlays.rename.is_some());
-    v.set_permission_preview("edit_file", &edit_permission_preview("src/main.rs"));
-    assert!(
-        v.overlays.rename.is_none(),
-        "edit-permission preview must close the rename overlay"
-    );
-}
-
-#[test]
-fn set_permission_ask_closes_rename_overlay() {
-    let mut v = TuiView::headless_for_test(80, 24);
-    v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
-        initial: "hello".into(),
-    }));
-    assert!(v.overlays.rename.is_some());
-    v.set_permission_ask(Some(("bash", "echo hi")));
-    assert!(
-        v.overlays.rename.is_none(),
-        "permission ask must close the rename overlay"
-    );
+fn permission_preserves_rename_text_without_saving_or_authorizing() {
+    for preview in [false, true] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+            initial: "m".into(),
+        }));
+        if preview {
+            v.set_permission_preview("edit_file", &edit_permission_preview("src/main.rs"));
+        } else {
+            v.set_permission_ask(Some(("bash", "echo hi")));
+        }
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm(key('y')), None);
+        v.handle_crossterm(Event::Paste(" title".into()));
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        assert_eq!(v.overlays.rename.as_ref().unwrap().buffer, "my title");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(
+            v.handle_crossterm(key('n')),
+            Some(InputEvent::Line("n".into()))
+        );
+        v.permission_resolved(false);
+        assert_eq!(v.overlays.rename.as_ref().unwrap().buffer, "my title");
+    }
 }
 
 #[test]
@@ -2473,6 +2758,10 @@ async fn guidance_input_does_not_repeat_keys_across_state_transitions() {
     queue_permission_ask(&mut rt, &mut view, ask2);
     view.draw().unwrap();
     rt.publish_presented_permission(&view);
+
+    assert!(buffer_has(&view, "Tab review approval"));
+    view.handle_crossterm(key_code(KeyCode::Tab));
+    view.draw().unwrap();
 
     // Old `w` leaves request pending and does not enable bypass.
     assert!(view.handle_crossterm(key('w')).is_none());

@@ -48,9 +48,6 @@ impl TuiView {
                 session_id,
             });
         }
-        if self.apply_readline_key(&key) {
-            return None;
-        }
         if image_paste_key(&key) {
             self.begin_clipboard_image_paste();
             return None;
@@ -62,13 +59,9 @@ impl TuiView {
             KeyCode::Enter
                 if key
                     .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
-            {
-                self.input.insert('\n');
-                None
-            }
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {}
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.steer_submit_from_composer()
+                return self.steer_submit_from_composer();
             }
             KeyCode::Enter if self.replace_pending && !self.is_empty_subagent_composer() => {
                 self.toast(
@@ -76,60 +69,49 @@ impl TuiView {
                     Duration::from_secs(2),
                     ToastKind::Danger,
                 );
-                None
+                return None;
             }
-            KeyCode::Enter => self.submit_composer_or_queue_edit(),
-            KeyCode::Backspace => {
-                self.input.backspace();
-                None
-            }
-            KeyCode::Delete => {
-                self.input.delete();
-                None
-            }
+            KeyCode::Enter => return self.submit_composer_or_queue_edit(),
             KeyCode::Tab => {
                 self.enter_scrollback();
-                None
+                return None;
             }
-            KeyCode::Up => {
-                if self.subagent_view_stack.is_empty()
-                    && self.input.is_empty()
-                    && !self.queued.is_empty()
-                {
-                    let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Queue));
-                    return None;
-                }
-                if !self.subagent_view_stack.is_empty() && self.input.is_empty() {
-                    return None;
-                }
-                self.input_move_vertical(-1);
-                None
+            KeyCode::Up if self.input.is_empty() && !self.subagent_view_stack.is_empty() => {
+                return None
             }
-            KeyCode::Down => {
-                self.input_move_vertical(1);
-                None
+            KeyCode::Up if self.input.is_empty() && !self.queued.is_empty() => {
+                let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+                return None;
             }
-            KeyCode::Left => {
-                self.input.move_left();
-                None
+            _ => {}
+        }
+        self.edit_composer(key);
+        None
+    }
+
+    /// Editing operations that cannot submit a prompt or invoke a command.
+    pub(super) fn edit_composer(&mut self, key: KeyEvent) {
+        if self.apply_readline_key(&key) {
+            return;
+        }
+        match key.code {
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.input.insert('\n')
             }
-            KeyCode::Right => {
-                self.input.move_right();
-                None
-            }
-            KeyCode::Home => {
-                self.input.move_home();
-                None
-            }
-            KeyCode::End => {
-                self.input.move_end();
-                None
-            }
-            KeyCode::Char(c) if !c.is_control() && !has_edit_modifier(&key) => {
-                self.input.insert(c);
-                None
-            }
-            _ => None,
+            KeyCode::Up => self.input_move_vertical(-1),
+            KeyCode::Down => self.input_move_vertical(1),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left => self.input.move_left(),
+            KeyCode::Right => self.input.move_right(),
+            KeyCode::Home => self.input.move_home(),
+            KeyCode::End => self.input.move_end(),
+            KeyCode::Char(c) if !c.is_control() && !has_edit_modifier(&key) => self.input.insert(c),
+            _ => {}
         }
     }
 

@@ -400,7 +400,22 @@ impl TuiView {
         mention_open: bool,
     ) -> Option<ActionHints> {
         let hints = if let Some(state) = &self.permission {
-            if state.guidance_active {
+            if state.focus == PermissionFocus::Overlay {
+                let hint = "Tab review approval";
+                let (label, text) = self.interrupted_editor().unwrap_or(("Editor", ""));
+                let prefix = format!("{hint} · {label} ");
+                let (tail, _) = crate::tui::input_box::edit_window(
+                    text,
+                    text.len(),
+                    width.saturating_sub(prefix.width()),
+                );
+                ActionHints::new(format!("{prefix}{tail}"), hint)
+            } else if state.focus == PermissionFocus::Composer {
+                ActionHints::new(
+                    "Tab review approval · Draft not sent",
+                    "Tab review approval",
+                )
+            } else if state.guidance_active {
                 ActionHints::new("Enter send · Esc back", "Esc back")
             } else if !permission_overlay::context_visible(self) {
                 ActionHints::single("n/Esc deny")
@@ -419,7 +434,24 @@ impl TuiView {
                 } else {
                     "y once · Esc deny"
                 };
-                ActionHints::new(full, compact)
+                if state.classifier_reason.is_some() {
+                    let detail = if state.expanded {
+                        "← less"
+                    } else {
+                        "→ details"
+                    };
+                    let short = format!("{compact} · {detail}");
+                    ActionHints::new(
+                        format!("{full} · {detail}"),
+                        if short.width() <= width {
+                            short
+                        } else {
+                            compact.to_owned()
+                        },
+                    )
+                } else {
+                    ActionHints::new(full, compact)
+                }
             }
         } else if self.overlays.delete.is_some() {
             ActionHints::new(

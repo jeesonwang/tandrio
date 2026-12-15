@@ -883,6 +883,14 @@ impl OverlayHost {
         self.clipboard_copy.take()
     }
 
+    pub(crate) fn editing_setup(&self) -> bool {
+        self.mcps.as_ref().is_some_and(|state| {
+            state.servers.is_empty() && !state.read_only && state.setup.editing()
+        }) || self.skills.as_ref().is_some_and(|state| {
+            state.items.is_empty() && !state.read_only && state.setup.editing()
+        })
+    }
+
     pub fn push_query_chars(&mut self, chars: impl IntoIterator<Item = char>, ctx: OverlayCtx<'_>) {
         if let Some(state) = self.resume.as_mut() {
             resume::push_query_chars(state, chars, ctx, &mut self.modal_list);

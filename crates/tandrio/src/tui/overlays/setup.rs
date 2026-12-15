@@ -46,6 +46,10 @@ fn fits(area: Rect) -> bool {
 }
 
 impl Setup {
+    pub(super) fn editing(&self) -> bool {
+        matches!(self.page, Page::Name | Page::Value)
+    }
+
     fn at_menu(&self) -> bool {
         self.page == Page::Menu
     }

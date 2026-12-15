@@ -190,6 +190,9 @@ fn size_permission_blocks_approval_when_rail_collapse_hides_command() {
             v.set_permission_ask(Some(("bash", "touch visible-command")));
             v.draw().unwrap();
             assert!(buffer_has(&v, "touch visible-command"));
+            // Explicitly review so it is the resize guard, not draft focus, blocking approval.
+            assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
+            assert!(!v.editing_permission_draft());
             resize(&mut v, 77, 24);
             if paint {
                 v.draw().unwrap();

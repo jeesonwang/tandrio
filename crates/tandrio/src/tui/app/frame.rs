@@ -406,7 +406,7 @@ impl TuiView {
         };
 
         let overlay: Vec<Line<'static>> = Vec::new();
-        let input_focused = self.composer_has_focus();
+        let input_focused = self.composer_has_focus() || self.editing_permission_draft();
         let input_highlights = self.input_highlights(&input_layout);
         let input_lines = input_layout.lines;
         let cursor_row = input_layout.cursor_row;
@@ -416,8 +416,14 @@ impl TuiView {
             .permission
             .as_ref()
             .is_some_and(|state| state.guidance_active);
-        let permission_resize_needed =
-            self.permission.is_some() && !permission_overlay::context_visible(self);
+        let permission_hint = self
+            .permission
+            .as_ref()
+            .and_then(|_| permission_overlay::review_hint(self));
+        let editing_behind_permission = self
+            .permission
+            .as_ref()
+            .is_some_and(|state| state.focus != PermissionFocus::Review);
         let card_layout = card.layout.clone();
         let guidance_cursor_col = self.permission.as_ref().and_then(|state| {
             let width = card
@@ -802,19 +808,21 @@ impl TuiView {
                                 f.set_cursor_position(Position::new(x, y));
                             }
                         }
-                        if permission_resize_needed {
+                        if let Some(hint) = permission_hint {
                             let hint_area = if layout.header.height > 0 {
                                 layout.header
                             } else {
                                 layout.outer
                             };
                             let w = hint_area.width as usize;
-                            let text = if permission_guidance_active {
-                                "Resize · Esc back"
+                            let text = if editing_behind_permission {
+                                "Tab review approval".to_string()
+                            } else if permission_guidance_active {
+                                format!("{hint} · Esc back")
                             } else {
-                                "Resize · Esc deny"
+                                format!("{hint} · Esc deny")
                             };
-                            let hint = truncate_cols(text, w);
+                            let hint = truncate_cols(&text, w);
                             let pad =
                                 " ".repeat(w.saturating_sub(UnicodeWidthStr::width(hint.as_str())));
                             f.render_widget(
@@ -1142,7 +1150,7 @@ impl TuiView {
 
     /// Use the same final frame allocation for permission input and painting,
     /// including a resize received before the next frame is drawn.
-    pub(crate) fn permission_layout(&self) -> Option<CardLayout> {
+    pub(crate) fn permission_layout(&self) -> Option<(CardLayout, std::ops::Range<usize>)> {
         let state = self.permission.as_ref()?;
         let buffer = self.input.buffer();
         let cursor = self.input.cursor().min(buffer.len());
@@ -1166,14 +1174,17 @@ impl TuiView {
         } else {
             state.selected
         };
-        Some(layout_permission_card(
-            pass.screen.card,
-            2,
-            pass.request.permission_body_lines,
-            &footer_owners,
-            state.body_scroll,
-            layout_selected,
-            !state.guidance_active,
+        Some((
+            layout_permission_card(
+                pass.screen.card,
+                2,
+                pass.request.permission_body_lines,
+                &footer_owners,
+                state.body_scroll,
+                layout_selected,
+                !state.guidance_active,
+            ),
+            pass.permission_action,
         ))
     }
 
@@ -1223,18 +1234,17 @@ impl TuiView {
         } else {
             1
         };
-        let permission_body_lines = self
+        let (permission_body_lines, permission_action) = self
             .permission
             .as_ref()
             .map(|state| {
-                permission_overlay::body_rows(
+                permission_overlay::body_metrics(
                     self.theme,
                     state,
                     permission_content_width(column_width),
                 )
-                .len()
             })
-            .unwrap_or(0);
+            .unwrap_or_default();
         let estimated = layout_input(
             self.theme,
             measure.buffer,
@@ -1298,6 +1308,7 @@ impl TuiView {
             request,
             status_line,
             rail_frame: None,
+            permission_action,
             column_width,
             rail_budget_height: 0,
             rail_layout_suppressed: false,
@@ -1319,6 +1330,7 @@ struct FrameMeasure<'a> {
 }
 
 struct FramePass {
+    permission_action: std::ops::Range<usize>,
     screen: ScreenLayout,
     request: LayoutRequest,
     status_line: Option<Line<'static>>,

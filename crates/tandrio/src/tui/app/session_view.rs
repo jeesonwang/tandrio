@@ -1265,10 +1265,27 @@ impl TuiView {
             grant_label,
         } = params;
         self.cancel_esc_arm();
-        self.dismiss_overlays_for_permission();
+        let focus = if self.interrupted_editor().is_some() {
+            // The permission frame hides the overlay. Preserve its editor and
+            // query so that resolving the request resumes the same interaction.
+            self.invalidate_rail_frame();
+            self.overlays.disarm_resume_delete();
+            PermissionFocus::Overlay
+        } else {
+            let editing = self.editing_permission_draft()
+                || (self.composer_has_focus()
+                    && (!self.input.is_empty() || !self.input.image_spans().is_empty()));
+            self.dismiss_overlays_for_permission();
+            if editing {
+                PermissionFocus::Composer
+            } else {
+                PermissionFocus::Review
+            }
+        };
         permission_overlay::clear_state(self);
 
         let mut state = PermissionCardState::new(name, summary);
+        state.focus = focus;
         state.prompt_id = prompt_id;
         state.can_allow_session = can_allow_session;
         state.can_guide = can_guide;
