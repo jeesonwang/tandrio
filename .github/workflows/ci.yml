@@ -12,13 +12,13 @@ on:
     paths-ignore: *docs_only
   workflow_dispatch:
   schedule:
-    - cron: "0 3 * * 1"
+    - cron: "0 3 * * *"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
@@ -28,11 +28,27 @@ env:
   RUST_MIN_STACK: 8388608
 
 jobs:
+  changes:
+    name: Select Rust tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.select.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88.0"
+      - id: select
+        run: python3 scripts/ci_matrix.py
+
   fmt:
     name: Format
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -45,7 +61,6 @@ jobs:
     name: Clippy, All Features & Layering
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -75,7 +90,6 @@ jobs:
     name: Python Interop Contracts
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m unittest discover -s scripts/tests -v
@@ -91,23 +105,15 @@ jobs:
           command: check
 
   test:
+    needs: changes
     name: Test (${{ matrix.os }} / ${{ matrix.shard.name }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15]
-        shard:
-          - name: core
-            packages: -p protocol -p skills -p tools -p sampler -p mcp -p chat
-          - name: shell
-            packages: -p agent -p shell
-          - name: acp
-            packages: -p acp
-          - name: app
-            packages: -p tandrio
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
-    if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -126,18 +132,37 @@ jobs:
         run: command -v rg >/dev/null || brew install ripgrep
       - name: Fetch locked workspace dependencies
         run: cargo fetch --locked
-      - name: Run shard unit, integration, and doc tests (Linux)
-        if: runner.os == 'Linux'
-        run: cargo test --locked --no-fail-fast ${{ matrix.shard.packages }} -- --test-threads=4
-      - name: Run shard unit, integration, and doc tests (macOS)
-        if: runner.os == 'macOS'
-        run: cargo test --locked --no-fail-fast ${{ matrix.shard.packages }} -- --test-threads=2
+      - name: Run shard unit, integration, and doc tests
+        id: tests
+        shell: bash
+        env:
+          PACKAGES: ${{ matrix.shard.packages }}
+          TEST_THREADS: ${{ runner.os == 'Linux' && '4' || '2' }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          cargo test --locked --no-fail-fast --timings "${packages[@]}" -- --test-threads="$TEST_THREADS" 2>&1 |
+            tee "$RUNNER_TEMP/cargo-test.log"
+      - name: Summarize completed test suites
+        if: always() && steps.tests.outcome != 'skipped'
+        env:
+          SHARD: ${{ matrix.shard.name }}
+          RESULT: ${{ steps.tests.outcome }}
+        run: |
+          echo "### $RUNNER_OS / $SHARD ($RESULT)" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci_summary.py < "$RUNNER_TEMP/cargo-test.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Cargo build timings
+        if: always() && steps.tests.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-timings-${{ matrix.os }}-${{ matrix.shard.name }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: warn
+          retention-days: 7
 
   install-smoke:
     name: Install & CLI Smoke
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    if: github.event_name != 'schedule'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
