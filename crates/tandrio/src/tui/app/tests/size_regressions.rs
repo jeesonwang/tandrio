@@ -26,6 +26,106 @@ fn resize(v: &mut TuiView, width: u16, height: u16) {
 }
 
 #[test]
+fn zero_sized_viewport_recovers_without_losing_the_draft() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_theme(ThemePreference::KittyPink);
+    v.set_input("draft");
+    for (width, height) in [(0, 24), (80, 0), (0, 0), (80, 24)] {
+        v.test_backend_mut().resize(width, height);
+        v.draw().unwrap();
+    }
+    assert!(buffer_has(&v, "draft"));
+}
+
+#[test]
+fn empty_viewport_never_presents_a_permission_card() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.draw().unwrap();
+    let count = v.draw_count;
+    v.set_permission_ask(Some(("bash", "echo visible-command")));
+    for (w, h) in [(0, 24), (80, 0), (0, 0)] {
+        v.test_backend_mut().resize(w, h);
+        v.draw().unwrap();
+        assert!(!v.permission_presented());
+        assert!(!v.rail_frame_valid);
+        assert!(v.dirty);
+        assert_eq!(v.draw_count, count);
+    }
+    v.test_backend_mut().resize(80, 24);
+    v.tick(Instant::now());
+    assert!(v.permission_presented());
+    assert!(buffer_has(&v, "visible-command"));
+    assert!(!v.dirty);
+
+    v.test_backend_mut().resize(0, 24);
+    v.draw().unwrap();
+    assert!(!v.permission_presented());
+    assert!(v.dirty);
+}
+
+#[test]
+fn discarded_reflow_keeps_the_last_painted_reading_position() {
+    let mut v = TuiView::headless_for_test(80, 18);
+    for i in 0..50 {
+        v.echo_user(&format!("line {i}: {}", "wrapped text ".repeat(5)));
+    }
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    v.draw().unwrap();
+    assert!(!v.follow && v.scroll > 0);
+    let before = first_content(&v).unwrap();
+    let position = (v.scroll, v.anchor);
+    for width in [80, 38, 120] {
+        v.draw_for_area(Instant::now(), None, Rect::new(0, 0, width, 220))
+            .unwrap();
+        assert_eq!((v.scroll, v.anchor), position);
+        assert_eq!(first_content(&v).as_deref(), Some(before.as_str()));
+    }
+    v.draw().unwrap();
+    assert!(!v.follow);
+    assert_eq!(first_content(&v), Some(before));
+}
+
+#[test]
+fn resize_between_layout_and_paint_discards_stale_frame() {
+    for theme in [ThemePreference::Oscura, ThemePreference::KittyPink] {
+        let mut v = TuiView::headless_for_test(120, 36);
+        v.set_theme(theme);
+        if theme == ThemePreference::Oscura {
+            v.echo_user("earlier message");
+        }
+        v.set_input("draft");
+        v.draw().unwrap();
+        let original = v.geometry.input_area;
+        let mut measured = Rect::new(0, 0, 120, 36);
+        let count = v.draw_count;
+        // The backend changes dimensions after measurement, without a resize event.
+        for (width, height) in [(120, 15), (48, 15), (100, 30)] {
+            v.test_backend_mut().resize(width, height);
+            let actual = Rect::new(0, 0, width, height);
+            assert_eq!(
+                v.draw_for_area(Instant::now(), None, measured).unwrap(),
+                super::super::frame::FrameOutcome::Resized(actual)
+            );
+            assert_eq!(v.draw_count, count);
+            assert_eq!(v.geometry.input_area, original);
+            assert!(v.dirty);
+            measured = actual;
+        }
+        v.draw().unwrap();
+        assert_eq!(v.draw_count, count + 1);
+        assert!(!v.dirty);
+        assert_eq!(v.input_text(), "draft");
+        assert!(buffer_has(&v, "draft"));
+        assert!(measured.contains(v.geometry.input_area.as_position()));
+        assert!(v.geometry.input_area.bottom() <= measured.bottom());
+        if theme == ThemePreference::Oscura {
+            assert!(buffer_has(&v, "earlier message"));
+        }
+    }
+}
+
+#[test]
 fn size_permission_blocks_approval_when_rail_collapse_hides_command() {
     for event in [
         key('1'),

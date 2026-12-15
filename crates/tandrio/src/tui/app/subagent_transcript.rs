@@ -881,13 +881,9 @@ impl TuiView {
             let total = view.scrollback.total_lines();
             let max_off = total.saturating_sub(body_rows);
             let offset = if view.follow {
-                view.anchor = None;
                 view.scrollback.follow_offset(body_rows)
             } else {
-                let offset = view.scroll.min(max_off);
-                view.scroll = offset;
-                view.anchor = view.scrollback.anchor_at(offset);
-                offset
+                view.scroll.min(max_off)
             };
             self.visible_running_agent = view.scrollback.refresh_running_agents(
                 offset,
@@ -939,17 +935,21 @@ impl TuiView {
         let area = self.geometry.transcript_area;
         let width = self.width.max(1);
         let raw_hits: Vec<(bool, InteractionTarget, Rect)> = {
-            let Some(view) = self.subagent_view_stack.last() else {
+            let Some(view) = self.subagent_view_stack.last_mut() else {
                 return;
             };
             if view.missing {
                 return;
             }
+            // Commit the clamped reading position only after this frame was painted.
             let max_off = view.scrollback.total_lines().saturating_sub(body_rows);
             let offset = if view.follow {
+                view.anchor = None;
                 view.scrollback.follow_offset(body_rows)
             } else {
-                view.scroll.min(max_off)
+                view.scroll = view.scroll.min(max_off);
+                view.anchor = view.scrollback.anchor_at(view.scroll);
+                view.scroll
             };
             (0..body_rows)
                 .filter_map(|row| {

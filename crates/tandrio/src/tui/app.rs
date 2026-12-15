@@ -246,13 +246,13 @@ impl TuiTerminal {
         }
     }
 
-    fn draw<F>(&mut self, f: F) -> io::Result<()>
+    fn try_draw<F>(&mut self, f: F) -> io::Result<()>
     where
-        F: FnOnce(&mut Frame<'_>),
+        F: FnOnce(&mut Frame<'_>) -> io::Result<()>,
     {
         match self {
             Self::Crossterm(t) => {
-                t.draw(f)?;
+                t.try_draw(f)?;
                 Ok(())
             }
             #[cfg(test)]
@@ -260,7 +260,7 @@ impl TuiTerminal {
                 if std::mem::take(fail_next_draw) {
                     return Err(io::Error::other("injected terminal draw failure"));
                 }
-                t.draw(f)?;
+                t.try_draw(f)?;
                 Ok(())
             }
         }

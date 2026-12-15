@@ -222,7 +222,7 @@ impl TuiView {
         }
     }
 
-    fn composer_action_hints(&self) -> ActionHints {
+    fn composer_action_hints(&self, unread: usize) -> ActionHints {
         if self.active_subagent_view().is_some() {
             let mut full = Vec::new();
             let mut compact = Vec::new();
@@ -255,7 +255,6 @@ impl TuiView {
         }
         let mut full = Vec::new();
         let mut compact = Vec::new();
-        let unread = self.transcript.unseen_agent_replies.len();
         let jump;
         let short_jump;
         if unread > 0 {
@@ -509,11 +508,27 @@ impl TuiView {
         Some(hints)
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_action_line(
         &self,
         width: usize,
         slash_open: bool,
         mention_open: bool,
+    ) -> Line<'static> {
+        self.prepare_action_line_with_unread(
+            width,
+            slash_open,
+            mention_open,
+            self.transcript.unseen_agent_replies.len(),
+        )
+    }
+
+    pub(super) fn prepare_action_line_with_unread(
+        &self,
+        width: usize,
+        slash_open: bool,
+        mention_open: bool,
+        unread: usize,
     ) -> Line<'static> {
         let hints = self
             .context_action_hints(slash_open, mention_open)
@@ -521,7 +536,7 @@ impl TuiView {
                 if self.focus == Focus::Scrollback {
                     self.scrollback_action_hints()
                 } else {
-                    self.composer_action_hints()
+                    self.composer_action_hints(unread)
                 }
             });
         let hint = if hints.full.width() <= width {

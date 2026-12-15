@@ -52,6 +52,11 @@ impl TrustCard {
         });
     }
 
+    pub(crate) fn clear_layout(&mut self) {
+        self.rows = None;
+        self.window = ModalWindowState::new();
+    }
+
     pub(crate) fn handle(&mut self, event: Event) -> Action {
         match event {
             Event::Resize(..) => Action::Redraw,

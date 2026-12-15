@@ -14,6 +14,7 @@ pub(super) struct FrameCommit {
     pub(super) offset: usize,
     pub(super) page: u16,
     pub(super) total: usize,
+    pub(super) remaining_replies: Option<Vec<EntryId>>,
     pub(super) follow_off: usize,
     pub(super) tasks_sync: Option<(usize, usize)>,
     pub(super) rail_paint: super::activity_rail::RailActivityPaint,
@@ -33,11 +34,13 @@ impl TuiView {
         self.rail_has_elapsed_rows = false;
     }
 
-    pub(super) fn commit_frame(
-        &mut self,
-        draw_result: io::Result<()>,
-        commit: FrameCommit,
-    ) -> io::Result<()> {
+    pub(super) fn invalidate_unpainted_frame(&mut self) {
+        self.invalidate_rail_frame();
+        self.permission_frame_drawn = false;
+        self.dirty = true;
+    }
+
+    pub(super) fn commit_frame(&mut self, commit: FrameCommit) {
         let FrameCommit {
             chrome,
             modal_list,
@@ -49,6 +52,7 @@ impl TuiView {
             offset,
             page,
             total,
+            remaining_replies,
             follow_off,
             tasks_sync,
             rail_paint,
@@ -69,9 +73,8 @@ impl TuiView {
             self.overlays.modal_chrome.close_button_rect = None;
             self.geometry.modal_row_hits.clear();
         }
-        if let Err(error) = draw_result {
-            self.invalidate_rail_frame();
-            return Err(error);
+        if let Some(remaining) = remaining_replies {
+            self.transcript.unseen_agent_replies = remaining;
         }
         if self.geometry.rail_area != screen.rail
             || self.geometry.rail_controls != rail_paint.controls
@@ -139,6 +142,5 @@ impl TuiView {
             self.anchor = self.scrollback.anchor_at(self.scroll);
         }
         self.dirty = false;
-        Ok(())
     }
 }

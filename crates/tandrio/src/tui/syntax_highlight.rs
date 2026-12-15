@@ -156,12 +156,8 @@ const MEMBER: (u8, u8, u8) = (0x7D, 0xCF, 0xFF);
 const PARAMETER: (u8, u8, u8) = (0xE0, 0xAF, 0x68);
 
 pub(super) fn syntax_rgb(theme: crate::ThemePreference, token: (u8, u8, u8)) -> (u8, u8, u8) {
-    use crate::ThemePreference;
-    let colors = match theme {
-        ThemePreference::Oscura | ThemePreference::Terminal => return token,
-        ThemePreference::Paper | ThemePreference::NeonPink | ThemePreference::KittyPink => {
-            super::palette(theme)
-        }
+    let Some(colors) = theme.syntax_palette() else {
+        return token;
     };
     match token {
         COMMENT => colors.dim,
