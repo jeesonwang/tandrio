@@ -9,6 +9,13 @@ use super::frame_commit::FrameCommit;
 use super::queue::QueuePresentation;
 use super::*;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FrameOutcome {
+    Painted,
+    Resized(Rect),
+    Skipped,
+}
+
 impl TuiView {
     fn prepare_follow_cue(&self, area: Rect) -> (Option<Line<'static>>, Rect) {
         let width = area.width as usize;
@@ -38,17 +45,56 @@ impl TuiView {
     pub(crate) fn draw_with_startup_card(
         &mut self,
         now: Instant,
-        startup: Option<&mut crate::tui::startup_trust::TrustCard>,
+        mut startup: Option<&mut crate::tui::startup_trust::TrustCard>,
     ) -> io::Result<()> {
-        let theme = self.theme;
-        if let Ok(size) = self.terminal.size() {
-            self.width = size.width;
-            self.height = size.height;
+        let size = self.terminal.size()?;
+        let mut area = Rect::new(0, 0, size.width, size.height);
+        let mut retried = false;
+        while let FrameOutcome::Resized(actual) =
+            self.draw_for_area(now, startup.as_deref_mut(), area)?
+        {
+            // Let the next tick handle continuous resizing. The startup prompt
+            // must actually be painted before its caller can accept input.
+            if retried && startup.is_none() {
+                break;
+            }
+            area = actual;
+            retried = true;
         }
+        Ok(())
+    }
+
+    /// Only painted frames may advance the displayed session state.
+    pub(super) fn draw_for_area(
+        &mut self,
+        now: Instant,
+        startup: Option<&mut crate::tui::startup_trust::TrustCard>,
+        expected: Rect,
+    ) -> io::Result<FrameOutcome> {
+        if expected.is_empty() {
+            self.invalidate_unpainted_frame();
+            if let Some(card) = startup {
+                card.clear_layout();
+            }
+            // Reset Ratatui's previous buffer even when the terminal is restored
+            // to exactly the same size before the next draw.
+            if (self.width, self.height) != (expected.width, expected.height) {
+                self.terminal.resize(expected)?;
+            }
+            self.width = expected.width;
+            self.height = expected.height;
+            return Ok(FrameOutcome::Skipped);
+        }
+        let theme = self.theme;
+        let decorations = theme.decorations();
+        self.width = expected.width;
+        self.height = expected.height;
         self.consume_subagent_open_request();
         self.sync_queue_card_slot();
         self.sync_mention_list();
         let old_column_width = self.geometry.transcript_area.width as usize;
+        let previous_scroll = (self.scroll, self.anchor);
+        let previous_stack = self.frame_stack_cols;
         let visible_anchor = if self.follow {
             None
         } else {
@@ -222,7 +268,7 @@ impl TuiView {
         {
             screen.transcript.height = screen.card.y.saturating_sub(screen.transcript.y);
         }
-        self.geometry.input_area = screen.input;
+        let previous_queue_area = self.geometry.queue_list_area;
         self.geometry.queue_list_area = screen.queue_list;
         let cue_visible = screen.cue.height > 0 && cue_active && self.can_show_follow_cue();
         let footer_status_line = if screen.footer.height >= 2 {
@@ -269,6 +315,15 @@ impl TuiView {
             scroll.min(max_off)
         };
         let child_open = !self.subagent_view_stack.is_empty();
+        let watermark = decorations.watermark.filter(|_| {
+            !child_open
+                && startup.is_none()
+                && self.transcript.entries().is_empty()
+                && !self.turn_status.animation_active()
+                && !slash_open
+                && !mention_open
+                && !self.modal_overlay_open()
+        });
         self.visible_running_agent = !child_open
             && self.scrollback.refresh_running_agents(
                 offset,
@@ -281,24 +336,26 @@ impl TuiView {
         } else {
             self.transcript_slots(offset, page as usize)
         };
-        // Result cards can be inserted well above the tail. Only acknowledge
-        // a reply once its header is visible in the unobstructed parent view.
-        if !child_open
-            && !self.card_slot_occupied()
-            && !self.transcript.unseen_agent_replies.is_empty()
-        {
-            for hit in slots
-                .iter()
-                .filter_map(|slot| slot.line().and_then(|line| self.scrollback.line_hit(line)))
-                .filter(|hit| hit.interactive_header)
+        // Forecast the footer count without consuming replies before the flush.
+        let unread = &self.transcript.unseen_agent_replies;
+        let remaining_replies =
+            if !child_open && startup.is_none() && !self.card_slot_occupied() && !unread.is_empty()
             {
-                if let InteractionTarget::Member(id) = hit.target {
-                    self.transcript
-                        .unseen_agent_replies
-                        .retain(|unseen| *unseen != id);
+                let mut remaining = unread.clone();
+                for hit in slots
+                    .iter()
+                    .filter_map(|slot| slot.line().and_then(|line| self.scrollback.line_hit(line)))
+                    .filter(|hit| hit.interactive_header)
+                {
+                    if let InteractionTarget::Member(id) = hit.target {
+                        remaining.retain(|unseen| *unseen != id);
+                    }
                 }
-            }
-        }
+                Some(remaining)
+            } else {
+                None
+            };
+        let unread_count = remaining_replies.as_ref().map_or(unread.len(), Vec::len);
         let mut transcript_lines = if child_open && page > 0 {
             self.child_transcript_lines(page as usize, screen.transcript.width as usize)
         } else if page > 0 {
@@ -333,13 +390,17 @@ impl TuiView {
             lines: queue_list_lines,
             row_hits: queue_row_hits,
         } = self.prepare_queue_list(&screen);
-        self.geometry.row_hits = queue_row_hits;
         let subagent_target_path = self
             .active_subagent_view()
             .map(|view| view.agent_path.clone());
         let subagent_cancel_status = self.subagent_cancel_status_line();
         let action_line = if startup.is_none() && screen.footer.height > 0 {
-            Some(self.prepare_action_line(footer_width, slash_open, mention_open))
+            Some(self.prepare_action_line_with_unread(
+                footer_width,
+                slash_open,
+                mention_open,
+                unread_count,
+            ))
         } else {
             None
         };
@@ -386,8 +447,7 @@ impl TuiView {
         } else {
             Default::default()
         };
-        chrome.pointer_position = self.pointer_position;
-        chrome.available_area = Some(overlay_area);
+        let pointer_position = self.pointer_position;
         let mut modal_list = std::mem::take(&mut self.overlays.modal_list);
         let mut modal_row_hits = Vec::new();
         let help_session = self
@@ -501,12 +561,21 @@ impl TuiView {
             .as_mut()
             .filter(|state| state.is_modal() && !hide_modals);
         let agents_state = self.overlays.agents.as_mut().filter(|_| !hide_modals);
-        let draw_result = self.terminal.draw({
+        let mut resized = None;
+        let draw_result = self.terminal.try_draw({
+            let resized = &mut resized;
             let chrome = &mut chrome;
             let modal_list = &mut modal_list;
             let modal_row_hits = &mut modal_row_hits;
             move |f| {
                 let area = f.area();
+                if area != expected {
+                    // Abort before any widget writes or Ratatui flushes an outdated frame.
+                    *resized = Some(area);
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                chrome.pointer_position = pointer_position;
+                chrome.available_area = Some(overlay_area);
                 let paint = theme_paint(theme);
                 let clear_bg = match paint.screen_bg {
                     Some(color) => rgb(color),
@@ -528,6 +597,9 @@ impl TuiView {
 
                 if trans_a.height > 0 {
                     f.render_widget(Paragraph::new(transcript_lines), trans_a);
+                    if let Some(watermark) = watermark {
+                        watermark.paint(f.buffer_mut(), trans_a);
+                    }
                     render_text_selection(f, trans_a, &selection_highlights);
                 }
                 if !box_cells.is_empty() {
@@ -621,11 +693,14 @@ impl TuiView {
                                 }
                             }
                         } else if label_budget > 0 {
-                            if theme == ThemePreference::KittyPink
-                                && label_budget >= UnicodeWidthStr::width("🎀")
+                            if let Some(badge) = decorations
+                                .composer_badge
+                                .filter(|badge| badge.width() <= label_budget)
                             {
-                                block = block
-                                    .title_top(Line::styled(" 🎀 ─", border_style).right_aligned());
+                                block = block.title_top(
+                                    Line::styled(format!(" {badge} ─"), border_style)
+                                        .right_aligned(),
+                                );
                             }
                             let label = truncate_ellipsis(permission_text, label_budget);
                             let label_style = mode_style
@@ -947,44 +1022,60 @@ impl TuiView {
                 if let Some(card) = startup {
                     card.render(theme, f);
                 }
+                Ok(())
             }
         });
+        if let Err(error) = draw_result {
+            self.overlays.modal_chrome = chrome;
+            self.overlays.modal_list = modal_list;
+            self.geometry.queue_list_area = previous_queue_area;
+            self.frame_stack_cols = previous_stack;
+            // A speculative reflow changes how offsets map to text. Restore the
+            // cache first so the next attempt reads the original anchor.
+            if width_changed && old_column_width > 0 && !self.follow {
+                self.sync_scrollback_at_width(old_column_width);
+            }
+            (self.scroll, self.anchor) = previous_scroll;
+            self.invalidate_unpainted_frame();
+            return match resized {
+                Some(actual) => Ok(FrameOutcome::Resized(actual)),
+                None => Err(error),
+            };
+        }
+        self.geometry.input_area = screen.input;
+        self.geometry.row_hits = queue_row_hits;
         let tasks_sync = tasks_sync_out.and_then(|slot| slot.lock().ok().and_then(|guard| *guard));
         let toast_visible = toast_area.height > 0;
-        let result = self.commit_frame(
-            draw_result,
-            FrameCommit {
-                chrome,
-                modal_list,
-                modal_row_hits,
-                screen,
-                cue_visible,
-                cue_button,
-                card_layout,
-                offset,
-                page,
-                total,
-                follow_off,
-                tasks_sync,
-                rail_paint,
-                rail_task_demand,
-                rail_scrolls: rail_frame
-                    .as_ref()
-                    .map(|frame| {
-                        frame
-                            .activity_groups()
-                            .map(|plan| (plan.kind, plan.visible.start))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                todo_hit,
-            },
-        );
-        if result.is_ok() {
-            self.geometry.input_stops = input_layout.stops;
-            self.update_toast_visibility(toast_visible, now);
-        }
-        result
+        self.commit_frame(FrameCommit {
+            chrome,
+            modal_list,
+            modal_row_hits,
+            screen,
+            cue_visible,
+            cue_button,
+            card_layout,
+            offset,
+            page,
+            total,
+            remaining_replies,
+            follow_off,
+            tasks_sync,
+            rail_paint,
+            rail_task_demand,
+            rail_scrolls: rail_frame
+                .as_ref()
+                .map(|frame| {
+                    frame
+                        .activity_groups()
+                        .map(|plan| (plan.kind, plan.visible.start))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            todo_hit,
+        });
+        self.geometry.input_stops = input_layout.stops;
+        self.update_toast_visibility(toast_visible, now);
+        Ok(FrameOutcome::Painted)
     }
 
     fn candidate_stack_width(&self) -> Option<usize> {

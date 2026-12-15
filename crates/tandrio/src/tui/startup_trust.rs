@@ -64,6 +64,14 @@ impl TrustCard {
         self.rows.is_some()
     }
 
+    pub(crate) fn clear_layout(&mut self) {
+        self.rows = None;
+        self.window = ModalWindowState::new();
+        self.offset = 0;
+        self.last_offset = 0;
+        self.page_step = 1;
+    }
+
     pub(crate) fn handle(&mut self, event: Event) -> Action {
         match event {
             Event::Resize(..) => {

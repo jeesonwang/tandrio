@@ -299,8 +299,9 @@ pub(super) fn cursor_pulse_bg(theme: ThemePreference, status_tick: u64) -> Color
 
 fn paint_user_line(line: PaintedLine, width: usize, theme: ThemePreference) -> Line<'static> {
     let colors = palette(theme);
+    let row = theme.user_row();
     let dim = Style::default()
-        .fg(rgb(theme.user_row().secondary))
+        .fg(rgb(row.secondary))
         .bg(rgb(colors.user_bg));
     let mut used = 0usize;
     let mut spans = Vec::new();
@@ -308,13 +309,10 @@ fn paint_user_line(line: PaintedLine, width: usize, theme: ThemePreference) -> L
         used += UnicodeWidthStr::width(span.text.as_str());
         let style = if span.style.role == SpanRole::ToolIndicator {
             let marker = dim.add_modifier(Modifier::BOLD);
-            match theme {
-                ThemePreference::Oscura | ThemePreference::Terminal => {
-                    marker.add_modifier(Modifier::DIM)
-                }
-                ThemePreference::Paper | ThemePreference::NeonPink | ThemePreference::KittyPink => {
-                    marker
-                }
+            if row.dim_marker {
+                marker.add_modifier(Modifier::DIM)
+            } else {
+                marker
             }
         } else {
             compose_style_with_theme(theme, LineStyle::User, &span.style, None, false)

@@ -1317,6 +1317,45 @@ fn offscreen_agent_replies_are_deduplicated_and_tab_reveals_markdown() {
 }
 
 #[test]
+fn discarded_or_failed_frame_keeps_unread_agent_replies() {
+    let mut v = TuiView::headless_for_test(80, 18);
+    push_parent_row(&mut v);
+    for i in 0..25 {
+        v.echo_user(&format!("later prompt {i}"));
+    }
+    v.draw().unwrap();
+    v.apply_event(&SessionEvent::AgentMessageReceived {
+        message_id: "m".into(),
+        sender_path: OPEN_AGENT.into(),
+        body: "Review result".into(),
+        truncated: false,
+        is_result: true,
+    });
+    let unread = v.transcript.unseen_agent_replies.clone();
+    assert_eq!(unread.len(), 1);
+
+    // A taller candidate would include the reply, but never reaches the screen.
+    let tall = Rect::new(0, 0, 80, 150);
+    v.draw_for_area(Instant::now(), None, tall).unwrap();
+    assert_eq!(v.transcript.unseen_agent_replies, unread);
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "Message from"));
+    assert!(buffer_has(&v, "Tab view 1 agent reply"));
+
+    v.test_backend_mut().resize(tall.width, tall.height);
+    match &mut v.terminal {
+        TuiTerminal::Test(_, fail) => *fail = true,
+        _ => unreachable!(),
+    }
+    assert!(v.draw().is_err());
+    assert_eq!(v.transcript.unseen_agent_replies, unread);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Message from"));
+    assert!(v.transcript.unseen_agent_replies.is_empty());
+    assert!(!buffer_has(&v, "Tab view 1 agent reply"));
+}
+
+#[test]
 fn stale_unseen_agent_reply_id_is_pruned_on_tab() {
     let mut v = TuiView::headless_for_test(80, 18);
     push_parent_row(&mut v);
@@ -4050,6 +4089,12 @@ fn subagent_view_page_up_down_with_input_focus_scrolls_child_not_parent() {
         "PageUp in open subagent view must not scroll parent"
     );
     assert_eq!(v.scroll, parent_scroll_before);
+
+    let before = buffer_text(&v);
+    v.draw_for_area(Instant::now(), None, Rect::new(0, 0, 100, 220))
+        .unwrap();
+    v.draw().unwrap();
+    assert_eq!(buffer_text(&v), before);
 
     assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
     v.draw().expect("draw child after PageDown");

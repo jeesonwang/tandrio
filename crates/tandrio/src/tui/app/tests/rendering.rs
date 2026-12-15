@@ -1457,6 +1457,59 @@ fn sticky_header_skips_a_short_turn() {
     assert_eq!(copies, 1, "a reply that fits must not repeat the question");
 }
 
+fn has_portrait(view: &TuiView) -> bool {
+    // The status spinner also uses Braille. Inspect only the transcript.
+    let buffer = view.test_backend().buffer();
+    view.geometry.transcript_area.positions().any(|pos| {
+        buffer[pos]
+            .symbol()
+            .chars()
+            .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))
+    })
+}
+
+#[test]
+fn kitty_tracks_empty_root_sessions_and_does_not_enter_history() {
+    let mut view = TuiView::headless_for_test(120, 36);
+    view.set_theme(ThemePreference::KittyPink);
+    view.set_input("draft");
+    view.draw().unwrap();
+    assert!(has_portrait(&view));
+    assert_eq!(view.last_total, 0);
+    assert_eq!(view.input_text(), "draft");
+
+    view.set_theme(ThemePreference::Paper);
+    view.draw().unwrap();
+    assert!(!has_portrait(&view));
+    view.set_theme(ThemePreference::KittyPink);
+    view.draw().unwrap();
+    assert!(has_portrait(&view));
+
+    view.echo_user("hello");
+    view.draw().unwrap();
+    assert!(!has_portrait(&view));
+    view.replace_items(&[]);
+    view.draw().unwrap();
+    assert!(has_portrait(&view));
+    view.begin_turn();
+    view.draw().unwrap();
+    assert!(!has_portrait(&view));
+}
+
+#[test]
+fn kitty_yields_to_picker_and_returns_on_dismissal() {
+    let mut view = TuiView::headless_for_test(100, 30);
+    view.set_theme(ThemePreference::KittyPink);
+    view.handle_crossterm(key('/'));
+    view.draw().unwrap();
+    assert!(view.slash_card_open());
+    assert!(!has_portrait(&view));
+    view.handle_crossterm(key_code(KeyCode::Esc));
+    view.draw().unwrap();
+    assert!(!view.slash_card_open());
+    assert!(has_portrait(&view));
+}
+
 #[test]
 fn theme_switch_repaints_existing_messages_code_and_chrome() {
     let mut view = TuiView::headless_for_test(100, 28);

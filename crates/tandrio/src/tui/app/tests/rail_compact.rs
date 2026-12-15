@@ -295,9 +295,6 @@ fn rail_compact_scrolled_off_running_icon_does_not_animate() {
 
 #[test]
 fn rail_compact_failed_frame_retains_geometry_and_revokes_demand() {
-    use crate::tui::app::activity_rail::RailActivityPaint;
-    use crate::tui::app::frame_commit::FrameCommit;
-    use crate::tui::card::{LayoutMode, ScreenLayout};
     let mut v = TuiView::headless_for_test(80, 24);
     bind_unknown(&mut v);
     v.draw().unwrap();
@@ -306,44 +303,11 @@ fn rail_compact_failed_frame_retains_geometry_and_revokes_demand() {
     let lists = v.geometry.rail_lists.clone();
     let generation = v.geometry.rail_generation;
     v.rail_press = true;
-    let empty = Rect::default();
-    let screen = ScreenLayout {
-        mode: LayoutMode::Normal,
-        header: empty,
-        transcript: empty,
-        card: empty,
-        confirmation: empty,
-        cue: empty,
-        toast: empty,
-        status: empty,
-        todo_list: empty,
-        queue_list: empty,
-        input: empty,
-        footer: empty,
-        rail: empty,
-    };
-    let result = v.commit_frame(
-        Err(io::Error::other("test draw failure")),
-        FrameCommit {
-            chrome: Default::default(),
-            modal_list: Default::default(),
-            modal_row_hits: vec![],
-            screen,
-            cue_visible: false,
-            cue_button: empty,
-            card_layout: None,
-            offset: 0,
-            page: 0,
-            total: 0,
-            follow_off: 0,
-            tasks_sync: None,
-            rail_paint: RailActivityPaint::default(),
-            rail_task_demand: true,
-            rail_scrolls: vec![],
-            todo_hit: empty,
-        },
-    );
-    assert!(result.is_err());
+    match &mut v.terminal {
+        TuiTerminal::Test(_, fail_next_draw) => *fail_next_draw = true,
+        _ => unreachable!(),
+    }
+    assert!(v.draw().is_err());
     assert_eq!(v.geometry.rail_area, area);
     assert_eq!(v.geometry.rail_controls, controls);
     assert_eq!(v.geometry.rail_lists, lists);

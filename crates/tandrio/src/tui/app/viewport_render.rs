@@ -44,7 +44,10 @@ impl TuiView {
     }
 
     pub(super) fn sync_scrollback(&mut self) {
-        let width = self.transcript_column_width();
+        self.sync_scrollback_at_width(self.transcript_column_width());
+    }
+
+    pub(super) fn sync_scrollback_at_width(&mut self, width: usize) {
         let keep_visible = if self.scrollback.session_epoch() == Some(self.session_epoch) {
             self.scrollback
                 .keep_visible_members(self.selection, self.anchor.as_ref())
