@@ -74,6 +74,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# The ACP pressure test rehashes the growing journal on each verified append.
+# Keep the real digest and the same deadlines even on unoptimized test builds.
+[profile.test.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

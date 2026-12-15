@@ -22439,6 +22439,7 @@ model_discovery = false
         let cancel_notified = Arc::new(tokio::sync::Notify::new());
 
         let actor_switches = Arc::clone(&switch_requests);
+        // Each signal has one test consumer, which may not be waiting yet.
         let actor_switch_notify = Arc::clone(&switch_notified);
         let actor_switch_count = Arc::clone(&switch_count);
         let actor_prompts = Arc::clone(&queued_prompts);
@@ -22469,7 +22470,7 @@ model_discovery = false
                                 model_id,
                                 respond_to,
                             });
-                        actor_switch_notify.notify_waiters();
+                        actor_switch_notify.notify_one();
                     }
                     SessionCommand::Prompt {
                         prompt_id,
@@ -22489,7 +22490,7 @@ model_discovery = false
                             .expect("prompts")
                             .push((text.clone(), route));
                         held_prompts.push((prompt_id, text, image_spans, respond_to));
-                        actor_prompt_notify.notify_waiters();
+                        actor_prompt_notify.notify_one();
                     }
                     SessionCommand::Cancel {
                         drop_queue,
@@ -22509,7 +22510,7 @@ model_discovery = false
                             })
                             .collect();
                         let _ = respond_to.send(restored);
-                        actor_cancel_notify.notify_waiters();
+                        actor_cancel_notify.notify_one();
                     }
                     SessionCommand::ReplaceRoutes { respond_to, .. } => {
                         let _ = respond_to.send(Ok(()));

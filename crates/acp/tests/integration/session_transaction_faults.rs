@@ -2,7 +2,6 @@
 //! persistence, actors, resource ownership and JSON-RPC routing remain real.
 use crate::common;
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -643,34 +642,21 @@ async fn sdk_cancel_with_unconfirmed_target_stop_keeps_committed_diagnostics() {
     }
 }
 
-// Drive real SDK reverse requests with ordinary list round trips as read
-// barriers. No timer/sleep chooses the transaction boundary; Notify controls
-// factory completion and the reverse RPC response controls unsubscribe receipt.
-async fn answer_pending_tunnel_requests(
-    rig: &mut AcpTestRig,
-    answered: &mut HashSet<String>,
-    confirm_unsubscribe: bool,
-) -> bool {
-    let listed = rig.call("session/list", json!({"cwd": rig.cwd()})).await;
-    assert!(listed["result"].is_object(), "{listed}");
-    let frames: Vec<Value> = rig
-        .trace()
-        .frames
-        .iter()
-        .flat_map(|frame| {
-            frame
-                .as_array()
-                .cloned()
-                .unwrap_or_else(|| vec![frame.clone()])
-        })
-        .filter(|frame| frame["method"] == "mcp/message" && frame.get("id").is_some())
-        .collect();
+// Dispatch each physical frame once, including batched reverse requests.
+// A session/list round trip here can block the unsubscribe reply behind
+// the very deletion that is waiting for it.
+async fn answer_next_tunnel_frame(rig: &mut AcpTestRig, confirm_unsubscribe: bool) -> bool {
+    assert!(rig.peer_mut().receive_one().await, "tunnel peer closed");
+    let frame = rig.trace().frames.last().unwrap().clone();
+    let frames = frame
+        .as_array()
+        .map_or(std::slice::from_ref(&frame), Vec::as_slice);
     let mut subscribed = false;
     for frame in frames {
-        let id = frame["id"].as_str().unwrap();
-        if !answered.insert(id.to_owned()) {
+        if frame["method"] != "mcp/message" || frame.get("id").is_none() {
             continue;
         }
+        let id = frame["id"].as_str().unwrap();
         assert_eq!(frame["params"]["serverId"], "transaction-provider");
         assert_eq!(
             frame["params"]["params"]["uri"],
@@ -704,9 +690,8 @@ async fn sdk_factory_failure_with_unconfirmed_real_tunnel_keeps_committed_target
             "sessionId": source, "cwd": rig.cwd(),
             "mcpServers": [{"type": "acp", "name": "target-pending", "serverId": "transaction-provider"}],
         })).await;
-        let mut answered = HashSet::new();
         tokio::time::timeout(WAIT, async {
-            while !answer_pending_tunnel_requests(&mut rig, &mut answered, false).await {}
+            while !answer_next_tunnel_frame(&mut rig, false).await {}
         })
         .await
         .expect("SDK did not write the target resource subscription");
@@ -717,7 +702,7 @@ async fn sdk_factory_failure_with_unconfirmed_real_tunnel_keeps_committed_target
         factory.gate.release.notify_one();
         let response = tokio::time::timeout(WAIT, async {
             loop {
-                answer_pending_tunnel_requests(&mut rig, &mut answered, false).await;
+                answer_next_tunnel_frame(&mut rig, false).await;
                 if let Some(response) = rig.take_matching("tunnel-fork") {
                     break response;
                 }
@@ -757,6 +742,7 @@ async fn sdk_factory_failure_with_unconfirmed_real_tunnel_keeps_committed_target
         // No target actor was returned. Delete must still find and confirm this
         // committed ID's pending tunnel owner before deleting its history.
         assert!(!rig.gateway().lifecycle().contains(&committed));
+        let before_delete = rig.trace().frames.len();
         rig.begin_call_id(
             "tunnel-delete",
             "session/delete",
@@ -765,7 +751,7 @@ async fn sdk_factory_failure_with_unconfirmed_real_tunnel_keeps_committed_target
         .await;
         let deleted = tokio::time::timeout(WAIT, async {
             loop {
-                answer_pending_tunnel_requests(&mut rig, &mut answered, true).await;
+                answer_next_tunnel_frame(&mut rig, true).await;
                 if let Some(response) = rig.take_matching("tunnel-delete") {
                     break response;
                 }
@@ -774,6 +760,13 @@ async fn sdk_factory_failure_with_unconfirmed_real_tunnel_keeps_committed_target
         .await
         .expect("delete did not confirm the retained pending tunnel owner");
         assert!(deleted["result"].is_object(), "{deleted}");
+        assert!(
+            rig.trace().frames[before_delete..]
+                .iter()
+                .any(|frame| frame["method"] == "mcp/message"
+                    && frame["params"]["method"] == "resources/unsubscribe"),
+            "delete must retry the refused unsubscribe"
+        );
         assert!(!target.exists());
         assert!(chat::SessionWriteLease::acquire(&target).is_ok());
         assert_source_usable(&mut rig, &source).await;

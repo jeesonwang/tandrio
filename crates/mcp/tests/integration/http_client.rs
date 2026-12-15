@@ -763,7 +763,9 @@ async fn oversized_json_fails_before_decode() {
 async fn oversized_sse_fails_before_decode() {
     let fixture = RunningFixture::spawn(FixtureMode::OversizedSse).await;
     let mut config = http_config(&fixture.url);
-    config.startup_timeout_sec = 3;
+    // SSE has no Content-Length shortcut. The client must stream and scan
+    // the entire 8 MiB event before it can report the size violation.
+    config.startup_timeout_sec = 20;
     let err = connect(config).await.expect_err("oversized sse");
     assert!(matches!(err, McpError::CatalogLimit(_)), "{err:?}");
     tokio::time::sleep(Duration::from_millis(80)).await;

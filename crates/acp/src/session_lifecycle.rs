@@ -38,6 +38,13 @@ struct LiveSession {
     cell: SessionCell,
 }
 
+struct PendingDeletion {
+    guard: tokio::sync::Mutex<chat::DeleteGuard>,
+    // Dropping a lease starts background cleanup. Keep failed fork resources
+    // with the delete guard so only an explicit retry drives unsubscribe.
+    _preparation_leases: Vec<ResourceLease>,
+}
+
 struct Sessions {
     live: HashMap<String, LiveSession>,
     inflight: usize,
@@ -58,7 +65,7 @@ struct LifecycleInner {
     catalog: Option<crate::SessionCatalogService>,
     namespace: String,
     operations: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
-    deletions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<chat::DeleteGuard>>>>,
+    deletions: Mutex<HashMap<String, Arc<PendingDeletion>>>,
     recovery: tokio::sync::OnceCell<AcpResult<()>>,
     origins: Mutex<HashMap<String, SessionOrigin>>,
     recreator: Mutex<Option<SessionRecreator>>,
@@ -528,7 +535,8 @@ impl SessionLifecycleService {
         transactions
             .resolve_path(id)
             .map_err(crate::session_transactions::transaction_error)?;
-        self.cleanup_deleted_target(id, &transactions).await?;
+        self.cleanup_deleted_target(id, &transactions, Vec::new())
+            .await?;
         Ok(())
     }
 
@@ -644,7 +652,10 @@ impl SessionLifecycleService {
         .await;
         match result {
             Ok(setup) => Ok(setup),
-            Err(error) => match self.cleanup_deleted_target(&id, &transactions).await {
+            Err(error) => match self
+                .cleanup_deleted_target(&id, &transactions, preparation_leases)
+                .await
+            {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(ProtocolError::internal(
                     "fork committed; target cleanup unconfirmed",
@@ -674,6 +685,7 @@ impl SessionLifecycleService {
         &self,
         id: &str,
         transactions: &chat::SessionTransactions,
+        preparation_leases: Vec<ResourceLease>,
     ) -> AcpResult<()> {
         let existing = self
             .inner
@@ -682,8 +694,8 @@ impl SessionLifecycleService {
             .expect("deletion owners")
             .get(id)
             .cloned();
-        let guard = if let Some(guard) = existing {
-            guard
+        let pending = if let Some(pending) = existing {
+            pending
         } else {
             let guard = match self.session(id) {
                 Some(cell) if cell.native_id() == id => cell.prepare_delete().await?,
@@ -691,13 +703,16 @@ impl SessionLifecycleService {
                     .prepare_delete(id)
                     .map_err(crate::session_transactions::transaction_error)?,
             };
-            let guard = Arc::new(tokio::sync::Mutex::new(guard));
+            let pending = Arc::new(PendingDeletion {
+                guard: tokio::sync::Mutex::new(guard),
+                _preparation_leases: preparation_leases,
+            });
             self.inner
                 .deletions
                 .lock()
                 .expect("deletion owners")
-                .insert(id.into(), guard.clone());
-            guard
+                .insert(id.into(), pending.clone());
+            pending
         };
         if let Some(cell) = self.session(id) {
             tokio::time::timeout(self.inner.limits.cleanup_hard, cell.close())
@@ -706,7 +721,8 @@ impl SessionLifecycleService {
                     ProtocolError::internal("session shutdown unconfirmed; retry delete")
                 })??;
         }
-        guard
+        pending
+            .guard
             .lock()
             .await
             .lock_descendants()
@@ -721,7 +737,8 @@ impl SessionLifecycleService {
                 "session resource cleanup unconfirmed",
             ));
         }
-        guard
+        pending
+            .guard
             .lock()
             .await
             .finish()
