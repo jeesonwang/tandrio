@@ -565,22 +565,40 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
     let cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &path).unwrap();
     let mut catalog = cfg.catalog.clone();
 
-    let gc_spawn_call = protocol::ToolCall {
-        id: "c-gc-spawn".into(),
-        name: "spawn_agent".into(),
-        arguments: serde_json::json!({
-            "task_name": "gc",
-            "message": "grandchild task",
-            "agent_type": "default",
-            "model": "b/b-model",
-            "fork_turns": "none"
-        })
-        .to_string(),
+    // Sampling again marks delivered agent messages as seen. Issue the wait
+    // in the same batch so a fast child cannot finish and be observed before
+    // its parent asks for the next unobserved result.
+    let call_and_wait = |id: &str, name: &str, args: serde_json::Value| {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: id.into(),
+                        name: name.into(),
+                        arguments: args.to_string(),
+                    },
+                    protocol::ToolCall {
+                        id: format!("{id}-wait"),
+                        name: "wait_agent".into(),
+                        arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
+                    },
+                ],
+            ),
+        }])
     };
-    let gc_wait_call = protocol::ToolCall {
-        id: "c-gc-wait".into(),
-        name: "wait_agent".into(),
-        arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
+    let spawn_and_wait = |name: &str, message: &str| {
+        call_and_wait(
+            &format!("r-spawn-{name}"),
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": name,
+                "message": message,
+                "agent_type": "default",
+                "fork_turns": "none"
+            }),
+        )
     };
     let child_batches = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
         vec![
@@ -601,14 +619,17 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
             }])],
             // 4. c1 reloaded after /model refresh: spawns gc on added `b/b-model` and waits for gc
             vec![
-                ScriptedResponse::Events(vec![SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: ConversationResponse::assistant("", vec![gc_spawn_call]),
-                }]),
-                ScriptedResponse::Events(vec![SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: ConversationResponse::assistant("", vec![gc_wait_call]),
-                }]),
+                call_and_wait(
+                    "c-gc-spawn",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "gc",
+                        "message": "grandchild task",
+                        "agent_type": "default",
+                        "model": "b/b-model",
+                        "fork_turns": "none"
+                    }),
+                ),
                 ScriptedResponse::Events(vec![SamplingEvent::Completed {
                     request_id: String::new(),
                     response: ConversationResponse::assistant("c1-after-gc", Vec::new()),
@@ -622,123 +643,22 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
         ],
     )));
     let root_responses = vec![
-        // Prompt 1: spawn c1 -> wait c1 -> spawn c2 -> wait c2 -> spawn c3 -> wait c3 (evicts c1) -> done
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "r-spawn-c1".into(),
-                    name: "spawn_agent".into(),
-                    arguments: serde_json::json!({
-                        "task_name": "c1",
-                        "message": "init c1",
-                        "agent_type": "default",
-                        "fork_turns": "none"
-                    })
-                    .to_string(),
-                }],
-            ),
-        }]),
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "r-wait-c1".into(),
-                    name: "wait_agent".into(),
-                    arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
-                }],
-            ),
-        }]),
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "r-spawn-c2".into(),
-                    name: "spawn_agent".into(),
-                    arguments: serde_json::json!({
-                        "task_name": "c2",
-                        "message": "fill capacity c2",
-                        "agent_type": "default",
-                        "fork_turns": "none"
-                    })
-                    .to_string(),
-                }],
-            ),
-        }]),
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "r-wait-c2".into(),
-                    name: "wait_agent".into(),
-                    arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
-                }],
-            ),
-        }]),
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "r-spawn-c3".into(),
-                    name: "spawn_agent".into(),
-                    arguments: serde_json::json!({
-                        "task_name": "c3",
-                        "message": "evict c1",
-                        "agent_type": "default",
-                        "fork_turns": "none"
-                    })
-                    .to_string(),
-                }],
-            ),
-        }]),
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "r-wait-c3".into(),
-                    name: "wait_agent".into(),
-                    arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
-                }],
-            ),
-        }]),
+        spawn_and_wait("c1", "init c1"),
+        spawn_and_wait("c2", "fill capacity c2"),
+        spawn_and_wait("c3", "evict c1"),
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
             response: ConversationResponse::assistant("root-p1-done", Vec::new()),
         }]),
-        // Prompt 2: wake evicted c1 (reloads c1 using live catalog origins) -> wait c1 -> done
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "r-send-c1".into(),
-                    name: "send_agent_message".into(),
-                    arguments: serde_json::json!({
-                        "target": "/root/c1",
-                        "message": "spawn gc on b/b-model",
-                        "mode": "queue"
-                    })
-                    .to_string(),
-                }],
-            ),
-        }]),
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant(
-                "",
-                vec![protocol::ToolCall {
-                    id: "r-wait-c1-gc".into(),
-                    name: "wait_agent".into(),
-                    arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
-                }],
-            ),
-        }]),
+        call_and_wait(
+            "r-send-c1",
+            "send_agent_message",
+            serde_json::json!({
+                "target": "/root/c1",
+                "message": "spawn gc on b/b-model",
+                "mode": "queue"
+            }),
+        ),
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
             response: ConversationResponse::assistant("root-p2-done", Vec::new()),
@@ -796,9 +716,18 @@ async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_orig
     });
     let o1 = timeout(Duration::from_secs(10), p1_rx)
         .await
-        .unwrap()
+        .expect("initial children did not finish before catalog refresh")
         .unwrap();
     assert!(matches!(o1, shell::TurnOutcome::Completed { .. }), "{o1:?}");
+
+    let c1 = handle
+        .agent_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.canonical_path == "/root/c1")
+        .expect("first child must exist before refreshing the catalog");
+    assert!(!c1.resident, "c1 must be evicted before the reload");
 
     // 2. Refresh catalog on disk adding provider `b` while keeping `a` unchanged so c1 remains reloadable.
     let updated_toml = r#"
@@ -824,7 +753,7 @@ providers = [
     });
     let o2 = timeout(Duration::from_secs(10), p2_rx)
         .await
-        .unwrap()
+        .expect("reloaded child did not finish its grandchild turn")
         .unwrap();
     assert!(matches!(o2, shell::TurnOutcome::Completed { .. }), "{o2:?}");
 

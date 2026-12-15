@@ -53,13 +53,8 @@ impl TuiView {
 
     // Match the selected message and the running turn again after a successful paint.
     pub(super) fn confirm_queue_interrupt(&mut self, captured_at: Instant) -> Option<InputEvent> {
-        if !self.queue_interrupt_valid()
-            || !self
-                .queue_interrupt
-                .as_ref()?
-                .presented_at
-                .is_some_and(|at| captured_at >= at)
-        {
+        let presented_at = self.queue_interrupt.as_ref()?.presented_at?;
+        if captured_at < presented_at || !self.queue_interrupt_valid() {
             return None;
         }
         let QueueInterrupt {
