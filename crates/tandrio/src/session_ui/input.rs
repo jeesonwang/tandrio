@@ -1,3 +1,4 @@
+use crate::config::FollowUpBehavior;
 use crate::permission_ui::PermissionAsk;
 use crate::tui::{cycle_permission_mode, SystemKind, ToastKind};
 use crate::ui::{
@@ -184,7 +185,8 @@ impl SessionRuntime {
                     session_operation_error(view, "session operation in progress");
                     return None;
                 }
-                self.handle_submission(submission, view, false).await
+                self.handle_submission(submission, view, self.follow_up)
+                    .await
             }
             InputEvent::SubagentSubmit {
                 root_session_id,
@@ -728,27 +730,41 @@ impl SessionRuntime {
                     session_operation_error(view, "image attachment state invalid");
                     return None;
                 }
-                // Steer can become stale before the actor handles it. In that case
-                // the edited row must still be eligible for normal queue draining.
-                let drain = !matches!(then, QueueEditThen::SendNow);
+                if then == QueueEditThen::Defer {
+                    self.handle.send(SessionCommand::QueueEditDeferred {
+                        prompt_id,
+                        text,
+                        image_spans,
+                    });
+                    return None;
+                }
+                // A stale steer must still leave the edit eligible for normal draining.
                 self.handle
-                    .queue_edit(prompt_id.clone(), text, image_spans, drain);
-                match then {
-                    QueueEditThen::None => {}
-                    QueueEditThen::SendNow => self.handle.queue_send_now(prompt_id),
-                    QueueEditThen::Steer => {
-                        if let Some(expected_target) = self.running_key.clone() {
-                            self.handle.send(SessionCommand::QueueSteer {
-                                prompt_id,
-                                expected_target,
-                            });
-                        }
+                    .queue_edit(prompt_id.clone(), text, image_spans, true);
+                if then == QueueEditThen::Steer {
+                    if let Some(expected_target) = self.running_key.clone() {
+                        self.handle.send(SessionCommand::QueueSteer {
+                            prompt_id,
+                            expected_target,
+                        });
                     }
                 }
                 None
             }
-            InputEvent::QueueSendNow(prompt_id) => {
-                self.handle.queue_send_now(prompt_id);
+            InputEvent::QueueSendNow {
+                prompt_id,
+                running_id,
+            } => {
+                if let Some(target) = self
+                    .running_key
+                    .as_ref()
+                    .filter(|key| key.prompt_id == running_id)
+                {
+                    self.handle.send(SessionCommand::QueueInterrupt {
+                        prompt_id,
+                        expected_target: target.clone(),
+                    });
+                }
                 None
             }
             InputEvent::QueueSteer(prompt_id) => {
@@ -760,7 +776,7 @@ impl SessionRuntime {
                 }
                 None
             }
-            InputEvent::SteerSubmit => {
+            InputEvent::SteerSubmit | InputEvent::QueueSubmit => {
                 if self.replace_phase.is_some()
                     || delete_pending(&self.delete_rx, &self.after_cancel)
                 {
@@ -768,18 +784,15 @@ impl SessionRuntime {
                     return None;
                 }
                 let submission = view.take_input_submission()?;
-                if submission.text.trim().is_empty() {
-                    let turn_running =
-                        self.running_key.is_some() || self.queue.running_prompt_id.is_some();
-                    if turn_running {
-                        if let Some(head) = self.queue.queued.first() {
-                            self.handle.queue_send_now(head.prompt_id.clone());
-                        }
-                    }
+                if submission.image_spans.is_empty() && submission.text.trim().is_empty() {
                     return None;
                 }
-                self.handle_submission(submission, view, self.running_key.is_some())
-                    .await
+                let behavior = if matches!(input, InputEvent::QueueSubmit) {
+                    FollowUpBehavior::Queue
+                } else {
+                    FollowUpBehavior::Steer
+                };
+                self.handle_submission(submission, view, behavior).await
             }
             InputEvent::CyclePermission => {
                 let next = cycle_permission_mode(

@@ -525,13 +525,11 @@ pub(crate) fn apply_setting_cycle(
 }
 
 impl SessionRuntime {
-    pub(crate) fn route_for_submit(&self, force_steer: bool) -> FollowUpRoute {
+    pub(crate) fn route_for_submit(&self, behavior: FollowUpBehavior) -> FollowUpRoute {
         match &self.running_key {
-            Some(key) if force_steer || self.follow_up == FollowUpBehavior::Steer => {
-                FollowUpRoute::SteerCurrent {
-                    expected_target: key.clone(),
-                }
-            }
+            Some(key) if behavior == FollowUpBehavior::Steer => FollowUpRoute::SteerCurrent {
+                expected_target: key.clone(),
+            },
             _ => FollowUpRoute::Queue,
         }
     }
@@ -712,14 +710,15 @@ impl SessionRuntime {
         line: String,
         view: &mut dyn SessionView,
     ) -> Option<i32> {
-        self.handle_line_with_route(line, view, false).await
+        self.handle_line_with_route(line, view, self.follow_up)
+            .await
     }
 
     pub(crate) async fn handle_line_with_route(
         &mut self,
         line: String,
         view: &mut dyn SessionView,
-        force_steer: bool,
+        behavior: FollowUpBehavior,
     ) -> Option<i32> {
         if let Some(target) = self.pending_rewind {
             match line.trim() {
@@ -780,7 +779,7 @@ impl SessionRuntime {
                     view.echo_user(&text);
                     view.begin_turn();
                 }
-                let prompt_id = send_prompt(&self.handle, text, self.route_for_submit(force_steer));
+                let prompt_id = send_prompt(&self.handle, text, self.route_for_submit(behavior));
                 if !busy {
                     self.echoed.insert(prompt_id.clone());
                     self.queue.mark_submitted(prompt_id.clone());
@@ -1400,14 +1399,14 @@ impl SessionRuntime {
         &mut self,
         submission: crate::ui::Submission,
         view: &mut dyn SessionView,
-        force_steer: bool,
+        behavior: FollowUpBehavior,
     ) -> Option<i32> {
         if submission.image_spans.is_empty()
             || self.pending_rewind.is_some()
             || self.active_ask.is_some()
         {
             return self
-                .handle_line_with_route(submission.text, view, force_steer)
+                .handle_line_with_route(submission.text, view, behavior)
                 .await;
         }
         if protocol::validate_image_spans(&submission.text, &submission.image_spans).is_err() {
@@ -1483,10 +1482,10 @@ impl SessionRuntime {
                         }
                     }
                 }
-                self.send_image_prompt(text, image_spans, view, force_steer);
+                self.send_image_prompt(text, image_spans, view, behavior);
             }
             ParsedInput::Slash(_) | ParsedInput::Empty | ParsedInput::Prompt(_) => {
-                self.send_image_prompt(text, image_spans, view, force_steer);
+                self.send_image_prompt(text, image_spans, view, behavior);
             }
         }
         None
@@ -1497,7 +1496,7 @@ impl SessionRuntime {
         text: String,
         image_spans: Vec<protocol::ImageSpan>,
         view: &mut dyn SessionView,
-        force_steer: bool,
+        behavior: FollowUpBehavior,
     ) {
         if self.rewind_rx.is_some() {
             session_operation_error(view, reject_rewind_message(true));
@@ -1515,7 +1514,7 @@ impl SessionRuntime {
             &self.handle,
             text,
             image_spans,
-            self.route_for_submit(force_steer),
+            self.route_for_submit(behavior),
         );
         if !busy {
             self.echoed.insert(prompt_id.clone());

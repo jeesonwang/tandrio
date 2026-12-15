@@ -405,6 +405,7 @@ impl TuiView {
             None
         };
 
+        let actions_visible = action_line.is_some();
         let overlay: Vec<Line<'static>> = Vec::new();
         let input_focused = self.composer_has_focus() || self.editing_permission_draft();
         let input_highlights = self.input_highlights(&input_layout);
@@ -1051,6 +1052,21 @@ impl TuiView {
             };
         }
         self.geometry.input_area = screen.input;
+        if self.queue_interrupt_valid()
+            && actions_visible
+            && screen.footer.width >= 18
+            && self.overlays.queue.as_ref().is_some_and(|pane| {
+                queue_row_hits
+                    .iter()
+                    .any(|(index, _)| *index == pane.selected)
+            })
+        {
+            if let Some(pending) = self.queue_interrupt.as_mut() {
+                pending.presented_at.get_or_insert_with(Instant::now);
+            }
+        } else {
+            self.queue_interrupt = None;
+        }
         self.geometry.row_hits = queue_row_hits;
         let tasks_sync = tasks_sync_out.and_then(|slot| slot.lock().ok().and_then(|guard| *guard));
         let toast_visible = toast_area.height > 0;

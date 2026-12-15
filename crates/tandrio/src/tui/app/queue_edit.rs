@@ -1,6 +1,80 @@
 use super::*;
 
+pub(super) struct QueueInterrupt {
+    pub(super) prompt_id: String,
+    pub(super) running_id: String,
+    pub(super) presented_at: Option<Instant>,
+}
+
 impl TuiView {
+    pub(super) fn selected_pending_message(&self) -> Option<&QueuedPromptView> {
+        if !self.overlays.queue_focused() || self.modal_card_open() {
+            return None;
+        }
+        let index = self.overlays.queue.as_ref()?.selected;
+        self.queued.get(index).filter(|row| !row.leased)
+    }
+
+    pub(super) fn arm_queue_interrupt(&mut self) {
+        let Some(running_id) = self.transcript.running_prompt_id() else {
+            return;
+        };
+        let Some(row) = self.selected_pending_message() else {
+            return;
+        };
+        if self.editing_queue.is_some() {
+            self.toast(
+                "Save or cancel your edit first",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return;
+        }
+        if self.content_cols() < 18 {
+            self.toast("Resize to confirm", Duration::from_secs(2), ToastKind::Info);
+            return;
+        }
+        self.queue_interrupt = Some(QueueInterrupt {
+            prompt_id: row.prompt_id.clone(),
+            running_id: running_id.to_owned(),
+            presented_at: None,
+        });
+        self.overlays.reveal_queue();
+    }
+
+    pub(super) fn queue_interrupt_valid(&self) -> bool {
+        self.queue_interrupt.as_ref().is_some_and(|pending| {
+            self.transcript.running_prompt_id() == Some(pending.running_id.as_str())
+                && self
+                    .selected_pending_message()
+                    .is_some_and(|row| row.prompt_id == pending.prompt_id)
+        })
+    }
+
+    // Match the selected message and the running turn again after a successful paint.
+    pub(super) fn confirm_queue_interrupt(&mut self, captured_at: Instant) -> Option<InputEvent> {
+        if !self.queue_interrupt_valid()
+            || !self
+                .queue_interrupt
+                .as_ref()?
+                .presented_at
+                .is_some_and(|at| captured_at >= at)
+        {
+            return None;
+        }
+        let QueueInterrupt {
+            prompt_id,
+            running_id,
+            ..
+        } = self.queue_interrupt.take()?;
+        self.overlays.unfocus_queue();
+        self.focus = Focus::Input;
+        Some(InputEvent::QueueSendNow {
+            prompt_id,
+            running_id,
+        })
+    }
+
     pub(super) fn begin_queue_edit(&mut self, prompt_id: String) -> bool {
         let Some(row) = self.queued.iter().find(|row| row.prompt_id == prompt_id) else {
             return false;
@@ -75,11 +149,17 @@ impl TuiView {
         })
     }
 
-    pub(super) fn running_queue_head(&self) -> Option<String> {
-        if self.transcript.running_prompt_id().is_none() || self.queued.is_empty() {
-            return None;
+    pub(super) fn hint_pending_messages(&mut self) {
+        if self.transcript.running_prompt_id().is_some()
+            && !self.queued.is_empty()
+            && !self.input.has_pending_continuation()
+        {
+            self.toast(
+                "Task continues · ↑ Review messages",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
         }
-        Some(self.queued[0].prompt_id.clone())
     }
 
     pub(super) fn submit_composer_or_queue_edit(&mut self) -> Option<InputEvent> {
@@ -93,19 +173,19 @@ impl TuiView {
         if !self.subagent_view_stack.is_empty() {
             return self.submit_subagent_composer();
         }
-        let head =
-            if self.editing_queue.is_none() && !self.slash_card_open() && !self.mention_card_open()
-            {
-                self.running_queue_head()
-            } else {
-                None
-            };
+        if self.input.buffer().trim().is_empty()
+            && self.input.image_spans().is_empty()
+            && !self.input.has_pending_continuation()
+        {
+            self.hint_pending_messages();
+            return None;
+        }
         let submission = self.input.take_submission();
         self.note_composer_replaced();
         self.sync_active_draft_version();
         let submission = submission?;
         if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
-            return head.map(InputEvent::QueueSendNow);
+            return None;
         }
         if is_new_command(&submission.text) {
             self.restore_queue_edit_stash();

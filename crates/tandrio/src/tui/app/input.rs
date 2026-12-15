@@ -163,7 +163,8 @@ impl TuiView {
             && !self.queue_actions_visible()
             && matches!(
                 key.code,
-                KeyCode::Char('d' | 'D' | 'e' | 'E' | 'j' | 'J' | 'k' | 'K') | KeyCode::Enter
+                KeyCode::Char('d' | 'D' | 'e' | 'E' | 'j' | 'J' | 'k' | 'K' | 'x' | 'X')
+                    | KeyCode::Enter
             )
         {
             self.toast(
@@ -172,6 +173,30 @@ impl TuiView {
                 ToastKind::Info,
             );
             return None;
+        }
+        if queue_was_focused && !self.modal_card_open() {
+            if key.code == KeyCode::Char('x')
+                && key.modifiers.is_empty()
+                && key.kind == KeyEventKind::Press
+            {
+                self.arm_queue_interrupt();
+                return None;
+            }
+            if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                self.transcript.running_prompt_id()?;
+                // Skills need their own turn to load and authorize the skill body.
+                if self
+                    .selected_pending_message()
+                    .is_some_and(|row| row.kind == shell::QueuedKind::Skill)
+                {
+                    self.toast(
+                        "Skills run as separate turns · x interrupt & run",
+                        Duration::from_secs(3),
+                        ToastKind::Info,
+                    );
+                    return None;
+                }
+            }
         }
         if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
@@ -288,13 +313,13 @@ impl TuiView {
                         None
                     }
                 }
-                Some(InputEvent::QueueSendNow(id)) => {
+                Some(InputEvent::QueueSteer(id)) => {
                     if self.editing_queue.as_ref().map(|s| s.prompt_id.as_str())
                         == Some(id.as_str())
                     {
-                        self.finish_queue_edit(QueueEditThen::SendNow)
+                        self.finish_queue_edit(QueueEditThen::Steer)
                     } else {
-                        Some(InputEvent::QueueSendNow(id))
+                        Some(InputEvent::QueueSteer(id))
                     }
                 }
                 Some(InputEvent::QueueRemove(id)) => {

@@ -2966,6 +2966,128 @@ async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
 }
 
 #[tokio::test]
+async fn queue_interrupt_rejects_stale_generation_and_wrong_prompt_id() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let _a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let key = wait_running_key(&mut ev, "A").await;
+    let _b_rx = send_prompt(&h, "B", "selected", FollowUpRoute::Queue);
+
+    for expected_target in [
+        TurnKey {
+            generation: key.generation - 1,
+            ..key.clone()
+        },
+        TurnKey {
+            prompt_id: "other".into(),
+            generation: key.generation,
+        },
+    ] {
+        h.send(SessionCommand::QueueInterrupt {
+            prompt_id: "B".into(),
+            expected_target,
+        });
+    }
+
+    // A later enqueue publishes the state after both confirmations were handled.
+    let _c_rx = send_prompt(&h, "C", "next", FollowUpRoute::Queue);
+    let (running, queued) = wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.iter().any(|row| row.prompt_id == "C")
+    })
+    .await;
+    assert_eq!(running, Some(key));
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].prompt_id, "B");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn queue_interrupt_starts_selected_and_ignores_late_confirmation_for_previous_turn() {
+    let started_a = Arc::new(Notify::new());
+    let started_c = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        gated_until_cancel(started_a.clone()),
+        gated_until_cancel(started_c.clone()),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("A should start");
+    let a_key = wait_running_key(&mut ev, "A").await;
+    let _b_rx = send_prompt(&h, "B", "first queued", FollowUpRoute::Queue);
+    let _c_rx = send_prompt(&h, "C", "selected", FollowUpRoute::Queue);
+    h.send(SessionCommand::QueueInterrupt {
+        prompt_id: "C".into(),
+        expected_target: a_key.clone(),
+    });
+    assert_eq!(
+        timeout(Duration::from_secs(5), a_rx)
+            .await
+            .expect("A should be cancelled")
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    timeout(Duration::from_secs(2), started_c.notified())
+        .await
+        .expect("C should start");
+    let c_key = wait_running_key(&mut ev, "C").await;
+
+    h.send(SessionCommand::QueueInterrupt {
+        prompt_id: "B".into(),
+        expected_target: a_key,
+    });
+    let _d_rx = send_prompt(&h, "D", "next", FollowUpRoute::Queue);
+    let (running, queued) = wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.iter().any(|row| row.prompt_id == "D")
+    })
+    .await;
+    assert_eq!(running, Some(c_key));
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].prompt_id, "B");
+    assert_eq!(queued[1].prompt_id, "D");
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn queue_interrupt_rejects_strict_steer_before_lease() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let _a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let key = wait_running_key(&mut ev, "A").await;
+    let _s_rx = send_prompt(
+        &h,
+        "S",
+        "strict",
+        FollowUpRoute::StrictSteer {
+            expected_target: key.clone(),
+        },
+    );
+    h.send(SessionCommand::QueueInterrupt {
+        prompt_id: "S".into(),
+        expected_target: key.clone(),
+    });
+    let _b_rx = send_prompt(&h, "B", "next", FollowUpRoute::Queue);
+    let (running, queued) = wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.iter().any(|row| row.prompt_id == "B")
+    })
+    .await;
+    assert_eq!(running, Some(key));
+    assert_eq!(queued[0].prompt_id, "S");
+    assert!(queued[0].inject && !queued[0].leased);
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
 async fn cancel_drop_queue_true_cancels_running_and_queued() {
     let started_c = Arc::new(Notify::new());
     let (h, _, _) = spawn_session(vec![gated_until_cancel(started_c.clone())]).await;
@@ -4152,6 +4274,149 @@ async fn queue_edit_hold_defers_steer_lease_until_saved() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn strict_steer_target_ending_releases_edit_hold_for_next_prompt() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![completed_event("from-a")],
+        },
+        completed_text("from-b"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let key = wait_running_key(&mut ev, "A").await;
+    let s_rx = send_prompt(
+        &h,
+        "S",
+        "strict",
+        FollowUpRoute::StrictSteer {
+            expected_target: key.clone(),
+        },
+    );
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "S".into(),
+    });
+    let b_rx = send_prompt(&h, "B", "next", FollowUpRoute::Queue);
+    let lease = lease_pending(&h, key).await.expect("open target");
+    assert!(lease.items.is_empty(), "editing must prevent injection");
+    release.notify_one();
+
+    let outcome = timeout(Duration::from_secs(5), s_rx)
+        .await
+        .expect("strict row should be dropped")
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Error { .. }));
+    let next = timeout(Duration::from_secs(5), b_rx)
+        .await
+        .expect("the removed row must not block B")
+        .unwrap();
+    assert!(matches!(next, TurnOutcome::Completed { .. }));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn queue_edit_deferred_saves_and_clears_injection_in_one_snapshot() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![completed_event("from-a")],
+        },
+        completed_text("from-b"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let _a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let key = wait_running_key(&mut ev, "A").await;
+    let b_rx = send_prompt(
+        &h,
+        "B",
+        "original",
+        FollowUpRoute::SteerCurrent {
+            expected_target: key.clone(),
+        },
+    );
+    wait_queue_snapshot(&mut ev, |_, queued| queued.len() == 1 && queued[0].inject).await;
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "B".into(),
+    });
+    h.send(SessionCommand::QueueEditDeferred {
+        prompt_id: "B".into(),
+        text: "edited".into(),
+        image_spans: Vec::new(),
+    });
+    let (running, queued) = wait_queue_snapshot(&mut ev, |_, queued| {
+        queued.len() == 1 && (queued[0].text == "edited" || !queued[0].inject)
+    })
+    .await;
+    assert_eq!(running.as_ref(), Some(&key));
+    assert_eq!(queued[0].text, "edited");
+    assert!(!queued[0].inject && !queued[0].leased);
+    let lease = lease_pending(&h, key).await.expect("open target");
+    assert!(lease.items.is_empty());
+    release.notify_one();
+    let next = timeout(Duration::from_secs(5), b_rx)
+        .await
+        .expect("B should run as a separate turn")
+        .unwrap();
+    assert!(matches!(next, TurnOutcome::Completed { .. }));
+    h.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn queue_edit_deferred_rejects_strict_steer_and_releases_edit_hold() {
+    let started = Arc::new(Notify::new());
+    let (h, _, _) = spawn_session(vec![gated_until_cancel(started.clone())]).await;
+    let mut ev = h.subscribe().unwrap();
+    let _a_rx = send_prompt(&h, "A", "running", FollowUpRoute::Queue);
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("A should start");
+    let key = wait_running_key(&mut ev, "A").await;
+    let _s_rx = send_prompt(
+        &h,
+        "S",
+        "strict",
+        FollowUpRoute::StrictSteer {
+            expected_target: key.clone(),
+        },
+    );
+    h.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "S".into(),
+    });
+    let held = lease_pending(&h, key.clone()).await.expect("open target");
+    assert!(held.items.is_empty());
+    h.send(SessionCommand::QueueEditDeferred {
+        prompt_id: "S".into(),
+        text: "must not replace strict".into(),
+        image_spans: Vec::new(),
+    });
+    let lease = lease_pending(&h, key).await.expect("open target");
+    assert_eq!(lease.items.len(), 1);
+    assert_eq!(lease.items[0].prompt_id, "S");
+    assert_eq!(lease.items[0].text, "strict");
+    resolve_lease(
+        &h,
+        lease.lease_id,
+        Vec::new(),
+        SteerResolveReason::Cancelled,
+    );
+    h.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test]
@@ -6468,6 +6733,11 @@ async fn actor_rejects_stale_mutation_of_leased_row() {
         .expect("S should lease");
     wait_queue_snapshot(&mut ev, |_, queued| queued[0].leased).await;
 
+    h.send(SessionCommand::QueueEditDeferred {
+        prompt_id: "S".into(),
+        text: "must not replace leased".into(),
+        image_spans: Vec::new(),
+    });
     h.send(SessionCommand::QueueRemove {
         prompt_id: "S".into(),
     });
@@ -6492,6 +6762,10 @@ async fn actor_rejects_stale_mutation_of_leased_row() {
     h.send(SessionCommand::QueueSendNow {
         prompt_id: "S".into(),
     });
+    h.send(SessionCommand::QueueInterrupt {
+        prompt_id: "S".into(),
+        expected_target: a_key.clone(),
+    });
     h.send(SessionCommand::QueueSteer {
         prompt_id: "S".into(),
         expected_target: a_key,
@@ -6515,6 +6789,7 @@ async fn actor_rejects_stale_mutation_of_leased_row() {
             .collect::<Vec<_>>(),
         ["S", "W", "Z"]
     );
+    assert_eq!(queued[0].text, "steer-me");
     assert!(queued[0].inject && queued[0].leased);
     assert!(matches!(
         s_rx.try_recv(),

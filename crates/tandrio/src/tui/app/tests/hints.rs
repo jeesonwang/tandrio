@@ -76,7 +76,7 @@ fn parked_continuations_and_images_do_not_advertise_question_help() {
 }
 
 #[test]
-fn running_turn_hints_require_a_draft_or_an_unlocked_queue_head() {
+fn running_turn_hints_distinguish_steering_from_queueing() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_queue(&PromptQueueView {
         unconfirmed: Vec::new(),
@@ -90,6 +90,8 @@ fn running_turn_hints_require_a_draft_or_an_unlocked_queue_head() {
     assert_no_actions(&v, &["Queue", "Steer"]);
 
     v.input.set_text("follow-up");
+    assert_eq!(action_text(&v, 80), "↵ Steer · Ctrl+Q Queue");
+    v.set_follow_up_behavior(crate::config::FollowUpBehavior::Queue);
     assert_eq!(action_text(&v, 80), "↵ Queue · Ctrl+O Steer");
     assert_no_actions(&v, &["? Help"]);
     assert!(matches!(
@@ -99,12 +101,9 @@ fn running_turn_hints_require_a_draft_or_an_unlocked_queue_head() {
 
     v.clear_input();
     seed_two_queued(&mut v);
-    assert_eq!(action_text(&v, 80), "↵ Send now · ? Help");
-    assert_no_actions(&v, &["Steer"]);
-    assert!(matches!(
-        v.handle_crossterm(key_code(KeyCode::Enter)),
-        Some(InputEvent::QueueSendNow(id)) if id == "a"
-    ));
+    assert_eq!(action_text(&v, 80), "? Help");
+    assert_no_actions(&v, &["Steer", "Send now"]);
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     v.queued[0].leased = true;
     assert_no_actions(&v, &["Send now", "Steer"]);
 }
@@ -146,7 +145,7 @@ fn pending_session_operations_hide_composer_submissions() {
         .handle_crossterm(key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL))
         .is_none());
     v.set_session_replace_pending(false);
-    assert!(action_text(&v, 80).contains("↵ Queue"));
+    assert!(action_text(&v, 80).contains("↵ Steer · Ctrl+Q Queue"));
 }
 
 #[test]
@@ -240,7 +239,7 @@ fn leased_queue_items_hide_locked_actions_and_reordering() {
     assert!(action_text(&v, 80).contains("e edit"));
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
-        Some(InputEvent::QueueSendNow(id)) if id == "b"
+        Some(InputEvent::QueueSteer(id)) if id == "b"
     ));
 }
 

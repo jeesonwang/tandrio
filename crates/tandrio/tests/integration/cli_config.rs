@@ -1162,7 +1162,7 @@ fn empty_cfg() -> tandrio::AppConfig {
 #[test]
 fn empty_config_defaults_sensitive_deny_and_write_boundary() {
     let cfg = empty_cfg();
-    assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
+    assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Steer);
     assert!(!cfg.disable_default_deny);
     assert!(cfg.enforce_workspace_boundary);
     assert!(!cfg.bash_requires_sandbox);

@@ -213,10 +213,6 @@ impl TuiView {
             } else {
                 Some("↵ Queue")
             }
-        } else if self.running_queue_head().is_some()
-            && self.queued.first().is_some_and(|item| !item.leased)
-        {
-            Some("↵ Send now")
         } else {
             None
         }
@@ -276,7 +272,11 @@ impl TuiView {
                 && self.transcript.running_prompt_id().is_some()
                 && (!self.input.buffer().trim().is_empty() || !self.input.image_spans().is_empty())
             {
-                full.push("Ctrl+O Steer");
+                full.push(if self.steer {
+                    "Ctrl+Q Queue"
+                } else {
+                    "Ctrl+O Steer"
+                });
             }
             if self.question_help_available() {
                 full.push("? Help");
@@ -344,6 +344,12 @@ impl TuiView {
                 "Esc · Ctrl+C stop",
             );
         }
+        if self.queue_interrupt_valid() {
+            return ActionHints::new(
+                "Stop the current task and run this message? · y yes · n cancel",
+                "Stop & run? y/n",
+            );
+        }
         let pane = self.overlays.queue.as_ref().expect("focused queue");
         let selected = self.queued.get(pane.selected).filter(|item| !item.leased);
         let mut full = Vec::new();
@@ -370,24 +376,27 @@ impl TuiView {
             }
             full.push("d delete");
             compact.push("d delete");
-            if !editing || self.queue_edit_can_save() {
-                full.push("Enter send now");
-                compact.push("Enter send");
+            if self.transcript.running_prompt_id().is_some() {
+                if item.kind == shell::QueuedKind::Prompt
+                    && !item.inject
+                    && (!editing || self.queue_edit_can_save())
+                {
+                    full.push("Enter steer");
+                    compact.insert(0, "Enter steer");
+                }
+                if self.editing_queue.is_none() {
+                    full.push("x interrupt & run");
+                    compact.push("x interrupt");
+                }
             }
         }
         full.extend(["Esc back", "Ctrl+C stop turn"]);
-        let can_send = compact.last() == Some(&"Enter send");
-        compact.extend(["Esc back", "Ctrl+C stop"]);
+        compact.push("Esc back");
         if compact.join(ACTION_SEP).width() > width {
-            compact.clear();
-            if can_send {
-                compact.push("Enter send");
-            }
+            compact.retain(|s| matches!(*s, "Enter steer" | "x interrupt"));
             compact.push("Esc");
-            if width >= 35 || !can_send {
-                compact.push("Ctrl+C stop turn");
-            } else if width >= 30 {
-                compact.push("Ctrl+C stop");
+            if compact.join(ACTION_SEP).width() > width {
+                compact.retain(|s| *s != "x interrupt");
             }
         }
         ActionHints::parts(full, compact)
@@ -400,7 +409,9 @@ impl TuiView {
         mention_open: bool,
     ) -> Option<ActionHints> {
         let hints = if let Some(state) = &self.permission {
-            if state.focus == PermissionFocus::Overlay {
+            if state.focus == PermissionFocus::Queue {
+                ActionHints::single("Tab review approval")
+            } else if state.focus == PermissionFocus::Overlay {
                 let hint = "Tab review approval";
                 let (label, text) = self.interrupted_editor().unwrap_or(("Editor", ""));
                 let prefix = format!("{hint} · {label} ");

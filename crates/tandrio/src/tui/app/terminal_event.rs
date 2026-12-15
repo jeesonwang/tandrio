@@ -183,6 +183,28 @@ impl TuiView {
             self.geometry.input_stops.clear();
         }
         self.dirty = true;
+        if self.queue_interrupt.is_some() {
+            if self.queue_interrupt_valid() {
+                if let Event::Key(key) = &event {
+                    match key.code {
+                        KeyCode::Char('y') if key.modifiers.is_empty() => {
+                            if key.kind == KeyEventKind::Press {
+                                return self.confirm_queue_interrupt(captured_at);
+                            }
+                            return None;
+                        }
+                        KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {}
+                        _ if ctrl_char(key, 'c') => {}
+                        _ => {
+                            // Never let a key dismiss confirmation and also mutate a row.
+                            self.queue_interrupt = None;
+                            return None;
+                        }
+                    }
+                }
+            }
+            self.queue_interrupt = None;
+        }
         let input = match event {
             Event::Key(key)
                 if self.permission.is_none() && self.overlays.prompt_history.is_some() =>

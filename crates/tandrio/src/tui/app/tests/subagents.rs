@@ -6556,6 +6556,17 @@ fn subagent_composer_ignores_empty_enter_ctrl_o_and_up_and_blocks_root_shortcuts
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Up)), None);
     assert!(!v.overlays.queue_focused());
 
+    // A root queue shortcut must never submit the active child draft.
+    v.set_input("child draft");
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert_eq!(v.input_text(), "child draft");
+    assert!(!v.overlays.queue_focused());
+    v.clear_input();
+    v.toast = None;
+
     // Blocked root shortcuts in subagent view: Shift+Tab, Ctrl+R, Ctrl+D.
     assert_eq!(v.handle_crossterm(key_code(KeyCode::BackTab)), None);
     assert!(

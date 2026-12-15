@@ -250,7 +250,7 @@ fn ux_narrow_footer_keeps_actions_and_cancel_without_overflow() {
     v.draw().unwrap();
     let footer = buffer_row(&v, footer_row(&v));
     assert!(
-        footer.contains("Enter send") && footer.contains("Esc"),
+        footer.contains("Enter steer") && footer.contains("Esc"),
         "{footer:?}"
     );
     v.handle_crossterm(key_code(KeyCode::Esc));
@@ -293,6 +293,9 @@ fn ux_footer_keeps_context_actions_and_permission_mode() {
     assert!(!footer.contains("⇧↵ New line"), "{footer:?}");
     seed_two_queued(&mut v);
     v.draw().unwrap();
+    assert!(buffer_has(&v, "Ctrl+Q Queue"), "{}", v.test_backend());
+    v.set_follow_up_behavior(FollowUpBehavior::Queue);
+    v.draw().unwrap();
     assert!(buffer_has(&v, "↵ Queue"), "{}", v.test_backend());
     assert!(!buffer_row(&v, footer_row(&v)).contains("⇧↵ New line"));
     v.set_follow_up_behavior(FollowUpBehavior::Steer);
@@ -304,19 +307,16 @@ fn ux_footer_keeps_context_actions_and_permission_mode() {
     v.set_permission_mode(false, false, false);
     v.clear_input();
     v.draw().unwrap();
-    assert!(buffer_has(&v, "↵ Send now"));
+    assert!(!buffer_has(&v, "Send now"));
     v.input.set_text("  \n \t");
     v.draw().unwrap();
-    assert!(buffer_has(&v, "↵ Send now"));
-    assert!(matches!(
-        v.handle_crossterm(key_code(KeyCode::Enter)),
-        Some(InputEvent::QueueSendNow(id)) if id == "a"
-    ));
+    assert!(!buffer_has(&v, "Send now"));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.begin_queue_edit("a".into()));
     v.draw().unwrap();
     assert!(buffer_has(&v, "↵ Save"));
     assert!(!buffer_row(&v, footer_row(&v)).contains("⇧↵ New line"));
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Enter send"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Enter steer"), "{}", v.test_backend());
 }

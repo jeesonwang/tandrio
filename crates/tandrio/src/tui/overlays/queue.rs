@@ -37,7 +37,7 @@ pub(crate) fn handle_key(
     key: KeyEvent,
     ctx: OverlayCtx<'_>,
 ) -> Option<InputEvent> {
-    // Ctrl+Enter is KeyCode::Enter; return before the Enter arm so it is not Send now.
+    // A modified Enter must not promote the selected row.
     if is_ctrl_enter(&key) || is_ctrl_o(&key) {
         return None;
     }
@@ -67,7 +67,9 @@ pub(crate) fn handle_key(
         KeyCode::Char('k' | 'K') => reorder(state, -1, ctx),
         KeyCode::Char('d' | 'D') => unlocked_id(state, ctx).map(InputEvent::QueueRemove),
         KeyCode::Char('e' | 'E') => unlocked_id(state, ctx).map(InputEvent::QueueBeginEdit),
-        KeyCode::Enter => unlocked_id(state, ctx).map(InputEvent::QueueSendNow),
+        KeyCode::Enter if key.modifiers.is_empty() => selected_item(state, ctx)
+            .filter(|item| item.kind == shell::QueuedKind::Prompt && !item.inject && !item.leased)
+            .map(|item| InputEvent::QueueSteer(item.prompt_id.clone())),
         KeyCode::Esc => None,
         _ => None,
     }
@@ -101,15 +103,13 @@ fn unlocked_id(state: &QueueState, ctx: OverlayCtx<'_>) -> Option<String> {
         .map(|item| item.prompt_id.clone())
 }
 
-fn row_detail(item: &QueuedPromptView, editing: bool) -> &'static str {
-    if editing {
-        "editing"
-    } else if item.leased {
-        "steering"
+fn steering_status(item: &QueuedPromptView) -> Option<&'static str> {
+    if item.leased {
+        Some("steering")
     } else if item.inject {
-        "steer"
+        Some("steer")
     } else {
-        ""
+        None
     }
 }
 
@@ -125,8 +125,9 @@ fn reorder(state: &mut QueueState, delta: i32, ctx: OverlayCtx<'_>) -> Option<In
     Some(InputEvent::QueueReorder { prompt_id, delta })
 }
 
-pub(crate) fn visible_item_count(planned: usize, height: u16) -> usize {
-    planned.min(height.saturating_sub(2) as usize)
+pub(crate) fn visible_item_count(queued_len: usize, focused: bool, height: u16) -> usize {
+    let rows = list_height(queued_len, focused).min(height);
+    usize::from(rows.saturating_sub(2))
 }
 
 pub(crate) fn clamp_queue_scroll(len: usize, visible: usize, scroll: usize) -> usize {
@@ -150,11 +151,12 @@ pub(crate) fn reveal_queue_scroll(scroll: usize, selected: usize, visible: usize
     }
 }
 
-pub(crate) fn list_height(queued_len: usize, _focused: bool) -> u16 {
+pub(crate) fn list_height(queued_len: usize, focused: bool) -> u16 {
     if queued_len == 0 {
         return 0;
     }
-    2 + queued_len.min(QUEUE_WINDOW) as u16
+    let window = if focused { QUEUE_WINDOW } else { 3 };
+    2 + queued_len.min(window) as u16
 }
 
 #[cfg(test)]
@@ -198,71 +200,100 @@ pub(crate) fn render_list_in(
         return Vec::new();
     }
     let width = area.width as usize;
-    let mut lines = vec![Line::from(title_spans(width, queued.len(), palette))];
-    if area.height < 3 {
+    let steering = queued.iter().filter_map(steering_status).count();
+    let waiting = queued.len() - steering;
+    let mixed = steering > 0 && waiting > 0;
+    let mut lines = vec![Line::from(title_spans(width, steering, waiting, palette))];
+    let visible = visible_item_count(queued.len(), focused, area.height);
+    if visible == 0 {
         return lines;
     }
-    let scroll = scroll.min(queued.len().saturating_sub(1));
-    for (idx, item) in queued
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(visible_item_count(QUEUE_WINDOW, area.height))
-    {
+    let scroll = clamp_queue_scroll(queued.len(), visible, scroll);
+    for (idx, item) in queued.iter().enumerate().skip(scroll).take(visible) {
         lines.push(item_line(
-            item, idx, width, focused, selected, editing_id, palette,
+            item,
+            width,
+            focused && idx == selected,
+            mixed,
+            editing_id,
+            palette,
         ));
     }
-    let hint = format!("    {LIST_HINT}");
-    // Keep the footer slot when focused so the composer does not move.
-    lines.push(
-        if show_review_hint && !focused && UnicodeWidthStr::width(hint.as_str()) <= width {
-            Line::from(Span::styled(hint, Style::default().fg(rgb(palette.hint))))
-        } else {
-            Line::default()
-        },
-    );
+    let hidden = queued.len() - visible;
+    let footer = if focused {
+        Line::default()
+    } else {
+        preview_footer(width, hidden, show_review_hint, palette)
+    };
+    lines.push(footer);
     lines
 }
 
-fn title_spans(max_cols: usize, queued_len: usize, palette: QueuePalette) -> Vec<Span<'static>> {
-    if max_cols == 0 {
-        return Vec::new();
-    }
-    let progress = queued_len.to_string();
-    for keep in (0..=LIST_TITLE.chars().count()).rev() {
-        let title: String = LIST_TITLE.chars().take(keep).collect();
-        let styled = paint_title(&title, &progress, palette);
-        if spans_cols(&styled) <= max_cols {
-            return styled;
+fn preview_footer(
+    width: usize,
+    hidden: usize,
+    show_hint: bool,
+    palette: QueuePalette,
+) -> Line<'static> {
+    let mut text = String::new();
+    if hidden > 0 {
+        text = format!("+{hidden} more");
+        if text.len() > width {
+            text = format!("+{hidden}");
+            if text.len() > width {
+                return Line::default();
+            }
+        } else if text.len() + 4 <= width {
+            text.insert_str(0, "    ");
         }
     }
-    vec![Span::styled(
-        clip_body(&format!("≡ {progress}"), max_cols),
-        title_style(palette.header_accent),
-    )]
+    if show_hint {
+        let hint = if hidden > 0 {
+            format!("{text} · {LIST_HINT}")
+        } else {
+            format!("    {LIST_HINT}")
+        };
+        if UnicodeWidthStr::width(hint.as_str()) <= width {
+            text = hint;
+        }
+    }
+    Line::from(Span::styled(text, Style::default().fg(rgb(palette.hint))))
 }
 
-fn paint_title(title: &str, progress: &str, palette: QueuePalette) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(
-        "≡ ".to_string(),
-        title_style(palette.header_accent),
-    )];
-    if !title.is_empty() {
-        spans.push(Span::styled(
-            title.to_string(),
-            title_style(palette.header_title),
-        ));
-        spans.push(Span::styled(
-            " ".to_string(),
-            title_style(palette.header_title),
-        ));
+fn title_spans(
+    width: usize,
+    steering: usize,
+    waiting: usize,
+    palette: QueuePalette,
+) -> Vec<Span<'static>> {
+    let accent = title_style(palette.header_accent);
+    let title = title_style(palette.header_title);
+    let mut spans = vec![Span::styled("≡ ", accent)];
+    if steering > 0 {
+        spans.push(Span::styled("Steering ", title));
+        spans.push(Span::styled(steering.to_string(), accent));
     }
-    spans.push(Span::styled(
-        progress.to_string(),
-        title_style(palette.header_accent),
-    ));
-    spans
+    if waiting > 0 {
+        if steering > 0 {
+            spans.push(Span::styled(" · ", accent));
+        }
+        spans.push(Span::styled(LIST_TITLE, title));
+        spans.push(Span::styled(format!(" {waiting}"), accent));
+    }
+    if spans_cols(&spans) <= width {
+        return spans;
+    }
+    let compact = match (steering, waiting) {
+        (0, n) => format!("Q{n}"),
+        (n, 0) => format!("S{n}"),
+        (s, q) => format!("S{s} Q{q}"),
+    };
+    let text = if compact.len() <= width {
+        compact
+    } else {
+        clip_body(&(steering + waiting).to_string(), width)
+    };
+    vec![Span::styled(text, accent)]
 }
 
 fn title_style(color: (u8, u8, u8)) -> Style {
@@ -271,19 +302,18 @@ fn title_style(color: (u8, u8, u8)) -> Style {
 
 fn item_line(
     item: &QueuedPromptView,
-    idx: usize,
     width: usize,
-    focused: bool,
-    selected: usize,
+    selected: bool,
+    mixed: bool,
     editing_id: Option<&str>,
     palette: QueuePalette,
 ) -> Line<'static> {
-    let mut inner = inner_spans(item, width, editing_id, palette);
+    let mut inner = inner_spans(item, width, mixed, editing_id, palette);
     let pad = width.saturating_sub(spans_cols(&inner));
     if pad > 0 {
         inner.push(Span::raw(" ".repeat(pad)));
     }
-    if focused && idx == selected && width > UnicodeWidthStr::width(ROW_PREFIX) {
+    if selected && width > UnicodeWidthStr::width(ROW_PREFIX) {
         let bg = rgb(palette.selected_bg);
         for span in &mut inner {
             span.style = span.style.bg(bg);
@@ -295,12 +325,19 @@ fn item_line(
 fn inner_spans(
     item: &QueuedPromptView,
     inner_w: usize,
+    mixed: bool,
     editing_id: Option<&str>,
     palette: QueuePalette,
 ) -> Vec<Span<'static>> {
-    let prefix_cols = UnicodeWidthStr::width(ROW_PREFIX);
+    // On tiny mixed rows the group marker takes the arrow's place.
+    let prefix = if mixed && inner_w < 10 {
+        ""
+    } else {
+        ROW_PREFIX
+    };
+    let prefix_cols = UnicodeWidthStr::width(prefix);
     if prefix_cols > inner_w {
-        let clipped = clip_columns(ROW_PREFIX, inner_w);
+        let clipped = clip_columns(prefix, inner_w);
         if clipped.is_empty() {
             return Vec::new();
         }
@@ -310,15 +347,40 @@ fn inner_spans(
         )];
     }
     let mut spans = vec![Span::styled(
-        ROW_PREFIX,
+        prefix,
         Style::default().fg(rgb(palette.prefix)),
     )];
+    let mut remaining = inner_w - prefix_cols;
+    let status = steering_status(item);
+    if mixed {
+        let label = status.unwrap_or("queued");
+        let short = if status.is_some() { "S" } else { "Q" };
+        // Leave four columns for the preview, or two with an abbreviated marker.
+        let marker = if remaining >= label.len() + 7 {
+            format!("[{label}] ")
+        } else if remaining >= 6 {
+            format!("[{short}] ")
+        } else {
+            clip_columns(&format!("{short} "), remaining)
+        };
+        remaining -= marker.len();
+        spans.push(Span::styled(
+            marker,
+            Style::default().fg(rgb(palette.suffix)),
+        ));
+    }
+    let detail = if editing_id == Some(item.prompt_id.as_str()) {
+        "editing"
+    } else if mixed {
+        ""
+    } else {
+        status.unwrap_or_default()
+    };
     let preview = flatten_preview(&item.preview);
-    let detail = row_detail(item, editing_id == Some(item.prompt_id.as_str()));
     let body = selection_row_with_styles(
         &preview,
         detail,
-        inner_w - prefix_cols,
+        remaining,
         !detail.is_empty(),
         Style::default()
             .fg(rgb(palette.preview))
@@ -458,12 +520,12 @@ mod tests {
     }
 
     #[test]
-    fn list_height_reserves_header_and_hint_for_at_most_five_items() {
+    fn list_height_reserves_header_and_hint_for_preview_and_review() {
         assert_eq!(list_height(0, false), 0);
         assert_eq!(list_height(1, false), 3);
         assert_eq!(list_height(1, true), 3);
-        assert_eq!(list_height(5, false), 7);
-        assert_eq!(list_height(9, false), 7);
+        assert_eq!(list_height(3, false), 5);
+        assert_eq!(list_height(9, false), 5);
         assert_eq!(list_height(9, true), 7);
     }
 
@@ -813,7 +875,7 @@ mod tests {
         let lines = render_list(&[steer.clone()], 40, true, 0, 0, None, palette);
         let top = &lines[0];
         assert_span_fg(top, "≡", palette.header_accent);
-        assert_span_fg(top, "Queued", palette.header_title);
+        assert_span_fg(top, "Steering", palette.header_title);
         assert_span_fg(top, "1", palette.header_accent);
         let row = &lines[1];
         assert_span_fg(row, "↳", palette.prefix);
@@ -833,20 +895,89 @@ mod tests {
     }
 
     #[test]
-    fn render_list_window_is_five() {
+    fn render_list_previews_three_and_reviews_five() {
         let queued: Vec<_> = (0..7)
             .map(|i| item(&format!("{i}"), &format!("item {i}")))
             .collect();
         let palette = queue_palette(ThemePreference::Oscura);
         let head = render_list(&queued, 40, false, 0, 0, None, palette);
         let head_text = lines_text(&head);
-        assert!(head_text.contains("item 0") && head_text.contains("item 4"));
-        assert!(!head_text.contains("item 5"));
-        let next = render_list(&queued, 40, false, 0, 1, None, palette);
+        assert_eq!(head.len(), 5);
+        assert!(head_text.contains("item 0") && head_text.contains("item 2"));
+        assert!(!head_text.contains("item 3"));
+        assert!(line_text(&head[4]).contains("+4 more"));
+        assert!(line_text(&head[4]).contains("↑ to review"));
+        let next = render_list(&queued, 40, true, 0, 1, None, palette);
+        assert_eq!(next.len(), 7);
         let next_text = lines_text(&next);
+        assert!(!next_text.contains("more"));
         assert!(!next_text.contains("item 0"));
         assert!(next_text.contains("item 5"));
         assert!(!next_text.contains("item 6"));
+    }
+
+    #[test]
+    fn mixed_queue_counts_all_rows_and_keeps_original_order() {
+        let palette = queue_palette(ThemePreference::Oscura);
+        let mut queued = [
+            item("a", "first"),
+            item("b", "second"),
+            item("c", "third"),
+            item("d", "last"),
+        ];
+        queued[1].inject = true;
+        queued[3].leased = true;
+        let lines = render_list(&queued, 40, false, 1, 0, None, palette);
+        assert_eq!(line_text(&lines[0]), "≡ Steering 2 · Queued 2");
+        assert!(line_text(&lines[1]).contains("[queued] first"));
+        assert!(line_text(&lines[2]).contains("[steer] second"));
+        assert!(line_text(&lines[3]).contains("[queued] third"));
+        assert!(line_text(&lines[4]).contains("+1 more"));
+
+        let lines = render_list(&queued, 40, true, 1, 0, Some("b"), palette);
+        assert_span_bg(&lines[2], "[steer]", palette.selected_bg);
+        assert_span_bg(&lines[2], "second", palette.selected_bg);
+        assert!(line_text(&lines[2]).contains("editing"));
+        assert!(line_text(&lines[4]).contains("[steering] last"));
+        let steering = render_list(&queued[1..2], 40, false, 0, 0, None, palette);
+        assert_eq!(line_text(&steering[0]), "≡ Steering 1");
+        assert!(!line_text(&steering[1]).contains("[steer]"));
+    }
+
+    #[test]
+    fn mixed_preview_fits_narrow_and_short_areas_without_review_hint() {
+        let palette = queue_palette(ThemePreference::Oscura);
+        let mut queued = [
+            item("a", "第一条"),
+            item("b", "第二条"),
+            item("c", "第三条"),
+        ];
+        queued[1].inject = true;
+        for width in 0..=32 {
+            let lines = super::render_list_in(
+                &queued,
+                ratatui::layout::Rect::new(0, 0, width, 3),
+                super::QueueListInteraction {
+                    focused: false,
+                    selected: 1,
+                    show_review_hint: false,
+                },
+                1,
+                None,
+                palette,
+            );
+            assert_eq!(lines.len(), 3);
+            assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+            assert!(!lines_text(&lines).contains("↑"));
+            if width >= 7 {
+                assert!(line_text(&lines[2]).contains("+2 more"));
+            }
+            if width == 12 {
+                assert!(line_text(&lines[0]).contains("S1"));
+                assert!(line_text(&lines[0]).contains("Q2"));
+                assert!(line_text(&lines[1]).contains("[S] 第"));
+            }
+        }
     }
 
     #[test]
@@ -972,23 +1103,18 @@ mod tests {
             ctx(&queued)
         )
         .is_none());
-        assert!(
-            matches!(
-                handle_key(&mut state, key(KeyCode::Enter), ctx(&queued)),
-                Some(InputEvent::QueueSendNow(ref id)) if id == "a"
-            ),
-            "unleased inject can still Send now"
-        );
+        assert!(handle_key(&mut state, key(KeyCode::Enter), ctx(&queued)).is_none());
     }
 
     #[test]
     fn queue_list_visible_item_count_reserves_header_and_hint() {
-        assert_eq!(visible_item_count(5, 0), 0);
-        assert_eq!(visible_item_count(5, 1), 0);
-        assert_eq!(visible_item_count(5, 2), 0);
-        assert_eq!(visible_item_count(5, 6), 4);
-        assert_eq!(visible_item_count(5, 7), 5);
-        assert_eq!(visible_item_count(1, 3), 1);
+        assert_eq!(visible_item_count(5, true, 0), 0);
+        assert_eq!(visible_item_count(5, true, 1), 0);
+        assert_eq!(visible_item_count(5, true, 2), 0);
+        assert_eq!(visible_item_count(5, true, 6), 4);
+        assert_eq!(visible_item_count(5, true, 7), 5);
+        assert_eq!(visible_item_count(5, false, 7), 3);
+        assert_eq!(visible_item_count(1, false, 3), 1);
     }
 
     #[test]

@@ -463,14 +463,16 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
             "dismiss overlay or unfocus queue; draft arms clear; empty input arms rewind",
         ),
         ("Esc Esc", "rewind or clear draft"),
+        ("Enter", "send or follow up during a turn (default: steer)"),
+        ("Ctrl+Q", "queue a message for after this turn"),
+        ("empty ↑", "review pending messages"),
         (
-            "Enter",
-            "submit; queue or steer while turn running; empty sends queue head now",
+            "Queue",
+            "Enter steer · e edit · d delete · j/k move · x interrupt & run after confirmation",
         ),
-        ("empty ↑", "focus queued follow-ups"),
         (
             "Ctrl+Enter / Ctrl+O",
-            "steer into current turn; empty sends queue head now",
+            "steer the current turn without stopping it",
         ),
         ("Shift+Enter", "newline"),
         (
@@ -890,7 +892,7 @@ mod tests {
             .expect("Enter help row");
         assert_eq!(
             enter.detail,
-            "submit; queue or steer while turn running; empty sends queue head now"
+            "send or follow up during a turn (default: steer)"
         );
         let ctrl_enter = keyboard
             .iter()
@@ -898,7 +900,7 @@ mod tests {
             .expect("Ctrl+Enter / Ctrl+O help row");
         assert_eq!(
             ctrl_enter.detail,
-            "steer into current turn; empty sends queue head now"
+            "steer the current turn without stopping it"
         );
     }
 
@@ -956,7 +958,7 @@ mod tests {
             .find(|row| row.label == "Enter")
             .expect("Enter help row");
         assert_eq!(
-            enter.detail, "submit; queue or steer while turn running; empty sends queue head now",
+            enter.detail, "send or follow up during a turn (default: steer)",
             "Enter must describe queue/steer while running: {}",
             enter.detail
         );
@@ -966,7 +968,7 @@ mod tests {
             .expect("Ctrl+Enter / Ctrl+O help row");
         assert_eq!(
             ctrl_enter.detail,
-            "steer into current turn; empty sends queue head now"
+            "steer the current turn without stopping it"
         );
         let tab = rows
             .iter()
@@ -1072,7 +1074,7 @@ mod tests {
         let rows = help_overlay_rows("s");
         assert!(rows
             .iter()
-            .any(|r| r.label == "empty ↑" && r.detail.contains("queued")));
+            .any(|r| r.label == "empty ↑" && r.detail.contains("pending messages")));
         let esc = rows.iter().find(|r| r.label == "Esc").expect("Esc");
         assert!(esc.detail.contains("unfocus queue"), "{}", esc.detail);
         assert!(rows

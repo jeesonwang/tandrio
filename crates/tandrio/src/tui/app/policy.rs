@@ -106,7 +106,9 @@ impl TuiView {
     pub(super) fn queue_review_available(&self) -> bool {
         self.subagent_view_stack.is_empty()
             && self.composer_has_focus()
-            && self.input.is_empty()
+            && self.input.buffer().trim().is_empty()
+            && self.input.image_spans().is_empty()
+            && !self.input.has_pending_continuation()
             && !self.slash_card_open()
             && !self.mention_card_open()
             && !self.queued.is_empty()

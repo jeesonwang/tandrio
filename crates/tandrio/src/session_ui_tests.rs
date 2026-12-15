@@ -897,7 +897,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
             implicit_context_window: None,
             implicit_max_completion_tokens: None,
         },
-        follow_up: FollowUpBehavior::Queue,
+        follow_up: FollowUpBehavior::default(),
         running_key: None,
         echoed: HashSet::new(),
         shown_config_warnings: HashSet::new(),
@@ -1175,8 +1175,10 @@ fn spawn_idle_handle_with_command_results(
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -1379,8 +1381,10 @@ fn spawn_latched_handle_at(
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -2058,6 +2062,8 @@ async fn queue_null_view_prints_preview_fifo() {
     timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("turn should start");
+    // Exercise the FIFO queue explicitly while steering is the default.
+    input_tx.send(InputEvent::Line("/steer".into())).unwrap();
     input_tx
         .send(InputEvent::Line("first-queued".into()))
         .unwrap();
@@ -2111,6 +2117,8 @@ async fn queue_take_replaces_draft_and_reports_plain_text() {
     timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("turn should start");
+    // Exercise the FIFO queue explicitly while steering is the default.
+    input_tx.send(InputEvent::Line("/steer".into())).unwrap();
     input_tx
         .send(InputEvent::Line("first-queued".into()))
         .unwrap();
@@ -2246,6 +2254,25 @@ fn queued_turn_clock_starts_on_prompt_started_not_turn_ended() {
         &mut view,
     );
     assert_eq!(begun.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn deferred_edit_is_sent_as_one_command() {
+    let (mut rt, mut rx) = runtime_with_mailbox();
+    rt.dispatch_input(
+        InputEvent::QueueEdit {
+            prompt_id: "item".into(),
+            text: "edited".into(),
+            image_spans: vec![],
+            then: crate::ui::QueueEditThen::Defer,
+        },
+        &mut RecordingView::new(),
+    )
+    .await;
+    assert!(
+        matches!(rx.try_recv(), Ok(SessionCommand::QueueEditDeferred { prompt_id, text, .. }) if prompt_id == "item" && text == "edited")
+    );
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -3386,21 +3413,61 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
 }
 
 #[tokio::test]
-async fn queue_send_now_still_starts_selected() {
+async fn queue_send_now_interrupts_only_the_current_turn() {
     let (mut rt, mut cmd_rx) = runtime_with_mailbox();
     rt.queue.running_prompt_id = Some("C".into());
     rt.queue.queued = vec![wait_item("A", "a"), wait_item("B", "b")];
     let mut view = RecordingView::new();
     view.set_input("D");
-    rt.dispatch_input(InputEvent::QueueSendNow("A".into()), &mut view)
+    for generation in [7, 8] {
+        let target = TurnKey {
+            prompt_id: "C".into(),
+            generation,
+        };
+        rt.running_key = Some(target.clone());
+        rt.dispatch_input(
+            InputEvent::QueueSendNow {
+                prompt_id: "B".into(),
+                running_id: "C".into(),
+            },
+            &mut view,
+        )
         .await;
-    assert!(matches!(
-        cmd_rx.try_recv(),
-        Ok(SessionCommand::QueueSendNow { .. })
-    ));
-    assert!(cmd_rx.try_recv().is_err());
-    assert_eq!(view.input_text(), "D");
-    assert!(rt.cancel_wait.is_none());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(SessionCommand::QueueInterrupt { prompt_id, expected_target })
+                if prompt_id == "B" && expected_target == target
+        ));
+        assert!(cmd_rx.try_recv().is_err());
+        assert_eq!(view.input_text(), "D");
+        assert!(rt.cancel_wait.is_none());
+    }
+}
+
+#[tokio::test]
+async fn queue_send_now_ignores_missing_or_stale_running_key() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("old".into());
+    rt.queue.queued = vec![wait_item("A", "a")];
+    let mut view = RecordingView::new();
+    for key in [
+        None,
+        Some(TurnKey {
+            prompt_id: "new".into(),
+            generation: 8,
+        }),
+    ] {
+        rt.running_key = key;
+        rt.dispatch_input(
+            InputEvent::QueueSendNow {
+                prompt_id: "A".into(),
+                running_id: "old".into(),
+            },
+            &mut view,
+        )
+        .await;
+        assert!(cmd_rx.try_recv().is_err());
+    }
 }
 
 #[tokio::test]
@@ -3606,7 +3673,7 @@ async fn steer_slash_writes_config_and_toasts() {
     let systems = view.systems.clone();
 
     rt.handle_line("/steer extra".into(), &mut view).await;
-    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
     assert!(
         toasts
             .lock()
@@ -3627,26 +3694,26 @@ async fn steer_slash_writes_config_and_toasts() {
     );
 
     rt.handle_line("/steer".into(), &mut view).await;
-    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
-    assert_eq!(
-        toasts.lock().expect("toasts").as_slice(),
-        ["steer on · inject follow-ups mid-turn"]
-    );
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("model = \"gpt-5\""), "{text}");
-    assert!(text.contains("follow_up_behavior = \"steer\""), "{text}");
-
-    rt.handle_line("/steer".into(), &mut view).await;
     assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
     assert_eq!(
         toasts.lock().expect("toasts").as_slice(),
+        ["steer off · queue until turn ends"]
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("model = \"gpt-5\""), "{text}");
+    assert!(text.contains("follow_up_behavior = \"queue\""), "{text}");
+
+    rt.handle_line("/steer".into(), &mut view).await;
+    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
+    assert_eq!(
+        toasts.lock().expect("toasts").as_slice(),
         [
-            "steer on · inject follow-ups mid-turn",
-            "steer off · queue until turn ends"
+            "steer off · queue until turn ends",
+            "steer on · inject follow-ups mid-turn"
         ]
     );
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("follow_up_behavior = \"queue\""), "{text}");
+    assert!(text.contains("follow_up_behavior = \"steer\""), "{text}");
 }
 
 #[tokio::test]
@@ -3657,7 +3724,7 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
         max_turns: None,
         wiring: test_wiring(),
         config_path: None,
-        follow_up_behavior: FollowUpBehavior::Steer,
+        follow_up_behavior: FollowUpBehavior::Queue,
         theme: ThemePreference::Oscura,
         run_edit_cards: RunEditCards::Expanded,
         show_timestamps: ShowTimestamps::On,
@@ -3669,20 +3736,7 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
         startup_notices: Vec::new(),
         startup_worktree_rollback: None,
     };
-    assert_eq!(options.follow_up_behavior, FollowUpBehavior::Steer);
-
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let (_event_tx, event_rx) = session_event_channel();
-    let handle = SessionHandle::from_parts(
-        cmd_tx,
-        event_rx,
-        "dummy".into(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/dummy.jsonl"),
-        Arc::new(AtomicPermission::deny_by_default()),
-    );
-    let mut rt = test_runtime();
-    rt.handle = handle;
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
     rt.follow_up = options.follow_up_behavior;
     rt.running_key = Some(TurnKey {
         prompt_id: "running".into(),
@@ -3692,30 +3746,68 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
 
     let mut view = RecordingView::new();
     rt.handle_line("later".into(), &mut view).await;
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Prompt { text, route: FollowUpRoute::Queue, .. }) if text == "later"
+    ));
+}
 
-    match cmd_rx.try_recv() {
-        Ok(SessionCommand::Prompt { text, route, .. }) => {
-            assert_eq!(text, "later");
-            assert_eq!(
-                route,
-                FollowUpRoute::SteerCurrent {
-                    expected_target: TurnKey {
-                        prompt_id: "running".into(),
-                        generation: 7,
-                    }
-                }
-            );
-        }
-        _ => panic!("expected steered Prompt"),
-    }
-
-    let mut queued = test_runtime();
-    queued.running_key = Some(TurnKey {
+#[tokio::test]
+async fn mid_turn_submit_uses_default_or_one_shot_override() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    let target = TurnKey {
         prompt_id: "running".into(),
         generation: 7,
-    });
-    assert_eq!(queued.follow_up, FollowUpBehavior::Queue);
-    assert_eq!(queued.route_for_submit(false), FollowUpRoute::Queue);
+    };
+    rt.queue.running_prompt_id = Some(target.prompt_id.clone());
+    rt.running_key = Some(target.clone());
+    let mut view = RecordingView::new();
+    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
+    for behavior in [FollowUpBehavior::Steer, FollowUpBehavior::Queue] {
+        rt.follow_up = behavior;
+        for (event, steer) in [
+            (InputEvent::QueueSubmit, false),
+            (InputEvent::SteerSubmit, true),
+            (
+                InputEvent::ComposerSubmit(crate::ui::Submission {
+                    text: "later".into(),
+                    command_text: "later".into(),
+                    image_spans: Vec::new(),
+                }),
+                behavior == FollowUpBehavior::Steer,
+            ),
+        ] {
+            view.set_input("later");
+            rt.dispatch_input(event, &mut view).await;
+            let Ok(SessionCommand::Prompt { text, route, .. }) = cmd_rx.try_recv() else {
+                panic!("expected a prompt");
+            };
+            assert_eq!(text, "later");
+            let expected = if steer {
+                FollowUpRoute::SteerCurrent {
+                    expected_target: target.clone(),
+                }
+            } else {
+                FollowUpRoute::Queue
+            };
+            assert_eq!(route, expected);
+            assert_eq!(rt.follow_up, behavior);
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_submit_when_idle_starts_a_normal_turn() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    let mut view = RecordingView::new();
+    view.set_input("hello");
+    rt.dispatch_input(InputEvent::QueueSubmit, &mut view).await;
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Prompt { text, route: FollowUpRoute::Queue, .. }) if text == "hello"
+    ));
+    assert_eq!(view.turn_begun.load(Ordering::SeqCst), 1);
+    assert!(view.input_text().is_empty());
 }
 
 #[tokio::test]
@@ -3798,71 +3890,33 @@ async fn steer_submit_parses_input_instead_of_raw_inject() {
 }
 
 #[tokio::test]
-async fn steer_submit_empty_sends_head_now() {
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let (_event_tx, event_rx) = session_event_channel();
-    let handle = SessionHandle::from_parts(
-        cmd_tx,
-        event_rx,
-        "dummy".into(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/tmp/dummy.jsonl"),
-        Arc::new(AtomicPermission::deny_by_default()),
-    );
-    let mut rt = test_runtime();
-    rt.handle = handle;
-    rt.running_key = Some(TurnKey {
-        prompt_id: "running".into(),
-        generation: 7,
-    });
+async fn empty_submissions_never_send_the_queue_head() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
     rt.queue.queued = vec![wait_item("head", "queued text")];
-
     let mut view = RecordingView::new();
-    view.set_input("");
-    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
-    match cmd_rx.try_recv() {
-        Ok(SessionCommand::QueueSendNow { prompt_id }) => assert_eq!(prompt_id, "head"),
-        Ok(SessionCommand::QueueSteer { .. }) => panic!("empty SteerSubmit must not QueueSteer"),
-        Ok(_) => panic!("expected QueueSendNow"),
-        Err(_) => panic!("expected QueueSendNow"),
-    }
-    assert!(
-        cmd_rx.try_recv().is_err(),
-        "empty SteerSubmit must not send a second command"
-    );
-
-    view.set_input("   ");
-    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
-    match cmd_rx.try_recv() {
-        Ok(SessionCommand::QueueSendNow { prompt_id }) => assert_eq!(prompt_id, "head"),
-        Ok(SessionCommand::QueueSteer { .. }) => {
-            panic!("whitespace SteerSubmit must not QueueSteer")
+    for (running, can_steer) in [(true, true), (true, false), (false, false)] {
+        rt.queue.running_prompt_id = running.then(|| "running".into());
+        rt.running_key = can_steer.then(|| TurnKey {
+            prompt_id: "running".into(),
+            generation: 7,
+        });
+        for text in ["", " \t\n "] {
+            for event in [
+                InputEvent::SteerSubmit,
+                InputEvent::QueueSubmit,
+                InputEvent::Line(text.into()),
+                InputEvent::ComposerSubmit(crate::ui::Submission {
+                    text: text.into(),
+                    command_text: text.into(),
+                    image_spans: Vec::new(),
+                }),
+            ] {
+                view.set_input(text);
+                rt.dispatch_input(event, &mut view).await;
+                assert!(cmd_rx.try_recv().is_err());
+            }
         }
-        Ok(_) => panic!("expected QueueSendNow"),
-        Err(_) => panic!("expected QueueSendNow"),
     }
-    assert!(
-        cmd_rx.try_recv().is_err(),
-        "whitespace SteerSubmit must not send a second command"
-    );
-
-    rt.running_key = None;
-    rt.queue.running_prompt_id = Some("running".into());
-    view.set_input("");
-    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
-    match cmd_rx.try_recv() {
-        Ok(SessionCommand::QueueSendNow { prompt_id }) => assert_eq!(prompt_id, "head"),
-        Ok(_) => panic!("closed admission must still send the head now"),
-        Err(_) => panic!("closed admission must still send the head now"),
-    }
-
-    rt.queue.running_prompt_id = None;
-    view.set_input("   ");
-    rt.dispatch_input(InputEvent::SteerSubmit, &mut view).await;
-    assert!(
-        cmd_rx.try_recv().is_err(),
-        "idle trim-empty SteerSubmit must not send"
-    );
 }
 
 #[test]
@@ -5825,8 +5879,10 @@ fn spawn_latched_compact_handle(
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -6219,8 +6275,10 @@ fn spawn_latched_rewind_handle_at(
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -7095,8 +7153,10 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -7279,8 +7339,10 @@ fn spawn_latched_counted_handle(
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -7460,8 +7522,10 @@ fn spawn_gated_delete_handle(
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -7629,8 +7693,10 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -7803,8 +7869,10 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -8287,8 +8355,10 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -8553,8 +8623,10 @@ fn spawn_hanging_reconnect_handle() -> (
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -9024,8 +9096,10 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 | SessionCommand::QueueBeginEdit { .. }
                 | SessionCommand::QueueAbortEdit { .. }
                 | SessionCommand::QueueEdit { .. }
+                | SessionCommand::QueueEditDeferred { .. }
                 | SessionCommand::QueueReorder { .. }
                 | SessionCommand::QueueSendNow { .. }
+                | SessionCommand::QueueInterrupt { .. }
                 | SessionCommand::QueueSteer { .. }
                 | SessionCommand::ResolveSteerLease { .. } => {}
                 SessionCommand::LeasePendingSteers { respond_to, .. } => {
@@ -9729,14 +9803,11 @@ fn settings_follow_up_persists_and_updates_live_route() {
     });
     let mut view = RecordingView::new();
     apply_setting_cycle(&mut rt, SettingId::FollowUp, &mut view);
-    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
-    assert!(matches!(
-        rt.route_for_submit(false),
-        FollowUpRoute::SteerCurrent { .. }
-    ));
+    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(rt.route_for_submit(rt.follow_up), FollowUpRoute::Queue);
     assert!(std::fs::read_to_string(&path)
         .unwrap()
-        .contains("follow_up_behavior = \"steer\""));
+        .contains("follow_up_behavior = \"queue\""));
 }
 
 #[test]
@@ -9837,7 +9908,7 @@ fn settings_write_failure_keeps_follow_up() {
     let mut view = RecordingView::new();
     view.hosted = true;
     apply_setting_cycle(&mut rt, SettingId::FollowUp, &mut view);
-    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
     let kinds = view.toast_kinds.lock().expect("kinds");
     let texts = view.toasts.lock().expect("toasts");
     assert!(texts.iter().any(|text| text.starts_with("config.toml:")));
@@ -9956,6 +10027,29 @@ async fn session_ui_chip_only_prompt_attaches_user_images() {
     rt.dispatch_input(event, &mut view).await;
     let images = wait_user_images(&rt.handle).await;
     assert_eq!(images, vec![vec!["/tmp/a.png".to_string()]]);
+}
+
+#[tokio::test]
+async fn queue_submit_preserves_image_only_input_mid_turn() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.running_key = Some(TurnKey {
+        prompt_id: "running".into(),
+        generation: 7,
+    });
+    rt.queue.running_prompt_id = Some("running".into());
+    let mut view = crate::tui::TuiView::headless_for_test(80, 24);
+    assert!(view
+        .input
+        .insert_image(protocol::ImageRef::path("/tmp/shot.png")));
+    rt.dispatch_input(InputEvent::QueueSubmit, &mut view).await;
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Prompt {
+            route: FollowUpRoute::Queue,
+            image_spans,
+            ..
+        }) if image_spans.len() == 1
+    ));
 }
 
 #[tokio::test]
@@ -10118,7 +10212,7 @@ fn settings_missing_config_path_keeps_persisted_rows() {
     apply_setting_cycle(&mut rt, SettingId::Timestamps, &mut view);
     apply_setting_cycle(&mut rt, SettingId::Theme, &mut view);
     apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
-    assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
+    assert_eq!(rt.follow_up, FollowUpBehavior::Steer);
     assert_eq!(rt.status.auto_compact_threshold_percent, 85);
     assert_eq!(rt.live_auto_compact_threshold.load(Ordering::SeqCst), 85);
     assert_eq!(rt.run_edit, RunEditCards::Expanded);
@@ -15817,11 +15911,11 @@ async fn agent_write_skill_md_sets_skills_dirty_refreshes_on_idle_and_allows_dir
     assert!(rt.skills_cache.is_empty());
 
     assert!(rt
-        .handle_line_with_route("/pre-idle".into(), &mut view_a, false)
+        .handle_line("/pre-idle".into(), &mut view_a)
         .await
         .is_none());
     assert!(rt
-        .handle_line_with_route("/skills pre-idle-two".into(), &mut view_a, false)
+        .handle_line("/skills pre-idle-two".into(), &mut view_a)
         .await
         .is_none());
 
@@ -16021,7 +16115,7 @@ async fn mid_turn_queued_new_skill_resolves_without_deadlocking_active_permissio
 
     // Start Turn 1: writes SKILL.md (approve ask1), then blocks on bash ask2.
     assert!(rt
-        .handle_line_with_route("start turn1".into(), &mut view, false)
+        .handle_line("start turn1".into(), &mut view)
         .await
         .is_none());
     let ask1 = timeout(Duration::from_secs(5), asks_rx.recv())
@@ -16041,7 +16135,7 @@ async fn mid_turn_queued_new_skill_resolves_without_deadlocking_active_permissio
     // preview_fresh_skills reads ExtensionOps directly without touching actor mailbox -> ZERO deadlock!
     timeout(
         Duration::from_secs(2),
-        rt.handle_line_with_route("/perm-skill".into(), &mut view, false),
+        rt.handle_line("/perm-skill".into(), &mut view),
     )
     .await
     .expect("preflight must not deadlock active permission prompt");

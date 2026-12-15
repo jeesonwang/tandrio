@@ -52,8 +52,19 @@ impl TuiView {
             self.begin_clipboard_image_paste();
             return None;
         }
+        if ctrl_char(&key, 'q') {
+            if !self.subagent_view_stack.is_empty() {
+                self.toast(
+                    "Only available in root session",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+                return None;
+            }
+            return self.submit_with_route(FollowUpBehavior::Queue);
+        }
         if ctrl_char(&key, 'o') {
-            return self.steer_submit_from_composer();
+            return self.submit_with_route(FollowUpBehavior::Steer);
         }
         match key.code {
             KeyCode::Enter
@@ -61,7 +72,7 @@ impl TuiView {
                     .modifiers
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {}
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return self.steer_submit_from_composer();
+                return self.submit_with_route(FollowUpBehavior::Steer);
             }
             KeyCode::Enter if self.replace_pending && !self.is_empty_subagent_composer() => {
                 self.toast(
@@ -79,7 +90,7 @@ impl TuiView {
             KeyCode::Up if self.input.is_empty() && !self.subagent_view_stack.is_empty() => {
                 return None
             }
-            KeyCode::Up if self.input.is_empty() && !self.queued.is_empty() => {
+            KeyCode::Up if self.queue_review_available() => {
                 let _ = self.overlay(OverlayCommand::Open(OverlayOpen::Queue));
                 return None;
             }
@@ -115,7 +126,7 @@ impl TuiView {
         }
     }
 
-    pub(super) fn steer_submit_from_composer(&mut self) -> Option<InputEvent> {
+    fn submit_with_route(&mut self, behavior: FollowUpBehavior) -> Option<InputEvent> {
         if self.slash_card_open() || self.mention_card_open() {
             return None;
         }
@@ -130,24 +141,36 @@ impl TuiView {
             );
             return None;
         }
-        if self.editing_queue.is_some() {
-            let then = if self.transcript.running_prompt_id().is_some() {
-                QueueEditThen::Steer
-            } else {
-                QueueEditThen::None
+        if let Some(edit) = &self.editing_queue {
+            let then = match behavior {
+                FollowUpBehavior::Queue => QueueEditThen::Defer,
+                FollowUpBehavior::Steer if self.transcript.running_prompt_id().is_none() => {
+                    QueueEditThen::None
+                }
+                FollowUpBehavior::Steer => {
+                    if self.queued.iter().any(|row| {
+                        row.prompt_id == edit.prompt_id && row.kind == shell::QueuedKind::Skill
+                    }) {
+                        self.toast(
+                            "Skills run as separate turns · Enter save",
+                            Duration::from_secs(2),
+                            ToastKind::Info,
+                        );
+                        return None;
+                    }
+                    QueueEditThen::Steer
+                }
             };
             return self.finish_queue_edit(then);
         }
         if self.input.buffer().trim().is_empty() && self.input.image_spans().is_empty() {
-            if self.input.has_pending_continuation() {
-                return None;
-            }
-            let head = self.running_queue_head();
-            let _ = self.input.take_submission();
-            self.note_composer_replaced();
-            return head.map(InputEvent::QueueSendNow);
+            self.hint_pending_messages();
+            return None;
         }
-        Some(InputEvent::SteerSubmit)
+        Some(match behavior {
+            FollowUpBehavior::Queue => InputEvent::QueueSubmit,
+            FollowUpBehavior::Steer => InputEvent::SteerSubmit,
+        })
     }
 
     pub(super) fn apply_readline_key(&mut self, key: &KeyEvent) -> bool {

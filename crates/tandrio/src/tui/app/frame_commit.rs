@@ -37,6 +37,7 @@ impl TuiView {
     pub(super) fn invalidate_unpainted_frame(&mut self) {
         self.invalidate_rail_frame();
         self.permission_frame_drawn = false;
+        self.queue_interrupt = None;
         self.overlays.modal_chrome.resume_delete_target = None;
         self.overlays.modal_chrome.resume_delete_presented_at = None;
         self.dirty = true;

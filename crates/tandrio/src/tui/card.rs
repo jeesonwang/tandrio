@@ -164,6 +164,7 @@ const ONCE_CHOICES: [PermissionChoice; 2] = [CHOICE_ALLOW_ONCE, CHOICE_DENY];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PermissionFocus {
+    Queue,
     Composer,
     Overlay,
     Review,

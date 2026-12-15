@@ -481,8 +481,19 @@ pub enum SessionCommand {
         image_spans: Vec<ImageSpan>,
         drain: bool,
     },
+    /// Save the edit and withdraw any pending injection before resuming the queue.
+    QueueEditDeferred {
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+    },
     QueueSendNow {
         prompt_id: String,
+    },
+    /// Interrupt only the turn that was running when the user confirmed.
+    QueueInterrupt {
+        prompt_id: String,
+        expected_target: TurnKey,
     },
     QueueSteer {
         prompt_id: String,

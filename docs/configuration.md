@@ -21,6 +21,7 @@ model = "gpt-5"
 context_window = 256000
 max_completion_tokens = 8192
 auto_compact_threshold_percent = 85
+# follow_up_behavior = "steer"  # default. Use "queue" to defer Enter until the turn ends.
 
 # theme = "oscura"                 # oscura | terminal | paper | neon-pink | kitty-pink
 # run_edit_cards = "expanded"      # or "collapsed"; bash and edit_file only

@@ -381,6 +381,15 @@ impl SessionView for TuiView {
             self.toast(text, Duration::from_secs(2), ToastKind::Info);
             return;
         }
+        if matches!(
+            event,
+            SessionEvent::TurnEnded { .. }
+                | SessionEvent::PromptStarted { .. }
+                | SessionEvent::BackgroundWakeStarted { .. }
+                | SessionEvent::Error { .. }
+        ) {
+            self.queue_interrupt = None;
+        }
         if matches!(event, SessionEvent::TurnEnded { .. }) {
             self.branch_cache.request_refresh();
         }
@@ -664,6 +673,12 @@ impl SessionView for TuiView {
             .collect();
         let prev_selected = self.overlays.queue.as_ref().map(|pane| pane.selected);
         let prev_len = self.overlays.queue_prev_len;
+        if self.queue_interrupt.is_some()
+            && (self.queued != queue.queued
+                || self.transcript.running_prompt_id() != queue.running_prompt_id.as_deref())
+        {
+            self.queue_interrupt = None;
+        }
         self.queued = queue.queued.clone();
         let new_len = self.queued.len();
         if new_len == 0 {
@@ -1265,7 +1280,18 @@ impl TuiView {
             grant_label,
         } = params;
         self.cancel_esc_arm();
-        let focus = if self.interrupted_editor().is_some() {
+        // Enter and y may still be intended for the pending-message list.
+        // Retire the old confirmation before the approval can take input.
+        self.queue_interrupt = None;
+        let focus = if self.overlays.queue_focused()
+            || self
+                .permission
+                .as_ref()
+                .is_some_and(|state| state.focus == PermissionFocus::Queue)
+        {
+            self.dismiss_overlays_for_permission();
+            PermissionFocus::Queue
+        } else if self.interrupted_editor().is_some() {
             // The permission frame hides the overlay. Preserve its editor and
             // query so that resolving the request resumes the same interaction.
             self.invalidate_rail_frame();

@@ -867,7 +867,7 @@ impl OverlayHost {
                         event,
                         Some(
                             InputEvent::QueueBeginEdit(_)
-                                | InputEvent::QueueSendNow(_)
+                                | InputEvent::QueueSteer(_)
                                 | InputEvent::QueueTake(_)
                         )
                     ))

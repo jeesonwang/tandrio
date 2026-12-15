@@ -144,8 +144,8 @@ impl Eq for AppConfig {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FollowUpBehavior {
-    #[default]
     Queue,
+    #[default]
     Steer,
 }
 
@@ -158,10 +158,10 @@ impl FollowUpBehavior {
     }
 
     pub fn parse(raw: &str) -> Self {
-        if raw.eq_ignore_ascii_case("steer") {
-            Self::Steer
-        } else {
+        if raw.eq_ignore_ascii_case("queue") {
             Self::Queue
+        } else {
+            Self::default()
         }
     }
 }
@@ -1295,7 +1295,7 @@ pub(super) fn parse_follow_up_behavior(
     warnings: &mut Vec<String>,
 ) -> FollowUpBehavior {
     match value {
-        None => FollowUpBehavior::Queue,
+        None => FollowUpBehavior::default(),
         Some(toml::Value::String(raw)) if raw.eq_ignore_ascii_case("steer") => {
             FollowUpBehavior::Steer
         }
@@ -1303,8 +1303,8 @@ pub(super) fn parse_follow_up_behavior(
             FollowUpBehavior::Queue
         }
         Some(_) => {
-            warnings.push("config.toml: invalid follow_up_behavior; using default 'queue'".into());
-            FollowUpBehavior::Queue
+            warnings.push("config.toml: invalid follow_up_behavior; using default 'steer'".into());
+            FollowUpBehavior::default()
         }
     }
 }
@@ -1442,40 +1442,36 @@ task_log_session_limit_mib = 100
     }
 
     #[test]
-    fn follow_up_behavior_defaults_to_queue() {
-        assert_eq!(FollowUpBehavior::parse(""), FollowUpBehavior::Queue);
-        assert_eq!(FollowUpBehavior::parse("nope"), FollowUpBehavior::Queue);
-        assert_eq!(FollowUpBehavior::parse("steer"), FollowUpBehavior::Steer);
+    fn follow_up_behavior_defaults_to_steer() {
+        assert_eq!(FollowUpBehavior::default(), FollowUpBehavior::Steer);
+        for raw in ["", "nope", "steer"] {
+            assert_eq!(FollowUpBehavior::parse(raw), FollowUpBehavior::Steer);
+        }
+        assert_eq!(FollowUpBehavior::parse("QUEUE"), FollowUpBehavior::Queue);
     }
 
     #[test]
-    fn follow_up_behavior_non_string_toml_falls_back_to_queue() {
-        let cli = crate::cli::Cli::try_parse_from(["tandrio"]).unwrap();
-        let env = EnvSnapshot {
-            api_key: Some("test-key".into()),
-            ..Default::default()
-        };
-        let cfg = load_config(
-            &cli,
-            &env,
-            Some("model = \"gpt-5\"\nfollow_up_behavior = true\n"),
-        )
-        .expect("boolean follow_up_behavior must not fail config load");
-        assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
-        let cfg = load_config(
-            &cli,
-            &env,
-            Some("model = \"gpt-5\"\nfollow_up_behavior = 1\n"),
-        )
-        .expect("integer follow_up_behavior must not fail config load");
-        assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Queue);
-        let cfg = load_config(
-            &cli,
-            &env,
-            Some("model = \"gpt-5\"\nfollow_up_behavior = \"steer\"\n"),
-        )
-        .unwrap();
-        assert_eq!(cfg.follow_up_behavior, FollowUpBehavior::Steer);
+    fn follow_up_behavior_config_honors_queue_and_warns_on_invalid_values() {
+        for (value, expected, warn) in [
+            (None, FollowUpBehavior::Steer, false),
+            (Some("\"steer\""), FollowUpBehavior::Steer, false),
+            (Some("\"queue\""), FollowUpBehavior::Queue, false),
+            (Some("\"unknown\""), FollowUpBehavior::Steer, true),
+            (Some("true"), FollowUpBehavior::Steer, true),
+            (Some("1"), FollowUpBehavior::Steer, true),
+        ] {
+            let toml = value.map(|v| format!("follow_up_behavior = {v}\n"));
+            let cfg = load_config(&settings_cli(), &settings_env(), toml.as_deref()).unwrap();
+            assert_eq!(cfg.follow_up_behavior, expected, "{value:?}");
+            assert_eq!(
+                cfg.catalog
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("invalid follow_up_behavior; using default 'steer'")),
+                warn,
+                "{value:?}"
+            );
+        }
     }
 
     #[test]

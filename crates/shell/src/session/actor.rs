@@ -95,6 +95,11 @@ struct PromptRequest {
     start_if_idle: bool,
 }
 
+enum QueueEditMode {
+    Preserve { drain: bool },
+    Deferred,
+}
+
 struct QueuedPrompt {
     prompt_id: String,
     request: TurnRequest,
@@ -1438,7 +1443,14 @@ impl SessionActor {
             completion.commit();
         }
         if self.sampler_gate_closed() || !start_if_idle {
-            self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
+            self.enqueue_prompt_with_opts(
+                prompt_id,
+                request,
+                respond_to,
+                inject_target,
+                strict_steer,
+                SubagentTurnOpts::default(),
+            );
             return;
         }
         let started = if self.waiting_user {
@@ -2247,6 +2259,8 @@ impl SessionActor {
     }
 
     fn complete_queued(&mut self, mut queued: QueuedPrompt, outcome: TurnOutcome) {
+        // Strict steers can be discarded directly when their target or lease ends.
+        self.release_queue_edit_hold(&queued.prompt_id);
         let accepted = queued.persisted_prompt_index.is_some()
             || (queued.client_submission.is_none() && queued.accepted_to.is_none());
         if accepted && (is_user_queued(&queued) || queued.is_approval_guidance) {
@@ -4016,6 +4030,23 @@ impl SessionActor {
         true
     }
 
+    async fn queue_interrupt(&mut self, prompt_id: String, expected_target: TurnKey) {
+        if !self
+            .running
+            .as_ref()
+            .is_some_and(|run| run.admission_open && run.key == expected_target)
+        {
+            return;
+        }
+        let Some(row) = self.queued.iter().find(|row| row.prompt_id == prompt_id) else {
+            return;
+        };
+        if row.strict_steer || row.lease_id.is_some() || !is_user_queued(row) {
+            return;
+        }
+        self.queue_send_now(prompt_id, false).await;
+    }
+
     async fn queue_send_now(&mut self, prompt_id: String, start_if_idle: bool) {
         if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
             self.queue_edit_hold = None;
@@ -4083,13 +4114,43 @@ impl SessionActor {
         self.publish_queue_state();
     }
 
+    fn release_queue_edit_hold(&mut self, prompt_id: &str) -> bool {
+        if self.queue_edit_hold.as_deref() != Some(prompt_id) {
+            return false;
+        }
+        self.queue_edit_hold = None;
+        true
+    }
+
     async fn queue_edit(
         &mut self,
         prompt_id: String,
         text: String,
         image_spans: Vec<ImageSpan>,
-        drain: bool,
+        mode: QueueEditMode,
     ) {
+        let (defer, drain) = match mode {
+            QueueEditMode::Preserve { drain } => (false, drain),
+            QueueEditMode::Deferred => (true, true),
+        };
+        let strict = defer
+            && self
+                .queued
+                .iter()
+                .any(|row| row.prompt_id == prompt_id && row.strict_steer);
+        if strict || self.row_is_leased(&prompt_id) {
+            self.release_queue_edit_hold(&prompt_id);
+            let _ = self.turn_ctx.events.send(SessionEvent::Notice {
+                text: if strict {
+                    "a strict steer cannot be deferred".into()
+                } else {
+                    "queued prompt was steered before the edit could be saved".into()
+                },
+            });
+            self.maybe_start_next().await;
+            self.publish_queue_state();
+            return;
+        }
         if text.trim().is_empty() {
             return;
         }
@@ -4097,17 +4158,6 @@ impl SessionActor {
             let _ = self.turn_ctx.events.send(SessionEvent::Notice {
                 text: "image attachment state invalid".into(),
             });
-            return;
-        }
-        if self.row_is_leased(&prompt_id) {
-            if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
-                self.queue_edit_hold = None;
-            }
-            let _ = self.turn_ctx.events.send(SessionEvent::Notice {
-                text: "queued prompt was steered before the edit could be saved".into(),
-            });
-            self.maybe_start_next().await;
-            self.publish_queue_state();
             return;
         }
         let candidate = TurnRequest::Prompt {
@@ -4134,10 +4184,7 @@ impl SessionActor {
             .iter_mut()
             .find(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt))
         else {
-            let released_hold = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
-            if released_hold {
-                self.queue_edit_hold = None;
-            }
+            let released_hold = self.release_queue_edit_hold(&prompt_id);
             if drain || released_hold {
                 self.maybe_start_next().await;
                 self.publish_queue_state();
@@ -4173,8 +4220,11 @@ impl SessionActor {
             }
             TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => {}
         }
+        if defer {
+            row.inject_target = None;
+        }
+        self.release_queue_edit_hold(&prompt_id);
         self.publish_queue_state();
-        self.queue_edit_hold = None;
         if drain {
             self.maybe_start_next().await;
             self.publish_queue_state();
@@ -8298,10 +8348,6 @@ impl SessionActor {
         state.cancel_acks.push(respond_to);
     }
 
-    async fn handle_nested_send_now(&mut self, prompt_id: String) {
-        self.queue_send_now(prompt_id, false).await;
-    }
-
     /// Dispatches mailbox commands common to nested compact/switch loops.
     /// Returns `Some(cmd)` for operation-specific route/config/extension commands.
     pub(super) async fn handle_nested_common_command(
@@ -8524,11 +8570,33 @@ impl SessionActor {
                 image_spans,
                 drain,
             }) => {
-                self.queue_edit(prompt_id, text, image_spans, drain).await;
+                self.queue_edit(
+                    prompt_id,
+                    text,
+                    image_spans,
+                    QueueEditMode::Preserve { drain },
+                )
+                .await;
+                None
+            }
+            Some(SessionCommand::QueueEditDeferred {
+                prompt_id,
+                text,
+                image_spans,
+            }) => {
+                self.queue_edit(prompt_id, text, image_spans, QueueEditMode::Deferred)
+                    .await;
                 None
             }
             Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                self.handle_nested_send_now(prompt_id).await;
+                self.queue_send_now(prompt_id, false).await;
+                None
+            }
+            Some(SessionCommand::QueueInterrupt {
+                prompt_id,
+                expected_target,
+            }) => {
+                self.queue_interrupt(prompt_id, expected_target).await;
                 None
             }
             Some(SessionCommand::QueueSteer {
@@ -9029,10 +9097,20 @@ impl SessionActor {
                         image_spans,
                         drain,
                     }) => {
-                        self.queue_edit(prompt_id, text, image_spans, drain).await;
+                        self.queue_edit(prompt_id, text, image_spans, QueueEditMode::Preserve { drain }).await;
+                    }
+                    Some(SessionCommand::QueueEditDeferred {
+                        prompt_id,
+                        text,
+                        image_spans,
+                    }) => {
+                        self.queue_edit(prompt_id, text, image_spans, QueueEditMode::Deferred).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.handle_nested_send_now(prompt_id).await;
+                        self.queue_send_now(prompt_id, false).await;
+                    }
+                    Some(SessionCommand::QueueInterrupt { prompt_id, expected_target }) => {
+                        self.queue_interrupt(prompt_id, expected_target).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -9815,10 +9893,30 @@ impl SessionActor {
                     image_spans,
                     drain,
                 }) => {
-                    self.queue_edit(prompt_id, text, image_spans, drain).await;
+                    self.queue_edit(
+                        prompt_id,
+                        text,
+                        image_spans,
+                        QueueEditMode::Preserve { drain },
+                    )
+                    .await;
+                }
+                Some(SessionCommand::QueueEditDeferred {
+                    prompt_id,
+                    text,
+                    image_spans,
+                }) => {
+                    self.queue_edit(prompt_id, text, image_spans, QueueEditMode::Deferred)
+                        .await;
                 }
                 Some(SessionCommand::QueueSendNow { prompt_id }) => {
                     self.queue_send_now(prompt_id, true).await;
+                }
+                Some(SessionCommand::QueueInterrupt {
+                    prompt_id,
+                    expected_target,
+                }) => {
+                    self.queue_interrupt(prompt_id, expected_target).await;
                 }
                 Some(SessionCommand::QueueSteer {
                     prompt_id,

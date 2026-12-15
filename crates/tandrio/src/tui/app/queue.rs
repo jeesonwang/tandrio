@@ -11,8 +11,11 @@ impl TuiView {
         let mut queue_list_lines = Vec::new();
         let mut queue_row_hits = Vec::new();
         if self.overlays.queue_painted() {
-            let planned = self.queued.len().min(queue_overlay::QUEUE_WINDOW);
-            let visible = queue_overlay::visible_item_count(planned, screen.queue_list.height);
+            let visible = queue_overlay::visible_item_count(
+                self.queued.len(),
+                self.overlays.queue_focused(),
+                screen.queue_list.height,
+            );
             let prev = self.overlays.queue_visible;
             if screen.queue_list.height == 0 {
                 self.overlays.queue_scroll = 0;

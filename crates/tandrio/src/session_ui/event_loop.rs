@@ -131,7 +131,7 @@ pub async fn run_session_loop(
         None,
         factory,
         None,
-        FollowUpBehavior::Queue,
+        FollowUpBehavior::default(),
         wiring.extensions().skill_user_dir.clone(),
         wiring.extensions().skill_home.clone(),
         live_auto_compact_threshold,
@@ -178,7 +178,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         None,
         factory,
         None,
-        FollowUpBehavior::Queue,
+        FollowUpBehavior::default(),
         wiring.extensions().skill_user_dir.clone(),
         wiring.extensions().skill_home.clone(),
         live_auto_compact_threshold,
@@ -792,7 +792,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         if !text.is_empty() {
             view.echo_user(&text);
             view.begin_turn();
-            let prompt_id = send_prompt(&rt.handle, text, rt.route_for_submit(false));
+            let prompt_id = send_prompt(&rt.handle, text, rt.route_for_submit(rt.follow_up));
             rt.echoed.insert(prompt_id.clone());
             rt.queue.mark_submitted(prompt_id.clone());
             rt.queue.note_unconfirmed(prompt_id);

@@ -42,7 +42,7 @@ pub struct Submission {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueEditThen {
     None,
-    SendNow,
+    Defer,
     Steer,
 }
 
@@ -126,9 +126,13 @@ pub enum InputEvent {
         image_spans: Vec<ImageSpan>,
         then: QueueEditThen,
     },
-    QueueSendNow(String),
+    QueueSendNow {
+        prompt_id: String,
+        running_id: String,
+    },
     QueueSteer(String),
     SteerSubmit,
+    QueueSubmit,
     SubagentSubmit {
         root_session_id: String,
         session_id: String,
