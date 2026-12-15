@@ -41,6 +41,7 @@ pub use write::{
     write_skills_disabled, write_startup_selection, write_top_level_string, write_top_level_u8,
     write_worktree_clone_deps, write_worktree_mode, ConfigWriteError, SkillsDisabledError,
 };
+pub(crate) use write::{workspace_choice_pending, write_workspace_choice};
 
 use acp::load_acp_document;
 pub(crate) use document::ConfigDocument;

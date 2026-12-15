@@ -73,6 +73,8 @@ auto_compact_threshold_percent = 85
 # [permission]
 # disable_default_deny = false
 # [workspace]
+# trusted_roots = ["/absolute/path/project"]
+# restricted_roots = ["/absolute/path/another-project"]
 # writable_roots = ["/tmp/extra"]
 # enforce_boundary = true
 # bash_requires_sandbox = false  # true denies all bash when no OS sandbox exists, including --bypass
@@ -149,6 +151,16 @@ Token usage: only a **Complete** provider usage report establishes an authoritat
 Provider opaque state (Messages thinking signatures, Responses raw output items) is persisted byte-stable and replayed only for the same provider scope (backend + provider id + model). A different provider or model on the same backend does not replay foreign reasoning.
 
 `/rewind` opens a picker of rewindable user prompts (including turns captured into a sidecar before compaction) and defaults to the latest. Confirmation is a card (`y` / `n` / Esc); it does not write into the transcript. Success toasts `rewound` and truncates only conversation history; workspace files are unchanged. Incomplete rewind transactions are recovered from a journal.
+
+## Workspace trust
+
+The interactive startup card records the canonical directory in `[workspace].trusted_roots` or `[workspace].restricted_roots` in the user configuration (`$TANDRIO_HOME/config.toml`, normally `~/.tandrio/config.toml`). The latter suppresses the question while keeping the usual restrictions for an untrusted workspace. Remove the directory from the saved list to be asked again. Changes apply to the exact directory. Verified Tandrio-managed worktrees can also inherit trust from the source repository.
+
+If `writable_roots` adds directories, Tandrio checks the workspace and each additional directory. It asks separately for each undecided directory and saves each answer for that directory only. The configured permission mode applies only when all directories are trusted. A restricted directory keeps the workspace restricted.
+
+Choosing **Stay restricted**, closing the card, or skipping it keeps this workspace restricted for this TUI launch, even if another session grants trust. A failed save also keeps it restricted. The next launch reads the saved settings again.
+
+Headless `-p` runs use the same trust settings without showing the card. A permission mode such as `--bypass` cannot grant workspace trust. ACP does not show this card.
 
 ## Auxiliary `[small_model]`, `--auto` / `/permissions auto`, and `/effort auto`
 

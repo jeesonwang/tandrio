@@ -2412,12 +2412,17 @@ impl SessionHandle {
         )
     }
 
+    /// All roots checked for trust, including additional writable directories.
+    pub fn trust_workspace(&self) -> Option<&protocol::WorkspaceIdentity> {
+        self.workspace.as_ref()
+    }
+
     /// Resolve current workspace trust for this session's bound workspace.
     pub async fn workspace_trust(&self) -> crate::host::WorkspaceTrust {
         let Some(source) = self.workspace_trust_source.as_ref() else {
             return crate::host::WorkspaceTrust::Trusted;
         };
-        match self.workspace() {
+        match self.trust_workspace() {
             Some(workspace) => source.resolve(workspace).await,
             None => crate::host::WorkspaceTrust::Unknown,
         }

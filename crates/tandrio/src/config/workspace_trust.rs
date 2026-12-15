@@ -413,3 +413,90 @@ mod tests {
         crate::worktree::remove_worktree(&wt_untrusted.source_root, &wt_untrusted.root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod startup_tests {
+    use super::UserWorkspaceTrustSource;
+    use crate::config::{workspace_choice_pending, write_workspace_choice};
+    use protocol::WorkspaceIdentity;
+    use shell::{WorkspaceTrust, WorkspaceTrustSource};
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_trust_keeps_private_modes_and_symlink_targets() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("settings.toml");
+        let alias = root.join("config.toml");
+        let mode = || std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        write_workspace_choice(&target, &root, true).unwrap();
+        assert_eq!(mode(), 0o600);
+        std::fs::write(&target, "headers = { token = 'private' }").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400)).unwrap();
+        symlink("settings.toml", &alias).unwrap();
+        write_workspace_choice(&alias, &root, false).unwrap();
+        assert!(alias.is_symlink());
+        assert_eq!(mode(), 0o400);
+        assert!(!workspace_choice_pending(&target, &root).unwrap());
+        assert!(root.join(".settings.toml.lock").exists());
+        assert!(!root.join(".config.toml.lock").exists());
+        let broken = root.join("missing.toml");
+        symlink("missing-target.toml", &broken).unwrap();
+        assert!(write_workspace_choice(&broken, &root, true).is_err());
+        assert!(broken.is_symlink());
+    }
+
+    #[tokio::test]
+    async fn workspace_trust_choice_is_exact_persistent_and_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let source = UserWorkspaceTrustSource::new(Some(path.clone()));
+        let root = dir.path().canonicalize().unwrap();
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let workspace = WorkspaceIdentity::new("native".into(), root.clone(), vec![]).unwrap();
+        assert!(workspace_choice_pending(&path, &root).unwrap());
+        assert_eq!(source.resolve(&workspace).await, WorkspaceTrust::Untrusted);
+        std::fs::write(&path, "# keep\nmodel = 'test'\n[workspace]\nenforce_boundary = true\ntrusted_roots = ['/other']\n").unwrap();
+        write_workspace_choice(&path, &root, true).unwrap();
+        write_workspace_choice(&path, &root, true).unwrap();
+        assert!(!workspace_choice_pending(&path, &root).unwrap());
+        assert_eq!(source.resolve(&workspace).await, WorkspaceTrust::Trusted);
+        assert!(workspace_choice_pending(&path, &child).unwrap());
+        write_workspace_choice(&path, &child, false).unwrap();
+        assert!(!workspace_choice_pending(&path, &child).unwrap());
+        assert!(write_workspace_choice(&path, &child, true).is_err());
+        let nested = WorkspaceIdentity::new("native".into(), child, vec![]).unwrap();
+        assert_eq!(source.resolve(&nested).await, WorkspaceTrust::Untrusted);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep"));
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(doc["model"].as_str(), Some("test"));
+        assert_eq!(doc["workspace"]["enforce_boundary"].as_bool(), Some(true));
+        let trusted = doc["workspace"]["trusted_roots"].as_array().unwrap();
+        assert_eq!(trusted.len(), 2);
+        assert_eq!(trusted[0].as_str(), Some("/other"));
+    }
+
+    #[test]
+    fn workspace_trust_write_preserves_invalid_config_and_rejects_changed_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("config.toml");
+        for text in [
+            "[bad",
+            "[workspace]\ntrusted_roots = 1",
+            "workspace = { restricted_roots = [42] }",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(workspace_choice_pending(&path, &root).is_err());
+            assert!(write_workspace_choice(&path, &root, true).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::write(&path, "workspace = { enforce_boundary = true }").unwrap();
+        assert!(write_workspace_choice(&path, &root.join("missing"), true).is_err());
+        write_workspace_choice(&path, &root, true).unwrap();
+        assert!(!workspace_choice_pending(&path, &root).unwrap());
+    }
+}

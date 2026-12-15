@@ -80,6 +80,26 @@ pub trait WorkspaceTrustSource: Send + Sync {
     async fn resolve(&self, workspace: &WorkspaceIdentity) -> WorkspaceTrust;
 }
 
+// Extra writable roots participate in trust checks, without expanding the
+// filesystem authority granted to shell commands or their children.
+struct WorkspaceTrustScope {
+    source: Arc<dyn WorkspaceTrustSource>,
+    authorized: WorkspaceIdentity,
+    full: WorkspaceIdentity,
+}
+
+#[async_trait::async_trait]
+impl WorkspaceTrustSource for WorkspaceTrustScope {
+    async fn resolve(&self, workspace: &WorkspaceIdentity) -> WorkspaceTrust {
+        let scope = if workspace == &self.authorized {
+            &self.full
+        } else {
+            workspace
+        };
+        self.source.resolve(scope).await
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionInheritance {
     pub workspace: WorkspaceIdentity,
@@ -408,6 +428,11 @@ impl SessionWiring {
     pub fn with_workspace_trust_source(mut self, source: Arc<dyn WorkspaceTrustSource>) -> Self {
         self.workspace_config.workspace_trust_source = Some(source);
         self
+    }
+
+    /// Trust provider inherited by this session and its children.
+    pub fn workspace_trust_source(&self) -> Option<&Arc<dyn WorkspaceTrustSource>> {
+        self.workspace_config.workspace_trust_source.as_ref()
     }
 
     pub fn with_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
@@ -2214,6 +2239,15 @@ impl AgentHost {
                     Some(workspace_mutations().lock_for(&authority));
             }
         }
+        if workspace != authorized_workspace {
+            if let Some(source) = wiring.workspace_config.workspace_trust_source.take() {
+                wiring = wiring.with_workspace_trust_source(Arc::new(WorkspaceTrustScope {
+                    source,
+                    authorized: authorized_workspace.clone(),
+                    full: workspace.clone(),
+                }));
+            }
+        }
         wiring.workspace_config.authorized_workspace = Some(authorized_workspace);
         let cwd = workspace
             .roots()
@@ -2963,6 +2997,41 @@ mod tests {
     use agent::PromptProfile;
     use protocol::{ApiBackend, AuthScheme, ConversationItem};
     use tools::AtomicPermission;
+
+    #[tokio::test]
+    async fn workspace_trust_scope_checks_extra_roots_without_expanding_authority() {
+        struct TrustOnly(WorkspaceIdentity);
+        #[async_trait::async_trait]
+        impl WorkspaceTrustSource for TrustOnly {
+            async fn resolve(&self, workspace: &WorkspaceIdentity) -> WorkspaceTrust {
+                if workspace == &self.0 {
+                    WorkspaceTrust::Trusted
+                } else {
+                    WorkspaceTrust::Untrusted
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let authorized = WorkspaceIdentity::new("native".into(), root.clone(), vec![]).unwrap();
+        let full = WorkspaceIdentity::new("native".into(), root.clone(), vec![root.join("extra")])
+            .unwrap();
+        let scoped = WorkspaceTrustScope {
+            source: Arc::new(TrustOnly(authorized.clone())),
+            authorized: authorized.clone(),
+            full: full.clone(),
+        };
+        assert_eq!(scoped.resolve(&authorized).await, WorkspaceTrust::Untrusted);
+        let scoped = WorkspaceTrustScope {
+            source: Arc::new(TrustOnly(full.clone())),
+            ..scoped
+        };
+        assert_eq!(scoped.resolve(&authorized).await, WorkspaceTrust::Trusted);
+        assert_eq!(scoped.resolve(&full).await, WorkspaceTrust::Trusted);
+        assert_eq!(authorized.roots(), std::slice::from_ref(&root));
+        let other = WorkspaceIdentity::new("native".into(), root.join("another"), vec![]).unwrap();
+        assert_eq!(scoped.resolve(&other).await, WorkspaceTrust::Untrusted);
+    }
 
     #[tokio::test]
     async fn pc_final_native_child_aux_applies_root_switch_to_selected_route() {

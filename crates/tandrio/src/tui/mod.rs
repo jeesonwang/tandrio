@@ -15,6 +15,7 @@ mod render;
 mod scrollback;
 mod search_highlight;
 mod slash;
+pub(crate) mod startup_trust;
 mod sticky;
 mod syntax_highlight;
 mod terminal_output;

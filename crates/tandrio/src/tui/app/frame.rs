@@ -32,6 +32,14 @@ impl TuiView {
     }
 
     pub(super) fn draw_frame(&mut self, now: Instant) -> io::Result<()> {
+        self.draw_with_startup_card(now, None)
+    }
+
+    pub(crate) fn draw_with_startup_card(
+        &mut self,
+        now: Instant,
+        startup: Option<&mut crate::tui::startup_trust::TrustCard>,
+    ) -> io::Result<()> {
         let theme = self.theme;
         if let Ok(size) = self.terminal.size() {
             self.width = size.width;
@@ -627,7 +635,7 @@ impl TuiView {
                             .block(block),
                         input_a,
                     );
-                    if input_focused && input_a.height >= 2 {
+                    if input_focused && startup.is_none() && input_a.height >= 2 {
                         let inner = input_a.inner(Margin::new(1, 1));
                         render_text_selection(f, inner, &input_highlights);
                         if inner.width > 0 && inner.height > 0 {
@@ -888,6 +896,9 @@ impl TuiView {
                         toast_line.spans.push(Span::raw(" "));
                     }
                     f.render_widget(Paragraph::new(toast_line), area);
+                }
+                if let Some(card) = startup {
+                    card.render(theme, f);
                 }
             }
         });

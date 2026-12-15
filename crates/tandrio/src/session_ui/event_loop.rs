@@ -441,6 +441,109 @@ pub(crate) fn spawn_crossterm_events(
     rx
 }
 
+/// Only the interactive terminal waits here. No initial prompt has been dispatched yet.
+pub(super) async fn confirm_workspace_trust(
+    handle: &SessionHandle,
+    trust: &super::startup_trust::StartupTrust,
+    path: &std::path::Path,
+    permission: &InteractivePermission,
+    input: &mut mpsc::UnboundedReceiver<CapturedTerminalEvent>,
+    view: &mut crate::tui::TuiView,
+) -> Result<(), i32> {
+    let Some(workspace) = handle.trust_workspace() else {
+        return Ok(());
+    };
+    if handle.workspace_trust().await != shell::WorkspaceTrust::Untrusted {
+        return Ok(());
+    }
+    let pending = match trust.pending_roots(workspace, path).await {
+        Ok(roots) => roots,
+        Err(_) => {
+            trust.restrict(workspace);
+            view.system(
+                "Cannot read workspace choices. Staying restricted.",
+                SystemKind::Error,
+            );
+            return Ok(());
+        }
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    for root in &pending {
+        let mut card =
+            crate::tui::startup_trust::TrustCard::new(root, handle.configured_permission_mode());
+        if workspace.roots().len() > 1 {
+            card.set_directory_scope(workspace.roots().first() != Some(root));
+        }
+        let choice = prompt_workspace_root(&mut card, permission, input, view).await?;
+        if trust.record(workspace, path, root, choice).await.is_err() {
+            view.system(
+                "Could not save workspace choice. This session stays restricted.",
+                SystemKind::Error,
+            );
+            return Ok(());
+        }
+        if choice != Some(true) {
+            return Ok(());
+        }
+    }
+    if !handle
+        .refresh_effective_permission_mode()
+        .await
+        .2
+        .is_trusted()
+    {
+        trust.restrict(workspace);
+        view.system(
+            "Workspace still restricted. Check all workspace roots in your user config.",
+            SystemKind::Error,
+        );
+    }
+    Ok(())
+}
+
+async fn prompt_workspace_root(
+    card: &mut crate::tui::startup_trust::TrustCard,
+    permission: &InteractivePermission,
+    input: &mut mpsc::UnboundedReceiver<CapturedTerminalEvent>,
+    view: &mut crate::tui::TuiView,
+) -> Result<Option<bool>, i32> {
+    use crate::tui::startup_trust::Action;
+    let mut signals = TerminationSignals::new();
+    let id = uuid::Uuid::now_v7();
+    view.draw_with_startup_card(Instant::now(), Some(card))
+        .map_err(|_| 2)?;
+    // Arm only after paint. Already buffered input cannot grant trust or reach the composer.
+    permission.set_presented_prompt(Some(id));
+    let result = loop {
+        let event = tokio::select! {
+            code = signals.recv() => break Err(code),
+            event = input.recv() => match event {
+                Some(captured) if captured.prompt_id == Some(id) || matches!(captured.event, Event::Resize(..)) => captured.event,
+                Some(_) => continue,
+                None => break Err(2),
+            }
+        };
+        match card.handle(event) {
+            Action::Ignore => continue,
+            Action::Exit => break Err(130),
+            Action::Skip => break Ok(None),
+            Action::Choose(trust) => break Ok(Some(trust)),
+            Action::Redraw => {
+                if view
+                    .draw_with_startup_card(Instant::now(), Some(card))
+                    .is_err()
+                {
+                    break Err(2);
+                }
+            }
+        }
+    };
+    permission.set_presented_prompt(None);
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEvents>(
     handle: SessionHandle,

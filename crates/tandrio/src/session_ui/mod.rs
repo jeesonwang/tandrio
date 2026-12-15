@@ -44,6 +44,7 @@ mod rail_tasks;
 mod restore;
 mod runtime;
 mod session_ops;
+mod startup_trust;
 
 #[cfg(test)]
 pub(crate) use rail_tasks::{RailTaskReceipt, RailTaskRefresh};
@@ -243,6 +244,11 @@ pub async fn run_session_ui_with_input_options(
         startup_worktree_rollback,
     } = options;
     let mut wiring = wiring;
+    let startup_trust = if input_rx.is_none() && config_path.is_some() {
+        startup_trust::StartupTrust::install(&mut wiring)
+    } else {
+        None
+    };
     let mut route_memory = RouteMemory::install(&mut wiring, &sampler);
     route_memory.endpoint_inputs = endpoint_inputs;
     let handle = match AgentHost::new_session_with_max_turns(
@@ -338,7 +344,23 @@ pub async fn run_session_ui_with_input_options(
         view.set_show_timestamps(show_timestamps);
         view.replace_items(&items);
         view.reset_usage();
-        let term_rx = spawn_crossterm_events(permission.clone());
+        let mut term_rx = spawn_crossterm_events(permission.clone());
+        if let (Some(path), Some(trust)) = (config_path.as_deref(), startup_trust) {
+            if let Err(code) = event_loop::confirm_workspace_trust(
+                &handle,
+                &trust,
+                path,
+                &permission,
+                &mut term_rx,
+                &mut view,
+            )
+            .await
+            {
+                drop(view);
+                handle_exit(&handle, false).await;
+                return code;
+            }
+        }
         run_session_loop_with_max_turns(
             handle,
             events,

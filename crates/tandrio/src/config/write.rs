@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use protocol::ThinkingLevel;
 
@@ -40,10 +40,20 @@ fn lock_config(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
+// Resolve once before locking. A dangling link is not a missing configuration.
+fn config_target(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => path.canonicalize(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(path.to_owned()),
+        Err(err) => Err(err),
+    }
+}
+
 pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::io::Result<()> {
+    let target = config_target(path)?;
     #[cfg(unix)]
-    let _lock = lock_config(path)?;
-    write_config_atomic_unlocked(path, contents, has_key)
+    let _lock = lock_config(&target)?;
+    write_config_atomic_unlocked(&target, contents, has_key)
 }
 
 fn write_config_atomic_unlocked(path: &Path, contents: &str, has_key: bool) -> std::io::Result<()> {
@@ -51,12 +61,23 @@ fn write_config_atomic_unlocked(path: &Path, contents: &str, has_key: bool) -> s
         std::fs::create_dir_all(parent)?;
     }
 
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match std::fs::metadata(path) {
+            Ok(metadata) => metadata.permissions().mode() & 0o777,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o600,
+            Err(err) => return Err(err),
+        };
+        // Existing key-bearing configs must still be tightened, never widened.
+        std::fs::Permissions::from_mode(if has_key { mode & 0o600 } else { mode })
+    };
     let tmp = path.with_extension(format!("toml.{}.tmp", uuid::Uuid::now_v7().simple()));
     let mut file = {
         let mut options = std::fs::OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
-        if has_key {
+        {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
@@ -64,10 +85,11 @@ fn write_config_atomic_unlocked(path: &Path, contents: &str, has_key: bool) -> s
         let _ = has_key;
         options.open(&tmp)?
     };
-    if let Err(err) = file
-        .write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
+    if let Err(err) = file.write_all(contents.as_bytes()).and_then(|()| {
+        #[cfg(unix)]
+        file.set_permissions(permissions)?;
+        file.sync_all()
+    }) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -91,13 +113,12 @@ fn write_config_atomic_unlocked(path: &Path, contents: &str, has_key: bool) -> s
 
 fn with_config_lock<T>(
     path: &Path,
-    f: impl FnOnce() -> Result<T, ConfigWriteError>,
+    f: impl FnOnce(&Path) -> Result<T, ConfigWriteError>,
 ) -> Result<T, ConfigWriteError> {
+    let target = config_target(path).map_err(|err| ConfigWriteError::Io(err.to_string()))?;
     #[cfg(unix)]
-    let _lock = lock_config(path).map_err(|err| ConfigWriteError::Io(err.to_string()))?;
-    #[cfg(not(unix))]
-    let _ = path;
-    f()
+    let _lock = lock_config(&target).map_err(|err| ConfigWriteError::Io(err.to_string()))?;
+    f(&target)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -121,7 +142,7 @@ pub fn write_skills_disabled(
     name: &str,
     enabled: bool,
 ) -> Result<(), ConfigWriteError> {
-    with_config_lock(path, || {
+    with_config_lock(path, |path| {
         let original = match std::fs::read_to_string(path) {
             Ok(text) => Some(text),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -188,7 +209,7 @@ pub fn write_follow_up_behavior(
     path: &Path,
     behavior: FollowUpBehavior,
 ) -> Result<(), ConfigWriteError> {
-    with_config_lock(path, || {
+    with_config_lock(path, |path| {
         let original = match std::fs::read_to_string(path) {
             Ok(text) => Some(text),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -219,7 +240,7 @@ pub fn write_startup_selection(
     model: &str,
     clear_provider: bool,
 ) -> Result<(), ConfigWriteError> {
-    with_config_lock(path, || {
+    with_config_lock(path, |path| {
         let original = match std::fs::read_to_string(path) {
             Ok(text) => Some(text),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -261,7 +282,7 @@ pub fn write_model_thinking_level(
     if model_id.is_empty() {
         return Err(ConfigWriteError::ModelNotInConfig);
     }
-    with_config_lock(path, || {
+    with_config_lock(path, |path| {
         let original = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -410,26 +431,104 @@ fn write_table_item(
     key: &str,
     value: toml_edit::Item,
 ) -> Result<(), ConfigWriteError> {
-    with_config_lock(path, || {
-        let original = match std::fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
-        };
-        let mut doc = match original.as_deref() {
-            None => toml_edit::DocumentMut::new(),
-            Some(text) => text
-                .parse::<toml_edit::DocumentMut>()
-                .map_err(|_| ConfigWriteError::InvalidToml)?,
-        };
+    edit_table(path, table_name, |table| {
+        table.insert(key, value);
+        Ok(())
+    })
+}
+
+fn edit_table(
+    path: &Path,
+    table_name: &str,
+    edit: impl FnOnce(&mut dyn toml_edit::TableLike) -> Result<(), ConfigWriteError>,
+) -> Result<(), ConfigWriteError> {
+    with_config_lock(path, |path| {
+        let mut doc = read_document(path)?;
         let entry = doc
             .entry(table_name)
             .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-        let table = entry.as_table_mut().ok_or(ConfigWriteError::InvalidToml)?;
-        table[key] = value;
+        edit(
+            entry
+                .as_table_like_mut()
+                .ok_or(ConfigWriteError::InvalidToml)?,
+        )?;
         let has_key = document_has_api_key(&doc);
         write_config_atomic_unlocked(path, &doc.to_string(), has_key)
             .map_err(|err| ConfigWriteError::Io(err.to_string()))
+    })
+}
+
+fn read_document(path: &Path) -> Result<toml_edit::DocumentMut, ConfigWriteError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.parse().map_err(|_| ConfigWriteError::InvalidToml),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(toml_edit::DocumentMut::new()),
+        Err(err) => Err(ConfigWriteError::Io(err.to_string())),
+    }
+}
+
+fn contains_root(
+    table: &dyn toml_edit::TableLike,
+    key: &str,
+    root: &Path,
+) -> Result<bool, ConfigWriteError> {
+    let Some(item) = table.get(key) else {
+        return Ok(false);
+    };
+    let entries = item.as_array().ok_or(ConfigWriteError::InvalidToml)?;
+    let mut found = false;
+    for entry in entries {
+        let path = Path::new(entry.as_str().ok_or(ConfigWriteError::InvalidToml)?);
+        found |= path == root
+            || (path.is_absolute() && path.canonicalize().ok().as_deref() == Some(root));
+    }
+    Ok(found)
+}
+
+/// Restricted roots only suppress the startup question. The trust source alone grants access.
+pub(crate) fn workspace_choice_pending(path: &Path, root: &Path) -> Result<bool, ConfigWriteError> {
+    let doc = read_document(path)?;
+    let Some(item) = doc.get("workspace") else {
+        return Ok(true);
+    };
+    let table = item.as_table_like().ok_or(ConfigWriteError::InvalidToml)?;
+    Ok(!contains_root(table, "restricted_roots", root)?
+        && !contains_root(table, "trusted_roots", root)?)
+}
+
+pub(crate) fn write_workspace_choice(
+    path: &Path,
+    root: &Path,
+    trust: bool,
+) -> Result<(), ConfigWriteError> {
+    edit_table(path, "workspace", |table| {
+        if !root.is_absolute()
+            || !root.is_dir()
+            || root.canonicalize().ok().as_deref() != Some(root)
+        {
+            return Err(ConfigWriteError::Session("Workspace path changed".into()));
+        }
+        let (key, other) = if trust {
+            ("trusted_roots", "restricted_roots")
+        } else {
+            ("restricted_roots", "trusted_roots")
+        };
+        if contains_root(table, other, root)? {
+            return Err(ConfigWriteError::Session(
+                "Workspace choice changed in another session".into(),
+            ));
+        }
+        if !contains_root(table, key, root)? {
+            let entries = table
+                .entry(key)
+                .or_insert(toml_edit::value(toml_edit::Array::new()));
+            entries
+                .as_array_mut()
+                .ok_or(ConfigWriteError::InvalidToml)?
+                .push(root.to_str().ok_or_else(|| {
+                    ConfigWriteError::Session("Workspace path is not UTF-8".into())
+                })?);
+        }
+        Ok(())
     })
 }
 
@@ -438,7 +537,7 @@ fn write_top_level_item(
     key: &str,
     value: toml_edit::Item,
 ) -> Result<(), ConfigWriteError> {
-    with_config_lock(path, || {
+    with_config_lock(path, |path| {
         let original = match std::fs::read_to_string(path) {
             Ok(text) => Some(text),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
