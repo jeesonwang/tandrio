@@ -658,7 +658,7 @@ impl Respond for ChatResponder {
 
         if is_compaction {
             self.state.compaction_count.fetch_add(1, Ordering::SeqCst);
-            self.state.compaction_notify.notify_waiters();
+            self.state.compaction_notify.notify_one();
             if self.state.fail_compaction.load(Ordering::SeqCst) {
                 return ResponseTemplate::new(400).set_body_json(serde_json::json!({
                     "error": {
@@ -703,13 +703,25 @@ impl Respond for ChatResponder {
     }
 }
 
-fn write_pty_config(home_dir: &Path, server_uri: &str, small_window: u64, small_max_out: u32) {
+fn write_pty_config(
+    home_dir: &Path,
+    cwd: &Path,
+    server_uri: &str,
+    small_window: u64,
+    small_max_out: u32,
+) {
+    // Start at the model footer with a recorded choice for this temporary
+    // workspace. Model switching does not require granting workspace trust.
+    let work_root = cwd.canonicalize().expect("canonical PTY workspace");
     let config_dir = home_dir.join(".tandrio");
     fs::create_dir_all(&config_dir).expect("create .tandrio dir");
     let config_toml = format!(
         r#"
 provider = "openai"
 model = "big-model"
+
+[workspace]
+restricted_roots = [{work_root:?}]
 
 [[providers]]
 id = "openai"
@@ -761,7 +773,7 @@ async fn pty_interactive_model_switch_compacts_cancels_and_completes() {
 
     let home = TempDir::new().expect("home tempdir");
     let cwd = TempDir::new().expect("cwd tempdir");
-    write_pty_config(home.path(), &server.uri(), 8192, 1024);
+    write_pty_config(home.path(), cwd.path(), &server.uri(), 8192, 1024);
 
     let mut pty = PtySession::spawn(home.path(), cwd.path());
     pty.wait_for_screen(Duration::from_secs(10), "initial footer", |_, footer| {
@@ -905,7 +917,7 @@ async fn pty_unknown_window_and_error_notices() {
 
         let home = TempDir::new().expect("home");
         let cwd = TempDir::new().expect("cwd");
-        write_pty_config(home.path(), &server.uri(), 8192, 1024);
+        write_pty_config(home.path(), cwd.path(), &server.uri(), 8192, 1024);
 
         let mut pty = PtySession::spawn(home.path(), cwd.path());
         pty.wait_for_screen(Duration::from_secs(10), "initial footer", |_, footer| {
@@ -964,7 +976,7 @@ async fn pty_unknown_window_and_error_notices() {
 
         let home = TempDir::new().expect("home");
         let cwd = TempDir::new().expect("cwd");
-        write_pty_config(home.path(), &server.uri(), 8192, 1024);
+        write_pty_config(home.path(), cwd.path(), &server.uri(), 8192, 1024);
 
         let mut pty = PtySession::spawn(home.path(), cwd.path());
         pty.wait_for_screen(Duration::from_secs(10), "initial footer", |_, footer| {
@@ -1030,7 +1042,7 @@ async fn pty_unknown_window_and_error_notices() {
 
         let home = TempDir::new().expect("home");
         let cwd = TempDir::new().expect("cwd");
-        write_pty_config(home.path(), &server.uri(), 8192, 1024);
+        write_pty_config(home.path(), cwd.path(), &server.uri(), 8192, 1024);
 
         let mut pty = PtySession::spawn(home.path(), cwd.path());
         pty.wait_for_screen(Duration::from_secs(10), "initial footer", |_, footer| {
