@@ -31,7 +31,8 @@ use crate::subagents::inbox::DeliveryTiming;
 use crate::subagents::store::SubagentStore;
 use crate::subagents::taint::{TurnEffectKind, TurnEffectState};
 use crate::subagents::tree::{
-    IdempotencyKey, OpAdmission, OpFingerprint, PathEntry, TreeNode, TreeState,
+    CachedOpResult, IdempotencyKey, OpAdmission, OpFingerprint, OpWaiter, PathEntry, TreeNode,
+    TreeState,
 };
 use crate::subagents::SubagentBoot;
 use crate::SpawnPause;
@@ -336,12 +337,29 @@ impl TreeHarness {
         }
     }
 
+    fn pending_op(&self, call_id: &str) -> Option<OpWaiter> {
+        self.manager
+            .shared
+            .tree
+            .lock()
+            .unwrap()
+            .in_flight_op_for_test(&IdempotencyKey::new(&self.root_id, call_id))
+    }
+
     fn begin_root_checkpoint(&self, idx: u64) {
         self.root_handle
             .rewind_state()
             .expect("root rewind state")
             .begin_prompt(idx);
     }
+}
+
+// Inbox cleanup precedes async taint rollback. A fresh retry is only safe
+// once the original operation has published its result and released the key.
+async fn wait_for_op(mut waiter: OpWaiter) -> Result<CachedOpResult, SubagentError> {
+    tokio::time::timeout(Duration::from_secs(3), waiter.wait())
+        .await
+        .expect("detached send cleanup did not settle the operation")
 }
 
 async fn wait_for_status(
@@ -1957,6 +1975,7 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
     }
 
     // Abort/drop the Steer Future before the actor reads DrainAgentInbox(true).
+    let steer_op = h.pending_op("d-wake-pre").unwrap();
     steer_pre_drop.abort();
     let _ = steer_pre_drop.await;
 
@@ -1984,6 +2003,7 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
     );
 
     // Retrying with the same call_id succeeds freshly (ops_table rolled back cleanly).
+    assert_eq!(wait_for_op(steer_op).await, Err(SubagentError::Cancelled));
     h.manager
         .send_agent_message(
             &h.root_id,
@@ -2082,19 +2102,26 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
         .await
     });
     gate_pre_note.entered.notified().await;
+    let rollback = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_rollback_taint_gate(Some(rollback.clone()));
     note_pre_drop.abort();
     let _ = note_pre_drop.await;
     gate_pre_note.release.notify_waiters();
     h.manager.set_test_gate(None);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while h.manager.in_flight_delivery_count(&build_sid) != 0
-        || h.manager.pending_inbox_len(&build_sid) != 0
-    {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    h.manager
+    // Reproduce the interval where the inbox is empty but an overlapping
+    // send would still join the cancelled attempt.
+    tokio::time::timeout(Duration::from_secs(3), rollback.entered.notified())
+        .await
+        .expect("idle note reached taint rollback");
+    assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+    assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
+    let note_op = h.pending_op("d-note-pre").unwrap();
+    h.manager.set_rollback_taint_gate(None);
+    rollback.release.notify_waiters();
+    assert_eq!(wait_for_op(note_op).await, Err(SubagentError::Cancelled));
+    let retry = h
+        .manager
         .send_agent_message(
             &h.root_id,
             "/root/build",
@@ -2106,6 +2133,7 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
         )
         .await
         .unwrap();
+    assert!(retry.accepted);
 
     let gate_post_note = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
     h.manager.set_test_gate(Some(gate_post_note.clone()));
@@ -2446,18 +2474,18 @@ async fn send_note_inner_drop_mid_pending_check_commits_flushed_and_preserves_li
     });
 
     check_gate_b.entered.notified().await;
+    let note_op = h.pending_op("d-note-drop-b").unwrap();
     note_b.abort();
     let _ = note_b.await;
     h.manager.set_pending_check_gate(None);
     check_gate_b.release.notify_waiters();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while h.manager.in_flight_delivery_count(&build_sid) > 0
-        || h.manager.pending_inbox_len(&build_sid) > 0
-    {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    assert_eq!(
+        wait_for_op(note_op).await,
+        Err(SubagentError::Runtime("transient drain error".into()))
+    );
+    assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+    assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
 
     let snap_b = h.manager.snapshot(&build_sid).unwrap();
     assert_eq!(
@@ -2468,29 +2496,19 @@ async fn send_note_inner_drop_mid_pending_check_commits_flushed_and_preserves_li
     assert!(snap_b.resident);
 
     // Retry with the same call_id now runs against the exact same healthy child actor (no reload).
-    // Note `op_guard.rollback` runs after `taint.rollback_pre_accept().await`, so wait briefly
-    // if an immediate retry hits `OpAdmission::Waiter` and observes the dropped attempt's error.
-    let retry_b = loop {
-        match h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Note,
-                "note-b-transient-err".to_string(),
-                Some("t1"),
-                "d-note-drop-b",
-                &cancel,
-            )
-            .await
-        {
-            Ok(res) => break res,
-            Err(SubagentError::Runtime(msg)) if msg == "transient drain error" => {
-                tokio::task::yield_now().await;
-            }
-            Err(other) => panic!("unexpected retry_b error: {other:?}"),
-        }
-    };
+    let retry_b = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Note,
+            "note-b-transient-err".to_string(),
+            Some("t1"),
+            "d-note-drop-b",
+            &cancel,
+        )
+        .await
+        .unwrap();
     assert!(retry_b.accepted);
     assert_eq!(
         h.created_count.load(Ordering::SeqCst),
@@ -2737,11 +2755,15 @@ async fn wake_idle_accept_send_eliminates_actor_turn_toctou_across_drop_and_canc
             let _ = send_task.await;
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.in_flight_delivery_count(&build_sid) > 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(2)).await;
+        // An aborted task may never have started, or its detached cleanup
+        // may still be deciding whether the actor accepted the message.
+        if let Some(op) = h.pending_op(&call_id) {
+            assert!(matches!(
+                wait_for_op(op).await,
+                Ok(CachedOpResult::Send(_)) | Err(SubagentError::Cancelled)
+            ));
         }
+        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
         let (s_tx, s_rx) = tokio::sync::oneshot::channel();
         build_ref
             .command_sender()
@@ -3135,8 +3157,10 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
 
     // Releasing `taint_gate` lets the detached `rollback_now` task finish `taint.rollback_pre_accept()`
     // and roll back `d-drop-mid-taint-first`, so retrying it executes cleanly.
+    let first_op = h.pending_op("d-drop-mid-taint-first").unwrap();
     taint_gate.release.notify_waiters();
-    let retry = match h
+    assert_eq!(wait_for_op(first_op).await, Err(SubagentError::Cancelled));
+    let retry = h
         .manager
         .send_agent_message(
             &h.root_id,
@@ -3148,23 +3172,7 @@ async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake(
             &cancel,
         )
         .await
-    {
-        Ok(res) => res,
-        Err(SubagentError::Cancelled) => h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Queue,
-                "dropped-mid-taint-first".to_string(),
-                Some("t1"),
-                "d-drop-mid-taint-first",
-                &cancel,
-            )
-            .await
-            .unwrap(),
-        Err(other) => panic!("unexpected retry error: {other:?}"),
-    };
+        .unwrap();
     assert!(retry.accepted);
     let retry = wait_for_published_result(&h.manager, &build_sid, "retry-after-abort-ok").await;
     assert_ne!(retry.last_turn_id, snap.last_turn_id);

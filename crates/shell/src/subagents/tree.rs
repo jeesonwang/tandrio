@@ -2492,6 +2492,15 @@ impl TreeState {
         }
     }
 
+    /// Observe an existing attempt without admitting a new one if it already settled.
+    #[cfg(test)]
+    pub(super) fn in_flight_op_for_test(&self, key: &IdempotencyKey) -> Option<OpWaiter> {
+        match self.ops_table.get(key)? {
+            OpEntry::InFlight { tx, .. } => Some(OpWaiter { rx: tx.subscribe() }),
+            OpEntry::Accepted { .. } => None,
+        }
+    }
+
     #[cfg(test)]
     pub fn active_turn_initiator_for_test(
         &self,
