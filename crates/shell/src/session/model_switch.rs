@@ -632,6 +632,8 @@ impl super::actor::SessionActor {
             && self.turn_ctx.provider_scope.model == model_id;
         if same
             && !self.turn_ctx.sampling_blocked
+            && self.turn_ctx.reasoning == target.reasoning
+            && self.turn_ctx.thinking_map == target.thinking_map
             && self.turn_ctx.sampler.current_endpoint() == target.endpoint
         {
             self.bind_catalog_provider_origin();

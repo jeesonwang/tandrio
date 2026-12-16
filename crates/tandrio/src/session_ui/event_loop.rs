@@ -1190,7 +1190,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     Some(Ok(Ok(summary))) if summary.contains(" (partial errors: ") => {
                         session_operation_error(view, &format!("Reload partially failed: {summary}"));
                     }
-                    Some(Ok(Ok(summary))) => ephemeral_info(view, &summary, ToastKind::Info),
+                    Some(Ok(Ok(summary))) => rt.finish_resources_reload(summary, view).await,
                     Some(Ok(Err(err))) => session_operation_error(view, &err),
                     Some(Err(_)) | None => session_operation_error(view, "reload failed"),
                 }

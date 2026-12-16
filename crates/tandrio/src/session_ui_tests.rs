@@ -9360,6 +9360,167 @@ async fn resources_reload_notifications_follow_the_view_output_channel() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resources_reload_applies_active_provider_to_next_request_and_keeps_last_good_route() {
+    use clap::Parser;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = format!(
+        r#"
+model = "relay/team/current"
+[[providers]]
+id = "relay"
+base_url = "{}/old"
+api = "chat_completions"
+auth = "none"
+model_discovery = false
+headers = {{ "User-Agent" = "test/old" }}
+models = [
+    {{ id = "team/current", context_window = 96000, reasoning = false }},
+    {{ id = "other" }},
+]
+"#,
+        server.uri()
+    );
+    std::fs::write(&path, &config).unwrap();
+    let cli = crate::Cli::try_parse_from(["tandrio"]).unwrap();
+    let cfg = crate::load_config_from_path(&cli, &crate::EnvSnapshot::default(), &path).unwrap();
+    let wiring = crate::session_wiring_from_app_config(
+        &cfg,
+        dir.path(),
+        ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+    )
+    .unwrap();
+    let sampler =
+        shell::sampler_config_from_route(wiring.routing().active_route.as_ref().unwrap(), 85)
+            .unwrap();
+    let memory = crate::session_ui::RouteMemory::from_wiring(&wiring, &sampler);
+    let session = dir.path().join("session.jsonl");
+    std::fs::write(&session, "").unwrap();
+    let handle = AgentHost::new_session(
+        dir.path().into(),
+        sampler.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(session),
+        wiring,
+    )
+    .await
+    .unwrap();
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    view.hosted = true;
+    let toasts = view.toasts.clone();
+    let ended = view.turn_ended.clone();
+    let config_path = path.clone();
+    let route_memory = memory.clone();
+    let ui = tokio::spawn(async move {
+        crate::session_ui::run_session_loop_with_max_turns(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            Some(input_rx),
+            None,
+            None,
+            sampler,
+            None,
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            Some(config_path),
+            FollowUpBehavior::Queue,
+            None,
+            None,
+            Arc::new(AtomicU8::new(85)),
+            ThemePreference::Oscura,
+            RunEditCards::Expanded,
+            ShowTimestamps::On,
+            route_memory,
+            Some(cfg.catalog),
+            None,
+            crate::WorktreeConfig::default(),
+            Vec::new(),
+            &mut view,
+        )
+        .await
+    });
+
+    let updated = config
+        .replace("/old", "/new")
+        .replace("96000", "128000")
+        .replace("relay/team/current", "relay/other");
+    let reasoning_only = updated.replace(
+        "reasoning = false",
+        r#"reasoning = true, thinking_level_map = { low = "low" }"#,
+    );
+    let removed = updated.replace("team/current", "replacement");
+    for (text, notice, expected_reasoning) in [
+        (updated.as_str(), "providers and models", false),
+        (reasoning_only.as_str(), "providers and models", true),
+        ("[[broken", "config.toml", true),
+        (removed.as_str(), "current model missing", true),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        toasts.lock().unwrap().clear();
+        input_tx.send(InputEvent::Line("/reload".into())).unwrap();
+        wait_until(
+            || {
+                toasts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|message| message.contains(notice))
+            },
+            notice,
+        )
+        .await;
+        let live = memory.live.lock().unwrap();
+        assert_eq!(live.route_name, "relay");
+        assert_eq!(live.model_id, "team/current");
+        assert_eq!(live.endpoint.context_window, 128000);
+        assert_eq!(live.reasoning, expected_reasoning);
+    }
+    assert!(memory
+        .routes()
+        .iter()
+        .any(|route| route.model_id == "replacement"));
+    input_tx.send(InputEvent::Line("hello".into())).unwrap();
+    wait_until(|| ended.load(Ordering::SeqCst) == 1, "HTTP turn").await;
+    let requests = server.received_requests().await.unwrap();
+    let request = requests
+        .iter()
+        .find(|request| {
+            let body = request.body_json::<serde_json::Value>().unwrap();
+            body["stream"] == true
+                && body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| message["role"] == "user" && message["content"] == "hello")
+        })
+        .expect("streaming user turn");
+    assert_eq!(request.url.path(), "/new/chat/completions");
+    assert_eq!(request.headers["user-agent"], "test/new");
+    assert_eq!(
+        request.body_json::<serde_json::Value>().unwrap()["model"],
+        "team/current"
+    );
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), ui).await.unwrap().unwrap(),
+        0
+    );
+}
+
 #[tokio::test]
 async fn resources_reload_busy_preserves_the_pending_receiver_and_output_channel() {
     for hosted in [false, true] {

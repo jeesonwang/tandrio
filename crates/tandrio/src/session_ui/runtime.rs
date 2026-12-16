@@ -505,7 +505,7 @@ pub(crate) struct RouteMemory {
     catalog: SharedRouteCatalog,
     pub live_config: LiveRouteConfig,
     pub startup_origin: Option<ProviderOrigin>,
-    /// Startup `--api` / `--base-url` / env overrides reapplied on `/model` reload.
+    /// Startup `--api` / `--base-url` / env overrides reapplied by `/model` and `/reload`.
     pub endpoint_inputs: ProcessEndpointInputs,
     pub small_model: SmallModelRoute,
 }
@@ -718,6 +718,7 @@ pub(crate) struct PendingModelSwitch {
     pub(crate) same: bool,
     pub(crate) endpoint_changed: bool,
     pub(crate) matched_route: Option<shell::RouteSnapshot>,
+    pub(crate) reload_summary: Option<String>,
     pub(crate) rx: oneshot::Receiver<Result<shell::ModelSwitchSuccess, shell::ModelSwitchError>>,
 }
 

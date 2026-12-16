@@ -169,7 +169,7 @@ const COMMANDS: &[SlashEntry] = &[
     },
     SlashEntry {
         command: "/reload",
-        help: "Reload AGENTS.md, skills, and subagent roles",
+        help: "Reload providers, models, AGENTS.md, skills, and subagent roles",
         tab: "/reload ",
         ghost: "",
     },
@@ -837,7 +837,7 @@ mod tests {
                 ),
                 (
                     "/reload",
-                    "Reload AGENTS.md, skills, and subagent roles",
+                    "Reload providers, models, AGENTS.md, skills, and subagent roles",
                     "/reload ",
                     ""
                 ),

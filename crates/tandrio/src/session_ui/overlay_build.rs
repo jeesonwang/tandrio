@@ -706,13 +706,6 @@ fn refresh_status_windows(
     status.accepts_images = route.endpoint.accepts_images;
 }
 
-fn catalog_has_model(catalog: &ProviderCatalog, route_name: &str, model_id: &str) -> bool {
-    catalog.providers.iter().any(|provider| {
-        provider.route_name == route_name
-            && provider.models.iter().any(|model| model.id == model_id)
-    })
-}
-
 pub(crate) fn model_notice(view: &mut dyn SessionView, text: &str) {
     if view.hosts_overlays() {
         view.toast(text, Duration::from_secs(2), ToastKind::Danger);
@@ -738,6 +731,7 @@ pub(crate) fn session_operation_error(view: &mut dyn SessionView, text: &str) {
 }
 
 pub(super) struct ReloadedCatalog {
+    catalog: ProviderCatalog,
     origins: BTreeMap<String, ProviderOrigin>,
     pub(super) preserved_endpoint: Option<sampler::EndpointUpdate>,
 }
@@ -751,7 +745,7 @@ pub(crate) fn reload_model_catalog(
     view: &mut dyn SessionView,
 ) -> bool {
     let mut shown_warnings = HashSet::new();
-    reload_model_catalog_with_origins(
+    let Some(loaded) = reload_model_catalog_with_origins(
         path,
         current_model,
         catalog,
@@ -759,8 +753,11 @@ pub(crate) fn reload_model_catalog(
         None,
         &mut shown_warnings,
         view,
-    )
-    .is_some()
+    ) else {
+        return false;
+    };
+    *catalog = loaded.catalog;
+    true
 }
 
 pub(super) fn reload_model_catalog_with_origins(
@@ -847,8 +844,8 @@ pub(super) fn reload_model_catalog_with_origins(
                     model_notice(view, warning);
                 }
             }
-            *catalog = loaded;
             Some(ReloadedCatalog {
+                catalog: loaded,
                 origins,
                 preserved_endpoint,
             })
@@ -955,6 +952,136 @@ pub(crate) async fn handle_model_command(
     }
 }
 
+/// Publish the picker and child routes only after the session accepts the catalog.
+/// The active endpoint is bound separately by a confirmed model switch.
+async fn refresh_model_routes<'a>(
+    handle: &SessionHandle,
+    config_path: Option<&Path>,
+    catalog: &'a mut ProviderCatalog,
+    shown_warnings: &mut HashSet<String>,
+    memory: &RouteMemory,
+    status: &mut StatusSnapshot,
+    view: &mut dyn SessionView,
+) -> Option<&'a ModelCapabilities> {
+    let inputs = &memory.endpoint_inputs;
+    let reloaded = reload_model_catalog_with_origins(
+        config_path,
+        &status.model_id,
+        catalog,
+        inputs,
+        Some(&memory.configuration_for_call(false).chosen),
+        shown_warnings,
+        view,
+    )?;
+    let mut routes = route_snapshots_from_catalog(&reloaded.catalog);
+    // A missing file projects the active route, including session-only fields.
+    if let (Some(endpoint), Some(route)) = (reloaded.preserved_endpoint, routes.first_mut()) {
+        route.endpoint = endpoint;
+    }
+    preserve_startup_windows(&mut routes, &memory.startup, inputs);
+    let default_level = reloaded.catalog.default_thinking_level;
+    let cache_enabled = reloaded.catalog.prompt_cache_enabled;
+    if let Err(err) = handle
+        .replace_routes_with_provider_origins(
+            routes.clone(),
+            default_level,
+            memory.route_catalog_origins(reloaded.origins.clone(), None, Some(cache_enabled)),
+        )
+        .await
+    {
+        model_notice(view, &format!("failed to update routes: {err}"));
+        return None;
+    }
+    *catalog = reloaded.catalog;
+    sampler::invalidate_header_commands();
+    memory.set_catalog_with_provider_origins(
+        routes,
+        default_level,
+        reloaded.origins,
+        cache_enabled,
+    );
+    status.prompt_cache_enabled = memory
+        .configuration_for_call(false)
+        .chosen
+        .endpoint
+        .prompt_cache
+        .enabled;
+    publish_model_footer(view, status, catalog);
+    status.model = display_model_label(catalog, &status.route_name, &status.model_id);
+    let current = catalog
+        .providers
+        .iter()
+        .find(|provider| provider.route_name == status.route_name)
+        .and_then(|provider| {
+            provider
+                .models
+                .iter()
+                .find(|model| model.id == status.model_id)
+        });
+    if current.is_none() {
+        model_notice(view, "current model missing");
+    }
+    current
+}
+
+impl SessionRuntime {
+    pub(super) async fn finish_resources_reload(
+        &mut self,
+        summary: String,
+        view: &mut dyn SessionView,
+    ) {
+        let Some(path) = self.config_path.as_deref() else {
+            ephemeral_info(view, &summary, ToastKind::Info);
+            return;
+        };
+        if matches!(tokio::fs::try_exists(path).await, Ok(false)) {
+            ephemeral_info(view, &summary, ToastKind::Info);
+            return;
+        }
+        // A prompt submitted during the resource scan can already be running.
+        if session_busy(
+            &self.queue,
+            &self.compact_rx,
+            &self.rewind_rx,
+            &self.pending_model_switch,
+        ) {
+            session_operation_error(
+                view,
+                "Session busy. Retry /reload to apply provider changes.",
+            );
+            return;
+        }
+        let Some(model) = refresh_model_routes(
+            &self.handle,
+            Some(path),
+            &mut self.catalog,
+            &mut self.shown_config_warnings,
+            &self.route_memory,
+            &mut self.status,
+            view,
+        )
+        .await
+        else {
+            return;
+        };
+
+        // Keep the exact session selection even if the startup model changed.
+        let resolved = ResolvedModel {
+            route_name: self.status.route_name.clone(),
+            model: model.clone(),
+        };
+        self.pending_model_switch = submit_model_switch(
+            &self.handle,
+            resolved,
+            &self.catalog,
+            &self.route_memory,
+            &self.status,
+            Some(summary),
+            view,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_model_switch(
     handle: &SessionHandle,
@@ -976,116 +1103,28 @@ pub(crate) async fn start_model_switch(
         model_notice(view, "Model switch already in progress");
         return None;
     }
-    match id {
-        None => {
-            let inputs = memory.endpoint_inputs.clone();
-            let reloaded = reload_model_catalog_with_origins(
-                config_path,
-                &status.model_id,
-                catalog,
-                &inputs,
-                Some(&memory.configuration_for_call(false).chosen),
-                shown_warnings,
-                view,
-            );
-            if let Some(reloaded) = reloaded {
-                let mut routes = route_snapshots_from_catalog(catalog);
-                // With no config the picker is a projection of the active route.
-                // Rebuilding it from catalog fields loses session-only values such as command_cwd.
-                if let (Some(endpoint), Some(route)) =
-                    (reloaded.preserved_endpoint, routes.first_mut())
-                {
-                    route.endpoint = endpoint;
-                }
-                preserve_startup_windows(&mut routes, &memory.startup, &inputs);
-                let default_level = catalog.default_thinking_level;
-                if let Err(err) = handle
-                    .replace_routes_with_provider_origins(
-                        routes.clone(),
-                        default_level,
-                        memory.route_catalog_origins(
-                            reloaded.origins.clone(),
-                            None,
-                            Some(catalog.prompt_cache_enabled),
-                        ),
-                    )
-                    .await
-                {
-                    model_notice(view, &format!("failed to update routes: {err}"));
-                    return None;
-                }
-                sampler::invalidate_header_commands();
-                memory.set_catalog_with_provider_origins(
-                    routes,
-                    default_level,
-                    reloaded.origins,
-                    catalog.prompt_cache_enabled,
-                );
-                status.prompt_cache_enabled = memory
-                    .configuration_for_call(false)
-                    .chosen
-                    .endpoint
-                    .prompt_cache
-                    .enabled;
-                if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
-                    model_notice(view, "current model missing");
-                }
-                publish_model_footer(view, status, catalog);
-                status.model = display_model_label(catalog, &status.route_name, &status.model_id);
-            }
-            let (current, entries) =
-                model_overlay_from(catalog, &status.route_name, &status.model_id);
-            if view.overlay(OverlayCommand::Open(OverlayOpen::Model {
-                current: current.clone(),
-                entries: entries.clone(),
-            })) == OverlayAck::Unhosted
-            {
-                dump_model_catalog(view, &current, &entries);
-            }
-            None
+    let Some(id) = id else {
+        refresh_model_routes(
+            handle,
+            config_path,
+            catalog,
+            shown_warnings,
+            memory,
+            status,
+            view,
+        )
+        .await;
+        let (current, entries) = model_overlay_from(catalog, &status.route_name, &status.model_id);
+        if view.overlay(OverlayCommand::Open(OverlayOpen::Model {
+            current: current.clone(),
+            entries: entries.clone(),
+        })) == OverlayAck::Unhosted
+        {
+            dump_model_catalog(view, &current, &entries);
         }
-        Some(id) => {
-            let routes = memory.routes();
-            start_model_switch_id(
-                handle,
-                &id,
-                pending_model_switch,
-                queue,
-                compact_rx,
-                rewind_rx,
-                skills_rx,
-                reload_rx,
-                catalog,
-                &routes,
-                memory,
-                status,
-                view,
-            )
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn start_model_switch_id(
-    handle: &SessionHandle,
-    id: &str,
-    pending_model_switch: &Option<PendingModelSwitch>,
-    queue: &PromptQueueView,
-    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<crate::session_ui::runtime::RewindOperation>,
-    skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
-    reload_rx: &Option<oneshot::Receiver<Result<String, String>>>,
-    catalog: &ProviderCatalog,
-    routes: &[shell::RouteSnapshot],
-    memory: &RouteMemory,
-    status: &StatusSnapshot,
-    view: &mut dyn SessionView,
-) -> Option<PendingModelSwitch> {
-    if pending_model_switch.is_some() {
-        model_notice(view, "Model switch already in progress");
         return None;
-    }
-    let resolved = match resolve_model_token(catalog, id) {
+    };
+    let resolved = match resolve_model_token(catalog, &id) {
         Ok(resolved) => resolved,
         Err(ModelTokenError::Unknown { token }) if token_is_current_session(&token, status) => {
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
@@ -1103,18 +1142,31 @@ fn start_model_switch_id(
             return None;
         }
     };
-    let same = status.route_name == resolved.route_name && status.model_id == resolved.model.id;
     if session_busy(queue, compact_rx, rewind_rx, pending_model_switch)
         || skills_rx.is_some()
         || reload_rx.is_some()
     {
-        if same {
+        if status.route_name == resolved.route_name && status.model_id == resolved.model.id {
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
         } else {
             model_notice(view, "busy");
         }
         return None;
     }
+    submit_model_switch(handle, resolved, catalog, memory, status, None, view)
+}
+
+fn submit_model_switch(
+    handle: &SessionHandle,
+    resolved: ResolvedModel,
+    catalog: &ProviderCatalog,
+    memory: &RouteMemory,
+    status: &StatusSnapshot,
+    reload_summary: Option<String>,
+    view: &mut dyn SessionView,
+) -> Option<PendingModelSwitch> {
+    let same = status.route_name == resolved.route_name && status.model_id == resolved.model.id;
+    let routes = memory.routes();
     let current_endpoint = memory
         .live
         .lock()
@@ -1146,6 +1198,7 @@ fn start_model_switch_id(
         same,
         endpoint_changed,
         matched_route: matched.cloned(),
+        reload_summary,
         rx,
     })
 }
@@ -1206,6 +1259,7 @@ fn finish_model_switch_with_routes(
         same,
         endpoint_changed,
         matched_route,
+        reload_summary,
         ..
     } = pending;
     let matched = matched_route.as_ref();
@@ -1241,6 +1295,10 @@ fn finish_model_switch_with_routes(
                 && m.thinking_map == live.thinking_map
         });
     if live_matches_success {
+        if status.thinking_map != live.thinking_map {
+            status.thinking_map = live.thinking_map;
+            status.thinking = live.startup_thinking;
+        }
         status.accepts_images = live.endpoint.accepts_images;
         status.prompt_cache_enabled = live.endpoint.prompt_cache.enabled;
         status.max_completion_tokens = live.endpoint.max_completion_tokens;
@@ -1263,7 +1321,20 @@ fn finish_model_switch_with_routes(
         publish_model_footer(view, status, catalog);
     }
     view.set_context_window(status.context_window);
-    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
+    if let Some(summary) = reload_summary {
+        let message = if summary == "Nothing changed" {
+            "Reloaded providers and models".to_string()
+        } else {
+            format!("{summary}, providers and models")
+        };
+        ephemeral_info(
+            view,
+            &format!("{message}. Restart for startup-only settings."),
+            ToastKind::Info,
+        );
+    } else {
+        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
+    }
     if (!same || label_changed) && !view.hosts_overlays() {
         view.system(&format!("model {}", status.model), SystemKind::Info);
     }
