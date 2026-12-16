@@ -1052,11 +1052,7 @@ impl OverlayHost {
                 .as_ref()
                 .map(|_| permissions::PERMISSION_CHOICES.len())
                 .unwrap_or(0),
-            fork_rows: self
-                .fork
-                .as_ref()
-                .map(|_| fork::FORK_CHOICE_COUNT)
-                .unwrap_or(0),
+            fork_rows: self.fork.as_ref().map(|_| fork::BODY_ROWS).unwrap_or(0),
             rename_rows: self.rename.as_ref().map(|_| 1).unwrap_or(0),
             rewind_rows: self
                 .rewind

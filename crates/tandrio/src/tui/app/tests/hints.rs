@@ -372,7 +372,11 @@ fn mode_pickers_advertise_navigation_select_and_close() {
         None,
         false,
     ));
-    assert_eq!(action_text(&v, 80), "↑/↓ select · Enter choose · Esc close");
+    assert_eq!(
+        action_text(&v, 80),
+        "↑/↓ select · Space remember · Enter confirm · Esc cancel"
+    );
+    assert_eq!(action_text(&v, 40), "↑/↓ · Space remember · Enter · Esc");
     v.overlays.fork = None;
 }
 

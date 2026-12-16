@@ -664,10 +664,8 @@ impl TuiView {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
-                        if idx < fork_overlay::FORK_CHOICE_COUNT {
-                            overlay.selected = idx;
-                            self.dirty = true;
-                        }
+                        fork_overlay::click(overlay, idx);
+                        self.dirty = true;
                     }
                 } else if let Some(history) = self.overlays.prompt_history.as_ref() {
                     if let Some(&(idx, _)) =

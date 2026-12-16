@@ -20,6 +20,7 @@ impl TuiView {
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.permissions.is_some()
+            || self.overlays.fork.is_some()
             || self.overlays.subagents.is_some()
             || self
                 .overlays
@@ -312,9 +313,9 @@ impl TuiView {
                     None => "Fork session".to_string(),
                 },
             };
-            card_body_lines = fork_overlay::render(self.theme, overlay, inner_w);
-            let n = card_body_lines.len();
-            card_layout = Some(layout_card(screen.card, 0, n, 0, 0));
+            let (lines, layout) = fork_overlay::render(self.theme, overlay, inner_w, screen.card);
+            card_body_lines = lines;
+            card_layout = Some(layout);
             card_selected = Some(selected);
         } else if let Some(overlay) = self
             .overlays

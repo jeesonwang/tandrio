@@ -20,6 +20,7 @@ With the default **Steer** setting, pressing Enter adds your guidance to the cur
 
 ## Navigating dialogs
 
+- In a Git repository, `/new` and `/fork` let you choose the current directory or a new Git worktree. A new worktree starts at HEAD and leaves uncommitted changes in the original directory. Use ↑/↓ to choose and Enter to confirm. Press Space or click the checkbox before confirming to remember the choice for both commands. Esc cancels without saving. Set **Worktree mode** to `ask` in `/settings` to see the picker again.
 - If an approval interrupts a draft, search or rename, you can keep typing or pasting. Enter won’t submit the text or approve the action. Press Tab or click a choice to focus the approval. After you decide, your draft or editor is still there.
 - When Auto asks for manual review, press → for the original diagnostic and ← to collapse it. Ctrl+F also toggles details. If the action is out of view, follow the Page Up, Page Down or resize hint to review it before approving. You can still deny the action with Esc while focused on the approval.
 - Live messages, restored conversations and session details use local 24-hour time. Restored messages from yesterday show `Yesterday` (`Yday` in a narrow space). Older messages include the month and day.

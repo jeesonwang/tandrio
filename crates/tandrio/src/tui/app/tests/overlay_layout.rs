@@ -391,7 +391,7 @@ fn lightweight_fork_card_keeps_choices_and_mouse_hits_aligned_after_resize() {
         let layout = v.geometry.card_layout.as_ref().unwrap();
         assert_eq!(layout.outer.bottom(), v.geometry.transcript_area.bottom());
         let x = layout.body.x + 1;
-        let y = find_row(&v, "Create new Git worktree").expect("worktree choice");
+        let y = find_row(&v, "New Git worktree").expect("worktree choice");
         assert!(y < v.geometry.input_area.y);
         v.handle_crossterm(key_code(KeyCode::Up));
         v.handle_crossterm(mouse_down(x, y));
@@ -407,6 +407,50 @@ fn lightweight_fork_card_keeps_choices_and_mouse_hits_aligned_after_resize() {
         );
         assert!(!v.overlay_open(OverlayKind::Fork));
     }
+}
+
+#[test]
+fn new_session_checkbox_survives_resize_and_only_actionable_rows_respond() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        kind: crate::ui::WorktreeChoiceKind::New,
+        title: None,
+        dirty: true,
+    }));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.draw().unwrap();
+    let x = v.geometry.card_layout.as_ref().unwrap().body.x + 2;
+    let detail = find_row(&v, "Start from HEAD").unwrap();
+    for y in [detail - 1, detail, detail + 1] {
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_up(x, y));
+    }
+    assert!(!v.overlays.fork.as_ref().unwrap().remember);
+    let checkbox = find_row(&v, "Remember for").unwrap();
+    v.handle_crossterm(mouse_down(x, checkbox));
+    v.handle_crossterm(mouse_up(x, checkbox));
+
+    for (width, height) in [(42, 12), (32, 8), (24, 6), (80, 24)] {
+        v.test_backend_mut().resize(width, height);
+        v.handle_crossterm(Event::Resize(width, height));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Space"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Enter"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Esc"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "☑"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "New Git"), "{}", v.test_backend());
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        assert!(layout.visible_body.contains(&1));
+    }
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::ForkConfirm {
+            kind: crate::ui::WorktreeChoiceKind::New,
+            worktree: true,
+            remember: Some(crate::config::WorktreePreference::Always),
+            title: None,
+        })
+    );
 }
 
 #[test]

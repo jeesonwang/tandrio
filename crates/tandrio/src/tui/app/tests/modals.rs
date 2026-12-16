@@ -147,11 +147,13 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
     }));
     let _ = v.draw();
     assert!(buffer_has(&v, "Fork session"));
-    assert!(buffer_has(&v, "Use current directory"));
-    assert!(buffer_has(&v, "Create new Git worktree"));
-    assert!(buffer_has(&v, "clean HEAD under ~/.tandrio/worktrees"));
-    assert!(buffer_has(&v, "Always worktree"));
-    assert!(buffer_has(&v, "Never worktree"));
+    assert!(buffer_has(&v, "› Current directory"));
+    assert!(buffer_has(&v, "New Git worktree"));
+    assert!(buffer_has(&v, "Use the existing checkout."));
+    assert!(!buffer_has(&v, "Start from HEAD"));
+    assert!(buffer_has(&v, "☐ Remember for /new and /fork"));
+    assert!(!buffer_has(&v, "Always worktree"));
+    assert!(!buffer_has(&v, "Never worktree"));
 
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
@@ -170,8 +172,17 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
         dirty: true,
     }));
     let _ = v.draw();
-    assert!(buffer_has(&v, "uncommitted changes stay (clean HEAD)"));
+    assert!(buffer_has(&v, "Keep working with uncommitted changes."));
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "› New Git worktree"));
+    assert!(buffer_has(
+        &v,
+        "Start from HEAD without uncommitted changes."
+    ));
+    assert!(!buffer_has(&v, "Keep working"));
+    assert_eq!(v.handle_crossterm(key(' ')), None);
+    assert_eq!(v.handle_crossterm(key(' ')), None);
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
         Some(InputEvent::ForkConfirm {
@@ -188,6 +199,7 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
         title: None,
         dirty: false,
     }));
+    assert_eq!(v.handle_crossterm(key(' ')), None);
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Esc)),
         Some(InputEvent::ForkCancel)
@@ -201,8 +213,10 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
     }));
     let _ = v.draw();
     assert!(buffer_has(&v, "New session"));
-    assert!(buffer_has(&v, "Always worktree"));
-    assert!(buffer_has(&v, "Never worktree"));
+    assert!(buffer_has(&v, "☐ Remember for /new and /fork"));
+    assert_eq!(v.handle_crossterm(key(' ')), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "☑ Remember for /new and /fork"));
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
     assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
     assert_eq!(
@@ -220,9 +234,7 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
         title: None,
         dirty: false,
     }));
-    for _ in 0..3 {
-        assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
-    }
+    assert_eq!(v.handle_crossterm(key(' ')), None);
     assert_eq!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
         Some(InputEvent::ForkConfirm {

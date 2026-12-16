@@ -512,7 +512,21 @@ impl TuiView {
         } else if let Some(state) = self.overlays.effort.as_ref() {
             let action = state.levels.get(state.selected).map(|_| "Enter choose");
             list_action_hints(!state.levels.is_empty(), action, "Esc close")
-        } else if self.overlays.permissions.is_some() || self.overlays.fork.is_some() {
+        } else if self.overlays.fork.is_some() {
+            let compact = [
+                "↑/↓ · Space remember · Enter · Esc",
+                "↑/↓ · Space · Enter · Esc",
+                "↑/↓ Space Enter Esc",
+                "Enter · Esc",
+            ]
+            .into_iter()
+            .find(|hint| hint.width() <= width)
+            .unwrap_or("Esc");
+            ActionHints::new(
+                "↑/↓ select · Space remember · Enter confirm · Esc cancel",
+                compact,
+            )
+        } else if self.overlays.permissions.is_some() {
             list_action_hints(true, Some("Enter choose"), "Esc close")
         } else if let Some(rename) = &self.overlays.rename {
             if rename.buffer.trim().is_empty() {
