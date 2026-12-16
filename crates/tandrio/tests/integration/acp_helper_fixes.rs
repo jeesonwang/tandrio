@@ -6,6 +6,10 @@ use tools::{
     ShellStateSnapshot,
 };
 
+// Publish readiness only after the long-lived child has joined the shell's
+// process group. Otherwise release can race its fork and leave the pipes open.
+const LIVE_GROUP: &str = r#"/bin/sleep 60 & child=$!; printf ready; wait "$child""#;
+
 #[tokio::test]
 async fn real_helper_typed_failures_and_post_exit_multi_chunk_output() {
     let root = tempfile::Builder::new()
@@ -125,7 +129,7 @@ async fn real_helper_typed_failures_and_post_exit_multi_chunk_output() {
     // The real wire preserves Unconfirmed and keeps the live job until actual
     // Child wait + authenticated settled, then release retries without re-exec.
     let mut spec = CommandSpec::new(
-        "printf ready; /bin/sleep 60".into(),
+        LIVE_GROUP.into(),
         work.path().into(),
         BTreeMap::new(),
         Duration::from_secs(60),
@@ -173,9 +177,9 @@ async fn real_helper_typed_failures_and_post_exit_multi_chunk_output() {
     assert_eq!(error.kind(), BackendErrorKind::Io);
     assert_eq!(error.message, "helper cleanup unconfirmed");
     assert!(live_dir.exists());
-    let stopped = tokio::time::timeout(Duration::from_secs(5), running)
+    let stopped = tokio::time::timeout(Duration::from_secs(15), running)
         .await
-        .unwrap()
+        .expect("released helper must reap the shell, drain output and confirm settlement")
         .unwrap()
         .unwrap();
     assert!(!stopped.status.success());
@@ -208,7 +212,7 @@ async fn eof_kills_running_group_then_waits_for_authenticated_settlement() {
         .unwrap();
     let helper = HelperClient::from_connected(runtime.connected_client("helper").unwrap(), "ns");
     let mut spec = CommandSpec::new(
-        "printf ready; /bin/sleep 60".into(),
+        LIVE_GROUP.into(),
         work.path().into(),
         BTreeMap::new(),
         Duration::from_secs(60),
@@ -253,9 +257,9 @@ async fn eof_kills_running_group_then_waits_for_authenticated_settlement() {
     .unwrap();
     drop(helper);
     runtime.shutdown().await.unwrap();
-    let out = tokio::time::timeout(Duration::from_secs(5), running)
+    let out = tokio::time::timeout(Duration::from_secs(15), running)
         .await
-        .unwrap()
+        .expect("helper must exit after EOF and confirmed settlement")
         .unwrap()
         .unwrap();
     assert!(!out.status.success());

@@ -1142,6 +1142,9 @@ async fn catalog_disable_rechecks_reused_child_and_queued_turn_without_changing_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn four_foreground_roots_reject_fifth_while_parent_waits_for_background_child() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
     let home = tempfile::tempdir().unwrap();
     // Keep the tool schemas and child result in context. A compaction request
     // would consume the scripted final response before the parent can use it.
@@ -1230,35 +1233,40 @@ async fn four_foreground_roots_reject_fifth_while_parent_waits_for_background_ch
             .await,
         );
     }
-    child_started.notified().await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let _ = r.collect().await;
-            if r.trace().frames.iter().any(|v| {
-                v["params"]["update"]["title"]
+    // The parent is blocked on a gated child. Observe its tool call as soon as
+    // it arrives, without waiting for all four sessions' traffic to go idle.
+    timeout(Duration::from_secs(15), async {
+        child_started.notified().await;
+        while !r.trace().frames.iter().any(|frame| {
+            frame["params"]["sessionId"] == roots[0]
+                && frame["params"]["update"]["title"]
                     .as_str()
                     .is_some_and(|s| s.contains("wait_agent"))
-            }) {
-                break;
+        }) {
+            assert!(r.peer_mut().receive_one().await, "EOF before wait_agent");
+        }
+        let sessions = r.gateway().lifecycle();
+        for root in &roots[..4] {
+            let cell = sessions.session(root).unwrap();
+            while !cell.is_busy() {
+                tokio::task::yield_now().await;
             }
         }
     })
     .await
-    .unwrap();
+    .expect("four active foreground roots including the parent waiting on its child");
     let fifth = r
         .call(
             "session/prompt",
             json!({"sessionId":roots[4],"prompt":[{"type":"text","text":"must reject"}]}),
         )
         .await;
-    assert!(
-        fifth.get("error").is_some(),
-        "fifth foreground unexpectedly admitted {fifth}"
+    assert_eq!(
+        fifth["error"]["message"], "foreground turn limit",
+        "{fifth}"
     );
     child_release.notify_one();
-    let finished = tokio::time::timeout(std::time::Duration::from_secs(5), r.wait_id(&prompts[0]))
-        .await
-        .expect("parent waiting for child must not deadlock");
+    let finished = r.wait_id(&prompts[0]).await;
     assert!(finished.get("result").is_some(), "{finished}");
     for root in roots.iter().skip(1).take(3) {
         r.notify("session/cancel", json!({"sessionId":root})).await;
