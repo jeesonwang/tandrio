@@ -157,6 +157,7 @@ model = "gpt-5"
 | 主题 | 文档 |
 | --- | --- |
 | 交互使用、斜杠命令、压缩、回退 | [docs/usage.md](docs/usage.md) |
+| 用户指南与快捷键 | [docs/user-guide.md](docs/user-guide.md) |
 | 完整配置参考、provider、权限、会话 | [docs/configuration.md](docs/configuration.md) |
 | MCP 服务器 | [docs/mcp.md](docs/mcp.md) |
 | Skills | [docs/skills.md](docs/skills.md) |

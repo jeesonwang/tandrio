@@ -155,6 +155,7 @@ Named providers, model lists, permission rules, MCP servers, and skills paths ar
 | Topic | Doc |
 | --- | --- |
 | Interactive usage, slash commands, compaction, rewind | [docs/usage.md](docs/usage.md) |
+| User guide and keyboard shortcuts | [docs/user-guide.md](docs/user-guide.md) |
 | Full configuration reference, providers, permissions, sessions | [docs/configuration.md](docs/configuration.md) |
 | MCP servers | [docs/mcp.md](docs/mcp.md) |
 | Skills | [docs/skills.md](docs/skills.md) |
