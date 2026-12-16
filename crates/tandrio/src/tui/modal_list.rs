@@ -4,8 +4,12 @@ use unicode_segmentation::UnicodeSegmentation;
 #[derive(Clone, Debug, Default)]
 pub struct ModalListState {
     pub query: String,
-    /// Active settings submenu and the row to restore on return.
+    /// The settings submenu owns its cursor so the parent keeps its selection.
     pub(crate) setting_picker: Option<Box<super::overlays::settings::SettingPicker>>,
+    /// A refreshed catalog outlives the picker, including its first visible frame.
+    pub(crate) settings_catalog_paint: super::overlays::settings::CatalogPaint,
+    /// The parent and each picker have independent mouse targets, even at identical coordinates.
+    pub(crate) settings_parent_presented_at: Option<std::time::Instant>,
     pub collapsed: BTreeSet<String>,
     pub selected: usize,
     pub scroll: usize,
@@ -342,12 +346,15 @@ pub fn backspace_query(state: &mut ModalListState) {
 }
 
 pub fn toggle_fold(state: &mut ModalListState, group_id: &str) {
-    if !state.collapsed.remove(group_id) {
-        state.collapsed.insert(group_id.to_string());
-    }
+    let collapse = !state.collapsed.contains(group_id);
+    set_fold(state, group_id, collapse);
 }
 
 pub fn set_fold(state: &mut ModalListState, group_id: &str, collapsed: bool) {
+    // A filter forces matching groups open. Keep the unfiltered folds intact.
+    if !state.query.is_empty() {
+        return;
+    }
     if collapsed {
         state.collapsed.insert(group_id.to_string());
     } else {

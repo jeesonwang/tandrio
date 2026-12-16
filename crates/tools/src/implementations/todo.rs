@@ -537,6 +537,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn todo_write_redacts_arguments_before_truncation() {
+        let value = format!(
+            "https://user:PRIVATE_MARKER{}@example.test",
+            "x".repeat(600)
+        );
+        let result = ToolBridge::mvp()
+            .call(
+                ToolContext::new(std::env::temp_dir(), CancellationToken::new()),
+                "todo_write",
+                serde_json::json!({"todos":[{"id":"a","status":value}]}),
+                "bad-status",
+            )
+            .await;
+        assert!(!result.ok);
+        assert!(result.prompt_text.contains("unknown variant"));
+        assert!(!result.prompt_text.contains("PRIVATE_MARKER"));
+    }
+
+    #[tokio::test]
     async fn todo_write_tool_shares_bridge_state_and_rejects_bad_args() {
         let bridge = ToolBridge::mvp();
         let cwd = std::path::PathBuf::from("/tmp");

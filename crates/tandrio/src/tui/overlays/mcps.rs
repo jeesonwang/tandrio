@@ -585,19 +585,21 @@ pub(crate) fn render(
     let rows = visible_rows(&groups, list);
     sync_selection(list, &rows);
     let area = chrome.available_area.unwrap_or_else(|| frame.area());
-    let all_shortcuts: &[&str] = if list.search_active || rows.is_empty() {
-        super::search_shortcuts(!rows.is_empty())
-    } else if overlay.read_only {
+    let all_shortcuts = if overlay.read_only {
         MCPS_READ_ONLY_MODAL_SHORTCUTS
     } else {
         MCPS_MODAL_SHORTCUTS
     };
     let details_scrollable = detail_scroll_max(overlay, list, area.width, area.height) > 0;
-    let shortcuts = super::list_shortcuts(list, all_shortcuts, details_scrollable);
+    let (mut shortcuts, sizing) =
+        super::grouped_list_footer(area, list, &rows, all_shortcuts, details_scrollable);
+    if selected_row(&rows, list).is_some_and(VisibleRow::is_header) {
+        shortcuts.retain(|label| !matches!(*label, "Enter tools" | "r reconnect"));
+    }
     let cfg = ModalWindowConfig {
         title: "MCP servers",
         shortcuts: &shortcuts,
-        sizing: ModalSizing::large().reserve_shortcuts(area, all_shortcuts),
+        sizing,
     };
     let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;

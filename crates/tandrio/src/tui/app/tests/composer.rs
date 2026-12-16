@@ -827,6 +827,556 @@ fn at_src_opens_mention_file_list() {
 }
 
 #[test]
+fn quoted_completion_preserves_ranges_and_adjacent_instructions() {
+    for (typed, expected) in [
+        (
+            r#"@"example.txt":3-8，请解释"#,
+            r#"@"example.txt":3-8 ，请解释"#,
+        ),
+        (
+            r#"@"example.txt":L3-L8,explain"#,
+            r#"@"example.txt":L3-L8 ,explain"#,
+        ),
+        (r#"@"example.txt"explain"#, r#"@"example.txt" explain"#),
+        (
+            r#"@"design notes.txt":3-8,explain"#,
+            r#"@"design notes.txt":3-8 ,explain"#,
+        ),
+    ] {
+        let (_dir, mut v) =
+            mention_temp_view(&[("example.txt", "text"), ("design notes.txt", "text")]);
+        v.handle_crossterm(Event::Paste(typed.into()));
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.input.buffer(), expected, "{typed}");
+        let Some(InputEvent::Line(submitted)) = v.handle_crossterm(key_enter()) else {
+            panic!("expected a submitted message for {typed}");
+        };
+        assert_eq!(submitted, expected);
+        if typed.contains(':') {
+            let mention = protocol::file_mention::scan_mentions(&submitted)
+                .next()
+                .unwrap();
+            assert_eq!(
+                mention.lines,
+                protocol::file_mention::MentionLines::Inclusive { start: 3, end: 8 }
+            );
+        }
+    }
+}
+
+#[test]
+fn appended_invalid_ranges_keep_the_draft_and_never_submit() {
+    for suffix in [
+        ":l3-l8",
+        ": 3-8 explain",
+        ":8-3",
+        ":0",
+        ":L3-",
+        ":4294967296",
+    ] {
+        for paste in [true, false] {
+            let (_dir, mut v) = mention_temp_view(&[("example.txt", "private contents")]);
+            type_chars(&mut v, "@exam");
+            v.handle_crossterm(key_code(KeyCode::Tab));
+            v.handle_crossterm(key_code(KeyCode::Left));
+            if paste {
+                v.handle_crossterm(Event::Paste(suffix.into()));
+            } else {
+                type_chars(&mut v, suffix);
+            }
+            let draft = v.input.buffer().to_owned();
+            assert!(draft.starts_with(r#"@"example.txt":"#), "{draft:?}");
+            v.input.dismiss_mention();
+            for event in [
+                key_enter(),
+                key_mod(KeyCode::Char('q'), KeyModifiers::CONTROL),
+                key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            ] {
+                assert_eq!(v.handle_crossterm(event), None, "{suffix}");
+                assert_eq!(v.input.buffer(), draft);
+                v.draw().unwrap();
+                assert!(buffer_has(&v, "Invalid line range"), "{}", v.test_backend());
+            }
+        }
+    }
+}
+
+fn excerpt_fixture() -> String {
+    (1..=20).map(|i| format!("fixture-line-{i:02}\n")).collect()
+}
+
+async fn assert_only_excerpt(dir: &Path, submitted: String) {
+    let has_instructions = submitted.contains("explain");
+    let message = captured_mention_message(dir, submitted).await;
+    assert_eq!(message.matches("<attached_file ").count(), 1, "{message}");
+    assert!(
+        message.contains(r#"<attached_file path="example.txt" lines="3-8">"#),
+        "{message}"
+    );
+    if has_instructions {
+        assert!(message.contains("explain"));
+    }
+    let lines: Vec<_> = message
+        .lines()
+        .filter(|line| line.starts_with("fixture-line-"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "fixture-line-03",
+            "fixture-line-04",
+            "fixture-line-05",
+            "fixture-line-06",
+            "fixture-line-07",
+            "fixture-line-08"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn appended_valid_ranges_survive_a_paste_split_and_keep_adjacent_text() {
+    let contents = excerpt_fixture();
+    for (prefix, paste) in [
+        ("", ":3-8 explain"),
+        (":", "3-8 explain"),
+        (":3", "-8 explain"),
+        (":L3", "-L8 explain"),
+        (":3-", "8 explain"),
+    ] {
+        let (dir, mut v) = mention_temp_view(&[("example.txt", &contents)]);
+        type_chars(&mut v, "@exam");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        type_chars(&mut v, prefix);
+        v.handle_crossterm(Event::Paste(paste.into()));
+        let range_end = paste.split_once(' ').unwrap().0;
+        let token = format!(r#"@"example.txt"{prefix}{range_end}"#);
+        assert_eq!(v.input.file_ref_ranges(), [(0, token.len())]);
+        let Some(InputEvent::Line(submitted)) = v.handle_crossterm(key_enter()) else {
+            panic!("expected an excerpt request");
+        };
+        assert_eq!(submitted, format!("{token} explain "));
+        assert_only_excerpt(dir.path(), submitted).await;
+    }
+}
+
+#[test]
+fn malformed_range_edits_never_submit_a_whole_file() {
+    for (prefix, paste) in [
+        ("", "：3-8 explain"),
+        ("：L3-L8 explain", ""),
+        ("", "：\u{ff2c}\u{ff13}\u{ff0d}\u{ff2c}\u{ff18} explain"),
+        ("", ":8-3"),
+        (":8", "-3 explain"),
+        (":L8", "-L3 explain"),
+    ] {
+        let (_dir, mut v) = mention_temp_view(&[("example.txt", "private contents")]);
+        type_chars(&mut v, "@exam");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        type_chars(&mut v, prefix);
+        if !paste.is_empty() {
+            v.handle_crossterm(Event::Paste(paste.into()));
+        }
+        assert!(v.input.file_ref_ranges().is_empty(), "{prefix}{paste}");
+        assert_invalid_range_draft(&mut v, &format!(r#"@"example.txt"{prefix}{paste} "#));
+    }
+}
+
+fn assert_invalid_range_draft(v: &mut TuiView, draft: &str) {
+    assert_eq!(v.input.buffer(), draft);
+    assert_eq!(v.handle_crossterm(key_enter()), None, "{draft}");
+    assert_eq!(v.input.buffer(), draft);
+    v.draw().unwrap();
+    assert!(buffer_has(v, "Invalid line range"), "{}", v.test_backend());
+}
+
+#[test]
+fn fullwidth_range_is_rejected_before_and_after_dismissing_completion() {
+    for token in [r#"@"example.txt"：3-8"#, "@example.txt：L3-L8"] {
+        let (_dir, mut v) = mention_temp_view(&[("example.txt", "private contents")]);
+        v.handle_crossterm(Event::Paste(token.into()));
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.input.buffer(), token);
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Invalid line range"), "{}", v.test_backend());
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_invalid_range_draft(&mut v, token);
+    }
+}
+
+#[test]
+fn yanking_a_malformed_range_rejoins_the_cut_verbatim() {
+    for cut in ['u', 'k'] {
+        let (_dir, mut v) = mention_temp_view(&[("example.txt", "private contents")]);
+        type_chars(&mut v, "@exam");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        v.handle_crossterm(Event::Paste(":l3-l8".into()));
+        if cut == 'k' {
+            v.handle_crossterm(key_code(KeyCode::Home));
+            v.handle_crossterm(key_code(KeyCode::Right));
+        }
+        v.handle_crossterm(key_mod(KeyCode::Char(cut), KeyModifiers::CONTROL));
+        v.handle_crossterm(key_mod(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert_invalid_range_draft(&mut v, r#"@"example.txt":l3-l8 "#);
+    }
+}
+
+#[test]
+fn deleting_the_last_range_colon_removes_the_unresolved_highlight() {
+    let (_dir, mut v) = mention_temp_view(&[("example.txt", "private contents")]);
+    type_chars(&mut v, "@exam");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    v.handle_crossterm(Event::Paste(":l3-l8".into()));
+    for code in [KeyCode::Home, KeyCode::Right, KeyCode::Delete] {
+        v.handle_crossterm(key_code(code));
+    }
+    assert!(v.input.file_ref_ranges().is_empty());
+    assert_invalid_range_draft(&mut v, r#"@"example.txt"l3-l8 "#);
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), r#"@"example.txt":l3-l8 "#);
+    v.handle_crossterm(key_mod(KeyCode::Char('Z'), KeyModifiers::CONTROL));
+    assert!(v.input.file_ref_ranges().is_empty());
+    assert_invalid_range_draft(&mut v, r#"@"example.txt"l3-l8 "#);
+}
+
+#[tokio::test]
+async fn deleting_the_completion_space_joins_the_range_through_undo_and_redo() {
+    let contents = excerpt_fixture();
+    for code in [KeyCode::Delete, KeyCode::Backspace] {
+        let (dir, mut v) = mention_temp_view(&[("example.txt", &contents)]);
+        type_chars(&mut v, "@exam");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        type_chars(&mut v, ":3-8");
+        v.handle_crossterm(key_code(KeyCode::Home));
+        v.handle_crossterm(key_code(KeyCode::Right));
+        if code == KeyCode::Backspace {
+            v.handle_crossterm(key_code(KeyCode::Right));
+        }
+        v.handle_crossterm(key_code(code));
+        let token = r#"@"example.txt":3-8"#;
+        assert_eq!(v.input.buffer(), token);
+        assert_eq!(v.input.file_ref_ranges(), [(0, token.len())]);
+        assert_eq!(v.input.cursor(), token.len());
+        v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(v.input.buffer(), r#"@"example.txt" :3-8"#);
+        assert_eq!(v.input.file_ref_ranges(), [(0, r#"@"example.txt""#.len())]);
+        v.handle_crossterm(key_mod(KeyCode::Char('Z'), KeyModifiers::CONTROL));
+        assert_eq!(v.input.file_ref_ranges(), [(0, token.len())]);
+        let Some(InputEvent::Line(submitted)) = v.handle_crossterm(key_enter()) else {
+            panic!("expected an excerpt after removing the completion space");
+        };
+        assert_eq!(submitted, token);
+        assert_only_excerpt(dir.path(), submitted).await;
+    }
+}
+
+#[test]
+fn deleting_the_completion_space_before_a_bad_range_keeps_the_draft() {
+    let (_dir, mut v) = mention_temp_view(&[("example.txt", "private contents")]);
+    type_chars(&mut v, "@exam");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    type_chars(&mut v, ":8-3 explain");
+    for code in [KeyCode::Home, KeyCode::Right, KeyCode::Delete] {
+        v.handle_crossterm(key_code(code));
+    }
+    assert_invalid_range_draft(&mut v, r#"@"example.txt":8-3 explain"#);
+}
+
+#[tokio::test]
+async fn continued_mentions_submit_only_the_requested_lines() {
+    let contents = excerpt_fixture();
+    for token in [r#"@"example.txt":3-8"#, "@example.txt:L3-L8"] {
+        let (dir, mut v) = mention_temp_view(&[("example.txt", &contents)]);
+        v.handle_crossterm(Event::Paste(format!("{token}\\")));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        assert_eq!(v.input.continuation_text(), Some(token));
+        type_chars(&mut v, "explain");
+        let Some(InputEvent::Line(submitted)) = v.handle_crossterm(key_enter()) else {
+            panic!("expected a continued excerpt request");
+        };
+        assert_eq!(submitted, format!("{token}\nexplain"));
+        assert_only_excerpt(dir.path(), submitted).await;
+    }
+}
+
+#[test]
+fn invalid_continued_mentions_remain_editable_across_image_boundaries() {
+    for (token, image) in [
+        ("@example.txt:8-3", false),
+        ("@example.txt:8-3", true),
+        (r#"@"example.txt":8-3"#, true),
+    ] {
+        let (_dir, mut v) = mention_temp_view(&[("example.txt", "private contents")]);
+        if image {
+            v.input
+                .insert_image(protocol::ImageRef::path("/tmp/example.png"));
+        }
+        let draft = format!("{token}\\");
+        v.handle_crossterm(Event::Paste(draft.clone()));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        let prefix = if image { "[Image #1]" } else { "" };
+        assert_invalid_range_draft(&mut v, &format!("{prefix}{draft}"));
+        assert!(!v.input.has_pending_continuation());
+        assert_eq!(v.input.image_spans().len(), usize::from(image));
+        // Keystrokes following the rejected Enter can already be queued.
+        // They must not turn an invalid range into a different file name.
+        type_chars(&mut v, "explain");
+        assert_invalid_range_draft(&mut v, &format!("{prefix}{draft}explain"));
+        assert_eq!(v.input.image_spans().len(), usize::from(image));
+    }
+}
+
+#[test]
+fn queue_edit_validates_the_literal_range_before_saving() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.overlays.queue.as_mut().unwrap().selected = 0;
+    v.draw().unwrap();
+    v.handle_crossterm(key('e'));
+    let draft = r#"@"example.txt":3-8\"#;
+    v.set_input(draft);
+    assert_invalid_range_draft(&mut v, draft);
+    assert!(v.editing_queue.is_some());
+}
+
+#[test]
+fn invalid_quoted_range_cannot_expand_to_a_whole_file_on_completion() {
+    for suffix in [":8-3", ":0", ":L3-", ":8-3,explain", ":4294967296"] {
+        let (_dir, mut v) = mention_temp_view(&[("example.txt", "example")]);
+        let draft = format!(r#"@"example.txt"{suffix}"#);
+        v.handle_crossterm(Event::Paste(draft.clone()));
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        assert_eq!(v.input.buffer(), draft);
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Invalid line range"), "{}", v.test_backend());
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        assert_eq!(v.input.buffer(), draft);
+    }
+}
+
+#[test]
+fn continuation_displays_the_whole_draft_and_keeps_slash_text_literal() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    type_chars(&mut v, "pending draft\\");
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    type_chars(&mut v, "/he");
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "pending draft") && buffer_has(&v, "/he"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(!v.slash_card_open() && !buffer_has(&v, "Enter run"));
+    assert!(buffer_has(&v, "Enter send"));
+    let input = v.geometry.input_area;
+    let x = input.x + 3;
+    let parked = find_row(&v, "pending draft").unwrap();
+    let editing = find_row(&v, "/he").unwrap();
+    assert_eq!(v.input_hit(Position::new(x, parked)), None);
+    assert_eq!(v.input_hit(Position::new(x + 1, editing)), Some(1));
+    assert_eq!(
+        v.input.preview_submission().unwrap().text,
+        "pending draft\n/he"
+    );
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line("pending draft\n/he".into()))
+    );
+}
+
+#[tokio::test]
+async fn continuation_sends_changes_as_literal_text_after_an_image_or_plain_text() {
+    for (prefix, with_image) in [("intro", false), ("", true), (" ", true), ("intro ", true)] {
+        let (mut runtime, mut commands) = crate::session_ui_tests::runtime_with_mailbox();
+        let mut v = TuiView::headless_for_test(80, 24);
+        type_chars(&mut v, prefix);
+        if with_image {
+            assert!(v
+                .input
+                .insert_image(protocol::ImageRef::path("/tmp/shot.png")));
+        }
+        let first_line = v.input.buffer().to_owned();
+        let images = v.input.image_spans().to_vec();
+        v.handle_crossterm(key('\\'));
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        type_chars(&mut v, "/changes");
+        v.draw().unwrap();
+        assert!(!v.slash_card_open() && buffer_has(&v, "Enter send"));
+        let preview = v.input.preview_submission().expect("continuation preview");
+        let event = v
+            .handle_crossterm(key_enter())
+            .expect("submit continuation");
+        runtime.dispatch_input(event, &mut v).await;
+        let Ok(shell::SessionCommand::Prompt {
+            text, image_spans, ..
+        }) = commands.try_recv()
+        else {
+            panic!("expected a literal prompt after {first_line:?}");
+        };
+        assert_eq!(text, format!("{first_line}\n/changes"));
+        assert_eq!(image_spans, images);
+        assert_eq!(preview.text, text);
+        assert_eq!(preview.image_spans, image_spans);
+        assert!(crate::input::parse_tui_changes_command(&preview.command_text).is_none());
+        assert!(!matches!(
+            parse_input(&preview.command_text),
+            ParsedInput::Slash(_)
+        ));
+    }
+}
+
+#[test]
+fn repeat_enter_after_recall_or_completion_never_sends_the_draft() {
+    let repeat = || {
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))
+    };
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("old prompt");
+    v.set_input("unsent draft");
+    v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.handle_crossterm(repeat()), None);
+    assert_eq!(v.input.buffer(), "old prompt");
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "unsent draft");
+
+    let (_dir, mut v) = mention_temp_view(&[("example.txt", "example")]);
+    type_chars(&mut v, "@exam");
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    assert_eq!(v.handle_crossterm(repeat()), None);
+    assert_eq!(v.input.buffer(), r#"@"example.txt" "#);
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(r#"@"example.txt" "#.into()))
+    );
+}
+
+#[test]
+fn quoted_mention_boundary_home_typing_keeps_the_submitted_file() {
+    let (_dir, mut v) = mention_temp_view(&[("example.txt", "text")]);
+    type_chars(&mut v, "@ex");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    let chip = r#"@"example.txt""#;
+    assert_eq!(v.input.buffer(), format!("{chip} "));
+    v.handle_crossterm(key_code(KeyCode::Home));
+    let prefix = "请分析";
+    type_chars(&mut v, prefix);
+    assert_eq!(v.input.cursor(), prefix.len());
+    let highlighted = v.input.file_ref_ranges();
+    let Some(InputEvent::Line(submitted)) = v.handle_crossterm(key_enter()) else {
+        panic!("expected a submitted message");
+    };
+    assert_eq!(submitted, format!("{prefix} {chip} "));
+    let mention = protocol::file_mention::scan_mentions(&submitted)
+        .next()
+        .unwrap();
+    assert_eq!(mention.path, "example.txt");
+    assert_eq!(highlighted, vec![(mention.span.start, mention.span.end)]);
+}
+
+#[test]
+fn quoted_mention_boundary_paste_after_range_keeps_the_submitted_lines() {
+    let (_dir, mut v) = mention_temp_view(&[("example.txt", "text")]);
+    let chip = r#"@"example.txt":3-8"#;
+    v.handle_crossterm(Event::Paste(chip.into()));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    assert_eq!(v.input.cursor(), chip.len());
+    v.handle_crossterm(Event::Paste("explain this".into()));
+    let highlighted = v.input.file_ref_ranges();
+    let Some(InputEvent::Line(submitted)) = v.handle_crossterm(key_enter()) else {
+        panic!("expected a submitted message");
+    };
+    assert_eq!(submitted, format!("{chip} explain this "));
+    let mention = protocol::file_mention::scan_mentions(&submitted)
+        .next()
+        .unwrap();
+    assert_eq!(mention.path, "example.txt");
+    assert_eq!(
+        mention.lines,
+        protocol::file_mention::MentionLines::Inclusive { start: 3, end: 8 }
+    );
+    assert_eq!(highlighted, vec![(mention.span.start, mention.span.end)]);
+}
+
+async fn assert_highlighted_attachments(dir: &Path, v: &mut TuiView, files: &[(&str, &str)]) {
+    let highlighted = v.input.file_ref_ranges();
+    let layout = layout_with_refs(v.input.buffer(), 80, 1, &highlighted);
+    let Some(InputEvent::Line(submitted)) = v.handle_crossterm(key_enter()) else {
+        panic!("expected the edited draft to submit");
+    };
+    let resolved: Vec<_> = protocol::file_mention::scan_mentions(&submitted)
+        .map(|mention| (mention.span.start, mention.span.end))
+        .collect();
+    assert_eq!(highlighted, resolved, "{submitted:?}");
+    assert_eq!(highlighted.len(), files.len(), "{submitted:?}");
+    let message = captured_mention_message(dir, submitted).await;
+    assert_eq!(message.matches("<attached_file ").count(), files.len());
+    for &(path, contents) in files {
+        assert_fg_only(span_containing(&layout.lines[0], path), TOOL_PATH);
+        let attachment = format!("<attached_file path=\"{path}\">\n{contents}\n</attached_file>");
+        assert!(message.contains(&attachment), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_separator_keeps_highlighted_files_attached() {
+    let files = [("example.txt", "EXAMPLE_DATA"), ("other.txt", "OTHER_DATA")];
+    for adjacent in [false, true] {
+        for key in [KeyCode::Backspace, KeyCode::Delete] {
+            let (dir, mut v) = mention_temp_view(&files);
+            type_chars(&mut v, "intro @exam");
+            v.handle_crossterm(key_code(KeyCode::Tab));
+            if adjacent {
+                type_chars(&mut v, "@oth");
+                v.handle_crossterm(key_code(KeyCode::Tab));
+            }
+            let last = v.input.buffer().rfind('@').unwrap();
+            v.input.place_cursor(if key == KeyCode::Backspace {
+                last
+            } else {
+                last - 1
+            });
+            v.handle_crossterm(key_code(key));
+            assert!(v.input.buffer().starts_with("intro "));
+            let expected = if adjacent { &files[..] } else { &files[..1] };
+            assert_highlighted_attachments(dir.path(), &mut v, expected).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cut_paste_and_undo_keep_highlighted_files_attached() {
+    let files = [("example.txt", "EXAMPLE_DATA")];
+    for edits in [0, 1, 2] {
+        let (dir, mut v) = mention_temp_view(&files);
+        v.handle_crossterm(Event::Paste("intro\n".into()));
+        type_chars(&mut v, "@exam");
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        v.input.place_cursor("intro".len());
+        v.handle_crossterm(key_mod(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        if edits >= 1 {
+            v.input.place_cursor(v.input.buffer().find('@').unwrap());
+            v.handle_crossterm(Event::Paste("more".into()));
+        }
+        if edits == 2 {
+            v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        }
+        assert_eq!(v.input.buffer().contains("more"), edits == 1);
+        assert_highlighted_attachments(dir.path(), &mut v, &files).await;
+    }
+}
+
+#[test]
 fn mention_tab_inserts_at_rel_path() {
     let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
     type_chars(&mut v, "@src");
@@ -4286,8 +4836,15 @@ async fn unlisted_full_path_still_resolves_via_workspace_mentions() {
     };
     assert_eq!(submitted, "@alpha_zz_unlisted.txt");
 
-    // Verify shell::session::mentions exact workspace resolution attaches the file content.
-    let chat = chat::ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+    let user_msg = captured_mention_message(dir.path(), submitted).await;
+    assert!(
+        user_msg.contains("<attached_file path=\"alpha_zz_unlisted.txt\">\nUNLISTED_SENTINEL_DATA\n</attached_file>"),
+        "expected exact workspace attachment for unlisted file, got:\n{user_msg}"
+    );
+}
+
+async fn captured_mention_message(dir: &Path, submitted: String) -> String {
+    let chat = chat::ChatStateHandle::spawn(dir.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
     let (sampler, probe) = sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
@@ -4297,7 +4854,7 @@ async fn unlisted_full_path_still_resolves_via_workspace_mentions() {
         },
     ])]);
     let handle = shell::AgentHost::new_session_with_handles(
-        dir.path().to_path_buf(),
+        dir.to_path_buf(),
         sampler,
         chat,
         Arc::new(tools::AtomicPermission::allow_all()),
@@ -4311,7 +4868,7 @@ async fn unlisted_full_path_still_resolves_via_workspace_mentions() {
     handle.send(shell::SessionCommand::Prompt {
         accepted_to: None,
         client_submission: None,
-        prompt_id: "unlisted-mention".into(),
+        prompt_id: "mention-test".into(),
         text: submitted,
         image_spans: Vec::new(),
         route: shell::FollowUpRoute::Queue,
@@ -4328,17 +4885,14 @@ async fn unlisted_full_path_still_resolves_via_workspace_mentions() {
         .items
         .iter()
         .find_map(|item| match item {
-            ConversationItem::User(u) if u.content.contains("@alpha_zz_unlisted.txt") => {
-                Some(u.content.as_str())
+            ConversationItem::User(u) if u.content.contains("<attached_file") => {
+                Some(u.content.clone())
             }
             _ => None,
         })
         .expect("user message with mention in captured request");
-    assert!(
-        user_msg.contains("<attached_file path=\"alpha_zz_unlisted.txt\">\nUNLISTED_SENTINEL_DATA\n</attached_file>"),
-        "expected exact workspace attachment for unlisted file, got:\n{user_msg}"
-    );
     handle.send(shell::SessionCommand::Shutdown);
+    user_msg
 }
 
 #[test]

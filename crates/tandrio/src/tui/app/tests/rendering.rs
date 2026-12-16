@@ -1,5 +1,142 @@
 use super::*;
 
+#[tokio::test]
+async fn background_failure_keeps_streaming_code_and_tables_in_one_reply() {
+    let task_id = format!("b-{}", uuid::Uuid::new_v4());
+    for (before, after) in [
+        ("```rust\nlet joined", "value = 1;\n```"),
+        ("| Name | Count |\n| --- | --- |\n| joined", "value | 1 |"),
+    ] {
+        let mut rt = crate::session_ui_tests::test_runtime();
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.begin_turn();
+        v.apply_event(&SessionEvent::TextDelta {
+            text: before.into(),
+        });
+        v.draw().unwrap();
+        let original = v.transcript.entries()[0].id();
+        let failure = SessionEvent::TaskCompleted {
+            session_id: "dummy".into(),
+            task_id: task_id.clone(),
+            tool_call_id: None,
+            label: "build target".into(),
+            duration_ms: 120,
+            termination: tools::TerminationReason::Exited(7),
+            output_drain_incomplete: false,
+            cleanup_unconfirmed: false,
+            log_availability: tools::LogAvailability::Available,
+            summary: String::new(),
+            correlation: None,
+        };
+        v.apply_event(&failure);
+        rt.apply_task_lifecycle_event(&failure, &mut v).await;
+        v.draw().unwrap();
+        assert!(matches!(
+            v.transcript.entries().last(),
+            Some(TranscriptEntry::Assistant { id, live: true, .. }) if *id == original
+        ));
+        for width in [20, 24, 40, 80] {
+            v.test_backend_mut().resize(width, 24);
+            v.handle_crossterm(Event::Resize(width, 24));
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "exit 7"), "{}", v.test_backend());
+            if width >= 40 {
+                assert!(buffer_has(&v, "failed (exit 7)"), "{}", v.test_backend());
+                assert!(buffer_has(&v, "build target"), "{}", v.test_backend());
+            }
+        }
+        assert!(v.toast.as_ref().is_some_and(|toast| {
+            toast.kind == ToastKind::Danger && toast.text.contains("build")
+        }));
+
+        v.apply_event(&SessionEvent::TextDelta { text: after.into() });
+        v.draw().unwrap();
+        let reply = format!("{before}{after}");
+        assert!(matches!(
+            v.transcript.entries(),
+            [TranscriptEntry::Assistant { id, text, live: true, .. }]
+                if *id == original && text == &reply
+        ));
+        assert!(buffer_has(&v, "joinedvalue"), "{}", v.test_backend());
+
+        v.apply_event(&SessionEvent::TurnEnded {
+            prompt_id: "turn".into(),
+            outcome: shell::TurnOutcome::Completed { final_text: reply },
+        });
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "joinedvalue"), "{}", v.test_backend());
+        assert!(v.notifications.iter().any(|(text, kind)| {
+            *kind == ToastKind::Danger && text.contains(&task_id) && text.contains("exit 7")
+        }));
+    }
+}
+
+#[test]
+fn task_failure_keeps_the_full_exit_code_before_offering_status() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "Working".into(),
+    });
+    let summary = format!("failed (exit 127) · build {}", "target".repeat(12));
+    v.background_task_error(&summary, &summary, Some(127), None);
+    for width in [20, 24, 40, 80] {
+        v.test_backend_mut().resize(width, 24);
+        v.handle_crossterm(Event::Resize(width, 24));
+        v.draw().unwrap();
+        let row = find_row(&v, "exit 127").expect("exit code must fit in full");
+        let line = buffer_row(&v, row);
+        assert_eq!(line.contains("/status"), width >= 40, "{line}");
+    }
+    assert_eq!(v.notifications.back().unwrap().0, summary);
+}
+
+#[test]
+fn failed_todo_write_shows_the_reason_and_keeps_the_last_snapshot() {
+    for has_snapshot in [false, true] {
+        let mut v = TuiView::headless_for_test(110, 54);
+        if has_snapshot {
+            v.apply_event(&SessionEvent::TodosUpdated {
+                items: vec![tools::TodoItem {
+                    id: "a".into(),
+                    content: "Review changes".into(),
+                    status: tools::TodoStatus::InProgress,
+                }],
+                prompt_text: String::new(),
+                generation: 1,
+            });
+            finish_view_tool(&mut v, "first", "todo_write", "todos");
+            assert!(v.transcript.entries().is_empty());
+        }
+        let snapshot = v.todos.clone();
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "bad".into(),
+            name: "todo_write".into(),
+            summary: "todos".into(),
+            display: None,
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "bad".into(),
+            name: "todo_write".into(),
+            ok: false,
+            outcome: InvocationOutcome::Failed,
+            summary: "todos".into(),
+            preview: r#"Duplicate todo ID in request: "b". Each todo item must have a unique ID."#
+                .into(),
+            preview_truncated: false,
+            display: None,
+        });
+        v.draw().unwrap();
+        assert_eq!(v.todos, snapshot);
+        assert!(matches!(
+            v.transcript.entries(),
+            [TranscriptEntry::System { kind: SystemKind::Error, text, .. }]
+                if text.contains("not updated") && text.contains("Duplicate todo ID")
+        ));
+        assert!(buffer_has(&v, "not updated"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "Duplicate todo ID"), "{}", v.test_backend());
+    }
+}
+
 #[test]
 fn modal_toasts_stay_inside_the_popup_without_menu_hits() {
     for open in [

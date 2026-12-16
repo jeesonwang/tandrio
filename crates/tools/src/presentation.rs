@@ -63,6 +63,24 @@ pub fn sanitize_display_text(text: &str) -> String {
     out
 }
 
+/// Redact a diagnostic before taking a byte prefix or a single display line.
+/// A provider or persisted preview may already have cut off the PEM footer.
+pub fn redact_display_text(text: &str) -> String {
+    static PRIVATE_KEY_HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+            .expect("valid private key header")
+    });
+    let clean = sanitize_display_text(text);
+    let (mut redacted, _) = crate::redact_sensitive_text_multiline(&clean);
+    // Complete blocks have already been replaced. Suppressing an unknown
+    // suffix is appropriate only for display, never for tool classification.
+    if let Some(header) = PRIVATE_KEY_HEADER.find(&redacted) {
+        redacted.truncate(header.start());
+        redacted.push_str("[REDACTED]");
+    }
+    redacted
+}
+
 pub fn bounded_display_text(text: &str) -> (String, bool) {
     let clean = sanitize_display_text(text);
     if clean.len() <= MAX_DISPLAY_BYTES {
@@ -643,6 +661,14 @@ fn task_ids_from_args(args: &serde_json::Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_unterminated_private_keys_after_complete_blocks() {
+        let raw = "before -----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----\nnext -----BEGIN RSA PRIVATE KEY-----\nU0VDUkVU... [truncated]";
+        let clean = redact_display_text(raw);
+        assert_eq!(clean, "before [REDACTED]\nnext [REDACTED]");
+        assert_eq!(redact_display_text(&clean), clean);
+    }
 
     #[test]
     fn bash_started_display_keeps_command_from_arguments() {

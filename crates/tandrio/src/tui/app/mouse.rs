@@ -10,6 +10,7 @@ impl TuiView {
         self.pointer_dragged = false;
         self.input_drag = None;
         self.permission_press = None;
+        self.last_permission_click = None;
     }
 
     fn hover_rect(&self, point: Position) -> Option<Rect> {
@@ -62,7 +63,11 @@ impl TuiView {
         self.pointer_position = Some(point);
     }
 
-    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<InputEvent> {
+    pub(super) fn handle_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        captured_at: Instant,
+    ) -> Option<InputEvent> {
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let dir = if mouse.kind == MouseEventKind::ScrollUp {
@@ -74,6 +79,9 @@ impl TuiView {
                 // Wheel events belong to the surface under the pointer. A
                 // centered dialog blocks the backdrop; a bottom card does not.
                 if self.permission.is_none() && self.modal_is_open() {
+                    if self.stale_settings_pointer(captured_at) {
+                        return None;
+                    }
                     if self
                         .overlays
                         .modal_chrome
@@ -131,14 +139,14 @@ impl TuiView {
                 self.permission_text_selection = None;
                 if self.permission.is_some() {
                     self.begin_text_selection(mouse.column, mouse.row);
-                    return self.handle_click(mouse.column, mouse.row);
+                    return permission_overlay::handle_click(self, pos, captured_at);
                 }
                 if self.overlays.delete.is_some() || self.overlays.rewind.is_some() {
                     self.modal_pointer_capture = true;
                     return self.handle_click(mouse.column, mouse.row);
                 }
                 if self.modal_is_open() {
-                    return self.handle_modal_click(mouse.column, mouse.row);
+                    return self.handle_modal_click(mouse.column, mouse.row, captured_at);
                 }
                 if self.modal_card_open() {
                     // Keep ownership until release, even if the click or Esc
@@ -286,6 +294,7 @@ impl TuiView {
                     let permission = permission_overlay::handle_release(
                         self,
                         Position::new(mouse.column, mouse.row),
+                        captured_at,
                     );
                     if permission.is_some() {
                         self.header_toggle_arm = None;
@@ -325,9 +334,31 @@ impl TuiView {
         true
     }
 
-    pub(super) fn handle_modal_click(&mut self, col: u16, row: u16) -> Option<InputEvent> {
-        self.overlays.modal_list.detail_scroll = 0;
+    fn stale_settings_pointer(&self, captured_at: Instant) -> bool {
+        if self.overlays.settings.is_none() {
+            return false;
+        }
+        let list = &self.overlays.modal_list;
+        let presented_at = list
+            .setting_picker
+            .as_ref()
+            .map_or(list.settings_parent_presented_at, |picker| {
+                picker.rows_presented_at
+            });
+        presented_at.is_none_or(|at| captured_at < at)
+    }
+
+    fn handle_modal_click(
+        &mut self,
+        col: u16,
+        row: u16,
+        captured_at: Instant,
+    ) -> Option<InputEvent> {
         self.modal_pointer_capture = true;
+        if self.stale_settings_pointer(captured_at) {
+            return None;
+        }
+        self.overlays.reset_detail_scroll_on_input();
         let pos = Position::new(col, row);
         if self
             .overlays
@@ -414,7 +445,9 @@ impl TuiView {
                 }
                 self.overlays.disarm_resume_delete();
                 if let Some(picker) = self.overlays.modal_list.setting_picker.as_mut() {
-                    picker.click_row();
+                    picker.click_row(idx);
+                    self.dirty = true;
+                    return None;
                 }
                 self.overlays.modal_list.search_active = false;
                 let already_selected = self.overlays.modal_list.selected == idx;
@@ -424,6 +457,7 @@ impl TuiView {
                 if already_selected {
                     if let Some(group_id) = group_id {
                         toggle_fold(&mut self.overlays.modal_list, &group_id);
+                        self.overlays.modal_list.settings_parent_presented_at = None;
                     }
                 }
                 self.dirty = true;
@@ -502,7 +536,7 @@ impl TuiView {
         if self.scroll_modal_details(dir.saturating_mul(3)) {
             return true;
         }
-        self.overlays.modal_list.detail_scroll = 0;
+        self.overlays.reset_detail_scroll_on_input();
         if self.overlays.changes.is_some() {
             let (visible_rows, total_rows) = self.changes_viewport_metrics();
             changes_overlay::scroll_by(
@@ -594,9 +628,6 @@ impl TuiView {
         }
         if let Some(layout) = &self.geometry.card_layout {
             if layout.outer.contains(pos) {
-                if self.permission.is_some() {
-                    return permission_overlay::handle_click(self, pos);
-                }
                 if let Some(overlay) = self.overlays.delete.as_mut() {
                     if let Some(&(idx, _)) =
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))

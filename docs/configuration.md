@@ -4,11 +4,13 @@ General configuration priority is **CLI flags > `TANDRIO_*` env > `~/.tandrio/co
 
 `/settings` writes `follow_up_behavior`, `model`, `auto_compact_threshold_percent`, `theme`, `run_edit_cards`, and `show_timestamps`. CLI flags and `TANDRIO_*` still win on the next launch.
 
-In `/settings`, select **Appearance → Theme** and press Enter to cycle through
+In `/settings`, open **Appearance → Theme** and use ↑/↓ to preview
 `oscura` (default dark), `terminal` (terminal background and body text),
 `paper` (warm light), `neon-pink` (dark plum with pink accents),
 and `kitty-pink` (light pink with cocoa text and coral accents).
-Changes take effect immediately and persist in `config.toml`.
+Press Enter to apply the highlighted theme and save it in `config.toml`.
+The list stays open so you can compare more themes. Esc or ← returns to
+Settings with the last saved theme.
 
 The API key is never a CLI flag. It comes from `TANDRIO_API_KEY` or `api_key` in the toml. With `auth = "none"`, Tandrio requires no API key and adds no automatic authentication header. Explicit `headers` still apply.
 

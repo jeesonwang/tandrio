@@ -1,5 +1,51 @@
 use super::*;
 
+impl TuiView {
+    /// Parked lines are visible, but cursor stops still address the editable buffer.
+    pub(super) fn layout_composer(
+        &self,
+        width: usize,
+        max_rows: usize,
+        ghost: &str,
+    ) -> InputLayout {
+        let mut file_refs = self.input.file_ref_ranges();
+        let mut images = self.input.image_ranges();
+        let mut text = self.input.buffer();
+        let mut prefix_len = 0;
+        let joined;
+        if let Some(previous) = self.input.continuation_text() {
+            prefix_len = previous.len() + 1;
+            joined = format!("{previous}\n{text}");
+            text = &joined;
+            for (start, end) in file_refs.iter_mut().chain(&mut images) {
+                *start += prefix_len;
+                *end += prefix_len;
+            }
+        }
+        let mut layout = layout_input(
+            self.theme,
+            text,
+            prefix_len + self.input.cursor(),
+            width,
+            max_rows,
+            ghost,
+            &file_refs,
+            self.input.slash_paint_range(),
+            &images,
+        );
+        if prefix_len > 0 {
+            layout.stops.retain_mut(|(byte, _, _)| {
+                if *byte < prefix_len {
+                    return false;
+                }
+                *byte -= prefix_len;
+                true
+            });
+        }
+        layout
+    }
+}
+
 fn mention_part_at(
     buffer: &str,
     chips: &[(usize, usize)],

@@ -8,6 +8,8 @@ use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::card::{plain_selection_row, selection_row};
 use crate::ui::{InputEvent, RewindPick};
 
+pub(crate) const ACTION_LABEL: &str = "Rewind";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RewindState {
     Picker {
@@ -18,6 +20,8 @@ pub enum RewindState {
         target: u64,
         preview: String,
         selected: usize,
+        paint: super::ConfirmationPaint,
+        presented_warning: Option<&'static str>,
     },
 }
 
@@ -35,6 +39,8 @@ impl RewindState {
             target,
             preview: preview.into(),
             selected: 1,
+            paint: Default::default(),
+            presented_warning: None,
         }
     }
 
@@ -165,7 +171,7 @@ pub(crate) fn render(
             }
             rows.push(selection_row(
                 theme,
-                "Rewind",
+                ACTION_LABEL,
                 "",
                 *selected == 0,
                 inner_width,

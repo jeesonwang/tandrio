@@ -90,10 +90,33 @@ impl TuiView {
         mut key: KeyEvent,
         captured_at: Instant,
     ) -> Option<InputEvent> {
-        if self.permission.is_none()
-            && self.overlays.delete.is_none()
-            && self.overlays.rewind.is_none()
-            && self.overlays.modal_chrome.error_scroll.is_none()
+        if self.permission.is_some()
+            || self.overlays.delete.is_some()
+            || self.overlays.rewind.is_some()
+        {
+            self.overlays.reset_detail_scroll_on_input();
+            self.cancel_esc_arm();
+            if self.permission.is_some() {
+                return permission_overlay::handle_key(self, key, captured_at);
+            }
+            let page_step = self.overlay_page_step();
+            let ctx = OverlayCtx {
+                width: self.overlay_view_width(),
+                height: self.overlay_view_height(),
+                page_step,
+                queued: &self.queued,
+                cwd: &self.cwd,
+                subagents: &self.subagents,
+            };
+            return self.overlays.handle_key(key, ctx);
+        }
+        if self.modal_input_hidden() {
+            if key.code == KeyCode::Esc {
+                self.close_modal();
+            }
+            return None;
+        }
+        if self.overlays.modal_chrome.error_scroll.is_none()
             && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         {
             let page = self
@@ -108,34 +131,13 @@ impl TuiView {
                 return None;
             }
         }
-        self.overlays.modal_list.detail_scroll = 0;
-        if self.permission.is_some() {
-            self.cancel_esc_arm();
-            return permission_overlay::handle_key(self, key);
-        }
-        if self.overlays.delete.is_some() || self.overlays.rewind.is_some() {
-            self.cancel_esc_arm();
-            let page_step = self.overlay_page_step();
-            let ctx = OverlayCtx {
-                width: self.overlay_view_width(),
-                height: self.overlay_view_height(),
-                page_step,
-                queued: &self.queued,
-                cwd: &self.cwd,
-                subagents: &self.subagents,
-            };
-            return self.overlays.handle_key(key, ctx);
-        }
+        self.overlays.reset_detail_scroll_on_input();
+        // A value change can put the hidden parent back in search mode.
+        // Its shortcuts must wait until the picker has closed.
         if self.modal_is_open()
-            && self.overlays.agents.is_none()
-            && (self.overlay_view_width() < 20 || self.overlay_view_height() < 6)
+            && self.overlays.modal_list.search_active
+            && self.overlays.modal_list.setting_picker.is_none()
         {
-            if key.code == KeyCode::Esc {
-                self.close_modal();
-            }
-            return None;
-        }
-        if self.modal_is_open() && self.overlays.modal_list.search_active {
             match key.code {
                 KeyCode::Char(ch) if !ch.is_control() && !overlay_blocks_modified_char(&key) => {
                     let page_step = self.overlay_page_step();

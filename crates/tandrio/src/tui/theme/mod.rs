@@ -17,6 +17,8 @@ pub use oscura::baseline::*;
 pub use oscura::OSCURA;
 pub use palette::{CuePalette, Palette, QueuePalette, TodoPalette};
 pub use paper::PAPER;
+#[cfg(test)]
+pub(super) use tests::assert_readable_contrast;
 
 /// Foregrounds for text drawn on the user message background.
 #[derive(Clone, Copy)]

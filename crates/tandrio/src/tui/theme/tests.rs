@@ -85,8 +85,11 @@ fn theme_paint_shares_the_oscura_palette() {
     assert_eq!(OSCURA.background, OSCURA.accent_blend_bg);
 }
 
-#[test]
-fn theme_message_and_cue_text_have_readable_contrast() {
+pub(in crate::tui) fn assert_readable_contrast(
+    theme: ThemePreference,
+    fg: (u8, u8, u8),
+    bg: (u8, u8, u8),
+) {
     fn luminance((r, g, b): (u8, u8, u8)) -> f64 {
         let linear = |byte: u8| {
             let c = f64::from(byte) / 255.0;
@@ -98,6 +101,14 @@ fn theme_message_and_cue_text_have_readable_contrast() {
         };
         0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
     }
+    let a = luminance(fg);
+    let b = luminance(bg);
+    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    assert!(ratio >= 4.5, "{theme:?} {fg:?} on {bg:?}: {ratio}");
+}
+
+#[test]
+fn theme_message_and_cue_text_have_readable_contrast() {
     for theme in [
         ThemePreference::Paper,
         ThemePreference::NeonPink,
@@ -118,10 +129,7 @@ fn theme_message_and_cue_text_have_readable_contrast() {
             (cue.fg, cue.bg),
             (cue.hover_fg, cue.hover_bg),
         ] {
-            let a = luminance(fg);
-            let b = luminance(bg);
-            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-            assert!(ratio >= 4.5, "{theme:?} {fg:?} on {bg:?}: {ratio}");
+            assert_readable_contrast(theme, fg, bg);
         }
     }
 }

@@ -918,7 +918,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         task_completions: None,
         startup_model: "gpt-5".into(),
         startup_choices: vec!["gpt-5".into()],
-        startup_writes: Vec::new(),
+        startup_catalog_loaded: false,
         images_omitted_noted: false,
         theme: ThemePreference::Oscura,
         run_edit: RunEditCards::Expanded,
@@ -946,6 +946,13 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         resume_worker,
         resume_scan_hooks: None,
     }
+}
+
+fn startup_labels(rt: &SessionRuntime) -> Vec<String> {
+    rt.startup_choices
+        .iter()
+        .map(|model| model.label())
+        .collect()
 }
 
 fn runtime_at(path: &std::path::Path) -> SessionRuntime {
@@ -3950,6 +3957,28 @@ async fn empty_submissions_never_send_the_queue_head() {
 fn backslash_continues_line() {
     assert_eq!(split_continuation("hello\\"), Some("hello".into()));
     assert_eq!(split_continuation("hello"), None);
+}
+
+#[tokio::test]
+async fn blank_continuation_sends_rewind_retry_as_literal_prompt() {
+    use crate::tui::test_support::{key, key_enter};
+
+    let (mut rt, mut commands) = runtime_with_mailbox();
+    let mut view = TuiView::headless_for_test(84, 24);
+    view.handle_crossterm(key('\\'));
+    assert_eq!(view.handle_crossterm(key_enter()), None);
+    for ch in "/rewind retry".chars() {
+        view.handle_crossterm(key(ch));
+    }
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("Enter send"));
+    let input = view.handle_crossterm(key_enter()).unwrap();
+    rt.dispatch_input(input, &mut view).await;
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SessionCommand::Prompt { text, .. }) if text == "\n/rewind retry"
+    ));
+    assert!(rt.rewind_rx.is_none());
 }
 
 #[tokio::test]
@@ -9909,9 +9938,15 @@ id = "gpt-5"
     rt.status.model = "session-model".into();
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
-    assert!(rt.startup_choices.iter().any(|id| id == "gpt-5 [default]"));
-    assert!(rt.startup_choices.iter().any(|id| id == "gpt-5 [openai]"));
-    assert_eq!(rt.startup_model, "gpt-5");
+    assert!(rt
+        .startup_choices
+        .iter()
+        .any(|id| id.label() == "gpt-5 [default]"));
+    assert!(rt
+        .startup_choices
+        .iter()
+        .any(|id| id.label() == "gpt-5 [openai]"));
+    assert_eq!(rt.startup_model.label(), "gpt-5 [default]");
     assert_eq!(rt.status.model, "session-model");
     assert!(!std::fs::read_to_string(&path).unwrap().contains("override"));
 }
@@ -9926,8 +9961,8 @@ fn settings_process_catalog_uses_startup_model_override() {
     rt.status.model = "session-model".into();
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
-    assert_eq!(rt.startup_choices, vec!["gpt-5", "gpt-5-mini"]);
-    assert_eq!(rt.startup_model, "gpt-5");
+    assert_eq!(startup_labels(&rt), vec!["gpt-5", "gpt-5-mini"]);
+    assert_eq!(rt.startup_model.label(), "gpt-5");
     assert_eq!(rt.status.model, "session-model");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -9999,6 +10034,126 @@ fn settings_follow_up_persists_and_updates_live_route() {
 }
 
 #[test]
+fn settings_startup_checkmark_matches_launch_with_omitted_or_routed_model() {
+    use clap::Parser;
+
+    let providers = r#"[[providers]]
+id = "p"
+api_key = "test"
+base_url = "https://p.example/v1"
+models = [{ id = "only-p" }]
+[[providers]]
+id = "q"
+auth = "none"
+base_url = "https://q.example/v1"
+models = [{ id = "only-q" }]
+"#;
+    let cli = crate::Cli::try_parse_from(["tandrio"]).unwrap();
+    for selection in ["", "provider = \"q\"\n", "model = \"q/only-q\"\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, format!("{selection}{providers}")).unwrap();
+        let launch =
+            crate::config::load_config_from_path(&cli, &crate::EnvSnapshot::default(), &path)
+                .unwrap();
+        let mut rt = runtime_at(&path);
+        show_settings(&mut rt, &mut RecordingView::new());
+        assert_eq!(startup_labels(&rt), ["only-p [p]", "only-q [q]"]);
+        assert_eq!(rt.startup_model.model_id, launch.model);
+        assert_eq!(rt.startup_model.provider.as_ref(), Some(&launch.route_name));
+    }
+}
+
+#[tokio::test]
+async fn settings_startup_literal_default_prefix_round_trips_with_env_credentials() {
+    use crate::tui::test_support::{key, key_code, key_enter};
+    use clap::Parser;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "model = \"first\"\nmodels = [{ id = \"first\" }, { id = \"default/extra\" }]\n",
+    )
+    .unwrap();
+    let mut rt = runtime_at(&path);
+    rt.route_memory.endpoint_inputs.env_api_key = Some("snapshot-key".into());
+    rt.route_memory.endpoint_inputs.model = Some("first".into());
+    let mut view = TuiView::headless_for_test(84, 24);
+    show_settings(&mut rt, &mut view);
+    for ch in "/startup".chars() {
+        view.handle_crossterm(key(ch));
+    }
+    view.handle_crossterm(key_code(KeyCode::Down));
+    view.handle_crossterm(key_enter());
+    view.handle_crossterm(key_code(KeyCode::End));
+    view.draw().unwrap();
+    let choice = view.handle_crossterm(key_enter()).unwrap();
+    rt.dispatch_input(choice, &mut view).await;
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("✓ default/extra"));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let doc: toml::Value = saved.parse().unwrap();
+    assert_eq!(doc["provider"].as_str(), Some("default"));
+    assert_eq!(doc["model"].as_str(), Some("default/extra"));
+    assert!(!saved.contains("snapshot-key"));
+    let cli = crate::Cli::try_parse_from(["tandrio"]).unwrap();
+    let env = rt.route_memory.endpoint_inputs.env();
+    let launch = crate::config::load_config(&cli, &env, Some(&saved)).unwrap();
+    assert_eq!(launch.route_name, "default");
+    assert_eq!(launch.model, "default/extra");
+    show_settings(&mut rt, &mut RecordingView::new());
+    assert_eq!(rt.startup_model.model_id, launch.model);
+    assert_eq!(rt.startup_choices.len(), 2);
+}
+
+#[tokio::test]
+async fn settings_startup_rechecks_target_credentials_and_accepts_no_auth() {
+    use crate::settings_menu::SettingChoice;
+    use clap::Parser;
+
+    let config = r#"model = "only-p"
+provider = "p"
+[[providers]]
+id = "p"
+api_key = "test"
+base_url = "https://p.example/v1"
+models = [{ id = "only-p" }]
+[[providers]]
+id = "q"
+api_key = "remove-me"
+base_url = "https://q.example/v1"
+models = [{ id = "only-q" }]
+"#;
+    let cli = crate::Cli::try_parse_from(["tandrio"]).unwrap();
+    for (auth, expected) in [("", "p"), ("auth = \"none\"", "q")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, config).unwrap();
+        let mut rt = runtime_at(&path);
+        let mut view = RecordingView::new();
+        show_settings(&mut rt, &mut view);
+        assert_eq!(startup_labels(&rt), ["only-p [p]", "only-q [q]"]);
+        let choice = SettingChoice::StartupModel(rt.startup_choices[1].clone());
+        let changed = config.replace("api_key = \"remove-me\"", auth);
+        std::fs::write(&path, &changed).unwrap();
+        rt.dispatch_input(InputEvent::SelectSetting(choice), &mut view)
+            .await;
+        let saved = std::fs::read_to_string(&path).unwrap();
+        if auth.is_empty() {
+            assert_eq!(saved, changed);
+            assert_eq!(startup_labels(&rt), ["only-p [p]"]);
+        }
+        let launch =
+            crate::config::load_config(&cli, &crate::EnvSnapshot::default(), Some(&saved)).unwrap();
+        assert_eq!(launch.route_name, expected);
+        assert_eq!(launch.model, format!("only-{expected}"));
+        assert_eq!(rt.startup_model.provider.as_deref(), Some(expected));
+        assert_eq!(rt.startup_model.model_id, launch.model);
+    }
+}
+
+#[test]
 fn settings_implicit_only_startup_model_removes_provider_key() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -10025,6 +10180,418 @@ fn settings_implicit_only_startup_model_removes_provider_key() {
 }
 
 #[tokio::test]
+async fn settings_theme_picker_retries_failed_writes_and_keeps_the_last_saved_theme() {
+    use crate::tui::test_support::{key, key_code, key_enter};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "theme = \"oscura\"\n").unwrap();
+    let mut rt = runtime_at(&path);
+    let mut view = TuiView::headless_for_test(90, 24);
+    show_settings(&mut rt, &mut view);
+    for ch in "/theme".chars() {
+        view.handle_crossterm(key(ch));
+    }
+    view.handle_crossterm(key_code(KeyCode::Down));
+    view.handle_crossterm(key_enter());
+    view.handle_crossterm(key_code(KeyCode::End));
+    rt.config_path = None;
+    let choice = view.handle_crossterm(key_enter()).unwrap();
+    rt.dispatch_input(choice, &mut view).await;
+    view.draw().unwrap();
+    let screen = view.test_backend().to_string();
+    assert!(
+        screen.contains("Settings · Theme") && screen.contains("✓ oscura"),
+        "{screen}"
+    );
+    assert!(screen.contains("missing config path"), "{screen}");
+    assert_eq!(rt.theme, ThemePreference::Oscura);
+
+    rt.config_path = Some(path.clone());
+    let retry = view.handle_crossterm(key_enter()).unwrap();
+    rt.dispatch_input(retry, &mut view).await;
+    view.draw().unwrap();
+    let screen = view.test_backend().to_string();
+    assert!(
+        screen.contains("Settings · Theme") && screen.contains("✓ kitty-pink"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Saved to config") && !screen.contains("missing config path"),
+        "{screen}"
+    );
+    assert_eq!(view.handle_crossterm(key_enter()), None);
+    view.handle_crossterm(key_code(KeyCode::Home));
+    view.handle_crossterm(key_code(KeyCode::Left));
+    view.draw().unwrap();
+    let screen = view.test_backend().to_string();
+    assert!(
+        !screen.contains("Settings · Theme") && screen.contains("kitty-pink"),
+        "{screen}"
+    );
+    assert_eq!(rt.theme, ThemePreference::KittyPink);
+    assert!(std::fs::read_to_string(path)
+        .unwrap()
+        .contains("theme = \"kitty-pink\""));
+    view.overlay(OverlayCommand::Open(OverlayOpen::Status { lines: vec![] }));
+    view.draw().unwrap();
+    let history = view.test_backend().to_string();
+    assert!(
+        history.contains("missing config path") && history.contains("Saved to config"),
+        "{history}"
+    );
+}
+
+#[tokio::test]
+async fn settings_save_does_not_replace_another_operations_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "theme = \"oscura\"\n").unwrap();
+    let mut rt = runtime_at(&path);
+    let mut view = TuiView::headless_for_test(90, 24);
+    show_settings(&mut rt, &mut view);
+    rt.config_path = None;
+    apply_setting_cycle(&mut rt, SettingId::Theme, &mut view);
+    rt.config_path = Some(path);
+    apply_setting_cycle(&mut rt, SettingId::Timestamps, &mut view);
+    view.draw().unwrap();
+    assert!(view
+        .test_backend()
+        .to_string()
+        .contains("missing config path"));
+    view.toast(
+        "Clipboard failed",
+        Duration::from_secs(6),
+        ToastKind::Danger,
+    );
+    apply_setting_cycle(&mut rt, SettingId::Theme, &mut view);
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("Clipboard failed"));
+}
+
+async fn check_settings_theme_pointer_after_back(redraw: bool, wheel: bool) {
+    use crate::tui::test_support::{key, key_code, key_enter};
+    use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config = "theme = \"oscura\"\nshow_timestamps = \"on\"\n";
+    std::fs::write(&path, config).unwrap();
+    let mut rt = runtime_at(&path);
+    let mut view = TuiView::headless_for_test(84, 24);
+    show_settings(&mut rt, &mut view);
+    for ch in "/appearance".chars() {
+        view.handle_crossterm(key(ch));
+    }
+    for _ in 0..3 {
+        view.handle_crossterm(key_code(KeyCode::Down));
+    }
+    view.draw().unwrap();
+    let row_of = |view: &TuiView, label: &str| {
+        let screen = view.test_backend().to_string();
+        screen
+            .lines()
+            .position(|line| line.contains(label))
+            .unwrap_or_else(|| panic!("missing {label} in {screen}")) as u16
+    };
+    let timestamps = row_of(&view, "Timestamps");
+    view.handle_crossterm(key_enter());
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("Settings · Theme"));
+
+    // Before redraw the old hit index points at Timestamps. After redraw
+    // the same screen position as kitty-pink now belongs to Timestamps.
+    let row = row_of(&view, if redraw { "kitty-pink" } else { "paper" });
+    let pointer = |view: &mut TuiView, row, captured_at| {
+        let kinds: &[_] = if wheel {
+            &[MouseEventKind::ScrollUp]
+        } else {
+            &[
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ]
+        };
+        for &kind in kinds {
+            let event = Event::Mouse(MouseEvent {
+                kind,
+                column: 16,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert_eq!(view.handle_crossterm_at(event, captured_at), None);
+        }
+    };
+    let captured = std::time::Instant::now();
+    view.handle_crossterm_at(key_code(KeyCode::Left), captured);
+    if redraw {
+        view.draw().unwrap();
+        assert_eq!(row, row_of(&view, "Timestamps"));
+    }
+    pointer(&mut view, row, captured);
+    if let Some(input) = view.handle_crossterm_at(key_enter(), captured) {
+        rt.dispatch_input(input, &mut view).await;
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+    assert_eq!(rt.show_timestamps, ShowTimestamps::On);
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("Settings · Theme"));
+
+    view.handle_crossterm(key_code(KeyCode::Left));
+    view.draw().unwrap();
+    pointer(&mut view, timestamps, std::time::Instant::now());
+    let toggle = view.handle_crossterm(key_enter()).unwrap();
+    rt.dispatch_input(toggle, &mut view).await;
+    assert_eq!(rt.show_timestamps, ShowTimestamps::Off);
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("show_timestamps = \"off\""));
+}
+
+#[tokio::test]
+async fn settings_rejects_theme_click_before_parent_redraw() {
+    check_settings_theme_pointer_after_back(false, false).await;
+}
+
+#[tokio::test]
+async fn settings_rejects_theme_click_captured_before_parent_redraw() {
+    check_settings_theme_pointer_after_back(true, false).await;
+}
+
+#[tokio::test]
+async fn settings_only_fresh_parent_wheel_can_change_timestamps_after_back() {
+    for redraw in [false, true] {
+        check_settings_theme_pointer_after_back(redraw, true).await;
+    }
+}
+
+fn settings_with_named_model_selected(path: &std::path::Path) -> (SessionRuntime, TuiView) {
+    use crate::tui::test_support::{key, key_code, key_enter};
+
+    let config = r#"model = "demo"
+[[providers]]
+id = "p"
+base_url = "https://p.example/v1"
+api_key = "test-key"
+[[providers.models]]
+id = "demo"
+[[providers.models]]
+id = "extra"
+"#;
+    std::fs::write(path, config).unwrap();
+    let mut rt = runtime_at(path);
+    let mut view = TuiView::headless_for_test(84, 24);
+    show_settings(&mut rt, &mut view);
+    assert_eq!(startup_labels(&rt), ["demo [p]", "extra [p]"]);
+    for ch in "/startup".chars() {
+        view.handle_crossterm(key(ch));
+    }
+    view.handle_crossterm(key_code(KeyCode::Down));
+    view.handle_crossterm(key_enter());
+    view.handle_crossterm(key_code(KeyCode::Down));
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("✓ demo [p]"));
+    (rt, view)
+}
+
+#[tokio::test]
+async fn settings_startup_refresh_drops_same_label_with_different_identity() {
+    use crate::tui::test_support::{key_code, key_enter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let (mut rt, mut view) = settings_with_named_model_selected(&path);
+    // Both labels remain identical, but they are now literal implicit model IDs.
+    let changed = r#"api_key = "test-key"
+model = "demo [p]"
+[[models]]
+id = "demo [p]"
+[[models]]
+id = "extra [p]"
+"#;
+    std::fs::write(&path, changed).unwrap();
+    let captured = std::time::Instant::now();
+    let choice = view.handle_crossterm_at(key_enter(), captured).unwrap();
+    rt.dispatch_input(choice, &mut view).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("✓ demo [p]"));
+    if let Some(retry) = view.handle_crossterm(key_enter()) {
+        rt.dispatch_input(retry, &mut view).await;
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    for event in [key_code(KeyCode::End), key_enter()] {
+        assert_eq!(view.handle_crossterm_at(event, captured), None);
+    }
+    assert_eq!(view.handle_crossterm(key_enter()), None);
+
+    view.handle_crossterm(key_code(KeyCode::End));
+    let fresh = view.handle_crossterm(key_enter()).unwrap();
+    rt.dispatch_input(fresh, &mut view).await;
+    let saved: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(saved["model"].as_str(), Some("extra [p]"));
+    assert!(saved.get("provider").is_none());
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("✓ extra [p]"));
+}
+
+#[tokio::test]
+async fn settings_startup_checkmark_tracks_the_saved_pair_with_duplicate_labels() {
+    use crate::tui::test_support::{key, key_code, key_enter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    // The old bare model ID is also the label of the newly available provider model.
+    std::fs::write(
+        &path,
+        r#"model = "extra [p]"
+[[providers]]
+id = "p"
+base_url = "https://p.example/v1"
+api_key = "test-key"
+[[providers.models]]
+id = "extra"
+"#,
+    )
+    .unwrap();
+    let mut rt = runtime_at(&path);
+    let mut view = TuiView::headless_for_test(84, 24);
+    show_settings(&mut rt, &mut view);
+    for ch in "/startup".chars() {
+        view.handle_crossterm(key(ch));
+    }
+    view.handle_crossterm(key_code(KeyCode::Down));
+    view.handle_crossterm(key_enter());
+    view.handle_crossterm(key_code(KeyCode::End));
+    view.draw().unwrap();
+    let choice = view.handle_crossterm(key_enter()).unwrap();
+    rt.dispatch_input(choice, &mut view).await;
+    view.draw().unwrap();
+    let saved: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(saved["model"].as_str(), Some("extra"));
+    assert_eq!(saved["provider"].as_str(), Some("p"));
+    let screen = view.test_backend().to_string();
+    let marks: Vec<_> = screen
+        .lines()
+        .filter(|line| line.contains("extra [p]"))
+        .map(|line| line.contains('✓'))
+        .collect();
+    assert_eq!(marks, [false, true], "{screen}");
+    assert!(screen.contains("extra [p] (no provider)"), "{screen}");
+}
+
+#[tokio::test]
+async fn settings_startup_retry_restores_named_model_in_one_press() {
+    use crate::tui::test_support::key_enter;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let backup = dir.path().join("config.bak");
+    let (mut rt, mut view) = settings_with_named_model_selected(&path);
+    std::fs::rename(&path, &backup).unwrap();
+    let choice = view.handle_crossterm(key_enter()).unwrap();
+    rt.dispatch_input(choice, &mut view).await;
+    assert!(!path.exists());
+    view.draw().unwrap();
+    assert!(view.test_backend().to_string().contains("extra [p]"));
+
+    std::fs::rename(&backup, &path).unwrap();
+    let retry = view.handle_crossterm(key_enter()).unwrap();
+    rt.dispatch_input(retry, &mut view).await;
+    let saved: toml::Value = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert_eq!(saved["model"].as_str(), Some("extra"));
+    assert_eq!(saved["provider"].as_str(), Some("p"));
+    assert_eq!(rt.startup_model.label(), "extra [p]");
+    view.draw().unwrap();
+    let screen = view.test_backend().to_string();
+    assert!(
+        screen.contains("✓ extra [p]") && screen.contains("Saved to config"),
+        "{screen}"
+    );
+}
+
+#[tokio::test]
+async fn startup_catalog_refresh_requires_fresh_navigation_before_writing() {
+    use crate::tui::test_support::{key, key_code, key_enter};
+    for redraw in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let config = "api_key = \"test-key\"\nmodel = \"first\"\n[[models]]\nid = \"first\"\n[[models]]\nid = \"second\"\n";
+        std::fs::write(&path, config).unwrap();
+        let mut rt = runtime_at(&path);
+        let mut view = TuiView::headless_for_test(84, 24);
+        show_settings(&mut rt, &mut view);
+        for ch in "/startup".chars() {
+            view.handle_crossterm(key(ch));
+        }
+        view.handle_crossterm(key_code(KeyCode::Down));
+        view.handle_crossterm(key_enter());
+        view.handle_crossterm(key_code(KeyCode::Down));
+        view.draw().unwrap();
+        let changed = config.replace("second", "replacement");
+        std::fs::write(&path, &changed).unwrap();
+        let queued = std::time::Instant::now();
+        let choice = view.handle_crossterm_at(key_enter(), queued).unwrap();
+        rt.dispatch_input(choice, &mut view).await;
+        if redraw {
+            view.draw().unwrap();
+        }
+        for event in [key_code(KeyCode::Up), key_enter()] {
+            if let Some(input) = view.handle_crossterm_at(event, queued) {
+                rt.dispatch_input(input, &mut view).await;
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        view.draw().unwrap();
+        assert!(view.test_backend().to_string().contains("✓ first"));
+        view.handle_crossterm(key_code(KeyCode::Up));
+        let fresh = view.handle_crossterm(key_enter()).unwrap();
+        rt.dispatch_input(fresh, &mut view).await;
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("model = \"replacement\""));
+    }
+}
+
+#[tokio::test]
+async fn startup_catalog_refresh_survives_leaving_and_reopening_picker() {
+    use crate::tui::test_support::{key_code, key_enter};
+
+    for redraw in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (mut rt, mut view) = settings_with_named_model_selected(&path);
+        let changed = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("extra", "replacement");
+        std::fs::write(&path, &changed).unwrap();
+        let queued = std::time::Instant::now();
+        for event in [
+            key_enter(),
+            key_code(KeyCode::Left),
+            key_enter(),
+            key_code(KeyCode::Down),
+            key_enter(),
+        ] {
+            if let Some(input) = view.handle_crossterm_at(event, queued) {
+                rt.dispatch_input(input, &mut view).await;
+            }
+            if redraw {
+                view.draw().unwrap();
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        view.draw().unwrap();
+        assert!(view.test_backend().to_string().contains("✓ demo [p]"));
+        view.handle_crossterm(key_code(KeyCode::Down));
+        let fresh = view.handle_crossterm(key_enter()).unwrap();
+        rt.dispatch_input(fresh, &mut view).await;
+        assert_eq!(rt.startup_model.label(), "replacement [p]");
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("model = \"replacement\""));
+    }
+}
+
+#[tokio::test]
 async fn settings_picker_applies_exact_value_and_ignores_stale_model_choices() {
     use crate::settings_menu::SettingChoice;
     let dir = tempfile::tempdir().unwrap();
@@ -10035,7 +10602,7 @@ async fn settings_picker_applies_exact_value_and_ignores_stale_model_choices() {
     rt.status.model = "live".into();
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
-    assert_eq!(rt.startup_choices, ["first", "second", "third"]);
+    assert_eq!(startup_labels(&rt), ["first", "second", "third"]);
     for choice in [
         SettingChoice::StartupModel("third".into()),
         SettingChoice::Threshold(70),
@@ -10051,14 +10618,14 @@ async fn settings_picker_applies_exact_value_and_ignores_stale_model_choices() {
     assert_eq!(rt.status.model, "live");
     let saved = saved.replace("[[models]]\nid = \"second\"\n", "");
     std::fs::write(&path, &saved).unwrap();
-    assert!(rt.startup_choices.iter().any(|s| s == "second"));
+    assert!(rt.startup_choices.iter().any(|s| s.model_id == "second"));
     rt.dispatch_input(
         InputEvent::SelectSetting(SettingChoice::StartupModel("second".into())),
         &mut view,
     )
     .await;
-    assert_eq!(rt.startup_model, "third");
-    assert!(!rt.startup_choices.iter().any(|s| s == "second"));
+    assert_eq!(rt.startup_model.label(), "third");
+    assert!(!rt.startup_choices.iter().any(|s| s.model_id == "second"));
     assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
 }
 
@@ -10087,15 +10654,22 @@ id = "shared"
     let mut rt = runtime_at(&path);
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
-    let target = "shared [two]".to_owned();
-    assert!(rt.startup_choices.contains(&target));
+    let choice = rt
+        .startup_choices
+        .iter()
+        .find(|write| write.provider.as_deref() == Some("two"))
+        .unwrap()
+        .clone();
     std::fs::write(&path, keep).unwrap();
     rt.dispatch_input(
-        InputEvent::SelectSetting(SettingChoice::StartupModel(target.clone())),
+        InputEvent::SelectSetting(SettingChoice::StartupModel(choice)),
         &mut view,
     )
     .await;
-    assert!(!rt.startup_choices.contains(&target));
+    assert!(!rt
+        .startup_choices
+        .iter()
+        .any(|choice| choice.provider.as_deref() == Some("two")));
     assert_eq!(std::fs::read_to_string(path).unwrap(), keep);
 }
 
@@ -10105,7 +10679,7 @@ fn settings_startup_model_writes_file_and_leaves_session_model() {
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "model = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5-mini\"\n",
+        "api_key = \"test-key\"\nmodel = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5-mini\"\n",
     )
     .unwrap();
     let mut rt = runtime_at(path.as_path());
@@ -10113,7 +10687,7 @@ fn settings_startup_model_writes_file_and_leaves_session_model() {
     rt.startup_choices = vec!["gpt-5".into(), "gpt-5-mini".into()];
     let mut view = RecordingView::new();
     apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
-    assert_eq!(rt.startup_model, "gpt-5-mini");
+    assert_eq!(rt.startup_model.label(), "gpt-5-mini");
     assert_eq!(rt.status.model, "session-model");
     assert!(std::fs::read_to_string(&path)
         .unwrap()
@@ -10184,22 +10758,35 @@ fn settings_catalog_error_inserts_new_model_so_cycle_advances() {
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "api_key = \"test-key\"\nmodel = \"custom\"\n\n[[models]]\nid = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5-mini\"\n\n[[models]]\nid = 1\n",
+        "api_key = \"test-key\"\nmodel = \"custom\"\n\n[[models]]\nid = \"gpt-5\"\n\n[[models]]\nid = \"gpt-5-mini\"\n\n[[models]]\nid = \"\"\n",
     )
     .unwrap();
     let mut rt = runtime_at(path.as_path());
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
-    assert_eq!(rt.startup_model, "custom");
-    assert_eq!(
-        rt.startup_choices,
-        vec!["custom".to_string(), "gpt-5".into(), "gpt-5-mini".into()]
-    );
+    assert_eq!(rt.startup_model.label(), "custom");
+    assert_eq!(startup_labels(&rt), ["custom", "gpt-5", "gpt-5-mini"]);
     apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
-    assert_eq!(rt.startup_model, "gpt-5");
+    assert_eq!(rt.startup_model.label(), "gpt-5");
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("model = \"gpt-5\""));
+}
+
+#[test]
+fn settings_startup_rejects_a_document_that_only_the_catalog_can_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let config =
+        "api_key = \"test-key\"\nmodel = \"custom\"\nmodels = [{ id = \"gpt-5\" }, { id = 1 }]\n";
+    std::fs::write(&path, config).unwrap();
+    let mut rt = runtime_at(&path);
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    assert_eq!(startup_labels(&rt), ["custom", "gpt-5"]);
+    apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
+    assert_eq!(rt.startup_model.label(), "custom");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), config);
 }
 
 fn user_image_paths(items: &[ConversationItem]) -> Vec<Vec<String>> {
@@ -10481,7 +11068,7 @@ fn settings_missing_config_path_keeps_persisted_rows() {
     assert_eq!(rt.run_edit, RunEditCards::Expanded);
     assert_eq!(rt.show_timestamps, ShowTimestamps::On);
     assert_eq!(rt.theme, ThemePreference::Oscura);
-    assert_eq!(rt.startup_model, "gpt-5");
+    assert_eq!(rt.startup_model.label(), "gpt-5");
     let texts = view.toasts.lock().expect("toasts");
     assert_eq!(
         texts
@@ -11173,6 +11760,16 @@ async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_n
     }
     interactive.apply_task_event(&another, &mut hosted);
     assert!(hosted.systems.lock().unwrap()[0].contains("failed (exit 1)"));
+
+    let mut text_view = RecordingView::new();
+    let mut text_runtime = test_runtime();
+    text_runtime.apply_task_event(&another, &mut text_view);
+    text_runtime.apply_task_event(&another, &mut text_view);
+    assert_eq!(
+        text_view.systems.lock().unwrap().as_slice(),
+        ["background task failure (build): failed (exit 1)"]
+    );
+    assert!(text_view.toasts.lock().unwrap().is_empty());
 
     let restored_item =
         ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {

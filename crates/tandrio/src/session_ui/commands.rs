@@ -5,17 +5,17 @@ use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    load_process_catalog_document, write_follow_up_behavior, write_startup_selection,
-    write_top_level_string, write_top_level_u8, write_worktree_clone_deps, write_worktree_mode,
-    ConfigDocument, ConfigWriteError, CredentialPolicy, FollowUpBehavior, ProcessEndpointInputs,
-    ProviderCatalog, WorktreePreference, DEFAULT_MODEL,
+    load_config_with_dir, load_process_catalog_document, write_follow_up_behavior,
+    write_startup_selection, write_top_level_string, write_top_level_u8, write_worktree_clone_deps,
+    write_worktree_mode, ConfigDocument, ConfigWriteError, CredentialPolicy, FollowUpBehavior,
+    ProcessEndpointInputs, ProviderCatalog, WorktreePreference, DEFAULT_MODEL,
 };
 use crate::input::{
     parse_input, parse_tui_changes_command, split_continuation, ParsedInput, SlashCommand,
     TuiChangesCommand, WorktreeSlashAction, SKILL_GONE,
 };
 use crate::settings_menu::{
-    cycle, startup_choices, startup_selection, SettingId, SettingsSnapshot,
+    cycle, ensure_startup_choice, startup_selection, SettingId, SettingsSnapshot, StartupWrite,
 };
 use crate::tui::{permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind};
 use crate::ui::{
@@ -88,23 +88,33 @@ fn settings_snapshot(rt: &SessionRuntime) -> SettingsSnapshot {
     }
 }
 
-fn toast_config(view: &mut dyn SessionView, text: &str) {
-    session_operation_error(view, text);
+fn toast_config(view: &mut dyn SessionView, setting: Option<SettingId>, text: &str) {
+    if let Some(id) = setting.filter(|_| view.hosts_overlays()) {
+        view.setting_toast(
+            id,
+            text,
+            std::time::Duration::from_secs(4),
+            ToastKind::Danger,
+        );
+    } else {
+        session_operation_error(view, text);
+    }
 }
 
 pub(crate) fn write_or_toast(
     path: Option<&Path>,
     view: &mut dyn SessionView,
+    setting: Option<SettingId>,
     write: impl FnOnce(&Path) -> Result<(), ConfigWriteError>,
 ) -> bool {
     let Some(path) = path else {
-        toast_config(view, "config.toml: missing config path");
+        toast_config(view, setting, "config.toml: missing config path");
         return false;
     };
     match write(path) {
         Ok(()) => true,
         Err(err) => {
-            toast_config(view, &format!("config.toml: {err}"));
+            toast_config(view, setting, &format!("config.toml: {err}"));
             false
         }
     }
@@ -149,14 +159,68 @@ fn read_startup_settings(
         None,
     )
     .map_err(|err| err.to_string());
+    // A stale file selection must stay editable even if it no longer resolves.
+    let resolved = catalog
+        .as_ref()
+        .ok()
+        .and_then(|catalog| doc.startup_model(catalog).ok());
+    let (model, provider) = match resolved {
+        Some(selected) => (selected.model.id, Some(selected.route_name)),
+        None => (
+            doc.top_level_text("model")
+                .unwrap_or(DEFAULT_MODEL)
+                .to_owned(),
+            doc.top_level_text("provider").map(str::to_owned),
+        ),
+    };
     Ok(StartupSettingsSource {
-        model: doc
-            .top_level_text("model")
-            .unwrap_or(DEFAULT_MODEL)
-            .to_owned(),
-        provider: doc.top_level_text("provider").map(str::to_owned),
+        model,
+        provider,
         catalog,
     })
+}
+
+fn validate_startup_write(
+    text: Option<&str>,
+    path: &Path,
+    inputs: &ProcessEndpointInputs,
+    write: &StartupWrite,
+) -> Result<(), ConfigWriteError> {
+    let doc = ConfigDocument::parse(text).map_err(|_| ConfigWriteError::InvalidToml)?;
+    let mut cli = inputs.cli();
+    let mut env = inputs.env();
+    let catalog =
+        load_process_catalog_document(&doc, &cli, &env, CredentialPolicy::RequireCredentials, None)
+            .map_err(|err| ConfigWriteError::Session(err.to_string()))?;
+    // Check before editing. An implicit provider can synthesize an absent model
+    // from the new top-level value, which would make a removed choice look valid.
+    if !write.listed_in(&catalog) {
+        return Err(ConfigWriteError::Session(
+            "Model no longer available".into(),
+        ));
+    }
+
+    // Validate the next launch against the same locked snapshot. Keep endpoint
+    // and credential overrides, but do not let a temporary model mask the file.
+    let mut candidate = doc.source().clone().into_mut();
+    candidate["model"] = toml_edit::value(write.model_id.as_str());
+    if let Some(provider) = write.file_provider() {
+        candidate["provider"] = toml_edit::value(provider);
+    } else if write.clear_provider {
+        candidate.remove("provider");
+    }
+    cli.model = None;
+    env.model = None;
+    let launch = load_config_with_dir(&cli, &env, Some(&candidate.to_string()), path.parent())
+        .map_err(|err| ConfigWriteError::Session(err.to_string()))?;
+    if launch.route_name != write.provider.as_deref().unwrap_or("default")
+        || launch.model != write.model_id
+    {
+        return Err(ConfigWriteError::Session(
+            "Model no longer available".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn reload_startup_choices(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
@@ -169,26 +233,27 @@ fn reload_startup_choices(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
                 provider,
                 catalog,
             }) => {
-                rt.startup_choices = match catalog {
+                match catalog {
                     Ok(catalog) => {
                         for warning in &catalog.warnings {
                             if rt.shown_config_warnings.insert(warning.clone()) {
                                 model_notice(view, warning);
                             }
                         }
-                        let (selected, labels, writes) =
+                        (rt.startup_model, rt.startup_choices) =
                             startup_selection(&model, provider.as_deref(), &catalog);
-                        rt.startup_model = selected;
-                        rt.startup_writes = writes;
-                        labels
+                        rt.startup_catalog_loaded = true;
                     }
                     Err(err) => {
                         model_notice(view, &format!("config.toml: {err}"));
-                        rt.startup_model = model;
-                        rt.startup_writes.clear();
-                        startup_choices(&rt.startup_model, &rt.startup_choices)
+                        // Keep the last resolved catalog intact for a retry. The
+                        // writer still validates the pair against the locked file.
+                        if !rt.startup_catalog_loaded {
+                            rt.startup_model = StartupWrite::from(model.as_str());
+                            ensure_startup_choice(&mut rt.startup_choices, &rt.startup_model);
+                        }
                     }
-                };
+                }
             }
             Err(err) => model_notice(view, &format!("config.toml: {err}")),
         }
@@ -323,7 +388,7 @@ impl SessionRuntime {
         pref: WorktreePreference,
         view: &mut dyn SessionView,
     ) -> bool {
-        if write_or_toast(self.config_path.as_deref(), view, |path| {
+        if write_or_toast(self.config_path.as_deref(), view, None, |path| {
             write_worktree_mode(path, pref)
         }) {
             self.worktree_mode = pref;
@@ -487,11 +552,11 @@ pub(super) async fn select_setting(
     let mut next = settings_snapshot(rt);
     let id = choice.apply(&mut next);
     if id == SettingId::Threshold && !(1..=100).contains(&next.threshold) {
-        toast_config(view, "Threshold must be between 1 and 100");
+        toast_config(view, Some(id), "Threshold must be between 1 and 100");
         return;
     }
-    if id == SettingId::StartupModel && !rt.startup_choices.contains(&next.startup_model) {
-        toast_config(view, "Model no longer available");
+    if id == SettingId::StartupModel && !next.startup_choices.contains(&next.startup_model) {
+        toast_config(view, Some(id), "Model no longer available");
         refresh_settings_if_open(rt, view);
         return;
     }
@@ -532,85 +597,59 @@ fn apply_setting(
             true
         }
         SettingId::FollowUp => {
-            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+            if !write_or_toast(rt.config_path.as_deref(), view, Some(id), |path| {
                 write_follow_up_behavior(path, next.follow_up)
             }) {
                 false
             } else {
                 rt.follow_up = next.follow_up;
                 view.set_follow_up_behavior(next.follow_up);
-                ephemeral_info(
-                    view,
-                    match next.follow_up {
-                        FollowUpBehavior::Steer => "steer on · inject follow-ups mid-turn",
-                        FollowUpBehavior::Queue => "steer off · queue until turn ends",
-                    },
-                    ToastKind::Info,
-                );
+                let message = match next.follow_up {
+                    FollowUpBehavior::Steer => "steer on · inject follow-ups mid-turn",
+                    FollowUpBehavior::Queue => "steer off · queue until turn ends",
+                };
+                if view.hosts_overlays() {
+                    view.setting_toast(
+                        id,
+                        message,
+                        std::time::Duration::from_secs(2),
+                        ToastKind::Info,
+                    );
+                } else {
+                    view.system(message, SystemKind::Info);
+                }
                 true
             }
         }
         SettingId::StartupModel => match rt.config_path.clone() {
             None => {
-                toast_config(view, "config.toml: missing config path");
+                toast_config(view, Some(id), "config.toml: missing config path");
                 false
             }
             Some(path) => {
-                let index = rt
-                    .startup_choices
-                    .iter()
-                    .position(|choice| choice == &next.startup_model);
-                let write = index.and_then(|index| rt.startup_writes.get(index));
-                let provider = write.and_then(|w| w.provider.as_deref());
-                let id = write.map_or(next.startup_model.as_str(), |w| w.model_id.as_str());
+                let write = &next.startup_model;
                 let saved = write_startup_selection(
                     &path,
-                    provider,
-                    id,
-                    write.is_some_and(|w| w.clear_provider),
+                    write.file_provider(),
+                    &write.model_id,
+                    write.clear_provider,
                     |text| {
-                        let doc = ConfigDocument::parse(text)
-                            .map_err(|_| ConfigWriteError::InvalidToml)?;
-                        let inputs = &rt.route_memory.endpoint_inputs;
-                        let catalog = load_process_catalog_document(
-                            &doc,
-                            &inputs.cli(),
-                            &inputs.env(),
-                            CredentialPolicy::AllowMissingCredentials,
-                            None,
-                        )
-                        .map_err(|e| ConfigWriteError::Session(e.to_string()))?;
-                        // Never count the synthetic "current" picker row as catalog evidence.
-                        let implicit = crate::config::catalog_is_implicit_only(&catalog);
-                        if catalog.providers.iter().any(|route| {
-                            (if implicit {
-                                None
-                            } else {
-                                Some(route.route_name.as_str())
-                            }) == provider
-                                && route.models.iter().any(|model| model.id == id)
-                        }) {
-                            Ok(())
-                        } else {
-                            Err(ConfigWriteError::Session(
-                                "Model no longer available".into(),
-                            ))
-                        }
+                        validate_startup_write(text, &path, &rt.route_memory.endpoint_inputs, write)
                     },
                 );
                 if let Err(err) = saved {
                     reload_startup_choices(rt, view);
                     refresh_settings_if_open(rt, view);
-                    toast_config(view, &format!("config.toml: {err}"));
+                    toast_config(view, Some(id), &format!("config.toml: {err}"));
                     false
                 } else {
-                    rt.startup_model = next.startup_model;
+                    rt.startup_model.clone_from(write);
                     true
                 }
             }
         },
         SettingId::Threshold => {
-            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+            if !write_or_toast(rt.config_path.as_deref(), view, Some(id), |path| {
                 write_top_level_u8(path, "auto_compact_threshold_percent", next.threshold)
             }) {
                 false
@@ -624,7 +663,7 @@ fn apply_setting(
             }
         }
         SettingId::RunEdit => {
-            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+            if !write_or_toast(rt.config_path.as_deref(), view, Some(id), |path| {
                 write_top_level_string(path, "run_edit_cards", next.run_edit.as_str())
             }) {
                 false
@@ -635,7 +674,7 @@ fn apply_setting(
             }
         }
         SettingId::Timestamps => {
-            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+            if !write_or_toast(rt.config_path.as_deref(), view, Some(id), |path| {
                 write_top_level_string(path, "show_timestamps", next.show_timestamps.as_str())
             }) {
                 false
@@ -646,7 +685,7 @@ fn apply_setting(
             }
         }
         SettingId::Theme => {
-            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+            if !write_or_toast(rt.config_path.as_deref(), view, Some(id), |path| {
                 write_top_level_string(path, "theme", next.theme.as_str())
             }) {
                 false
@@ -657,7 +696,7 @@ fn apply_setting(
             }
         }
         SettingId::WorktreeMode => {
-            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+            if !write_or_toast(rt.config_path.as_deref(), view, Some(id), |path| {
                 write_worktree_mode(path, next.worktree_mode)
             }) {
                 false
@@ -667,7 +706,7 @@ fn apply_setting(
             }
         }
         SettingId::WorktreeCloneDeps => {
-            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+            if !write_or_toast(rt.config_path.as_deref(), view, Some(id), |path| {
                 write_worktree_clone_deps(path, next.worktree_clone_deps)
             }) {
                 false
@@ -679,7 +718,8 @@ fn apply_setting(
     };
     if applied {
         if !matches!(id, SettingId::Permission | SettingId::FollowUp) && view.hosts_overlays() {
-            view.toast(
+            view.setting_toast(
+                id,
                 "Saved to config",
                 std::time::Duration::from_millis(1500),
                 ToastKind::Info,
@@ -919,7 +959,7 @@ impl SessionRuntime {
             None => line,
         };
 
-        if text.trim() == "/rewind retry" {
+        if text.trim_end() == "/rewind retry" {
             if self.rewind_rx.is_some()
                 || self.queue.busy()
                 || self.compact_rx.is_some()
@@ -1757,10 +1797,10 @@ models = [{ id = "first-model" }]
         assert_eq!(source.provider.as_deref(), Some("first"));
         assert_eq!(catalog.providers.len(), 1);
         assert_eq!(catalog.providers[0].route_name, "first");
-        let (selected, choices, writes) =
+        let (selected, writes) =
             startup_selection(&source.model, source.provider.as_deref(), &catalog);
-        assert_eq!(selected, "first-model [first]");
-        assert_eq!(choices, ["first-model [first]"]);
+        assert_eq!(selected.label(), "first-model [first]");
+        assert_eq!(writes, [selected]);
         assert_eq!(writes[0].provider.as_deref(), Some("first"));
         assert_eq!(writes[0].model_id, "first-model");
     }

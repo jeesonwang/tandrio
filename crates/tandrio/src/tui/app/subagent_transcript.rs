@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use super::*;
+use crate::tui::transcript::MirroredEntry;
 
 /// Capture both clocks on receipt. Replaying a resident child must never time
 /// the replay loop or stamp a user prompt with the time its view was opened.
@@ -24,19 +25,313 @@ pub(super) struct ChildMirror {
     // Keep a contiguous event slice for persisted transcript reconciliation.
     events: Vec<SessionEvent>,
     times: Vec<ChildEventTime>,
+    failed_turns: HashSet<String>,
+    // Keep diagnostics from before the last unload at their disk boundaries.
+    restored_failures: Vec<(usize, String)>,
+    // The manager can reject a successful model response. Keep its reason
+    // alongside the original TurnEnded so disk matching still sees final_text.
+    validation_failures: HashMap<usize, String>,
+    latest_tool: Option<ChildTool>,
+}
+
+struct ChildTool {
+    started: usize,
+    finished: bool,
 }
 
 impl ChildMirror {
-    fn push(&mut self, event: &SessionEvent, time: ChildEventTime) {
-        self.events.push(event.clone());
+    fn push(&mut self, event: &SessionEvent, time: ChildEventTime) -> Option<usize> {
+        if matches!(
+            event,
+            SessionEvent::TurnEnded { prompt_id, .. } if self.failed_turns.contains(prompt_id)
+        ) {
+            return None;
+        }
+        let index = self.events.len();
+        match event {
+            SessionEvent::PromptStarted { .. } | SessionEvent::TurnEnded { .. } => {
+                self.latest_tool = None;
+            }
+            SessionEvent::ToolStarted { .. } => {
+                self.latest_tool = Some(ChildTool {
+                    started: index,
+                    finished: false,
+                });
+            }
+            SessionEvent::ToolFinished { call_id, .. } => {
+                if let Some(tool) = &mut self.latest_tool {
+                    if matches!(
+                        &self.events[tool.started],
+                        SessionEvent::ToolStarted { call_id: id, .. } if id == call_id
+                    ) {
+                        tool.finished = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        // The child stream mirrors TurnEnded but omits the separate Error event.
+        // Retain one safe reason per turn so live and reopened views agree.
+        let event = match event {
+            SessionEvent::TurnEnded {
+                prompt_id,
+                outcome: shell::TurnOutcome::Error { message },
+            } => {
+                self.failed_turns.insert(prompt_id.clone());
+                SessionEvent::TurnEnded {
+                    prompt_id: prompt_id.clone(),
+                    outcome: shell::TurnOutcome::Error {
+                        message: child_failure_reason(message),
+                    },
+                }
+            }
+            other => other.clone(),
+        };
+        self.events.push(event);
         self.times.push(time);
+        Some(index)
+    }
+
+    fn activity_finished(&self, row: &tools::AgentSnapshot) -> bool {
+        let Some(tool) = self.latest_tool.as_ref().filter(|tool| tool.finished) else {
+            return false;
+        };
+        matches!(
+            &self.events[tool.started],
+            SessionEvent::ToolStarted { name, summary, .. }
+                if row.activity_name.as_ref() == Some(name)
+                    && row.activity_summary.as_ref().is_none_or(|text| text == summary)
+        )
+    }
+
+    fn only_restored_failures(&self) -> bool {
+        self.events.is_empty() && !self.restored_failures.is_empty()
+    }
+
+    // Keep only the already sanitized diagnostics and turn IDs when a live
+    // view freezes. The next read may include prompts submitted after unload.
+    fn freeze_failures(&mut self, items: &[ConversationItem]) {
+        let mut boundary = items.len();
+        let mut frozen = Vec::new();
+        for (index, event) in self.events.iter().enumerate().rev() {
+            if let Some(message) = self.failure(index) {
+                frozen.push((boundary, message.to_owned()));
+            }
+            if let SessionEvent::PromptStarted { text, .. } = event {
+                if let Some(pos) = items[..boundary]
+                    .iter()
+                    .rposition(|item| starter_matches_prompt(item, text))
+                {
+                    boundary = pos;
+                }
+            }
+        }
+        self.restored_failures.extend(frozen.into_iter().rev());
+        *self = Self {
+            failed_turns: std::mem::take(&mut self.failed_turns),
+            restored_failures: std::mem::take(&mut self.restored_failures),
+            ..Self::default()
+        };
+    }
+
+    fn record_validation_failure(&mut self, row: &tools::AgentSnapshot) -> Option<&str> {
+        let turn_id = row.last_turn_id.as_deref()?;
+        if row.status != tools::AgentStatus::Errored || self.failed_turns.contains(turn_id) {
+            return None;
+        }
+        let index = self.events.iter().rposition(|event| {
+            matches!(
+                event,
+                SessionEvent::PromptStarted { .. } | SessionEvent::TurnEnded { .. }
+            )
+        })?;
+        if !matches!(
+            &self.events[index],
+            SessionEvent::TurnEnded {
+                prompt_id,
+                outcome: shell::TurnOutcome::Completed { .. } | shell::TurnOutcome::Empty,
+            } if prompt_id == turn_id
+        ) {
+            return None;
+        }
+        let reason = snapshot_failure_reason(row.message.as_deref()?);
+        self.failed_turns.insert(turn_id.to_owned());
+        Some(self.validation_failures.entry(index).or_insert(reason))
+    }
+
+    fn sync_validation_failure(
+        &mut self,
+        row: &tools::AgentSnapshot,
+        views: &mut [SubagentTranscriptView],
+    ) {
+        if let Some(message) = self.record_validation_failure(row) {
+            for view in views {
+                if view.live && view.matches_snapshot(row) {
+                    view.transcript.system(message, SystemKind::Error);
+                }
+            }
+        }
+    }
+
+    fn failure(&self, index: usize) -> Option<&str> {
+        match &self.events[index] {
+            SessionEvent::TurnEnded {
+                outcome: shell::TurnOutcome::Error { message },
+                ..
+            } => Some(message),
+            SessionEvent::TurnEnded { .. } => {
+                self.validation_failures.get(&index).map(String::as_str)
+            }
+            _ => None,
+        }
+    }
+
+    fn apply(&self, transcript: &mut TranscriptModel, index: usize) {
+        apply_child_event(transcript, &self.events[index], self.times[index]);
+        if let Some(message) = self.failure(index) {
+            transcript.system(message, SystemKind::Error);
+        }
     }
 
     fn replay(&self, transcript: &mut TranscriptModel) {
-        for (event, time) in self.events.iter().zip(&self.times) {
-            apply_child_event(transcript, event, *time);
+        for index in 0..self.events.len() {
+            self.apply(transcript, index);
         }
     }
+
+    // A failed stream can end before its sample is saved. Compare only against
+    // this turn's samples after the last tool, never a later retry's output.
+    fn interrupted_output(
+        &self,
+        start: usize,
+        end: usize,
+        window: &[ConversationItem],
+    ) -> Vec<MirroredEntry> {
+        let events = &self.events[start..end];
+        let after_tool = events
+            .iter()
+            .rposition(|event| tool_replay_id(event).is_some())
+            .map_or(0, |pos| pos + 1);
+        let steps = segment_toolless_sample_steps(events, after_tool, events.len());
+        let cursor = window
+            .iter()
+            .rposition(|item| matches!(item, ConversationItem::ToolResult(_)))
+            .map_or(0, |pos| pos + 1);
+        let matched = match_persisted_sample_steps(window, cursor, &steps);
+        let (text_end, reasoning_end) = (matched.text_end, matched.reasoning_end);
+        let mut extra = Vec::new();
+        let mut from = after_tool;
+        for step in steps {
+            if step.end > reasoning_end && !step.live_reasoning.is_empty() {
+                extra.push(MirroredEntry::Thought(step.live_reasoning));
+            }
+            if step.end > text_end && !step.live_text.is_empty() {
+                let offset = events[from..step.end]
+                    .iter()
+                    .position(|event| matches!(event, SessionEvent::TextDelta { .. }))
+                    .unwrap_or_default();
+                extra.push(MirroredEntry::Assistant(
+                    step.live_text,
+                    self.times[start + from + offset].wall,
+                ));
+            }
+            from = step.end;
+        }
+        extra
+    }
+
+    // Walk backwards from the last matched turn, keeping the prompt, saved
+    // output, any interrupted sample and the diagnostic in that order.
+    fn persisted_failures(
+        &self,
+        items: &[ConversationItem],
+        turns: &[(usize, usize)],
+        prompts: &[Option<&str>],
+        mut boundary: Option<usize>,
+    ) -> HashMap<usize, Vec<MirroredEntry>> {
+        let mut failures = HashMap::<usize, Vec<MirroredEntry>>::new();
+        if self.failed_turns.is_empty() && self.restored_failures.is_empty() {
+            return failures;
+        }
+        for (idx, &(event_start, end)) in turns.iter().enumerate().rev() {
+            let start = boundary.and_then(|limit| {
+                let pos = items[..limit].iter().rposition(is_turn_starter_item)?;
+                starter_matches_prompt(&items[pos], prompts[idx]?).then_some(pos)
+            });
+            if let Some(message) = self.failure(end) {
+                if let Some(at) = boundary.filter(|_| start.is_some() || idx + 1 == turns.len()) {
+                    let rows = failures.entry(at).or_default();
+                    rows.push(MirroredEntry::Error(message.to_owned()));
+                    // Validation errors follow an already completed response.
+                    // Its original output is authoritative on disk.
+                    if let Some(pos) =
+                        start.filter(|_| !self.validation_failures.contains_key(&end))
+                    {
+                        let extra = self.interrupted_output(event_start, end, &items[pos + 1..at]);
+                        rows.extend(extra.into_iter().rev());
+                    }
+                } else {
+                    // A compacted or promptless history can lose the alignment.
+                    let time = self.times[end].wall.format("%H:%M:%S");
+                    failures
+                        .entry(items.len())
+                        .or_default()
+                        .push(MirroredEntry::Error(format!(
+                            "Earlier turn failed at {time} · {message}"
+                        )));
+                }
+            }
+            boundary = start;
+        }
+        for (at, reason) in self.restored_failures.iter().rev() {
+            failures
+                .entry((*at).min(items.len()))
+                .or_default()
+                .push(MirroredEntry::Error(reason.clone()));
+        }
+        for messages in failures.values_mut() {
+            messages.reverse();
+        }
+        failures
+    }
+}
+
+fn child_diagnostic(text: &str) -> String {
+    crate::config::sanitize_config_diagnostic(&tools::redact_display_text(text))
+}
+
+fn snapshot_failure_reason(message: &str) -> String {
+    // The manager appends the rejected response to its validation notice.
+    // The assistant row already contains that output.
+    let reason = message
+        .split_once("\nRaw output:")
+        .map_or(message, |(reason, _)| reason);
+    child_failure_reason(reason)
+}
+
+fn child_failure_reason(message: &str) -> String {
+    let reason = child_diagnostic(message);
+    if reason.is_empty() {
+        "Subagent turn failed".to_string()
+    } else {
+        truncate_ellipsis(&reason, 240)
+    }
+}
+
+fn child_activity(row: &tools::AgentSnapshot, width: usize) -> Option<String> {
+    if row.status != tools::AgentStatus::Running || width == 0 {
+        return None;
+    }
+    let name = row.activity_name.as_deref().filter(|s| !s.is_empty())?;
+    // A bash summary can include the full command after the first line.
+    let summary = row
+        .activity_summary
+        .as_deref()
+        .and_then(|text| text.lines().next())
+        .unwrap_or_default();
+    let label = crate::tui::tool_label(name);
+    let activity = child_diagnostic(&format!("{label} {summary}"));
+    (!activity.is_empty()).then(|| truncate_ellipsis(&activity, width))
 }
 
 /// One resident child's display events. Dropped when that child unloads
@@ -317,14 +612,24 @@ impl TuiView {
             return;
         }
         let time = ChildEventTime::now();
-        self.subagent_mirrors
-            .entry(key.to_string())
-            .or_default()
-            .push(event, time);
+        let mirror = self.subagent_mirrors.entry(key.to_string()).or_default();
+        let Some(index) = mirror.push(event, time) else {
+            return;
+        };
+        // Validation may be published before or after the mirrored completion.
+        if matches!(event, SessionEvent::TurnEnded { .. }) {
+            if let Some(row) = self
+                .subagents
+                .iter()
+                .find(|row| snapshot_mirror_key(row) == key)
+            {
+                let _ = mirror.record_validation_failure(row);
+            }
+        }
         let mut painted = false;
         for view in &mut self.subagent_view_stack {
             if view.matches_correlation(correlation) && view.live {
-                apply_child_event(&mut view.transcript, event, time);
+                mirror.apply(&mut view.transcript, index);
                 apply_foreground_bash_event(&mut view.active_spawned_foreground_bashes, event);
                 painted = true;
             }
@@ -337,6 +642,9 @@ impl TuiView {
     pub(super) fn note_subagent_unloaded(&mut self, snapshot: &tools::AgentSnapshot) {
         let key = snapshot_mirror_key(snapshot).to_string();
         if snapshot.resident {
+            if let Some(mirror) = self.subagent_mirrors.get_mut(&key) {
+                mirror.sync_validation_failure(snapshot, &mut self.subagent_view_stack);
+            }
             self.subagent_seen_resident.insert(key);
             return;
         }
@@ -388,18 +696,22 @@ impl TuiView {
                 }
             }
         }
-        for view in &mut self.subagent_view_stack {
-            let key = view.mirror_key().to_string();
-            let resident = self
-                .subagents
-                .iter()
-                .any(|row| view.matches_snapshot(row) && row.resident);
-            // Only a fall from resident freezes an open view. The first
-            // non-resident snapshot still accepts the child stream.
-            if !resident && self.subagent_seen_resident.contains(&key) {
-                view.live = false;
-                view.active_spawned_foreground_bashes.clear();
-            }
+        // List refreshes and individual updates must freeze the same history.
+        let unloaded: Vec<_> = self
+            .subagent_view_stack
+            .iter()
+            .filter(|view| {
+                view.live
+                    && self.subagent_seen_resident.contains(view.mirror_key())
+                    && !self
+                        .subagents
+                        .iter()
+                        .any(|row| view.matches_snapshot(row) && row.resident)
+            })
+            .map(|view| (view.mirror_key().to_owned(), view.agent_path.clone()))
+            .collect();
+        for (key, path) in unloaded {
+            self.freeze_or_drop_mirror(&key, &path);
         }
         let open_keys: HashSet<String> = self
             .subagent_view_stack
@@ -407,7 +719,7 @@ impl TuiView {
             .filter(|view| view.live)
             .map(|view| view.mirror_key().to_string())
             .collect();
-        self.subagent_mirrors.retain(|key, _| {
+        self.subagent_mirrors.retain(|key, mirror| {
             if open_keys.contains(key) {
                 return true;
             }
@@ -417,7 +729,9 @@ impl TuiView {
                 .find(|row| snapshot_mirror_key(row) == key)
             {
                 Some(row) if row.resident => true,
-                Some(_) => !self.subagent_seen_resident.contains(key),
+                Some(_) => {
+                    mirror.only_restored_failures() || !self.subagent_seen_resident.contains(key)
+                }
                 None => false,
             }
         });
@@ -441,6 +755,9 @@ impl TuiView {
         for row in &self.subagents {
             let key = snapshot_mirror_key(row).to_string();
             if row.resident {
+                if let Some(mirror) = self.subagent_mirrors.get_mut(&key) {
+                    mirror.sync_validation_failure(row, &mut self.subagent_view_stack);
+                }
                 self.subagent_seen_resident.insert(key);
             } else if row.status != tools::AgentStatus::PendingInit {
                 self.subagent_reloaded_needs_disk.insert(key);
@@ -1029,10 +1346,28 @@ impl TuiView {
     }
 
     fn freeze_or_drop_mirror(&mut self, key: &str, agent_path: &str) {
+        let mut freezing = false;
         for view in &mut self.subagent_view_stack {
             if view.matches_key_or_path(key, agent_path) {
+                freezing |= view.live;
                 view.live = false;
                 view.active_spawned_foreground_bashes.clear();
+            }
+        }
+        if let Some(mirror) = self.subagent_mirrors.get_mut(key) {
+            // Repeated unloaded snapshots must not erase a restored diagnostic.
+            if mirror.only_restored_failures() {
+                return;
+            }
+            if freezing && (!mirror.failed_turns.is_empty() || !mirror.restored_failures.is_empty())
+            {
+                let items = self
+                    .subagent_reader
+                    .as_ref()
+                    .and_then(|reader| reader.read_transcript(agent_path).ok())
+                    .unwrap_or_default();
+                mirror.freeze_failures(&items);
+                return;
             }
         }
         self.subagent_mirrors.remove(key);
@@ -1064,8 +1399,8 @@ impl TuiView {
             .filter(|_| !session_id.is_empty())
             .or_else(|| self.subagent_mirrors.get(&agent_path))
             .unwrap_or(&empty);
-        let needs_disk = (!session_id.is_empty()
-            && self.subagent_reloaded_needs_disk.contains(&session_id))
+        let needs_disk = !mirror.restored_failures.is_empty()
+            || (!session_id.is_empty() && self.subagent_reloaded_needs_disk.contains(&session_id))
             || self.subagent_reloaded_needs_disk.contains(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
         let mut overlaid_from_disk = false;
@@ -1082,6 +1417,9 @@ impl TuiView {
             }
         }
         if !overlaid_from_disk {
+            for (_, reason) in &mirror.restored_failures {
+                transcript.system(reason, SystemKind::Error);
+            }
             mirror.replay(&mut transcript);
         }
         transcript.sync_subagent_rows(&self.subagents);
@@ -1108,6 +1446,25 @@ impl TuiView {
         self.subagent_mirrors.remove(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
         transcript.replace_items_with_subagents(&items, &self.subagents);
+        // Seed the new mirror with the one diagnostic persisted outside the conversation.
+        if let Some((row, message)) = self
+            .subagents
+            .iter()
+            .find(|row| row.canonical_path == agent_path && row.session_id == session_id)
+            .filter(|row| row.status == tools::AgentStatus::Errored)
+            .and_then(|row| row.message.as_deref().map(|message| (row, message)))
+        {
+            let reason = snapshot_failure_reason(message);
+            transcript.system(&reason, SystemKind::Error);
+            let mirror = self
+                .subagent_mirrors
+                .entry(snapshot_mirror_key(row).to_owned())
+                .or_default();
+            mirror.restored_failures.push((items.len(), reason));
+            if let Some(turn_id) = &row.last_turn_id {
+                mirror.failed_turns.insert(turn_id.clone());
+            }
+        }
         self.install_subagent_view(
             session_id,
             agent_path,
@@ -1250,18 +1607,51 @@ impl TuiView {
         }
     }
 
-    pub(crate) fn subagent_cancel_status_line(&self) -> Option<&'static str> {
-        let view = self.active_subagent_view()?;
-        if (!view.session_id.is_empty() && self.subagent_cancelling.contains(&view.session_id))
-            || self.subagent_cancelling.contains(&view.agent_path)
-        {
-            return Some("Stopping…");
+    // Both the painted shortcut and the key handler must target the same live turn.
+    fn subagent_cancel_pending(&self, view: &SubagentTranscriptView) -> Result<bool, &'static str> {
+        if view.missing {
+            return Err("Subagent is unavailable");
         }
         let snap = self
             .subagents
             .iter()
-            .find(|row| view.matches_snapshot(row))?;
-        (snap.resident && snap.active_turn_id.is_some()).then_some("Ctrl+C stop turn")
+            .find(|row| view.matches_snapshot(row))
+            .ok_or("Subagent is unavailable")?;
+        if snap.status == tools::AgentStatus::PendingInit {
+            return Err("Subagent is starting; wait until ready");
+        }
+        if !snap.resident {
+            return Err("Subagent is not loaded");
+        }
+        if snap.active_turn_id.is_none() {
+            return Err("Subagent is not running");
+        }
+        let session_id = if view.session_id.is_empty() {
+            &snap.session_id
+        } else {
+            &view.session_id
+        };
+        if session_id.is_empty() {
+            return Err("Subagent session unavailable");
+        }
+        Ok((self.subagent_cancelling.contains(session_id)
+            || self.subagent_cancelling.contains(&view.agent_path))
+            && self
+                .subagent_cancelling_turns
+                .get(session_id)
+                .or_else(|| self.subagent_cancelling_turns.get(&view.agent_path))
+                .is_none_or(|turn| *turn == snap.active_turn_id))
+    }
+
+    pub(crate) fn subagent_cancel_status_line(&self) -> Option<&'static str> {
+        let pending = self
+            .subagent_cancel_pending(self.active_subagent_view()?)
+            .ok()?;
+        Some(if pending {
+            "Stopping…"
+        } else {
+            "Ctrl+C stop turn"
+        })
     }
 
     pub(crate) fn upgrade_replayed_subagent_view_to_live(
@@ -1743,7 +2133,22 @@ impl TuiView {
             ),
             Span::styled(suffix, Style::default().fg(rgb(palette(self.theme).dim))),
         ]);
-        if let Some(cancel) = self.subagent_cancel_status_line() {
+        let cancel = self.subagent_cancel_status_line();
+        let reserved = cancel.map_or(0, |text| text.width() + 2);
+        let activity_cols = width.saturating_sub(line.width() + reserved + 3);
+        let activity = snap.filter(|row| {
+            !self
+                .subagent_mirrors
+                .get(view.mirror_key())
+                .is_some_and(|mirror| mirror.activity_finished(row))
+        });
+        if let Some(text) = activity.and_then(|row| child_activity(row, activity_cols)) {
+            line.push_span(Span::styled(
+                format!(" · {text}"),
+                Style::default().fg(rgb(colors.dim)),
+            ));
+        }
+        if let Some(cancel) = cancel {
             if line.width() + 2 + cancel.width() <= width {
                 line.push_span(Span::raw(" ".repeat(width - line.width() - cancel.width())));
                 line.push_span(Span::styled(cancel, Style::default().fg(rgb(colors.dim))));
@@ -2104,71 +2509,16 @@ impl TuiView {
 
     pub(super) fn handle_subagent_ctrl_c(&mut self) -> Option<InputEvent> {
         let view = self.active_subagent_view()?;
-        if view.missing {
-            self.toast(
-                "Subagent is unavailable",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
-        }
-        let Some(snap) = self
-            .subagents
-            .iter()
-            .find(|row| view.matches_snapshot(row))
-            .cloned()
-        else {
-            self.toast(
-                "Subagent is unavailable",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
-        };
-        if snap.status == tools::AgentStatus::PendingInit {
-            self.toast(
-                "Subagent is starting; wait until ready",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
-        }
-        if !snap.resident {
-            self.toast(
-                "Subagent is not loaded",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
-        }
-        if snap.active_turn_id.is_none() {
-            self.toast(
-                "Subagent is not running",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
+        match self.subagent_cancel_pending(view) {
+            Err(reason) => {
+                self.toast(reason, Duration::from_secs(2), ToastKind::Info);
+                return None;
+            }
+            Ok(true) => return None,
+            Ok(false) => {}
         }
         let (root_session_id, session_id, agent_path, expected_turn_id) =
             self.active_subagent_target()?;
-        if session_id.is_empty() {
-            self.toast(
-                "Subagent session unavailable",
-                Duration::from_secs(2),
-                ToastKind::Info,
-            );
-            return None;
-        }
-        let cancelling_same = (self.subagent_cancelling.contains(&session_id)
-            || self.subagent_cancelling.contains(&agent_path))
-            && self
-                .subagent_cancelling_turns
-                .get(&session_id)
-                .or_else(|| self.subagent_cancelling_turns.get(&agent_path))
-                .is_none_or(|turn| *turn == expected_turn_id);
-        if cancelling_same {
-            return None;
-        }
         self.subagent_cancelling.insert(session_id.clone());
         self.subagent_cancelling_turns
             .insert(session_id.clone(), expected_turn_id.clone());
@@ -2354,7 +2704,7 @@ pub(super) fn replay_post_persisted_mirror_events(
 ) {
     let mut mirror = ChildMirror::default();
     for event in events {
-        mirror.push(event, ChildEventTime::now());
+        let _ = mirror.push(event, ChildEventTime::now());
     }
     replay_timed_mirror_events(transcript, items, &mirror, rows);
 }
@@ -2366,6 +2716,13 @@ fn replay_timed_mirror_events(
     rows: &[tools::AgentSnapshot],
 ) {
     let events = &mirror.events;
+    // No event in this mirror can consume a prompt or tool from before the
+    // last restored diagnostic, even when a retry uses exactly the same text.
+    let restored_end = mirror
+        .restored_failures
+        .last()
+        .map_or(0, |(at, _)| (*at).min(items.len()));
+    let recent = &items[restored_end..];
     let mut replay_start = 0usize;
     let mut turn_start = 0usize;
     let mut turn_ranges = Vec::new();
@@ -2387,7 +2744,27 @@ fn replay_timed_mirror_events(
                 })
         })
         .collect();
-    let mut upper_item_bound = items.len();
+    // Reserve the active prompt only when disk has an occurrence left after
+    // every earlier identical prompt. A retry may still be entirely live.
+    let mut upper_item_bound = events[turn_start..]
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .and_then(|text| {
+            let pos = recent.iter().rposition(is_turn_starter_item)?;
+            let earlier = turn_prompts.iter().filter(|p| **p == Some(text)).count();
+            (starter_matches_prompt(&recent[pos], text)
+                && recent[..pos]
+                    .iter()
+                    .filter(|item| starter_matches_prompt(item, text))
+                    .count()
+                    >= earlier)
+                .then_some(pos)
+        })
+        .unwrap_or(recent.len());
     let mut skipped_turn_end_idx: Option<usize> = None;
     let mut skipped_window_end: Option<usize> = None;
     for (r_idx, &(start, end_idx)) in turn_ranges.iter().enumerate().rev() {
@@ -2398,14 +2775,15 @@ fn replay_timed_mirror_events(
                 .count()
         });
         match check_turn_slice_persisted_with_end(
-            &items[..upper_item_bound],
+            &recent[..upper_item_bound],
             &events[start..=end_idx],
             same_up_to_here,
+            upper_item_bound < recent.len(),
         ) {
             (TurnPersistMatch::Persisted, window_end) => {
                 replay_start = end_idx + 1;
                 skipped_turn_end_idx = Some(r_idx);
-                skipped_window_end = window_end;
+                skipped_window_end = window_end.map(|end| restored_end + end);
                 break;
             }
             (TurnPersistMatch::UnpersistedAtStarter(pos), _) => {
@@ -2414,14 +2792,20 @@ fn replay_timed_mirror_events(
             (TurnPersistMatch::Unpersisted, _) => {}
         }
     }
+    let failures = mirror.persisted_failures(
+        items,
+        &turn_ranges[..skipped_turn_end_idx.map_or(0, |idx| idx + 1)],
+        &turn_prompts,
+        skipped_window_end,
+    );
     let replay_slice = &events[replay_start..];
     if replay_slice.is_empty() {
-        transcript.replace_items_with_subagents(items, rows);
+        transcript.replace_items_with_mirror(items, rows, &HashMap::new(), failures);
         return;
     }
 
     let mut completed_call_ids = HashSet::new();
-    for item in items {
+    for item in recent {
         match item {
             ConversationItem::Assistant(assistant) => {
                 for call in &assistant.tool_calls {
@@ -2441,10 +2825,10 @@ fn replay_timed_mirror_events(
         .filter_map(tool_replay_id)
         .map(|id| (persisted_id(id), id))
         .collect();
-    let last_aborted_start = items
+    let last_aborted_start = recent
         .iter()
         .rposition(|item| matches!(item, ConversationItem::TurnAborted(_)))
-        .map_or(0, |p| p + 1);
+        .map_or(restored_end, |p| restored_end + p + 1);
     let active_turn_start = items[last_aborted_start..]
         .iter()
         .rposition(is_turn_starter_item)
@@ -2547,7 +2931,7 @@ fn replay_timed_mirror_events(
         MatchedSampleSteps::default()
     };
 
-    transcript.replace_items_with_mirrored_reasoning(items, rows, &matched.mirrored_reasoning);
+    transcript.replace_items_with_mirror(items, rows, &matched.mirrored_reasoning, failures);
     if tail_starter_matches {
         let mut counts = HashMap::new();
         for item in tail_items {
@@ -2639,7 +3023,7 @@ fn replay_timed_mirror_events(
             }
             _ => {}
         }
-        apply_child_event(transcript, event, mirror.times[replay_start + idx]);
+        mirror.apply(transcript, replay_start + idx);
         if matches!(event, SessionEvent::TurnEnded { .. }) {
             persisted_interjections.clear();
         }
@@ -2889,7 +3273,7 @@ fn turn_window_end(items: &[ConversationItem], start: usize, turn_call_ids: &[&s
 
 fn window_matches_turn(
     window: &[ConversationItem],
-    _prompt_id: &str,
+    has_prompt: bool,
     outcome: &shell::TurnOutcome,
     turn_call_ids: &[&str],
     has_trailing_text: bool,
@@ -2905,6 +3289,9 @@ fn window_matches_turn(
     }
 
     match outcome {
+        // A failed sample may be missing even though its prompt and tools
+        // are on disk. The mirror supplies the missing deltas and diagnostic.
+        shell::TurnOutcome::Error { .. } if has_prompt => true,
         shell::TurnOutcome::Completed { final_text } if !final_text.trim().is_empty() => {
             window_contains_toolless_assistant_text(window, final_text)
         }
@@ -2966,13 +3353,14 @@ pub(super) fn check_turn_slice_persisted(
     turn_slice: &[SessionEvent],
     same_prompt_count: usize,
 ) -> TurnPersistMatch {
-    check_turn_slice_persisted_with_end(items, turn_slice, same_prompt_count).0
+    check_turn_slice_persisted_with_end(items, turn_slice, same_prompt_count, false).0
 }
 
 fn check_turn_slice_persisted_with_end(
     items: &[ConversationItem],
     turn_slice: &[SessionEvent],
     same_prompt_count: usize,
+    reserved_later_turn: bool,
 ) -> (TurnPersistMatch, Option<usize>) {
     let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = turn_slice.last() else {
         return (TurnPersistMatch::Unpersisted, None);
@@ -3017,10 +3405,10 @@ fn check_turn_slice_persisted_with_end(
         }
         let pos = *matching_positions.last().expect("non-empty positions");
         let end = turn_window_end(items, pos + 1, &turn_call_ids);
-        let has_later_turn = end < items.len();
+        let has_later_turn = reserved_later_turn || end < items.len();
         if window_matches_turn(
             &items[pos + 1..end],
-            prompt_id,
+            true,
             outcome,
             &turn_call_ids,
             has_trailing_text,
@@ -3039,10 +3427,10 @@ fn check_turn_slice_persisted_with_end(
         )
     }) {
         let end = turn_window_end(items, pos + 1, &turn_call_ids);
-        let has_later_turn = end < items.len();
+        let has_later_turn = reserved_later_turn || end < items.len();
         if window_matches_turn(
             &items[pos + 1..end],
-            prompt_id,
+            false,
             outcome,
             &turn_call_ids,
             has_trailing_text,
@@ -3067,10 +3455,10 @@ fn check_turn_slice_persisted_with_end(
                 })
                 .map_or(0, |p| p + 1);
             let win_end = turn_window_end(items, call_pos + 1, &turn_call_ids);
-            let has_later_turn = win_end < items.len();
+            let has_later_turn = reserved_later_turn || win_end < items.len();
             if window_matches_turn(
                 &items[win_start..win_end],
-                prompt_id,
+                false,
                 outcome,
                 &turn_call_ids,
                 has_trailing_text,
@@ -3092,7 +3480,7 @@ fn check_turn_slice_persisted_with_end(
         .map_or(0, |p| p + 1);
     if window_matches_turn(
         &items[last_start..],
-        prompt_id,
+        false,
         outcome,
         &turn_call_ids,
         has_trailing_text,
@@ -3188,13 +3576,25 @@ mod tests {
     use protocol::{ApiBackend, AssistantPhase, ProviderScope, ReasoningItem, ToolCall};
 
     #[test]
+    fn child_errors_redact_incomplete_private_keys_before_live_and_snapshot_display() {
+        let raw = format!(
+            "request failed\n-----BEGIN PRIVATE KEY-----\n{}... [truncated]",
+            "QUJDREVG".repeat(495)
+        );
+        for reason in [child_failure_reason(&raw), snapshot_failure_reason(&raw)] {
+            assert!(reason.contains("request failed"));
+            assert!(!reason.contains("QUJDREVG"));
+        }
+    }
+
+    #[test]
     fn child_replay_preserves_the_received_clock_and_turn_duration() {
         let mut mirror = ChildMirror::default();
         let start = ChildEventTime {
             wall: Local::now() - chrono::Duration::hours(1),
             tick: Instant::now(),
         };
-        mirror.push(
+        let _ = mirror.push(
             &SessionEvent::PromptStarted {
                 prompt_id: "p".into(),
                 text: "test".into(),
@@ -3203,7 +3603,7 @@ mod tests {
             start,
         );
         let elapsed = Duration::from_secs(64);
-        mirror.push(
+        let _ = mirror.push(
             &SessionEvent::TurnEnded {
                 prompt_id: "p".into(),
                 outcome: shell::TurnOutcome::Empty,

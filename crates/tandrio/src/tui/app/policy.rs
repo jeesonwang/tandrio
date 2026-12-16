@@ -41,8 +41,15 @@ impl TuiView {
     }
 
     pub(super) fn overlay_view_height(&self) -> u16 {
+        // Modal notices share the bottom border with the popup. Rendering and
+        // input must keep the same viewport while a notice is visible.
         self.height
-            .saturating_sub(u16::from(self.modal_toast_reserved()))
+    }
+
+    pub(super) fn modal_input_hidden(&self) -> bool {
+        self.modal_is_open()
+            && self.overlays.agents.is_none()
+            && (self.overlay_view_width() < 20 || self.overlay_view_height() < 6)
     }
 
     pub(super) fn overlay_area_for(&self, rail: Rect) -> Rect {

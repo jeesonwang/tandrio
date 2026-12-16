@@ -127,6 +127,9 @@ impl TuiView {
     }
 
     fn submit_with_route(&mut self, behavior: FollowUpBehavior) -> Option<InputEvent> {
+        if self.editing_queue.is_none() {
+            self.validate_mention_ranges()?;
+        }
         if self.slash_card_open() || self.mention_card_open() {
             return None;
         }

@@ -28,6 +28,8 @@ fn rewind_confirm_accepts_only_yes_or_no() {
         target: 2,
         preview: "latest turn".into(),
     }));
+    assert!(v.handle_crossterm(key('y')).is_none());
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('y')),
         Some(InputEvent::RewindConfirm { target: 2 })
@@ -70,7 +72,10 @@ fn destructive_confirmations_start_on_cancel_and_ignore_held_keys() {
         assert!(buffer_has(&v, "(●) Cancel"));
         assert_eq!(v.handle_crossterm(key_enter()), Some(cancel));
         v.overlay(OverlayCommand::Open(open));
+        v.draw().unwrap();
         v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        v.draw().unwrap();
         for code in [KeyCode::Enter, KeyCode::Char('y')] {
             assert!(v
                 .handle_crossterm(Event::Key(KeyEvent::new_with_kind(
@@ -81,6 +86,97 @@ fn destructive_confirmations_start_on_cancel_and_ignore_held_keys() {
                 .is_none());
         }
         assert_eq!(v.handle_crossterm(key_enter()), Some(confirm));
+    }
+}
+
+#[test]
+fn destructive_confirmations_ignore_unseen_navigation_and_unpainted_choices() {
+    for (open, cancel, confirm) in [
+        (
+            OverlayOpen::Delete,
+            InputEvent::DeleteCancel,
+            InputEvent::DeleteConfirm,
+        ),
+        (
+            OverlayOpen::RewindConfirm {
+                target: 4,
+                preview: "review".into(),
+            },
+            InputEvent::RewindCancel,
+            InputEvent::RewindConfirm { target: 4 },
+        ),
+    ] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let old = Instant::now();
+        v.overlay(OverlayCommand::Open(open.clone()));
+        v.draw().unwrap();
+        let action = v.geometry.card_layout.as_ref().unwrap().row_hits[0].1;
+        for navigation in [
+            key_code(KeyCode::Up),
+            key('k'),
+            key_code(KeyCode::PageUp),
+            mouse_scroll(MouseEventKind::ScrollUp, action.x, action.y),
+            mouse_down(action.x, action.y),
+        ] {
+            let enter = Instant::now();
+            v.handle_crossterm_at(navigation, old);
+            v.draw().unwrap();
+            assert_eq!(
+                v.handle_crossterm_at(key_enter(), enter).as_ref(),
+                Some(&cancel)
+            );
+            v.overlay(OverlayCommand::Open(open.clone()));
+            v.draw().unwrap();
+        }
+        let before_selection = Instant::now();
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm_at(key_enter(), before_selection), None);
+        assert_eq!(v.handle_crossterm(key_enter()), Some(confirm));
+    }
+}
+
+#[test]
+fn destructive_confirmations_require_a_fresh_key_for_this_painted_target() {
+    for (open, confirmed) in [
+        (OverlayOpen::Delete, InputEvent::DeleteConfirm),
+        (
+            OverlayOpen::RewindConfirm {
+                target: 4,
+                preview: "review".into(),
+            },
+            InputEvent::RewindConfirm { target: 4 },
+        ),
+    ] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let previous = match &open {
+            OverlayOpen::RewindConfirm { .. } => OverlayOpen::RewindConfirm {
+                target: 2,
+                preview: "previous target".into(),
+            },
+            _ => open.clone(),
+        };
+        v.overlay(OverlayCommand::Open(previous));
+        v.draw().unwrap();
+        let queued = Instant::now();
+        v.overlay(OverlayCommand::Open(open));
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm_at(key('y'), queued), None);
+        v.handle_crossterm(key_code(KeyCode::Up));
+        assert_eq!(v.handle_crossterm_at(key_enter(), queued), None);
+        v.test_backend_mut().resize(8, 9);
+        v.handle_crossterm(Event::Resize(8, 9));
+        assert_eq!(v.handle_crossterm(key('Y')), None);
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "Delete") && !buffer_has(&v, "Rewind"));
+        assert!(buffer_has(&v, "Resize"), "{}", v.test_backend());
+        assert_eq!(v.handle_crossterm(key('y')), None, "only markers fit");
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        v.test_backend_mut().resize(80, 24);
+        v.handle_crossterm(Event::Resize(80, 24));
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm(key_enter()), Some(confirmed));
     }
 }
 
@@ -114,6 +210,8 @@ fn wheel_outside_confirmation_and_permissions_cannot_move_selection() {
 fn delete_confirm_accepts_only_yes_or_no() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
+    assert!(v.handle_crossterm(key('Y')).is_none());
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key('y')),
         Some(InputEvent::DeleteConfirm)
@@ -539,16 +637,35 @@ fn threshold_custom_input_rejects_invalid_numbers_and_preserves_previous_value()
         Some(InputEvent::SelectSetting(SettingChoice::Threshold(83)))
     );
     assert_eq!(v.overlays.modal_list.query, "threshold");
+    let mut snapshot = sample_snapshot();
+    snapshot.threshold = 83;
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Settings {
+        snapshot,
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "› ✓ 83%"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Type 1–100%"));
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    type_chars(&mut v, "84");
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::SelectSetting(SettingChoice::Threshold(84)))
+    );
 }
 
 #[test]
 fn startup_model_picker_search_and_details_preserve_target() {
-    use crate::settings_menu::SettingChoice;
+    use crate::settings_menu::{SettingChoice, StartupWrite};
     let mut v = TuiView::headless_for_test(42, 14);
     let mut snap = sample_snapshot();
     let shared = "workspace-reasoning-code-model-version-2026";
-    let target = format!("{shared} [provider-beta]");
-    snap.startup_model = format!("{shared} [provider-alpha]");
+    let model = |provider: &str| StartupWrite {
+        model_id: shared.into(),
+        provider: Some(provider.into()),
+        clear_provider: false,
+    };
+    let target = model("provider-beta");
+    snap.startup_model = model("provider-alpha");
     snap.startup_choices = vec![snap.startup_model.clone(), target.clone()];
     v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
         snapshot: snap,
@@ -578,10 +695,184 @@ fn startup_model_picker_search_and_details_preserve_target() {
     assert_eq!(
         v.handle_crossterm(key_enter()),
         Some(InputEvent::SelectSetting(SettingChoice::StartupModel(
-            target
+            target.clone()
         )))
     );
     assert_eq!(v.overlays.modal_list.query, "startup");
+    let mut updated = sample_snapshot();
+    updated.startup_model = target.clone();
+    updated.startup_choices = vec![target, "another".into()];
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Settings {
+        snapshot: updated.clone(),
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Search: 2026 [provider-beta"));
+    assert!(buffer_has(&v, "› ✓ "), "{}", v.test_backend());
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    updated.startup_choices[1] = "replacement".into();
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Settings {
+        snapshot: updated,
+    }));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        None,
+        "a removed model cannot redirect Enter"
+    );
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::End));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::SelectSetting(SettingChoice::StartupModel(
+            "replacement".into()
+        )))
+    );
+}
+
+#[test]
+fn settings_picker_rejects_wheel_captured_on_parent() {
+    use crate::settings_menu::SettingChoice;
+
+    for redraw in [false, true] {
+        let mut v = TuiView::headless_for_test(84, 24);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        }));
+        type_chars(&mut v, "/startup");
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.draw().unwrap();
+        let row = find_row(&v, "Startup model").unwrap();
+        let captured = Instant::now();
+        v.handle_crossterm_at(key_enter(), captured);
+        if redraw {
+            v.draw().unwrap();
+        }
+        v.handle_crossterm_at(mouse_scroll(MouseEventKind::ScrollDown, 16, row), captured);
+        assert_eq!(v.handle_crossterm(key_enter()), None, "redraw={redraw}");
+
+        v.draw().unwrap();
+        let row = find_row(&v, "gpt-5-mini").unwrap();
+        v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollDown, 16, row));
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::SelectSetting(SettingChoice::StartupModel(
+                "gpt-5-mini".into()
+            )))
+        );
+    }
+}
+
+#[test]
+fn settings_model_refresh_rejects_clicks_captured_for_the_old_list() {
+    use crate::settings_menu::SettingChoice;
+
+    for redraw_before_delivery in [false, true] {
+        let mut v = TuiView::headless_for_test(84, 24);
+        let mut snapshot = sample_snapshot();
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+            snapshot: snapshot.clone(),
+        }));
+        type_chars(&mut v, "/startup");
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.handle_crossterm(key_enter());
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.draw().unwrap();
+        let y = find_row(&v, "gpt-5-mini").unwrap();
+        let captured = Instant::now();
+        snapshot.startup_choices[1] = "replacement".into();
+        v.overlay(OverlayCommand::Refresh(OverlayRefresh::Settings {
+            snapshot,
+        }));
+        if redraw_before_delivery {
+            v.draw().unwrap();
+        }
+        v.handle_crossterm_at(mouse_scroll(MouseEventKind::ScrollUp, 16, y), captured);
+        v.handle_crossterm_at(mouse_down(16, y), captured);
+        v.handle_crossterm_at(mouse_up(16, y), captured);
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            None,
+            "redraw={redraw_before_delivery}"
+        );
+
+        v.draw().unwrap();
+        let y = find_row(&v, "replacement").unwrap();
+        v.handle_crossterm(mouse_down(16, y));
+        v.handle_crossterm(mouse_up(16, y));
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::SelectSetting(SettingChoice::StartupModel(
+                "replacement".into()
+            )))
+        );
+    }
+}
+
+#[test]
+fn settings_hidden_parent_does_not_consume_picker_shortcuts() {
+    use crate::settings_menu::SettingChoice;
+    let mut v = TuiView::headless_for_test(84, 24);
+    let mut snapshot = sample_snapshot();
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: snapshot.clone(),
+    }));
+    type_chars(&mut v, "/queue");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    v.handle_crossterm(key_code(KeyCode::Home));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::SelectSetting(SettingChoice::FollowUp(
+            FollowUpBehavior::Steer
+        )))
+    );
+    snapshot.follow_up = FollowUpBehavior::Steer;
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Settings {
+        snapshot,
+    }));
+    v.handle_crossterm(key_code(KeyCode::End));
+    assert_eq!(
+        v.handle_crossterm(key(' ')),
+        Some(InputEvent::SelectSetting(SettingChoice::FollowUp(
+            FollowUpBehavior::Queue
+        )))
+    );
+    v.handle_crossterm(key_code(KeyCode::Left));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "No matches") && v.overlays.modal_list.search_active);
+}
+
+#[test]
+fn settings_filtered_model_keeps_details_and_returns_to_search() {
+    let mut v = TuiView::headless_for_test(84, 24);
+    let mut snapshot = sample_snapshot();
+    snapshot.startup_model = "gpt-5-mini".into();
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: snapshot.clone(),
+    }));
+    type_chars(&mut v, "/mini");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    v.handle_crossterm(key_code(KeyCode::Home));
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::SelectSetting(_))
+    ));
+    snapshot.startup_model = "gpt-5".into();
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Settings {
+        snapshot,
+    }));
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "←/Esc back"), "{}", v.test_backend());
+    v.handle_crossterm(key_code(KeyCode::Left));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "✓ gpt-5"));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "No matches") && v.overlays.modal_list.search_active);
+    assert_eq!(v.overlays.modal_list.query, "mini");
 }
 
 #[test]
@@ -786,6 +1077,242 @@ fn settings_tui_search_space_paste_and_wheel_stay_in_the_modal() {
         ))
     );
     assert_eq!(v.overlays.modal_list.query, " theme");
+}
+
+#[test]
+fn settings_theme_preview_repaints_visible_history_and_footer_together() {
+    let mut v = TuiView::headless_for_test(110, 54);
+    v.set_model("demo-model");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "Visible reply\n\n".repeat(88),
+    });
+    v.draw().unwrap();
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    type_chars(&mut v, "/theme");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.draw().unwrap();
+    let y = find_row(&v, "Visible reply").unwrap();
+    let cell = cell_of_text(&v, y, "Visible reply");
+    assert_eq!(cell.bg, rgb(ThemePreference::Paper.colors().background));
+    assert_eq!(cell.fg, rgb(ThemePreference::Paper.colors().fg));
+    let footer = find_row(&v, "demo-model").unwrap();
+    assert_eq!(
+        fg_of_text(&v, footer, "demo-model"),
+        rgb(ThemePreference::Paper.colors().accent_primary)
+    );
+    assert_eq!(v.theme, ThemePreference::Oscura);
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert_eq!(
+        fg_of_text(&v, y, "Visible reply"),
+        rgb(ThemePreference::Oscura.colors().fg)
+    );
+}
+
+#[test]
+fn settings_save_notice_keeps_six_line_picker_interactive() {
+    use crate::settings_menu::SettingChoice;
+    for width in [20, 24, 80] {
+        let mut v = TuiView::headless_for_test(width, 6);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        }));
+        type_chars(&mut v, "/theme");
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.handle_crossterm(key_enter());
+        v.handle_crossterm(key_code(KeyCode::End));
+        v.draw().unwrap();
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::SelectSetting(SettingChoice::Theme(
+                ThemePreference::KittyPink
+            )))
+        );
+        let mut snapshot = sample_snapshot();
+        snapshot.theme = ThemePreference::KittyPink;
+        v.set_theme(snapshot.theme);
+        v.toast("Saved to config", Duration::from_secs(2), ToastKind::Info);
+        v.overlay(OverlayCommand::Refresh(OverlayRefresh::Settings {
+            snapshot,
+        }));
+        v.draw().unwrap();
+        assert!(
+            buffer_has(&v, "Saved to config") && buffer_has(&v, "✓ kitty-pink"),
+            "{}",
+            v.test_backend()
+        );
+        v.handle_crossterm(key_code(KeyCode::Home));
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::SelectSetting(SettingChoice::Theme(
+                ThemePreference::Oscura
+            )))
+        );
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(v.overlay_open(OverlayKind::Settings));
+    }
+}
+
+#[test]
+fn settings_theme_values_have_readable_contrast_on_normal_selected_and_hovered_rows() {
+    for theme in [
+        ThemePreference::Paper,
+        ThemePreference::Oscura,
+        ThemePreference::Terminal,
+        ThemePreference::NeonPink,
+        ThemePreference::KittyPink,
+    ] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.set_theme(theme);
+        let mut snapshot = sample_snapshot();
+        snapshot.theme = theme;
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }));
+        v.draw().unwrap();
+
+        let colors = theme.colors();
+        let y = find_row(&v, "Permission mode").unwrap();
+        let check_value = |v: &TuiView, bg| {
+            let cell = cell_of_text(v, y, "default");
+            assert_eq!(cell.bg, rgb(bg), "{theme:?} {cell:?}");
+            let Color::Rgb(r, g, b) = cell.fg else {
+                panic!("expected an RGB value on the modal background: {cell:?}");
+            };
+            crate::tui::theme::assert_readable_contrast(theme, (r, g, b), bg);
+        };
+        check_value(&v, colors.select_bg);
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.draw().unwrap();
+        check_value(&v, colors.background);
+        let popup = v.overlays.modal_chrome.popup_area.unwrap();
+        v.handle_crossterm(mouse_move(popup.x + 6, y));
+        v.draw().unwrap();
+        check_value(&v, colors.permission_hover);
+    }
+}
+
+#[test]
+fn settings_theme_picker_previews_native_body_colors_outside_the_clickable_rows() {
+    use crate::settings_menu::SettingChoice;
+
+    for (width, height) in [(28, 9), (40, 12), (80, 24)] {
+        let mut v = TuiView::headless_for_test(width, height);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        }));
+        type_chars(&mut v, "/theme");
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.handle_crossterm(key_enter());
+        v.draw().unwrap();
+
+        let terminal = find_row(&v, "terminal").unwrap();
+        assert!(
+            buffer_row(&v, terminal).contains("native bg"),
+            "{}",
+            v.test_backend()
+        );
+        let sample = find_row(&v, "Sample text").expect("body preview");
+        let cell = cell_of_text(&v, sample, "Sample text");
+        assert_eq!((cell.fg, cell.bg), (rgb(FG), rgb(BACKGROUND)));
+        let rows = v.overlays.modal_chrome.picker_viewport.unwrap();
+        assert!(sample < rows.y || sample >= rows.bottom());
+        assert!(v
+            .geometry
+            .modal_row_hits
+            .iter()
+            .all(|(_, rect, _)| sample < rect.y || sample >= rect.bottom()));
+
+        let x = rows.x + 5;
+        v.handle_crossterm(mouse_down(x, terminal));
+        v.handle_crossterm(mouse_up(x, terminal));
+        v.draw().unwrap();
+        let cell = cell_of_text(&v, sample, "Sample text");
+        assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+        assert!(popup_has(&v, "✓ oscura") && popup_has(&v, "Enter apply"));
+        assert_eq!(v.theme, ThemePreference::Oscura);
+
+        v.handle_crossterm(mouse_down(x, sample));
+        v.handle_crossterm(mouse_up(x, sample));
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::SelectSetting(SettingChoice::Theme(
+                ThemePreference::Terminal
+            )))
+        );
+    }
+}
+
+#[test]
+fn settings_theme_picker_keeps_saved_value_and_apply_key_visible_when_scrolled() {
+    use crate::settings_menu::SettingChoice;
+
+    for (width, height) in [(20, 6), (24, 6), (20, 7)] {
+        let mut v = TuiView::headless_for_test(width, height);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        }));
+        type_chars(&mut v, "/theme");
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.handle_crossterm(key_enter());
+        v.handle_crossterm(key_code(KeyCode::End));
+        v.draw().unwrap();
+        assert!(
+            popup_has(&v, "✓ oscura") && popup_has(&v, "kitty-pink") && popup_has(&v, "Enter"),
+            "{}",
+            v.test_backend()
+        );
+        let saved = find_row(&v, "✓ oscura").unwrap();
+        let rows = v.overlays.modal_chrome.picker_viewport.unwrap();
+        assert!(saved >= rows.bottom());
+        v.handle_crossterm(mouse_down(width / 2, saved));
+        v.handle_crossterm(mouse_up(width / 2, saved));
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::SelectSetting(SettingChoice::Theme(
+                ThemePreference::KittyPink
+            )))
+        );
+    }
+}
+
+#[test]
+fn settings_theme_preview_follows_focus_and_never_changes_the_saved_palette() {
+    let mut v = TuiView::headless_for_test(84, 24);
+    v.set_theme(ThemePreference::Oscura);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    type_chars(&mut v, "/theme");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    v.handle_crossterm(key_code(KeyCode::End));
+    v.draw().unwrap();
+    let popup = v.overlays.modal_chrome.popup_area.unwrap();
+    let bg = |v: &TuiView| v.test_backend().buffer()[(popup.x, popup.y)].bg;
+    assert_eq!(bg(&v), rgb(ThemePreference::KittyPink.colors().background));
+    assert_eq!(v.theme, ThemePreference::Oscura);
+    assert!(buffer_has(&v, "✓ oscura") && buffer_has(&v, "↑/↓ preview"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert_eq!(bg(&v), rgb(ThemePreference::Oscura.colors().background));
+    v.handle_crossterm(key_enter());
+    v.handle_wheel(2);
+    v.draw().unwrap();
+    assert_eq!(bg(&v), rgb(ThemePreference::Paper.colors().background));
+    let row = find_row(&v, "neon-pink").unwrap();
+    v.handle_crossterm(mouse_down(popup.x + 6, row));
+    v.handle_crossterm(mouse_up(popup.x + 6, row));
+    v.draw().unwrap();
+    assert_eq!(bg(&v), rgb(ThemePreference::NeonPink.colors().background));
+    let close = v.overlays.modal_chrome.close_button_rect.unwrap();
+    v.handle_crossterm(mouse_down(close.x, close.y));
+    v.draw().unwrap();
+    assert_eq!(bg(&v), rgb(ThemePreference::Oscura.colors().background));
+    assert!(!v.overlay_open(OverlayKind::Settings));
 }
 
 #[test]
@@ -4629,7 +5156,9 @@ fn rewind_confirm_card_uses_preview_and_defaults_to_cancel() {
         preview: "latest turn".into(),
     }));
     assert!(v.handle_crossterm(key('a')).is_none());
+    v.draw().unwrap();
     assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    v.draw().unwrap();
     assert!(matches!(
         v.handle_crossterm(key_enter()),
         Some(InputEvent::RewindConfirm { target: 2 })
@@ -4713,8 +5242,11 @@ fn rewind_picker_defaults_to_latest_and_enter_opens_confirm() {
     );
     assert!(v.handle_crossterm(key('y')).is_none());
     assert!(v.handle_crossterm(key_enter()).is_none());
+    let queued = Instant::now();
+    assert!(v.handle_crossterm(key('y')).is_none());
     let _ = v.draw();
     assert!(buffer_has(&v, "Rewind conversation to"));
+    assert!(v.handle_crossterm_at(key('y'), queued).is_none());
     assert!(buffer_has(&v, "latest turn"));
     assert!(matches!(
         v.handle_crossterm(key('y')),

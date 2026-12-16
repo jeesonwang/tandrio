@@ -177,6 +177,7 @@ pub(crate) struct PermissionCardState {
     pub(crate) can_guide: bool,
     pub(crate) grant_label: Option<String>,
     pub(crate) mcp_display: Option<tools::McpDisplay>,
+    pub(crate) review_presented_at: Option<std::time::Instant>,
     /// Latched for this prompt until the user explicitly enters review.
     pub(crate) focus: PermissionFocus,
     pub(crate) guidance_active: bool,
@@ -204,6 +205,7 @@ impl PermissionCardState {
             can_guide: false,
             grant_label: None,
             mcp_display: None,
+            review_presented_at: None,
             focus: PermissionFocus::Review,
             guidance_active: false,
             guidance_editor: super::overlays::rename::RenameState {
@@ -363,7 +365,7 @@ impl PermissionCardState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CardLayout {
     pub outer: Rect,
     pub header: Rect,
@@ -388,6 +390,8 @@ pub(crate) struct LayoutRequest {
     pub permission: bool,
     pub permission_body_lines: usize,
     pub permission_footer_lines: u16,
+    /// Keep a scrollable row below the title and tool name for MCP arguments.
+    pub reserve_permission_body: bool,
     pub slash_rows: usize,
     /// Completion menus retain a row of the measured transcript.
     pub completion: bool,
@@ -625,9 +629,12 @@ pub(crate) fn permission_option_rows(
     rows
 }
 
+// The review hint or title and the tool name each occupy one row.
+const PERMISSION_HEADER_ROWS: u16 = 2;
+const PERMISSION_MIN_OPTION_ROWS: u16 = 4;
+
 pub(crate) fn layout_permission_card(
     area: Rect,
-    header_lines: u16,
     body_lines: usize,
     option_row_owners: &[usize],
     body_scroll: usize,
@@ -648,14 +655,18 @@ pub(crate) fn layout_permission_card(
     }
 
     let total_footer_rows = u16::try_from(option_row_owners.len()).unwrap_or(u16::MAX);
-    let min_footer_cap = if clickable_footer { 4 } else { 2 };
+    let min_footer_cap = if clickable_footer {
+        PERMISSION_MIN_OPTION_ROWS
+    } else {
+        2
+    };
     let min_footer_h = total_footer_rows.min(min_footer_cap);
 
     // Reserve a full frame only when the header, one body row, and minimum footer fit.
     // Smaller cards keep their existing content priority and use partial borders.
     let framed = area.width >= 3
         && area.height
-            >= header_lines
+            >= PERMISSION_HEADER_ROWS
                 .saturating_add(u16::from(body_lines > 0))
                 .saturating_add(min_footer_h)
                 .saturating_add(2);
@@ -667,7 +678,7 @@ pub(crate) fn layout_permission_card(
         area.height.saturating_sub(edge * 2),
     );
     let mut pad_top = 1u16.saturating_sub(edge);
-    let mut header_h = header_lines;
+    let mut header_h = PERMISSION_HEADER_ROWS;
     let mut options_h = total_footer_rows
         .min(content.height)
         .max(u16::from(total_footer_rows > 0));
@@ -911,6 +922,8 @@ fn push_styled_span(spans: &mut Vec<Span<'static>>, text: String, style: Style) 
     spans.push(Span::styled(text, style));
 }
 
+pub(super) const SELECTED_MARKER: &str = "(●) ";
+
 pub(crate) fn selection_row(
     theme: ThemePreference,
     label: &str,
@@ -923,7 +936,7 @@ pub(crate) fn selection_row(
     if inner_width == 0 {
         return Line::default();
     }
-    let marker = if selected { "(●) " } else { "(○) " };
+    let marker = if selected { SELECTED_MARKER } else { "(○) " };
     let marker = truncate_width(marker, inner_width);
     let marker_width = UnicodeWidthStr::width(marker.as_str());
     let label = truncate_width(label, inner_width.saturating_sub(marker_width));
@@ -1180,7 +1193,8 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
         let foot = req.permission_footer_lines.max(1);
         let body = u16::try_from(req.permission_body_lines).unwrap_or(u16::MAX);
         let gap = u16::from(body > 0);
-        2u16.saturating_add(2)
+        PERMISSION_HEADER_ROWS
+            .saturating_add(2)
             .saturating_add(body)
             .saturating_add(gap)
             .saturating_add(foot)
@@ -1195,9 +1209,16 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
 
 fn useful_card_height(req: &LayoutRequest) -> u16 {
     if req.permission {
-        let foot = req.permission_footer_lines.clamp(1, 4);
+        let foot = req
+            .permission_footer_lines
+            .clamp(1, PERMISSION_MIN_OPTION_ROWS);
         let body = u16::from(req.permission_body_lines > 0);
-        body.saturating_add(foot)
+        let header = if req.reserve_permission_body {
+            PERMISSION_HEADER_ROWS
+        } else {
+            0
+        };
+        header + body + foot
     } else if req.slash_rows > 0 {
         3
     } else {
@@ -2063,6 +2084,7 @@ mod tests {
             permission: false,
             permission_body_lines: 0,
             permission_footer_lines: 1,
+            reserve_permission_body: false,
             slash_rows: 0,
             completion: false,
             card_header_rows: 0,
@@ -2611,7 +2633,7 @@ mod tests {
     #[test]
     fn permission_layout_keeps_options_and_click_hits() {
         let owners = [0, 1, 2, 3];
-        let layout = layout_permission_card(area(80, 12), 2, 8, &owners, 0, 0, true);
+        let layout = layout_permission_card(area(80, 12), 8, &owners, 0, 0, true);
         assert_eq!(layout.header.height, 2);
         assert_eq!(layout.body.height, 3);
         assert_eq!(layout.footer.height, 4);
@@ -2632,7 +2654,7 @@ mod tests {
         );
 
         let wrapped_owners = [0, 1, 1, 2, 3, 3, 3];
-        let tiny = layout_permission_card(area(20, 6), 2, 8, &wrapped_owners, 0, 3, true);
+        let tiny = layout_permission_card(area(20, 6), 8, &wrapped_owners, 0, 3, true);
         assert_eq!(tiny.header.height, 2);
         assert_eq!(tiny.body.height, 0);
         assert_eq!(tiny.footer.height, 4);
@@ -2651,7 +2673,7 @@ mod tests {
             "scrolled wrapped options must keep selected option 3 rows visible"
         );
 
-        let seven = layout_permission_card(area(20, 7), 2, 8, &wrapped_owners, 0, 3, true);
+        let seven = layout_permission_card(area(20, 7), 8, &wrapped_owners, 0, 3, true);
         assert_eq!(seven.header.height, 2);
         assert!(seven.body.height >= 1, "20x7 must retain >= 1 body row");
         assert_eq!(seven.footer.height, 4);
@@ -2665,7 +2687,7 @@ mod tests {
         r.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
         let screen = allocate_screen(r);
         let owners = [0, 1, 2, 3];
-        let layout = layout_permission_card(screen.card, 2, 2, &owners, 0, 0, true);
+        let layout = layout_permission_card(screen.card, 2, &owners, 0, 0, true);
         assert_eq!(
             layout.body.height, 2,
             "two-line summaries must not be squeezed to one row; card height={}",
@@ -2931,7 +2953,7 @@ mod tests {
         assert_eq!(screen.footer.height, 0);
         assert_eq!(screen.cue.height, 0);
         assert_eq!(screen.toast.height, 0);
-        let card = layout_permission_card(screen.card, 2, 8, &[0, 1, 2, 3], 0, 0, true);
+        let card = layout_permission_card(screen.card, 8, &[0, 1, 2, 3], 0, 0, true);
         assert_eq!(card.header.height, 2);
         assert_eq!(card.body.height, 0);
         assert_eq!(card.footer.height, 4);
@@ -2967,7 +2989,7 @@ mod tests {
         assert_eq!(screen.transcript.height, 0);
         assert_eq!(screen.header.height, 0);
         assert_eq!(screen.status.height, 0);
-        let card = layout_permission_card(screen.card, 2, 8, &[0, 1, 2, 3], 0, 0, true);
+        let card = layout_permission_card(screen.card, 8, &[0, 1, 2, 3], 0, 0, true);
         assert_eq!(card.header.height, 2);
         assert!(
             card.body.height >= 1,

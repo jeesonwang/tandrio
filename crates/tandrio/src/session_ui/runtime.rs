@@ -852,9 +852,9 @@ pub(crate) struct SessionRuntime {
     pub reported_completed_tasks: HashSet<String>,
     pub task_refresh_error: Option<String>,
     pub task_completions: Option<TaskCompletions>,
-    pub startup_model: String,
-    pub startup_choices: Vec<String>,
-    pub startup_writes: Vec<StartupWrite>,
+    pub startup_model: StartupWrite,
+    pub startup_choices: Vec<StartupWrite>,
+    pub startup_catalog_loaded: bool,
     pub images_omitted_noted: bool,
     pub theme: ThemePreference,
     pub run_edit: RunEditCards,
@@ -1387,7 +1387,14 @@ impl SessionRuntime {
     }
 
     pub(crate) fn apply_task_event(&mut self, event: &SessionEvent, view: &mut dyn SessionView) {
+        let (event, subagent) = match event {
+            SessionEvent::SubagentTranscript {
+                correlation, event, ..
+            } => (event.as_ref(), Some(correlation)),
+            event => (event, None),
+        };
         if let SessionEvent::TaskCompleted {
+            session_id,
             task_id,
             label,
             termination,
@@ -1397,20 +1404,29 @@ impl SessionRuntime {
             ..
         } = event
         {
-            if self.reported_completed_tasks.insert(task_id.clone()) {
-                let is_err = *cleanup_unconfirmed
-                    || *output_drain_incomplete
-                    || matches!(
-                        termination,
-                        tools::TerminationReason::TimedOut
-                            | tools::TerminationReason::Signaled(_)
-                            | tools::TerminationReason::WaitError(_)
-                    )
-                    || matches!(termination, tools::TerminationReason::Exited(code) if *code != 0)
-                    || matches!(
-                        log_availability,
-                        tools::LogAvailability::Evicted | tools::LogAvailability::Incomplete(_)
-                    );
+            let is_err = *cleanup_unconfirmed
+                || *output_drain_incomplete
+                || matches!(
+                    termination,
+                    tools::TerminationReason::TimedOut
+                        | tools::TerminationReason::Signaled(_)
+                        | tools::TerminationReason::WaitError(_)
+                )
+                || matches!(termination, tools::TerminationReason::Exited(code) if *code != 0)
+                || matches!(
+                    log_availability,
+                    tools::LogAvailability::Evicted | tools::LogAvailability::Incomplete(_)
+                );
+            // Keep root replay keys unchanged. A mirrored task belongs to its own session.
+            let key = if let Some(owner) = subagent {
+                if !is_err || owner.session_id != *session_id || !view.shows_subagent_tasks(owner) {
+                    return;
+                }
+                format!("child:{session_id}:{task_id}")
+            } else {
+                task_id.clone()
+            };
+            if self.reported_completed_tasks.insert(key) {
                 if view.hosts_overlays() && !is_err {
                     match termination {
                         tools::TerminationReason::Exited(0) => {
@@ -1441,20 +1457,27 @@ impl SessionRuntime {
                         _ => {}
                     }
                 }
-                let kind = if is_err {
-                    SystemKind::Error
-                } else {
-                    SystemKind::Info
-                };
-                let msg = format_task_completion_line(
-                    task_id,
-                    label,
+                let status = format_task_status(
                     termination,
                     *output_drain_incomplete,
                     *cleanup_unconfirmed,
                     log_availability,
                 );
-                view.system(&msg, kind);
+                let msg = format!("background task {task_id} ({label}): {status}");
+                if is_err {
+                    let summary = if label.trim().is_empty() {
+                        status
+                    } else {
+                        format!("{status} · {label}")
+                    };
+                    let exit_code = match termination {
+                        tools::TerminationReason::Exited(code) => Some(*code),
+                        _ => None,
+                    };
+                    view.background_task_error(&msg, &summary, exit_code, subagent);
+                } else {
+                    view.system(&msg, SystemKind::Info);
+                }
             }
         }
     }
@@ -1504,9 +1527,7 @@ impl SessionRuntime {
     }
 }
 
-pub(crate) fn format_task_completion_line(
-    task_id: &str,
-    label: &str,
+fn format_task_status(
     termination: &tools::TerminationReason,
     output_drain_incomplete: bool,
     cleanup_unconfirmed: bool,
@@ -1544,7 +1565,7 @@ pub(crate) fn format_task_completion_line(
         }
         tools::LogAvailability::Available => {}
     }
-    format!("background task {task_id} ({label}): {status_str}{qualifiers}")
+    format!("{status_str}{qualifiers}")
 }
 
 /// Paint the status bar from the live model id. One provider stays a bare id.

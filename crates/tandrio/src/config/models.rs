@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::cli::Cli;
 
 use super::env::{first_nonempty, nonempty};
-use super::providers::provider_location_origin;
+use super::providers::{configured_provider_ids, provider_location_origin};
 use super::schema::{merge_origins, parse_file, FileConfig};
 use super::{
     headers_from_map, ConfigDocument, ConfigError, ConfigValueOrigin, EnvSnapshot, ProviderCatalog,
@@ -697,8 +697,41 @@ pub(super) fn resolve_startup(
             err.with_optional_origin(origin)
         });
     }
-    let provider_key = nonempty(file.provider.as_deref());
-    let model_key = nonempty(file.model.as_deref());
+    resolve_file_startup(
+        doc,
+        catalog,
+        nonempty(file.provider.as_deref()),
+        nonempty(file.model.as_deref()),
+        configured_ids,
+        implicit_model_id,
+    )
+}
+
+impl ConfigDocument {
+    /// Resolve the persisted choice without a session's temporary model override.
+    pub(crate) fn startup_model(
+        &self,
+        catalog: &ProviderCatalog,
+    ) -> Result<ResolvedModel, ConfigError> {
+        resolve_file_startup(
+            self,
+            catalog,
+            self.top_level_text("provider").map(str::to_owned),
+            self.top_level_text("model").map(str::to_owned),
+            &configured_provider_ids(self.source()),
+            DEFAULT_MODEL,
+        )
+    }
+}
+
+fn resolve_file_startup(
+    doc: &ConfigDocument,
+    catalog: &ProviderCatalog,
+    provider_key: Option<String>,
+    model_key: Option<String>,
+    configured_ids: &[String],
+    implicit_model_id: &str,
+) -> Result<ResolvedModel, ConfigError> {
     match (provider_key, model_key) {
         (Some(provider), Some(model)) => {
             select_model_in_provider(catalog, &provider, &model, provider == "default").map_err(
