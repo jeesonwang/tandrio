@@ -31,7 +31,7 @@ use ratatui::text::Line;
 
 use super::modal_list::{ModalListState, VisibleRow};
 use super::modal_window::{
-    modal_list_row_line_with, ModalListRowKind, ModalListRowStyle, ModalWindowState,
+    modal_list_row_line_with, ModalListRowKind, ModalListRowStyle, ModalSizing, ModalWindowState,
 };
 use crate::config::ThemePreference;
 use crate::settings_menu::SettingsSnapshot;
@@ -76,6 +76,26 @@ pub(crate) fn list_shortcuts<'a>(
         .collect()
 }
 
+fn grouped_list_footer<'a>(
+    area: Rect,
+    list: &ModalListState,
+    rows: &[VisibleRow],
+    labels: &[&'a str],
+    scrollable: bool,
+) -> (Vec<&'a str>, ModalSizing) {
+    let sizing = ModalSizing::large();
+    if list.search_active || rows.is_empty() {
+        return (search_shortcuts(!rows.is_empty()).to_vec(), sizing);
+    }
+    let mut shortcuts = list_shortcuts(list, labels, scrollable);
+    if !list.query.is_empty() && rows.get(list.selected).is_some_and(VisibleRow::is_header) {
+        // Filtered headers only support navigation and list-wide actions.
+        shortcuts.retain(|label| matches!(*label, "↑/↓ select" | "r reload" | "Esc clear"));
+    }
+    // Callers can hide row-specific actions. Keep the viewport used for paging.
+    (shortcuts, sizing.reserve_shortcuts(area, labels))
+}
+
 pub(crate) fn search_shortcuts(has_results: bool) -> &'static [&'static str] {
     if has_results {
         SEARCH_MODAL_SHORTCUTS
@@ -85,6 +105,15 @@ pub(crate) fn search_shortcuts(has_results: bool) -> &'static [&'static str] {
 }
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["↓ results", "Esc clear"];
+
+/// A short card can show Cancel before there is room for the warning
+/// and action. Navigation, explicit yes and Enter have distinct boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConfirmationPaint {
+    pub card_at: Option<std::time::Instant>,
+    pub action_at: Option<std::time::Instant>,
+    pub selected_at: Option<std::time::Instant>,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct OverlayCtx<'a> {
@@ -194,9 +223,9 @@ impl OverlayHost {
             self.rewind_preview.has_active_tasks()
                 || self.rewind_preview.last_background >= Some(target),
         ) {
-            (true, true) => Some("subagent and background task file changes will be kept"),
-            (true, false) => Some("subagent file changes will be kept"),
-            (false, true) => Some("files modified by background tasks are not rolled back"),
+            (true, true) => Some("Keeps background + subagent edits"),
+            (true, false) => Some("Keeps subagent edits"),
+            (false, true) => Some("Keeps background task edits"),
             (false, false) => None,
         }
     }
@@ -242,6 +271,7 @@ impl OverlayHost {
                     setup: Default::default(),
                     items,
                     read_only: false,
+                    input_since: Some(std::time::Instant::now()),
                 });
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
@@ -713,8 +743,8 @@ impl OverlayHost {
                 );
             }
             let esc_closes = matches!(key.code, KeyCode::Esc)
-                && !self.modal_list.search_active
-                && self.modal_list.query.is_empty();
+                && (state.servers.is_empty()
+                    || (!self.modal_list.search_active && self.modal_list.query.is_empty()));
             let event = mcps::handle_key(
                 state,
                 key,
@@ -738,8 +768,8 @@ impl OverlayHost {
                 );
             }
             let esc_closes = matches!(key.code, KeyCode::Esc)
-                && !self.modal_list.search_active
-                && self.modal_list.query.is_empty();
+                && (state.items.is_empty()
+                    || (!self.modal_list.search_active && self.modal_list.query.is_empty()));
             let event = skills::handle_key(
                 state,
                 key,
@@ -924,16 +954,16 @@ impl OverlayHost {
         } else if let Some(snapshot) = self.settings.clone() {
             settings::move_selection(&snapshot, delta, ctx, &mut self.modal_list);
         } else if let Some(state) = self.mcps.as_ref() {
-            if state.servers.is_empty() && !state.read_only {
-                state.setup.move_by(&mut self.modal_list, delta);
-            } else {
+            if !state.servers.is_empty() {
                 mcps::move_selection_by(state, delta, ctx, &mut self.modal_list);
+            } else if !state.read_only {
+                state.setup.move_by(&mut self.modal_list, delta);
             }
         } else if let Some(state) = self.skills.as_ref() {
-            if state.items.is_empty() && !state.read_only {
-                state.setup.move_by(&mut self.modal_list, delta);
-            } else {
+            if !state.items.is_empty() {
                 skills::move_selection_by(state, delta, ctx, &mut self.modal_list);
+            } else if !state.read_only {
+                state.setup.move_by(&mut self.modal_list, delta);
             }
         } else if let Some(state) = self.copy.as_mut() {
             copy::move_selection(state, delta);
@@ -958,6 +988,13 @@ impl OverlayHost {
         }
     }
 
+    /// Resume tracks the reading position by expanded session in `sync_selected_id`.
+    pub fn reset_detail_scroll_on_input(&mut self) {
+        if self.resume.is_none() {
+            self.modal_list.detail_scroll = 0;
+        }
+    }
+
     pub fn scroll_details(
         &mut self,
         theme: ThemePreference,
@@ -968,14 +1005,8 @@ impl OverlayHost {
             scroll.scroll(delta);
             return true;
         }
-        if let Some(state) = self.resume.as_ref() {
-            let consumed = resume::scroll_details(theme, state, &mut self.modal_list, delta, ctx);
-            if consumed {
-                if let Some(state) = self.resume.as_mut() {
-                    resume::disarm_delete(state);
-                }
-            }
-            consumed
+        if let Some(state) = self.resume.as_mut() {
+            resume::scroll_details(theme, state, &mut self.modal_list, delta, ctx)
         } else if let Some(state) = self.mcps.as_ref() {
             mcps::scroll_details(state, &mut self.modal_list, delta, ctx)
         } else if let Some(state) = self.help.as_ref() {
@@ -1003,7 +1034,7 @@ impl OverlayHost {
 
     pub fn sync_resume_selected_id(&mut self) {
         if let Some(state) = self.resume.as_mut() {
-            resume::sync_selected_id(state, &self.modal_list);
+            resume::sync_selected_id(state, &mut self.modal_list);
         }
     }
 

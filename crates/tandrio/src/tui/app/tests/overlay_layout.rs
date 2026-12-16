@@ -685,6 +685,245 @@ fn ctrl_c_dismisses_information_overlays_before_cancelling_a_turn() {
 }
 
 #[test]
+fn skills_notice_keeps_selection_and_mouse_targets_at_six_and_normal_heights() {
+    for (width, height) in [(40, 6), (100, 24)] {
+        assert_skills_notice_preserves_layout(width, height);
+    }
+}
+
+fn assert_skills_notice_preserves_layout(width: u16, height: u16) {
+    let mut v = TuiView::headless_for_test(width, height);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: vec![overlay_item(
+            overlay_skill(true, true),
+            SkillModalGroup::Project,
+        )],
+    }));
+    v.draw().unwrap();
+    let popup = v.overlays.modal_chrome.popup_area.unwrap();
+    let selected = v.overlays.modal_list.selected;
+    let hits = v.geometry.modal_row_hits.clone();
+    let hit = hits.iter().find(|(idx, _, _)| *idx == selected).unwrap().1;
+    assert!(buffer_row_in(&v, popup, hit.y).contains("review"));
+    if height == 24 {
+        assert!(popup.y > 0 && popup.bottom() < height);
+    }
+
+    assert_eq!(v.handle_crossterm(key('r')), Some(InputEvent::SkillsReload));
+    v.toast("reloading skills", Duration::from_secs(2), ToastKind::Info);
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "Resize"), "{}", v.test_backend());
+    assert_eq!(v.overlays.modal_chrome.popup_area, Some(popup));
+    assert!(buffer_row_in(&v, popup, popup.bottom() - 1).contains("reloading skills"));
+    assert!(buffer_row_in(&v, popup, hit.y).contains("review"));
+    assert_eq!(v.overlays.modal_list.selected, selected);
+    assert_eq!(v.geometry.modal_row_hits, hits);
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_ne!(v.overlays.modal_list.selected, selected);
+    v.handle_crossterm(mouse_down(hit.x, hit.y));
+    v.handle_crossterm(mouse_up(hit.x, hit.y));
+    assert_eq!(v.overlays.modal_list.selected, selected);
+    assert!(matches!(
+        v.handle_crossterm(key(' ')),
+        Some(InputEvent::SkillsToggle { name }) if name == "review"
+    ));
+}
+
+#[test]
+fn modal_navigation_resume_clicks_keep_the_current_preview_page() {
+    let mut v = paged_resume_preview();
+    let offset = v.overlays.modal_list.detail_scroll;
+    let popup = v.overlays.modal_chrome.popup_area.unwrap();
+    let [sessions, headless] = v.overlays.modal_chrome.resume_tab_rects.unwrap();
+    let y = find_row_in(&v, popup, "Paragraph").expect("visible preview body");
+    let x = popup_col_of(&v, y, "Paragraph");
+    let paragraph = buffer_row_in(&v, popup, y);
+    for (col, row) in [(x, y), (popup.x + 1, y), (sessions.x, sessions.y)] {
+        v.handle_crossterm(mouse_down(col, row));
+        v.handle_crossterm(mouse_up(col, row));
+        v.draw().unwrap();
+        assert_eq!(v.overlays.modal_list.detail_scroll, offset);
+        assert_eq!(buffer_row_in(&v, popup, y), paragraph);
+    }
+    let search = v.overlays.modal_chrome.search_bar_rect.unwrap();
+    v.handle_crossterm(mouse_down(search.x, search.y));
+    v.handle_crossterm(mouse_up(search.x, search.y));
+    v.draw().unwrap();
+    assert!(v.overlays.modal_list.search_active);
+    assert!(!popup_has(&v, "Paragraph"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert_eq!(buffer_row_in(&v, popup, y), paragraph);
+    v.handle_crossterm(mouse_down(headless.x, headless.y));
+    v.handle_crossterm(mouse_up(headless.x, headless.y));
+    assert_eq!(
+        v.overlays.resume.as_ref().unwrap().page,
+        crate::ui::ResumePage::Headless
+    );
+    assert_eq!(v.overlays.modal_list.detail_scroll, 0);
+}
+
+fn paged_resume_preview() -> TuiView {
+    paged_resume_preview_for(resume_entries().to_vec())
+}
+
+fn paged_resume_preview_for(entries: Vec<SessionPickerEntry>) -> TuiView {
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
+        entries,
+    }));
+    let Some(InputEvent::LoadResumePreview(request)) = v.handle_crossterm(key_code(KeyCode::Right))
+    else {
+        panic!("expanding the session should request its transcript");
+    };
+    let lines = (0..48)
+        .map(|i| chat::TranscriptPreviewLine {
+            speaker: chat::TranscriptSpeaker::User,
+            text: format!("Paragraph {i:02}"),
+        })
+        .collect();
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        crate::ui::ResumeOverlayUpdate::Preview {
+            request,
+            result: Ok(lines),
+        },
+    )));
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.draw().unwrap();
+    assert!(v.overlays.modal_list.detail_scroll > 0);
+    v
+}
+
+#[test]
+fn modal_navigation_resume_cancel_delete_preserves_the_last_preview_page() {
+    for entries in [vec![resume_entries()[0].clone()], resume_entries().to_vec()] {
+        assert_resume_cancel_preserves_last_page(paged_resume_preview_for(entries));
+    }
+}
+
+fn assert_resume_cancel_preserves_last_page(mut v: TuiView) {
+    v.test_backend_mut().resize(40, 20);
+    v.handle_crossterm(Event::Resize(40, 20));
+    v.draw().unwrap();
+    for _ in 0..12 {
+        if popup_has(&v, "Paragraph 47") {
+            break;
+        }
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        v.draw().unwrap();
+    }
+    assert!(popup_has(&v, "Paragraph 47"), "{}", v.test_backend());
+    let offset = v.overlays.modal_list.detail_scroll;
+    let popup = v.overlays.modal_chrome.popup_area.unwrap();
+    let y = find_row_in(&v, popup, "Paragraph").expect("visible preview body");
+    for cancel in [
+        key_code(KeyCode::Esc),
+        key('n'),
+        mouse_scroll(MouseEventKind::ScrollDown, popup.x + 4, y),
+        key_code(KeyCode::PageDown),
+    ] {
+        assert!(v.handle_crossterm(key_code(KeyCode::Delete)).is_none());
+        v.draw().unwrap();
+        assert!(v.overlays.resume.as_ref().unwrap().pending_delete);
+        assert_eq!(v.overlays.modal_list.detail_scroll, offset);
+
+        assert!(v.handle_crossterm(cancel).is_none());
+        v.draw().unwrap();
+        assert!(!v.overlays.resume.as_ref().unwrap().pending_delete);
+        assert_eq!(v.overlays.modal_list.detail_scroll, offset);
+        assert!(popup_has(&v, "Paragraph 47"), "{}", v.test_backend());
+    }
+    v.handle_crossterm(key_code(KeyCode::Delete));
+    v.draw().unwrap();
+    v.handle_crossterm(mouse_scroll(MouseEventKind::ScrollUp, popup.x + 4, y));
+    v.draw().unwrap();
+    assert!(!v.overlays.resume.as_ref().unwrap().pending_delete);
+    assert_eq!(v.overlays.modal_list.detail_scroll, offset - 3);
+}
+
+#[test]
+fn modal_navigation_resume_resize_blocks_page_keys_and_wheel_until_visible() {
+    let mut v = paged_resume_preview();
+    v.test_backend_mut().resize(40, 20);
+    v.handle_crossterm(Event::Resize(40, 20));
+    v.draw().unwrap();
+    let popup = v.overlays.modal_chrome.popup_area.unwrap();
+    let y = find_row_in(&v, popup, "Paragraph").expect("visible preview body");
+    let paragraph = buffer_row_in(&v, popup, y);
+    let offset = v.overlays.modal_list.detail_scroll;
+    let selected = v.overlays.modal_list.selected;
+    for (width, height) in [(19, 10), (40, 5)] {
+        v.test_backend_mut().resize(width, height);
+        v.handle_crossterm(Event::Resize(width, height));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Resize"), "{}", v.test_backend());
+        for event in [
+            mouse_scroll(MouseEventKind::ScrollDown, 5, 2),
+            mouse_scroll(MouseEventKind::ScrollUp, 5, 2),
+            key_code(KeyCode::PageDown),
+            key_code(KeyCode::PageUp),
+            Event::Paste("Beta".into()),
+        ] {
+            assert!(v.handle_crossterm(event).is_none());
+            v.draw().unwrap();
+            assert!(v.overlays.modal_list.query.is_empty());
+            assert!(!v.overlays.modal_list.search_active);
+            assert_eq!(v.overlays.modal_list.selected, selected);
+            assert_eq!(v.overlays.modal_list.detail_scroll, offset);
+        }
+
+        v.test_backend_mut().resize(40, 20);
+        v.handle_crossterm(Event::Resize(40, 20));
+        v.draw().unwrap();
+        assert_eq!(buffer_row_in(&v, popup, y), paragraph);
+    }
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    v.draw().unwrap();
+    assert!(v.overlays.modal_list.detail_scroll > offset);
+    v.handle_crossterm(Event::Paste("Beta".into()));
+    assert_eq!(v.overlays.modal_list.query, "Beta");
+    assert!(v.overlays.modal_list.search_active);
+}
+
+#[test]
+fn modal_resize_allows_paste_into_the_editor_interrupted_by_approval() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+        session_id: "resize".into(),
+    }));
+    type_chars(&mut v, "/re");
+    v.draw().unwrap();
+    v.set_permission_ask(Some(("bash", "echo hi")));
+    v.test_backend_mut().resize(19, 10);
+    v.handle_crossterm(Event::Resize(19, 10));
+    v.draw().unwrap();
+    assert_eq!(v.handle_crossterm(Event::Paste("sum".into())), None);
+    assert_eq!(v.handle_crossterm(key('e')), None);
+    assert_eq!(v.overlays.modal_list.query, "resume");
+    assert!(v.permission.is_some());
+}
+
+#[test]
+fn modal_navigation_resume_repeated_expand_keeps_position_until_collapse_or_move() {
+    let mut v = paged_resume_preview();
+    let offset = v.overlays.modal_list.detail_scroll;
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Right)), None);
+    v.draw().unwrap();
+    assert_eq!(v.overlays.modal_list.detail_scroll, offset);
+    v.handle_crossterm(key_code(KeyCode::Left));
+    assert_eq!(v.overlays.modal_list.detail_scroll, 0);
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.handle_crossterm(key_code(KeyCode::PageDown));
+    assert!(v.overlays.modal_list.detail_scroll > 0);
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(v.overlays.modal_list.selected, 1);
+    assert_eq!(v.overlays.modal_list.detail_scroll, 0);
+}
+
+#[test]
 fn modal_open_and_close_preserve_scrollback_layout() {
     for (width, height) in [(80, 24), (60, 24), (40, 24), (80, 12), (20, 6)] {
         for (panels, multiline, scrolled, toast) in [

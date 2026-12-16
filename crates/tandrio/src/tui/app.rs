@@ -25,6 +25,7 @@ mod subagent_transcript;
 mod terminal_event;
 mod viewport_render;
 
+#[cfg(test)]
 pub(crate) use self::composer_paint::layout_input;
 use self::composer_paint::*;
 pub(crate) use self::paint_line::truncate_cols;
@@ -155,7 +156,7 @@ pub(crate) struct InputLayout {
 }
 
 pub(crate) struct Toast {
-    permission_prompt: Option<uuid::Uuid>,
+    source: notifications::NoticeSource,
     pub(crate) text: String,
     until: Instant,
     remaining: Duration,

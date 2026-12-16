@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::text::Line;
@@ -85,11 +85,11 @@ pub(crate) fn handle_key(
             None
         }
         KeyCode::Esc => Some(InputEvent::ForkCancel),
-        KeyCode::Char(' ') => {
+        KeyCode::Char(' ') if key.kind == KeyEventKind::Press => {
             state.remember = !state.remember;
             None
         }
-        KeyCode::Enter => {
+        KeyCode::Enter if key.kind == KeyEventKind::Press => {
             let worktree = state.selected == 1;
             let remember = state.remember.then_some(if worktree {
                 WorktreePreference::Always

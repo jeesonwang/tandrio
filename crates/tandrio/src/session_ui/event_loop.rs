@@ -638,6 +638,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         Some(path) => read_startup_model(path).unwrap_or_else(|_| DEFAULT_MODEL.into()),
         None => DEFAULT_MODEL.into(),
     };
+    let startup_model = crate::settings_menu::StartupWrite::from(startup_model.as_str());
     let (subagent_submit_tx, subagent_submit_rx) = mpsc::unbounded_channel();
     let (subagent_cancel_tx, subagent_cancel_rx) = mpsc::unbounded_channel();
     let (resume_scan_tx, resume_scan_rx) = mpsc::unbounded_channel();
@@ -701,7 +702,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         task_completions: None,
         startup_choices: vec![startup_model.clone()],
         startup_model,
-        startup_writes: Vec::new(),
+        startup_catalog_loaded: false,
         images_omitted_noted: false,
         theme,
         run_edit,

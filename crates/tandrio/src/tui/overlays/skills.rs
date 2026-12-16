@@ -53,6 +53,8 @@ const SKILL_GROUP_ORDER: [SkillModalGroup; 4] = [
 pub struct SkillsState {
     pub items: Vec<SkillsOverlayItem>,
     pub read_only: bool,
+    /// A refresh suspends input until the replacement list has been painted.
+    pub(crate) input_since: Option<std::time::Instant>,
     pub(super) setup: super::setup::Setup,
 }
 
@@ -105,15 +107,6 @@ fn skills_item_search_text(item: &SkillsOverlayItem) -> String {
 fn skills_overlay_item_key(item: &SkillsOverlayItem) -> String {
     match item {
         SkillsOverlayItem::Skill { skill, .. } => skill.name.clone(),
-        SkillsOverlayItem::Diagnostic(diagnostic) => {
-            format!("d:{}", diagnostic.path.display())
-        }
-    }
-}
-
-fn overlay_skills_item_key(item: &SkillsOverlayItem) -> String {
-    match item {
-        SkillsOverlayItem::Skill { skill, .. } => format!("s:{}", skill.name),
         SkillsOverlayItem::Diagnostic(diagnostic) => {
             format!("d:{}", diagnostic.path.display())
         }
@@ -492,37 +485,18 @@ fn paint_detail_line(theme: ThemePreference, text: &str) -> Line<'static> {
     ))
 }
 
-fn selected_skill(state: &SkillsState, modal_list: &ModalListState) -> Option<String> {
-    let prep = prepare_skills_modal(state);
-    let groups = skills_modal_groups(&prep);
-    let rows = visible_rows(&groups, modal_list);
-    let VisibleRow::Leaf { item_id, .. } = selected_row(&rows, modal_list)? else {
+fn selected_skill<'a>(
+    state: &'a SkillsState,
+    rows: &[VisibleRow],
+    list: &ModalListState,
+) -> Option<&'a SkillInfo> {
+    let VisibleRow::Leaf { item_id, .. } = selected_row(rows, list)? else {
         return None;
     };
     state.items.iter().find_map(|item| match item {
-        SkillsOverlayItem::Skill { skill, .. } if skill.name == *item_id => {
-            Some(skill.name.clone())
-        }
+        SkillsOverlayItem::Skill { skill, .. } if skill.name == *item_id => Some(skill),
         _ => None,
     })
-}
-
-fn selected_item_key(state: &SkillsState, modal_list: &ModalListState) -> Option<String> {
-    let prep = prepare_skills_modal(state);
-    let groups = skills_modal_groups(&prep);
-    let rows = visible_rows(&groups, modal_list);
-    match selected_row(&rows, modal_list)? {
-        VisibleRow::Leaf { item_id, .. } => state
-            .items
-            .iter()
-            .find(|item| skills_overlay_item_key(item) == *item_id)
-            .map(overlay_skills_item_key),
-        _ => None,
-    }
-}
-
-fn toggle_selected(state: &SkillsState, modal_list: &ModalListState) -> Option<InputEvent> {
-    selected_skill(state, modal_list).map(|name| InputEvent::SkillsToggle { name })
 }
 
 pub(crate) fn handle_key(
@@ -634,7 +608,9 @@ pub(crate) fn handle_key(
             } else if state.read_only {
                 None
             } else {
-                toggle_selected(state, modal_list)
+                selected_skill(state, &old, modal_list).map(|skill| InputEvent::SkillsToggle {
+                    name: skill.name.clone(),
+                })
             }
         }
         KeyCode::Char('r' | 'R') if !modal_list.search_active => {
@@ -711,6 +687,7 @@ pub(crate) fn refresh(
     let Some(overlay) = state.as_mut() else {
         return;
     };
+    overlay.input_since = None;
     if overlay.items.is_empty() && !items.is_empty() {
         overlay.setup = Default::default();
         *modal_list = ModalListState::new();
@@ -723,31 +700,26 @@ pub(crate) fn refresh(
     let old_prep = prepare_skills_modal(overlay);
     let old_groups = skills_modal_groups(&old_prep);
     let old_rows = visible_rows(&old_groups, modal_list);
-    let selected_key = selected_item_key(overlay, modal_list);
+    let previous = selected_row(&old_rows, modal_list);
+    let path = selected_skill(overlay, &old_rows, modal_list).map(|skill| skill.path.clone());
     overlay.items = items;
     let new_prep = prepare_skills_modal(overlay);
     let new_groups = skills_modal_groups(&new_prep);
     let new_rows = visible_rows(&new_groups, modal_list);
-    if let Some(key) = selected_key {
-        if let Some(index) = new_rows.iter().position(|row| match row {
-            VisibleRow::Leaf { item_id, .. } => {
-                overlay
-                    .items
-                    .iter()
-                    .find(|item| skills_overlay_item_key(item) == *item_id)
-                    .map(overlay_skills_item_key)
-                    .as_deref()
-                    == Some(key.as_str())
-            }
-            _ => false,
-        }) {
-            modal_list.selected = index;
-            modal_list.fresh = false;
-        } else {
-            retain_selection(modal_list, &old_rows, &new_rows);
-        }
-    } else {
-        retain_selection(modal_list, &old_rows, &new_rows);
+    retain_selection(modal_list, &old_rows, &new_rows);
+    let current = selected_row(&new_rows, modal_list);
+    if matches!(current, Some(VisibleRow::Leaf { .. }))
+        && (current != previous
+            || selected_skill(overlay, &new_rows, modal_list).map(|skill| &skill.path)
+                != path.as_ref())
+    {
+        // The generic fallback can select an unrelated leaf, including a
+        // same-named skill from another source. Its header cannot be toggled.
+        modal_list.selected = new_rows[..modal_list.selected]
+            .iter()
+            .rposition(VisibleRow::is_header)
+            .unwrap_or(0);
+        modal_list.detail_scroll = 0;
     }
     pin_skills(overlay, modal_list, &new_rows, width, height);
 }
@@ -779,22 +751,21 @@ pub(crate) fn render(
     let groups = skills_modal_groups(&prep);
     let rows = visible_rows(&groups, list);
     sync_selection(list, &rows);
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
+    let all_shortcuts = if overlay.read_only {
+        SKILLS_READ_ONLY_MODAL_SHORTCUTS
+    } else {
+        SKILLS_MODAL_SHORTCUTS
+    };
+    let (mut shortcuts, sizing) =
+        super::grouped_list_footer(area, list, &rows, all_shortcuts, true);
+    shortcuts
+        .retain(|label| *label != "space toggle" || selected_skill(overlay, &rows, list).is_some());
     let cfg = ModalWindowConfig {
         title: "Skills",
-        shortcuts: &super::list_shortcuts(
-            list,
-            if list.search_active || rows.is_empty() {
-                super::search_shortcuts(!rows.is_empty())
-            } else if overlay.read_only {
-                SKILLS_READ_ONLY_MODAL_SHORTCUTS
-            } else {
-                SKILLS_MODAL_SHORTCUTS
-            },
-            true,
-        ),
-        sizing: ModalSizing::large(),
+        shortcuts: &shortcuts,
+        sizing,
     };
-    let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };

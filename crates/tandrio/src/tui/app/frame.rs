@@ -85,11 +85,37 @@ impl TuiView {
             self.height = expected.height;
             return Ok(FrameOutcome::Skipped);
         }
-        let theme = self.theme;
-        let decorations = theme.decorations();
         self.width = expected.width;
         self.height = expected.height;
         self.consume_subagent_open_request();
+        let hide_modals = self.permission.is_some()
+            || self.overlays.delete.is_some()
+            || self.overlays.rewind.is_some();
+        // All painters, including history and the footer, read the same palette.
+        // Restore the saved theme even when the terminal resizes or drawing fails.
+        let saved_theme = self.theme;
+        self.theme = self
+            .overlays
+            .modal_list
+            .setting_picker
+            .as_deref()
+            .filter(|_| !hide_modals && self.overlays.settings.is_some())
+            .and_then(settings_overlay::SettingPicker::preview_theme)
+            .unwrap_or(saved_theme);
+        let result = self.paint_for_area(now, startup, expected, hide_modals);
+        self.theme = saved_theme;
+        result
+    }
+
+    fn paint_for_area(
+        &mut self,
+        now: Instant,
+        startup: Option<&mut crate::tui::startup_trust::TrustCard>,
+        expected: Rect,
+        hide_modals: bool,
+    ) -> io::Result<FrameOutcome> {
+        let theme = self.theme;
+        let decorations = theme.decorations();
         self.sync_queue_card_slot();
         self.sync_mention_list();
         let old_column_width = self.geometry.transcript_area.width as usize;
@@ -131,15 +157,17 @@ impl TuiView {
             rewind_rows,
             delete_rows,
         } = self.overlays.layout();
-        let buffer = self.input.buffer().to_string();
+        let buffer = self.input.buffer();
         let cursor = self.input.cursor().min(buffer.len());
-        let ghost = if slash_open {
+        let ghost = if self.input.has_pending_continuation() {
+            String::new()
+        } else if slash_open {
             self.input
                 .selected_slash()
-                .map(|entry| slash_ghost(&buffer, entry.command(), entry.ghost()))
+                .map(|entry| slash_ghost(buffer, entry.command(), entry.ghost()))
                 .unwrap_or_default()
         } else {
-            slash_argument_ghost_for_scope(&buffer, cursor, subagent_active)
+            slash_argument_ghost_for_scope(buffer, cursor, subagent_active)
         };
         let modal_toast = self.modal_toast_reserved();
         let footer_width = self.content_cols();
@@ -184,10 +212,7 @@ impl TuiView {
             fixed_slash_rows,
             card_header_rows,
             card_footer_rows,
-            buffer: &buffer,
-            cursor,
             ghost: &ghost,
-            overlay_height: self.overlay_view_height(),
         };
         let mut pass = self.open_rail_or_full(measure);
         self.frame_stack_cols = Some(pass.column_width);
@@ -245,12 +270,11 @@ impl TuiView {
             // when no toast is present.
             screen.card.y = screen.toast.y.saturating_sub(screen.card.height);
         }
-        // The modal reserves its toast independently of the background stack.
-        // A compact background may have dropped that row from its own budget.
+        // Use the last screen row only as a fallback if the popup has no usable border.
         let toast_area = if modal_toast {
             Rect::new(
                 screen.input.x,
-                measure.overlay_height,
+                self.height.saturating_sub(1),
                 screen.input.width,
                 1,
             )
@@ -292,17 +316,7 @@ impl TuiView {
         } else {
             screen.input.width.max(1) as usize
         };
-        let input_layout = layout_input(
-            theme,
-            &buffer,
-            cursor,
-            input_inner,
-            max_input_rows,
-            &ghost,
-            &self.input.file_ref_ranges(),
-            self.input.slash_paint_range(),
-            &self.input.image_ranges(),
-        );
+        let input_layout = self.layout_composer(input_inner, max_input_rows, &ghost);
         let follow = self.follow;
         let scroll = self.scroll;
         let page = screen.transcript.height;
@@ -394,15 +408,30 @@ impl TuiView {
             .active_subagent_view()
             .map(|view| view.agent_path.clone());
         let subagent_cancel_status = self.subagent_cancel_status_line();
-        let action_line = if startup.is_none() && screen.footer.height > 0 {
+        let confirming = self.permission.is_none()
+            && (self.overlays.delete.is_some()
+                || matches!(self.overlays.rewind, Some(RewindState::Confirm { .. })));
+        let confirmation_visible = confirming
+            && card.layout.as_ref().is_some_and(|layout| {
+                layout
+                    .row_hits
+                    .iter()
+                    .any(|(index, area)| *index == 0 && !area.is_empty())
+            });
+        let action_line = if startup.is_some() || screen.footer.height == 0 {
+            None
+        } else if confirming && !confirmation_visible {
+            Some(Line::styled(
+                "Resize · Esc cancel",
+                Style::default().fg(rgb(theme.colors().muted)),
+            ))
+        } else {
             Some(self.prepare_action_line_with_unread(
                 footer_width,
                 slash_open,
                 mention_open,
                 unread_count,
             ))
-        } else {
-            None
         };
 
         let actions_visible = action_line.is_some();
@@ -425,6 +454,14 @@ impl TuiView {
             .permission
             .as_ref()
             .is_some_and(|state| state.focus != PermissionFocus::Review);
+        let permission_choices_visible = card.is_permission
+            && startup.is_none()
+            && !permission_guidance_active
+            && !editing_behind_permission
+            && card
+                .layout
+                .as_ref()
+                .is_some_and(|layout| !layout.row_hits.is_empty());
         let card_layout = card.layout.clone();
         let guidance_cursor_col = self.permission.as_ref().and_then(|state| {
             let width = card
@@ -462,9 +499,6 @@ impl TuiView {
             .help
             .as_ref()
             .map(|state| state.session_id.clone());
-        let hide_modals = self.permission.is_some()
-            || self.overlays.delete.is_some()
-            || self.overlays.rewind.is_some();
         let draw_help = help_session.is_some() && !hide_modals;
         let settings_snapshot = self.overlays.settings.clone();
         let draw_settings = settings_snapshot.is_some() && !hide_modals;
@@ -1052,6 +1086,17 @@ impl TuiView {
                 None => Err(error),
             };
         }
+        self.note_confirmation_frame(confirming && card_layout.is_some(), confirmation_visible);
+        if self.permission.is_some() && self.geometry.card_layout != card_layout {
+            self.invalidate_permission_review();
+        }
+        if let Some(state) = self.permission.as_mut() {
+            if permission_hint.is_none() && permission_choices_visible {
+                state.review_presented_at.get_or_insert_with(Instant::now);
+            } else {
+                state.review_presented_at = None;
+            }
+        }
         self.geometry.input_area = screen.input;
         if self.queue_interrupt_valid()
             && actions_visible
@@ -1179,10 +1224,7 @@ impl TuiView {
             fixed_slash_rows: 0,
             card_header_rows: 0,
             card_footer_rows: 0,
-            buffer,
-            cursor,
             ghost: &ghost,
-            overlay_height: self.overlay_view_height(),
         });
         let perm_inner = permission_content_width(pass.screen.card.width as usize);
         let footer_owners = state.footer_row_owners(self.theme, perm_inner);
@@ -1194,7 +1236,6 @@ impl TuiView {
         Some((
             layout_permission_card(
                 pass.screen.card,
-                2,
                 pass.request.permission_body_lines,
                 &footer_owners,
                 state.body_scroll,
@@ -1262,29 +1303,35 @@ impl TuiView {
                 )
             })
             .unwrap_or_default();
-        let estimated = layout_input(
-            self.theme,
-            measure.buffer,
-            measure.cursor,
-            column_width.saturating_sub(2),
-            6,
-            measure.ghost,
-            &self.input.file_ref_ranges(),
-            self.input.slash_paint_range(),
-            &self.input.image_ranges(),
-        );
-        let status_line = self.turn_status.line_for_theme(
-            measure.now,
-            column_width,
-            self.used_tokens,
-            self.theme,
-        );
+        let estimated = self.layout_composer(column_width.saturating_sub(2), 6, measure.ghost);
+        // Preserve the transcript height across agents. Only the child's header
+        // may pair an activity and elapsed time with the child's stop shortcut.
+        let status_line = if self.subagent_view_stack.is_empty() {
+            self.turn_status
+                .line_for_theme(measure.now, column_width, self.used_tokens, self.theme)
+        } else {
+            self.turn_status.animation_active().then(|| {
+                let label = if self.subagent_view_stack.len() == 1 {
+                    "Parent session active"
+                } else {
+                    "Root session active"
+                };
+                Line::styled(
+                    truncate_ellipsis(label, column_width),
+                    Style::default().fg(rgb(self.theme.colors().dim)),
+                )
+            })
+        };
         let request = LayoutRequest {
             width: self.width.max(1),
             height: self.height,
             permission: self.permission.is_some(),
             permission_body_lines,
             permission_footer_lines,
+            reserve_permission_body: self
+                .permission
+                .as_ref()
+                .is_some_and(|state| state.mcp_display.is_some()),
             slash_rows: measure.fixed_slash_rows.max(agents_rows),
             completion: self.slash_card_open() || self.mention_card_open(),
             card_header_rows: measure.card_header_rows,
@@ -1340,10 +1387,7 @@ struct FrameMeasure<'a> {
     fixed_slash_rows: usize,
     card_header_rows: u16,
     card_footer_rows: u16,
-    buffer: &'a str,
-    cursor: usize,
     ghost: &'a str,
-    overlay_height: u16,
 }
 
 struct FramePass {

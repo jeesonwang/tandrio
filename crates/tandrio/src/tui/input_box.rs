@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use protocol::file_mention::{
-    encode_quoted_mention, parse_quoted_path, scan_mentions, MentionLines,
+    encode_quoted_mention, parse_line_suffix, parse_quoted_path, scan_mentions, MentionLines,
 };
 use protocol::{ImageRef, ImageSpan};
 use unicode_segmentation::UnicodeSegmentation;
@@ -148,59 +148,63 @@ fn normalize_multiline_paste(s: &str) -> String {
 
 impl InputBox {
     pub fn insert(&mut self, ch: char) {
+        self.insert_text(ch.encode_utf8(&mut [0; 4]));
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        self.insert_text(&normalize_multiline_paste(s));
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         if self.undo.last_kind == Some(MutationKind::Insert)
-            && self.undo.last_insert_ws != ch.is_whitespace()
+            && self.undo.last_insert_ws != text.starts_with(char::is_whitespace)
         {
             self.undo.last_kind = None;
         }
         self.pre_mutate(MutationKind::Insert);
         let at = self.cursor;
-        let n = ch.len_utf8();
-        let ch_str = ch.to_string();
-        if let Some(idx) = self.file_ref_grows_with_insert(at, &ch_str) {
-            self.buffer.insert(at, ch);
-            // Shift later chips first while this one still has end == at, so T1's
-            // helper does not grow it; then extend the current FileRef.
-            self.shift_insert(at, n);
-            self.elements[idx].end += n;
-        } else {
-            self.buffer.insert(at, ch);
-            self.shift_insert(at, n);
-        }
-        self.cursor += n;
-        self.undo.last_insert_ws = ch.is_whitespace();
-        self.post_mutate();
-    }
+        let previous_ref = self
+            .elements
+            .iter()
+            .position(|e| e.end == at && e.kind == InputElementKind::FileRef);
+        let before_ref = self
+            .elements
+            .iter()
+            .any(|e| e.start == at && e.kind == InputElementKind::FileRef);
+        self.buffer.insert_str(at, text);
+        self.cursor += text.len();
 
-    pub fn insert_str(&mut self, s: &str) {
-        let filtered = normalize_multiline_paste(s);
-        if filtered.is_empty() {
-            return;
-        }
-        if let Some(first) = filtered.chars().next() {
-            if self.undo.last_kind == Some(MutationKind::Insert)
-                && self.undo.last_insert_ws != first.is_whitespace()
-            {
-                self.undo.last_kind = None;
+        // Only a line range can join the preceding mention. At a shared boundary
+        // the insertion is plain text between two independent mentions.
+        let mut range_len = 0;
+        if let Some(idx) = previous_ref {
+            let suffix = if before_ref {
+                Some(0)
+            } else {
+                appended_range_len(&self.buffer, &self.elements[idx], text)
+            };
+            // Keep a malformed suffix adjacent and editable. Inserting a space
+            // before its colon would turn the reference into a whole file.
+            range_len = suffix.unwrap_or(0);
+            if suffix.is_some() && text[range_len..].starts_with(|ch: char| !ch.is_whitespace()) {
+                self.buffer.insert(at + range_len, ' ');
+                self.cursor += 1;
             }
         }
-        self.pre_mutate(MutationKind::Insert);
-        let at = self.cursor;
-        let n = filtered.len();
-        if let Some(idx) = self.file_ref_grows_with_insert(at, &filtered) {
-            self.buffer.insert_str(at, &filtered);
-            // Shift later chips first while this one still has end == at, so T1's
-            // helper does not grow it; then extend the current FileRef.
-            self.shift_insert(at, n);
-            self.elements[idx].end += n;
-        } else {
-            self.buffer.insert_str(at, &filtered);
-            self.shift_insert(at, n);
+        // Keep the cursor before this separator so subsequent typing stays together.
+        let ends_with_whitespace = text.ends_with(char::is_whitespace);
+        let trailing_space = before_ref && !ends_with_whitespace;
+        if trailing_space {
+            self.buffer.insert(self.cursor, ' ');
         }
-        self.cursor += n;
-        if let Some(last) = filtered.chars().last() {
-            self.undo.last_insert_ws = last.is_whitespace();
+        self.shift_insert(at, self.cursor - at + usize::from(trailing_space));
+        if let Some(idx) = previous_ref {
+            self.elements[idx].end += range_len;
         }
+        self.undo.last_insert_ws = ends_with_whitespace;
         self.post_mutate();
     }
 
@@ -210,24 +214,15 @@ impl InputBox {
             return;
         }
         if let Some((start, end)) = self.element_range_for_delete(false) {
-            self.pre_mutate(MutationKind::Delete);
-            self.buffer.replace_range(start..end, "");
-            self.shift_delete(start, end);
-            self.cursor = start;
-            self.post_mutate();
+            self.erase_range(start, end, MutationKind::Delete);
             return;
         }
-        self.pre_mutate(MutationKind::Delete);
         let prev = self.buffer[..self.cursor]
             .graphemes(true)
             .next_back()
             .map(str::len)
             .unwrap_or(0);
-        let start = self.cursor - prev;
-        self.buffer.replace_range(start..self.cursor, "");
-        self.shift_delete(start, self.cursor);
-        self.cursor = start;
-        self.post_mutate();
+        self.erase_range(self.cursor - prev, self.cursor, MutationKind::Delete);
     }
 
     pub fn delete(&mut self) {
@@ -236,23 +231,15 @@ impl InputBox {
             return;
         }
         if let Some((start, end)) = self.element_range_for_delete(true) {
-            self.pre_mutate(MutationKind::Delete);
-            self.buffer.replace_range(start..end, "");
-            self.shift_delete(start, end);
-            self.cursor = start;
-            self.post_mutate();
+            self.erase_range(start, end, MutationKind::Delete);
             return;
         }
-        self.pre_mutate(MutationKind::Delete);
         let next = self.buffer[self.cursor..]
             .graphemes(true)
             .next()
             .map(str::len)
             .unwrap_or(0);
-        let end = self.cursor + next;
-        self.buffer.replace_range(self.cursor..end, "");
-        self.shift_delete(self.cursor, end);
-        self.post_mutate();
+        self.erase_range(self.cursor, self.cursor + next, MutationKind::Delete);
     }
 
     fn eject_if_strictly_inside(&mut self, to_start: bool) {
@@ -346,11 +333,97 @@ impl InputBox {
         if save_kill {
             self.last_kill = Some(self.capture_kill(start, end));
         }
-        self.pre_mutate(MutationKind::Kill);
-        self.buffer.replace_range(start..end, "");
+        self.erase_range(start, end, MutationKind::Kill);
+    }
+
+    fn erase_range(&mut self, start: usize, end: usize, kind: MutationKind) {
+        let keep_space = self.needs_file_ref_separator(start, end);
+        self.pre_mutate(kind);
+        self.buffer
+            .replace_range(start..end, if keep_space { " " } else { "" });
         self.shift_delete(start, end);
-        self.cursor = start;
+        if keep_space {
+            self.shift_insert(start, 1);
+        }
+        // Cross the retained separator so repeated deletes still make progress.
+        self.cursor = start + usize::from(keep_space && self.cursor == start);
         self.post_mutate();
+    }
+
+    fn needs_file_ref_separator(&self, start: usize, end: usize) -> bool {
+        // The resolver scans each text segment between images independently.
+        if self.elements.is_empty()
+            || prev_char(&self.buffer, start).is_none_or(char::is_whitespace)
+            || next_char(&self.buffer, end).is_none_or(char::is_whitespace)
+            || self
+                .image_spans
+                .iter()
+                .any(|s| s.end == start || s.start == end)
+        {
+            return false;
+        }
+        // Protect an existing boundary without splitting a suffix being edited.
+        let separated = self.buffer[start..end].starts_with(char::is_whitespace)
+            || self.image_spans.iter().any(|s| s.start == start);
+        self.elements.iter().any(|e| {
+            if e.kind != InputElementKind::FileRef {
+                return false;
+            }
+            if e.start == end {
+                return true;
+            }
+            if e.end != start || !separated {
+                return false;
+            }
+            let next = &self.buffer[end..];
+            let tail = quoted_tail(&self.buffer[e.start..e.end]).unwrap_or_default();
+            if tail.is_empty() {
+                !next
+                    .strip_prefix([':', '：'])
+                    .is_some_and(starts_line_number)
+            } else {
+                !extends_single_line(tail, next)
+            }
+        })
+    }
+
+    fn file_ref_delimited(&self, idx: usize) -> bool {
+        let end = self.elements[idx].end;
+        next_char(&self.buffer, end).is_none_or(char::is_whitespace)
+            || self.elements.get(idx + 1).is_some_and(|e| e.start == end)
+    }
+
+    // Deleting a separator or repairing a suffix can change the token beyond
+    // the edit itself. Only completed paths are atomic; raw mentions stay editable.
+    fn reconcile_file_ref(&mut self) {
+        let Some(idx) = self.elements.iter().rposition(|e| e.end <= self.cursor) else {
+            return;
+        };
+        let chip = &self.elements[idx];
+        if chip.kind != InputElementKind::FileRef || self.file_ref_delimited(idx) {
+            return;
+        }
+        let limit = self
+            .elements
+            .get(idx + 1)
+            .map_or(self.buffer.len(), |e| e.start);
+        let end = self.buffer[chip.end..limit]
+            .find(char::is_whitespace)
+            .map_or(limit, |len| chip.end + len);
+        let token = &self.buffer[chip.start..end];
+        if scan_mentions(token).next().is_some_and(|m| {
+            m.span == (0..token.len()) && m.quoted && m.lines != MentionLines::Invalid
+        }) {
+            self.elements[idx].end = end;
+            self.cursor = self.cursor.max(end);
+        } else if let Some(tail) = quoted_tail(token).filter(|s| s.starts_with([':', '：'])) {
+            // Retain the path as a cursor stop while the suffix is editable.
+            // It is not highlighted until the resolver accepts the entire token.
+            self.elements[idx].end = end - tail.len();
+        } else {
+            // A broken suffix without a colon is no longer part of a reference.
+            self.elements.remove(idx);
+        }
     }
 
     fn raw_file_ref_at(&self, at: usize) -> Option<(usize, usize)> {
@@ -414,9 +487,8 @@ impl InputBox {
             return;
         };
         let at = self.cursor;
-        let raw_neighbor = self
-            .raw_file_ref_at(at)
-            .filter(|_| !self.yank_rejoins_cut(&killed.text));
+        let rejoin = self.yank_rejoins_cut(&killed.text);
+        let raw_neighbor = self.raw_file_ref_at(at);
         self.pre_mutate(MutationKind::Replace);
         let mut text = String::with_capacity(killed.text.len());
         let mut elements = Vec::new();
@@ -430,8 +502,15 @@ impl InputBox {
                 .elements
                 .iter()
                 .any(|element| element.kind == InputElementKind::FileRef && element.end == at);
-        if (follows_file_ref && killed.text.starts_with(|ch: char| !ch.is_whitespace()))
-            || (killed.starts_with_raw_file_ref && left.is_some_and(|ch| !ch.is_whitespace()))
+        // Only delimit the outside edges at a new location. Inserting a space
+        // inside the cut could detach a malformed range and send a whole file.
+        let starts_with_ref = killed.starts_with_raw_file_ref
+            || killed.elements.first().is_some_and(|e| {
+                e.range.start == 0 && matches!(e.kind, KilledElementKind::FileRef)
+            });
+        if !rejoin
+            && ((follows_file_ref && killed.text.starts_with(|ch: char| !ch.is_whitespace()))
+                || (starts_with_ref && left.is_some_and(|ch| !ch.is_whitespace())))
         {
             text.push(' ');
         }
@@ -439,14 +518,6 @@ impl InputBox {
             text.push_str(&killed.text[consumed..element.range.start]);
             match &element.kind {
                 KilledElementKind::FileRef => {
-                    let previous = if text.is_empty() {
-                        left
-                    } else {
-                        text.chars().next_back()
-                    };
-                    if previous.is_some_and(|ch| !ch.is_whitespace()) {
-                        text.push(' ');
-                    }
                     let start = at + text.len();
                     text.push_str(&killed.text[element.range.clone()]);
                     elements.push(InputElement {
@@ -454,10 +525,6 @@ impl InputBox {
                         start,
                         end: at + text.len(),
                     });
-                    let next = killed.text[element.range.end..].chars().next().or(right);
-                    if next.is_some_and(|ch| !ch.is_whitespace()) {
-                        text.push(' ');
-                    }
                 }
                 KilledElementKind::Image(image) => {
                     let span = self.new_image_span(at + text.len(), image.clone());
@@ -474,8 +541,13 @@ impl InputBox {
                 .elements
                 .iter()
                 .any(|element| element.kind == InputElementKind::FileRef && element.start == at);
-        if (precedes_file_ref && text.ends_with(|ch: char| !ch.is_whitespace()))
-            || (killed.ends_with_raw_file_ref && right.is_some_and(|ch| !ch.is_whitespace()))
+        let ends_with_ref = killed.ends_with_raw_file_ref
+            || killed.elements.last().is_some_and(|e| {
+                e.range.end == killed.text.len() && matches!(e.kind, KilledElementKind::FileRef)
+            });
+        if !rejoin
+            && ((precedes_file_ref && text.ends_with(|ch: char| !ch.is_whitespace()))
+                || (ends_with_ref && right.is_some_and(|ch| !ch.is_whitespace())))
         {
             text.push(' ');
         }
@@ -775,33 +847,22 @@ impl InputBox {
         }
     }
 
+    fn submission_command(&self) -> Option<String> {
+        if self.slash_dismissed || !self.image_spans.is_empty() {
+            return None;
+        }
+        self.entry_for(&self.buffer).map(|entry| entry.command)
+    }
+
     pub fn has_line_continuation(&self) -> bool {
-        let replace_slash = self.image_spans.is_empty()
-            && !self.slash_dismissed
-            && !self.slash_hits_for(&self.buffer).is_empty();
-        let line = if replace_slash {
-            match self.entry_for(&self.buffer) {
-                Some(entry) => entry.command,
-                None => self.buffer.clone(),
-            }
-        } else {
-            self.buffer.clone()
-        };
-        split_continuation(&line).is_some()
+        let command = self.submission_command();
+        split_continuation(command.as_deref().unwrap_or(&self.buffer)).is_some()
     }
 
     pub fn preview_submission(&self) -> Option<crate::ui::Submission> {
-        let replace_slash = self.image_spans.is_empty()
-            && !self.slash_dismissed
-            && !self.slash_hits_for(&self.buffer).is_empty();
-        let line = if replace_slash {
-            match self.entry_for(&self.buffer) {
-                Some(entry) => entry.command,
-                None => self.buffer.clone(),
-            }
-        } else {
-            self.buffer.clone()
-        };
+        let line = self
+            .submission_command()
+            .unwrap_or_else(|| self.buffer.clone());
         if split_continuation(&line).is_some() {
             return None;
         }
@@ -821,7 +882,9 @@ impl InputBox {
     }
 
     pub fn take_submission(&mut self) -> Option<crate::ui::Submission> {
+        let command = self.submission_command();
         let raw = std::mem::take(&mut self.buffer);
+        let line = command.unwrap_or(raw);
         let spans = std::mem::take(&mut self.image_spans);
         self.elements.clear();
         self.cursor = 0;
@@ -829,16 +892,6 @@ impl InputBox {
         self.hist_draft = None;
         self.undo = UndoState::default();
 
-        let replace_slash =
-            spans.is_empty() && !self.slash_dismissed && !self.slash_hits_for(&raw).is_empty();
-        let line = if replace_slash {
-            match self.entry_for(&raw) {
-                Some(entry) => entry.command,
-                None => raw,
-            }
-        } else {
-            raw
-        };
         self.slash_idx = 0;
         self.slash_dismissed = false;
         self.mention_idx = 0;
@@ -938,16 +991,35 @@ impl InputBox {
     pub(crate) fn file_ref_ranges(&self) -> Vec<(usize, usize)> {
         self.elements
             .iter()
-            .filter(|e| e.kind == InputElementKind::FileRef)
-            .map(|e| (e.start, e.end))
+            .enumerate()
+            .filter(|(idx, e)| e.kind == InputElementKind::FileRef && self.file_ref_delimited(*idx))
+            .map(|(_, e)| (e.start, e.end))
             .collect()
     }
 
-    pub fn complete_mention(&mut self, path: &str) {
+    pub(crate) fn has_invalid_mention_range(&self) -> bool {
+        let command = self.submission_command();
+        let line = command.as_deref().unwrap_or(&self.buffer);
+        let part = split_continuation(line);
+        let line = part.as_deref().unwrap_or(line);
+        if let Some(previous) = &self.pending_cont {
+            let joined =
+                join_pending_line(previous.clone(), line.to_owned(), self.image_spans.clone());
+            return invalid_mention_ranges(&joined.text, &joined.image_spans);
+        }
+        invalid_mention_ranges(line, &self.image_spans)
+    }
+
+    /// Return false when a malformed range needs editing before completion.
+    pub fn complete_mention(&mut self, path: &str) -> bool {
         let Some((start, end)) = self.mention_token() else {
-            return;
+            return true;
         };
-        let range = mention_token_range_suffix(&self.buffer[start..end]);
+        let Some((range, trailing)) = mention_completion_suffix(&self.buffer[start..end]) else {
+            return false;
+        };
+        let end = end - trailing;
+        let after_mention = self.cursor.saturating_sub(end);
         let replacement = encode_quoted_mention(path, range);
         self.pre_mutate(MutationKind::Replace);
         self.shift_delete(start, end);
@@ -963,10 +1035,11 @@ impl InputBox {
         // Trailing space is plain text after Tab/Enter accept.
         self.buffer.insert(chip_end, ' ');
         self.shift_insert(chip_end, 1);
-        self.cursor = chip_end + 1;
+        self.cursor = chip_end + 1 + after_mention;
         self.mention_idx = 0;
         self.mention_dismissed = true;
         self.undo.last_cursor = self.cursor;
+        true
     }
 
     pub fn move_mention(&mut self, delta: i32, n: usize) {
@@ -1082,6 +1155,12 @@ impl InputBox {
         self.pending_cont.is_some()
     }
 
+    pub(crate) fn continuation_text(&self) -> Option<&str> {
+        self.pending_cont
+            .as_ref()
+            .map(|pending| pending.text.as_str())
+    }
+
     pub(crate) fn image_counter(&self) -> usize {
         self.image_counter
     }
@@ -1120,6 +1199,9 @@ impl InputBox {
     }
 
     pub(crate) fn slash_paint_range(&self) -> Option<(usize, usize)> {
+        if self.has_pending_continuation() {
+            return None;
+        }
         slash_completed_command_range(&self.buffer, self.cursor, |cmd| {
             slash_commands().iter().any(|entry| {
                 entry.command == cmd && is_builtin_allowed_in_scope(cmd, self.subagent_scope)
@@ -1170,6 +1252,9 @@ impl InputBox {
     }
 
     fn slash_hits_for(&self, buffer: &str) -> Vec<SlashEntryView> {
+        if self.has_pending_continuation() {
+            return Vec::new();
+        }
         slash_matches_for_scope(buffer, &self.skill_slash, self.subagent_scope)
     }
 
@@ -1253,30 +1338,10 @@ impl InputBox {
         {
             self.edit_refreshes = self.edit_refreshes.saturating_add(1);
         }
+        self.reconcile_file_ref();
         self.slash_dismissed = false;
         self.mention_dismissed = element_on_cursor(&self.elements, self.cursor).is_some();
         self.clamp_slash_idx();
-    }
-
-    fn file_ref_grows_with_insert(&self, at: usize, insert: &str) -> Option<usize> {
-        if !insert
-            .bytes()
-            .all(|byte| matches!(byte, b':' | b'L' | b'-' | b'0'..=b'9'))
-        {
-            return None;
-        }
-        let (idx, elem) = self.elements.iter().enumerate().find(|(_, e)| {
-            e.kind == InputElementKind::FileRef
-                && at == e.end
-                && !self
-                    .elements
-                    .iter()
-                    .any(|other| other.kind == InputElementKind::FileRef && other.start == at)
-        })?;
-        let mut token = self.buffer[elem.start..elem.end].to_string();
-        token.push_str(insert);
-        let rest = token.strip_prefix('@')?;
-        mention_range_being_appended(rest).then_some(idx)
     }
 
     fn element_range_for_delete(&self, forward: bool) -> Option<(usize, usize)> {
@@ -1358,19 +1423,158 @@ fn draft_elements(text: &str, spans: &[ImageSpan]) -> Vec<InputElement> {
     elements
 }
 
-fn mention_token_range_suffix(token: &str) -> &str {
+/// Return the validated line suffix and how many trailing bytes belong to the message.
+fn mention_completion_suffix(token: &str) -> Option<(&str, usize)> {
     let rest = token.strip_prefix('@').unwrap_or(token);
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let (_, tail) = parse_quoted_path(quoted)?;
+        let tail = tail.unwrap_or_default();
+        let Some(suffix) = tail.strip_prefix(':') else {
+            if suspect_range_tail(tail) {
+                return None;
+            }
+            return Some(("", tail.len()));
+        };
+        let len = line_range_prefix_len(suffix);
+        return match parse_line_suffix(&suffix[..len]) {
+            Some(MentionLines::Inclusive { .. }) => Some((&tail[..1 + len], suffix.len() - len)),
+            _ => None,
+        };
+    }
+    if invalid_bare_range(rest) {
+        return None;
+    }
     let path = super::file_mentions::mention_filter_needle(token);
-    rest.strip_prefix(path).unwrap_or("")
+    Some((rest.strip_prefix(path).unwrap_or(""), 0))
 }
 
-fn mention_range_being_appended(rest: &str) -> bool {
-    let Some((path, suffix)) = rest.rsplit_once(':') else {
+fn line_range_prefix_len(suffix: &str) -> usize {
+    suffix
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || matches!(b, b'L' | b'-'))
+        .count()
+}
+
+fn quoted_tail(token: &str) -> Option<&str> {
+    parse_quoted_path(token.strip_prefix("@\"")?)?.1
+}
+
+fn starts_line_number(text: &str) -> bool {
+    let text = text.trim_start();
+    let number = text
+        .strip_prefix(['L', 'l', '\u{ff2c}', '\u{ff4c}'])
+        .unwrap_or(text);
+    number.is_empty()
+        || number.starts_with(|ch: char| ch.is_numeric() || matches!(ch, '-' | '\u{ff0d}'))
+}
+
+fn extends_single_line(tail: &str, text: &str) -> bool {
+    tail.starts_with(':')
+        && !tail.contains('-')
+        && text.strip_prefix('-').is_some_and(starts_line_number)
+}
+
+// A fullwidth colon or a missing colon after a quoted path must not turn
+// likely line numbers into ordinary prose during completion.
+fn suspect_range_tail(tail: &str) -> bool {
+    !tail.is_empty() && starts_line_number(tail.strip_prefix('：').unwrap_or(tail))
+}
+
+fn invalid_bare_range(token: &str) -> bool {
+    if token
+        .rsplit_once('：')
+        .is_some_and(|(path, suffix)| !path.is_empty() && starts_line_number(suffix))
+    {
+        return true;
+    }
+    let Some((_, suffix)) = token.rsplit_once(':').filter(|(path, _)| !path.is_empty()) else {
         return false;
     };
-    !path.is_empty()
-        && (!path.starts_with('"') || path.ends_with('"'))
+    // A rejected continuation keeps its backslash in the editable draft.
+    // Validate the range even when queued text follows it.
+    let range = suffix.split_once('\\').map_or(suffix, |(part, _)| part);
+    parse_line_suffix(range) == Some(MentionLines::Invalid)
+        || (range.contains('l')
+            && range.bytes().any(|b| b.is_ascii_digit())
+            && range
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'L' | b'l' | b'-')))
+}
+
+pub(super) fn invalid_mention_ranges(text: &str, spans: &[ImageSpan]) -> bool {
+    // Images delimit text segments in the attachment resolver.
+    let starts = std::iter::once(0).chain(spans.iter().map(|s| s.end));
+    let ends = spans
+        .iter()
+        .map(|s| s.start)
+        .chain(std::iter::once(text.len()));
+    starts
+        .zip(ends)
+        .any(|(start, end)| text.get(start..end).is_some_and(invalid_mention_range))
+}
+
+fn invalid_mention_range(text: &str) -> bool {
+    if !text.contains('@') {
+        return false;
+    }
+    // The protocol intentionally skips malformed quoted tokens. Catch those
+    // before sending, even after the file picker has been dismissed.
+    if scan_mentions(text)
+        .any(|m| m.lines == MentionLines::Invalid || (!m.quoted && invalid_bare_range(&m.path)))
+    {
+        return true;
+    }
+    text.match_indices("@\"").any(|(start, _)| {
+        if start > 0 && !text[..start].ends_with(char::is_whitespace) {
+            return false;
+        }
+        let Some(tail) = quoted_tail(&text[start..]) else {
+            return false;
+        };
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let tail = &tail[..end];
+        !tail.is_empty()
+            && !matches!(
+                tail.strip_prefix(':').and_then(parse_line_suffix),
+                Some(MentionLines::Inclusive { .. })
+            )
+    })
+}
+
+/// The text is already in the buffer, but the chip still has its pre-edit span.
+/// None leaves invalid input untouched. Some(0) separates ordinary prose.
+fn appended_range_len(buffer: &str, chip: &InputElement, text: &str) -> Option<usize> {
+    let token = &buffer[chip.start..chip.end];
+    let tail = quoted_tail(token)?;
+    if tail.is_empty() && !text.starts_with(':') {
+        if text.strip_prefix('：').is_some_and(starts_line_number) {
+            return None;
+        }
+        return Some(0);
+    }
+    let len = match text.strip_prefix(':') {
+        Some(suffix) => 1 + line_range_prefix_len(suffix),
+        None => line_range_prefix_len(text),
+    };
+    let complete = tail
+        .strip_prefix(':')
+        .is_some_and(|s| matches!(parse_line_suffix(s), Some(MentionLines::Inclusive { .. })));
+    // "-8 explain" can extend :3, but "2 questions" after :3-8 is prose.
+    if complete && !extends_single_line(tail, text) && (len < text.len() || text.starts_with(':')) {
+        return Some(0);
+    }
+    let suffix = buffer[chip.end - tail.len()..chip.end + len].strip_prefix(':')?;
+    if len == text.len()
+        && (suffix.is_empty() || suffix.ends_with(['-', 'L']))
         && is_partial_line_range(suffix)
+    {
+        return Some(len);
+    }
+    matches!(
+        parse_line_suffix(suffix),
+        Some(MentionLines::Inclusive { .. })
+    )
+    .then_some(len)
 }
 
 fn is_partial_line_range(suffix: &str) -> bool {
@@ -1405,7 +1609,7 @@ fn parsed_mention_span_at(buffer: &str, cursor: usize) -> Option<(usize, usize)>
     Some((start + mention.span.start, start + mention.span.end))
 }
 
-fn unfinished_quoted_mention_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
+fn quoted_mention_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
     let before = buffer.get(..cursor)?;
     let line_start = before.rfind(['\r', '\n']).map_or(0, |offset| offset + 1);
     let end = buffer[cursor..]
@@ -1417,12 +1621,16 @@ fn unfinished_quoted_mention_at(buffer: &str, cursor: usize) -> Option<(usize, u
             *offset == 0 || prev_char(before, line_start + offset).is_some_and(char::is_whitespace)
         })?;
     let start = line_start + offset;
-    matches!(parse_quoted_path(&buffer[start + 2..end]), Some((_, None))).then_some((start, end))
+    let (_, tail) = parse_quoted_path(&buffer[start + 2..end])?;
+    let token_end = tail.map_or(end, |tail| {
+        end - tail.len() + tail.find(char::is_whitespace).unwrap_or(tail.len())
+    });
+    (cursor <= token_end).then_some((start, token_end))
 }
 
 fn mention_token_at(buffer: &str, cursor: usize) -> Option<(usize, usize)> {
-    if let Some(span) = parsed_mention_span_at(buffer, cursor)
-        .or_else(|| unfinished_quoted_mention_at(buffer, cursor))
+    if let Some(span) =
+        parsed_mention_span_at(buffer, cursor).or_else(|| quoted_mention_at(buffer, cursor))
     {
         return Some(span);
     }
@@ -1582,7 +1790,15 @@ fn command_text_for(text: &str, spans: &[ImageSpan]) -> String {
         out.replace_range(span.start..span.end, "");
         collapse_meeting_whitespace(&mut out, span.start);
     }
-    out.trim().to_string()
+    // A slash on a continuation line stays literal even when removing images
+    // leaves the first line empty. Both command parsers respect leading newlines.
+    out.trim_end()
+        .trim_start_matches(inline_whitespace)
+        .to_owned()
+}
+
+fn inline_whitespace(ch: char) -> bool {
+    ch.is_whitespace() && !matches!(ch, '\n' | '\r')
 }
 
 fn collapse_meeting_whitespace(text: &mut String, at: usize) {
@@ -1596,7 +1812,7 @@ fn collapse_meeting_whitespace(text: &mut String, at: usize) {
             Some(ch) => ch,
             None => break,
         };
-        if !ch.is_whitespace() {
+        if !inline_whitespace(ch) {
             break;
         }
         left -= ch.len_utf8();
@@ -1607,7 +1823,7 @@ fn collapse_meeting_whitespace(text: &mut String, at: usize) {
             Some(ch) => ch,
             None => break,
         };
-        if !ch.is_whitespace() {
+        if !inline_whitespace(ch) {
             break;
         }
         right += ch.len_utf8();
@@ -2696,6 +2912,115 @@ mod tests {
     }
 
     #[test]
+    fn quoted_mention_boundary_typing_after_chip_undoes_as_one_edit() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("@src");
+        box_.complete_mention("src/main.rs");
+        box_.backspace();
+        let chip = r#"@"src/main.rs""#;
+        for ch in "explain".chars() {
+            box_.insert(ch);
+        }
+        assert_eq!(box_.buffer(), format!("{chip} explain"));
+        assert_eq!(box_.cursor(), box_.buffer().len());
+        assert_eq!(box_.file_ref_ranges(), vec![(0, chip.len())]);
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), chip);
+        assert_eq!(box_.cursor(), chip.len());
+        assert_eq!(box_.file_ref_ranges(), vec![(0, chip.len())]);
+    }
+
+    #[test]
+    fn quoted_mention_boundary_paste_before_chip_undoes_with_its_separator() {
+        let chip = r#"@"design notes.md":L3-L8"#;
+        for (paste, prefix) in [("review this", "review this "), ("review\n", "review\n")] {
+            let mut box_ = InputBox::default();
+            box_.set_text(chip);
+            box_.move_home();
+            box_.insert_str(paste);
+            assert_eq!(box_.buffer(), format!("{prefix}{chip}"));
+            assert_eq!(box_.cursor(), paste.len());
+            assert_eq!(
+                box_.file_ref_ranges(),
+                vec![(prefix.len(), prefix.len() + chip.len())]
+            );
+            assert!(box_.undo());
+            assert_eq!(box_.buffer(), chip);
+            assert_eq!(box_.cursor(), 0);
+            assert_eq!(box_.file_ref_ranges(), vec![(0, chip.len())]);
+        }
+    }
+
+    #[test]
+    fn quoted_mention_boundary_keeps_partial_and_complete_ranges_while_typing() {
+        for range in [":L3-L8", ":3-8"] {
+            let mut box_ = InputBox::default();
+            box_.insert_str("@src");
+            box_.complete_mention("src/main.rs");
+            box_.move_left();
+            let chip = r#"@"src/main.rs""#;
+            for (i, ch) in range.char_indices() {
+                box_.insert(ch);
+                let typed = &range[..i + ch.len_utf8()];
+                assert_eq!(box_.buffer(), format!("{chip}{typed} "));
+                assert_eq!(box_.cursor(), chip.len() + typed.len());
+                assert_eq!(box_.file_ref_ranges(), vec![(0, box_.cursor())]);
+            }
+            box_.insert('!');
+            assert_eq!(box_.buffer(), format!("{chip}{range} ! "));
+            let mention = scan_mentions(box_.buffer()).next().unwrap();
+            assert_eq!(mention.lines, MentionLines::Inclusive { start: 3, end: 8 });
+            assert_eq!(box_.file_ref_ranges(), vec![(0, mention.span.end)]);
+        }
+    }
+
+    #[test]
+    fn quoted_mention_boundary_pasted_range_stays_attached_before_prose() {
+        let chip = r#"@"notes.md""#;
+        for (paste, expected) in [
+            (":3-8 explain", ":3-8 explain"),
+            (":3-8,explain", ":3-8 ,explain"),
+            (":3-8: explain", ":3-8 : explain"),
+        ] {
+            let mut box_ = InputBox::default();
+            box_.set_text(chip);
+            box_.insert_str(paste);
+            assert_eq!(box_.buffer(), format!("{chip}{expected}"));
+            let mention = scan_mentions(box_.buffer()).next().unwrap();
+            assert_eq!(mention.lines, MentionLines::Inclusive { start: 3, end: 8 });
+            assert_eq!(box_.file_ref_ranges(), vec![(0, mention.span.end)]);
+        }
+    }
+
+    #[test]
+    fn quoted_mention_boundary_numeric_prose_does_not_extend_a_range() {
+        let chip = r#"@"notes.md":3-8"#;
+        let mut box_ = InputBox::default();
+        box_.set_text(chip);
+        box_.insert_str("2 questions");
+        assert_eq!(box_.buffer(), format!("{chip} 2 questions"));
+        assert_eq!(box_.file_ref_ranges(), vec![(0, chip.len())]);
+        let mention = scan_mentions(box_.buffer()).next().unwrap();
+        assert_eq!(mention.lines, MentionLines::Inclusive { start: 3, end: 8 });
+    }
+
+    #[test]
+    fn removing_a_space_extends_only_a_single_line_into_a_range() {
+        let mut box_ = InputBox::default();
+        for (token, expected) in [
+            (r#"@"example.txt":3"#, r#"@"example.txt":3-8 explain"#),
+            (r#"@"example.txt":3-4"#, r#"@"example.txt":3-4 -8 explain"#),
+        ] {
+            box_.set_text(&format!("{token} -8 explain"));
+            box_.place_cursor(token.len());
+            box_.delete();
+            assert_eq!(box_.buffer(), expected);
+            let mention = scan_mentions(expected).next().unwrap();
+            assert_eq!(box_.file_ref_ranges(), [(0, mention.span.end)]);
+        }
+    }
+
+    #[test]
     fn typing_after_file_ref_without_range_is_plain_text() {
         let mut box_ = InputBox::default();
         box_.insert_str("@src");
@@ -2925,31 +3250,134 @@ mod tests {
     }
 
     #[test]
+    fn final_range_validation_checks_parked_text_without_joining_across_images() {
+        let mut box_ = InputBox::default();
+        box_.insert_image(image_ref("/tmp/a.png"));
+        let spans = box_.image_spans.clone();
+        for (token, invalid) in [
+            ("@example.txt:8-3", true),
+            (r#"@"example.txt":3-8"#, false),
+            ("@example.txt:3-8", false),
+        ] {
+            box_.clear();
+            box_.push_pending(format!("[Image #1]{token}"), spans.clone());
+            box_.insert_str("explain");
+            assert_eq!(box_.has_invalid_mention_range(), invalid, "{token}");
+            assert_eq!(box_.buffer(), "explain");
+        }
+    }
+
+    #[test]
+    fn range_validation_preserves_colons_inside_filenames() {
+        let mut box_ = InputBox::default();
+        for path in [
+            r#"@"notes：3-8""#,
+            r#"@"notes:8-3""#,
+            "@notes:foo",
+            "@notes:l",
+        ] {
+            box_.set_text(path);
+            assert!(!box_.has_invalid_mention_range(), "{path}");
+        }
+        for token in ["@notes:l3-l8", "@notes：3-8", "@notes：\u{ff13}-\u{ff18}"] {
+            box_.set_text(token);
+            assert!(box_.has_invalid_mention_range(), "{token}");
+        }
+    }
+
+    #[test]
+    fn pasting_a_correction_restores_the_highlight_and_keeps_later_references() {
+        let mut box_ = InputBox::default();
+        let chip = r#"@"example.txt""#;
+        let other = r#"@"other.txt""#;
+        box_.set_text(&format!("{chip} {other}"));
+        box_.place_cursor(chip.len());
+        box_.insert_str(":-8");
+        assert!(box_.has_invalid_mention_range());
+        assert_eq!(box_.file_ref_ranges().len(), 1);
+        box_.place_cursor(chip.len() + 1);
+        box_.insert_str("3");
+        let token = format!("{chip}:3-8");
+        assert_eq!(box_.buffer(), format!("{token} {other}"));
+        assert_eq!(box_.cursor(), token.len());
+        assert_eq!(
+            box_.file_ref_ranges(),
+            [(0, token.len()), (token.len() + 1, box_.buffer().len())]
+        );
+        assert!(!box_.has_invalid_mention_range());
+        assert!(box_.undo());
+        assert!(box_.has_invalid_mention_range());
+        assert_eq!(box_.file_ref_ranges().len(), 1);
+    }
+
+    #[test]
+    fn correcting_a_malformed_suffix_recalculates_the_chip_before_an_image() {
+        let mut box_ = InputBox::default();
+        let chip = r#"@"example.txt""#;
+        box_.set_text(chip);
+        box_.insert_image(image_ref("/tmp/a.png"));
+        box_.move_left();
+        box_.insert_str("::3-8");
+        assert!(box_.has_invalid_mention_range());
+        box_.place_cursor(chip.len());
+        box_.delete();
+        let token = format!("{chip}:3-8");
+        assert_eq!(box_.file_ref_ranges(), [(0, token.len())]);
+        assert_eq!(box_.image_spans()[0].start, token.len());
+        assert!(!box_.has_invalid_mention_range());
+        assert!(box_.undo());
+        assert!(box_.has_invalid_mention_range());
+        assert!(box_.redo());
+        assert_eq!(box_.file_ref_ranges(), [(0, token.len())]);
+        assert!(protocol::validate_image_spans(box_.buffer(), box_.image_spans()).is_ok());
+    }
+
+    #[test]
+    fn deleting_a_separator_after_a_file_keeps_prose_separate_but_ranges_editable() {
+        let mut box_ = InputBox::default();
+        let chip = r#"@"notes.md""#;
+        box_.set_text(&format!("{chip} explain"));
+        box_.place_cursor(chip.len());
+        box_.delete();
+        assert_eq!(box_.buffer(), format!("{chip} explain"));
+        assert_eq!(box_.cursor(), chip.len() + 1);
+        box_.delete();
+        assert_eq!(box_.buffer(), format!("{chip} xplain"));
+
+        box_.set_text(chip);
+        box_.insert_str("::l3-l8");
+        box_.place_cursor(chip.len());
+        box_.delete();
+        assert_eq!(box_.buffer(), format!("{chip}:l3-l8"));
+        assert!(box_.has_invalid_mention_range());
+    }
+
+    #[test]
     fn colon_at_shared_file_ref_boundary_does_not_grow_previous() {
         let mut box_ = InputBox::default();
         box_.insert_str("@a.rs");
         box_.complete_mention("a.rs");
         box_.insert_str("@b.rs");
         box_.complete_mention("b.rs");
-        box_.move_left();
-        box_.move_left();
-        box_.backspace();
-        assert_eq!(box_.buffer(), "@\"a.rs\"@\"b.rs\" ");
+        // Build the shared boundary directly. Backspace now preserves a separator.
         let shared = "@\"a.rs\"".len();
+        box_.buffer.remove(shared);
+        box_.shift_delete(shared, shared + 1);
+        box_.place_cursor(shared);
+        assert_eq!(box_.buffer(), "@\"a.rs\"@\"b.rs\" ");
         assert_eq!(
             box_.file_ref_ranges(),
             vec![(0, shared), (shared, shared + "@\"b.rs\"".len())]
         );
         assert_eq!(box_.cursor(), shared);
         box_.insert(':');
-        assert_eq!(box_.buffer(), "@\"a.rs\":@\"b.rs\" ");
+        assert_eq!(box_.buffer(), "@\"a.rs\" : @\"b.rs\" ");
+        let second = "@\"a.rs\" : ".len();
         assert_eq!(
             box_.file_ref_ranges(),
-            vec![
-                (0, shared),
-                ("@\"a.rs\":".len(), "@\"a.rs\":".len() + "@\"b.rs\"".len())
-            ]
+            vec![(0, shared), (second, second + "@\"b.rs\"".len())]
         );
+        assert_eq!(scan_mentions(box_.buffer()).count(), 2);
     }
 
     fn image_ref(path: &str) -> protocol::ImageRef {
@@ -3199,7 +3627,7 @@ mod tests {
         box_.tab_complete();
         assert!(box_.insert_image(image_ref("/tmp/b.png")));
         let submitted = box_.take_submission().expect("joined submission");
-        assert_eq!(submitted.text, "[Image #1]\n/help [Image #2]");
+        assert_eq!(submitted.text, "[Image #1]\n/help[Image #2]");
         assert!(protocol::validate_image_spans(&submitted.text, &submitted.image_spans).is_ok());
     }
 

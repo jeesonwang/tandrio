@@ -251,12 +251,15 @@ impl TuiView {
     pub(super) fn complete_selected_mention(&mut self) {
         self.sync_mention_list();
         if self.mention_hits.is_empty() {
+            if self.input.has_invalid_mention_range() {
+                self.invalid_range_notice();
+            }
             return;
         }
         let idx = self.input.mention_index(self.mention_hits.len());
         if let Some(hit) = self.mention_hits.get(idx) {
             let path = hit.path.clone();
-            self.input.complete_mention(&path);
+            self.accept_mention(&path);
         }
         self.sync_mention_list();
     }
@@ -271,9 +274,31 @@ impl TuiView {
         self.mention_selected_path = Some(path.clone());
         self.mention_engine
             .set_retained_path(self.mention_query_id, self.mention_selected_path.clone());
-        self.input.complete_mention(&path);
+        self.accept_mention(&path);
         self.sync_mention_list();
         self.dirty = true;
+    }
+
+    fn accept_mention(&mut self, path: &str) {
+        if !self.input.complete_mention(path) {
+            self.invalid_range_notice();
+        }
+    }
+
+    pub(super) fn invalid_range_notice(&mut self) {
+        self.show_toast(
+            "Invalid line range · use :3 or :3-8",
+            Duration::from_secs(3),
+            ToastKind::Info,
+        );
+    }
+
+    pub(super) fn validate_mention_ranges(&mut self) -> Option<()> {
+        if self.input.has_invalid_mention_range() {
+            self.invalid_range_notice();
+            return None;
+        }
+        Some(())
     }
 
     pub(super) fn move_mention_selection(&mut self, delta: i32) {

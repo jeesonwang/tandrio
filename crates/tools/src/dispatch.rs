@@ -71,7 +71,8 @@ impl<T: Tool> ErasedTool for ToolAdapter<T> {
         match serde_json::from_value::<T::Args>(args) {
             Ok(parsed) => self.0.run(&ctx, parsed).await.into(),
             Err(err) => {
-                let clean = crate::presentation::sanitize_display_text(&err.to_string());
+                // A byte cap can remove the delimiter which identifies URL credentials.
+                let clean = crate::redact_display_text(&err.to_string());
                 let end = crate::floor_char_boundary(&clean, 512);
                 let detail = &clean[..end];
                 ToolRunResult::new(

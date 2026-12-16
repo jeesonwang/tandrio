@@ -460,8 +460,13 @@ fn selected_path(state: &ResumeState, modal_list: &ModalListState) -> Option<Pat
     selected_entry(state, modal_list).map(|entry| entry.path.clone())
 }
 
-pub(crate) fn sync_selected_id(state: &mut ResumeState, modal_list: &ModalListState) {
-    state.selected_id = selected_entry(state, modal_list).map(entry_session_id);
+pub(crate) fn sync_selected_id(state: &mut ResumeState, modal_list: &mut ModalListState) {
+    let selected = selected_entry(state, modal_list);
+    // The offset belongs to the expanded session, even when its row index changes.
+    if selected.map(|entry| &entry.path) != state.expanded.as_ref() {
+        modal_list.detail_scroll = 0;
+    }
+    state.selected_id = selected.map(entry_session_id);
 }
 
 fn sync_list_selection_to_id(state: &mut ResumeState, modal_list: &mut ModalListState) {
@@ -767,7 +772,6 @@ pub(crate) fn push_query_chars(
     if state.directory_error.is_some() || state.index.count(state.page) == 0 {
         return;
     }
-    modal_list.detail_scroll = 0;
     disarm_delete(state);
     let old = state.index.matching(state.page, &modal_list.query);
     push_query_paste(modal_list, chars);
@@ -884,7 +888,7 @@ fn refresh_with(
 
 pub(crate) fn scroll_details(
     theme: ThemePreference,
-    state: &ResumeState,
+    state: &mut ResumeState,
     modal_list: &mut ModalListState,
     delta: i32,
     ctx: OverlayCtx<'_>,
@@ -895,6 +899,10 @@ pub(crate) fn scroll_details(
     {
         return false;
     }
+    // The shorter confirmation footer temporarily exposes more preview rows.
+    // Restore the normal viewport before clamping the saved reading position.
+    let was_confirming = state.pending_delete;
+    disarm_delete(state);
     let area = list_area(ctx.width, ctx.height, state, modal_list.search_active);
     let rows = state.index.matching(state.page, &modal_list.query);
     let content = resume_visible_content(
@@ -921,7 +929,8 @@ pub(crate) fn scroll_details(
     let clamped_delta = delta.clamp(-visible_details, visible_details);
     let next = (old as i64 + clamped_delta as i64).clamp(0, max as i64) as usize;
     modal_list.detail_scroll = next;
-    if next != old {
+    // At a preview boundary, cancel the confirmation without changing sessions.
+    if next != old || was_confirming {
         return true;
     }
     let can_step_list = if clamped_delta > 0 {
@@ -1178,11 +1187,15 @@ pub(crate) fn render(
     }
     ensure_visible(list, rows.len(), view_rows);
     resume_scroll_to_reveal_details(list, details.len(), view_rows);
-    list.detail_scroll = list
+    let detail_scroll = list
         .detail_scroll
         .min(details.len().saturating_sub(view_rows.saturating_sub(1)));
+    // Search and delete confirmation change the preview viewport only temporarily.
+    if !list.search_active && !state.pending_delete {
+        list.detail_scroll = detail_scroll;
+    }
     let thumb = scrollbar_thumb(
-        list.scroll + list.detail_scroll,
+        list.scroll + detail_scroll,
         rows.len() + details.len(),
         view_rows,
     );
@@ -1216,9 +1229,9 @@ pub(crate) fn render(
                 details
                     .iter()
                     .skip(if view_rows == 1 {
-                        list.detail_scroll.saturating_sub(1)
+                        detail_scroll.saturating_sub(1)
                     } else {
-                        list.detail_scroll
+                        detail_scroll
                     })
                     .cloned()
                     .map(|line| (idx, line, true)),
@@ -1227,7 +1240,7 @@ pub(crate) fn render(
     }
     for (offset, (idx, line, detail)) in visual_rows
         .into_iter()
-        .skip(usize::from(view_rows == 1 && list.detail_scroll > 0))
+        .skip(usize::from(view_rows == 1 && detail_scroll > 0))
         .take(view_rows)
         .enumerate()
     {

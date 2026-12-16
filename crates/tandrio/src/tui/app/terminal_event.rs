@@ -119,6 +119,45 @@ impl TuiView {
         self.handle_crossterm_at(event, Instant::now())
     }
 
+    fn stale_confirmation_input(&self, event: &Event, captured_at: Instant) -> bool {
+        let (selected, paint) = if let Some(state) = &self.overlays.delete {
+            (state.selected, state.paint)
+        } else if let Some(RewindState::Confirm {
+            selected,
+            paint,
+            presented_warning,
+            ..
+        }) = &self.overlays.rewind
+        {
+            let current = *presented_warning == self.overlays.rewind_warning();
+            (*selected, if current { *paint } else { Default::default() })
+        } else {
+            return false;
+        };
+        let stale = |at: Option<Instant>| at.is_none_or(|time| captured_at < time);
+        match event {
+            Event::Key(key) => match repeat_key_id(key.code) {
+                KeyCode::Enter if selected == 0 => stale(paint.selected_at),
+                KeyCode::Char('y') => stale(paint.action_at),
+                KeyCode::Char('j' | 'k')
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown => stale(paint.card_at),
+                // Esc, n and Enter on Cancel remain available before paint.
+                _ => false,
+            },
+            Event::Mouse(MouseEvent {
+                kind:
+                    MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::Down(MouseButton::Left),
+                ..
+            }) => stale(paint.card_at),
+            _ => false,
+        }
+    }
+
     pub(crate) fn handle_crossterm_at(
         &mut self,
         event: Event,
@@ -149,14 +188,15 @@ impl TuiView {
                     return None;
                 }
                 KeyEventKind::Repeat => {
-                    if ((self.overlays.delete.is_some() || self.overlays.rewind.is_some())
-                        && matches!(norm, KeyCode::Enter | KeyCode::Char('y')))
+                    // A press can have just changed focus from history or completion to the draft.
+                    if norm == KeyCode::Enter
+                        || ((self.overlays.delete.is_some() || self.overlays.rewind.is_some())
+                            && norm == KeyCode::Char('y'))
                         || self.suppressed_permission_repeats.contains(&norm)
                         || self.permission.as_ref().is_some_and(|state| {
                             !state.guidance_active && state.focus == PermissionFocus::Review
                         })
-                        || (self.permission.is_some()
-                            && matches!(norm, KeyCode::Esc | KeyCode::Enter))
+                        || (self.permission.is_some() && norm == KeyCode::Esc)
                     {
                         return None;
                     }
@@ -164,6 +204,40 @@ impl TuiView {
                 KeyEventKind::Press => {
                     self.suppressed_permission_repeats.remove(&norm);
                 }
+            }
+        }
+        if self.permission.is_none() && self.stale_confirmation_input(&event, captured_at) {
+            self.dirty = true;
+            return None;
+        }
+        if self.permission.is_none()
+            && self
+                .overlays
+                .skills
+                .as_ref()
+                .is_some_and(|skills| skills.input_since.is_none_or(|since| captured_at < since))
+        {
+            match &event {
+                Event::Key(key) if key.code != KeyCode::Esc && !ctrl_char(key, 'c') => return None,
+                Event::Paste(_) | Event::Mouse(_) => return None,
+                _ => {}
+            }
+        }
+        if self.permission.is_none() && !self.overlays.modal_list.accepts_catalog_input(captured_at)
+        {
+            match &event {
+                Event::Key(key)
+                    if !matches!(key.code, KeyCode::Esc | KeyCode::Left)
+                        && !ctrl_char(key, 'c') =>
+                {
+                    return None
+                }
+                Event::Paste(_)
+                | Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollUp | MouseEventKind::ScrollDown,
+                    ..
+                }) => return None,
+                _ => {}
             }
         }
         if let Event::Mouse(MouseEvent {
@@ -222,6 +296,7 @@ impl TuiView {
             {
                 if key.code == KeyCode::Tab && key.modifiers.is_empty() {
                     if self.permission_frame_drawn && key.kind == KeyEventKind::Press {
+                        self.invalidate_permission_review();
                         if let Some(state) = self.permission.as_mut() {
                             state.focus = PermissionFocus::Review;
                         }
@@ -232,6 +307,7 @@ impl TuiView {
                 None
             }
             Event::Key(key) if ctrl_char(&key, 'f') && self.permission.is_some() => {
+                self.invalidate_permission_review();
                 if let Some(state) = self.permission.as_mut() {
                     state.expanded = !state.expanded;
                     state.body_scroll = 0;
@@ -336,6 +412,8 @@ impl TuiView {
             }
             Event::Resize(w, h) => {
                 self.invalidate_rail_frame();
+                self.note_confirmation_frame(false, false);
+                self.invalidate_permission_review();
                 self.width = w;
                 self.height = h;
                 self.text_selection = None;
@@ -360,6 +438,7 @@ impl TuiView {
                 self.edit_behind_permission(&event);
                 None
             }
+            Event::Paste(_) if self.modal_input_hidden() => None,
             Event::Paste(_) if self.overlays.delete.is_some() || self.overlays.rewind.is_some() => {
                 None
             }
@@ -425,14 +504,14 @@ impl TuiView {
                 self.paste_into_composer(&text);
                 None
             }
-            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Mouse(mouse) => self.handle_mouse(mouse, captured_at),
             Event::Key(key) => {
                 let perm_before = self.permission.is_some();
                 let guidance_before = self
                     .permission
                     .as_ref()
                     .is_some_and(|state| state.guidance_active);
-                let out = self.dispatch_key(key);
+                let out = self.dispatch_key(key, captured_at);
                 let guidance_after = self
                     .permission
                     .as_ref()

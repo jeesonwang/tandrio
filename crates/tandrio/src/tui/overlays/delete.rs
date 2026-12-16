@@ -6,14 +6,20 @@ use crate::config::ThemePreference;
 use crate::tui::card::selection_row;
 use crate::ui::InputEvent;
 
+pub(crate) const ACTION_LABEL: &str = "Delete";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteState {
     pub selected: usize,
+    pub paint: super::ConfirmationPaint,
 }
 
 impl DeleteState {
     pub fn confirm() -> Self {
-        Self { selected: 1 }
+        Self {
+            selected: 1,
+            paint: Default::default(),
+        }
     }
 }
 
@@ -66,7 +72,7 @@ pub(crate) fn render(
     vec![
         selection_row(
             theme,
-            "Delete",
+            ACTION_LABEL,
             if inner_width >= 45 {
                 "Remove history and return to shell"
             } else {

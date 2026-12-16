@@ -253,8 +253,34 @@ pub trait SessionView: Send {
         let _ = store;
     }
     fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind);
+    /// A successful retry can supersede an error for the same setting.
+    fn setting_toast(
+        &mut self,
+        _id: crate::settings_menu::SettingId,
+        text: &str,
+        duration: Duration,
+        kind: ToastKind,
+    ) {
+        self.toast(text, duration, kind);
+    }
     fn background_notice(&mut self, text: &str) {
         self.toast(text, Duration::from_secs(2), ToastKind::Info);
+    }
+    /// Only the live detail being viewed should receive a mirrored task failure.
+    fn shows_subagent_tasks(&self, _owner: &shell::AgentEventCorrelation) -> bool {
+        false
+    }
+    /// A terminal can surface an asynchronous failure without closing a live reply.
+    fn background_task_error(
+        &mut self,
+        text: &str,
+        _summary: &str,
+        _exit_code: Option<i32>,
+        subagent: Option<&shell::AgentEventCorrelation>,
+    ) {
+        if subagent.is_none() {
+            self.system(text, SystemKind::Error);
+        }
     }
     /// None when showing an async list would steal focus.
     fn worktree_revision(&self) -> Option<u64> {

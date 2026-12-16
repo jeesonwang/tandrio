@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -93,7 +93,7 @@ fn value_text(snapshot: &SettingsSnapshot, id: SettingId) -> String {
             }
         }
         SettingId::FollowUp => snapshot.follow_up.as_str().to_string(),
-        SettingId::StartupModel => snapshot.startup_model.clone(),
+        SettingId::StartupModel => snapshot.startup_model.label(),
         SettingId::Threshold => {
             let threshold = snapshot.threshold;
             format!("{threshold}%")
@@ -158,18 +158,36 @@ pub(crate) fn refresh_selection(
     new: &SettingsSnapshot,
     list: &mut ModalListState,
 ) {
-    if let Some(picker) = list.setting_picker.take() {
-        list.selected = picker.parent;
+    if old.startup_choices != new.startup_choices {
+        list.settings_catalog_paint = CatalogPaint::Pending;
+    }
+    if let Some(picker) = list.setting_picker.as_mut() {
+        picker.refresh(old, new);
     }
     if list.query.is_empty() || list.fresh {
         return;
     }
-    let before = visible_rows(&settings_groups(&prepare_settings(old)), list);
     let after = visible_rows(&settings_groups(&prepare_settings(new)), list);
-    let previous = selected_leaf_id(&before, list);
-    retain_selection(list, &before, &after);
-    if previous.is_some() && previous != selected_leaf_id(&after, list) {
+    if let Some(picker) = &list.setting_picker {
+        // A value-based filter can hide the parent and match it again on a later apply.
+        let parent = after.iter().position(
+            |row| matches!(row, VisibleRow::Leaf { item_id, .. } if item_id == leaf_id(picker.id)),
+        );
+        list.selected = parent.unwrap_or(0);
+        list.search_active = parent.is_none();
+    } else {
+        let before = visible_rows(&settings_groups(&prepare_settings(old)), list);
+        if before != after {
+            list.settings_parent_presented_at = None;
+        }
+        let previous = selected_leaf_id(&before, list);
+        retain_selection(list, &before, &after);
+        if previous.is_none() || previous == selected_leaf_id(&after, list) {
+            return;
+        }
         list.search_active = true;
+    }
+    if list.search_active {
         list.detail_scroll = 0;
         list.scroll = 0;
     }
@@ -217,7 +235,7 @@ fn setting_details(snapshot: &SettingsSnapshot, id: SettingId, width: usize) -> 
             width,
         ));
     } else if id == SettingId::StartupModel {
-        lines.extend(description_lines(&snapshot.startup_model, width));
+        lines.extend(description_lines(&snapshot.startup_model.label(), width));
     }
     lines.extend(description_lines(description(id), width));
     lines
@@ -392,7 +410,7 @@ pub(crate) fn handle_key(
 fn choice_label(choice: &SettingChoice) -> String {
     match choice {
         SettingChoice::Permission(mode) => mode.as_slash_str().into(),
-        SettingChoice::StartupModel(name) => name.clone(),
+        SettingChoice::StartupModel(model) => model.label(),
         SettingChoice::Theme(value) => value.as_str().into(),
         SettingChoice::Threshold(value) => format!("{value}%"),
         SettingChoice::FollowUp(value) => value.as_str().into(),
@@ -401,10 +419,48 @@ fn choice_label(choice: &SettingChoice) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum CatalogPaint {
+    #[default]
+    Original,
+    Pending,
+    Presented(std::time::Instant),
+}
+
+impl ModalListState {
+    fn startup_picker_open(&self) -> bool {
+        self.setting_picker
+            .as_ref()
+            .is_some_and(|picker| picker.id == SettingId::StartupModel)
+    }
+
+    pub(crate) fn note_picker_painted(&mut self) {
+        if self.startup_picker_open()
+            && matches!(self.settings_catalog_paint, CatalogPaint::Pending)
+        {
+            self.settings_catalog_paint = CatalogPaint::Presented(std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn accepts_catalog_input(&self, captured_at: std::time::Instant) -> bool {
+        // A parent or sibling frame cannot present the new startup options.
+        if !self.startup_picker_open() {
+            return true;
+        }
+        match self.settings_catalog_paint {
+            CatalogPaint::Original => true,
+            CatalogPaint::Pending => false,
+            CatalogPaint::Presented(at) => captured_at >= at,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SettingPicker {
     id: SettingId,
-    parent: usize,
+    selected: Option<usize>,
+    /// Mouse coordinates are valid only for the choices the user actually saw.
+    pub(crate) rows_presented_at: Option<std::time::Instant>,
     choices: Vec<SettingChoice>,
     labels: Vec<String>,
     matches: Vec<usize>,
@@ -414,21 +470,71 @@ pub(crate) struct SettingPicker {
 }
 
 impl SettingPicker {
-    fn new(snapshot: &SettingsSnapshot, id: SettingId, parent: usize) -> Self {
+    fn new(snapshot: &SettingsSnapshot, id: SettingId) -> Self {
         let choices = SettingChoice::options(id, snapshot);
         let active = SettingChoice::current(id, snapshot);
         let current = choices.iter().position(|c| Some(c) == active.as_ref());
-        let labels = choices.iter().map(choice_label).collect();
+        let mut labels: Vec<_> = choices.iter().map(choice_label).collect();
+        // A missing bare ID is pinned ahead of the catalog. It can look
+        // exactly like the label of a model on a named provider.
+        if matches!(choices.first(), Some(SettingChoice::StartupModel(model)) if model.provider.is_none())
+        {
+            if let Some((first, rest)) = labels.split_first_mut() {
+                if rest.contains(first) {
+                    first.push_str(" (no provider)");
+                }
+            }
+        }
         let matches = (0..choices.len()).collect();
         Self {
             id,
-            parent,
+            selected: current.or((!choices.is_empty()).then_some(0)),
+            rows_presented_at: None,
             choices,
             labels,
             matches,
             current,
             input: String::new(),
             detail: None,
+        }
+    }
+
+    fn refresh(&mut self, old: &SettingsSnapshot, new: &SettingsSnapshot) {
+        if self.id == SettingId::StartupModel && old.startup_choices != new.startup_choices {
+            let mut updated = Self::new(new, self.id);
+            updated.input = std::mem::take(&mut self.input);
+            updated.filter();
+            // A removed model must not redirect the next Enter to its replacement.
+            updated.selected = self.selected.and_then(|i| {
+                let selected = self.choices.get(i)?;
+                updated.choices.iter().position(|choice| choice == selected)
+            });
+            if updated.selected.is_some() {
+                updated.detail = self.detail;
+            }
+            *self = updated;
+        } else if self.id == SettingId::Threshold && old.threshold != new.threshold {
+            // Custom values are part of the options only while they are current.
+            let mut updated = Self::new(new, self.id);
+            if self.threshold() != Some(new.threshold) {
+                updated.input = std::mem::take(&mut self.input);
+            }
+            *self = updated;
+        } else {
+            let active = SettingChoice::current(self.id, new);
+            let current = self.choices.iter().position(|c| Some(c) == active.as_ref());
+            // Follow an external change only if the cursor still rests on the old value.
+            if self.selected == self.current && self.input.is_empty() && self.detail.is_none() {
+                self.selected = current;
+            }
+            self.current = current;
+        }
+    }
+
+    pub(crate) fn preview_theme(&self) -> Option<ThemePreference> {
+        match self.choices.get(self.selected?)? {
+            SettingChoice::Theme(theme) => Some(*theme),
+            _ => None,
         }
     }
 
@@ -443,7 +549,8 @@ impl SettingPicker {
         }
     }
 
-    fn filter(&mut self, selected: &mut usize) {
+    fn filter(&mut self) {
+        self.rows_presented_at = None;
         let query = self.input.to_lowercase();
         self.matches = self
             .labels
@@ -451,12 +558,12 @@ impl SettingPicker {
             .enumerate()
             .filter_map(|(i, label)| label.to_lowercase().contains(&query).then_some(i))
             .collect();
-        if !self.matches.contains(selected) {
-            *selected = self.matches.first().copied().unwrap_or(0);
+        if !self.selected.is_some_and(|i| self.matches.contains(&i)) {
+            self.selected = self.matches.first().copied();
         }
     }
 
-    fn type_text(&mut self, selected: &mut usize, text: impl IntoIterator<Item = char>) {
+    fn type_text(&mut self, text: impl IntoIterator<Item = char>) {
         if self.detail.is_some() {
             return;
         }
@@ -464,7 +571,7 @@ impl SettingPicker {
             SettingId::StartupModel => {
                 self.input
                     .extend(text.into_iter().filter(|ch| !ch.is_control()));
-                self.filter(selected);
+                self.filter();
             }
             SettingId::Threshold => {
                 // Reject malformed pasted values as a whole rather than extracting digits.
@@ -477,7 +584,11 @@ impl SettingPicker {
         }
     }
 
-    pub(crate) fn click_row(&mut self) {
+    pub(crate) fn click_row(&mut self, index: usize) {
+        if !self.matches.contains(&index) {
+            return;
+        }
+        self.selected = Some(index);
         if self.id == SettingId::Threshold {
             self.input.clear();
         }
@@ -490,7 +601,7 @@ impl SettingPicker {
         self.input.parse().ok().filter(|v| (1..=100).contains(v))
     }
 
-    fn step(&mut self, selected: &mut usize, delta: isize) {
+    fn step(&mut self, delta: isize) {
         if let Some(scroll) = &mut self.detail {
             *scroll = scroll.saturating_add_signed(delta);
             return;
@@ -501,8 +612,14 @@ impl SettingPicker {
         let Some(last) = self.matches.len().checked_sub(1) else {
             return;
         };
-        let pos = self.matches.iter().position(|i| i == selected).unwrap_or(0);
-        *selected = self.matches[pos.saturating_add_signed(delta).min(last)];
+        let pos = self.matches.iter().position(|&i| Some(i) == self.selected);
+        let next = match pos {
+            Some(pos) => pos.saturating_add_signed(delta).min(last),
+            // With no selection, count from just outside the list in either direction.
+            None if delta < 0 => self.matches.len().saturating_add_signed(delta),
+            None => (delta as usize).saturating_sub(1).min(last),
+        };
+        self.selected = Some(self.matches[next]);
     }
 }
 
@@ -514,27 +631,29 @@ fn open_choice(
     if matches!(id, SettingId::Timestamps | SettingId::WorktreeCloneDeps) {
         return Some(InputEvent::CycleSetting(id));
     }
-    let picker = SettingPicker::new(snapshot, id, list.selected);
-    list.selected = picker.current.unwrap_or(0);
-    list.setting_picker = Some(Box::new(picker));
+    list.settings_parent_presented_at = None;
+    list.setting_picker = Some(Box::new(SettingPicker::new(snapshot, id)));
     None
 }
 
 fn picker_key(list: &mut ModalListState, key: KeyCode, page: usize) -> Option<InputEvent> {
     let picker = list.setting_picker.as_mut()?;
     let page = page.max(1) as isize;
-    let mut choice = None;
     match key {
-        KeyCode::Up => picker.step(&mut list.selected, -1),
-        KeyCode::Down => picker.step(&mut list.selected, 1),
-        KeyCode::PageUp => picker.step(&mut list.selected, -page),
-        KeyCode::PageDown => picker.step(&mut list.selected, page),
-        KeyCode::Home => picker.step(&mut list.selected, -isize::MAX),
-        KeyCode::End => picker.step(&mut list.selected, isize::MAX),
-        KeyCode::Left | KeyCode::Esc if picker.detail.is_some() => picker.detail = None,
+        KeyCode::Up => picker.step(-1),
+        KeyCode::Down => picker.step(1),
+        KeyCode::PageUp => picker.step(-page),
+        KeyCode::PageDown => picker.step(page),
+        KeyCode::Home => picker.step(-isize::MAX),
+        KeyCode::End => picker.step(isize::MAX),
+        KeyCode::Left | KeyCode::Esc if picker.detail.is_some() => {
+            picker.rows_presented_at = None;
+            picker.detail = None;
+        }
         _ if picker.detail.is_some() => {}
-        KeyCode::Right if picker.id == SettingId::StartupModel && !picker.matches.is_empty() => {
-            picker.detail = Some(0)
+        KeyCode::Right if picker.id == SettingId::StartupModel && picker.selected.is_some() => {
+            picker.rows_presented_at = None;
+            picker.detail = Some(0);
         }
         KeyCode::Backspace | KeyCode::Esc if !picker.input.is_empty() => {
             if key == KeyCode::Esc {
@@ -543,34 +662,30 @@ fn picker_key(list: &mut ModalListState, key: KeyCode, page: usize) -> Option<In
                 picker.input.pop();
             }
             if picker.id == SettingId::StartupModel {
-                picker.filter(&mut list.selected);
+                picker.filter();
             }
         }
-        KeyCode::Char(' ') if picker.id == SettingId::StartupModel => {
-            picker.type_text(&mut list.selected, [' '])
-        }
-        KeyCode::Esc | KeyCode::Left | KeyCode::Enter | KeyCode::Char(' ') => {
-            if matches!(key, KeyCode::Enter | KeyCode::Char(' ')) {
-                let value = if picker.id == SettingId::Threshold && !picker.input.is_empty() {
-                    SettingChoice::Threshold(picker.threshold()?)
-                } else {
-                    if !picker.matches.contains(&list.selected) {
-                        return None;
-                    }
-                    picker.choices.get(list.selected)?.clone()
-                };
-                if picker.current.and_then(|i| picker.choices.get(i)) != Some(&value) {
-                    choice = Some(InputEvent::SelectSetting(value));
-                }
+        KeyCode::Char(' ') if picker.id == SettingId::StartupModel => picker.type_text([' ']),
+        KeyCode::Esc | KeyCode::Left => list.setting_picker = None,
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            let value = if picker.id == SettingId::Threshold && !picker.input.is_empty() {
+                SettingChoice::Threshold(picker.threshold()?)
+            } else {
+                picker.choices.get(picker.selected?)?.clone()
+            };
+            if picker.current.and_then(|i| picker.choices.get(i)) != Some(&value) {
+                return Some(InputEvent::SelectSetting(value));
             }
-            list.selected = picker.parent;
-            list.setting_picker = None;
+            if picker.id == SettingId::Threshold {
+                picker.input.clear();
+                picker.selected = picker.current;
+            }
         }
         KeyCode::Char('/') if picker.id == SettingId::StartupModel && picker.input.is_empty() => {}
-        KeyCode::Char(ch) => picker.type_text(&mut list.selected, [ch]),
+        KeyCode::Char(ch) => picker.type_text([ch]),
         _ => {}
     }
-    choice
+    None
 }
 
 pub(crate) fn handle_key_at(
@@ -702,6 +817,7 @@ pub(crate) fn handle_key_at(
         _ => {}
     }
     if query_changed || fold_changed {
+        modal_list.settings_parent_presented_at = None;
         let new = visible_rows(&groups, modal_list);
         retain_selection(modal_list, &old, &new);
         pin_settings(snapshot, modal_list, &new, width, height);
@@ -716,7 +832,7 @@ pub(crate) fn move_selection(
     modal_list: &mut ModalListState,
 ) {
     if let Some(picker) = modal_list.setting_picker.as_mut() {
-        picker.step(&mut modal_list.selected, delta as isize);
+        picker.step(delta as isize);
         return;
     }
     let prep = prepare_settings(snapshot);
@@ -734,16 +850,27 @@ pub(crate) fn push_query_chars(
     modal_list: &mut ModalListState,
 ) {
     if let Some(picker) = modal_list.setting_picker.as_mut() {
-        picker.type_text(&mut modal_list.selected, chars);
+        picker.type_text(chars);
         return;
     }
     let prep = prepare_settings(snapshot);
     let groups = settings_groups(&prep);
     let old = visible_rows(&groups, modal_list);
     push_query_paste(modal_list, chars);
+    modal_list.settings_parent_presented_at = None;
     let new = visible_rows(&groups, modal_list);
     retain_selection(modal_list, &old, &new);
     pin_settings(snapshot, modal_list, &new, ctx.width, ctx.height);
+}
+
+fn paint_theme_preview(theme: ThemePreference, frame: &mut Frame<'_>, area: Rect) {
+    // The modal has an opaque background even when the transcript uses the
+    // terminal's own colors. Explicitly reset both colors for that preview.
+    let paint = crate::tui::theme_paint(theme);
+    let style = Style::default()
+        .fg(paint.body_fg.map_or(Color::Reset, rgb))
+        .bg(paint.screen_bg.map_or(Color::Reset, rgb));
+    frame.render_widget(Paragraph::new("Sample text").centered().style(style), area);
 }
 
 fn render_picker(
@@ -751,29 +878,35 @@ fn render_picker(
     frame: &mut Frame<'_>,
     chrome: &mut ModalWindowState,
     picker: &mut SettingPicker,
-    selected_index: usize,
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     snapshot: &SettingsSnapshot,
 ) {
     let label = find_leaf(leaf_id(picker.id))
         .map(|r| r.0)
         .unwrap_or("Setting");
+    let escape = if picker.input.is_empty() {
+        "Esc back"
+    } else {
+        "Esc clear"
+    };
     let shortcuts: &[&str] = if picker.detail.is_some() {
         &["↑/↓ scroll", "←/Esc back"]
     } else if picker.id == SettingId::StartupModel {
         if picker.matches.is_empty() {
-            &["Esc clear"]
-        } else if picker.input.is_empty() {
-            &["↑/↓ select", "→ details", "Enter confirm", "Esc back"]
+            &[escape]
+        } else if picker.selected.is_none() {
+            &["↑/↓ select", escape]
         } else {
-            &["↑/↓ select", "→ details", "Enter confirm", "Esc clear"]
+            &["↑/↓ select", "→ details", "Enter apply", escape]
         }
+    } else if picker.id == SettingId::Theme {
+        &["↑/↓ preview", "Enter apply", "Esc back"]
     } else if !picker.input.is_empty() && picker.threshold().is_none() {
         &["Backspace edit", "Esc clear"]
     } else if !picker.input.is_empty() {
-        &["Enter confirm", "Esc clear"]
+        &["Enter apply", "Esc clear"]
     } else {
-        &["↑/↓ select", "Enter confirm", "Esc back"]
+        &["↑/↓ select", "Enter apply", "Esc back"]
     };
     let cfg = ModalWindowConfig {
         title: &format!("Settings · {label}"),
@@ -787,7 +920,7 @@ fn render_picker(
     chrome.search_bar_rect = None;
     let mut body = areas.content;
     if let Some(scroll) = &mut picker.detail {
-        let Some(label) = picker.labels.get(selected_index) else {
+        let Some(label) = picker.selected.and_then(|i| picker.labels.get(i)) else {
             return;
         };
         let lines = wrap_display(label, body.width.saturating_sub(1).max(1) as usize)
@@ -821,6 +954,13 @@ fn render_picker(
         body.y += 1;
         body.height = body.height.saturating_sub(1);
     }
+    // Keep the preview out of both the paging viewport and the mouse targets.
+    let preview = if picker.id == SettingId::Theme && body.height > 1 {
+        body.height = (body.height - 1).min(picker.matches.len() as u16);
+        Some(Rect::new(body.x, body.bottom(), body.width, 1))
+    } else {
+        None
+    };
     chrome.picker_viewport = Some(body);
     if picker.matches.is_empty() {
         let text = if picker.choices.is_empty() {
@@ -852,7 +992,7 @@ fn render_picker(
         body,
         hits,
         &picker.matches,
-        (!typing).then_some(selected_index),
+        if typing { None } else { picker.selected },
         |i, width, selected| {
             if let Some(state) = &permissions {
                 let mut line = super::permissions::row(theme, state, width.saturating_sub(2), i);
@@ -877,6 +1017,9 @@ fn render_picker(
                 crate::tui::render::truncate_middle(&picker.labels[i], width.saturating_sub(5))
             );
             let detail = match &picker.choices[i] {
+                // Leave room for the caret, checkmark and full theme name.
+                SettingChoice::Theme(ThemePreference::Terminal) if width >= 24 => "native bg",
+                SettingChoice::Theme(ThemePreference::Terminal) if width >= 21 => "native",
                 SettingChoice::WorktreeMode(mode) => match mode {
                     crate::WorktreePreference::Ask => "Ask each time",
                     crate::WorktreePreference::Always => "New Git worktree",
@@ -895,6 +1038,18 @@ fn render_picker(
             )
         },
     );
+    if let Some(area) = preview {
+        // On short screens the saved choice can scroll out of the list.
+        if picker
+            .current
+            .is_some_and(|current| !hits.iter().any(|(i, _, _)| *i == current))
+        {
+            let saved = format!("✓ {}", snapshot.theme.as_str());
+            frame.render_widget(Line::from(saved).centered(), area);
+        } else {
+            paint_theme_preview(theme, frame, area);
+        }
+    }
 }
 
 pub(crate) fn render(
@@ -906,7 +1061,7 @@ pub(crate) fn render(
     snapshot: &SettingsSnapshot,
 ) {
     if let Some(picker) = list.setting_picker.as_mut() {
-        render_picker(theme, frame, chrome, picker, list.selected, hits, snapshot);
+        render_picker(theme, frame, chrome, picker, hits, snapshot);
         return;
     }
     let prep = prepare_settings(snapshot);
@@ -921,22 +1076,18 @@ pub(crate) fn render(
         ),
         None => false,
     };
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
+    let all_shortcuts: &[&str] = if toggle {
+        &["↑/↓ select", "←/→ details", "Enter toggle", "Esc close"]
+    } else {
+        SETTINGS_MODAL_SHORTCUTS
+    };
+    let (shortcuts, sizing) = super::grouped_list_footer(area, list, &rows, all_shortcuts, true);
     let cfg = ModalWindowConfig {
         title: "Settings",
-        shortcuts: &super::list_shortcuts(
-            list,
-            if list.search_active || rows.is_empty() {
-                super::search_shortcuts(!rows.is_empty())
-            } else if toggle {
-                &["↑/↓ select", "←/→ details", "Enter toggle", "Esc close"]
-            } else {
-                SETTINGS_MODAL_SHORTCUTS
-            },
-            true,
-        ),
-        sizing: ModalSizing::large(),
+        shortcuts: &shortcuts,
+        sizing,
     };
-    let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
@@ -1122,6 +1273,12 @@ mod tests {
         );
         assert!(list.setting_picker.is_some());
         refresh_selection(&old, &new, &mut list);
+        assert!(list.setting_picker.is_some());
+        assert_eq!(
+            handle_key(&new, key(KeyCode::Enter), &mut list, &mut chrome),
+            None
+        );
+        handle_key(&new, key(KeyCode::Esc), &mut list, &mut chrome);
         assert!(list.search_active);
         assert_eq!(
             handle_key(&new, key(KeyCode::Enter), &mut list, &mut chrome),
@@ -1147,8 +1304,55 @@ mod tests {
                 shell::PermissionMode::Auto
             )))
         );
+        assert!(list.setting_picker.is_some());
+        handle_key(&snap, key(KeyCode::Left), &mut list, &mut chrome);
         assert!(list.setting_picker.is_none());
         assert_eq!(list.selected, 1);
+    }
+
+    #[test]
+    fn settings_apply_stays_in_each_picker_and_tracks_the_confirmed_value() {
+        for &(label, id) in rows() {
+            if matches!(id, SettingId::Timestamps | SettingId::WorktreeCloneDeps) {
+                continue;
+            }
+            let old = sample_snapshot();
+            let mut list = ModalListState::new();
+            let mut chrome = ModalWindowState::new();
+            list.query = label.to_lowercase();
+            handle_key(&old, key(KeyCode::Enter), &mut list, &mut chrome);
+            let current = SettingChoice::current(id, &old).unwrap();
+            let choices = SettingChoice::options(id, &old);
+            let direction = if choices[0] == current {
+                KeyCode::Down
+            } else {
+                KeyCode::Home
+            };
+            handle_key(&old, key(direction), &mut list, &mut chrome);
+            let Some(InputEvent::SelectSetting(choice)) =
+                handle_key(&old, key(KeyCode::Enter), &mut list, &mut chrome)
+            else {
+                panic!("expected a new choice for {label}");
+            };
+            assert!(list.setting_picker.is_some(), "{label}");
+            let mut new = old.clone();
+            assert_eq!(choice.apply(&mut new), id);
+            refresh_selection(&old, &new, &mut list);
+            let picker = list.setting_picker.as_ref().unwrap();
+            assert_eq!(picker.choices[picker.current.unwrap()], choice, "{label}");
+            assert_eq!(
+                handle_key(&new, key(KeyCode::Enter), &mut list, &mut chrome),
+                None
+            );
+            assert!(list.setting_picker.is_some(), "{label}");
+            handle_key(&new, key(KeyCode::Esc), &mut list, &mut chrome);
+            assert!(list.setting_picker.is_none());
+            let visible = visible_rows(&settings_groups(&prepare_settings(&new)), &list);
+            assert_eq!(
+                selected_leaf_id(&visible, &list).as_deref(),
+                Some(leaf_id(id))
+            );
+        }
     }
 
     #[test]

@@ -5550,6 +5550,597 @@ fn reloaded_child_at_stream_start(items: Vec<ConversationItem>) -> TuiView {
     v
 }
 
+const CHILD_FAILURE: &str =
+    "\x1b[31mrequest timed out\x1b[0m api_key=sk-live-SECRET\nAuthorization: Bearer PRIVATE-TOKEN\n\
+     -----BEGIN PRIVATE KEY-----\r\nQUJDREVGQUJDREVGQUJDREVGQUJDREVG\r\n-----END PRIVATE KEY-----";
+
+fn child_failure_event(prompt_id: &str) -> SessionEvent {
+    child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: prompt_id.into(),
+        outcome: TurnOutcome::Error {
+            message: CHILD_FAILURE.into(),
+        },
+    })
+}
+
+fn assert_child_failures(v: &TuiView, count: usize) {
+    let detail = buffer_text(v);
+    assert!(!detail.contains("QUJDREVG"));
+    assert_eq!(
+        detail.matches("request timed out").count(),
+        count,
+        "{detail}"
+    );
+    assert!(!detail.contains("SECRET") && !detail.contains("PRIVATE-TOKEN"));
+    let errors: Vec<_> = v
+        .active_subagent_view()
+        .unwrap()
+        .transcript
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::System {
+                text,
+                kind: SystemKind::Error,
+                ..
+            } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), count);
+    for text in errors {
+        assert!(text.contains("request timed out"));
+        assert!(!text.contains("QUJDREVG"));
+        assert!(!text.contains("SECRET") && !text.contains("PRIVATE-TOKEN"));
+        assert!(!text.contains("[31m") && !text.chars().any(char::is_control));
+    }
+}
+
+#[test]
+fn subagent_detail_shows_one_redacted_failure_per_turn_live_and_on_reopen() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    v.open_live_subagent(OPEN_AGENT.into());
+    for (index, prompt_id) in ["turn-1", "turn-2"].into_iter().enumerate() {
+        v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+            prompt_id: prompt_id.into(),
+            text: "try again".into(),
+            skill_name: None,
+        }));
+        let failure = child_failure_event(prompt_id);
+        v.apply_event(&failure);
+        v.apply_event(&failure);
+        v.draw().unwrap();
+        assert_child_failures(&v, index + 1);
+    }
+    let mut failed = running_snapshot(AgentStatus::Errored);
+    failed.last_turn_id = Some("turn-2".into());
+    failed.message = Some(CHILD_FAILURE.into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: failed });
+    v.close_subagent_view();
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "request timed out"));
+    v.open_live_subagent(OPEN_AGENT.into());
+    v.draw().unwrap();
+    assert_child_failures(&v, 2);
+}
+
+#[test]
+fn subagent_detail_replays_consecutive_failures_once_after_each_persisted_prompt() {
+    let mut v = reloaded_child_at_stream_start(vec![
+        ConversationItem::user("go"),
+        ConversationItem::user("retry"),
+    ]);
+    v.apply_event(&child_failure_event("p-dup-live"));
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "next".into(),
+        text: "retry".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_failure_event("next"));
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert_child_failures(&v, 2);
+    assert_eq!(
+        child_replay_parts(&v),
+        ["go", "<failure>", "retry", "<failure>"]
+    );
+}
+
+fn child_replay_parts(v: &TuiView) -> Vec<&str> {
+    v.active_subagent_view()
+        .unwrap()
+        .transcript
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::User { text, .. } | TranscriptEntry::Assistant { text, .. } => {
+                Some(text.as_str())
+            }
+            TranscriptEntry::System {
+                kind: SystemKind::Error,
+                ..
+            } => Some("<failure>"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn subagent_detail_keeps_the_error_before_an_identical_live_retry() {
+    for retry_persisted in [false, true] {
+        let mut items = vec![ConversationItem::user("go")];
+        if retry_persisted {
+            items.push(ConversationItem::user("go"));
+        }
+        let mut v = reloaded_child_at_stream_start(items);
+        v.apply_event(&child_failure_event("p-dup-live"));
+        v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+            prompt_id: "next".into(),
+            text: "go".into(),
+            skill_name: None,
+        }));
+        v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+            text: "two".into(),
+        }));
+        v.draw().unwrap();
+        open_selected_row(&mut v, OPEN_AGENT);
+        assert_child_failures(&v, 1);
+        assert_eq!(child_replay_parts(&v), ["go", "<failure>", "go", "two"]);
+    }
+}
+
+#[test]
+fn subagent_detail_merges_each_failed_stream_with_its_own_persisted_prompt() {
+    for retry_output in [false, true] {
+        let mut v = reloaded_child_at_stream_start(vec![
+            ConversationItem::user("go"),
+            ConversationItem::user("retry"),
+        ]);
+        v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+            text: "one".into(),
+        }));
+        v.apply_event(&child_failure_event("p-dup-live"));
+        v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+            prompt_id: "next".into(),
+            text: "retry".into(),
+            skill_name: None,
+        }));
+        let mut expected = vec!["go", "one", "<failure>", "retry"];
+        if retry_output {
+            v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+                text: "two".into(),
+            }));
+            expected.push("two");
+        }
+        v.apply_event(&child_failure_event("next"));
+        expected.push("<failure>");
+        v.draw().unwrap();
+        open_selected_row(&mut v, OPEN_AGENT);
+        assert_child_failures(&v, 2);
+        assert_eq!(child_replay_parts(&v), expected);
+    }
+}
+
+#[test]
+fn subagent_detail_keeps_an_interrupted_sample_after_a_persisted_sample() {
+    let mut v = reloaded_child_at_stream_start(vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant("saved", vec![]),
+        ConversationItem::user("retry"),
+    ]);
+    for text in ["saved", "partial"] {
+        v.apply_event(&child_stream_event(SessionEvent::StreamStarted));
+        v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+            text: text.into(),
+        }));
+    }
+    v.apply_event(&child_failure_event("p-dup-live"));
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "next".into(),
+        text: "retry".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_failure_event("next"));
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert_eq!(
+        child_replay_parts(&v),
+        ["go", "saved", "partial", "<failure>", "retry", "<failure>"]
+    );
+}
+
+#[test]
+fn subagent_detail_keeps_the_interruption_after_a_saved_tool_result() {
+    let mut v = reloaded_child_at_stream_start(vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant(
+            "checking",
+            vec![protocol::ToolCall {
+                id: "check".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"echo saved"}"#.into(),
+            }],
+        ),
+        ConversationItem::tool_result("check", "saved"),
+        ConversationItem::user("retry"),
+    ]);
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "checking".into(),
+    }));
+    v.apply_event(&child_stream_event(prepared("check", "bash", "echo saved")));
+    v.apply_event(&child_stream_event(finished(
+        "check", "bash", true, "saved",
+    )));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "interrupted".into(),
+    }));
+    v.apply_event(&child_failure_event("p-dup-live"));
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "next".into(),
+        text: "retry".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_failure_event("next"));
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert_eq!(
+        child_replay_parts(&v),
+        [
+            "go",
+            "checking",
+            "interrupted",
+            "<failure>",
+            "retry",
+            "<failure>"
+        ]
+    );
+    let entries = v.active_subagent_view().unwrap().transcript.entries();
+    assert!(matches!(
+        entries.get(2),
+        Some(TranscriptEntry::Tool { output, .. }) if output == "saved"
+    ));
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry, TranscriptEntry::Tool { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn subagent_detail_keeps_the_failure_when_partial_output_is_already_on_disk() {
+    let mut v = reloaded_child_at_stream_start(vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant("partial output", vec![]),
+    ]);
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "partial output".into(),
+    }));
+    v.apply_event(&child_failure_event("p-dup-live"));
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert_child_failures(&v, 1);
+    let detail = buffer_text(&v);
+    assert_eq!(detail.matches("partial output").count(), 1, "{detail}");
+    assert!(detail.find("partial output").unwrap() < detail.find("request timed out").unwrap());
+}
+
+#[test]
+fn subagent_detail_replays_a_failure_before_the_next_persisted_reply() {
+    check_replayed_failure_order(false);
+}
+
+#[test]
+fn subagent_detail_preserves_failure_order_across_a_persisted_tool_call() {
+    check_replayed_failure_order(true);
+}
+
+fn check_replayed_failure_order(with_tool: bool) {
+    let mut items = vec![
+        ConversationItem::user("go"),
+        ConversationItem::assistant("partial output", vec![]),
+        ConversationItem::user("retry"),
+    ];
+    if with_tool {
+        items.push(ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "check".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"notes.txt"}"#.into(),
+            }],
+        ));
+        items.push(ConversationItem::tool_result("check", "saved contents"));
+    }
+    items.push(ConversationItem::assistant("recovered", vec![]));
+    let mut v = reloaded_child_at_stream_start(items);
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "partial output".into(),
+    }));
+    v.apply_event(&child_failure_event("p-dup-live"));
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "next".into(),
+        text: "retry".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "recovered".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "next".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "recovered".into(),
+        },
+    }));
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert_child_failures(&v, 1);
+    let detail = buffer_text(&v);
+    assert_eq!(detail.matches("recovered").count(), 1, "{detail}");
+    let failure = detail.find("request timed out").unwrap();
+    assert!(detail.find("partial output").unwrap() < failure, "{detail}");
+    assert!(failure < detail.find("retry").unwrap(), "{detail}");
+    if with_tool {
+        assert_eq!(detail.matches("notes.txt").count(), 1, "{detail}");
+    }
+}
+
+#[test]
+fn subagent_detail_restores_a_redacted_failure_from_an_unloaded_snapshot() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![ConversationItem::user("check the build")]),
+    })));
+    push_parent_row(&mut v);
+    let mut failed = running_snapshot(AgentStatus::Errored);
+    failed.resident = false;
+    failed.message = Some(CHILD_FAILURE.into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: failed });
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert!(!v.active_subagent_view().unwrap().is_live());
+    assert!(buffer_has(&v, "check the build"));
+    assert_child_failures(&v, 1);
+}
+
+#[test]
+fn subagent_detail_keeps_a_live_failure_when_frozen_and_upgraded_in_place() {
+    for via_list in [false, true] {
+        let reader = Arc::new(MockReloadTranscriptReader {
+            items: std::sync::Mutex::new(vec![ConversationItem::user("check the build")]),
+        });
+        let mut v = TuiView::headless_for_test(100, 32);
+        v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+        push_parent_row(&mut v);
+        v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+        v.draw().unwrap();
+        open_selected_row(&mut v, OPEN_AGENT);
+        v.apply_event(&child_failure_event("turn-1"));
+        v.draw().unwrap();
+        assert_child_failures(&v, 1);
+
+        let mut failed = running_snapshot(AgentStatus::Errored);
+        failed.resident = false;
+        failed.message = Some(CHILD_FAILURE.into());
+        if via_list {
+            v.set_subagents(std::slice::from_ref(&failed));
+        } else {
+            v.apply_event(&SessionEvent::SubagentUpdated {
+                snapshot: failed.clone(),
+            });
+        }
+        v.apply_event(&SessionEvent::SubagentUpdated { snapshot: failed });
+        v.draw().unwrap();
+        assert!(!v.active_subagent_view().unwrap().is_live());
+        assert_child_failures(&v, 1);
+
+        reader
+            .items
+            .lock()
+            .unwrap()
+            .push(ConversationItem::user("retry"));
+        let mut running = running_snapshot(AgentStatus::Running);
+        running.active_turn_id = Some("turn-2".into());
+        v.apply_event(&SessionEvent::SubagentUpdated { snapshot: running });
+        v.upgrade_replayed_subagent_view_to_live(OPEN_AGENT_SID, OPEN_AGENT);
+        v.draw().unwrap();
+        assert!(v.active_subagent_view().unwrap().is_live());
+        assert_child_failures(&v, 1);
+        let expected = ["check the build", "<failure>", "retry"];
+        assert_eq!(child_replay_parts(&v), expected);
+        v.apply_event(&child_failure_event("turn-1"));
+        assert_eq!(child_replay_parts(&v), expected);
+        v.close_subagent_view();
+        v.open_live_subagent(OPEN_AGENT.into());
+        v.draw().unwrap();
+        assert_child_failures(&v, 1);
+        assert_eq!(child_replay_parts(&v), expected);
+    }
+}
+
+#[test]
+fn subagent_detail_does_not_reuse_a_frozen_prompt_for_a_live_retry() {
+    let mut v = TuiView::headless_for_test(100, 32);
+    v.bind_subagent_reader(Some(Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![ConversationItem::user("go")]),
+    })));
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    v.open_live_subagent(OPEN_AGENT.into());
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "turn-1".into(),
+        text: "go".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_failure_event("turn-1"));
+    let mut failed = running_snapshot(AgentStatus::Errored);
+    failed.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: failed });
+    let mut running = running_snapshot(AgentStatus::Running);
+    running.active_turn_id = Some("turn-2".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: running });
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "turn-2".into(),
+        text: "go".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "two".into(),
+    }));
+    v.upgrade_replayed_subagent_view_to_live(OPEN_AGENT_SID, OPEN_AGENT);
+    assert_eq!(child_replay_parts(&v), ["go", "<failure>", "go", "two"]);
+}
+
+#[test]
+fn subagent_detail_keeps_snapshot_failure_through_upgrade_retry_and_reopen() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![ConversationItem::user("check the build")]),
+    });
+    let mut v = TuiView::headless_for_test(100, 32);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    let mut failed = running_snapshot(AgentStatus::Errored);
+    failed.resident = false;
+    failed.message = Some(CHILD_FAILURE.into());
+    let unloaded = SessionEvent::SubagentUpdated {
+        snapshot: failed.clone(),
+    };
+    v.apply_event(&unloaded);
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert_child_failures(&v, 1);
+
+    v.apply_event(&unloaded);
+    v.set_subagents(&[failed]);
+    let mut running = running_snapshot(AgentStatus::Running);
+    running.active_turn_id = Some("turn-2".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: running });
+    v.upgrade_replayed_subagent_view_to_live(OPEN_AGENT_SID, OPEN_AGENT);
+    v.draw().unwrap();
+    assert!(v.active_subagent_view().unwrap().is_live());
+    assert_child_failures(&v, 1);
+
+    v.apply_event(&child_failure_event("turn-1"));
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "turn-2".into(),
+        text: "try again".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "recovered".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "turn-2".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "recovered".into(),
+        },
+    }));
+    reader.items.lock().unwrap().extend([
+        ConversationItem::user("try again"),
+        ConversationItem::assistant("recovered", vec![]),
+    ]);
+    v.draw().unwrap();
+    assert_child_failures(&v, 1);
+    v.close_subagent_view();
+    v.open_live_subagent(OPEN_AGENT.into());
+    v.draw().unwrap();
+    assert_child_failures(&v, 1);
+    let detail = buffer_text(&v);
+    for text in ["check the build", "try again", "recovered"] {
+        assert_eq!(detail.matches(text).count(), 1, "{detail}");
+    }
+    let failure = detail.find("request timed out").unwrap();
+    assert!(
+        detail.find("check the build").unwrap() < failure,
+        "{detail}"
+    );
+    assert!(failure < detail.find("try again").unwrap(), "{detail}");
+
+    v.close_subagent_view();
+    let mut replacement = running_snapshot(AgentStatus::Running);
+    replacement.session_id = deterministic_uuid("replacement");
+    v.set_subagents(&[replacement]);
+    v.open_live_subagent(OPEN_AGENT.into());
+    v.draw().unwrap();
+    assert_child_failures(&v, 0);
+}
+
+#[test]
+fn subagent_detail_shows_validation_failure_once_without_repeating_raw_output() {
+    for snapshot_first in [true, false] {
+        let mut v = TuiView::headless_for_test(140, 24);
+        let mut running = running_snapshot(AgentStatus::Running);
+        running.active_turn_id = Some("invalid-json".into());
+        v.set_subagents(&[running]);
+        v.open_live_subagent(OPEN_AGENT.into());
+        v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+            prompt_id: "invalid-json".into(),
+            text: "review".into(),
+            skill_name: None,
+        }));
+        v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+            text: "not-json".into(),
+        }));
+        let mut failed = running_snapshot(AgentStatus::Errored);
+        failed.last_turn_id = Some("invalid-json".into());
+        failed.message = Some(
+            "Structured output validation failed for role 'reviewer': expected object \
+             api_key=sk-live-SECRET\nRaw output:\nnot-json"
+                .into(),
+        );
+        let update = SessionEvent::SubagentUpdated { snapshot: failed };
+        let completed = child_stream_event(SessionEvent::TurnEnded {
+            prompt_id: "invalid-json".into(),
+            outcome: TurnOutcome::Completed {
+                final_text: "not-json".into(),
+            },
+        });
+        if snapshot_first {
+            v.apply_event(&update);
+            v.apply_event(&completed);
+        } else {
+            v.apply_event(&completed);
+            let mut stale = running_snapshot(AgentStatus::Errored);
+            stale.last_turn_id = Some("other-turn".into());
+            stale.message = Some("unrelated error".into());
+            v.apply_event(&SessionEvent::SubagentUpdated { snapshot: stale });
+            v.apply_event(&update);
+        }
+        for reopen in [false, true] {
+            if reopen {
+                v.apply_event(&update);
+                v.close_subagent_view();
+                v.open_live_subagent(OPEN_AGENT.into());
+            }
+            v.draw().unwrap();
+            let detail = buffer_text(&v);
+            assert_eq!(detail.matches("not-json").count(), 1, "{detail}");
+            assert_eq!(detail.matches("expected object").count(), 1, "{detail}");
+            assert!(!detail.contains("SECRET") && !detail.contains("Raw output"));
+            let entries = v.active_subagent_view().unwrap().transcript.entries();
+            let errors: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    TranscriptEntry::System {
+                        kind: SystemKind::Error,
+                        text,
+                        ..
+                    } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("validation failed"));
+            assert!(errors[0].contains("expected object"));
+            for excluded in ["not-json", "Raw output", "SECRET"] {
+                assert!(!errors[0].contains(excluded), "{errors:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn subagent_replay_forward_cursor_does_not_swallow_duplicate_live_progress() {
     let mut v = reloaded_child_at_stream_start(vec![
@@ -6949,6 +7540,157 @@ fn subagent_ctrl_c_targets_active_child_even_with_other_agent_ask_open_and_list_
 }
 
 #[test]
+fn subagent_detail_status_and_stop_follow_the_active_child() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    let now = Instant::now();
+    v.turn_status.begin_turn(now);
+    v.turn_status
+        .apply_event(&prepared("root-tool", "bash", "parent build"), now);
+    let frame = now + Duration::from_secs(421);
+    let mut child = snapshot("worker", AgentStatus::Running);
+    child.active_turn_id = Some("child-turn".into());
+    child.activity_name = Some("read_file".into());
+    child.activity_summary = Some("child.rs".into());
+    child.segment_started_at =
+        Some((chrono::Utc::now() - chrono::Duration::seconds(121)).to_rfc3339());
+    v.set_subagents(std::slice::from_ref(&child));
+    v.open_live_subagent(child.canonical_path.clone());
+    v.draw_at(frame).unwrap();
+
+    let detail = buffer_text(&v);
+    assert!(detail.contains("Parent session active"), "{detail}");
+    assert!(!detail.contains("parent build"), "{detail}");
+    assert!(!detail.contains("7m 01s"), "{detail}");
+    assert!(detail.contains("child.rs"), "{detail}");
+    let header = row_text(&v, "worker");
+    assert!(header.contains("2m "), "{header}");
+    assert!(header.contains("Ctrl+C stop"), "{header}");
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(InputEvent::SubagentCancel {
+            root_session_id: child.root_session_id,
+            session_id: child.session_id,
+            agent_path: child.canonical_path,
+            expected_turn_id: child.active_turn_id,
+        })
+    );
+    v.draw_at(frame).unwrap();
+    assert!(buffer_has(&v, "Stopping…"));
+    assert!(!buffer_has(&v, "Ctrl+C stop"), "{}", buffer_text(&v));
+
+    v.close_subagent_view();
+    v.draw_at(frame).unwrap();
+    let parent = buffer_text(&v);
+    assert!(parent.contains("parent build"), "{parent}");
+    assert!(parent.contains("7m 01s"), "{parent}");
+    assert!(parent.contains("Ctrl+C stop"), "{parent}");
+}
+
+#[test]
+fn subagent_detail_clears_finished_tool_from_header_while_text_continues() {
+    let mut v = TuiView::headless_for_test(120, 24);
+    let mut child = running_snapshot(AgentStatus::Running);
+    child.active_turn_id = Some("turn-1".into());
+    v.set_subagents(std::slice::from_ref(&child));
+    v.open_live_subagent(OPEN_AGENT.into());
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "turn-1".into(),
+        text: "compare files".into(),
+        skill_name: None,
+    }));
+    for (id, path) in [("first", "old.rs"), ("second", "current.rs")] {
+        child.activity_name = Some("read_file".into());
+        child.activity_summary = Some(path.into());
+        v.apply_event(&SessionEvent::SubagentUpdated {
+            snapshot: child.clone(),
+        });
+        v.apply_event(&child_stream_event(SessionEvent::ToolStarted {
+            call_id: id.into(),
+            name: "read_file".into(),
+            summary: path.into(),
+            display: None,
+        }));
+    }
+    v.apply_event(&child_stream_event(finished(
+        "first",
+        "read_file",
+        true,
+        "old",
+    )));
+    v.draw().unwrap();
+    assert!(row_text(&v, "aa11fd156033").contains("current.rs"));
+
+    v.apply_event(&child_stream_event(finished(
+        "second",
+        "read_file",
+        true,
+        "new",
+    )));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "comparing results".into(),
+    }));
+    v.set_subagents(&[child]);
+    v.draw().unwrap();
+    let header = row_text(&v, "aa11fd156033");
+    assert!(header.contains("Ctrl+C stop"), "{header}");
+    assert!(!header.contains("current.rs"), "{header}");
+    assert!(
+        !header.contains(crate::tui::tool_label("read_file")),
+        "{header}"
+    );
+    assert!(buffer_has(&v, "comparing results"));
+
+    v.apply_event(&child_stream_event(SessionEvent::ToolStarted {
+        call_id: "third".into(),
+        name: "read_file".into(),
+        summary: "current.rs".into(),
+        display: None,
+    }));
+    v.draw().unwrap();
+    assert!(row_text(&v, "aa11fd156033").contains("current.rs"));
+}
+
+#[test]
+fn subagent_detail_redacts_activity_before_fitting_it_to_the_header() {
+    let mut v = TuiView::headless_for_test(160, 24);
+    let mut child = snapshot("worker", AgentStatus::Running);
+    child.active_turn_id = Some("turn-1".into());
+    child.activity_name = Some("build api_key=sk-name-SECRET".into());
+    child.activity_summary =
+        Some("\x1b[32mdeploy\x1b[0m Authorization: Bearer PRIVATE-TOKEN\n$ private command".into());
+    v.set_subagents(&[child]);
+    v.open_live_subagent("/root/worker".into());
+    v.draw().unwrap();
+    let header = row_text(&v, "worker");
+    assert!(
+        header.contains("build") && header.contains("deploy"),
+        "{header}"
+    );
+    for secret in ["SECRET", "PRIVATE-TOKEN", "private command", "[32m"] {
+        assert!(!header.contains(secret), "{header}");
+    }
+    assert!(header.contains("Ctrl+C stop"), "{header}");
+    assert!(!buffer_has(&v, "Parent session active"));
+}
+
+#[test]
+fn subagent_detail_without_an_active_turn_never_offers_to_stop_the_parent() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.begin_turn();
+    v.set_subagents(&[snapshot("worker", AgentStatus::Completed)]);
+    v.open_live_subagent("/root/worker".into());
+    v.draw().unwrap();
+    assert!(row_text(&v, "worker").contains("finished"));
+    assert!(!buffer_has(&v, "Ctrl+C stop"), "{}", buffer_text(&v));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .is_none());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Subagent is not running"));
+    assert!(!turn_idle(&v));
+}
+
+#[test]
 fn subagent_ctrl_c_requires_a_turn_identity() {
     let mut v = TuiView::headless_for_test(100, 24);
     let mut running = snapshot("/root/a", AgentStatus::Running);
@@ -7388,4 +8130,145 @@ fn changes_panel_in_subagent_shows_parent_name_or_id_and_turn_scope() {
     assert_eq!(v.input.buffer(), "subagent draft");
     assert_eq!(v.input.cursor(), cursor_before);
     assert!(v.composer_has_focus());
+}
+
+fn completed_background_task(session_id: &str, task_id: &str, code: i32) -> SessionEvent {
+    SessionEvent::TaskCompleted {
+        session_id: session_id.into(),
+        task_id: task_id.into(),
+        tool_call_id: None,
+        label: "build target".into(),
+        duration_ms: 100,
+        termination: tools::TerminationReason::Exited(code),
+        output_drain_incomplete: false,
+        cleanup_unconfirmed: false,
+        log_availability: tools::LogAvailability::Available,
+        summary: String::new(),
+        correlation: None,
+    }
+}
+
+#[tokio::test]
+async fn subagent_detail_reports_parent_and_child_task_failures_once_without_splitting_markdown() {
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = TuiView::headless_for_test(90, 24);
+    push_parent_row(&mut v);
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "```rust\nlet joined".into(),
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "joined"), "{}", v.test_backend());
+    let original = v
+        .active_subagent_view()
+        .unwrap()
+        .transcript
+        .entries()
+        .last()
+        .unwrap()
+        .id();
+
+    // Independent sessions may reuse a task id. Replaying either must not replace the other.
+    let parent = completed_background_task("dummy", "b-shared", 7);
+    let child = child_stream_event(completed_background_task(OPEN_AGENT_SID, "b-shared", 8));
+    for (event, source, status) in [
+        (&parent, "Parent", "exit 7"),
+        (&child, OPEN_AGENT, "exit 8"),
+    ] {
+        v.apply_event(event);
+        rt.apply_task_lifecycle_event(event, &mut v).await;
+        for width in [20, 24, 90] {
+            v.test_backend_mut().resize(width, 24);
+            v.handle_crossterm(Event::Resize(width, 24));
+            v.draw().unwrap();
+            assert!(buffer_has(&v, status), "{}", v.test_backend());
+            if source == "Parent" {
+                assert!(buffer_has(&v, source), "{}", v.test_backend());
+            }
+        }
+        let toast = v.toast.as_ref().unwrap();
+        assert_eq!(toast.kind, ToastKind::Danger);
+        assert!(toast.text.contains(source), "{}", toast.text);
+        assert!(v.notifications.iter().any(|(detail, kind)| {
+            *kind == ToastKind::Danger && detail.contains(source) && detail.contains(status)
+        }));
+    }
+    for event in [&parent, &child] {
+        v.apply_event(event);
+        rt.apply_task_lifecycle_event(event, &mut v).await;
+    }
+    assert_eq!(
+        v.notifications
+            .iter()
+            .filter(|(s, _)| s.contains("b-shared"))
+            .count(),
+        2
+    );
+    let records: Vec<_> = v
+        .transcript
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::System { text, .. } if text.contains("b-shared") => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].contains("exit 7"));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "value = 1;\n```".into(),
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "joinedvalue"), "{}", v.test_backend());
+    assert!(matches!(
+        v.active_subagent_view().unwrap().transcript.entries().last(),
+        Some(TranscriptEntry::Assistant { id, text, live: true, .. })
+            if *id == original && text.contains("joinedvalue")
+    ));
+    v.close_subagent_view();
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "exit 8"), "{}", v.test_backend());
+}
+
+#[tokio::test]
+async fn hidden_subagent_tasks_and_visible_successes_do_not_notify_the_parent() {
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = TuiView::headless_for_test(90, 24);
+    push_parent_row(&mut v);
+    v.set_subagents(&[running_snapshot(AgentStatus::Running)]);
+    let hidden = child_stream_event(completed_background_task(OPEN_AGENT_SID, "b-hidden", 7));
+    v.apply_event(&hidden);
+    rt.apply_task_lifecycle_event(&hidden, &mut v).await;
+    v.draw().unwrap();
+    open_selected_row(&mut v, OPEN_AGENT);
+    let mut sibling = child_stream_event(completed_background_task("other", "b-other", 8));
+    if let SessionEvent::SubagentTranscript {
+        agent_id,
+        correlation,
+        ..
+    } = &mut sibling
+    {
+        *agent_id = "other".into();
+        correlation.session_id = "other".into();
+        correlation.agent_path = "/root/other".into();
+    }
+    let success = child_stream_event(completed_background_task(OPEN_AGENT_SID, "b-ok", 0));
+    for event in [&sibling, &success] {
+        v.apply_event(event);
+        rt.apply_task_lifecycle_event(event, &mut v).await;
+    }
+    v.draw().unwrap();
+    assert!(rt.reported_completed_tasks.is_empty());
+    assert!(rt.task_completions.is_none());
+    assert!(!v
+        .notifications
+        .iter()
+        .any(|(text, _)| text.contains("build target")));
+    assert!(!buffer_has(&v, "exit 7"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "exit 8"), "{}", v.test_backend());
+    assert!(!v.transcript.entries().iter().any(|entry| matches!(
+        entry, TranscriptEntry::System { text, .. } if text.contains("build target")
+    )));
 }

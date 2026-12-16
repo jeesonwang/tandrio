@@ -186,6 +186,11 @@ pub(crate) fn highlight_hover(theme: ThemePreference, buf: &mut Buffer, rect: Re
             if cell.bg == rgb(colors.select_bg) || cell.bg == rgb(colors.slash_sel) {
                 cell.modifier.insert(Modifier::UNDERLINED);
             } else {
+                // The normal dim foreground loses contrast on the hover fill.
+                // Preserve search matches, badges and other semantic colors.
+                if cell.fg == rgb(colors.dim) && cell.bg == rgb(colors.background) {
+                    cell.set_fg(rgb(colors.fg_secondary));
+                }
                 cell.set_bg(rgb(colors.permission_hover));
             }
         }
@@ -846,7 +851,11 @@ pub fn modal_list_row_line_with(
         )
     };
     let highlight_query = if selected { "" } else { query };
-    let right_style = Style::default().fg(rgb(colors.dim));
+    let right_style = Style::default().fg(rgb(if selected {
+        colors.fg_secondary
+    } else {
+        colors.dim
+    }));
 
     let mut spans = Vec::new();
     spans.push(Span::styled(slot.to_string(), glyph_style));
@@ -1764,7 +1773,11 @@ mod tests {
             .iter()
             .find(|span| span.content.contains("just now"))
             .expect("meta");
-        assert_eq!(meta.style.fg, Some(rgb(DIM)), "{meta:?}");
+        assert_eq!(
+            meta.style.fg,
+            Some(rgb(ThemePreference::Oscura.colors().fg_secondary)),
+            "{meta:?}"
+        );
     }
 
     #[test]

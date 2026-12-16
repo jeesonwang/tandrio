@@ -21,8 +21,8 @@ pub struct SettingsSnapshot {
     pub permission_auto: bool,
     pub permission_limited: bool,
     pub follow_up: FollowUpBehavior,
-    pub startup_model: String,
-    pub startup_choices: Vec<String>,
+    pub startup_model: StartupWrite,
+    pub startup_choices: Vec<StartupWrite>,
     pub threshold: u8,
     pub run_edit: RunEditCards,
     pub show_timestamps: ShowTimestamps,
@@ -75,7 +75,7 @@ pub fn description(id: SettingId) -> &'static str {
 pub enum SettingChoice {
     Permission(shell::PermissionMode),
     FollowUp(FollowUpBehavior),
-    StartupModel(String),
+    StartupModel(StartupWrite),
     Threshold(u8),
     RunEdit(RunEditCards),
     Theme(ThemePreference),
@@ -215,11 +215,40 @@ pub struct StartupWrite {
     pub clear_provider: bool,
 }
 
-fn startup_choice_label(route_name: &str, model_id: &str, implicit: bool) -> String {
-    if implicit {
-        model_id.to_string()
-    } else {
-        format!("{model_id} [{route_name}]")
+impl From<&str> for StartupWrite {
+    fn from(model_id: &str) -> Self {
+        Self {
+            model_id: model_id.to_owned(),
+            provider: None,
+            clear_provider: true,
+        }
+    }
+}
+
+impl StartupWrite {
+    /// A bare ID with a slash can be parsed as a route, even when the named
+    /// provider was skipped. An explicit provider keeps the entire ID literal.
+    pub(crate) fn file_provider(&self) -> Option<&str> {
+        self.provider
+            .as_deref()
+            .or_else(|| (self.clear_provider && self.model_id.contains('/')).then_some("default"))
+    }
+
+    pub(crate) fn listed_in(&self, catalog: &ProviderCatalog) -> bool {
+        let implicit = catalog_is_implicit_only(catalog);
+        self.clear_provider == implicit
+            && catalog.providers.iter().any(|route| {
+                (!implicit).then_some(route.route_name.as_str()) == self.provider.as_deref()
+                    && route.models.iter().any(|model| model.id == self.model_id)
+            })
+    }
+
+    /// A label is presentation only. A literal model ID can include a provider suffix.
+    pub fn label(&self) -> String {
+        match &self.provider {
+            Some(provider) => format!("{} [{provider}]", self.model_id),
+            None => self.model_id.clone(),
+        }
     }
 }
 
@@ -227,94 +256,42 @@ pub fn startup_selection(
     file_model: &str,
     file_provider: Option<&str>,
     catalog: &ProviderCatalog,
-) -> (String, Vec<String>, Vec<StartupWrite>) {
+) -> (StartupWrite, Vec<StartupWrite>) {
     let implicit = catalog_is_implicit_only(catalog);
-    let mut labels = Vec::new();
-    let mut writes = Vec::new();
+    let mut choices = Vec::new();
     for provider in &catalog.providers {
         for model in &provider.models {
-            labels.push(startup_choice_label(
-                &provider.route_name,
-                &model.id,
-                implicit,
-            ));
-            writes.push(StartupWrite {
+            choices.push(StartupWrite {
                 model_id: model.id.clone(),
-                provider: if implicit {
-                    None
-                } else {
-                    Some(provider.route_name.clone())
-                },
+                provider: (!implicit).then(|| provider.route_name.clone()),
                 clear_provider: implicit,
             });
         }
     }
-    if !implicit {
-        if let Some(provider) = file_provider
-            .map(str::trim)
-            .filter(|provider| !provider.is_empty())
-        {
-            let pair_in_catalog = catalog.providers.iter().any(|candidate| {
-                candidate.route_name == provider
-                    && candidate.models.iter().any(|model| model.id == file_model)
-            });
-            if !pair_in_catalog {
-                let file_label = startup_choice_label(provider, file_model, false);
-                if !labels.iter().any(|label| label == &file_label) {
-                    labels.insert(0, file_label.clone());
-                    writes.insert(
-                        0,
-                        StartupWrite {
-                            model_id: file_model.to_string(),
-                            provider: Some(provider.to_string()),
-                            clear_provider: false,
-                        },
-                    );
-                }
-                return (file_label, labels, writes);
-            }
-            let selected = startup_choice_label(provider, file_model, false);
-            return (selected, labels, writes);
-        }
-        let mut matched_routes = Vec::new();
-        for provider in &catalog.providers {
-            if provider.models.iter().any(|model| model.id == file_model) {
-                matched_routes.push(provider.route_name.as_str());
-            }
-        }
-        if matched_routes.len() == 1 {
-            let selected = startup_choice_label(matched_routes[0], file_model, false);
-            return (selected, labels, writes);
-        }
-    }
-    let file_label = match file_provider {
-        Some(provider) if !implicit && !provider.is_empty() => {
-            startup_choice_label(provider, file_model, false)
-        }
-        _ => file_model.to_string(),
+    let mut current = StartupWrite {
+        model_id: file_model.to_owned(),
+        provider: None,
+        clear_provider: implicit,
     };
-    if !labels.iter().any(|label| label == &file_label) {
-        labels.insert(0, file_label.clone());
-        writes.insert(
-            0,
-            StartupWrite {
-                model_id: file_model.to_string(),
-                provider: None,
-                clear_provider: implicit,
-            },
-        );
+    if !implicit {
+        if let Some(provider) = file_provider.map(str::trim).filter(|id| !id.is_empty()) {
+            current.provider = Some(provider.to_owned());
+        } else {
+            let mut matches = choices
+                .iter()
+                .filter(|choice| choice.model_id == file_model);
+            if let (Some(unique), None) = (matches.next(), matches.next()) {
+                current = unique.clone();
+            }
+        }
     }
-    (file_label, labels, writes)
+    ensure_startup_choice(&mut choices, &current);
+    (current, choices)
 }
 
-pub fn startup_choices(file_model: &str, catalog_ids: &[String]) -> Vec<String> {
-    if catalog_ids.iter().any(|id| id == file_model) {
-        catalog_ids.to_vec()
-    } else {
-        let mut choices = Vec::with_capacity(catalog_ids.len() + 1);
-        choices.push(file_model.to_string());
-        choices.extend_from_slice(catalog_ids);
-        choices
+pub fn ensure_startup_choice(choices: &mut Vec<StartupWrite>, current: &StartupWrite) {
+    if !choices.contains(current) {
+        choices.insert(0, current.clone());
     }
 }
 
@@ -379,7 +356,7 @@ mod tests {
         snap = cycle(&snap, SettingId::FollowUp);
         assert_eq!(snap.follow_up, FollowUpBehavior::Steer);
         snap = cycle(&snap, SettingId::StartupModel);
-        assert_eq!(snap.startup_model, "gpt-5-mini");
+        assert_eq!(snap.startup_model.model_id, "gpt-5-mini");
         snap = cycle(&snap, SettingId::Threshold);
         assert_eq!(snap.threshold, 90);
         snap = cycle(&snap, SettingId::RunEdit);
@@ -421,8 +398,12 @@ mod tests {
 
     #[test]
     fn settings_startup_choices_keep_unknown_file_model_first() {
-        let choices = startup_choices("custom", &["gpt-5".into(), "gpt-5-mini".into()]);
-        assert_eq!(choices, vec!["custom", "gpt-5", "gpt-5-mini"]);
+        let mut choices = vec!["gpt-5".into(), "gpt-5-mini".into()];
+        ensure_startup_choice(&mut choices, &"custom".into());
+        assert_eq!(
+            choices,
+            ["custom", "gpt-5", "gpt-5-mini"].map(StartupWrite::from)
+        );
     }
 
     #[test]
@@ -438,19 +419,13 @@ mod tests {
             implicit_context_window: None,
             implicit_max_completion_tokens: None,
         };
-        let (selected, labels, writes) = startup_selection("gpt-5", None, &catalog);
-        assert_eq!(selected, "gpt-5 [openai]");
-        assert!(
-            !labels.iter().any(|label| label == "gpt-5"),
-            "unique bare id must not be inserted as a missing row: {labels:?}"
-        );
-        let index = labels
-            .iter()
-            .position(|label| label == "gpt-5 [openai]")
-            .expect("qualified row");
-        assert_eq!(writes[index].provider.as_deref(), Some("openai"));
-        assert_eq!(writes[index].model_id, "gpt-5");
-        assert!(!writes[index].clear_provider);
+        let (selected, choices) = startup_selection("gpt-5", None, &catalog);
+        assert_eq!(selected.label(), "gpt-5 [openai]");
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[1], selected);
+        assert_eq!(selected.provider.as_deref(), Some("openai"));
+        assert_eq!(selected.model_id, "gpt-5");
+        assert!(!selected.clear_provider);
 
         let ambiguous = ProviderCatalog {
             prompt_cache_enabled: true,
@@ -463,9 +438,9 @@ mod tests {
             implicit_context_window: None,
             implicit_max_completion_tokens: None,
         };
-        let (selected, labels, _) = startup_selection("gpt-5", None, &ambiguous);
-        assert_eq!(selected, "gpt-5");
-        assert_eq!(labels[0], "gpt-5");
+        let (selected, choices) = startup_selection("gpt-5", None, &ambiguous);
+        assert_eq!(selected.label(), "gpt-5");
+        assert_eq!(choices[0], selected);
     }
 
     #[test]
@@ -481,13 +456,13 @@ mod tests {
             implicit_context_window: None,
             implicit_max_completion_tokens: None,
         };
-        let (selected, labels, writes) = startup_selection("gpt-5", Some("anthropic"), &catalog);
-        assert_eq!(selected, "gpt-5 [anthropic]");
-        assert_eq!(labels[0], "gpt-5 [anthropic]");
+        let (selected, writes) = startup_selection("gpt-5", Some("anthropic"), &catalog);
+        assert_eq!(selected.label(), "gpt-5 [anthropic]");
+        assert_eq!(writes[0], selected);
         assert_eq!(writes[0].provider.as_deref(), Some("anthropic"));
         assert_eq!(writes[0].model_id, "gpt-5");
         assert!(!writes[0].clear_provider);
-        assert_ne!(selected, "gpt-5 [openai]");
+        assert_ne!(selected.label(), "gpt-5 [openai]");
     }
 
     fn startup_provider(route: &str, model_id: &str) -> crate::config::ProviderDefinition {

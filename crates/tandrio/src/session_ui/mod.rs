@@ -4152,7 +4152,7 @@ models = [{ id = "a-model" }]
         task_completions: None,
         startup_model: "a-model".into(),
         startup_choices: vec!["a-model".into()],
-        startup_writes: Vec::new(),
+        startup_catalog_loaded: false,
         images_omitted_noted: false,
         theme: ThemePreference::Oscura,
         run_edit: RunEditCards::Expanded,

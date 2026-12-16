@@ -123,6 +123,11 @@ impl TuiView {
 
     pub(super) fn finish_queue_edit(&mut self, then: QueueEditThen) -> Option<InputEvent> {
         let draft = self.input_draft();
+        // Queue edits save the literal draft, including any trailing backslash.
+        if super::super::input_box::invalid_mention_ranges(&draft.text, &draft.image_spans) {
+            self.invalid_range_notice();
+            return None;
+        }
         if draft.text.trim().is_empty() {
             return None;
         }
@@ -165,6 +170,7 @@ impl TuiView {
     }
 
     pub(super) fn composer_submit_event(&mut self) -> Option<InputEvent> {
+        self.validate_mention_ranges()?;
         if !self.subagent_view_stack.is_empty() {
             return self.submit_subagent_composer();
         }

@@ -24,6 +24,30 @@ pub(super) struct FrameCommit {
 }
 
 impl TuiView {
+    /// A confirmation belongs to the exact card that was painted, including
+    /// the target chosen in the rewind picker.
+    pub(super) fn note_confirmation_frame(&mut self, card_visible: bool, action_visible: bool) {
+        let (selected, paint) = if let Some(delete) = self.overlays.delete.as_mut() {
+            (delete.selected, &mut delete.paint)
+        } else if let Some(RewindState::Confirm {
+            selected, paint, ..
+        }) = self.overlays.rewind.as_mut()
+        {
+            (*selected, paint)
+        } else {
+            return;
+        };
+        if !card_visible {
+            *paint = Default::default();
+            return;
+        }
+        let now = Instant::now();
+        paint.card_at.get_or_insert(now);
+        paint.action_at = action_visible.then(|| paint.action_at.unwrap_or(now));
+        paint.selected_at =
+            (action_visible && selected == 0).then(|| paint.selected_at.unwrap_or(now));
+    }
+
     /// Revoke activation and demand immediately, retaining committed geometry
     /// and the rail gesture capture until its release.
     pub(super) fn invalidate_rail_frame(&mut self) {
@@ -34,12 +58,26 @@ impl TuiView {
         self.rail_has_elapsed_rows = false;
     }
 
+    pub(crate) fn invalidate_permission_review(&mut self) {
+        self.permission_press = None;
+        self.last_permission_click = None;
+        if let Some(state) = self.permission.as_mut() {
+            state.review_presented_at = None;
+        }
+    }
+
     pub(super) fn invalidate_unpainted_frame(&mut self) {
         self.invalidate_rail_frame();
+        self.note_confirmation_frame(false, false);
+        self.invalidate_permission_review();
         self.permission_frame_drawn = false;
         self.queue_interrupt = None;
         self.overlays.modal_chrome.resume_delete_target = None;
         self.overlays.modal_chrome.resume_delete_presented_at = None;
+        self.overlays.modal_list.settings_parent_presented_at = None;
+        if let Some(picker) = self.overlays.modal_list.setting_picker.as_mut() {
+            picker.rows_presented_at = None;
+        }
         self.dirty = true;
     }
 
@@ -74,6 +112,39 @@ impl TuiView {
         }
         self.overlays.modal_chrome = chrome;
         self.overlays.modal_list = modal_list;
+        if let Some(skills) = self.overlays.skills.as_mut() {
+            let chrome = &self.overlays.modal_chrome;
+            if self.permission.is_none()
+                && self.overlays.delete.is_none()
+                && self.overlays.rewind.is_none()
+                && chrome.popup_area.is_some()
+                && (skills.items.is_empty() || chrome.search_bar_rect.is_some())
+            {
+                skills.input_since.get_or_insert_with(Instant::now);
+            }
+        }
+        if self.overlays.settings.is_some() {
+            let chrome = &self.overlays.modal_chrome;
+            let visible = self.permission.is_none()
+                && self.overlays.delete.is_none()
+                && self.overlays.rewind.is_none()
+                && chrome.popup_area.is_some();
+            let list = &mut self.overlays.modal_list;
+            if visible && chrome.picker_viewport.is_some_and(|area| !area.is_empty()) {
+                list.note_picker_painted();
+            }
+            let presented_at = if let Some(picker) = list.setting_picker.as_mut() {
+                &mut picker.rows_presented_at
+            } else {
+                &mut list.settings_parent_presented_at
+            };
+            if !visible || self.geometry.modal_row_hits != modal_row_hits {
+                *presented_at = None;
+            }
+            if visible {
+                presented_at.get_or_insert_with(Instant::now);
+            }
+        }
         self.geometry.modal_row_hits = modal_row_hits;
         if let Some((wrap_width, list_scroll)) = tasks_sync {
             if let Some(tasks) = self.overlays.tasks.as_ref() {

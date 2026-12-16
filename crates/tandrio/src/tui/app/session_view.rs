@@ -534,7 +534,7 @@ impl SessionView for TuiView {
     }
 
     fn set_permission_guidance(&mut self, prompt_id: uuid::Uuid, active: bool) {
-        let Some(state) = self.permission.as_mut() else {
+        let Some(state) = self.permission.as_ref() else {
             return;
         };
         if state.prompt_id != Some(prompt_id) || state.guidance_active == active {
@@ -543,11 +543,7 @@ impl SessionView for TuiView {
         if active && !state.can_guide {
             return;
         }
-        state.guidance_active = active;
-        state.hovered = None;
-        self.permission_text_selection = None;
-        self.permission_press = None;
-        self.last_permission_click = None;
+        permission_overlay::set_guidance_active(self, active);
         self.dirty = true;
     }
 
@@ -1223,8 +1219,97 @@ impl SessionView for TuiView {
         self.show_background_notice(text);
     }
 
+    fn shows_subagent_tasks(&self, owner: &shell::AgentEventCorrelation) -> bool {
+        self.active_subagent_view().is_some_and(|child| {
+            child.live
+                && (self.root_session_id.is_empty()
+                    || self.root_session_id == owner.root_session_id)
+                && if child.session_id.is_empty() {
+                    child.agent_path == owner.agent_path
+                } else {
+                    child.session_id == owner.session_id
+                }
+        })
+    }
+
+    fn background_task_error(
+        &mut self,
+        text: &str,
+        summary: &str,
+        exit_code: Option<i32>,
+        subagent: Option<&shell::AgentEventCorrelation>,
+    ) {
+        use notifications::{NoticeSource, TaskOrigin};
+
+        let message = tools::redact_display_text(text);
+        let streaming = matches!(
+            self.transcript.entries().last(),
+            Some(
+                TranscriptEntry::Assistant { live: true, .. }
+                    | TranscriptEntry::Thought { live: true, .. }
+            )
+        );
+        if subagent.is_none() && !streaming {
+            self.system(&message, SystemKind::Error);
+            if self.active_subagent_view().is_none() {
+                return;
+            }
+        }
+        let summary = tools::redact_display_text(summary);
+        let (origin, summary, message) = match (subagent, self.active_subagent_view()) {
+            (Some(_), Some(view)) => {
+                // Keep the reason ahead of a potentially long path in the child's own view.
+                let path = tools::redact_display_text(&view.agent_path);
+                (
+                    TaskOrigin::Subagent {
+                        session_id: view.session_id.clone(),
+                        path: view.agent_path.clone(),
+                    },
+                    format!("{summary} · {path}"),
+                    format!("{path} · {message}"),
+                )
+            }
+            (Some(_), None) => return,
+            (None, Some(_)) => {
+                let (origin, source) = if self.subagent_view_stack.len() == 1 {
+                    (TaskOrigin::Parent, "Parent")
+                } else {
+                    (TaskOrigin::Root, "Root")
+                };
+                (
+                    origin,
+                    format!("{source} · {summary}"),
+                    format!("{source} · {message}"),
+                )
+            }
+            (None, None) => (TaskOrigin::Local, summary, message),
+        };
+        self.post_notice_with_detail(
+            &summary,
+            &message,
+            Duration::from_secs(4),
+            ToastKind::Danger,
+            NoticeSource::TaskFailure { origin, exit_code },
+        );
+    }
+
     fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
         self.show_toast(text, duration, kind);
+    }
+
+    fn setting_toast(
+        &mut self,
+        id: crate::settings_menu::SettingId,
+        text: &str,
+        duration: Duration,
+        kind: ToastKind,
+    ) {
+        self.post_notice(
+            text,
+            duration,
+            kind,
+            notifications::NoticeSource::Setting(id),
+        );
     }
 
     fn hosts_overlays(&self) -> bool {

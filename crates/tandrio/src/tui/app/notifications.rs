@@ -9,11 +9,41 @@ fn is_error_notice(text: &str, kind: ToastKind) -> bool {
     kind == ToastKind::Danger && text != super::super::permission_toggle_notice(true, true)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NoticeSource {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NoticeSource {
     User,
+    Setting(crate::settings_menu::SettingId),
     Background,
+    TaskFailure {
+        origin: TaskOrigin,
+        exit_code: Option<i32>,
+    },
     PermissionShortcut(uuid::Uuid),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TaskOrigin {
+    Local,
+    Parent,
+    Root,
+    Subagent { session_id: String, path: String },
+}
+
+impl TaskOrigin {
+    fn compact_exit(&self, exit: &str, width: usize) -> String {
+        let label = match self {
+            Self::Local => return truncate_ellipsis(exit, width),
+            Self::Parent => "Parent",
+            Self::Root => "Root",
+            Self::Subagent { .. } => "Agent",
+        };
+        let compact = format!("{label} · {exit}");
+        if compact.width() <= width {
+            compact
+        } else {
+            truncate_ellipsis(exit, width)
+        }
+    }
 }
 
 impl Toast {
@@ -30,7 +60,23 @@ impl Toast {
         };
         let truncated = first.width() > width || hidden_lines;
         let hint = " · /status";
-        let text = if truncated && self.urgent() && width > hint.width() + 1 {
+        let mut show_hint = truncated && self.urgent() && width > hint.width() + 1;
+        // Reserve the exit code before allocating space to a label or the history shortcut.
+        if let NoticeSource::TaskFailure {
+            origin,
+            exit_code: Some(code),
+        } = &self.source
+        {
+            let exit = format!("exit {code}");
+            if let Some((prefix, _)) = first.split_once(&exit) {
+                let required = prefix.width() + exit.width() + 1;
+                if required > width {
+                    return paint_toast(theme, &origin.compact_exit(&exit, width), self.kind);
+                }
+                show_hint &= required + hint.width() <= width;
+            }
+        }
+        let text = if show_hint {
             format!(
                 "{}{hint}",
                 truncate_ellipsis(&summary, width - hint.width())
@@ -43,7 +89,19 @@ impl Toast {
 }
 
 impl TuiView {
-    pub(super) fn prepare_toast_line(&self, width: usize) -> Option<Line<'static>> {
+    pub(super) fn prepare_toast_line(&mut self, width: usize) -> Option<Line<'static>> {
+        if let NoticeSource::TaskFailure {
+            origin: TaskOrigin::Subagent { session_id, path },
+            ..
+        } = &self.toast.as_ref()?.source
+        {
+            if !self.active_subagent_view().is_some_and(|view| {
+                view.live && &view.session_id == session_id && &view.agent_path == path
+            }) {
+                self.toast = None;
+                return None;
+            }
+        }
         self.toast
             .as_ref()
             .map(|toast| toast.line(self.theme, width))
@@ -74,28 +132,34 @@ impl TuiView {
     }
 
     pub(in crate::tui) fn clear_permission_shortcut_hint(&mut self) {
-        if self
-            .toast
-            .as_ref()
-            .and_then(|toast| toast.permission_prompt)
-            .is_some_and(|id| self.permission.as_ref().and_then(|card| card.prompt_id) == Some(id))
-        {
+        if matches!(
+            self.toast.as_ref().map(|toast| &toast.source),
+            Some(NoticeSource::PermissionShortcut(id))
+                if self.permission.as_ref().and_then(|card| card.prompt_id) == Some(*id)
+        ) {
             self.toast = None;
             self.dirty = true;
         }
     }
 
-    fn post_notice(
+    pub(super) fn post_notice(
         &mut self,
         text: &str,
         duration: Duration,
         kind: ToastKind,
         source: NoticeSource,
     ) {
-        let permission_prompt = match source {
-            NoticeSource::PermissionShortcut(id) => Some(id),
-            _ => None,
-        };
+        self.post_notice_with_detail(text, text, duration, kind, source);
+    }
+
+    pub(super) fn post_notice_with_detail(
+        &mut self,
+        text: &str,
+        detail: &str,
+        duration: Duration,
+        kind: ToastKind,
+        source: NoticeSource,
+    ) {
         // Escape's short-lived key hint is not a session notification.
         let transient = self
             .pending_esc
@@ -103,13 +167,13 @@ impl TuiView {
             .and_then(|pending| esc_arm_hint(pending.arm))
             == Some(text);
         if !transient
-            && permission_prompt.is_none()
+            && !matches!(source, NoticeSource::PermissionShortcut(_))
             && self
                 .notifications
                 .back()
-                .is_none_or(|(last, last_kind)| last != text || *last_kind != kind)
+                .is_none_or(|(last, last_kind)| last != detail || *last_kind != kind)
         {
-            self.notifications.push_back((text.to_string(), kind));
+            self.notifications.push_back((detail.to_string(), kind));
             if self.notifications.len() > NOTIFICATION_LIMIT {
                 self.notifications.pop_front();
             }
@@ -117,7 +181,9 @@ impl TuiView {
         let urgent = is_error_notice(text, kind);
         if !urgent
             && self.toast.as_ref().is_some_and(|toast| {
-                (source == NoticeSource::Background || toast.urgent())
+                let same_setting =
+                    matches!(source, NoticeSource::Setting(_)) && source == toast.source;
+                (source == NoticeSource::Background || (toast.urgent() && !same_setting))
                     && (!toast.visible || Instant::now() < toast.until)
             })
         {
@@ -129,7 +195,7 @@ impl TuiView {
             duration
         };
         self.toast = Some(Toast {
-            permission_prompt,
+            source,
             text: text.to_string(),
             until: Instant::now() + duration,
             remaining: duration,

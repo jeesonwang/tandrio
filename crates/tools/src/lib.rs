@@ -133,15 +133,15 @@ pub use permission::{
 };
 pub use presentation::{
     bounded_display_text, clamp_display_text, mcp_display, mcp_display_from_origin,
-    mcp_header_summary, mcp_status_label, sanitize_display_text, sanitize_restored_display,
-    sanitize_skill_display, skill_header_summary, skill_status_label, started_display,
-    started_display_for, started_display_for_with_home, started_display_for_with_home_and_mode,
-    started_display_with_home, started_display_with_home_and_mode, DiffHunk, DiffLine,
-    DiffLineKind, EditDisplay, EditKind, ExecuteDisplay, ListDisplay, ListRow, McpDisplay,
-    McpResultPreview, ReadDisplay, SearchDisplay, SearchGroup, SearchLine, SearchLineKind,
-    SkillDisplay, TaskDisplay, TaskItem, ToolDisplayData, ToolDisplayStatus, MAX_DISPLAY_BYTES,
-    MCP_REWIND_NOTE, MCP_STATUS_RUNNING, MCP_UNKNOWN_RESULT, SKILL_STATUS_LOADING,
-    TOOL_DISPLAY_VERSION,
+    mcp_header_summary, mcp_status_label, redact_display_text, sanitize_display_text,
+    sanitize_restored_display, sanitize_skill_display, skill_header_summary, skill_status_label,
+    started_display, started_display_for, started_display_for_with_home,
+    started_display_for_with_home_and_mode, started_display_with_home,
+    started_display_with_home_and_mode, DiffHunk, DiffLine, DiffLineKind, EditDisplay, EditKind,
+    ExecuteDisplay, ListDisplay, ListRow, McpDisplay, McpResultPreview, ReadDisplay, SearchDisplay,
+    SearchGroup, SearchLine, SearchLineKind, SkillDisplay, TaskDisplay, TaskItem, ToolDisplayData,
+    ToolDisplayStatus, MAX_DISPLAY_BYTES, MCP_REWIND_NOTE, MCP_STATUS_RUNNING, MCP_UNKNOWN_RESULT,
+    SKILL_STATUS_LOADING, TOOL_DISPLAY_VERSION,
 };
 pub use preview::{
     history_summary, history_summary_with_home, history_summary_with_home_and_mode,

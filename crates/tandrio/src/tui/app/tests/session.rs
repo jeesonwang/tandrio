@@ -39,6 +39,21 @@ fn worktree_row(name: &str) -> crate::ui::WorktreeRow {
 }
 
 #[test]
+fn background_failure_hides_an_unterminated_private_key_in_toast_and_status() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.begin_turn();
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "Working".into(),
+    });
+    let detail = "build -----BEGIN PRIVATE KEY-----\nU0VDUkVU... [truncated]";
+    v.background_task_error(detail, detail, None, None);
+    let toast = &v.toast.as_ref().unwrap().text;
+    assert!(toast.contains("build") && !toast.contains("U0VDUkVU"));
+    let history = &v.notifications.back().unwrap().0;
+    assert!(history.contains("build") && !history.contains("U0VDUkVU"));
+}
+
+#[test]
 fn worktree_window_grows_for_details_and_shrinks_on_return() {
     let mut view = TuiView::headless_for_test(110, 29);
     let mut row = worktree_row("alpha");
@@ -1413,6 +1428,114 @@ async fn oversize_file_list_fails_without_unbounded_decode() {
 }
 
 #[test]
+fn worktree_choice_requires_fresh_presses_but_repeats_navigation() {
+    use crate::ui::WorktreeChoiceKind;
+    let repeat = |code| {
+        Event::Key(KeyEvent::new_with_kind(
+            code,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ))
+    };
+    for kind in [WorktreeChoiceKind::New, WorktreeChoiceKind::Fork] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+            kind,
+            title: None,
+            dirty: true,
+        }));
+        assert_eq!(v.handle_crossterm(repeat(KeyCode::Enter)), None);
+        v.draw().unwrap();
+        assert_eq!(v.handle_crossterm(repeat(KeyCode::Char(' '))), None);
+        assert!(!v.overlays.fork.as_ref().unwrap().remember);
+        v.handle_crossterm(key(' '));
+        v.handle_crossterm(repeat(KeyCode::Char(' ')));
+        v.handle_crossterm(repeat(KeyCode::Down));
+        assert_eq!(v.handle_crossterm(repeat(KeyCode::Enter)), None);
+        assert_eq!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::ForkConfirm {
+                kind,
+                worktree: true,
+                remember: Some(crate::config::WorktreePreference::Always),
+                title: None,
+            })
+        );
+    }
+}
+
+#[test]
+fn rewind_requires_the_file_warning_to_be_visible_before_confirming() {
+    for (width, height) in [(20, 7), (24, 6), (40, 7), (40, 24), (80, 24), (110, 54)] {
+        for (last_subagent, expected) in [
+            (None, "Keeps background task edits"),
+            (Some(2), "Keeps background + subagent edits"),
+        ] {
+            let mut v = TuiView::headless_for_test(width, height);
+            v.set_rewind_preview(shell::RewindPreview {
+                last_subagent,
+                last_background: Some(2),
+                ..Default::default()
+            });
+            v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+                target: 2,
+                preview: "previous turn".into(),
+            }));
+            v.draw().unwrap();
+            if width >= 40 && height >= 24 {
+                assert!(buffer_has(&v, expected), "{}", v.test_backend());
+            }
+            if !buffer_has(&v, expected) {
+                assert_eq!(v.handle_crossterm(key('y')), None, "{}", v.test_backend());
+                assert!(buffer_has(&v, "Resize"), "{}", v.test_backend());
+            }
+            v.handle_crossterm(key_code(KeyCode::Up));
+            v.draw().unwrap();
+            if width >= 40 {
+                assert!(buffer_has(&v, expected), "{}", v.test_backend());
+                assert_eq!(
+                    v.handle_crossterm(key_enter()),
+                    Some(InputEvent::RewindConfirm { target: 2 })
+                );
+            } else {
+                assert_eq!(v.handle_crossterm(key_enter()), None);
+                assert_eq!(
+                    v.handle_crossterm(key_code(KeyCode::Esc)),
+                    Some(InputEvent::RewindCancel)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rewind_rechecks_changes_to_the_warning_while_open() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let active = Arc::new(AtomicBool::new(false));
+    let probe = active.clone();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_rewind_preview(shell::RewindPreview {
+        active_tasks: Some(Arc::new(move || probe.load(Ordering::Relaxed))),
+        ..Default::default()
+    });
+    v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+        target: 2,
+        preview: "review".into(),
+    }));
+    v.draw().unwrap();
+    let queued = Instant::now();
+    active.store(true, Ordering::Relaxed);
+    assert_eq!(v.handle_crossterm(key('y')), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Keeps background task edits"));
+    assert_eq!(v.handle_crossterm_at(key('y'), queued), None);
+    assert_eq!(
+        v.handle_crossterm(key('y')),
+        Some(InputEvent::RewindConfirm { target: 2 })
+    );
+}
+
+#[test]
 fn rewind_only_blocks_affected_points_while_agents_are_open() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut v = TuiView::headless_for_test(80, 24);
@@ -1440,7 +1563,7 @@ fn rewind_only_blocks_affected_points_while_agents_are_open() {
     live.store(false, Ordering::Relaxed);
     v.handle_crossterm(key_code(KeyCode::Enter));
     let _ = v.draw();
-    assert!(buffer_has(&v, "subagent file changes will be kept"));
+    assert!(buffer_has(&v, "Keeps subagent edits"));
     assert!(matches!(
         v.handle_crossterm(key('y')),
         Some(InputEvent::RewindConfirm { target: 1 })
@@ -1469,7 +1592,7 @@ fn rewind_only_blocks_affected_points_while_agents_are_open() {
     active_tasks.store(false, Ordering::Relaxed);
     assert_eq!(
         narrow.overlays.rewind_warning(),
-        Some("subagent file changes will be kept")
+        Some("Keeps subagent edits")
     );
 }
 
@@ -1487,7 +1610,7 @@ fn rewind_with_background_task_warns_user_without_blocking_confirm_and_shows_rep
     let _ = v.draw();
     let text = buffer_text(&v);
     assert!(
-        text.contains("files modified by background tasks are not rolled back"),
+        text.contains("Keeps background task edits"),
         "confirm overlay must contain background task warning: {text}"
     );
     assert!(

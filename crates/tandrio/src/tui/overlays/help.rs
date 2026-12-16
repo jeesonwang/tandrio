@@ -511,20 +511,14 @@ pub(crate) fn render(
     let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
     let rows = visible_rows(&groups, list);
     sync_selection(list, &rows);
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
+    let (shortcuts, sizing) =
+        super::grouped_list_footer(area, list, &rows, HELP_MODAL_SHORTCUTS, true);
     let cfg = ModalWindowConfig {
         title: "Help",
-        shortcuts: &super::list_shortcuts(
-            list,
-            if list.search_active || rows.is_empty() {
-                super::search_shortcuts(!rows.is_empty())
-            } else {
-                HELP_MODAL_SHORTCUTS
-            },
-            true,
-        ),
-        sizing: ModalSizing::large(),
+        shortcuts: &shortcuts,
+        sizing,
     };
-    let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };

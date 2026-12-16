@@ -199,6 +199,13 @@ enum PendingPermission {
     Subagent,
 }
 
+/// Child output that was displayed but never written to the conversation.
+pub(super) enum MirroredEntry {
+    Thought(String),
+    Assistant(String, DateTime<Local>),
+    Error(String),
+}
+
 #[derive(Debug)]
 pub struct TranscriptModel {
     entries: Vec<TranscriptEntry>,
@@ -456,6 +463,15 @@ impl TranscriptModel {
                 ..
             } => {
                 if name == "todo_write" {
+                    if *outcome != InvocationOutcome::Succeeded {
+                        // A truncated preview is the tail. The summary keeps the error category.
+                        let reason = if *preview_truncated || preview.trim().is_empty() {
+                            summary
+                        } else {
+                            preview
+                        };
+                        self.system(&todo_write_failure(reason), SystemKind::Error);
+                    }
                     return;
                 }
                 if subagent_tool(name).is_some() {
@@ -1084,14 +1100,15 @@ impl TranscriptModel {
         items: &[ConversationItem],
         rows: &[tools::AgentSnapshot],
     ) {
-        self.replace_items_with_mirrored_reasoning(items, rows, &HashMap::new());
+        self.replace_items_with_mirror(items, rows, &HashMap::new(), HashMap::new());
     }
 
-    pub(super) fn replace_items_with_mirrored_reasoning(
+    pub(super) fn replace_items_with_mirror(
         &mut self,
         items: &[ConversationItem],
         rows: &[tools::AgentSnapshot],
         mirrored_reasoning: &HashMap<usize, &str>,
+        mut mirrored_before: HashMap<usize, Vec<MirroredEntry>>,
     ) {
         self.pending_permission = None;
         self.unseen_agent_replies.clear();
@@ -1152,7 +1169,27 @@ impl TranscriptModel {
         }
 
         let mut entries = Vec::new();
-        for (index, item) in items.iter().enumerate() {
+        // A failed sample and its diagnostic can also follow the last disk item.
+        for index in 0..=items.len() {
+            if let Some(extra) = mirrored_before.remove(&index) {
+                for row in extra {
+                    entries.push(match row {
+                        MirroredEntry::Thought(text) => self.history_thought(Some(text), None),
+                        MirroredEntry::Assistant(text, time) => TranscriptEntry::Assistant {
+                            id: self.alloc_id(),
+                            text,
+                            time: Some(format_timestamp(time)),
+                            live: false,
+                        },
+                        MirroredEntry::Error(text) => TranscriptEntry::System {
+                            id: self.alloc_id(),
+                            text,
+                            kind: SystemKind::Error,
+                        },
+                    });
+                }
+            }
+            let Some(item) = items.get(index) else { break };
             match item {
                 ConversationItem::System(_)
                 | ConversationItem::SystemReminder(_)
@@ -1318,6 +1355,13 @@ impl TranscriptModel {
                         let (effective_name, effective_arguments) =
                             tools::resolve_persisted_tool_call(call, result);
                         if effective_name == "todo_write" {
+                            if let Some(failed) = result.filter(|r| todo_write_result_failed(r)) {
+                                entries.push(TranscriptEntry::System {
+                                    id: self.alloc_id(),
+                                    text: todo_write_failure(&failed.content),
+                                    kind: SystemKind::Error,
+                                });
+                            }
                             continue;
                         }
                         if subagent_tool(&effective_name).is_some() {
@@ -2846,6 +2890,53 @@ fn apply_snapshot_to_entry(
     }
     if started_changed {
         *segment_started_at = snapshot.segment_started_at.clone();
+    }
+}
+
+const TODO_BRIDGE_ERROR: &str =
+    "Deferred tool \"todo_write\" (called through tool_call) rejected the arguments: ";
+
+fn todo_write_result_failed(result: &ToolResultItem) -> bool {
+    if result.outcome.is_some() || result.ok.is_some() {
+        return tool_status_from_result(result) == ToolStatus::Failed;
+    }
+    // Legacy results lack status. The task list itself can contain error text.
+    let first = result
+        .content
+        .trim_start()
+        .lines()
+        .next()
+        .unwrap_or_default();
+    matches!(first, "interrupted" | "cancelled")
+        || first.starts_with(TODO_BRIDGE_ERROR)
+        || first.starts_with("Duplicate todo ID in request:")
+        || first.starts_with("invalid arguments:")
+        || first.starts_with("permission denied")
+        || first.starts_with("User rejected the execution")
+        || first.starts_with("Tool execution cancelled due to earlier permission rejection")
+}
+
+fn todo_write_failure(detail: &str) -> String {
+    let detail = detail.trim();
+    let reason = detail.strip_prefix(TODO_BRIDGE_ERROR).map_or(detail, |message| {
+        message.strip_suffix(". Pass arguments matching the schema returned by tool_search for \"todo_write\".")
+            .unwrap_or(message)
+    });
+    let mut clean = tools::redact_display_text(reason);
+    // Older argument errors may have lost the '@' in URL credentials when
+    // the tool clipped the text. Keep the error type and omit the URL.
+    if clean.starts_with("invalid arguments:") {
+        if let Some(scheme) = clean.find("://") {
+            clean.truncate(scheme + 3);
+            clean.push_str("[REDACTED]");
+        }
+    }
+    let first = clean.trim().lines().next().unwrap_or_default();
+    let reason = crate::extensions_ui::truncate_ellipsis(first.trim(), TOOL_SUMMARY_COLS);
+    if reason.is_empty() || reason == "todos" {
+        "Todo list not updated".to_string()
+    } else {
+        format!("Todo list not updated · {reason}")
     }
 }
 
@@ -7537,6 +7628,214 @@ mod tests {
             })
             .collect();
         assert_eq!(names, ["read_file", "read_file"]);
+    }
+
+    #[test]
+    fn failed_todo_write_uses_a_short_redacted_summary_when_preview_is_empty() {
+        let mut t = TranscriptModel::default();
+        apply_finished(
+            &mut t,
+            "bad",
+            "todo_write",
+            false,
+            InvocationOutcome::Failed,
+            &format!(
+                "\x1b[31minvalid arguments\x1b[0m: Bearer sk-abcdef123456 {}\nnext line",
+                "x".repeat(120)
+            ),
+            "",
+        );
+        let [TranscriptEntry::System {
+            text,
+            kind: SystemKind::Error,
+            ..
+        }] = t.entries()
+        else {
+            panic!("expected one todo error: {:?}", t.entries());
+        };
+        assert!(
+            text.contains("invalid arguments") && text.ends_with('…'),
+            "{text}"
+        );
+        assert!(
+            !text.contains("sk-abcdef123456") && !text.contains("[31m"),
+            "{text}"
+        );
+        assert!(!text.contains("next line"), "{text}");
+    }
+
+    fn replayed_todo_error(detail: &str) -> String {
+        let mut t = TranscriptModel::default();
+        t.replace_items(&[
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "bad".into(),
+                    name: "tool_call".into(),
+                    arguments: r#"{"name":"todo_write","arguments":{}}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("bad", detail),
+        ]);
+        let [TranscriptEntry::System {
+            text,
+            kind: SystemKind::Error,
+            ..
+        }] = t.entries()
+        else {
+            panic!("expected a single replayed todo error: {:?}", t.entries());
+        };
+        text.clone()
+    }
+
+    #[test]
+    fn todo_write_replay_hides_legacy_clipped_url_credentials() {
+        let value = format!("https://u:PRIVATE_MARKER{}@example.test", "x".repeat(600));
+        let error = serde_json::from_value::<tools::implementations::todo::TodoWriteArgs>(
+            serde_json::json!({"todos":[{"id":"a","status":value}]}),
+        )
+        .unwrap_err()
+        .to_string();
+        let detail = format!("invalid arguments: {}", &error[..512]);
+        for message in [
+            detail.clone(),
+            tools::describe_bridged_argument_error("todo_write", &detail),
+        ] {
+            let line = replayed_todo_error(&message);
+            assert!(line.contains("unknown variant"));
+            assert!(line.contains("[REDACTED]"));
+            assert!(!line.contains("PRIVATE_MARKER"));
+        }
+    }
+
+    #[test]
+    fn todo_write_bridge_reports_the_underlying_argument_error() {
+        for reason in [
+            "missing field 'todos'",
+            "invalid type: map, expected a sequence",
+            "duplicate field 'todos'",
+        ] {
+            let detail = tools::describe_bridged_argument_error(
+                "todo_write",
+                &format!("invalid arguments: {reason}"),
+            );
+            let line = replayed_todo_error(&detail);
+            assert!(line.contains(reason), "{line}");
+            assert!(
+                !line.contains("tool_call") && !line.contains("tool_search"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn todo_write_truncated_preview_matches_the_replayed_reason() {
+        let detail = format!(
+            "Duplicate todo ID in request: \"{}\". Each todo item must have a unique ID.",
+            "x".repeat(17_200)
+        );
+        let mut t = TranscriptModel::default();
+        t.apply_event(
+            &SessionEvent::tool_finished(
+                "bad",
+                "todo_write",
+                InvocationOutcome::Failed,
+                &detail,
+                &detail[detail.len() - 16 * 1024..],
+                true,
+                None,
+            ),
+            now(),
+            tick(),
+        );
+        let [TranscriptEntry::System { text, .. }] = t.entries() else {
+            panic!("expected one todo error");
+        };
+        assert_eq!(text, &replayed_todo_error(&detail));
+        assert!(
+            text.contains("Duplicate todo ID") && text.ends_with('…'),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn todo_write_legacy_result_only_recognizes_error_prefixes() {
+        for (content, failed) in [
+            (r#"Created 1 tasks, starting "Investigate permission denied"."#, false),
+            (r#"1/2 · starting "User rejected the execution"."#, false),
+            ("permission denied: workspace", true),
+            ("Tool execution cancelled due to earlier permission rejection for tool 'todo_write'", true),
+            ("User rejected the execution for tool 'todo_write'", true),
+            ("interrupted", true),
+            ("cancelled", true),
+        ] {
+            let ConversationItem::ToolResult(result) = ConversationItem::tool_result("id", content) else {
+                unreachable!()
+            };
+            assert_eq!(todo_write_result_failed(&result), failed, "{content}");
+        }
+    }
+
+    #[test]
+    fn failed_todo_write_replays_only_the_error_for_direct_and_bridged_calls() {
+        let args = r#"{"todos":[{"id":"b"},{"id":"b"}]}"#;
+        for (name, arguments, outcome, ok) in [
+            (
+                "todo_write",
+                args.to_owned(),
+                Some(InvocationOutcome::Failed),
+                Some(false),
+            ),
+            (
+                "tool_call",
+                format!(r#"{{"name":"todo_write","arguments":{args}}}"#),
+                None,
+                Some(false),
+            ),
+            ("todo_write", args.to_owned(), None, None),
+        ] {
+            let mut t = TranscriptModel::default();
+            t.replace_items(&[
+                ConversationItem::assistant(
+                    "",
+                    vec![
+                        protocol::ToolCall {
+                            id: "first".into(),
+                            name: "todo_write".into(),
+                            arguments: r#"{"todos":[{"id":"a","content":"Review changes"}]}"#.into(),
+                        },
+                        protocol::ToolCall {
+                            id: "bad".into(),
+                            name: name.into(),
+                            arguments,
+                        },
+                    ],
+                ),
+                ConversationItem::tool_result(
+                    "first",
+                    "Created 1 tasks.\n- [ ] Investigate permission denied",
+                ),
+                ConversationItem::ToolResult(ToolResultItem {
+                    tool_call_id: "bad".into(),
+                    content: r#"Duplicate todo ID in request: "b". Each todo item must have a unique ID."#
+                        .into(),
+                    images: vec![],
+                    ok,
+                    outcome,
+                    display: None,
+                    control: None,
+                }),
+            ]);
+            assert!(
+                matches!(
+                    t.entries(),
+                    [TranscriptEntry::System { kind: SystemKind::Error, text, .. }]
+                        if text.contains("not updated") && text.contains("Duplicate todo ID")
+                ),
+                "{name}: {:?}",
+                t.entries()
+            );
+        }
     }
 
     #[test]

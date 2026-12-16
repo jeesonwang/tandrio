@@ -621,9 +621,12 @@ impl SessionRuntime {
                 None
             }
             InputEvent::AddMcpServer { name, url } => {
-                if super::commands::write_or_toast(self.config_path.as_deref(), view, |path| {
-                    crate::config::add_mcp_server(path, &name, &url)
-                }) {
+                if super::commands::write_or_toast(
+                    self.config_path.as_deref(),
+                    view,
+                    None,
+                    |path| crate::config::add_mcp_server(path, &name, &url),
+                ) {
                     let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
                     ephemeral_info(
                         view,

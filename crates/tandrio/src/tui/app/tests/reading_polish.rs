@@ -833,6 +833,121 @@ fn skill_detail_pages_cover_every_line_in_both_directions() {
 }
 
 #[test]
+fn modal_navigation_filtered_headers_ignore_fold_keys_and_hide_inactive_actions() {
+    for (open, query) in [
+        (
+            OverlayOpen::Help {
+                session_id: "test".into(),
+            },
+            "res",
+        ),
+        (
+            OverlayOpen::Settings {
+                snapshot: sample_snapshot(),
+            },
+            "theme",
+        ),
+        (
+            OverlayOpen::Skills {
+                items: vec![overlay_item(
+                    overlay_skill(true, true),
+                    SkillModalGroup::Project,
+                )],
+            },
+            "review",
+        ),
+        (
+            OverlayOpen::Mcps {
+                servers: vec![McpsOverlayRow {
+                    name: "demo".into(),
+                    status: McpServerStatus::Ready,
+                    tool_count: 0,
+                    last_error: None,
+                    tools: Vec::new(),
+                }],
+            },
+            "demo",
+        ),
+    ] {
+        let mut v = TuiView::headless_for_test(110, 32);
+        v.overlay(OverlayCommand::Open(open));
+        v.handle_crossterm(Event::Paste(format!("/{query}")));
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.handle_crossterm(key_code(KeyCode::Up));
+        v.draw().unwrap();
+        let list = &v.overlays.modal_list;
+        assert_eq!(list.query, query);
+        assert!(!list.search_active);
+        assert!(v
+            .geometry
+            .modal_row_hits
+            .iter()
+            .any(|(i, _, group)| *i == list.selected && group.is_some()));
+        for code in [KeyCode::Left, KeyCode::Enter] {
+            assert_eq!(v.handle_crossterm(key_code(code)), None);
+            assert!(
+                v.overlays.modal_list.collapsed.is_empty(),
+                "{query} {code:?}"
+            );
+        }
+        v.draw().unwrap();
+        assert!(popup_has(&v, "Esc clear"));
+        for label in [
+            "←/→ expand",
+            "←/→ details",
+            "Enter toggle",
+            "Enter tools",
+            "space toggle",
+        ] {
+            assert!(!popup_has(&v, label), "{query} still offers {label}");
+        }
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.draw().unwrap();
+        assert!(popup_has(&v, "←/→ expand") || popup_has(&v, "←/→ details"));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        assert!(v.modal_overlay_open());
+        assert!(v.overlays.modal_list.query.is_empty());
+        assert!(v.overlays.modal_list.collapsed.is_empty());
+    }
+}
+
+#[test]
+fn modal_navigation_filtered_help_preserves_prior_fold_on_click_and_right() {
+    let mut v = TuiView::headless_for_test(100, 32);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+        session_id: "test".into(),
+    }));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    assert!(v.overlays.modal_list.collapsed.contains("keyboard"));
+    v.handle_crossterm(Event::Paste("/res".into()));
+    v.draw().unwrap();
+    assert!(popup_has(&v, "Ctrl+C"));
+    let (idx, rect, _) = v
+        .geometry
+        .modal_row_hits
+        .iter()
+        .find(|(_, _, group)| group.as_deref() == Some("keyboard"))
+        .cloned()
+        .expect("matching keyboard group");
+    for _ in 0..2 {
+        v.handle_crossterm(mouse_down(rect.x + 2, rect.y));
+        v.handle_crossterm(mouse_up(rect.x + 2, rect.y));
+        v.draw().unwrap();
+        assert_eq!(v.overlays.modal_list.selected, idx);
+        assert!(v.overlays.modal_list.collapsed.contains("keyboard"));
+    }
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert!(v.overlays.modal_list.collapsed.contains("keyboard"));
+    assert!(!popup_has(&v, "Ctrl+C"));
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(popup_has(&v, "Ctrl+C"));
+}
+
+#[test]
 fn settings_count_ignores_folding_and_escape_describes_the_next_action() {
     let mut view = TuiView::headless_for_test(82, 24);
     view.overlay(OverlayCommand::Open(OverlayOpen::Settings {
@@ -990,6 +1105,44 @@ fn empty_setup_rejects_unsafe_urls_and_preserves_drafts_on_cancel() {
     }
     assert!(!v.modal_overlay_open());
     assert_eq!(v.input_text(), "draft");
+}
+
+#[test]
+fn modal_navigation_read_only_empty_guides_close_after_wheel_and_reopen() {
+    let mut v = TuiView::headless_for_test(100, 36);
+    v.set_subagents(&[super::subagents::snapshot(
+        "/root/a",
+        tools::AgentStatus::Running,
+    )]);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Subagents));
+    v.handle_crossterm(key_enter());
+    v.draw().unwrap();
+
+    for open in [
+        OverlayOpen::Mcps { servers: vec![] },
+        OverlayOpen::Skills { items: vec![] },
+    ] {
+        for wheel in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp] {
+            v.overlay(OverlayCommand::Open(open.clone()));
+            v.draw().unwrap();
+            let popup = v.overlays.modal_chrome.popup_area.unwrap();
+            assert!(v.geometry.modal_row_hits.is_empty());
+            assert!(v.overlays.modal_chrome.error_scroll.is_none());
+            assert!(!v.overlays.modal_list.search_active);
+            v.handle_crossterm(mouse_scroll(wheel, popup.x + 4, popup.y + 4));
+            v.handle_crossterm(key('/'));
+            v.handle_crossterm(Event::Paste("ignored".into()));
+            v.draw().unwrap();
+            assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
+            assert!(v.overlays.modal_list.query.is_empty());
+            assert!(
+                !v.overlays.modal_list.search_active,
+                "{open:?} after {wheel:?}"
+            );
+            v.handle_crossterm(key_code(KeyCode::Esc));
+            assert!(!v.modal_overlay_open(), "{open:?} after {wheel:?}");
+        }
+    }
 }
 
 #[test]

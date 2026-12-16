@@ -432,10 +432,8 @@ impl SessionActor {
                     session_id,
                     task_id: start.id,
                     tool_call_id: start.tool_call_id,
-                    command: tools::clamp_display_text(&start.command, 4096),
-                    description: start
-                        .description
-                        .map(|text| tools::clamp_display_text(&text, 4096)),
+                    command: task_display_label(&start.command),
+                    description: start.description.map(|text| task_display_label(&text)),
                     cwd: start.cwd.map(|text| tools::clamp_display_text(&text, 4096)),
                     started_at_ms: start.started_at_ms,
                     correlation,
@@ -463,12 +461,13 @@ impl SessionActor {
                     turn_id,
                     complete.snapshot.tool_call_id.clone(),
                 );
-                let label = complete
-                    .snapshot
-                    .description
-                    .clone()
-                    .unwrap_or_else(|| complete.snapshot.command.clone());
-                let label = tools::clamp_display_text(&label, 4096);
+                let label = task_display_label(
+                    complete
+                        .snapshot
+                        .description
+                        .as_deref()
+                        .unwrap_or(&complete.snapshot.command),
+                );
                 let termination = complete
                     .snapshot
                     .termination
@@ -10826,6 +10825,10 @@ fn preview_line(text: &str, max_chars: usize) -> &str {
         .map_or(line.len(), |(index, _)| index);
     &line[..end]
 }
+fn task_display_label(text: &str) -> String {
+    tools::clamp_display_text(&tools::redact_display_text(text), 4096)
+}
+
 fn first_line_truncated(text: &str, max_chars: usize) -> String {
     preview_line(text, max_chars).to_owned()
 }
@@ -11781,6 +11784,21 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn task_labels_redact_before_the_event_byte_limit() {
+        let raw = format!(
+            "build -----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY----- ok",
+            "QUJD".repeat(1200)
+        );
+        assert_eq!(super::task_display_label(&raw), "build [REDACTED] ok");
+        let url = format!(
+            "build https://u:PRIVATE_MARKER{}@example.test",
+            "x".repeat(4300)
+        );
+        let clean = super::task_display_label(&url);
+        assert!(clean.contains("example.test") && !clean.contains("PRIVATE_MARKER"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

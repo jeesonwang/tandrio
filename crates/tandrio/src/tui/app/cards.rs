@@ -1,8 +1,16 @@
 use ratatui::text::Line;
 
-use super::super::card::{CardPresentation, ScreenLayout};
+use super::super::card::{CardPresentation, ScreenLayout, SELECTED_MARKER};
 use super::super::slash::SlashEntryView;
 use super::*;
+
+// Confirmation shortcuts and mouse selection share the painted action row.
+// A radio marker or a clipped label alone cannot identify the operation.
+fn require_action_label(layout: &mut CardLayout, width: usize, label: &str) {
+    if width < SELECTED_MARKER.width() + label.width() {
+        layout.row_hits.retain(|(index, _)| *index != 0);
+    }
+}
 
 impl TuiView {
     pub(super) fn prepare_card(
@@ -61,7 +69,6 @@ impl TuiView {
             card_selected = Some(state.selected);
             let layout = layout_permission_card(
                 screen.card,
-                2,
                 card_body_lines.len(),
                 &footer_owners,
                 state.body_scroll,
@@ -88,13 +95,9 @@ impl TuiView {
                 .body
                 .height as usize;
             let scroll = selected.saturating_add(1).saturating_sub(vis.max(1));
-            card_layout = Some(layout_card(
-                screen.card,
-                0,
-                card_body_lines.len(),
-                0,
-                scroll,
-            ));
+            let mut layout = layout_card(screen.card, 0, card_body_lines.len(), 0, scroll);
+            require_action_label(&mut layout, inner_w, delete_overlay::ACTION_LABEL);
+            card_layout = Some(layout);
             card_selected = Some(selected);
         } else if let Some(overlay) = self
             .overlays
@@ -140,6 +143,27 @@ impl TuiView {
                     *index -= warning_rows;
                     true
                 });
+                if matches!(overlay, RewindState::Confirm { .. }) {
+                    require_action_label(layout, content_w, rewind_overlay::ACTION_LABEL);
+                    if warning.is_some_and(|text| {
+                        !layout.visible_body.contains(&0) || text.width() > content_w
+                    }) {
+                        layout.row_hits.retain(|(index, _)| *index != 0);
+                    }
+                }
+            }
+            // A live task can change the warning while this target stays open.
+            // The next successful paint must arm confirmation afresh.
+            if let Some(RewindState::Confirm {
+                paint,
+                presented_warning,
+                ..
+            }) = self.overlays.rewind.as_mut()
+            {
+                if *presented_warning != warning {
+                    *paint = Default::default();
+                    *presented_warning = warning;
+                }
             }
             card_selected = Some(selected);
         } else if let Some(overlay) = self
@@ -440,7 +464,7 @@ impl TuiView {
             card_selected = (!self.mention_hits.is_empty()).then_some(selected);
         }
 
-        if cursor_gutter {
+        if cursor_gutter && !card_is_permission {
             for (index, line) in card_body_lines.iter_mut().enumerate() {
                 let marker = if Some(index) == card_selected {
                     "› "
