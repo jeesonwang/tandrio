@@ -437,7 +437,7 @@ fn lightweight_fork_card_keeps_choices_and_mouse_hits_aligned_after_resize() {
         let layout = v.geometry.card_layout.as_ref().unwrap();
         assert_eq!(layout.outer.bottom(), v.geometry.transcript_area.bottom());
         let x = layout.body.x + 1;
-        let y = find_row(&v, "New Git worktree").expect("worktree choice");
+        let y = find_row(&v, "› Create new Git worktree").expect("selected worktree choice");
         assert!(y < v.geometry.input_area.y);
         v.handle_crossterm(key_code(KeyCode::Up));
         v.handle_crossterm(mouse_down(x, y));
@@ -456,6 +456,34 @@ fn lightweight_fork_card_keeps_choices_and_mouse_hits_aligned_after_resize() {
 }
 
 #[test]
+fn worktree_picker_stacks_details_and_keeps_them_with_their_choice() {
+    let mut v = TuiView::headless_for_test(52, 18);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+        kind: crate::ui::WorktreeChoiceKind::Fork,
+        title: Some("Branch".into()),
+        dirty: true,
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Fork session · Branch"));
+    let current = find_row(&v, "› Use current Git worktree").unwrap();
+    let new = find_row(&v, "Create new Git worktree").unwrap();
+    assert_eq!(new, current + 2);
+    assert!(buffer_row(&v, current + 1).contains("Keep working with uncommitted changes."));
+    assert!(buffer_row(&v, new + 1).contains("Start from HEAD without uncommitted changes."));
+    let x = v.geometry.card_layout.as_ref().unwrap().body.x + 4;
+    for (row, choice) in [
+        (new, "Create new Git worktree"),
+        (current, "Use current Git worktree"),
+    ] {
+        v.handle_crossterm(mouse_down(x, row + 1));
+        v.handle_crossterm(mouse_up(x, row + 1));
+        v.draw().unwrap();
+        assert!(buffer_row(&v, row).contains(&format!("› {choice}")));
+        assert!(!v.overlays.fork.as_ref().unwrap().remember);
+    }
+}
+
+#[test]
 fn new_session_checkbox_survives_resize_and_only_actionable_rows_respond() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
@@ -466,13 +494,14 @@ fn new_session_checkbox_survives_resize_and_only_actionable_rows_respond() {
     v.handle_crossterm(key_code(KeyCode::Down));
     v.draw().unwrap();
     let x = v.geometry.card_layout.as_ref().unwrap().body.x + 2;
-    let detail = find_row(&v, "Start from HEAD").unwrap();
-    for y in [detail - 1, detail, detail + 1] {
+    let checkbox = find_row(&v, "Remember for").unwrap();
+    let new = find_row(&v, "› Create new Git worktree").unwrap();
+    assert_eq!(checkbox, new + 2);
+    for y in [new, checkbox - 1] {
         v.handle_crossterm(mouse_down(x, y));
         v.handle_crossterm(mouse_up(x, y));
     }
     assert!(!v.overlays.fork.as_ref().unwrap().remember);
-    let checkbox = find_row(&v, "Remember for").unwrap();
     v.handle_crossterm(mouse_down(x, checkbox));
     v.handle_crossterm(mouse_up(x, checkbox));
 
@@ -500,9 +529,9 @@ fn new_session_checkbox_survives_resize_and_only_actionable_rows_respond() {
             }
         } else {
             assert!(
-                buffer_has(&v, "Current dir")
+                buffer_has(&v, "Use current Git worktree")
                     && buffer_has(&v, "Remember")
-                    && buffer_has(&v, "New Git"),
+                    && buffer_has(&v, "› Create new Git worktree"),
                 "{}",
                 v.test_backend()
             );

@@ -145,12 +145,20 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
         title: Some("Alt path".into()),
         dirty: false,
     }));
-    let _ = v.draw();
-    assert!(buffer_has(&v, "Fork session"));
-    assert!(buffer_has(&v, "› Current directory"));
-    assert!(buffer_has(&v, "New Git worktree"));
-    assert!(buffer_has(&v, "Use the existing checkout."));
-    assert!(!buffer_has(&v, "Start from HEAD"));
+    v.draw().unwrap();
+    assert!(buffer_has(
+        &v,
+        "Where should the forked conversation run? · Alt path"
+    ));
+    let current = buffer_row(&v, find_row(&v, "› Use current Git worktree").unwrap());
+    let new = buffer_row(&v, find_row(&v, "Create new Git worktree").unwrap());
+    let (current_label, _) = current
+        .split_once("Keep using the current working directory.")
+        .unwrap();
+    let (new_label, _) = new
+        .split_once("Start from HEAD in a separate directory.")
+        .unwrap();
+    assert_eq!(current_label.width(), new_label.width());
     assert!(buffer_has(&v, "☐ Remember for /new and /fork"));
     assert!(!buffer_has(&v, "Always worktree"));
     assert!(!buffer_has(&v, "Never worktree"));
@@ -171,16 +179,20 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
         title: Some("WT path".into()),
         dirty: true,
     }));
-    let _ = v.draw();
-    assert!(buffer_has(&v, "Keep working with uncommitted changes."));
-    assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "› New Git worktree"));
+    assert!(buffer_has(&v, "Keep working with uncommitted changes."));
     assert!(buffer_has(
         &v,
         "Start from HEAD without uncommitted changes."
     ));
-    assert!(!buffer_has(&v, "Keep working"));
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Down)), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "› Create new Git worktree"));
+    assert!(buffer_has(
+        &v,
+        "Start from HEAD without uncommitted changes."
+    ));
+    assert!(buffer_has(&v, "Keep working with uncommitted changes."));
     assert_eq!(v.handle_crossterm(key(' ')), None);
     assert_eq!(v.handle_crossterm(key(' ')), None);
     assert_eq!(
@@ -211,8 +223,14 @@ fn fork_overlay_renders_choices_and_handles_selection_and_cancel() {
         title: None,
         dirty: true,
     }));
-    let _ = v.draw();
-    assert!(buffer_has(&v, "New session"));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Where should the new conversation run?"));
+    assert!(buffer_has(&v, "› Use current Git worktree"));
+    assert!(buffer_has(&v, "Create new Git worktree"));
+    assert!(buffer_has(
+        &v,
+        "Start from HEAD without uncommitted changes."
+    ));
     assert!(buffer_has(&v, "☐ Remember for /new and /fork"));
     assert_eq!(v.handle_crossterm(key(' ')), None);
     v.draw().unwrap();
@@ -587,6 +605,9 @@ fn fork_narrow_stacked_layout_does_not_clip_labels_or_hide_space() {
                     "missing {label}\n{}",
                     v.test_backend()
                 );
+            }
+            if v.geometry.card_layout.as_ref().unwrap().body.height >= 4 {
+                assert!(buffer_has(&v, "Clean HEAD"), "{}", v.test_backend());
             }
         }
     }
