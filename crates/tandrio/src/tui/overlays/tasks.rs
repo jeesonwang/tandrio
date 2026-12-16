@@ -579,9 +579,9 @@ pub(crate) fn render(
                 )
             });
             let shortcuts: &[&str] = if can_stop {
-                &["↑/↓ nav", "Enter log", "x stop", "Esc close"]
+                &["↑/↓ select", "Enter log", "x stop", "Esc close"]
             } else {
-                &["↑/↓ nav", "Enter log", "Esc close"]
+                &["↑/↓ select", "Enter log", "Esc close"]
             };
             let config = ModalWindowConfig {
                 title: "Background Tasks",

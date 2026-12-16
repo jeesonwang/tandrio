@@ -467,9 +467,6 @@ impl SessionRuntime {
                         } else {
                             false
                         };
-                        if let Some(pref) = remember {
-                            self.persist_worktree_preference(pref, view);
-                        }
                         start_fork_replace(
                             &self.handle,
                             worktree,
@@ -480,6 +477,11 @@ impl SessionRuntime {
                             &mut self.replace_phase,
                             view,
                         );
+                        if let Some(SessionReplacePhase::Creating { request, .. }) =
+                            &mut self.replace_phase
+                        {
+                            request.remember = remember;
+                        }
                     }
                     crate::ui::WorktreeChoiceKind::New => {
                         if self.replace_phase.is_some()
@@ -509,10 +511,8 @@ impl SessionRuntime {
                         } else {
                             false
                         };
-                        if let Some(pref) = remember {
-                            self.persist_worktree_preference(pref, view);
-                        }
-                        self.start_new_session(worktree, dirty, view).await;
+                        self.new_session_with_preference(worktree, dirty, remember, view)
+                            .await;
                     }
                 }
                 None
@@ -600,6 +600,7 @@ impl SessionRuntime {
                     .then(|| self.handle.session_path());
                 request_session_replace(
                     SessionReplaceRequest {
+                        remember: None,
                         operation: UiOperation::Loading,
                         cwd: Some(self.handle.cwd()),
                         resume_path: Some(path),
@@ -811,6 +812,10 @@ impl SessionRuntime {
                     self.permission.auto_approve(),
                 );
                 self.change_permission_mode(view, next).await;
+                None
+            }
+            InputEvent::SelectSetting(choice) => {
+                super::commands::select_setting(self, choice, view).await;
                 None
             }
             InputEvent::CycleSetting(id) => {

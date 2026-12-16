@@ -25,7 +25,7 @@ use crate::tui::wrap::wrap_display;
 use crate::tui::{help_modal_sections, HelpRow};
 use crate::ui::InputEvent;
 
-const HELP_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ expand", "Esc close"];
+const HELP_MODAL_SHORTCUTS: &[&str] = &["↑/↓ select", "←/→ expand", "Esc close"];
 
 pub struct HelpState {
     pub session_id: String,
@@ -201,8 +201,7 @@ fn list_metrics(width: u16, height: u16, search_active: bool) -> (usize, usize) 
             HELP_MODAL_SHORTCUTS
         },
     );
-    let extra = u16::from(content.height >= 5);
-    modal_search_stack(content, extra)
+    modal_search_stack(content, 0)
         .map(|(_, _, list)| (list.width as usize, list.height as usize))
         .unwrap_or((1, 1))
 }
@@ -247,7 +246,48 @@ fn detail_lines(text: &str, inner_w: usize) -> Vec<String> {
         .collect()
 }
 
+fn needs_detail(detail: &str, width: usize) -> bool {
+    unicode_width::UnicodeWidthStr::width(detail) > width.saturating_sub(5) / 2
+}
+
+fn show_detail(expanded: bool, focused: bool, detail: &str, width: usize) -> bool {
+    expanded || focused && needs_detail(detail, width)
+}
+
+fn short_hint<'a>(key: &str, full: &'a str, width: usize) -> &'a str {
+    if !needs_detail(full, width) {
+        return full;
+    }
+    match key {
+        "Enter" => "send / follow up",
+        "Shift+Enter" => "new line",
+        "Tab" => "complete / focus",
+        "Shift+Tab" => "permissions",
+        "Esc" => "back / dismiss",
+        "Esc Esc" => "rewind / clear",
+        "Ctrl+C" => "close / stop",
+        "Ctrl+R" => "prompt history",
+        "Ctrl+Q" => "queue message",
+        "Ctrl+Enter / Ctrl+O" => "steer",
+        "Queue" | "empty ↑" => "review queue",
+        "PageUp/PageDown" => "scroll",
+        "Ctrl+V / Alt+V" => "paste image",
+        "Ctrl+D" => "exit",
+        "Ctrl+T" => "toggle todos",
+        "Ctrl+A" => "line start",
+        "Ctrl+E" => "line end",
+        "Ctrl+U" => "cut to start",
+        "Ctrl+K" => "cut to end",
+        "Ctrl+W" => "cut word",
+        "Ctrl+Backspace" => "delete back",
+        "Ctrl+Delete" => "delete word",
+        "Ctrl+Y" => "paste cut",
+        _ => full,
+    }
+}
+
 fn row_detail_lines(
+    focused: bool,
     list: &ModalListState,
     row: &VisibleRow,
     keyboard: &[HelpRow],
@@ -257,20 +297,22 @@ fn row_detail_lines(
     let VisibleRow::Leaf { item_id, group_id } = row else {
         return Vec::new();
     };
-    if !list.expanded.contains(item_id) {
+    let detail = help_detail(keyboard, commands, group_id, item_id);
+    if !show_detail(list.expanded.contains(item_id), focused, detail, inner_w) {
         return Vec::new();
     }
-    detail_lines(help_detail(keyboard, commands, group_id, item_id), inner_w)
+    detail_lines(detail, inner_w)
 }
 
 fn row_visual_height(
+    focused: bool,
     list: &ModalListState,
     row: &VisibleRow,
     keyboard: &[HelpRow],
     commands: &[HelpRow],
     inner_w: usize,
 ) -> usize {
-    1 + row_detail_lines(list, row, keyboard, commands, inner_w).len()
+    1 + row_detail_lines(focused, list, row, keyboard, commands, inner_w).len()
 }
 
 fn visual_offset(
@@ -288,7 +330,17 @@ fn visual_offset(
     }
     rows[from..end]
         .iter()
-        .map(|row| row_visual_height(list, row, keyboard, commands, inner_w))
+        .enumerate()
+        .map(|(i, row)| {
+            row_visual_height(
+                !list.search_active && from + i == list.selected,
+                list,
+                row,
+                keyboard,
+                commands,
+                inner_w,
+            )
+        })
         .sum()
 }
 
@@ -330,7 +382,17 @@ fn ensure_help_visible(
 ) {
     let heights: Vec<usize> = rows
         .iter()
-        .map(|row| row_visual_height(state, row, keyboard, commands, inner_w))
+        .enumerate()
+        .map(|(i, row)| {
+            row_visual_height(
+                !state.search_active && i == state.selected,
+                state,
+                row,
+                keyboard,
+                commands,
+                inner_w,
+            )
+        })
         .collect();
     ensure_heights_visible(state, &heights, view_rows);
 }
@@ -350,7 +412,7 @@ pub(crate) fn scroll_details(
     let (list_w, view_rows) = list_metrics(ctx.width, ctx.height, false);
     let inner_w = content_width(list_w, &rows, modal_list, &keyboard, &commands, view_rows);
     let extra = selected_row(&rows, modal_list)
-        .map(|row| row_detail_lines(modal_list, row, &keyboard, &commands, inner_w).len())
+        .map(|row| row_detail_lines(true, modal_list, row, &keyboard, &commands, inner_w).len())
         .unwrap_or(0);
     scroll_expanded_detail(&mut modal_list.detail_scroll, extra, view_rows, delta)
 }
@@ -380,7 +442,24 @@ fn help_row_search_text(row: &HelpRow) -> String {
 }
 
 fn prepare_help_rows(session_id: &str) -> (Vec<HelpRow>, Vec<HelpRow>, Vec<String>, Vec<String>) {
-    let (_, keyboard, commands) = help_modal_sections(session_id);
+    let (_, mut keyboard, commands) = help_modal_sections(session_id);
+    let common = [
+        "Enter",
+        "Shift+Enter",
+        "Tab",
+        "@",
+        "Ctrl+R",
+        "Esc",
+        "Ctrl+C",
+        "Shift+Tab",
+        "Ctrl+Q",
+    ];
+    keyboard.sort_by_key(|row| {
+        common
+            .iter()
+            .position(|key| *key == row.label)
+            .unwrap_or(common.len())
+    });
     let kb_search = keyboard.iter().map(help_row_search_text).collect();
     let cmd_search = commands.iter().map(help_row_search_text).collect();
     (keyboard, commands, kb_search, cmd_search)
@@ -428,10 +507,7 @@ pub(crate) fn render(
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     session_id: &str,
 ) {
-    let colors = theme.colors();
-    let (session, keyboard, commands) = help_modal_sections(session_id);
-    let kb_search: Vec<String> = keyboard.iter().map(help_row_search_text).collect();
-    let cmd_search: Vec<String> = commands.iter().map(help_row_search_text).collect();
+    let (keyboard, commands, kb_search, cmd_search) = prepare_help_rows(session_id);
     let groups = help_modal_groups(&keyboard, &commands, &kb_search, &cmd_search);
     let rows = visible_rows(&groups, list);
     sync_selection(list, &rows);
@@ -457,20 +533,7 @@ pub(crate) fn render(
         return;
     }
 
-    let subtitle = Rect {
-        x: content.x,
-        y: content.y,
-        width: content.width,
-        height: content.height.min(1),
-    };
-    let extra = u16::from(content.height >= 5);
-    if extra > 0 {
-        frame.render_widget(
-            Paragraph::new(Span::styled(session, Style::default().fg(rgb(colors.dim)))),
-            subtitle,
-        );
-    }
-    let Some((search, divider, list_area)) = modal_search_stack(content, extra) else {
+    let Some((search, divider, list_area)) = modal_search_stack(content, 0) else {
         return;
     };
     chrome.search_bar_rect = Some(search);
@@ -481,7 +544,17 @@ pub(crate) fn render(
     let inner_w = content_width(list_w, &rows, list, &keyboard, &commands, view_rows);
     ensure_help_visible(list, &rows, &keyboard, &commands, inner_w, view_rows);
     let extra = selected_row(&rows, list)
-        .map(|row| row_detail_lines(list, row, &keyboard, &commands, inner_w).len())
+        .map(|row| {
+            row_detail_lines(
+                !list.search_active,
+                list,
+                row,
+                &keyboard,
+                &commands,
+                inner_w,
+            )
+            .len()
+        })
         .unwrap_or(0);
     list.detail_scroll = list
         .detail_scroll
@@ -532,10 +605,11 @@ pub(crate) fn render(
                 }
                 VisibleRow::Leaf { item_id, group_id } => {
                     let expanded = list.expanded.contains(item_id);
-                    let detail = if expanded {
+                    let full = help_detail(&keyboard, &commands, group_id, item_id);
+                    let detail = if show_detail(expanded, selected, full, inner_w) {
                         ""
                     } else {
-                        help_detail(&keyboard, &commands, group_id, item_id)
+                        short_hint(item_id, full, inner_w)
                     };
                     paint_modal_leaf(
                         theme,
@@ -559,7 +633,7 @@ pub(crate) fn render(
             visual = visual.saturating_add(1);
         }
         let skip = detail_body_skip(selected, view_rows, list.detail_scroll);
-        for text in row_detail_lines(list, row, &keyboard, &commands, inner_w)
+        for text in row_detail_lines(selected, list, row, &keyboard, &commands, inner_w)
             .into_iter()
             .skip(skip)
         {
@@ -606,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn help_right_expands_esc_and_left_collapses_it() {
+    fn help_right_expands_enter_and_left_collapses_it() {
         let mut state = HelpState {
             session_id: "sess".into(),
         };
@@ -620,7 +694,7 @@ mod tests {
             &mut chrome
         )
         .is_none());
-        assert!(list.expanded.contains("Esc"), "{:?}", list.expanded);
+        assert!(list.expanded.contains("Enter"), "{:?}", list.expanded);
         handle_key(
             &mut state,
             key(KeyCode::Left),
@@ -628,7 +702,7 @@ mod tests {
             &mut list,
             &mut chrome,
         );
-        assert!(!list.expanded.contains("Esc"));
+        assert!(!list.expanded.contains("Enter"));
     }
 
     #[test]

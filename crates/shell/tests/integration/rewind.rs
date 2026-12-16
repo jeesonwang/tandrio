@@ -232,6 +232,15 @@ async fn cancelled_turn_still_persists_checkpoint() {
     .await;
     let outcome = prompt_and_wait(&spawned.handle, "p1", "write then cancel").await;
     assert_eq!(outcome, TurnOutcome::Cancelled);
+    let path = session_path(&spawned.cwd);
+    assert_eq!(
+        chat::session_picker_meta(&path).unwrap().last_turn,
+        Some(chat::LastTurn::Cancelled)
+    );
+    let chat::ResumeEligibility::Resumable(meta) = chat::inspect_resume_log(&path) else {
+        panic!("cancelled prompt should be resumable");
+    };
+    assert_eq!(meta.last_turn, Some(chat::LastTurn::Cancelled));
     let loaded = load_points(&rewind_points_path(&session_path(&spawned.cwd)))
         .await
         .unwrap();

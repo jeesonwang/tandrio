@@ -4,6 +4,16 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+pub(super) fn section_title(section: crate::ui::StatusSection) -> &'static str {
+    use crate::ui::StatusSection::*;
+    match section {
+        Session => "Session",
+        Model => "Model",
+        Workspace => "Workspace",
+        Diagnostics => "Diagnostics",
+    }
+}
+
 fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
     ratatui::style::Color::Rgb(c.0, c.1, c.2)
 }

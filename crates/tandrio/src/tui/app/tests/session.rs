@@ -134,7 +134,7 @@ fn task_completion_preserves_streaming_reply() {
 fn late_worktree_scan_does_not_displace_another_dialog() {
     let mut view = TuiView::headless_for_test(80, 24);
     view.overlay(OverlayCommand::Open(OverlayOpen::Status {
-        lines: vec![("session".into(), "one".into())],
+        lines: vec![(crate::ui::StatusKey::Session, "one".into())],
     }));
     view.overlay(OverlayCommand::Open(OverlayOpen::Worktrees {
         lines: vec![worktree_row("alpha")],

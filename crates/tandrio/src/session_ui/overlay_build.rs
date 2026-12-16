@@ -150,6 +150,7 @@ pub(crate) fn model_overlay_from(
     for provider in &catalog.providers {
         for model in &provider.models {
             entries.push(ModelPickerEntry {
+                context_window: model.context_window,
                 token: model_footer_label(&provider.route_name, &model.id, implicit),
                 model_id: model.id.clone(),
                 provider: if implicit {
@@ -192,33 +193,36 @@ pub(crate) fn status_overlay_from(
     small_model: &str,
     cache_enabled: bool,
     cache_usage: shell::CacheUsageSnapshot,
-) -> Vec<(String, String)> {
+) -> Vec<crate::ui::StatusLine> {
     let used = used_tokens
         .map(fmt_tokens)
         .unwrap_or_else(|| "—".to_string());
     vec![
-        ("model".into(), model.to_string()),
-        ("thinking".into(), thinking.to_string()),
-        ("input".into(), input.to_string()),
-        ("max output".into(), max_output.to_string()),
+        (crate::ui::StatusKey::Model, model.to_string()),
+        (crate::ui::StatusKey::Thinking, thinking.to_string()),
+        (crate::ui::StatusKey::Input, input.to_string()),
+        (crate::ui::StatusKey::MaxOutput, max_output.to_string()),
         (
-            "permission".into(),
+            crate::ui::StatusKey::Permission,
             permission_label(bypass, accept_edits, auto_approve).to_string(),
         ),
-        ("follow-up".into(), follow_up.as_str().to_string()),
         (
-            "tokens".into(),
+            crate::ui::StatusKey::FollowUp,
+            follow_up.as_str().to_string(),
+        ),
+        (
+            crate::ui::StatusKey::Tokens,
             format!(
                 "{used} / {} (compact {auto_compact_threshold_percent}%)",
                 fmt_tokens(context_window)
             ),
         ),
-        ("session".into(), session_id.to_string()),
-        ("cwd".into(), shorten_cwd(cwd, home)),
-        ("endpoint".into(), status_endpoint(base_url)),
-        ("small model".into(), small_model.to_string()),
+        (crate::ui::StatusKey::Session, session_id.to_string()),
+        (crate::ui::StatusKey::Cwd, shorten_cwd(cwd, home)),
+        (crate::ui::StatusKey::Endpoint, status_endpoint(base_url)),
+        (crate::ui::StatusKey::SmallModel, small_model.to_string()),
         (
-            "cache".into(),
+            crate::ui::StatusKey::Cache,
             format_cache_usage(cache_enabled, cache_usage),
         ),
     ]
@@ -516,17 +520,23 @@ pub(crate) fn handle_status_command_with_flags(
         snapshot.prompt_cache_enabled,
         snapshot.cache_usage,
     );
-    if let Some(index) = lines.iter().position(|(name, _)| name == "permission") {
+    if let Some(index) = lines
+        .iter()
+        .position(|(name, _)| *name == crate::ui::StatusKey::Permission)
+    {
         let level = match trust {
             shell::WorkspaceTrust::Trusted => "trusted",
             shell::WorkspaceTrust::Untrusted => "untrusted",
             shell::WorkspaceTrust::Unknown => "unknown",
         };
-        lines.insert(index + 1, ("workspace trust".into(), level.into()));
+        lines.insert(index + 1, (crate::ui::StatusKey::Trust, level.into()));
         if active != requested {
             lines.insert(
                 index + 1,
-                ("requested".into(), requested.as_slash_str().into()),
+                (
+                    crate::ui::StatusKey::Requested,
+                    requested.as_slash_str().into(),
+                ),
             );
         }
     }
@@ -535,7 +545,7 @@ pub(crate) fn handle_status_command_with_flags(
     })) == OverlayAck::Unhosted
     {
         for (label, value) in &lines {
-            view.system(&format!("{label}  {value}"), SystemKind::Info);
+            view.system(&format!("{}  {value}", label.as_str()), SystemKind::Info);
         }
     }
 }
@@ -1741,6 +1751,7 @@ pub(crate) fn entry_from_scan_meta(
         Err(_) => now,
     };
     Some(SessionPickerEntry {
+        last_turn: meta.last_turn,
         id: chat::session_file_id(&path),
         created_at: meta.created_at,
         git_branch: meta.git_branch,

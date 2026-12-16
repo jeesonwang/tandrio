@@ -13,6 +13,9 @@ use crate::ChatResult;
 pub struct ModelContextBoundary {
     #[serde(default)]
     prompts: BTreeMap<String, u64>,
+    /// Display metadata only. Never insert an outcome into model-visible messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_turn: Option<(u64, serde_json::Value)>,
     #[serde(default)]
     excluded: BTreeSet<String>,
     /// Epoch this boundary was written for. A mismatch means the indexes belong
@@ -105,12 +108,32 @@ impl ModelContextBoundary {
     pub fn rebind(&mut self, items: &[ConversationItem], history_epoch: u64) {
         let live = live_user_indexes(items);
         self.prompts.retain(|_, index| live.contains(index));
+        if self
+            .last_turn
+            .as_ref()
+            .is_some_and(|(index, _)| !live.contains(index))
+        {
+            self.last_turn = None;
+        }
         self.excluded.retain(|prompt_id| {
             self.prompts
                 .get(prompt_id)
                 .is_some_and(|index| live.contains(index))
         });
         self.history_epoch = history_epoch;
+    }
+
+    pub(crate) fn record_outcome(
+        &mut self,
+        session: &Path,
+        prompt_id: &str,
+        outcome: crate::LastTurn,
+    ) -> ChatResult<()> {
+        let Some(index) = self.associated_prompt_index(prompt_id) else {
+            return Ok(());
+        };
+        self.last_turn = Some((index, serde_json::to_value(outcome)?));
+        self.store(session)
     }
 
     pub fn store(&self, session: &Path) -> ChatResult<()> {
@@ -124,6 +147,19 @@ impl ModelContextBoundary {
         crate::persist::write_private_bytes_atomic(&path, &bytes)?;
         Ok(())
     }
+}
+
+/// Read only the result for this history's latest indexed user prompt.
+/// Ignore older sessions, stale metadata after rewind, and unsupported values.
+pub(crate) fn recorded_outcome(session: &Path, index: u64) -> Option<crate::LastTurn> {
+    #[derive(Deserialize)]
+    struct Summary {
+        last_turn: (u64, crate::LastTurn),
+    }
+    let bytes =
+        crate::persist::read_regular_bounded(&boundary_path(session), 4 * 1024 * 1024).ok()?;
+    let summary: Summary = serde_json::from_slice(&bytes).ok()?;
+    (summary.last_turn.0 == index).then_some(summary.last_turn.1)
 }
 
 pub fn boundary_path(session: &Path) -> PathBuf {

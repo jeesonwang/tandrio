@@ -53,8 +53,11 @@ pub(crate) enum PostReplaceAction {
     },
 }
 
+pub(crate) const PREFERENCE_SAVED: &str = "✓ Preference saved · /settings";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionReplaceRequest {
+    pub(crate) remember: Option<crate::WorktreePreference>,
     pub(crate) operation: UiOperation,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) resume_path: Option<PathBuf>,
@@ -1033,6 +1036,7 @@ pub(crate) fn start_fork_replace(
         }
     };
     let request = SessionReplaceRequest {
+        remember: None,
         operation: UiOperation::Forking,
         cwd: None,
         resume_path: None,

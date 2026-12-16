@@ -36,13 +36,14 @@ pub use schema::{
     WorktreePreference,
 };
 pub use workspace_trust::UserWorkspaceTrustSource;
+pub(crate) use write::write_startup_selection;
 pub(crate) use write::{
     add_mcp_server, new_mcp_http_entry, workspace_choice_pending, write_workspace_choice,
 };
 pub use write::{
     read_startup_model, write_config_atomic, write_follow_up_behavior, write_model_thinking_level,
-    write_skills_disabled, write_startup_selection, write_top_level_string, write_top_level_u8,
-    write_worktree_clone_deps, write_worktree_mode, ConfigWriteError, SkillsDisabledError,
+    write_skills_disabled, write_top_level_string, write_top_level_u8, write_worktree_clone_deps,
+    write_worktree_mode, ConfigWriteError, SkillsDisabledError,
 };
 
 use acp::load_acp_document;

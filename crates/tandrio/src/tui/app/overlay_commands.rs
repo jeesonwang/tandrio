@@ -121,7 +121,19 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
-                OverlayOpen::Model { current, entries } => {
+                OverlayOpen::Model {
+                    current,
+                    mut entries,
+                } => {
+                    let single = entries.len() == 1;
+                    if let Some(active) = entries.iter_mut().find(|e| e.token == current) {
+                        if self.context_window > 0 {
+                            active.context_window = Some(self.context_window);
+                        }
+                        if active.provider.is_empty() && single {
+                            active.provider.clone_from(&self.model_provider);
+                        }
+                    }
                     self.cancel_esc_arm();
                     self.dismiss_peer_modals(OverlayKind::Model);
                     let ack = self.overlays.open(OverlayOpen::Model { current, entries });

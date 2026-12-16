@@ -36,10 +36,70 @@ pub struct TranscriptPreviewLine {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPickerMeta {
+    pub last_turn: Option<LastTurn>,
     pub title: String,
     pub created_at: Option<SystemTime>,
     pub git_branch: Option<String>,
     pub creation_source: Option<protocol::SessionCreationSource>,
+}
+
+/// Evidence from the final user turn, without inferring whether the task succeeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LastTurn {
+    NoFinalReply,
+    Replied,
+    Cancelled,
+    Interrupted,
+    Failed,
+    Denied,
+    Waiting,
+}
+
+#[derive(Default)]
+struct TurnSummary {
+    index: Option<u64>,
+    inferred: Option<LastTurn>,
+}
+
+impl TurnSummary {
+    fn resolve(self, path: &Path) -> Option<LastTurn> {
+        self.index
+            .and_then(|index| crate::model_context::recorded_outcome(path, index))
+            .or(self.inferred)
+    }
+}
+
+fn observe_turn(summary: &mut TurnSummary, item: &ConversationItem) {
+    let last = &mut summary.inferred;
+    match item {
+        ConversationItem::User(user) if !item.is_environment_context() => {
+            if !user.interjection {
+                summary.index = user.prompt_index;
+            }
+            *last = Some(LastTurn::NoFinalReply)
+        }
+        ConversationItem::Assistant(a) if last.is_some() => {
+            *last = Some(
+                if a.tool_calls.is_empty()
+                    && !a.content.trim().is_empty()
+                    && matches!(a.phase, None | Some(protocol::AssistantPhase::FinalAnswer))
+                {
+                    LastTurn::Replied
+                } else {
+                    LastTurn::NoFinalReply
+                },
+            );
+        }
+        ConversationItem::TurnAborted(aborted) if last.is_some() => {
+            *last = Some(if aborted.reason.eq_ignore_ascii_case("cancelled") {
+                LastTurn::Cancelled
+            } else {
+                LastTurn::Interrupted
+            });
+        }
+        _ => {}
+    }
 }
 
 /// Strict resume eligibility derived from the formal transcript reader and V4 validator.
@@ -119,6 +179,7 @@ struct ResumeInspectSink {
     has_valid_user_turn: bool,
     first_user_summary: Option<String>,
     last_meta_title: Option<Option<String>>,
+    last_turn: TurnSummary,
     creation_source: Option<protocol::SessionCreationSource>,
     exclude_headless: bool,
     excluded_headless: bool,
@@ -138,6 +199,7 @@ impl Default for ResumeInspectSink {
             has_valid_user_turn: false,
             first_user_summary: None,
             last_meta_title: None,
+            last_turn: TurnSummary::default(),
             creation_source: None,
             exclude_headless: false,
             excluded_headless: false,
@@ -150,6 +212,7 @@ impl Default for ResumeInspectSink {
 
 impl ResumeInspectSink {
     fn observe_item(&mut self, item: &ConversationItem) {
+        observe_turn(&mut self.last_turn, item);
         if item.is_environment_context() {
             if !self.saw_env {
                 self.saw_env = true;
@@ -202,6 +265,7 @@ impl ResumeInspectSink {
             .and_then(parse_rfc3339)
             .or_else(|| std::fs::metadata(path).and_then(|m| m.created()).ok());
         ResumeEligibility::Resumable(SessionPickerMeta {
+            last_turn: self.last_turn.resolve(path),
             title,
             created_at,
             git_branch: self.git_branch,
@@ -326,11 +390,13 @@ pub fn session_file_id(path: &Path) -> Option<String> {
 pub fn session_picker_meta(path: &Path) -> Option<SessionPickerMeta> {
     let mut first_user = None;
     let mut last_meta_title: Option<Option<String>> = None;
+    let mut last_turn = TurnSummary::default();
     let mut created_at_raw: Option<Option<String>> = None;
     let mut git_branch: Option<String> = None;
     let mut creation_source: Option<protocol::SessionCreationSource> = None;
     let mut saw_env = false;
     scan_conversation_items(path, None, |item| {
+        observe_turn(&mut last_turn, &item);
         if item.is_environment_context() {
             if !saw_env {
                 saw_env = true;
@@ -369,6 +435,7 @@ pub fn session_picker_meta(path: &Path) -> Option<SessionPickerMeta> {
         .and_then(parse_rfc3339)
         .or_else(|| std::fs::metadata(path).and_then(|m| m.created()).ok());
     Some(SessionPickerMeta {
+        last_turn: last_turn.resolve(path),
         title,
         created_at,
         git_branch,
@@ -989,6 +1056,89 @@ mod tests {
             interjection: false,
             user_authored_text: None,
         })
+    }
+
+    #[test]
+    fn outcome_is_scoped_to_the_latest_indexed_prompt_and_survives_reload() {
+        use super::LastTurn;
+        use crate::model_context::ModelContextBoundary;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resume.jsonl");
+        let first = user_with_created("first", "2026-05-02T14:31:08Z");
+        let mut second = user_with_created("second", "2026-05-02T14:32:08Z");
+        if let ConversationItem::User(user) = &mut second {
+            user.prompt_index = Some(2);
+        }
+        let mut records = vec![
+            br#"{"schema_version":2}"#.to_vec(),
+            item_line(first.clone()),
+        ];
+        write_preview_jsonl(&path, records.clone());
+        let mut boundary = ModelContextBoundary::default();
+        boundary.associate("a", 1);
+        boundary
+            .record_outcome(&path, "a", LastTurn::Cancelled)
+            .unwrap();
+        assert_eq!(
+            session_picker_meta(&path).unwrap().last_turn,
+            Some(LastTurn::Cancelled)
+        );
+        records.push(item_line(second));
+        write_preview_jsonl(&path, records);
+        assert_eq!(
+            session_picker_meta(&path).unwrap().last_turn,
+            Some(LastTurn::NoFinalReply)
+        );
+        let mut boundary = ModelContextBoundary::load(&path);
+        boundary.associate("b", 2);
+        boundary
+            .record_outcome(&path, "b", LastTurn::Denied)
+            .unwrap();
+        assert_eq!(
+            session_picker_meta(&path).unwrap().last_turn,
+            Some(LastTurn::Denied)
+        );
+        boundary.rebind(&[first], 1);
+        boundary.store(&path).unwrap();
+        assert_eq!(crate::model_context::recorded_outcome(&path, 2), None);
+    }
+
+    #[test]
+    fn resume_reports_only_the_latest_user_turn() {
+        use super::LastTurn;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resume.jsonl");
+        let mut records = vec![
+            br#"{"schema_version":2}"#.to_vec(),
+            item_line(user_with_created("first", "2026-05-02T14:31:08Z")),
+        ];
+        for (item, expected) in [
+            (
+                ConversationItem::assistant("done", vec![]),
+                LastTurn::Replied,
+            ),
+            (
+                user_with_created("next", "2026-05-02T14:31:09Z"),
+                LastTurn::NoFinalReply,
+            ),
+            (
+                ConversationItem::TurnAborted(protocol::TurnAbortedItem {
+                    reason: "cancelled".into(),
+                }),
+                LastTurn::Cancelled,
+            ),
+        ] {
+            records.push(item_line(item));
+            write_preview_jsonl(&path, records.clone());
+            assert_eq!(
+                session_picker_meta(&path).unwrap().last_turn,
+                Some(expected)
+            );
+            let super::ResumeEligibility::Resumable(meta) = super::inspect_resume_log(&path) else {
+                panic!("valid session")
+            };
+            assert_eq!(meta.last_turn, Some(expected));
+        }
     }
 
     #[test]

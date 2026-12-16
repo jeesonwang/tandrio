@@ -150,7 +150,7 @@ impl TuiView {
         }
     }
 
-    pub(super) fn append_notifications(&self, lines: &mut Vec<(String, String)>) {
+    pub(super) fn append_notifications(&self, lines: &mut Vec<crate::ui::StatusLine>) {
         for (index, (text, kind)) in self.notifications.iter().rev().enumerate() {
             let label = match kind {
                 ToastKind::Danger if is_error_notice(text, *kind) => "error",
@@ -158,7 +158,10 @@ impl TuiView {
                 ToastKind::Info => "info",
                 ToastKind::Permission => "permission",
             };
-            lines.push((format!("Recent {label} {}", index + 1), text.clone()));
+            lines.push((
+                crate::ui::StatusKey::Notification(format!("Recent {label} {}", index + 1)),
+                text.clone(),
+            ));
         }
     }
 }

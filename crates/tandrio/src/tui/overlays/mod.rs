@@ -84,7 +84,7 @@ pub(crate) fn search_shortcuts(has_results: bool) -> &'static [&'static str] {
     }
 }
 
-pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Esc clear", "↓ results"];
+pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["↓ results", "Esc clear"];
 
 #[derive(Clone, Copy)]
 pub(crate) struct OverlayCtx<'a> {
@@ -132,7 +132,7 @@ pub(crate) struct OverlayHost {
     pub rewind: Option<RewindState>,
     pub rewind_preview: shell::RewindPreview,
     pub delete: Option<DeleteState>,
-    pub settings: Option<SettingsSnapshot>,
+    pub settings: Option<std::sync::Arc<SettingsSnapshot>>,
     pub tasks: Option<TasksState>,
     pub changes: Option<ChangesState>,
     pub modal_list: ModalListState,
@@ -342,7 +342,7 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Settings { snapshot } => {
-                self.settings = Some(snapshot);
+                self.settings = Some(std::sync::Arc::new(snapshot));
                 self.modal_list = ModalListState::new();
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
@@ -409,7 +409,7 @@ impl OverlayHost {
                 if let Some(old) = &self.settings {
                     settings::refresh_selection(old, &snapshot, &mut self.modal_list);
                 }
-                self.settings = Some(snapshot);
+                self.settings = Some(std::sync::Arc::new(snapshot));
                 OverlayAck::Hosted
             }
             OverlayRefresh::Tasks { tasks } => {
@@ -685,7 +685,8 @@ impl OverlayHost {
             return event;
         }
         if let Some(snapshot) = self.settings.clone() {
-            let esc_closes = matches!(key.code, KeyCode::Esc)
+            let esc_closes = self.modal_list.setting_picker.is_none()
+                && matches!(key.code, KeyCode::Esc)
                 && !self.modal_list.search_active
                 && self.modal_list.query.is_empty();
             let event = settings::handle_key_at(

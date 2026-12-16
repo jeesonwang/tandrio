@@ -258,7 +258,7 @@ fn ux_narrow_footer_keeps_actions_and_cancel_without_overflow() {
     v.draw().unwrap();
     let footer = buffer_row(&v, footer_row(&v));
     assert!(
-        footer.contains("↵ Save") && footer.contains("Esc"),
+        footer.contains("Enter save") && footer.contains("Esc"),
         "{footer:?}"
     );
     v.set_model("模型名称😀".repeat(20).as_str());
@@ -284,38 +284,38 @@ fn ux_footer_keeps_context_actions_and_permission_mode() {
     v.draw().unwrap();
     let footer = buffer_row(&v, footer_row(&v));
     let status = buffer_row(&v, status_footer_row(&v));
-    assert!(!footer.contains("? Help"), "{footer:?}");
-    assert_eq!(footer.trim(), "↵ Send");
+    assert!(!footer.contains("? help"), "{footer:?}");
+    assert_eq!(footer.trim(), "Enter send");
     assert!(
         status.contains("long-model-name") || status.contains('…'),
         "status row should hold the model: {status:?}"
     );
-    assert!(!footer.contains("⇧↵ New line"), "{footer:?}");
+    assert!(!footer.contains("Shift+Enter new line"), "{footer:?}");
     seed_two_queued(&mut v);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Ctrl+Q Queue"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Ctrl+Q queue"), "{}", v.test_backend());
     v.set_follow_up_behavior(FollowUpBehavior::Queue);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "↵ Queue"), "{}", v.test_backend());
-    assert!(!buffer_row(&v, footer_row(&v)).contains("⇧↵ New line"));
+    assert!(buffer_has(&v, "Enter queue"), "{}", v.test_backend());
+    assert!(!buffer_row(&v, footer_row(&v)).contains("Shift+Enter new line"));
     v.set_follow_up_behavior(FollowUpBehavior::Steer);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "↵ Steer"));
+    assert!(buffer_has(&v, "Enter steer"));
     v.set_permission_mode(true, false, false);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "↵ Steer") && buffer_has(&v, "always-approve"));
+    assert!(buffer_has(&v, "Enter steer") && buffer_has(&v, "always-approve"));
     v.set_permission_mode(false, false, false);
     v.clear_input();
     v.draw().unwrap();
-    assert!(!buffer_has(&v, "Send now"));
+    assert!(!buffer_has(&v, "x interrupt"));
     v.input.set_text("  \n \t");
     v.draw().unwrap();
-    assert!(!buffer_has(&v, "Send now"));
+    assert!(!buffer_has(&v, "x interrupt"));
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.begin_queue_edit("a".into()));
     v.draw().unwrap();
-    assert!(buffer_has(&v, "↵ Save"));
-    assert!(!buffer_row(&v, footer_row(&v)).contains("⇧↵ New line"));
+    assert!(buffer_has(&v, "Enter save"));
+    assert!(!buffer_row(&v, footer_row(&v)).contains("Shift+Enter new line"));
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.draw().unwrap();
     assert!(buffer_has(&v, "Enter steer"), "{}", v.test_backend());

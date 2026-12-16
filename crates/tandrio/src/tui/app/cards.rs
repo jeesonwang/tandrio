@@ -20,7 +20,7 @@ impl TuiView {
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.permissions.is_some()
-            || self.overlays.fork.is_some()
+            || (self.overlays.fork.is_some() && screen.card.height >= 3)
             || self.overlays.subagents.is_some()
             || self
                 .overlays
@@ -316,7 +316,7 @@ impl TuiView {
             let (lines, layout) = fork_overlay::render(self.theme, overlay, inner_w, screen.card);
             card_body_lines = lines;
             card_layout = Some(layout);
-            card_selected = Some(selected);
+            card_selected = (screen.card.height >= 3).then_some(selected);
         } else if let Some(overlay) = self
             .overlays
             .rename

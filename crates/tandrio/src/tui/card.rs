@@ -1010,6 +1010,34 @@ pub(crate) fn selection_row_with_styles(
     Line::from(spans)
 }
 
+pub(crate) fn borderless_card(area: Rect, body_lines: usize, body_scroll: usize) -> CardLayout {
+    let visible = body_lines.min(area.height as usize);
+    let scroll = body_scroll.min(body_lines.saturating_sub(visible));
+    let body = Rect::new(
+        area.x,
+        area.bottom() - visible as u16,
+        area.width,
+        visible as u16,
+    );
+    let empty = Rect::new(area.x, body.bottom(), area.width, 0);
+    CardLayout {
+        outer: body,
+        header: Rect::new(body.x, body.y, body.width, 0),
+        body,
+        footer: empty,
+        visible_body: scroll..scroll + visible,
+        visible_footer: 0..0,
+        row_hits: (0..visible)
+            .map(|row| {
+                (
+                    scroll + row,
+                    Rect::new(body.x, body.y + row as u16, body.width, 1),
+                )
+            })
+            .collect(),
+    }
+}
+
 pub(crate) fn layout_card(
     area: Rect,
     header_lines: u16,
@@ -1033,31 +1061,7 @@ pub(crate) fn layout_card(
     // A popup may have only one or two rows without resizing its backdrop.
     // Spend those rows on selectable items, not borders or a name footer.
     if area.height < 3 && body_lines > 0 {
-        let visible = body_lines.min(area.height as usize);
-        let scroll = body_scroll.min(body_lines.saturating_sub(visible));
-        let body = Rect::new(
-            area.x,
-            area.bottom() - visible as u16,
-            area.width,
-            visible as u16,
-        );
-        let empty = Rect::new(area.x, body.bottom(), area.width, 0);
-        return CardLayout {
-            outer: body,
-            header: Rect::new(body.x, body.y, body.width, 0),
-            body,
-            footer: empty,
-            visible_body: scroll..scroll + visible,
-            visible_footer: 0..0,
-            row_hits: (0..visible)
-                .map(|row| {
-                    (
-                        scroll + row,
-                        Rect::new(body.x, body.y + row as u16, body.width, 1),
-                    )
-                })
-                .collect(),
-        };
+        return borderless_card(area, body_lines, body_scroll);
     }
 
     let mut top = 1u16;

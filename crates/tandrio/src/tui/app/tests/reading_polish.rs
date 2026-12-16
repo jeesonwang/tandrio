@@ -582,7 +582,10 @@ fn polish_table_record_titles_and_empty_fields_keep_their_record_on_resize() {
 fn polish_short_status_details_stay_in_the_status_modal() {
     let mut v = TuiView::headless_for_test(52, 18);
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-        lines: vec![("error".into(), "Short error details.".into())],
+        lines: vec![(
+            crate::ui::StatusKey::Notification("error".into()),
+            "Short error details.".into(),
+        )],
     }));
     v.handle_crossterm(key_code(KeyCode::Right));
     v.draw().unwrap();
@@ -869,7 +872,7 @@ fn compact_permission_and_status_cards_preserve_explanations() {
             view.test_backend()
         );
         view.overlay(OverlayCommand::Open(OverlayOpen::Status {
-            lines: vec![("cwd".into(), "/work".into())],
+            lines: vec![(crate::ui::StatusKey::Cwd, "/work".into())],
         }));
         view.draw().unwrap();
         assert!(buffer_has(&view, "→ details"), "{}", view.test_backend());

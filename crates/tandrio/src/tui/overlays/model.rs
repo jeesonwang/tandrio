@@ -172,14 +172,29 @@ pub(crate) fn draw(
     chrome.picker_viewport = Some(areas.content);
     if let Some(scroll) = &mut state.detail_scroll {
         if let Some(entry) = state.entries.get(state.selected) {
+            let context = entry
+                .context_window
+                .map(crate::tui::fmt_tokens)
+                .unwrap_or_default();
             let lines = [
-                ("Model", &entry.model_id),
-                ("Name", &entry.name),
-                ("Provider", &entry.provider),
-                ("Selection", &entry.token),
+                ("Model", entry.model_id.as_str()),
+                ("Name", entry.name.as_str()),
+                (
+                    "Provider",
+                    if entry.provider.is_empty() {
+                        "default"
+                    } else {
+                        entry.provider.as_str()
+                    },
+                ),
+                ("Context", context.as_str()),
+                ("Selection", entry.token.as_str()),
             ]
             .into_iter()
-            .filter(|(_, value)| !value.is_empty())
+            .filter(|(key, value)| {
+                !value.is_empty()
+                    && (!matches!(*key, "Name" | "Selection") || *value != entry.model_id)
+            })
             .flat_map(|(key, value)| {
                 crate::tui::wrap_display(
                     &format!("{key}  {value}"),
@@ -279,7 +294,7 @@ pub(crate) fn render(
                 "  "
             };
             let label = format!("{prefix}{}", entry.model_id);
-            let provider = if entry.provider.is_empty() {
+            let provider = if entry.provider.is_empty() || state.entries.len() == 1 {
                 String::new()
             } else {
                 format!("[{}]", entry.provider)
@@ -303,13 +318,33 @@ pub(crate) fn name_footer(
     let Some(entry) = state.entries.get(state.selected) else {
         return Vec::new();
     };
-    let name = if entry.name.is_empty() {
-        entry.model_id.as_str()
-    } else {
-        entry.name.as_str()
-    };
     let (r, g, b) = theme.colors().dim;
-    let text = truncate_width(&format!("  Model Name: {name}"), width);
+    let text = if state.entries.len() == 1 {
+        let provider = if entry.provider.is_empty() {
+            "default"
+        } else {
+            &entry.provider
+        };
+        let context = entry
+            .context_window
+            .map(crate::tui::fmt_tokens)
+            .unwrap_or_else(|| "—".into());
+        let mut info = format!("  Provider: {provider} · Context: {context}");
+        if unicode_width::UnicodeWidthStr::width(info.as_str()) > width {
+            info = format!("  {context} ctx · {provider}");
+        }
+        if !entry.name.is_empty() && entry.name != entry.model_id {
+            info.push_str(&format!(" · {}", entry.name));
+        }
+        truncate_width(&info, width)
+    } else {
+        let name = if entry.name.is_empty() {
+            &entry.model_id
+        } else {
+            &entry.name
+        };
+        truncate_width(&format!("  Model Name: {name}"), width)
+    };
     vec![
         Line::default(),
         Line::from(Span::styled(text, Style::default().fg(Color::Rgb(r, g, b)))),

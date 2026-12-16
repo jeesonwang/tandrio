@@ -105,8 +105,16 @@ fn description(state: &ForkState, width: usize) -> &'static str {
     };
     if width >= full.len() {
         full
-    } else {
+    } else if width >= short.len() {
         short
+    } else {
+        match (state.selected, state.dirty) {
+            (0, true) if width >= 12 => "Keep changes",
+            (0, false) if width >= 10 => "Same files",
+            (_, true) if width >= 10 => "Clean HEAD",
+            (_, false) if width >= 9 => "From HEAD",
+            _ => "",
+        }
     }
 }
 
@@ -116,19 +124,63 @@ pub(crate) fn render(
     content_w: usize,
     area: Rect,
 ) -> (Vec<Line<'static>>, CardLayout) {
-    let mut layout = layout_card(area, 0, BODY_ROWS, 0, 0);
+    let checkbox = if state.remember { "☑" } else { "☐" };
+    let mut layout = if area.height <= 4 {
+        crate::tui::card::borderless_card(area, BODY_ROWS, 0)
+    } else {
+        layout_card(area, 0, BODY_ROWS, 0, 0)
+    };
     let rows = layout.visible_body.len();
-    if rows == 1 && state.selected != 0 {
-        layout = layout_card(area, 0, CHOICES.len(), 0, state.selected);
+    // Keep the composer and scrollback stationary even when only one line is free.
+    if rows < 3 {
+        let labels = match area.width {
+            50.. => ["Current directory", "New Git worktree", " Remember"],
+            26.. => ["Here", "Worktree", " Remember"],
+            22.. => ["Here", "Worktree", " Save"],
+            17.. => ["Here", "Worktree", ""],
+            _ => [".", "WT", ""],
+        };
+        let mut line = Line::default();
+        layout.row_hits.clear();
+        for (index, label) in labels.iter().enumerate() {
+            let marker = if index == CHOICES.len() {
+                checkbox
+            } else if index == state.selected {
+                "›"
+            } else {
+                " "
+            };
+            if index > 0 {
+                line.push_span(" ");
+            }
+            let x = area.x + line.width() as u16;
+            let width = (1 + label.len() as u16).min(area.right().saturating_sub(x));
+            if width > 0 {
+                layout
+                    .row_hits
+                    .push((index, Rect::new(x, area.y, width, 1)));
+                line.push_span(format!("{marker}{label}"));
+            }
+        }
+        let mut lines = vec![line];
+        if rows == 2 {
+            lines.push(Line::from(truncate_width(
+                description(state, area.width as usize),
+                area.width as usize,
+            )));
+        }
+        return (lines, layout);
     }
     let mut lines = Vec::with_capacity(BODY_ROWS);
-    for (index, label) in CHOICES.iter().enumerate() {
-        // Keep a pending preference visible even on a one-row card.
-        if rows <= CHOICES.len() && state.remember && index == state.selected {
-            lines.push(plain_selection_row(theme, &format!("☑ {label}"), content_w));
-        } else {
-            lines.push(plain_selection_row(theme, label, content_w));
-        }
+    let labels = if content_w >= CHOICES[0].len() {
+        CHOICES
+    } else if content_w >= 8 {
+        ["Here", "Worktree"]
+    } else {
+        ["Here", "WT"]
+    };
+    for label in labels {
+        lines.push(plain_selection_row(theme, label, content_w));
     }
 
     let (r, g, b) = theme.colors().muted;
@@ -145,16 +197,17 @@ pub(crate) fn render(
     if rows >= 6 {
         lines.push(Line::default());
     }
-    if rows > CHOICES.len() {
-        let checkbox = if state.remember { "☑" } else { "☐" };
-        let label = if content_w >= 29 {
-            "Remember for /new and /fork"
-        } else {
-            "Remember choice"
-        };
-        let text = format!("{checkbox} {label}");
-        lines.push(Line::styled(truncate_width(&text, content_w), muted));
-    }
+    let label = if content_w >= 29 {
+        "Remember for /new and /fork"
+    } else if content_w >= 17 {
+        "Remember choice"
+    } else if content_w >= 10 {
+        "Remember"
+    } else {
+        "Save"
+    };
+    let text = format!("{checkbox} {label}");
+    lines.push(Line::styled(truncate_width(&text, content_w), muted));
     layout
         .row_hits
         .retain(|(row, _)| *row < CHOICES.len() || *row == lines.len() - 1);

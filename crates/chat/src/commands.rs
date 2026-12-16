@@ -324,6 +324,11 @@ pub(crate) enum ChatCommand {
     SealUncertainReceipt {
         reply: oneshot::Sender<Result<(), PromptInsertError>>,
     },
+    RecordTurnOutcome {
+        prompt_id: String,
+        outcome: crate::LastTurn,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
     AssociatePrompt {
         prompt_id: String,
         prompt_index: u64,

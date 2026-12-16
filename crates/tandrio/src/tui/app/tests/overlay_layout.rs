@@ -43,7 +43,12 @@ fn modal_cases() -> Vec<(OverlayKind, OverlayOpen)> {
             OverlayKind::Status,
             OverlayOpen::Status {
                 lines: (0..12)
-                    .map(|i| (format!("key-{i}"), "value".into()))
+                    .map(|i| {
+                        (
+                            crate::ui::StatusKey::Notification(format!("key-{i}")),
+                            "value".into(),
+                        )
+                    })
                     .collect(),
             },
         ),
@@ -212,7 +217,12 @@ fn status_modal_preserves_history_and_restores_queue() {
         assert_eq!(cue.height > 0, scrolled);
         v.overlay(OverlayCommand::Open(OverlayOpen::Status {
             lines: (0..12)
-                .map(|i| (format!("key-{i}"), "value".into()))
+                .map(|i| {
+                    (
+                        crate::ui::StatusKey::Notification(format!("key-{i}")),
+                        "value".into(),
+                    )
+                })
                 .collect(),
         }));
         for event in [KeyCode::End, KeyCode::Right, KeyCode::Left] {
@@ -250,7 +260,7 @@ fn status_modal_keeps_notice_inside_and_restores_composer() {
     v.draw().unwrap();
     let before = viewport(&v);
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-        lines: vec![("model".into(), "test-model".into())],
+        lines: vec![(crate::ui::StatusKey::Model, "test-model".into())],
     }));
     v.draw().unwrap();
     let popup = v.overlays.modal_chrome.popup_area.unwrap();
@@ -474,9 +484,29 @@ fn new_session_checkbox_survives_resize_and_only_actionable_rows_respond() {
         assert!(buffer_has(&v, "Enter"), "{}", v.test_backend());
         assert!(buffer_has(&v, "Esc"), "{}", v.test_backend());
         assert!(buffer_has(&v, "☑"), "{}", v.test_backend());
-        assert!(buffer_has(&v, "New Git"), "{}", v.test_backend());
         let layout = v.geometry.card_layout.as_ref().unwrap();
-        assert!(layout.visible_body.contains(&1));
+        assert_eq!(layout.row_hits.len(), 3);
+        if layout.body.height < 3 {
+            assert!(
+                buffer_has(&v, "Here") && buffer_has(&v, "›Worktree"),
+                "{}",
+                v.test_backend()
+            );
+            let (_, check) = layout.row_hits[2];
+            for expected in [false, true] {
+                v.handle_crossterm(mouse_down(check.x, check.y));
+                v.handle_crossterm(mouse_up(check.x, check.y));
+                assert_eq!(v.overlays.fork.as_ref().unwrap().remember, expected);
+            }
+        } else {
+            assert!(
+                buffer_has(&v, "Current dir")
+                    && buffer_has(&v, "Remember")
+                    && buffer_has(&v, "New Git"),
+                "{}",
+                v.test_backend()
+            );
+        }
     }
     assert_eq!(
         v.handle_crossterm(key_enter()),

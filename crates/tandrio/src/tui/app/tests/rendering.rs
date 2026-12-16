@@ -1281,7 +1281,10 @@ async fn ux_fix_status_copies_untruncated_value() {
     let clipboard = MemoryClipboard::new();
     v.set_clipboard(clipboard.clone());
     v.overlay(OverlayCommand::Open(OverlayOpen::Status {
-        lines: vec![("Session".into(), value.clone())],
+        lines: vec![(
+            crate::ui::StatusKey::Notification("Session".into()),
+            value.clone(),
+        )],
     }));
     v.draw().unwrap();
     assert!(!buffer_has(&v, "TAIL-ID"));

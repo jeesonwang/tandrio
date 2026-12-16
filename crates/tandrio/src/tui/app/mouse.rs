@@ -413,6 +413,9 @@ impl TuiView {
                     return None;
                 }
                 self.overlays.disarm_resume_delete();
+                if let Some(picker) = self.overlays.modal_list.setting_picker.as_mut() {
+                    picker.click_row();
+                }
                 self.overlays.modal_list.search_active = false;
                 let already_selected = self.overlays.modal_list.selected == idx;
                 self.overlays.modal_list.selected = idx;

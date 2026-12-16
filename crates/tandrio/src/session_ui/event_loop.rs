@@ -1339,12 +1339,12 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     Some(SessionReplacePhase::Creating { future, request, .. }) => {
                         let abandon_path = request.abandon_path.clone();
                         let post_replace = request.post_replace.clone();
-                        Some((future.as_mut().await, abandon_path, post_replace))
+                        Some((future.as_mut().await, abandon_path, post_replace, request.remember))
                     }
                     _ => None,
                 }
             }, if matches!(rt.replace_phase, Some(SessionReplacePhase::Creating { .. })) => {
-                let Some((result, abandon_path, post_replace)) = prepared else { continue };
+                let Some((result, abandon_path, post_replace, remember)) = prepared else { continue };
                 rt.replace_phase = None;
                 match result {
                     Ok(mut prepared) => {
@@ -1447,8 +1447,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         if let Some(items) = replaced_items.as_deref() {
                             sync_changes_parent_name_from_items(items, view);
                         }
+                        let preference_saved = remember.is_some_and(|pref| rt.persist_worktree_preference(pref, view));
+                        let saved = super::session_ops::PREFERENCE_SAVED;
+                        let notice_prefix = if preference_saved { format!("{saved} · ") } else { String::new() };
                         match post_replace {
-                            PostReplaceAction::None => {}
+                            PostReplaceAction::None => {
+                                if preference_saved { ephemeral_info(view, saved, ToastKind::Info); }
+                            }
                             PostReplaceAction::Forked {
                                 source_id,
                                 source_cwd,
@@ -1511,13 +1516,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                         String::new()
                                     };
                                     format!(
-                                        "Forked from {source_id} into worktree {} (return from {} via /resume; cleanup: `git worktree remove {clean_cmd}`{dirty_note})",
+                                        "{notice_prefix}Forked from {source_id} into worktree {} (return from {} via /resume; cleanup: `git worktree remove {clean_cmd}`{dirty_note})",
                                         rt.handle.cwd().display(),
                                         source_cwd.display()
                                     )
                                 } else {
                                     format!(
-                                        "Forked from {source_id} · you can continue here (use /resume to return)"
+                                        "{notice_prefix}Forked from {source_id} · you can continue here (use /resume to return)"
                                     )
                                 };
                                 ephemeral_info(view, &notice, ToastKind::Info);
@@ -1544,7 +1549,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                     String::new()
                                 };
                                 let notice = format!(
-                                    "Started new session in worktree {} (return from {} via /resume; cleanup: `git worktree remove {clean_cmd}`{dirty_note})",
+                                    "{notice_prefix}Started new session in worktree {} (return from {} via /resume; cleanup: `git worktree remove {clean_cmd}`{dirty_note})",
                                     rt.handle.cwd().display(),
                                     source_cwd.display()
                                 );

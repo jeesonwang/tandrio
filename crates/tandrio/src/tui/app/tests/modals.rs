@@ -360,9 +360,9 @@ fn help_modal_is_centered_and_not_a_bottom_card() {
     assert!(buffer_has(&v, "Help"), "{}", v.test_backend());
     assert!(buffer_has(&v, "[X]"), "{}", v.test_backend());
     assert!(buffer_has(&v, "/ to search"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "session sess-1"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "session sess-1"), "{}", v.test_backend());
     assert!(buffer_has(&v, "Keyboard"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "↑/↓ nav"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "↑/↓ select"), "{}", v.test_backend());
     let popup = v.overlays.modal_chrome.popup_area.expect("popup");
     assert!(popup.x > 0, "centered, not full width");
     assert!(popup.y > 0, "not glued to the top");
@@ -390,7 +390,7 @@ fn help_overlay_lists_shortcuts_and_esc_closes() {
     let _ = v.draw();
     assert!(buffer_has(&v, "Help"), "{}", v.test_backend());
     assert!(buffer_has(&v, "Keyboard"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "session sess-1"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "session sess-1"), "{}", v.test_backend());
     assert!(buffer_has(&v, "Esc"), "{}", v.test_backend());
     for _ in 0..20 {
         assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
@@ -455,7 +455,7 @@ fn settings_right_expands_the_focused_row() {
 }
 
 #[test]
-fn settings_tui_enter_cycles_and_does_not_submit() {
+fn settings_tui_enter_opens_choices_and_does_not_submit() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_input("draft");
     v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
@@ -465,8 +465,271 @@ fn settings_tui_enter_cycles_and_does_not_submit() {
         KeyCode::Enter,
         KeyModifiers::NONE,
     )));
-    assert_eq!(event, Some(InputEvent::CycleSetting(SettingId::Permission)));
+    assert_eq!(event, None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Settings · Permission mode"));
+    assert!(buffer_has(&v, "✓ default"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(v.overlay_open(OverlayKind::Settings));
     assert_eq!(v.input_text(), "draft");
+}
+
+#[test]
+fn settings_preserve_custom_threshold_and_explain_restricted_permission() {
+    let mut v = TuiView::headless_for_test(84, 24);
+    let mut snapshot = sample_snapshot();
+    snapshot.threshold = 83;
+    snapshot.permission_limited = true;
+    snapshot.permission_auto = true;
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings { snapshot }));
+    v.handle_crossterm(key_enter());
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "✓ default") && buffer_has(&v, "Limited"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "✓ auto"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    type_chars(&mut v, "/threshold");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "✓ 83%"), "{}", v.test_backend());
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+}
+
+#[test]
+fn threshold_custom_input_rejects_invalid_numbers_and_preserves_previous_value() {
+    use crate::settings_menu::SettingChoice;
+    let mut v = TuiView::headless_for_test(60, 16);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    type_chars(&mut v, "/threshold");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    for bad in ["0", "101", "5555", "-1", "1.5"] {
+        type_chars(&mut v, bad);
+        assert_eq!(v.handle_crossterm(key_enter()), None);
+        assert!(v.overlays.modal_list.setting_picker.is_some());
+        v.handle_crossterm(key_code(KeyCode::Esc));
+    }
+    type_chars(&mut v, "83");
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::SelectSetting(SettingChoice::Threshold(83)))
+    );
+    assert_eq!(v.overlays.modal_list.query, "threshold");
+}
+
+#[test]
+fn startup_model_picker_search_and_details_preserve_target() {
+    use crate::settings_menu::SettingChoice;
+    let mut v = TuiView::headless_for_test(42, 14);
+    let mut snap = sample_snapshot();
+    let shared = "workspace-reasoning-code-model-version-2026";
+    let target = format!("{shared} [provider-beta]");
+    snap.startup_model = format!("{shared} [provider-alpha]");
+    snap.startup_choices = vec![snap.startup_model.clone(), target.clone()];
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: snap,
+    }));
+    type_chars(&mut v, "/startup");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_enter());
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "alpha]") && buffer_has(&v, "beta]"),
+        "{}",
+        v.test_backend()
+    );
+    v.handle_crossterm(Event::Paste("not-a-match".into()));
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    type_chars(&mut v, "2026 [provider-beta");
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "workspace-reasoning") && buffer_has(&v, "beta]"),
+        "{}",
+        v.test_backend()
+    );
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    v.handle_crossterm(key_code(KeyCode::Left));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::SelectSetting(SettingChoice::StartupModel(
+            target
+        )))
+    );
+    assert_eq!(v.overlays.modal_list.query, "startup");
+}
+
+#[test]
+fn fork_narrow_stacked_layout_does_not_clip_labels_or_hide_space() {
+    for kind in [
+        crate::ui::WorktreeChoiceKind::New,
+        crate::ui::WorktreeChoiceKind::Fork,
+    ] {
+        for height in [9, 10, 14] {
+            let mut v = TuiView::headless_for_test(20, height);
+            v.overlay(OverlayCommand::Open(OverlayOpen::Fork {
+                kind,
+                title: None,
+                dirty: true,
+            }));
+            v.handle_crossterm(key_code(KeyCode::Down));
+            v.draw().unwrap();
+            for label in ["Here", "Worktree", "☐ Remember", "Space"] {
+                assert!(
+                    buffer_has(&v, label),
+                    "missing {label}\n{}",
+                    v.test_backend()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_switches_toggle_directly_and_chooser_preserves_filter() {
+    let mut v = TuiView::headless_for_test(84, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Settings {
+        snapshot: sample_snapshot(),
+    }));
+    v.draw().unwrap();
+    let value = find_row(&v, "Theme").unwrap();
+    assert!(!buffer_row(&v, value).contains('›'));
+    type_chars(&mut v, "/timestamps");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::CycleSetting(SettingId::Timestamps))
+    );
+    assert!(v.overlays.modal_list.setting_picker.is_none());
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    type_chars(&mut v, "/worktree mode");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    let parent = v.overlays.modal_list.selected;
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "✓ ask") && buffer_has(&v, "always") && buffer_has(&v, "never"),
+        "{}",
+        v.test_backend()
+    );
+    v.handle_wheel(1);
+    assert_eq!(v.handle_crossterm(key_code(KeyCode::Esc)), None);
+    assert_eq!(v.overlays.modal_list.selected, parent);
+    assert_eq!(v.overlays.modal_list.query, "worktree mode");
+    assert!(v.overlay_open(OverlayKind::Settings));
+}
+
+#[test]
+fn single_model_shows_provider_and_context_without_repeated_name() {
+    let mut v = TuiView::headless_for_test(84, 24);
+    let mut entry = model_picker_entry("alpha", "alpha");
+    entry.context_window = Some(128000);
+    entry.provider = "local".into();
+    v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: "alpha".into(),
+        entries: vec![entry],
+    }));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Provider: local · Context: 128K"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "Model Name:"));
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Context  128K"));
+    assert!(!buffer_has(&v, "Name  alpha"));
+}
+
+#[test]
+fn status_headings_are_not_copy_or_click_targets() {
+    let mut v = TuiView::headless_for_test(90, 28);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Status {
+        lines: vec![
+            (crate::ui::StatusKey::Endpoint, "host".into()),
+            (crate::ui::StatusKey::Model, "alpha".into()),
+            (crate::ui::StatusKey::Session, "session-id".into()),
+            (crate::ui::StatusKey::Cwd, "somewhere".into()),
+        ],
+    }));
+    v.draw().unwrap();
+    for label in ["Session", "Model", "Workspace", "Diagnostics"] {
+        let y = find_row(&v, label).unwrap();
+        assert!(!v.geometry.modal_row_hits.iter().any(|(_, r, _)| r.y == y));
+    }
+    assert_eq!(v.geometry.modal_row_hits.len(), 4);
+    v.handle_crossterm(key_code(KeyCode::Down));
+    let state = v.overlays.detail_list.as_ref().unwrap();
+    assert_eq!(state.entry(state.selected), Some(("model", "alpha")));
+}
+
+#[test]
+fn resume_reindexes_changed_branches_and_outcomes_after_scan() {
+    use crate::ui::{ResumeOverlayUpdate, ResumeScanStatus, ResumeScanUpdate};
+    let mut v = TuiView::headless_for_test(96, 24);
+    let mut entry = picker_entry("/tmp/topic.jsonl", "Familiar", "2m ago");
+    entry.git_branch = Some("before".into());
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 42,
+        scanning: true,
+        entries: vec![entry.clone()],
+    }));
+    type_chars(&mut v, "cancelled");
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "No matching sessions"));
+    entry.git_branch = Some("after".into());
+    entry.last_turn = Some(chat::LastTurn::Cancelled);
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Resume(
+        ResumeOverlayUpdate::Scan(ResumeScanUpdate {
+            generation: 42,
+            status: ResumeScanStatus::Batch(vec![
+                picker_entry("/tmp/else.jsonl", "Different", "now"),
+                entry,
+            ]),
+        }),
+    )));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Familiar") && buffer_has(&v, "after") && !buffer_has(&v, "Different"),
+        "{}",
+        v.test_backend()
+    );
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(
+        v.overlays.resume.as_ref().unwrap().selected_session_id(),
+        Some("topic")
+    );
+}
+
+#[test]
+fn resume_surfaces_branch_and_last_turn_without_expanding() {
+    let mut v = TuiView::headless_for_test(106, 26);
+    let mut entry = picker_entry("/tmp/s.jsonl", "My feature", "2m ago");
+    entry.git_branch = Some("topic".into());
+    entry.last_turn = Some(chat::LastTurn::Cancelled);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        generation: 1,
+        scanning: false,
+        entries: vec![entry],
+    }));
+    v.draw().unwrap();
+    let y = find_row(&v, "My feature").unwrap();
+    assert!(
+        buffer_row(&v, y).contains("topic · Cancelled · 2m ago"),
+        "{}",
+        v.test_backend()
+    );
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Last turn:"));
 }
 
 #[test]
@@ -491,10 +754,17 @@ fn settings_tui_search_space_paste_and_wheel_stay_in_the_modal() {
     assert_eq!(v.input_text(), "draft");
     v.handle_wheel(1);
     assert!(!v.overlays.modal_list.search_active);
+    assert_eq!(v.handle_crossterm(key_enter()), None);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Settings · Theme"));
+    v.handle_crossterm(key_code(KeyCode::End));
     assert_eq!(
         v.handle_crossterm(key_enter()),
-        Some(InputEvent::CycleSetting(SettingId::Theme))
+        Some(InputEvent::SelectSetting(
+            crate::settings_menu::SettingChoice::Theme(ThemePreference::KittyPink)
+        ))
     );
+    assert_eq!(v.overlays.modal_list.query, " theme");
 }
 
 #[test]
@@ -1083,12 +1353,14 @@ fn model_overlay_paints_id_provider_bracket_and_model_name() {
         current: "other/instruct_model".into(),
         entries: vec![
             crate::ui::ModelPickerEntry {
+                context_window: None,
                 token: "xisoft/instruct_model".into(),
                 model_id: "instruct_model".into(),
                 provider: "xisoft".into(),
                 name: "Qwen3.6 35B A3B".into(),
             },
             crate::ui::ModelPickerEntry {
+                context_window: None,
                 token: "other/instruct_model".into(),
                 model_id: "instruct_model".into(),
                 provider: "other".into(),
@@ -2211,7 +2483,7 @@ fn resume_picker_empty_keeps_full_size_and_esc_returns_to_chat() {
     let (expected, body, _) = crate::tui::modal_window::modal_regions(
         area,
         &crate::tui::modal_window::ModalSizing::full(),
-        &["←/→/Tab page", "Esc Back to chat"],
+        &["←/→/Tab page", "Esc close"],
     );
     assert_eq!(popup, expected);
     assert!(v.overlays.modal_chrome.resume_tab_rects.is_some());
@@ -2229,7 +2501,7 @@ fn resume_picker_empty_keeps_full_size_and_esc_returns_to_chat() {
     let line = buffer_row_in(&v, body, row);
     assert!(line.trim_start().len().abs_diff(line.trim_end().len()) <= 1);
     assert!(buffer_has(&v, "No other sessions"));
-    assert!(buffer_has(&v, "Esc Back to chat"));
+    assert!(buffer_has(&v, "Esc close"));
     assert!(v.overlays.modal_chrome.search_bar_rect.is_none());
 
     assert!(v.handle_crossterm(key('/')).is_none());

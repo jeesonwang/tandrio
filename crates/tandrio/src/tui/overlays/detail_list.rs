@@ -9,11 +9,11 @@ use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::clipboard::CopyKind;
 use crate::tui::wrap::wrap_display;
 
-use crate::ui::{InputEvent, OverlayKind, WorktreeRow, WorktreeStatus};
+use crate::ui::{InputEvent, OverlayKind, StatusLine, WorktreeRow, WorktreeStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DetailListKind {
-    Status(Vec<(String, String)>),
+    Status(Vec<StatusLine>),
     Worktrees(Vec<WorktreeRow>),
 }
 
@@ -26,7 +26,10 @@ pub(crate) struct DetailListState {
 }
 
 impl DetailListState {
-    pub fn new(kind: DetailListKind) -> Self {
+    pub fn new(mut kind: DetailListKind) -> Self {
+        if let DetailListKind::Status(rows) = &mut kind {
+            rows.sort_by_key(|(key, _)| key.section());
+        }
         Self {
             kind,
             selected: 0,
@@ -65,7 +68,7 @@ impl DetailListState {
     }
 
     #[cfg(test)]
-    pub fn status_lines(&self) -> &[(String, String)] {
+    pub fn status_lines(&self) -> &[StatusLine] {
         let DetailListKind::Status(rows) = &self.kind else {
             panic!("expected status list")
         };
@@ -201,6 +204,25 @@ pub(crate) fn draw(
     } else {
         &["↑/↓ select", "→ details", "Enter copy value", "Esc close"]
     };
+    // Headers affect layout but never occupy selection or clipboard indices.
+    let count = state.len();
+    let mut headers = Vec::new();
+    let mut indices = Vec::new();
+    if !state.expanded {
+        match &state.kind {
+            DetailListKind::Status(rows) => {
+                for (index, (key, _)) in rows.iter().enumerate() {
+                    let section = key.section();
+                    if headers.last() != Some(&section) {
+                        indices.push(count + headers.len());
+                        headers.push(section);
+                    }
+                    indices.push(index);
+                }
+            }
+            DetailListKind::Worktrees(_) => indices.extend(0..count),
+        }
+    }
     // Compact chrome uses a narrower gutter and one footer row. Measure
     // wrapped details with that width first, then grow only if necessary.
     let mut sizing = ModalSizing::large();
@@ -212,7 +234,7 @@ pub(crate) fn draw(
             details = detail_lines(theme, state, body.width.saturating_sub(1).max(1) as usize);
             details.len()
         } else {
-            state.len()
+            indices.len()
         };
         if rows <= body.height as usize {
             sizing.max_height = (popup.height - body.height + rows as u16).max(6);
@@ -248,7 +270,9 @@ pub(crate) fn draw(
             details,
         );
     } else {
-        let indices = (0..state.len()).collect::<Vec<_>>();
+        if areas.content.height <= 1 {
+            indices.retain(|&i| i < count);
+        }
         let label_width = (0..state.len())
             .filter_map(|i| state.entry(i))
             .map(|(label, _)| label.width())
@@ -264,11 +288,24 @@ pub(crate) fn draw(
             &indices,
             Some(state.selected),
             |i, width, selected| {
+                if i >= count {
+                    return Line::styled(
+                        super::status::section_title(headers[i - count]),
+                        Style::default()
+                            .fg(rgb(theme.colors().accent_primary))
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    );
+                }
                 let width = width.saturating_sub(2);
                 let mut line = match &state.kind {
                     DetailListKind::Status(rows) => {
                         let (label, value) = &rows[i];
-                        super::status::row(theme, &format!("{label:<label_width$}"), value, width)
+                        super::status::row(
+                            theme,
+                            &format!("{:<label_width$}", label.as_str()),
+                            value,
+                            width,
+                        )
                     }
                     DetailListKind::Worktrees(rows) => {
                         worktree_line(theme, &rows[i], label_width, width, color)
@@ -286,6 +323,7 @@ pub(crate) fn draw(
                 line
             },
         );
+        hits.retain(|(i, _, _)| *i < count);
     }
 }
 

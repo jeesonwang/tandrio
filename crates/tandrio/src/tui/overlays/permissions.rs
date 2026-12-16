@@ -112,73 +112,74 @@ pub(crate) fn render(
     state: &PermissionsState,
     content_w: usize,
 ) -> Vec<Line<'static>> {
-    PERMISSION_CHOICES
-        .iter()
-        .map(|(mode, token, detail)| {
-            let prefix = if *mode == state.current {
-                "✓ "
-            } else if *mode == state.configured {
-                "· "
-            } else {
-                "  "
-            };
-            let label = if content_w > 18 {
-                format!("{prefix}{token:<15}")
-            } else {
-                format!("{prefix}{token}")
-            };
-            // Prefixes contain 2-col non-ASCII markers, while descriptions are ASCII.
-            let available = content_w.saturating_sub(UnicodeWidthStr::width(label.as_str()) + 1);
-            let short = match mode {
-                shell::PermissionMode::Default => "Ask first",
-                shell::PermissionMode::AcceptEdits => "Allow edits",
-                shell::PermissionMode::Auto if available >= "Workspace edits + AI review".len() => {
-                    "Workspace edits + AI review"
-                }
-                shell::PermissionMode::Auto if available >= "Edits + AI review".len() => {
-                    "Edits + AI review"
-                }
-                shell::PermissionMode::Auto => "AI review",
-                shell::PermissionMode::Bypass => "Skip prompts",
-            };
-            let limited = state.configured != state.current && *mode == state.configured;
-            if limited && available < "Limited".len() {
-                return plain_selection_row_with_detail(
-                    theme,
-                    &format!("· Limited: {token}"),
-                    "",
-                    content_w,
-                    false,
-                );
-            }
-            let detail = if limited {
-                if available >= "Limited by workspace trust".len() {
-                    "Limited by workspace trust"
-                } else {
-                    "Limited"
-                }
-            } else if short.len() > available && *mode == shell::PermissionMode::Auto {
-                return plain_selection_row_with_detail(
-                    theme,
-                    &format!("{prefix}{token}"),
-                    short,
-                    content_w,
-                    true,
-                );
-            } else if detail.len() <= available {
-                *detail
-            } else {
-                short
-            };
-            plain_selection_row_with_detail(
-                theme,
-                &label,
-                detail,
-                content_w,
-                detail.len() <= available,
-            )
-        })
+    (0..PERMISSION_CHOICES.len())
+        .map(|i| row(theme, state, content_w, i))
         .collect()
+}
+
+pub(crate) fn row(
+    theme: ThemePreference,
+    state: &PermissionsState,
+    content_w: usize,
+    index: usize,
+) -> Line<'static> {
+    let (mode, token, detail) = &PERMISSION_CHOICES[index];
+    let prefix = if *mode == state.current {
+        "✓ "
+    } else if *mode == state.configured {
+        "· "
+    } else {
+        "  "
+    };
+    let label = if content_w > 18 {
+        format!("{prefix}{token:<15}")
+    } else {
+        format!("{prefix}{token}")
+    };
+    // Prefixes contain 2-col non-ASCII markers, while descriptions are ASCII.
+    let available = content_w.saturating_sub(UnicodeWidthStr::width(label.as_str()) + 1);
+    let short = match mode {
+        shell::PermissionMode::Default => "Ask first",
+        shell::PermissionMode::AcceptEdits => "Allow edits",
+        shell::PermissionMode::Auto if available >= "Workspace edits + AI review".len() => {
+            "Workspace edits + AI review"
+        }
+        shell::PermissionMode::Auto if available >= "Edits + AI review".len() => {
+            "Edits + AI review"
+        }
+        shell::PermissionMode::Auto => "AI review",
+        shell::PermissionMode::Bypass => "Skip prompts",
+    };
+    let limited = state.configured != state.current && *mode == state.configured;
+    if limited && available < "Limited".len() {
+        return plain_selection_row_with_detail(
+            theme,
+            &format!("· Limited: {token}"),
+            "",
+            content_w,
+            false,
+        );
+    }
+    let detail = if limited {
+        if available >= "Limited by workspace trust".len() {
+            "Limited by workspace trust"
+        } else {
+            "Limited"
+        }
+    } else if short.len() > available && *mode == shell::PermissionMode::Auto {
+        return plain_selection_row_with_detail(
+            theme,
+            &format!("{prefix}{token}"),
+            short,
+            content_w,
+            true,
+        );
+    } else if detail.len() <= available {
+        *detail
+    } else {
+        short
+    };
+    plain_selection_row_with_detail(theme, &label, detail, content_w, detail.len() <= available)
 }
 
 #[cfg(test)]

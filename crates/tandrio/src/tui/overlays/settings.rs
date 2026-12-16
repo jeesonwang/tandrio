@@ -10,7 +10,9 @@ use super::{
     SEARCH_MODAL_SHORTCUTS,
 };
 use crate::config::ThemePreference;
-use crate::settings_menu::{description, group_of, rows, SettingId, SettingsSnapshot};
+use crate::settings_menu::{
+    description, group_of, rows, SettingChoice, SettingId, SettingsSnapshot,
+};
 use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
     backspace_query, detail_body_skip, detail_hides_title, dismiss_search, ensure_heights_visible,
@@ -26,7 +28,8 @@ use crate::tui::permission_label;
 use crate::tui::wrap::wrap_display;
 use crate::ui::InputEvent;
 
-const SETTINGS_MODAL_SHORTCUTS: &[&str] = &["↑/↓ nav", "←/→ expand", "Enter cycle", "Esc close"];
+const SETTINGS_MODAL_SHORTCUTS: &[&str] =
+    &["↑/↓ select", "←/→ details", "Enter choose", "Esc close"];
 
 struct SettingsLeafPrep {
     id: &'static str,
@@ -155,6 +158,9 @@ pub(crate) fn refresh_selection(
     new: &SettingsSnapshot,
     list: &mut ModalListState,
 ) {
+    if let Some(picker) = list.setting_picker.take() {
+        list.selected = picker.parent;
+    }
     if list.query.is_empty() || list.fresh {
         return;
     }
@@ -253,7 +259,7 @@ pub(crate) fn scroll_details(
     delta: i32,
     ctx: OverlayCtx<'_>,
 ) -> bool {
-    if modal_list.search_active {
+    if modal_list.search_active || modal_list.setting_picker.is_some() {
         return false;
     }
     let prep = prepare_settings(snapshot);
@@ -320,7 +326,7 @@ fn paint_settings_row(
                         ("limited", ""),
                         selected,
                         width,
-                        Some(!expanded),
+                        expanded.then_some(false),
                         Default::default(),
                         query,
                     );
@@ -339,7 +345,7 @@ fn paint_settings_row(
                 (label, &value),
                 selected,
                 width,
-                Some(!expanded),
+                expanded.then_some(false),
                 ModalListRowStyle::default(),
                 query,
             )
@@ -383,6 +389,190 @@ pub(crate) fn handle_key(
     handle_key_at(snapshot, key, modal_list, modal_chrome, 80, 24)
 }
 
+fn choice_label(choice: &SettingChoice) -> String {
+    match choice {
+        SettingChoice::Permission(mode) => mode.as_slash_str().into(),
+        SettingChoice::StartupModel(name) => name.clone(),
+        SettingChoice::Theme(value) => value.as_str().into(),
+        SettingChoice::Threshold(value) => format!("{value}%"),
+        SettingChoice::FollowUp(value) => value.as_str().into(),
+        SettingChoice::RunEdit(value) => value.as_str().into(),
+        SettingChoice::WorktreeMode(value) => value.as_str().into(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SettingPicker {
+    id: SettingId,
+    parent: usize,
+    choices: Vec<SettingChoice>,
+    labels: Vec<String>,
+    matches: Vec<usize>,
+    current: Option<usize>,
+    input: String,
+    detail: Option<usize>,
+}
+
+impl SettingPicker {
+    fn new(snapshot: &SettingsSnapshot, id: SettingId, parent: usize) -> Self {
+        let choices = SettingChoice::options(id, snapshot);
+        let active = SettingChoice::current(id, snapshot);
+        let current = choices.iter().position(|c| Some(c) == active.as_ref());
+        let labels = choices.iter().map(choice_label).collect();
+        let matches = (0..choices.len()).collect();
+        Self {
+            id,
+            parent,
+            choices,
+            labels,
+            matches,
+            current,
+            input: String::new(),
+            detail: None,
+        }
+    }
+
+    pub(crate) fn active_editor(&self) -> Option<(&'static str, &str)> {
+        if self.detail.is_some() {
+            return None;
+        }
+        match self.id {
+            SettingId::StartupModel => Some(("Search", &self.input)),
+            SettingId::Threshold => Some(("Threshold", &self.input)),
+            _ => None,
+        }
+    }
+
+    fn filter(&mut self, selected: &mut usize) {
+        let query = self.input.to_lowercase();
+        self.matches = self
+            .labels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, label)| label.to_lowercase().contains(&query).then_some(i))
+            .collect();
+        if !self.matches.contains(selected) {
+            *selected = self.matches.first().copied().unwrap_or(0);
+        }
+    }
+
+    fn type_text(&mut self, selected: &mut usize, text: impl IntoIterator<Item = char>) {
+        if self.detail.is_some() {
+            return;
+        }
+        match self.id {
+            SettingId::StartupModel => {
+                self.input
+                    .extend(text.into_iter().filter(|ch| !ch.is_control()));
+                self.filter(selected);
+            }
+            SettingId::Threshold => {
+                // Reject malformed pasted values as a whole rather than extracting digits.
+                self.input.extend(
+                    text.into_iter()
+                        .take(4usize.saturating_sub(self.input.chars().count())),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn click_row(&mut self) {
+        if self.id == SettingId::Threshold {
+            self.input.clear();
+        }
+    }
+
+    fn threshold(&self) -> Option<u8> {
+        if self.input.len() > 3 || !self.input.bytes().all(|ch| ch.is_ascii_digit()) {
+            return None;
+        }
+        self.input.parse().ok().filter(|v| (1..=100).contains(v))
+    }
+
+    fn step(&mut self, selected: &mut usize, delta: isize) {
+        if let Some(scroll) = &mut self.detail {
+            *scroll = scroll.saturating_add_signed(delta);
+            return;
+        }
+        if self.id == SettingId::Threshold {
+            self.input.clear();
+        }
+        let Some(last) = self.matches.len().checked_sub(1) else {
+            return;
+        };
+        let pos = self.matches.iter().position(|i| i == selected).unwrap_or(0);
+        *selected = self.matches[pos.saturating_add_signed(delta).min(last)];
+    }
+}
+
+fn open_choice(
+    snapshot: &SettingsSnapshot,
+    list: &mut ModalListState,
+    id: SettingId,
+) -> Option<InputEvent> {
+    if matches!(id, SettingId::Timestamps | SettingId::WorktreeCloneDeps) {
+        return Some(InputEvent::CycleSetting(id));
+    }
+    let picker = SettingPicker::new(snapshot, id, list.selected);
+    list.selected = picker.current.unwrap_or(0);
+    list.setting_picker = Some(Box::new(picker));
+    None
+}
+
+fn picker_key(list: &mut ModalListState, key: KeyCode, page: usize) -> Option<InputEvent> {
+    let picker = list.setting_picker.as_mut()?;
+    let page = page.max(1) as isize;
+    let mut choice = None;
+    match key {
+        KeyCode::Up => picker.step(&mut list.selected, -1),
+        KeyCode::Down => picker.step(&mut list.selected, 1),
+        KeyCode::PageUp => picker.step(&mut list.selected, -page),
+        KeyCode::PageDown => picker.step(&mut list.selected, page),
+        KeyCode::Home => picker.step(&mut list.selected, -isize::MAX),
+        KeyCode::End => picker.step(&mut list.selected, isize::MAX),
+        KeyCode::Left | KeyCode::Esc if picker.detail.is_some() => picker.detail = None,
+        _ if picker.detail.is_some() => {}
+        KeyCode::Right if picker.id == SettingId::StartupModel && !picker.matches.is_empty() => {
+            picker.detail = Some(0)
+        }
+        KeyCode::Backspace | KeyCode::Esc if !picker.input.is_empty() => {
+            if key == KeyCode::Esc {
+                picker.input.clear();
+            } else {
+                picker.input.pop();
+            }
+            if picker.id == SettingId::StartupModel {
+                picker.filter(&mut list.selected);
+            }
+        }
+        KeyCode::Char(' ') if picker.id == SettingId::StartupModel => {
+            picker.type_text(&mut list.selected, [' '])
+        }
+        KeyCode::Esc | KeyCode::Left | KeyCode::Enter | KeyCode::Char(' ') => {
+            if matches!(key, KeyCode::Enter | KeyCode::Char(' ')) {
+                let value = if picker.id == SettingId::Threshold && !picker.input.is_empty() {
+                    SettingChoice::Threshold(picker.threshold()?)
+                } else {
+                    if !picker.matches.contains(&list.selected) {
+                        return None;
+                    }
+                    picker.choices.get(list.selected)?.clone()
+                };
+                if picker.current.and_then(|i| picker.choices.get(i)) != Some(&value) {
+                    choice = Some(InputEvent::SelectSetting(value));
+                }
+            }
+            list.selected = picker.parent;
+            list.setting_picker = None;
+        }
+        KeyCode::Char('/') if picker.id == SettingId::StartupModel && picker.input.is_empty() => {}
+        KeyCode::Char(ch) => picker.type_text(&mut list.selected, [ch]),
+        _ => {}
+    }
+    choice
+}
+
 pub(crate) fn handle_key_at(
     snapshot: &SettingsSnapshot,
     key: KeyEvent,
@@ -391,9 +581,14 @@ pub(crate) fn handle_key_at(
     width: u16,
     height: u16,
 ) -> Option<InputEvent> {
-    let _ = modal_chrome;
     if overlay_blocks_modified_char(&key) {
         return None;
+    }
+    if modal_list.setting_picker.is_some() {
+        let page = modal_chrome
+            .picker_viewport
+            .map_or(height.saturating_sub(7), |area| area.height);
+        return picker_key(modal_list, key.code, page as usize);
     }
     modal_list.detail_scroll = 0;
     let prep = prepare_settings(snapshot);
@@ -479,7 +674,7 @@ pub(crate) fn handle_key_at(
                 fold_changed = true;
             } else if let Some(VisibleRow::Leaf { item_id, .. }) = selected_row(&old, modal_list) {
                 if let Some(id) = id_from(item_id) {
-                    return Some(InputEvent::CycleSetting(id));
+                    return open_choice(snapshot, modal_list, id);
                 }
             }
         }
@@ -489,7 +684,7 @@ pub(crate) fn handle_key_at(
                 query_changed = true;
             } else if let Some(VisibleRow::Leaf { item_id, .. }) = selected_row(&old, modal_list) {
                 if let Some(id) = id_from(item_id) {
-                    return Some(InputEvent::CycleSetting(id));
+                    return open_choice(snapshot, modal_list, id);
                 }
             }
         }
@@ -520,6 +715,10 @@ pub(crate) fn move_selection(
     ctx: OverlayCtx<'_>,
     modal_list: &mut ModalListState,
 ) {
+    if let Some(picker) = modal_list.setting_picker.as_mut() {
+        picker.step(&mut modal_list.selected, delta as isize);
+        return;
+    }
     let prep = prepare_settings(snapshot);
     let groups = settings_groups(&prep);
     let rows = visible_rows(&groups, modal_list);
@@ -534,6 +733,10 @@ pub(crate) fn push_query_chars(
     ctx: OverlayCtx<'_>,
     modal_list: &mut ModalListState,
 ) {
+    if let Some(picker) = modal_list.setting_picker.as_mut() {
+        picker.type_text(&mut modal_list.selected, chars);
+        return;
+    }
     let prep = prepare_settings(snapshot);
     let groups = settings_groups(&prep);
     let old = visible_rows(&groups, modal_list);
@@ -541,6 +744,157 @@ pub(crate) fn push_query_chars(
     let new = visible_rows(&groups, modal_list);
     retain_selection(modal_list, &old, &new);
     pin_settings(snapshot, modal_list, &new, ctx.width, ctx.height);
+}
+
+fn render_picker(
+    theme: ThemePreference,
+    frame: &mut Frame<'_>,
+    chrome: &mut ModalWindowState,
+    picker: &mut SettingPicker,
+    selected_index: usize,
+    hits: &mut Vec<(usize, Rect, Option<String>)>,
+    snapshot: &SettingsSnapshot,
+) {
+    let label = find_leaf(leaf_id(picker.id))
+        .map(|r| r.0)
+        .unwrap_or("Setting");
+    let shortcuts: &[&str] = if picker.detail.is_some() {
+        &["↑/↓ scroll", "←/Esc back"]
+    } else if picker.id == SettingId::StartupModel {
+        if picker.matches.is_empty() {
+            &["Esc clear"]
+        } else if picker.input.is_empty() {
+            &["↑/↓ select", "→ details", "Enter confirm", "Esc back"]
+        } else {
+            &["↑/↓ select", "→ details", "Enter confirm", "Esc clear"]
+        }
+    } else if !picker.input.is_empty() && picker.threshold().is_none() {
+        &["Backspace edit", "Esc clear"]
+    } else if !picker.input.is_empty() {
+        &["Enter confirm", "Esc clear"]
+    } else {
+        &["↑/↓ select", "Enter confirm", "Esc back"]
+    };
+    let cfg = ModalWindowConfig {
+        title: &format!("Settings · {label}"),
+        shortcuts,
+        sizing: ModalSizing::large(),
+    };
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
+    let Some(areas) = render_modal_window(theme, frame.buffer_mut(), area, chrome, &cfg) else {
+        return;
+    };
+    chrome.search_bar_rect = None;
+    let mut body = areas.content;
+    if let Some(scroll) = &mut picker.detail {
+        let Some(label) = picker.labels.get(selected_index) else {
+            return;
+        };
+        let lines = wrap_display(label, body.width.saturating_sub(1).max(1) as usize)
+            .into_iter()
+            .map(Line::from)
+            .collect();
+        chrome.picker_viewport = Some(body);
+        crate::tui::modal_window::paint_details(theme, frame, body, scroll, lines);
+        return;
+    }
+    let typing = picker.id == SettingId::Threshold && !picker.input.is_empty();
+    if matches!(picker.id, SettingId::StartupModel | SettingId::Threshold)
+        && (body.height > 1 || typing)
+    {
+        let hint = match (picker.id, picker.input.is_empty()) {
+            (SettingId::StartupModel, true) => "Type to search".into(),
+            (SettingId::StartupModel, false) => format!("Search: {}", picker.input),
+            (_, true) => "Type 1–100%".into(),
+            _ if picker.threshold().is_none() => "Use 1–100".to_owned(),
+            _ => format!("{}%", picker.input),
+        };
+        let color = if typing {
+            theme.colors().accent_primary
+        } else {
+            theme.colors().muted
+        };
+        frame.render_widget(
+            Line::styled(hint, Style::default().fg(rgb(color))),
+            Rect::new(body.x, body.y, body.width, 1),
+        );
+        body.y += 1;
+        body.height = body.height.saturating_sub(1);
+    }
+    chrome.picker_viewport = Some(body);
+    if picker.matches.is_empty() {
+        let text = if picker.choices.is_empty() {
+            "No models configured"
+        } else {
+            "No matches"
+        };
+        crate::tui::modal_window::render_centered_status(theme, frame.buffer_mut(), body, &[text]);
+        return;
+    }
+    let permissions = if picker.id == SettingId::Permission {
+        let requested = shell::PermissionMode::from_flags(
+            snapshot.permission_bypass,
+            snapshot.permission_accept_edits,
+            snapshot.permission_auto,
+        );
+        let active = if snapshot.permission_limited {
+            shell::PermissionMode::Default
+        } else {
+            requested
+        };
+        Some(super::permissions::PermissionsState::new(active, requested))
+    } else {
+        None
+    };
+    crate::tui::modal_window::paint_picker_rows(
+        theme,
+        frame,
+        body,
+        hits,
+        &picker.matches,
+        (!typing).then_some(selected_index),
+        |i, width, selected| {
+            if let Some(state) = &permissions {
+                let mut line = super::permissions::row(theme, state, width.saturating_sub(2), i);
+                line.spans
+                    .insert(0, Span::raw(if selected { "› " } else { "  " }));
+                if selected {
+                    line = line.style(
+                        Style::default()
+                            .bg(rgb(theme.colors().select_bg))
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    );
+                }
+                return line;
+            }
+            let marker = if picker.current == Some(i) {
+                "✓ "
+            } else {
+                "  "
+            };
+            let label = format!(
+                "{marker}{}",
+                crate::tui::render::truncate_middle(&picker.labels[i], width.saturating_sub(5))
+            );
+            let detail = match &picker.choices[i] {
+                SettingChoice::WorktreeMode(mode) => match mode {
+                    crate::WorktreePreference::Ask => "Ask each time",
+                    crate::WorktreePreference::Always => "New Git worktree",
+                    crate::WorktreePreference::Never => "Current directory",
+                },
+                _ => "",
+            };
+            paint_modal_leaf(
+                theme,
+                (&label, detail),
+                selected,
+                width,
+                None,
+                Default::default(),
+                "",
+            )
+        },
+    );
 }
 
 pub(crate) fn render(
@@ -551,16 +905,30 @@ pub(crate) fn render(
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     snapshot: &SettingsSnapshot,
 ) {
+    if let Some(picker) = list.setting_picker.as_mut() {
+        render_picker(theme, frame, chrome, picker, list.selected, hits, snapshot);
+        return;
+    }
     let prep = prepare_settings(snapshot);
     let groups = settings_groups(&prep);
     let rows = visible_rows(&groups, list);
     sync_selection(list, &rows);
+    let toggle = match selected_row(&rows, list) {
+        Some(VisibleRow::Header { .. }) => true,
+        Some(VisibleRow::Leaf { item_id, .. }) => matches!(
+            id_from(item_id),
+            Some(SettingId::Timestamps | SettingId::WorktreeCloneDeps)
+        ),
+        None => false,
+    };
     let cfg = ModalWindowConfig {
         title: "Settings",
         shortcuts: &super::list_shortcuts(
             list,
             if list.search_active || rows.is_empty() {
                 super::search_shortcuts(!rows.is_empty())
+            } else if toggle {
+                &["↑/↓ select", "←/→ details", "Enter toggle", "Esc close"]
             } else {
                 SETTINGS_MODAL_SHORTCUTS
             },
@@ -734,8 +1102,9 @@ mod tests {
             assert_eq!(rows.len(), 2, "{query}: {rows:?}");
             assert_eq!(
                 handle_key(&snap, key(KeyCode::Enter), &mut list, &mut chrome),
-                Some(InputEvent::CycleSetting(id))
+                None
             );
+            assert_eq!(list.setting_picker.as_ref().map(|p| p.id), Some(id));
         }
     }
 
@@ -749,8 +1118,9 @@ mod tests {
         list.query = "always".into();
         assert_eq!(
             handle_key(&old, key(KeyCode::Enter), &mut list, &mut chrome),
-            Some(InputEvent::CycleSetting(SettingId::Permission))
+            None
         );
+        assert!(list.setting_picker.is_some());
         refresh_selection(&old, &new, &mut list);
         assert!(list.search_active);
         assert_eq!(
@@ -760,14 +1130,25 @@ mod tests {
     }
 
     #[test]
-    fn settings_enter_and_space_cycle_without_closing() {
+    fn settings_choose_and_cancel_without_mutating_parent_selection() {
         let snap = sample_snapshot();
         let mut list = ModalListState::new();
         let mut chrome = ModalWindowState::new();
-        let event = handle_key(&snap, key(KeyCode::Enter), &mut list, &mut chrome);
-        assert_eq!(event, Some(InputEvent::CycleSetting(SettingId::Permission)));
-        let event = handle_key(&snap, key(KeyCode::Char(' ')), &mut list, &mut chrome);
-        assert_eq!(event, Some(InputEvent::CycleSetting(SettingId::Permission)));
+        let mut press = |code| handle_key(&snap, key(code), &mut list, &mut chrome);
+        assert_eq!(press(KeyCode::Enter), None);
+        assert_eq!(press(KeyCode::Down), None);
+        assert_eq!(press(KeyCode::Esc), None);
+        assert_eq!(press(KeyCode::Char(' ')), None);
+        assert_eq!(press(KeyCode::Down), None);
+        assert_eq!(press(KeyCode::Down), None);
+        assert_eq!(
+            press(KeyCode::Enter),
+            Some(InputEvent::SelectSetting(SettingChoice::Permission(
+                shell::PermissionMode::Auto
+            )))
+        );
+        assert!(list.setting_picker.is_none());
+        assert_eq!(list.selected, 1);
     }
 
     #[test]
@@ -859,7 +1240,8 @@ mod tests {
         handle_key(&snap, key(KeyCode::Right), &mut list, &mut chrome);
         assert!(list.expanded.contains("permission"));
         let event = handle_key(&snap, key(KeyCode::Enter), &mut list, &mut chrome);
-        assert_eq!(event, Some(InputEvent::CycleSetting(SettingId::Permission)));
+        assert_eq!(event, None);
+        handle_key(&snap, key(KeyCode::Esc), &mut list, &mut chrome);
         assert!(list.expanded.contains("permission"));
         handle_key(&snap, key(KeyCode::Left), &mut list, &mut chrome);
         assert!(!list.expanded.contains("permission"));

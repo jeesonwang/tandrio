@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use chat::TranscriptPreviewLine;
@@ -20,10 +21,10 @@ use crate::tui::card::{paint_overlay_scrollbar, scrollbar_thumb};
 use crate::tui::modal_list::{
     backspace_query, dismiss_search, ensure_visible, move_selection, push_query_paste,
     retain_selection, selected_row, set_fold, step_search_or_list, sync_selection, toggle_fold,
-    visible_rows_ex, ModalGroup, ModalLeaf, ModalListState, VisibleRow,
+    ModalListState, VisibleRow,
 };
 use crate::tui::modal_window::{
-    modal_regions, modal_search_stack, paint_list_search, paint_search_divider,
+    modal_regions, modal_search_stack, paint_counted_search, paint_search_divider,
     render_centered_status, render_modal_window, render_read_error, resume_expanded_detail_lines,
     ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
@@ -34,22 +35,23 @@ use crate::ui::{
 };
 
 const RESUME_MODAL_SHORTCUTS: &[&str] = &[
-    "↑/↓ nav",
+    "↑/↓ select",
     "Tab page",
-    "Enter select",
-    "Del delete",
-    "PgUp/PgDn details",
     "←/→ expand",
+    "PgUp/PgDn details",
+    "Enter resume",
+    "Del delete",
     "Esc close",
 ];
 const RESUME_DELETE_SHORTCUTS: &[&str] = &["y confirm", "n cancel"];
-const RESUME_EMPTY_SHORTCUTS: &[&str] = &["←/→/Tab page", "Esc Back to chat"];
+const RESUME_EMPTY_SHORTCUTS: &[&str] = &["←/→/Tab page", "Esc close"];
 
 #[derive(Clone)]
 pub struct ResumeState {
     pub generation: u64,
     pub page: ResumePage,
-    pub entries: Vec<SessionPickerEntry>,
+    pub entries: Arc<Vec<SessionPickerEntry>>,
+    index: Arc<ResumeIndex>,
     pub scanning: bool,
     pub unreadable: usize,
     pub directory_error: Option<String>,
@@ -67,7 +69,8 @@ impl ResumeState {
         let mut state = Self {
             generation,
             page: ResumePage::Sessions,
-            entries,
+            index: Arc::new(ResumeIndex::new(&entries)),
+            entries: Arc::new(entries),
             scanning,
             unreadable: 0,
             directory_error: None,
@@ -99,8 +102,7 @@ impl ResumeState {
         if self.directory_error.is_some() {
             return Some("Could not read sessions");
         }
-        let page_entries = self.page_entries();
-        if page_entries.is_empty() {
+        if self.index.count(self.page) == 0 {
             if self.scanning {
                 return Some("Scanning sessions…");
             }
@@ -109,13 +111,13 @@ impl ResumeState {
                 ResumePage::Headless => "No headless sessions",
             });
         }
-        let prep = prepare_resume_modal(self);
-        let groups = resume_modal_groups(&prep);
-        let probe = ModalListState {
-            query: self.query.clone(),
-            ..ModalListState::new()
-        };
-        if visible_rows_ex(&groups, &probe, false).is_empty() {
+        let query = self.query.to_lowercase();
+        if !self
+            .index
+            .rows
+            .iter()
+            .any(|(page, _, text)| *page == self.page && text.contains(&query))
+        {
             return Some("No matching sessions");
         }
         None
@@ -128,14 +130,22 @@ impl ResumeState {
         }
         match update.status {
             ResumeScanStatus::Batch(batch) => {
+                let entries = Arc::make_mut(&mut self.entries);
+                let mut positions: HashMap<_, _> = entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.path.clone(), i))
+                    .collect();
                 for entry in batch {
-                    if let Some(existing) = self.entries.iter_mut().find(|e| e.path == entry.path) {
-                        *existing = entry;
+                    if let Some(&i) = positions.get(&entry.path) {
+                        entries[i] = entry;
                     } else {
-                        self.entries.push(entry);
+                        positions.insert(entry.path.clone(), entries.len());
+                        entries.push(entry);
                     }
                 }
-                sort_entries(&mut self.entries);
+                sort_entries(entries);
+                self.index = Arc::new(ResumeIndex::new(entries));
                 self.directory_error = None;
                 let keep_selected = self.selected_id.as_deref().is_some_and(|id| {
                     self.page_entries()
@@ -154,7 +164,8 @@ impl ResumeState {
             }
             ResumeScanStatus::DirectoryError(error) => {
                 self.scanning = false;
-                self.entries.clear();
+                self.entries = Arc::default();
+                self.index = Arc::default();
                 self.directory_error = Some(error);
                 self.pending_delete = false;
                 self.selected_id = None;
@@ -227,36 +238,73 @@ fn rgb(c: (u8, u8, u8)) -> ratatui::style::Color {
     ratatui::style::Color::Rgb(c.0, c.1, c.2)
 }
 
-struct ResumeModalPrep {
-    ids: Vec<String>,
-    search: Vec<String>,
+/// Shared across frame snapshots. Only a scan or reset can change the entries.
+#[derive(Default)]
+struct ResumeIndex {
+    by_id: HashMap<String, usize>,
+    rows: Vec<(ResumePage, String, String)>,
+    sessions: usize,
 }
 
-fn prepare_resume_modal(state: &ResumeState) -> ResumeModalPrep {
-    let entries = state.page_entries();
-    ResumeModalPrep {
-        ids: entries
+impl ResumeIndex {
+    fn new(entries: &[SessionPickerEntry]) -> Self {
+        let mut index = Self::default();
+        for (i, entry) in entries.iter().enumerate() {
+            let page = entry_page(entry);
+            index.sessions += usize::from(page == ResumePage::Sessions);
+            let id = entry.path.to_string_lossy().into_owned();
+            let search = format!(
+                "{} {} {}",
+                entry.title,
+                entry.git_branch.as_deref().unwrap_or_default(),
+                entry.last_turn_label().unwrap_or_default()
+            )
+            .to_lowercase();
+            index.by_id.insert(id.clone(), i);
+            index.rows.push((page, id, search));
+        }
+        index
+    }
+    fn count(&self, page: ResumePage) -> usize {
+        match page {
+            ResumePage::Sessions => self.sessions,
+            ResumePage::Headless => self.rows.len() - self.sessions,
+        }
+    }
+    fn matching(&self, page: ResumePage, query: &str) -> Vec<VisibleRow> {
+        let needle = query.to_lowercase();
+        self.rows
             .iter()
-            .map(|entry| entry.path.to_string_lossy().into_owned())
-            .collect(),
-        search: entries.iter().map(|entry| entry.title.clone()).collect(),
+            .filter(|(p, _, search)| *p == page && search.contains(&needle))
+            .map(|(_, id, _)| VisibleRow::Leaf {
+                group_id: "sessions".into(),
+                item_id: id.clone(),
+            })
+            .collect()
     }
 }
 
-fn resume_modal_groups(prep: &ResumeModalPrep) -> Vec<ModalGroup<'_>> {
-    vec![ModalGroup {
-        id: "sessions",
-        label: "",
-        items: prep
-            .ids
-            .iter()
-            .zip(prep.search.iter())
-            .map(|(id, search_text)| ModalLeaf {
-                id: id.as_str(),
-                search_text: search_text.as_str(),
-            })
-            .collect(),
-    }]
+fn row_summary(entry: &SessionPickerEntry, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let budget = width.saturating_sub(5) / 2;
+    let mut text = entry.detail.clone();
+    if let Some(result) = entry.last_turn_label() {
+        let candidate = format!("{result} · {text}");
+        if candidate.width() <= budget {
+            text = candidate;
+        }
+    }
+    if let Some(branch) = entry.git_branch.as_deref().filter(|s| !s.is_empty()) {
+        let branch = super::changes::sanitize_single_line_display(branch);
+        let room = budget.saturating_sub(text.width() + 5);
+        if room >= 3 {
+            text = format!(
+                "⎇ {} · {text}",
+                crate::extensions_ui::truncate_ellipsis(&branch, room)
+            );
+        }
+    }
+    text
 }
 
 fn resume_entry_for_id<'a>(
@@ -264,9 +312,11 @@ fn resume_entry_for_id<'a>(
     item_id: &str,
 ) -> Option<&'a SessionPickerEntry> {
     state
-        .entries
-        .iter()
-        .find(|entry| entry_page(entry) == state.page && entry.path.to_string_lossy() == item_id)
+        .index
+        .by_id
+        .get(item_id)
+        .and_then(|i| state.entries.get(*i))
+        .filter(|e| entry_page(e) == state.page)
 }
 
 fn resume_detail_preview<'a>(
@@ -309,7 +359,6 @@ fn resume_expanded_details(
 }
 
 struct ResumeVisibleContent {
-    rows: Vec<VisibleRow>,
     details: Vec<Line<'static>>,
     inner_w: usize,
 }
@@ -319,12 +368,10 @@ fn resume_visible_content(
     state: &ResumeState,
     list: &ModalListState,
     list_area: Rect,
+    rows: &[VisibleRow],
     context: &ResumeRenderContext<'_>,
 ) -> ResumeVisibleContent {
     let view_rows = list_area.height as usize;
-    let prep = prepare_resume_modal(state);
-    let groups = resume_modal_groups(&prep);
-    let rows = visible_rows_ex(&groups, list, false);
     let inner_w = if rows.len() > view_rows || state.expanded.is_some() {
         list_area.width.saturating_sub(1) as usize
     } else {
@@ -333,13 +380,9 @@ fn resume_visible_content(
     let details = if rows.is_empty() || list.search_active {
         Vec::new()
     } else {
-        resume_expanded_details(theme, state, &rows, list, inner_w, context)
+        resume_expanded_details(theme, state, rows, list, inner_w, context)
     };
-    ResumeVisibleContent {
-        rows,
-        details,
-        inner_w,
-    }
+    ResumeVisibleContent { details, inner_w }
 }
 
 fn resume_sync_scroll(list: &mut ModalListState, n_rows: usize, view_rows: usize) {
@@ -406,9 +449,7 @@ fn selected_entry<'a>(
     state: &'a ResumeState,
     modal_list: &ModalListState,
 ) -> Option<&'a SessionPickerEntry> {
-    let prep = prepare_resume_modal(state);
-    let groups = resume_modal_groups(&prep);
-    let rows = visible_rows_ex(&groups, modal_list, false);
+    let rows = state.index.matching(state.page, &modal_list.query);
     match selected_row(&rows, modal_list)? {
         VisibleRow::Leaf { item_id, .. } => resume_entry_for_id(state, item_id),
         _ => None,
@@ -424,9 +465,7 @@ pub(crate) fn sync_selected_id(state: &mut ResumeState, modal_list: &ModalListSt
 }
 
 fn sync_list_selection_to_id(state: &mut ResumeState, modal_list: &mut ModalListState) {
-    let prep = prepare_resume_modal(state);
-    let groups = resume_modal_groups(&prep);
-    let rows = visible_rows_ex(&groups, modal_list, false);
+    let rows = state.index.matching(state.page, &modal_list.query);
     if rows.is_empty() {
         modal_list.selected = 0;
         modal_list.scroll = 0;
@@ -524,7 +563,7 @@ pub(crate) fn handle_key(
         return None;
     }
 
-    let page_empty = state.directory_error.is_some() || state.page_entries().is_empty();
+    let page_empty = state.directory_error.is_some() || state.index.count(state.page) == 0;
     if page_empty {
         match key.code {
             KeyCode::Left if state.page == ResumePage::Headless => {
@@ -546,9 +585,7 @@ pub(crate) fn handle_key(
         return None;
     }
 
-    let prep = prepare_resume_modal(state);
-    let groups = resume_modal_groups(&prep);
-    let old = visible_rows_ex(&groups, modal_list, false);
+    let old = state.index.matching(state.page, &modal_list.query);
     sync_selection(modal_list, &old);
     let list_view_rows = list_view_rows(ctx.width, ctx.height, state, modal_list.search_active);
     let mut query_changed = false;
@@ -694,7 +731,7 @@ pub(crate) fn handle_key(
     };
     state.query = modal_list.query.clone();
     if query_changed || fold_changed {
-        let new = visible_rows_ex(&groups, modal_list, false);
+        let new = state.index.matching(state.page, &modal_list.query);
         retain_selection(modal_list, &old, &new);
         resume_sync_scroll(modal_list, new.len(), list_view_rows);
     }
@@ -708,13 +745,11 @@ pub(crate) fn move_selection_by(
     ctx: OverlayCtx<'_>,
     modal_list: &mut ModalListState,
 ) {
-    if state.directory_error.is_some() || state.page_entries().is_empty() {
+    if state.directory_error.is_some() || state.index.count(state.page) == 0 {
         return;
     }
     disarm_delete(state);
-    let prep = prepare_resume_modal(state);
-    let groups = resume_modal_groups(&prep);
-    let rows = visible_rows_ex(&groups, modal_list, false);
+    let rows = state.index.matching(state.page, &modal_list.query);
     sync_selection(modal_list, &rows);
     let list_view_rows = list_view_rows(ctx.width, ctx.height, state, modal_list.search_active);
     if step_search_or_list(modal_list, &rows, delta) {
@@ -729,17 +764,15 @@ pub(crate) fn push_query_chars(
     ctx: OverlayCtx<'_>,
     modal_list: &mut ModalListState,
 ) {
-    if state.directory_error.is_some() || state.page_entries().is_empty() {
+    if state.directory_error.is_some() || state.index.count(state.page) == 0 {
         return;
     }
     modal_list.detail_scroll = 0;
     disarm_delete(state);
-    let prep = prepare_resume_modal(state);
-    let groups = resume_modal_groups(&prep);
-    let old = visible_rows_ex(&groups, modal_list, false);
+    let old = state.index.matching(state.page, &modal_list.query);
     push_query_paste(modal_list, chars);
     state.query = modal_list.query.clone();
-    let new = visible_rows_ex(&groups, modal_list, false);
+    let new = state.index.matching(state.page, &modal_list.query);
     retain_selection(modal_list, &old, &new);
     let list_view_rows = list_view_rows(ctx.width, ctx.height, state, modal_list.search_active);
     resume_sync_scroll(modal_list, new.len(), list_view_rows);
@@ -765,7 +798,7 @@ pub(crate) fn apply_update(
                 *modal_chrome = ModalWindowState::new();
                 return true;
             }
-            if state.page_entries().is_empty() {
+            if state.index.count(state.page) == 0 {
                 *modal_chrome = ModalWindowState::new();
                 modal_list.selected = 0;
                 modal_list.scroll = 0;
@@ -778,9 +811,7 @@ pub(crate) fn apply_update(
                 disarm_delete(state);
             }
             let list_view_rows = list_view_rows(width, height, state, modal_list.search_active);
-            let prep = prepare_resume_modal(state);
-            let groups = resume_modal_groups(&prep);
-            let new_rows = visible_rows_ex(&groups, modal_list, false);
+            let new_rows = state.index.matching(state.page, &modal_list.query);
             resume_sync_scroll(modal_list, new_rows.len(), list_view_rows);
             true
         }
@@ -826,9 +857,7 @@ fn refresh_with(
         *modal_chrome = ModalWindowState::new();
         return;
     }
-    let old_prep = prepare_resume_modal(state);
-    let old_groups = resume_modal_groups(&old_prep);
-    let old_rows = visible_rows_ex(&old_groups, modal_list, false);
+    let old_rows = state.index.matching(state.page, &modal_list.query);
     state.generation = generation;
     state.scanning = scanning;
     state.directory_error = None;
@@ -843,31 +872,14 @@ fn refresh_with(
     state
         .transcript_cache
         .retain(|path, _| state.expanded.as_ref() == Some(path));
-    state.entries = entries;
+    state.index = Arc::new(ResumeIndex::new(&entries));
+    state.entries = Arc::new(entries);
     disarm_delete(state);
-    let new_prep = prepare_resume_modal(state);
-    let new_groups = resume_modal_groups(&new_prep);
-    let new_rows = visible_rows_ex(&new_groups, modal_list, false);
+    let new_rows = state.index.matching(state.page, &modal_list.query);
     retain_selection(modal_list, &old_rows, &new_rows);
     sync_selected_id(state, modal_list);
     let list_view_rows = list_view_rows(width, height, state, modal_list.search_active);
     resume_sync_scroll(modal_list, new_rows.len(), list_view_rows);
-}
-
-fn detail_scroll_max(
-    theme: ThemePreference,
-    state: &ResumeState,
-    list: &ModalListState,
-    area: Rect,
-    context: &ResumeRenderContext<'_>,
-) -> usize {
-    if list.search_active {
-        return 0;
-    }
-    let content = resume_visible_content(theme, state, list, area, context);
-    let total = content.details.len();
-    let view = area.height as usize;
-    total.saturating_sub(view.saturating_sub(1))
 }
 
 pub(crate) fn scroll_details(
@@ -879,16 +891,18 @@ pub(crate) fn scroll_details(
 ) -> bool {
     if modal_list.search_active
         || state.directory_error.is_some()
-        || state.page_entries().is_empty()
+        || state.index.count(state.page) == 0
     {
         return false;
     }
     let area = list_area(ctx.width, ctx.height, state, modal_list.search_active);
+    let rows = state.index.matching(state.page, &modal_list.query);
     let content = resume_visible_content(
         theme,
         state,
         modal_list,
         area,
+        &rows,
         &ResumeRenderContext {
             cwd: ctx.cwd,
             home: dirs::home_dir().as_deref(),
@@ -911,7 +925,7 @@ pub(crate) fn scroll_details(
         return true;
     }
     let can_step_list = if clamped_delta > 0 {
-        modal_list.selected.saturating_add(1) < content.rows.len()
+        modal_list.selected.saturating_add(1) < rows.len()
     } else if clamped_delta < 0 {
         modal_list.selected > 0
     } else {
@@ -941,16 +955,8 @@ fn paint_resume_tabs(
         chrome.resume_tab_rects = None;
         return;
     }
-    let sessions_count = state
-        .entries
-        .iter()
-        .filter(|entry| entry_page(entry) == ResumePage::Sessions)
-        .count();
-    let headless_count = state
-        .entries
-        .iter()
-        .filter(|entry| entry_page(entry) == ResumePage::Headless)
-        .count();
+    let sessions_count = state.index.count(ResumePage::Sessions);
+    let headless_count = state.index.count(ResumePage::Headless);
     let sessions_label = if sessions_count > 0 {
         format!(" Sessions ({sessions_count}) ")
     } else {
@@ -1081,13 +1087,11 @@ pub(crate) fn render(
     if state.directory_error.is_none() {
         chrome.error_scroll = None;
     }
-    if state.directory_error.is_some() || state.page_entries().is_empty() {
+    if state.directory_error.is_some() || state.index.count(state.page) == 0 {
         render_status_modal(theme, frame, chrome, state, area);
         return;
     }
-    let prep = prepare_resume_modal(state);
-    let groups = resume_modal_groups(&prep);
-    let rows = visible_rows_ex(&groups, list, false);
+    let rows = state.index.matching(state.page, &list.query);
     sync_selection(list, &rows);
     let (title, all_shortcuts) = if state.pending_delete {
         ("Delete this session?", RESUME_DELETE_SHORTCUTS)
@@ -1099,7 +1103,9 @@ pub(crate) fn render(
         ("Resume session", RESUME_MODAL_SHORTCUTS)
     };
     let details_area = list_area(area.width, area.height, state, list.search_active);
-    let details_scrollable = detail_scroll_max(theme, state, list, details_area, &context) > 0;
+    let measured = resume_visible_content(theme, state, list, details_area, &rows, &context);
+    let details_scrollable =
+        measured.details.len() > details_area.height.saturating_sub(1) as usize;
     let shortcuts = super::list_shortcuts(list, all_shortcuts, details_scrollable);
     let cfg = ModalWindowConfig {
         title,
@@ -1141,11 +1147,22 @@ pub(crate) fn render(
         }
     } else {
         chrome.search_bar_rect = Some(search);
-        paint_list_search(theme, frame, search, list, &rows, &groups);
+        paint_counted_search(
+            theme,
+            frame,
+            search,
+            list,
+            rows.len(),
+            state.index.count(state.page),
+        );
     }
     paint_search_divider(theme, frame.buffer_mut(), divider);
-    let content = resume_visible_content(theme, state, list, list_area, &context);
-    let rows = content.rows;
+    let content =
+        if details_area.width == list_area.width && details_area.height == list_area.height {
+            measured
+        } else {
+            resume_visible_content(theme, state, list, list_area, &rows, &context)
+        };
     let details = content.details;
     let inner_w = content.inner_w;
     sync_selection(list, &rows);
@@ -1170,7 +1187,7 @@ pub(crate) fn render(
         view_rows,
     );
     let mut visual_rows = Vec::new();
-    for (idx, row) in rows.iter().enumerate() {
+    for (idx, row) in rows.iter().enumerate().skip(list.scroll).take(view_rows) {
         let selected = !list.search_active && idx == list.selected;
         let line = match row {
             VisibleRow::Header {
@@ -1181,12 +1198,10 @@ pub(crate) fn render(
             VisibleRow::Leaf { item_id, .. } => {
                 let entry = resume_entry_for_id(state, item_id);
                 let expanded = selected && !details.is_empty();
+                let summary = entry.map(|e| row_summary(e, inner_w)).unwrap_or_default();
                 paint_modal_leaf(
                     theme,
-                    (
-                        entry.map(|e| e.title.as_str()).unwrap_or(item_id),
-                        entry.map(|e| e.detail.as_str()).unwrap_or(""),
-                    ),
+                    (entry.map(|e| e.title.as_str()).unwrap_or(item_id), &summary),
                     selected,
                     inner_w,
                     expanded.then_some(false),
@@ -1212,7 +1227,7 @@ pub(crate) fn render(
     }
     for (offset, (idx, line, detail)) in visual_rows
         .into_iter()
-        .skip(list.scroll + usize::from(view_rows == 1 && list.detail_scroll > 0))
+        .skip(usize::from(view_rows == 1 && list.detail_scroll > 0))
         .take(view_rows)
         .enumerate()
     {

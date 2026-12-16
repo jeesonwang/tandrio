@@ -28,7 +28,7 @@ use crate::tui::modal_window::{
 use crate::ui::{InputEvent, McpsOverlayRow};
 
 const MCPS_MODAL_SHORTCUTS: &[&str] = &[
-    "↑/↓ nav",
+    "↑/↓ select",
     "Enter tools",
     "PgUp/PgDn details",
     "r reconnect",
@@ -37,7 +37,7 @@ const MCPS_MODAL_SHORTCUTS: &[&str] = &[
 ];
 
 const MCPS_READ_ONLY_MODAL_SHORTCUTS: &[&str] = &[
-    "↑/↓ nav",
+    "↑/↓ select",
     "Enter tools",
     "PgUp/PgDn details",
     "←/→ expand",

@@ -1200,6 +1200,17 @@ pub(crate) async fn run(
                     .await,
                 );
             }
+            ChatCommand::RecordTurnOutcome {
+                prompt_id,
+                outcome,
+                reply,
+            } => {
+                let result = match persistence.session_path() {
+                    Some(path) => boundary.record_outcome(path, &prompt_id, outcome),
+                    None => Ok(()),
+                };
+                let _ = reply.send(result);
+            }
             ChatCommand::AssociatePrompt {
                 prompt_id,
                 prompt_index,

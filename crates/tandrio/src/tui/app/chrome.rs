@@ -201,17 +201,17 @@ impl TuiView {
         if self.replace_pending {
             None
         } else if self.editing_queue.is_some() {
-            self.queue_edit_can_save().then_some("↵ Save")
+            self.queue_edit_can_save().then_some("Enter save")
         } else if !self.input.buffer().trim().is_empty()
             || !self.input.image_spans().is_empty()
             || self.input.has_pending_continuation()
         {
             if self.transcript.running_prompt_id().is_none() {
-                Some("↵ Send")
+                Some("Enter send")
             } else if self.steer {
-                Some("↵ Steer")
+                Some("Enter steer")
             } else {
-                Some("↵ Queue")
+                Some("Enter queue")
             }
         } else {
             None
@@ -243,15 +243,15 @@ impl TuiView {
                 compact.push(cancel);
             }
             if self.question_help_available() {
-                full.push("? Help");
+                full.push("? help");
                 if compact.is_empty() {
-                    compact.push("? Help");
+                    compact.push("? help");
                 }
             }
             if self.can_ctrl_b_background() {
-                full.push("Ctrl+B Background");
+                full.push("Ctrl+B background");
                 if compact.is_empty() {
-                    compact.push("Ctrl+B Background");
+                    compact.push("Ctrl+B background");
                 }
             }
             full.push("Esc back");
@@ -274,7 +274,7 @@ impl TuiView {
             compact.push(action);
         }
         if self.editing_queue.is_some() {
-            full.push("Esc Cancel");
+            full.push("Esc cancel");
             compact.push("Esc");
         } else {
             if !self.replace_pending
@@ -282,21 +282,21 @@ impl TuiView {
                 && (!self.input.buffer().trim().is_empty() || !self.input.image_spans().is_empty())
             {
                 full.push(if self.steer {
-                    "Ctrl+Q Queue"
+                    "Ctrl+Q queue"
                 } else {
-                    "Ctrl+O Steer"
+                    "Ctrl+O steer"
                 });
             }
             if self.question_help_available() {
-                full.push("? Help");
+                full.push("? help");
                 if compact.is_empty() {
-                    compact.push("? Help");
+                    compact.push("? help");
                 }
             }
             if self.can_ctrl_b_background() {
-                full.push("Ctrl+B Background");
+                full.push("Ctrl+B background");
                 if compact.is_empty() {
-                    compact.push("Ctrl+B Background");
+                    compact.push("Ctrl+B background");
                 }
             }
         }
@@ -526,6 +526,7 @@ impl TuiView {
                 "↑/↓ · Space remember · Enter · Esc",
                 "↑/↓ · Space · Enter · Esc",
                 "↑/↓ Space Enter Esc",
+                "Space Enter Esc",
                 "Enter · Esc",
             ]
             .into_iter()
